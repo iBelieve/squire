@@ -1,0 +1,429 @@
+//! Kernel links between two small components written in the component
+//! model's text format: a provider exporting `test:link/api` and a caller
+//! importing it.
+
+use squire_link::{Links, MAX_HANDLES, ProviderId};
+use wasmtime::component::{Component, Linker};
+use wasmtime::{Engine, Result, Store};
+
+const API: &str = "test:link/api";
+
+/// The provider: `add`, `echo`, a `counter` resource whose representation
+/// is its value, `take` (which consumes a counter) and `boom`, which traps.
+const PROVIDER: &str = r#"
+(component
+  (type $counter (resource (rep i32)))
+  (core func $new (canon resource.new $counter))
+  (core func $rep (canon resource.rep $counter))
+  (core func $drop (canon resource.drop $counter))
+  (core module $m
+    (import "" "new" (func $new (param i32) (result i32)))
+    (import "" "rep" (func $rep (param i32) (result i32)))
+    (import "" "drop" (func $drop (param i32)))
+    (memory (export "mem") 1)
+    (global $bump (mut i32) (i32.const 1024))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $p i32)
+      (local.set $p (global.get $bump))
+      (global.set $bump (i32.add (local.get $p) (i32.add (local.get 3) (i32.const 8))))
+      (local.get $p))
+    (func (export "add") (param i32 i32) (result i32)
+      (i32.add (local.get 0) (local.get 1)))
+    (func (export "echo") (param i32 i32) (result i32)
+      (i32.store (i32.const 0) (local.get 0))
+      (i32.store (i32.const 4) (local.get 1))
+      (i32.const 0))
+    (func (export "new") (param i32) (result i32)
+      (call $new (local.get 0)))
+    (func (export "get") (param i32) (result i32)
+      (local.get 0))
+    (func (export "take") (param i32) (result i32)
+      (local $r i32)
+      (local.set $r (call $rep (local.get 0)))
+      (call $drop (local.get 0))
+      (local.get $r))
+    (func (export "boom") unreachable)
+    (func (export "pick") (result i32) (i32.const 1))
+  )
+  (core instance $i (instantiate $m
+    (with "" (instance
+      (export "new" (func $new))
+      (export "rep" (func $rep))
+      (export "drop" (func $drop))))))
+  (alias core export $i "mem" (core memory $mem))
+  (alias core export $i "realloc" (core func $realloc))
+  (func $add (param "a" u32) (param "b" u32) (result u32) (canon lift (core func $i "add")))
+  (func $echo (param "s" string) (result string)
+    (canon lift (core func $i "echo") (memory $mem) (realloc $realloc)))
+  (func $ctor (param "start" u32) (result (own $counter)) (canon lift (core func $i "new")))
+  (func $get (param "self" (borrow $counter)) (result u32) (canon lift (core func $i "get")))
+  (func $take (param "c" (own $counter)) (result u32) (canon lift (core func $i "take")))
+  (func $boom (canon lift (core func $i "boom")))
+  (type $color (enum "red" "green"))
+  (func $pick (result $color) (canon lift (core func $i "pick")))
+  (func $peek (param "c" (borrow $counter)) (result u32) (canon lift (core func $i "get")))
+  ;; Exported functions must name the resource type they use, so they are
+  ;; re-exported by a small component, as wit-component does it.
+  (component $api
+    (import "counter" (type $c (sub resource)))
+    (import "add" (func $add (param "a" u32) (param "b" u32) (result u32)))
+    (import "echo" (func $echo (param "s" string) (result string)))
+    (import "[constructor]counter" (func $ctor (param "start" u32) (result (own $c))))
+    (import "[method]counter.get" (func $get (param "self" (borrow $c)) (result u32)))
+    (import "take" (func $take (param "c" (own $c)) (result u32)))
+    (import "boom" (func $boom))
+    (type $color (enum "red" "green"))
+    (import "color" (type $k (eq $color)))
+    (import "pick" (func $pick (result $k)))
+    (export $e "counter" (type $c))
+    (export $ke "color" (type $k))
+    (export "pick" (func $pick) (func (result $ke)))
+    (export "add" (func $add))
+    (export "echo" (func $echo))
+    (export "[constructor]counter" (func $ctor) (func (param "start" u32) (result (own $e))))
+    (export "[method]counter.get" (func $get) (func (param "self" (borrow $e)) (result u32)))
+    (export "take" (func $take) (func (param "c" (own $e)) (result u32)))
+    (export "boom" (func $boom)))
+  (instance $api (instantiate $api
+    (with "counter" (type $counter))
+    (with "add" (func $add))
+    (with "echo" (func $echo))
+    (with "[constructor]counter" (func $ctor))
+    (with "[method]counter.get" (func $get))
+    (with "take" (func $take))
+    (with "boom" (func $boom))
+    (with "color" (type $color))
+    (with "pick" (func $pick))))
+  ;; A second interface that uses the first one's counter.
+  (component $more
+    (import "counter" (type $c (sub resource)))
+    (import "peek" (func $peek (param "c" (borrow $c)) (result u32)))
+    (export $e "counter" (type $c))
+    (export "peek" (func $peek) (func (param "c" (borrow $e)) (result u32))))
+  (instance $more (instantiate $more (with "counter" (type $counter)) (with "peek" (func $peek))))
+  (export "test:link/more" (instance $more))
+  (export "test:link/api" (instance $api))
+)
+"#;
+
+/// The caller: imports the provider's API (`imports` lists which parts) and
+/// exports tests that use it.
+fn caller(imports: &str, module: &str, exports: &str) -> String {
+    format!(
+        r#"
+(component
+  (import "test:link/api" (instance $api
+    (export "counter" (type $counter (sub resource)))
+    {imports}
+  ))
+  (alias export $api "counter" (type $counter))
+  {module}
+  {exports}
+)
+"#
+    )
+}
+
+const CALLER_IMPORTS: &str = r#"
+    (export "add" (func (param "a" u32) (param "b" u32) (result u32)))
+    (export "echo" (func (param "s" string) (result string)))
+    (export "[constructor]counter" (func (param "start" u32) (result (own $counter))))
+    (export "[method]counter.get" (func (param "self" (borrow $counter)) (result u32)))
+    (export "take" (func (param "c" (own $counter)) (result u32)))
+    (export "boom" (func))
+    (type $color (enum "red" "green"))
+    (export "color" (type $k (eq $color)))
+    (export "pick" (func (result $k)))
+"#;
+
+const CALLER_MODULE: &str = r#"
+  (core module $libc
+    (memory (export "mem") 1)
+    (global $bump (mut i32) (i32.const 1024))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $p i32)
+      (local.set $p (global.get $bump))
+      (global.set $bump (i32.add (local.get $p) (i32.add (local.get 3) (i32.const 8))))
+      (local.get $p)))
+  (core instance $libc (instantiate $libc))
+  (alias export $api "add" (func $add))
+  (alias export $api "echo" (func $echo))
+  (alias export $api "[constructor]counter" (func $ctor))
+  (alias export $api "[method]counter.get" (func $get))
+  (alias export $api "take" (func $take))
+  (alias export $api "boom" (func $boom))
+  (alias export $api "pick" (func $pick))
+  (import "test:link/more" (instance $more
+    (export "counter" (type (eq $counter)))
+    (export "peek" (func (param "c" (borrow $counter)) (result u32)))))
+  (alias export $more "peek" (func $peek))
+  (core func $add (canon lower (func $add)))
+  (core func $echo (canon lower (func $echo) (memory (core memory $libc "mem")) (realloc (core func $libc "realloc"))))
+  (core func $ctor (canon lower (func $ctor)))
+  (core func $get (canon lower (func $get)))
+  (core func $take (canon lower (func $take)))
+  (core func $boom (canon lower (func $boom)))
+  (core func $pick (canon lower (func $pick)))
+  (core func $peek (canon lower (func $peek)))
+  (core func $drop (canon resource.drop $counter))
+  (core module $m
+    (import "libc" "mem" (memory 1))
+    (import "api" "add" (func $add (param i32 i32) (result i32)))
+    (import "api" "echo" (func $echo (param i32 i32 i32)))
+    (import "api" "ctor" (func $ctor (param i32) (result i32)))
+    (import "api" "get" (func $get (param i32) (result i32)))
+    (import "api" "take" (func $take (param i32) (result i32)))
+    (import "api" "boom" (func $boom))
+    (import "api" "drop" (func $drop (param i32)))
+    (import "api" "pick" (func $pick (result i32)))
+    (import "api" "peek" (func $peek (param i32) (result i32)))
+    (data (i32.const 100) "hello, link")
+    (func (export "add") (result i32) (call $add (i32.const 2) (i32.const 40)))
+    ;; Echo "hello, link" and return the length of what came back, if its
+    ;; bytes match, else -1.
+    (func (export "echo") (result i32)
+      (local $p i32) (local $n i32) (local $i i32)
+      (call $echo (i32.const 100) (i32.const 11) (i32.const 200))
+      (local.set $p (i32.load (i32.const 200)))
+      (local.set $n (i32.load (i32.const 204)))
+      (block $bad
+        (br_if $bad (i32.ne (local.get $n) (i32.const 11)))
+        (loop $next
+          (br_if $bad (i32.ne
+            (i32.load8_u (i32.add (local.get $p) (local.get $i)))
+            (i32.load8_u (i32.add (i32.const 100) (local.get $i)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $next (i32.lt_u (local.get $i) (local.get $n))))
+        (return (local.get $n)))
+      (i32.const -1))
+    ;; Make counters 40 and 2, read both through borrows, give the first
+    ;; back to the provider (`take`) and drop the second.
+    (func (export "counters") (result i32)
+      (local $a i32) (local $b i32) (local $sum i32)
+      (local.set $a (call $ctor (i32.const 40)))
+      (local.set $b (call $ctor (i32.const 2)))
+      (local.set $sum (i32.add (call $get (local.get $a)) (call $get (local.get $b))))
+      (local.set $sum (i32.add (local.get $sum) (call $take (local.get $a))))
+      (call $drop (local.get $b))
+      (local.get $sum))
+    ;; Make `n` counters and keep them all.
+    (func (export "hoard") (param $n i32)
+      (loop $next
+        (drop (call $ctor (i32.const 0)))
+        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+        (br_if $next (local.get $n))))
+    ;; Use a handle that was never handed out.
+    (func (export "forge") (result i32) (call $get (i32.const 7)))
+    (func (export "boom") (call $boom))
+    (func (export "pick") (result i32) (call $pick))
+    ;; Make a counter through one interface and read it through the other.
+    (func (export "peek") (result i32)
+      (local $c i32) (local $v i32)
+      (local.set $c (call $ctor (i32.const 7)))
+      (local.set $v (call $peek (local.get $c)))
+      (call $drop (local.get $c))
+      (local.get $v)))
+  (core instance $i (instantiate $m
+    (with "libc" (instance $libc))
+    (with "api" (instance
+      (export "add" (func $add))
+      (export "echo" (func $echo))
+      (export "ctor" (func $ctor))
+      (export "get" (func $get))
+      (export "take" (func $take))
+      (export "boom" (func $boom))
+      (export "drop" (func $drop))
+      (export "pick" (func $pick))
+      (export "peek" (func $peek))))))
+"#;
+
+const CALLER_EXPORTS: &str = r#"
+  (func (export "add") (result u32) (canon lift (core func $i "add")))
+  (func (export "echo") (result s32) (canon lift (core func $i "echo")))
+  (func (export "counters") (result u32) (canon lift (core func $i "counters")))
+  (func (export "hoard") (param "n" u32) (canon lift (core func $i "hoard")))
+  (func (export "forge") (result u32) (canon lift (core func $i "forge")))
+  (func (export "boom") (canon lift (core func $i "boom")))
+  (func (export "pick") (result u32) (canon lift (core func $i "pick")))
+  (func (export "peek") (result u32) (canon lift (core func $i "peek")))
+"#;
+
+struct Caller {
+    links: Links<()>,
+}
+
+fn engine() -> Engine {
+    Engine::new(&squire_engine::config()).unwrap()
+}
+
+/// A store that lets guests run (the engine counts epochs).
+fn store<T>(engine: &Engine, data: T) -> Store<T> {
+    let mut store = Store::new(engine, data);
+    store.set_epoch_deadline(u64::MAX);
+    store
+}
+
+/// Instantiate the provider and `caller` linked to it.
+fn link(caller: &str) -> Result<(Store<Caller>, wasmtime::component::Instance, ProviderId)> {
+    let engine = engine();
+    let provider = Component::new(&engine, PROVIDER)?;
+    let mut provider_store = store(&engine, ());
+    let provider = Linker::new(&engine).instantiate(&mut provider_store, &provider)?;
+    let mut links = Links::new();
+    let id = links.add(provider_store, provider);
+
+    let caller = Component::new(&engine, caller)?;
+    let mut linker = Linker::new(&engine);
+    for (interface, _) in caller.component_type().imports(&engine) {
+        links.link(&mut linker, &caller, interface, id, |caller: &mut Caller| {
+            &mut caller.links
+        })?;
+    }
+    let mut store = store(&engine, Caller { links });
+    let instance = linker.instantiate(&mut store, &caller)?;
+    Ok((store, instance, id))
+}
+
+fn full_caller() -> String {
+    caller(CALLER_IMPORTS, CALLER_MODULE, CALLER_EXPORTS)
+}
+
+fn call<P, R>(
+    store: &mut Store<Caller>,
+    instance: &wasmtime::component::Instance,
+    name: &str,
+    params: P,
+) -> Result<R>
+where
+    P: wasmtime::component::ComponentNamedList + wasmtime::component::Lower,
+    R: wasmtime::component::ComponentNamedList + wasmtime::component::Lift,
+{
+    instance
+        .get_typed_func::<P, R>(&mut *store, name)?
+        .call(&mut *store, params)
+}
+
+#[test]
+fn calls_reach_the_provider() -> Result<()> {
+    let (mut store, instance, _) = link(&full_caller())?;
+    assert_eq!(call::<(), (u32,)>(&mut store, &instance, "add", ())?, (42,));
+    Ok(())
+}
+
+#[test]
+fn strings_are_copied_both_ways() -> Result<()> {
+    let (mut store, instance, _) = link(&full_caller())?;
+    assert_eq!(call::<(), (i32,)>(&mut store, &instance, "echo", ())?, (11,));
+    Ok(())
+}
+
+#[test]
+fn resources_stay_in_the_provider() -> Result<()> {
+    let (mut store, instance, id) = link(&full_caller())?;
+    // 40 + 2 through borrows, then 40 back from `take`.
+    assert_eq!(call::<(), (u32,)>(&mut store, &instance, "counters", ())?, (82,));
+    // `take` moved one counter to the provider and the caller dropped the
+    // other, so the links hold none.
+    assert_eq!(store.data().links.handles(id), 0);
+    Ok(())
+}
+
+#[test]
+fn held_resources_are_counted_and_capped() -> Result<()> {
+    let (mut store, instance, id) = link(&full_caller())?;
+    call::<(u32,), ()>(&mut store, &instance, "hoard", (3,))?;
+    assert_eq!(store.data().links.handles(id), 3);
+    let err = call::<(u32,), ()>(&mut store, &instance, "hoard", (MAX_HANDLES as u32,)).unwrap_err();
+    assert!(format!("{err:?}").contains("too many handles"), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn forged_handles_trap() -> Result<()> {
+    let (mut store, instance, _) = link(&full_caller())?;
+    assert!(call::<(), (u32,)>(&mut store, &instance, "forge", ()).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_provider_trap_fails_the_call() -> Result<()> {
+    let (mut store, instance, _) = link(&full_caller())?;
+    let err = call::<(), ()>(&mut store, &instance, "boom", ()).unwrap_err();
+    assert!(format!("{err:?}").contains("unreachable"), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn the_provider_can_be_called_directly() -> Result<()> {
+    let (mut store, _, id) = link(&full_caller())?;
+    let (provider_store, provider) = store.data_mut().links.provider(id);
+    let api = provider
+        .get_export_index(&mut *provider_store, None, API)
+        .unwrap();
+    let add = provider
+        .get_export_index(&mut *provider_store, Some(&api), "add")
+        .unwrap();
+    let add = provider.get_typed_func::<(u32, u32), (u32,)>(&mut *provider_store, &add)?;
+    assert_eq!(add.call(&mut *provider_store, (1, 2))?, (3,));
+    Ok(())
+}
+
+#[test]
+fn imports_the_provider_lacks_fail_to_link() {
+    let imports = r#"(export "missing" (func))"#;
+    let module = r#"(alias export $api "missing" (func $missing)) (core func $missing (canon lower (func $missing)))
+        (core module $m (import "" "f" (func)))
+        (core instance $i (instantiate $m (with "" (instance (export "f" (func $missing))))))"#;
+    let err = link(&caller(imports, module, ""))
+        .err()
+        .expect("linking should fail");
+    assert!(format!("{err:?}").contains("does not export missing"), "{err:?}");
+}
+
+#[test]
+fn mismatched_types_fail_to_link() {
+    // The caller thinks `add` takes one string.
+    let imports = r#"(export "add" (func (param "s" string) (result u32)))"#;
+    let module = r#"
+      (core module $libc (memory (export "mem") 1)
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024)))
+      (core instance $libc (instantiate $libc))
+      (alias export $api "add" (func $add))
+      (core func $add (canon lower (func $add) (memory (core memory $libc "mem"))))"#;
+    let err = link(&caller(imports, module, ""))
+        .err()
+        .expect("linking should fail");
+    assert!(
+        format!("{err:?}").contains("add in test:link/api has a different type"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn borrowing_what_the_provider_owns_fails_to_link() {
+    // The caller would lend its counter to `take`, which the provider
+    // consumes: the kernel would keep a handle to a resource that is gone.
+    let imports = r#"(export "take" (func (param "c" (borrow $counter)) (result u32)))"#;
+    let module = r#"(alias export $api "take" (func $take))
+        (core func $take (canon lower (func $take)))"#;
+    let err = link(&caller(imports, module, ""))
+        .err()
+        .expect("linking should fail");
+    assert!(format!("{err:?}").contains("different type"), "{err:?}");
+}
+
+#[test]
+fn named_types_link() -> Result<()> {
+    let (mut store, instance, _) = link(&full_caller())?;
+    // "green", the second case.
+    assert_eq!(call::<(), (u32,)>(&mut store, &instance, "pick", ())?, (1,));
+    Ok(())
+}
+
+#[test]
+fn resources_shared_between_interfaces_link() -> Result<()> {
+    let (mut store, instance, id) = link(&full_caller())?;
+    assert_eq!(call::<(), (u32,)>(&mut store, &instance, "peek", ())?, (7,));
+    assert_eq!(store.data().links.handles(id), 0);
+    Ok(())
+}

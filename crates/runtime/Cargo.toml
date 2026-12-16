@@ -1,0 +1,18 @@
+[package]
+name = "squire-runtime"
+version = "0.1.0"
+description = "Runs a Squire boot image on Wasmtime: compiles components on the device, links them and runs the apps"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+squire-link.workspace = true
+wasmtime = { workspace = true, features = ["runtime", "component-model"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"

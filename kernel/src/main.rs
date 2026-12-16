@@ -3,14 +3,19 @@
 //! Boots on aarch64 in QEMU's `virt` machine, prints to the PL011 UART, sets
 //! up a frame allocator, the MMU and a heap, takes a periodic interrupt from
 //! the ARM generic timer through the GIC (milestone 1), then has the
-//! on-device compiler component compile the WebAssembly modules in the boot
-//! image and runs them on Wasmtime (milestone 2).
+//! on-device compiler component compile the WebAssembly components in the
+//! boot image and runs them on Wasmtime (milestones 2 and 3), linking apps
+//! to the services they import and timing calls between them (milestone 4).
 //!
 //! Kernel command line options (QEMU `-append`):
 //!
 //! - `test-exit-after=N`: after running the boot image, power off after N
 //!   seconds of ticking; also power off on panic. Used by the end-to-end
 //!   test in `tools/qemu-test.sh`.
+//! - `bench-iterations=N`: how many calls of each kind to time when
+//!   measuring calls between components (default 1000).
+//!
+//! Words after a lone `--` are arguments for the apps.
 
 #![no_std]
 #![no_main]
@@ -43,6 +48,10 @@ global_asm!(include_str!("vectors.s"));
 /// advances.
 const TICK_HZ: u64 = 100;
 
+/// Calls of each kind to time between components, unless the command line
+/// says otherwise (`bench-iterations`).
+const BENCH_ITERATIONS: u32 = 1000;
+
 /// Rust entry point, called from `boot.s` on core 0 at EL1 with the MMU off
 /// and interrupts masked, with the device tree's address.
 #[unsafe(no_mangle)]
@@ -56,6 +65,8 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     let exit_after = cmdline::get(machine.bootargs, "test-exit-after");
     panic::power_off_on_panic(exit_after.is_some() && psci::available());
     let exit_after: Option<u64> = exit_after.map(|s| s.parse().expect("bad test-exit-after"));
+    let bench_iterations: u32 = cmdline::get(machine.bootargs, "bench-iterations")
+        .map_or(BENCH_ITERATIONS, |s| s.parse().expect("bad bench-iterations"));
 
     println!(
         "memory: {:#x}..{:#x} ({} MiB), device tree at {:#x}",
@@ -105,7 +116,7 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             let bytes =
                 unsafe { core::slice::from_raw_parts(initrd.start as *const u8, initrd.end - initrd.start) };
             let args: Vec<&str> = cmdline::program_args(machine.bootargs).collect();
-            if let Err(e) = wasm::run_boot_image(BootImage::new(bytes), &args) {
+            if let Err(e) = wasm::run_boot_image(BootImage::new(bytes), &args, bench_iterations) {
                 panic!("running the boot image failed: {e:?}");
             }
         }

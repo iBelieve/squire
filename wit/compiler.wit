@@ -6,4 +6,13 @@ world compiler {
   /// Pulley bytecode for the kernel's engine. Errors are human-readable
   /// messages, for instance when the component is invalid.
   export compile-component: func(wasm: list<u8>) -> result<list<u8>, string>;
+
+  /// Link components ahead of time: make one component holding `socket` and
+  /// one instance of each of `plugs`, with every import of `socket` that a
+  /// plug exports wired to that export. Calls across those links then need
+  /// no code outside the new component (a "fused" link). The result exports
+  /// what `socket` exports and imports what the components still need.
+  /// This is packaging, not compilation: the result is still WebAssembly.
+  /// It is an error if no plug fits any import.
+  export compose: func(socket: list<u8>, plugs: list<list<u8>>) -> result<list<u8>, string>;
 }

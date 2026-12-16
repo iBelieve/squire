@@ -39,9 +39,9 @@ jobs:
         working-directory: kernel
         run: cargo clippy --lib --tests --target x86_64-unknown-linux-gnu -- -D warnings
       - name: clippy (WebAssembly)
-        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p hello -- -D warnings
+        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p hello -p ping -p pong -- -D warnings
       - name: clippy (host tools)
-        run: cargo clippy --all-targets -p squire-mkimage -p squire-engine -p hello -- -D warnings
+        run: cargo clippy --all-targets -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p hello -p ping -p pong -- -D warnings
       - name: rustdoc (kernel)
         working-directory: kernel
         run: cargo doc --no-deps --document-private-items
@@ -56,7 +56,7 @@ jobs:
         working-directory: kernel
         run: cargo test --lib --target x86_64-unknown-linux-gnu
       - name: host tools and apps
-        run: cargo test -p squire-mkimage -p squire-engine -p hello
+        run: cargo test -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p hello -p ping -p pong
 
   miri:
     name: unit tests under Miri

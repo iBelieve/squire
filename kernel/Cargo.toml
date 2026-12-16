@@ -21,6 +21,7 @@ spin = { version = "0.12", default-features = false, features = ["spin_mutex", "
 # keeps the library's unit tests (and Miri) quick.
 [target.'cfg(target_os = "none")'.dependencies]
 squire-engine.workspace = true
+squire-runtime.workspace = true
 wasmtime = { workspace = true, features = ["runtime", "pulley", "component-model"] }
 
 [lints.rust]

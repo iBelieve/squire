@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the boot image: compile the compiler component and the apps to
-# WebAssembly, then have tools/mkimage precompile the compiler to Pulley and
+# Build the boot image: compile the compiler component, the apps and the
+# services to WebAssembly, then have tools/mkimage precompile the compiler to Pulley and
 # pack everything into a tar archive the kernel gets as its initrd.
 #
 #   tools/build-image.sh [out.img]    (default: target/squire/boot.img)
@@ -21,20 +21,25 @@ target_dir=$(cargo metadata --format-version 1 --no-deps |
 out="${1:-$target_dir/squire/boot.img}"
 mkdir -p "$(dirname "$out")"
 
-# The apps that go into the image, as crate names.
-apps=(hello)
+# The apps and services that go into the image, as crate names.
+apps=(hello ping)
+services=(pong)
 
 wasm_crates=(-p squire-compiler)
-for app in "${apps[@]}"; do
-    wasm_crates+=(-p "$app")
+for crate in "${apps[@]}" "${services[@]}"; do
+    wasm_crates+=(-p "$crate")
 done
 cargo build --quiet --target wasm32-unknown-unknown --profile wasm "${wasm_crates[@]}" >&2
 cargo build --quiet --release -p squire-mkimage >&2
 
 wasm_dir="$target_dir/wasm32-unknown-unknown/wasm"
-app_files=()
+files=()
 for app in "${apps[@]}"; do
-    app_files+=("$wasm_dir/${app//-/_}.wasm")
+    files+=("$wasm_dir/${app//-/_}.wasm")
 done
-"$target_dir/release/squire-mkimage" build "$wasm_dir/squire_compiler.wasm" "$out" "${app_files[@]}" >&2
+files+=(--services)
+for service in "${services[@]}"; do
+    files+=("$wasm_dir/${service//-/_}.wasm")
+done
+"$target_dir/release/squire-mkimage" build "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" >&2
 echo "$out"
