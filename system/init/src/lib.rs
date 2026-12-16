@@ -14,6 +14,9 @@
 //! out its link to the console and it cannot log; in fact it cannot start,
 //! because a component only runs with every import linked.
 //!
+//! An instance can be restarted when it traps (milestone 7), and a driver
+//! linked to a device; see `graph`.
+//!
 //! A step that fails is reported and the others still run (an instance that
 //! did not start fails the steps that use it). A graph that does not parse
 //! runs no steps at all. Once a graph's last step has run, init lets go of
@@ -23,7 +26,12 @@
 mod graph;
 
 wit_bindgen::generate!({
-    path: ["../../wit/console.wit", "../../wit/clock.wit", "../../wit/init.wit"],
+    path: [
+        "../../wit/console.wit",
+        "../../wit/clock.wit",
+        "../../wit/hw.wit",
+        "../../wit/init.wit",
+    ],
     world: "squire:init/init",
     generate_all,
     // `run` is async in WIT; init waits only through the kernel interface,
@@ -123,13 +131,15 @@ fn follow(graph: &Graph<'_>, components: &mut Components) -> usize {
                 name,
                 component,
                 links,
+                restart,
             } => find(&named, component, "component")
-                .and_then(|&component| start(name, &components.all[component], links, &instances))
+                .and_then(|&component| start(name, &components.all[component], links, *restart, &instances))
                 .map(|instance| {
                     let wiring: Vec<String> = links.iter().map(ToString::to_string).collect();
+                    let restarts = if *restart { " (restarts if it traps)" } else { "" };
                     match wiring.is_empty() {
-                        true => print(&format!("started {name}, with no links")),
-                        false => print(&format!("started {name}: {}", wiring.join(", "))),
+                        true => print(&format!("started {name}{restarts}, with no links")),
+                        false => print(&format!("started {name}{restarts}: {}", wiring.join(", "))),
                     }
                     instances.push((name, instance));
                 }),
@@ -161,11 +171,13 @@ fn load(source: &Source<'_>, named: &[(&str, usize)], components: &mut Component
     }
 }
 
-/// Start the instance `name` of `component`, linked as `links` say.
+/// Start the instance `name` of `component`, linked as `links` say, and
+/// restarted when it traps if `restart`.
 fn start(
     name: &str,
     component: &Component,
     links: &[graph::Link<'_>],
+    restart: bool,
     instances: &[(&str, Instance)],
 ) -> Result<Instance, String> {
     let imports = component.imports();
@@ -175,6 +187,7 @@ fn start(
             graph::resolve(link.import, &imports).map_err(|e| format!("cannot start {name}: {e}"))?;
         let provider = match link.provider {
             Provider::Kernel => kernel::Provider::Kernel,
+            Provider::Device(device) => kernel::Provider::Device(device.to_string()),
             Provider::Instance(instance) => {
                 kernel::Provider::Instance(find(instances, instance, "instance")?)
             }
@@ -184,7 +197,11 @@ fn start(
             provider,
         });
     }
-    Instance::start(name, component, &resolved).map_err(|e| format!("cannot start {name}: {e}"))
+    let on_trap = match restart {
+        true => kernel::OnTrap::Restart,
+        false => kernel::OnTrap::Stop,
+    };
+    Instance::start(name, component, &resolved, on_trap).map_err(|e| format!("cannot start {name}: {e}"))
 }
 
 /// Run the instance `name` with `args` after its name, and wait for it.

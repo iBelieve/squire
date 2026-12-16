@@ -1,7 +1,8 @@
 extern crate std;
 
-use super::{Clock, Handle, Mutex, Scheduler, yield_now};
+use super::{Clock, Handle, Mutex, Scheduler, Signal, yield_now};
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -289,6 +290,7 @@ fn handles_are_send_and_sync() {
     check::<Mutex<Vec<u8>>>();
     check::<super::OwnedMutexGuard<Vec<u8>>>();
     check::<super::Sleep>();
+    check::<super::WaitSignal>();
 }
 
 #[test]
@@ -309,4 +311,67 @@ fn owned_guards_keep_the_mutex_and_unlock_it() {
     drop(guard);
     drop(waiting);
     assert!(mutex.try_lock_owned().is_some());
+}
+
+#[test]
+fn a_raised_signal_wakes_its_waiter_once() {
+    static SIGNAL: Signal = Signal::new();
+    let (mut scheduler, clock) = scheduler!();
+    let log = Log::default();
+    let handle = scheduler.handle();
+    let l = log.clone();
+    scheduler.handle().spawn(async move {
+        for i in 1..=2 {
+            handle.wait(&SIGNAL).await;
+            l.push(format!("woken {i}"));
+        }
+    });
+    // Nothing raised it: the task waits, and the scheduler idles.
+    scheduler.step();
+    scheduler.step();
+    assert!(log.take().is_empty());
+    let idles = clock.idles.load(Ordering::Relaxed);
+    assert!(idles >= 1);
+    // An interrupt handler would do this.
+    SIGNAL.raise();
+    scheduler.step();
+    assert_eq!(log.take(), ["woken 1"]);
+    // The waiter lowered it.
+    assert!(!SIGNAL.is_raised());
+    scheduler.step();
+    assert!(log.take().is_empty());
+    SIGNAL.raise();
+    scheduler.run();
+    assert_eq!(log.take(), ["woken 2"]);
+    assert!(!SIGNAL.is_raised());
+}
+
+#[test]
+fn a_signal_raised_before_waiting_is_not_lost() {
+    static SIGNAL: Signal = Signal::new();
+    let (mut scheduler, _) = scheduler!();
+    SIGNAL.raise();
+    let handle = scheduler.handle();
+    let done = Arc::new(AtomicU64::new(0));
+    let d = done.clone();
+    scheduler.handle().spawn(async move {
+        handle.wait(&SIGNAL).await;
+        d.store(1, Ordering::Relaxed);
+    });
+    scheduler.run();
+    assert_eq!(done.load(Ordering::Relaxed), 1);
+    assert!(!SIGNAL.is_raised());
+}
+
+#[test]
+fn dropping_a_wait_stops_waiting() {
+    static SIGNAL: Signal = Signal::new();
+    let (mut scheduler, _) = scheduler!();
+    let mut wait = Box::pin(scheduler.handle().wait(&SIGNAL));
+    assert!(poll_once(wait.as_mut()).is_pending());
+    drop(wait);
+    SIGNAL.raise();
+    // Nobody waits, so nobody lowers it.
+    assert!(!scheduler.step());
+    assert!(SIGNAL.take());
 }

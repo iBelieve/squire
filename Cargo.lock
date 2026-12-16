@@ -832,6 +832,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pl011"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
 name = "pong"
 version = "0.1.0"
 dependencies = [
@@ -1024,6 +1031,13 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "shell"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
 ]
 
 [[package]]

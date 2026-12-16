@@ -7,9 +7,9 @@
 //!   host: it is how the device gets a compiler in the first place.
 //! - `system/init.wasm`: init, the root component (`system/init`), which
 //!   the kernel compiles on the device and starts.
-//! - Whatever init reads: the composition graph `system/boot.graph`, and the
-//!   components it names, such as `apps/hello.wasm` and
-//!   `services/pong.wasm`.
+//! - Whatever init reads: the composition graphs (`system/boot.graph`,
+//!   `system/demos.graph`), and the components they name, such as
+//!   `drivers/pl011.wasm` and `apps/hello.wasm`.
 //!
 //! ```text
 //! squire-mkimage build <compiler.wasm> <boot.img> [PATH=FILE...]
@@ -27,7 +27,9 @@
 //! Pulley and start it with `arg...`. A thread advances the epoch 100 times
 //! a second, as the kernel's timer does. It runs until every task is done,
 //! which is never if init spawned something that loops forever (Ctrl-C
-//! then). It is handy for debugging.
+//! then). It is handy for debugging. The host has no devices to give
+//! drivers, so `system/boot.graph` cannot start its serial driver or the
+//! shell there; `run boot.img system/demos.graph` runs the demos.
 
 use std::collections::BTreeMap;
 use std::fmt;

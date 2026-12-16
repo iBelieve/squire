@@ -22,15 +22,21 @@
 //! [`Mutex`] is an async lock that hands itself to waiters in the order they
 //! came: a component instance runs one call at a time, and callers queue
 //! for it.
+//!
+//! A [`Signal`] is how interrupts reach tasks (milestone 7): an interrupt
+//! handler raises it, and the scheduler wakes the task that waits for it on
+//! its next pass.
 
 #![no_std]
 
 extern crate alloc;
 
 mod mutex;
+mod signal;
 mod timer;
 
 pub use mutex::{Lock, Mutex, MutexGuard, OwnedMutexGuard};
+pub use signal::{Signal, WaitSignal};
 pub use timer::Sleep;
 
 use alloc::boxed::Box;
@@ -71,6 +77,7 @@ struct Shared {
     /// Tasks spawned since the scheduler last looked.
     spawned: spin::Mutex<Vec<Task>>,
     timers: timer::Timers,
+    signals: signal::Signals,
 }
 
 /// A task: its future, and whether it is ready to be polled.
@@ -100,6 +107,7 @@ impl Scheduler {
                 clock,
                 spawned: spin::Mutex::new(Vec::new()),
                 timers: timer::Timers::default(),
+                signals: signal::Signals::default(),
             }),
             tasks: Vec::new(),
         }
@@ -116,9 +124,9 @@ impl Scheduler {
         while self.step() {}
     }
 
-    /// One pass: start new tasks, wake those whose timers are due, and poll
-    /// each ready task once. If none was ready, idle. Returns whether any
-    /// task is left.
+    /// One pass: start new tasks, wake those whose timers are due or whose
+    /// signals are raised, and poll each ready task once. If none was
+    /// ready, idle. Returns whether any task is left.
     pub fn step(&mut self) -> bool {
         self.adopt_spawned();
         if self.tasks.iter().all(Option::is_none) {
@@ -127,6 +135,7 @@ impl Scheduler {
         PASSES.fetch_add(1, Ordering::Relaxed);
         let clock = self.shared.clock;
         self.shared.timers.fire(clock.now_ns());
+        self.shared.signals.fire();
         let mut polled = false;
         for slot in &mut self.tasks {
             let Some(task) = slot else { continue };
@@ -144,7 +153,10 @@ impl Scheduler {
                 *slot = None;
             }
         }
-        if !polled && self.shared.spawned.lock().is_empty() {
+        // A signal raised during the pass is seen on the next one, without
+        // idling. (One raised after this check waits for the interrupt
+        // that raised it to end the idling, or for the next tick.)
+        if !polled && self.shared.spawned.lock().is_empty() && !self.shared.signals.any_raised() {
             clock.idle(self.shared.timers.next_deadline());
         }
         true
@@ -190,6 +202,12 @@ impl Handle {
     /// A future that is ready `ns` nanoseconds from now.
     pub fn sleep(&self, ns: u64) -> Sleep {
         self.sleep_until(self.now_ns().saturating_add(ns))
+    }
+
+    /// A future that is ready once `signal` is raised, and lowers it. At
+    /// once if it is raised already.
+    pub fn wait(&self, signal: &'static Signal) -> WaitSignal {
+        WaitSignal::new(self.0.clone(), signal)
     }
 }
 

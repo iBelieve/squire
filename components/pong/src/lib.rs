@@ -5,7 +5,7 @@
 //! `counter` resource. The `ping` app calls it, either through a fused link
 //! (both composed into one component on the device) or through a kernel
 //! link (two instances, the kernel forwarding each call), as init's
-//! composition graph (`system/boot.graph`) says.
+//! composition graph (`system/demos.graph`) says.
 
 wit_bindgen::generate!({
     path: ["../../wit/console.wit", "../../wit/clock.wit", "../../wit/ping.wit"],

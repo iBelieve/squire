@@ -1,7 +1,7 @@
-# hello's steps from system/boot.graph, with its console link taken out.
+# hello's steps from system/demos.graph, with its console link taken out.
 # hello imports the console, so init cannot start it: a component gets
 # nothing the graph does not link it to. tools/qemu-test.sh follows this
-# graph after boot.graph and checks that hello's greeting is missing.
+# graph after demos.graph and checks that hello's greeting is missing.
 component hello = apps/hello.wasm
 instance hello = hello
 run hello Squire

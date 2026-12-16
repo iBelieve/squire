@@ -1,13 +1,16 @@
 //! PL011 UART driver for the serial console.
 //!
 //! QEMU's `virt` machine has a PL011 at 0x0900_0000. This is the kernel's
-//! own console, used before any components exist.
+//! own console, used before any components exist. The kernel only sends;
+//! input belongs to a driver component (`devices.rs`, milestone 7).
 
 use core::fmt::{self, Write};
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
-const PL011_BASE: usize = 0x0900_0000;
+/// Where the PL011's registers are.
+pub const PL011_BASE: usize = 0x0900_0000;
 
 // Register offsets.
 const DR: usize = 0x00;
@@ -77,13 +80,29 @@ impl Write for Pl011 {
 
 static CONSOLE: Mutex<Pl011> = Mutex::new(Pl011::new(PL011_BASE));
 
+/// Whether the UART's driver left the terminal in the middle of a line
+/// (such as at the shell's prompt). The kernel's next line then starts on
+/// a line of its own.
+static DRIVER_MID_LINE: AtomicBool = AtomicBool::new(false);
+
 pub fn init() {
     CONSOLE.lock().init();
 }
 
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
-    CONSOLE.lock().write_fmt(args).ok();
+    let mut console = CONSOLE.lock();
+    if DRIVER_MID_LINE.swap(false, Ordering::Relaxed) {
+        console.write_str("\n").ok();
+    }
+    console.write_fmt(args).ok();
+}
+
+/// Send `byte` for the UART's driver (`devices.rs`): through the console,
+/// so it waits for room as the kernel's own output does.
+pub fn send_for_driver(byte: u8) {
+    CONSOLE.lock().put_byte(byte);
+    DRIVER_MID_LINE.store(byte != b'\n', Ordering::Relaxed);
 }
 
 /// Print without taking the console lock. Only for panics, where the lock

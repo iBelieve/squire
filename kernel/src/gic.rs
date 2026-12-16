@@ -12,6 +12,11 @@ const GICD_TYPER: usize = 0x004;
 const GICD_ISENABLER: usize = 0x100;
 const GICD_ICENABLER: usize = 0x180;
 const GICD_IPRIORITYR: usize = 0x400;
+const GICD_ITARGETSR: usize = 0x800;
+
+/// The first shared peripheral interrupt (devices); lower numbers are
+/// per-core.
+const FIRST_SPI: u32 = 32;
 
 // CPU interface registers.
 const GICC_CTLR: usize = 0x000;
@@ -48,15 +53,34 @@ pub fn init() {
     }
 }
 
-/// Unmask interrupt `intid` at the distributor.
+/// Unmask interrupt `intid` at the distributor, sending it to this core.
 pub fn enable(intid: u32) {
-    // SAFETY: these are the GIC distributor's registers; IPRIORITYR is
-    // byte-accessible.
+    // SAFETY: these are the GIC distributor's registers; IPRIORITYR and
+    // ITARGETSR are byte-accessible. Each write is one register, so an
+    // interrupt handler that masks a line meanwhile cannot tear it.
     unsafe {
         let priority = (GICD_BASE + GICD_IPRIORITYR + intid as usize) as *mut u8;
         write_volatile(priority, DEFAULT_PRIORITY);
+        if intid >= FIRST_SPI {
+            // Shared interrupts go nowhere until given a core: core 0.
+            let target = (GICD_BASE + GICD_ITARGETSR + intid as usize) as *mut u8;
+            write_volatile(target, 1);
+        }
         write_volatile(
             gicd(GICD_ISENABLER + (intid / 32) as usize * 4),
+            1 << (intid % 32),
+        );
+    }
+}
+
+/// Mask interrupt `intid` at the distributor. Safe from an interrupt
+/// handler.
+pub fn disable(intid: u32) {
+    // SAFETY: ICENABLER is the distributor's write-1-to-clear enable
+    // register: one write masks only this line.
+    unsafe {
+        write_volatile(
+            gicd(GICD_ICENABLER + (intid / 32) as usize * 4),
             1 << (intid % 32),
         );
     }
@@ -73,6 +97,7 @@ pub fn handle_irq() {
     }
     match intid {
         crate::timer::IRQ => crate::timer::handle_irq(),
+        _ if crate::devices::handle_irq(intid) => {}
         _ => panic!("unexpected interrupt {intid}"),
     }
     // SAFETY: completes the interrupt acknowledged above.

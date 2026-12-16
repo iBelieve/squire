@@ -1,23 +1,29 @@
 #!/usr/bin/env bash
-# End-to-end test: build the kernel and the boot image, boot them in QEMU and
-# check the serial output. The compiler component compiles init on the
-# device, and init follows two composition graphs. First system/boot.graph:
-# hello greets the argument the graph gives it through its console link;
-# ping calls a shared pong instance over kernel links, then a copy of itself
+# End-to-end test: build the kernel and the boot image, boot them in QEMU,
+# type into it and check the serial output. The compiler component compiles
+# init on the device, and init follows three composition graphs. First
+# system/boot.graph: the PL011 driver component, linked to the UART, and the
+# shell reading through it (milestone 7). Then system/demos.graph: hello
+# greets the argument the graph gives it through its console link; ping
+# calls a shared pong instance over kernel links, then a copy of itself
 # composed with pong on the device (fused links), timing its calls both
 # ways; two spinners loop forever in tasks of their own, never waiting, and
 # beat waits on the timer twice at once inside one component, while init
 # waits for it. Then system/tests/no-console.graph, the same hello without
-# its console link: init cannot start it, so it cannot log. Then, with init
-# done, the kernel counts seconds while the spinners keep running: both must
-# keep making progress, which only the timer preempting them allows
-# (milestone 6). The kernel powers off by itself after a few seconds
+# its console link: init cannot start it, so it cannot log.
+#
+# With init done, the kernel counts seconds while the spinners keep running:
+# both must keep making progress, which only the timer preempting them
+# allows (milestone 6). Meanwhile the test types into the serial console:
+# commands for the shell, then Ctrl-\, which makes the driver trap. The
+# kernel restarts the driver, the shell carries on, and the next command
+# works (milestone 7). The kernel powers off by itself after a few seconds
 # (`test-exit-after`), and on panic.
 #
 #   tools/qemu-test.sh [--debug]
 #
 # Environment:
-#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 3)
+#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 5)
 #   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file)
 set -euo pipefail
@@ -27,9 +33,9 @@ profile=release
 if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
-seconds="${SQUIRE_TEST_SECONDS:-3}"
-# Compiling seven components on the device takes 3 minutes here and up to
-# 5 on a slow CI runner.
+seconds="${SQUIRE_TEST_SECONDS:-5}"
+# Compiling nine components on the device takes 3 to 4 minutes here and up
+# to 6 on a slow CI runner.
 timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-qemu.XXXXXX)}"
 
@@ -54,6 +60,9 @@ target_dir=$(cd "$root/kernel" && cargo metadata --format-version 1 --no-deps |
 kernel="$target_dir/aarch64-unknown-none/$profile/squire-kernel"
 [[ -f "$kernel" ]] || fail "no kernel at $kernel after building"
 test_graph=system/tests/no-console.graph
+# The driver and the shell first: compiling them is quicker before the
+# demos' spinners share the CPU.
+graphs="system/boot.graph system/demos.graph $test_graph"
 boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "$test_graph=$root/$test_graph")
 
 # Run a command, killing it after $1 seconds. Returns 124 on timeout, like
@@ -63,7 +72,9 @@ run_with_timeout() {
     shift
     flag=$(mktemp -t squire-timeout.XXXXXX)
     rm -f "$flag"
-    "$@" &
+    # Without job control, a command in the background reads /dev/null
+    # unless it is told otherwise: keep this function's stdin.
+    "$@" <&0 &
     pid=$!
     (
         for ((i = 0; i < limit * 10; i++)); do
@@ -83,11 +94,59 @@ run_with_timeout() {
     return "$status"
 }
 
+# Whether the serial log has a line with exactly $1 on it, $2 times or more
+# (default once).
+has_line() {
+    [[ $(tr -d '\r' <"$log" | grep -cxF -- "$1") -ge "${2:-1}" ]]
+}
+
+# Wait until has_line "$@", or give up after the time QEMU has left.
+wait_for_line() {
+    until has_line "$@"; do
+        [[ -e "$typing/qemu-done" ]] && return 1
+        sleep 0.1
+    done
+}
+
+# Type at the serial console: the shell's commands, and Ctrl-\ to crash
+# the driver. Each step waits for the one before to show. Writes
+# $typing/done when it is through.
+typist() {
+    wait_for_line "wasm: init failed: 2 steps failed" || return 0
+    printf 'help\r'
+    wait_for_line "  echo TEXT    print TEXT" || return 0
+    printf 'ech\x7fho hello,  squire\r'
+    wait_for_line "hello, squire" || return 0
+    printf 'oops\x15unknown\r'
+    wait_for_line "unknown command: unknown (try help)" || return 0
+    printf '\x1c'
+    wait_for_line "[serial] PL011 driver ready" 2 || return 0
+    printf 'echo still here\r'
+    wait_for_line "still here" || return 0
+    touch "$typing/done"
+}
+
 echo "booting $kernel in QEMU (log: $log)"
 qemu_stderr="$(mktemp -t squire-qemu-stderr.XXXXXX)"
+typing="$(mktemp -d -t squire-typing.XXXXXX)"
+mkfifo "$typing/keys"
+# Held open for reading and writing, so neither end waits for the other to
+# open it, and QEMU never reads an end of file.
+exec 3<>"$typing/keys"
+: >"$log"
+typist >&3 &
+typist_pid=$!
 status=0
-SQUIRE_CMDLINE="test-exit-after=$seconds -- system/boot.graph $test_graph" SQUIRE_SERIAL="$log" SQUIRE_IMAGE="$boot_image" \
-    run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" </dev/null >"$qemu_stderr" 2>&1 || status=$?
+# The serial console is QEMU's stdin and stdout (-nographic): keys from the
+# typist, output to the log.
+SQUIRE_CMDLINE="test-exit-after=$seconds -- $graphs" SQUIRE_IMAGE="$boot_image" \
+    run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" <&3 >"$log" 2>"$qemu_stderr" || status=$?
+touch "$typing/qemu-done"
+wait "$typist_pid" || true
+exec 3>&-
+typed=no
+[[ -e "$typing/done" ]] && typed=yes
+rm -rf "$typing"
 tr -d '\r' <"$log" 2>/dev/null | sed 's/^/  | /'
 if [[ -s "$qemu_stderr" ]]; then
     echo "QEMU output:"
@@ -102,8 +161,9 @@ fi
 if grep -q "kernel panic" "$log"; then
     fail "the kernel panicked"
 fi
+[[ "$typed" == yes ]] || fail "the typing did not get through before the kernel powered off"
 
-# Lines that must appear, in this order.
+# Lines (or the start of them) that must appear, in this order.
 expected=(
     "hello from squire"
     "mmu: on"
@@ -113,6 +173,12 @@ expected=(
     "wasm: compiled init ("
     "wasm: starting init"
     "[init] following system/boot.graph"
+    "wasm: compiled pl011 ("
+    "[init] started serial (restarts if it traps): console <- kernel, device <- kernel uart"
+    "wasm: compiled shell ("
+    "[init] started shell: console <- kernel, port <- serial"
+    "[init] spawned shell"
+    "[init] following system/demos.graph"
     "wasm: compiled hello ("
     "[init] started hello: console <- kernel"
     "[hello] hello from a WebAssembly component!"
@@ -154,7 +220,20 @@ expected=(
     "[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0"
     "[init] line 7: the instance hello did not start"
     "wasm: init failed: 2 steps failed"
-    "tick 1s ("
+    # help
+    "commands:"
+    "  echo TEXT    print TEXT"
+    # echo, typed with a typo and a backspace
+    "hello, squire"
+    # a line erased with Ctrl-U, then an unknown command
+    "unknown command: unknown (try help)"
+    # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
+    "[serial] Ctrl-\\ typed: trapping on purpose"
+    "wasm: serial trapped: "
+    "wasm: restarted serial (1 of at most 5 restarts a minute)"
+    "[shell] lost the serial port, trying again: serial trapped: "
+    "[serial] PL011 driver ready"
+    "still here"
 )
 expected+=("tick ${seconds}s (" "test run complete")
 line=0
@@ -173,7 +252,7 @@ for app in ping ping-fused; do
     done
 done
 # Without its console link, hello printed nothing: its greeting appears
-# once, from boot.graph. Init compiled it once for both graphs.
+# once, from demos.graph. Init compiled it once for both graphs.
 [[ $(grep -cF "[hello] hello, Squire!" <<<"$serial") -eq 1 ]] ||
     fail "hello greeted without a console link"
 [[ $(grep -cF "wasm: compiled hello (" <<<"$serial") -eq 1 ]] ||
@@ -182,6 +261,17 @@ done
 # printing a line about once a second, though neither ever waits. Their
 # counts only go up.
 after_init=$(sed -n '/^wasm: init failed: 2 steps failed$/,$p' <<<"$serial")
+# The driver started (and once more after its restart), and the shell
+# greeted.
+has_line "[serial] PL011 driver ready" 2 || fail "expected the driver to start twice"
+has_line "Squire shell. Type help for the commands." || fail "expected the shell's greeting"
+# The shell's lines came out whole: the kernel's lines do not cut into
+# them.
+for shell_line in "hello, squire" "still here" "unknown command: unknown (try help)"; do
+    has_line "$shell_line" || fail "expected the shell's line \"$shell_line\" whole"
+done
+# The driver trapped once and was restarted once.
+[[ $(grep -c "^wasm: restarted serial " <<<"$serial") -eq 1 ]] || fail "expected one restart of the driver"
 for spinner in spinner-1 spinner-2; do
     rounds=$(sed -n "s/^\[$spinner\] [0-9]* s: \([0-9]*\) rounds\$/\1/p" <<<"$after_init")
     lines=$(grep -c . <<<"$rounds" || true)
@@ -196,8 +286,9 @@ grep -qE "^tick ${seconds}s \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)
 failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" || true)
 expected_failures="[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0
 [init] line 7: the instance hello did not start
-wasm: init failed: 2 steps failed"
+wasm: init failed: 2 steps failed
+wasm: serial trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
 
-echo "PASS: kernel booted; init compiled and ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"
+echo "PASS: kernel booted; init compiled and ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"
