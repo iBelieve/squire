@@ -9,4 +9,5 @@
 pub mod bitmap;
 pub mod bootimage;
 pub mod cmdline;
+pub mod console;
 pub mod paging;

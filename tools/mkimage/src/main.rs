@@ -186,6 +186,15 @@ struct Console {
 
 impl console::squire::console::console::Host for Console {
     fn print(&mut self, line: String) {
+        // Like the kernel, show control characters escaped, so a line
+        // cannot start a new one or drive the terminal.
+        let line: String = line
+            .chars()
+            .map(|c| match c.is_control() {
+                true => c.escape_debug().to_string(),
+                false => c.to_string(),
+            })
+            .collect();
         println!("[{}] {line}", self.name);
     }
 }

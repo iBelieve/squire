@@ -8,13 +8,15 @@
 //! and calls their `run` export.
 
 use crate::timer;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use spin::Once;
 use squire_kernel::bootimage::BootImage;
+use squire_kernel::console::Untrusted;
 use wasmtime::component::{Component, HasSelf, Linker};
-use wasmtime::{Engine, Result, Store, UpdateDeadline};
+use wasmtime::{Engine, Result, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
 
 /// Bindings for the compiler component (`wit/compiler.wit`).
 mod compiler {
@@ -82,6 +84,36 @@ fn count_epochs<T: 'static>(store: &mut Store<T>) {
     });
 }
 
+/// Limits for a store, so a guest cannot run the kernel heap dry: Wasmtime
+/// allocates linear memories and tables on the heap, and an allocation
+/// failure there panics the kernel. With `memory_may_move`, growing a
+/// memory briefly needs its old and new size at once.
+fn limits(memory_size: usize) -> StoreLimits {
+    StoreLimitsBuilder::new()
+        .memory_size(memory_size)
+        .memories(4)
+        .instances(32)
+        .tables(32)
+        .table_elements(1 << 16)
+        .build()
+}
+
+/// The compiler's memory limit. It is trusted code, but its input is not.
+const COMPILER_MEMORY: usize = 256 << 20;
+
+/// Each app's memory limit.
+const APP_MEMORY: usize = 64 << 20;
+
+/// Print `text` from (or about) an app, one console line per line of text,
+/// each shown safely ([`Untrusted`]).
+fn report(prefix: &str, text: &str) {
+    let mut lines = text.lines();
+    println!("{prefix}{}", Untrusted(lines.next().unwrap_or("")));
+    for line in lines {
+        println!("    {}", Untrusted(line));
+    }
+}
+
 fn millis_since(start: u64) -> u64 {
     (timer::counter() - start) * 1000 / timer::counter_freq()
 }
@@ -102,7 +134,8 @@ pub fn run_boot_image(image: BootImage<'_>, args: &[&str]) -> Result<()> {
     // Wasmtime version and `squire_engine::config()`, and the boot image is
     // as trusted as the kernel itself.
     let component = unsafe { Component::deserialize(engine, cwasm)? };
-    let mut store = Store::new(engine, ());
+    let mut store = Store::new(engine, limits(COMPILER_MEMORY));
+    store.limiter(|limits| limits);
     count_epochs(&mut store);
     let compiler = compiler::Compiler::instantiate(&mut store, &component, &Linker::new(engine))?;
     println!(
@@ -129,7 +162,7 @@ pub fn run_boot_image(image: BootImage<'_>, args: &[&str]) -> Result<()> {
         let compiled = match compiler.call_compile_component(&mut store, file.data)? {
             Ok(compiled) => compiled,
             Err(e) => {
-                println!("wasm: cannot compile {name}.wasm: {e}");
+                report(&format!("wasm: cannot compile {name}.wasm: "), &e);
                 continue;
             }
         };
@@ -146,8 +179,8 @@ pub fn run_boot_image(image: BootImage<'_>, args: &[&str]) -> Result<()> {
         let component = unsafe { Component::deserialize(engine, &compiled)? };
         match run_app(name, &component, &linker, args) {
             Ok(Ok(())) => println!("wasm: {name} finished"),
-            Ok(Err(message)) => println!("wasm: {name} failed: {message}"),
-            Err(e) => println!("wasm: {name} trapped: {e:?}"),
+            Ok(Err(message)) => report(&format!("wasm: {name} failed: "), &message),
+            Err(e) => report(&format!("wasm: {name} trapped: "), &format!("{e:?}")),
         }
     }
     Ok(())
@@ -162,7 +195,12 @@ fn run_app(
     linker: &Linker<Console>,
     args: &[&str],
 ) -> Result<Result<(), String>> {
-    let mut store = Store::new(engine(), Console { name: name.into() });
+    let console = Console {
+        name: name.into(),
+        limits: limits(APP_MEMORY),
+    };
+    let mut store = Store::new(engine(), console);
+    store.limiter(|console| &mut console.limits);
     count_epochs(&mut store);
     let app = console::App::instantiate(&mut store, component, linker)?;
     let argv: Vec<String> = core::iter::once(name)
@@ -176,10 +214,11 @@ fn run_app(
 /// to the serial console, labeled with the app's name.
 struct Console {
     name: String,
+    limits: StoreLimits,
 }
 
 impl console::squire::console::console::Host for Console {
     fn print(&mut self, line: String) {
-        println!("[{}] {line}", self.name);
+        println!("[{}] {}", self.name, Untrusted(&line));
     }
 }

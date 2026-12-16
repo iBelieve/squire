@@ -12,7 +12,7 @@ A small `no_std` Rust kernel for aarch64, targeting QEMU's `virt` machine. It wi
 6. Gives the largest free run of RAM to the heap (so `alloc` works).
 7. Configures the GICv2 and the ARM generic timer (virtual timer, 100 Hz). Each tick advances Wasmtime's epoch.
 8. Creates a Wasmtime engine (`no_std`, Pulley interpreter, component model) and loads the **compiler component** from the boot image. It is Wasmtime's own Cranelift compiler built as WebAssembly, precompiled to Pulley bytecode by `tools/mkimage`.
-9. For every app component (`apps/*.wasm`) in the boot image: has the compiler component compile it on the device, then instantiates it in the `squire:console/app` world (`../wit/console.wit`). The kernel implements the world's one import, `console.print`, which prints a line labeled with the app's name, and calls the app's `run` export with the words after `--` on the kernel command line as its arguments. An app that fails or traps is reported and the kernel carries on.
+9. For every app component (`apps/*.wasm`) in the boot image: has the compiler component compile it on the device, then instantiates it in the `squire:console/app` world (`../wit/console.wit`). The kernel implements the world's one import, `console.print`, which prints a line labeled with the app's name, and calls the app's `run` export with the words after `--` on the kernel command line as its arguments. Lines are shown with control characters escaped, so an app cannot pass its output off as another's. Each app gets its own store with a 64 MiB memory limit (the compiler 256 MiB), so a guest cannot run the kernel heap dry; an app that fails or traps is reported and the kernel carries on.
 10. Prints a line every second.
 
 Wasmtime needs very little from the kernel (`wasm.rs`): a heap, two thread-local pointers (`wasmtime_tls_get`/`set`) and no virtual memory. Linear memories are plain heap allocations, and Pulley bounds-checks every access, so there are no guard pages around them yet; those come with native code.
@@ -32,7 +32,7 @@ Wasmtime needs very little from the kernel (`wasm.rs`): a heap, two thread-local
 | `src/heap.rs` | Global allocator |
 | `src/gic.rs`, `src/timer.rs` | Interrupt controller and timer |
 | `src/psci.rs` | Power off through PSCI |
-| `src/lib.rs`, `src/bitmap.rs`, `src/cmdline.rs`, `src/paging.rs`, `src/bootimage.rs` | Hardware-independent code (frame bitmap, command line, translation tables, boot image tar reader), unit tested on the host |
+| `src/lib.rs`, `src/bitmap.rs`, `src/cmdline.rs`, `src/console.rs`, `src/paging.rs`, `src/bootimage.rs` | Hardware-independent code (frame bitmap, command line, showing untrusted text, translation tables, boot image tar reader), unit tested on the host |
 | `linker.ld` | Memory layout: the kernel is linked at `0x4020_0000`, sections page aligned |
 
 ## Running
