@@ -77,7 +77,7 @@ impl DeviceIo for Pl011 {
         // Output goes through the kernel's console, which waits for room in
         // the FIFO and keeps the kernel's lines whole.
         if offset == DR {
-            uart::send_for_driver(value as u8);
+            uart::send_for_driver(terminal_safe(value as u8));
             return;
         }
         // SAFETY: as in `read32`, and `value` only has bits that
@@ -91,6 +91,19 @@ impl DeviceIo for Pl011 {
 
     fn mask_irq(&self) {
         gic::disable(UART_IRQ);
+    }
+}
+
+/// `byte`, if the driver may send it to the terminal: printable ASCII and
+/// what a line editor needs (CR, LF, backspace, tab). Anything else,
+/// escape sequences above all, which could move the cursor over the
+/// kernel's lines or change the terminal, becomes `?`. The driver can
+/// still write whole lines of its own; labelling every line with who wrote
+/// it is the trusted console's job, later.
+fn terminal_safe(byte: u8) -> u8 {
+    match byte {
+        b' '..=b'~' | b'\r' | b'\n' | 0x08 | b'\t' => byte,
+        _ => b'?',
     }
 }
 

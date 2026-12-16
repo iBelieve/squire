@@ -84,6 +84,9 @@ pub struct Callee<U: 'static> {
     /// What it exports, by interface: functions and resources by name.
     /// The same for every instance of the component.
     exports: Vec<(String, Vec<(String, Export)>)>,
+    /// Its resource types as its component's types name them (in its
+    /// functions' types), each with its number.
+    resource_types: Vec<(ResourceType, usize)>,
 }
 
 /// A function or resource that a callee exports.
@@ -149,6 +152,7 @@ impl<U: Send + 'static> Callee<U> {
         let mut exports = Vec::new();
         let mut resources = Vec::new();
         let mut resource_exports = Vec::new();
+        let mut resource_types = Vec::new();
         for (interface, item) in component.component_type().exports(&engine) {
             let ComponentItem::ComponentInstance(ty) = item.ty else {
                 continue;
@@ -163,7 +167,7 @@ impl<U: Send + 'static> Callee<U> {
                 };
                 match item.ty {
                     ComponentItem::ComponentFunc(ty) => items.push((name.into(), Export::Func(index, ty))),
-                    ComponentItem::Resource(_) => {
+                    ComponentItem::Resource(component_ty) => {
                         let Some(ty) = instance.get_resource(&mut store, index) else {
                             continue;
                         };
@@ -177,6 +181,7 @@ impl<U: Send + 'static> Callee<U> {
                                 resources.len() - 1
                             }
                         };
+                        resource_types.push((component_ty, number));
                         items.push((name.into(), Export::Resource(number)));
                     }
                     _ => {}
@@ -198,6 +203,7 @@ impl<U: Send + 'static> Callee<U> {
                 resource_exports,
             })),
             exports,
+            resource_types,
         })
     }
 
@@ -507,6 +513,22 @@ impl<U: Send + 'static> Links<U> {
         let Some((_, exports)) = callee.exports.iter().find(|(name, _)| name == interface) else {
             bail!("the provider does not export {interface}");
         };
+        // The caller's resource types in this interface, by the provider's
+        // number for the resource of the same name.
+        let mut caller_resources = Vec::new();
+        for (name, item) in import.exports(&engine) {
+            if let ComponentItem::Resource(ty) = item.ty
+                && let Some((_, Export::Resource(number))) = exports.iter().find(|(n, _)| n == name)
+            {
+                caller_resources.push((ty, *number));
+            }
+        }
+        let resource_types = &callee.resource_types;
+        let same_resource = |a: &ResourceType, b: &ResourceType| {
+            let a = caller_resources.iter().find(|(ty, _)| ty == a).map(|&(_, n)| n);
+            let b = resource_types.iter().find(|(ty, _)| ty == b).map(|&(_, n)| n);
+            a.is_some() && a == b
+        };
         let mut linker = linker.instance(interface)?;
         for (name, item) in import.exports(&engine) {
             // Named types (records, enums and so on) need no definition.
@@ -550,7 +572,7 @@ impl<U: Send + 'static> Links<U> {
                     let Export::Func(index, ref func_ty) = *export else {
                         bail!("{name} in {interface} is not a function in the provider");
                     };
-                    if !same_func_type(&ty, func_ty) {
+                    if !same_func_type(&ty, func_ty, &same_resource) {
                         bail!("{name} in {interface} has a different type in the provider");
                     }
                     let error = ErrorResult::of(&ty);
@@ -605,31 +627,52 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
     // not have taken resources out of its handles yet (they would leak).
     let callee = get(store.data_mut()).providers[provider_id.0].callee.clone();
     let mut live = callee.lock().await;
-    let Some(running) = &live.running else {
-        return fail(error, results, live.stopped.clone());
-    };
 
-    // Swap the stand-ins for the provider's resources, and call it.
+    // Check every handle before taking any, so that a call that fails
+    // here leaves them as they were.
     let provider = &mut get(store.data_mut()).providers[provider_id.0];
-    let mut resources = Vec::with_capacity(stand_ins.len());
-    for stand_in in stand_ins {
+    let mut swaps = Vec::with_capacity(stand_ins.len());
+    let mut stale = false;
+    for stand_in in &stand_ins {
         let Some(&(number, _)) = provider.types.iter().find(|&&(_, n)| n == stand_in.ty()) else {
             bail!("a handle from another link");
         };
-        let resource = match stand_in.owned() {
-            // Ownership moves to the provider.
-            true => provider.handles.take(stand_in.rep()),
-            false => provider.handles.get(stand_in.rep()),
+        let Some((resource, generation)) = provider.handles.get(stand_in.rep()) else {
+            bail!("an unknown handle");
         };
-        match resource {
-            Some((_, generation)) if generation != live.generation => {
-                let message = format!("the resource was in {} before it trapped", live.name);
-                return fail(error, results, message);
+        match &live.running {
+            Some(running) if generation == live.generation => {
+                if resource.ty() != running.resources[number] {
+                    bail!("an unknown handle");
+                }
             }
-            Some((resource, _)) if resource.ty() == running.resources[number] => resources.push(resource),
-            _ => bail!("an unknown handle"),
+            _ => stale = true,
+        }
+        swaps.push((stand_in.rep(), stand_in.owned(), resource, generation));
+    }
+    // Owned handles move to the provider, whatever happens next.
+    for &(rep, owned, ..) in &swaps {
+        if owned {
+            provider.handles.take(rep);
         }
     }
+    if stale {
+        // Those that are still in the provider go now, as the caller gave
+        // them up.
+        for (_, owned, resource, generation) in swaps {
+            if owned {
+                drop_resource(&mut live, resource, generation).await;
+            }
+        }
+        let message = match live.running {
+            Some(_) => format!("the resource was in {} before it trapped", live.name),
+            None => live.stopped.clone(),
+        };
+        return fail(error, results, message);
+    }
+    let resources: Vec<ResourceAny> = swaps.into_iter().map(|(_, _, resource, _)| resource).collect();
+
+    // Swap the stand-ins for the provider's resources, and call it.
     let mut resources = resources.into_iter();
     for_each_resource(&mut params, &mut |resource| {
         *resource = resources.next().expect("one resource per handle");
@@ -669,38 +712,50 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
 }
 
 /// Whether the caller's function type `a` is the provider's `b`: the same
-/// shape of parameters and results, and resources owned or borrowed in the
-/// same places. Which resource each handle is gets checked per value.
-fn same_func_type(a: &ComponentFunc, b: &ComponentFunc) -> bool {
+/// shape of parameters and results, and the same resources, owned or
+/// borrowed in the same places. `same_resource` says whether a resource in
+/// the caller's type is one in the provider's. (A handle is checked again
+/// per value, against the resource it stands in for.)
+fn same_func_type(a: &ComponentFunc, b: &ComponentFunc, same_resource: &Same<'_>) -> bool {
     a.params().len() == b.params().len()
         && a.results().len() == b.results().len()
         && a.params()
             .zip(b.params())
-            .all(|((_, a), (_, b))| same_type(&a, &b))
-        && a.results().zip(b.results()).all(|(a, b)| same_type(&a, &b))
+            .all(|((_, a), (_, b))| same_type(&a, &b, same_resource))
+        && a.results()
+            .zip(b.results())
+            .all(|(a, b)| same_type(&a, &b, same_resource))
 }
 
-/// Whether `a` and `b` have the same structure (see [`same_func_type`]).
-fn same_type(a: &Type, b: &Type) -> bool {
+/// Whether a resource type of the caller's is one of the provider's.
+type Same<'a> = dyn Fn(&ResourceType, &ResourceType) -> bool + 'a;
+
+/// Whether `a` and `b` are the same type (see [`same_func_type`]).
+fn same_type(a: &Type, b: &Type, same_resource: &Same<'_>) -> bool {
     let same = |a: Option<Type>, b: Option<Type>| match (a, b) {
-        (Some(a), Some(b)) => same_type(&a, &b),
+        (Some(a), Some(b)) => same_type(&a, &b, same_resource),
         (None, None) => true,
         _ => false,
     };
     match (a, b) {
-        (Type::List(a), Type::List(b)) => same_type(&a.ty(), &b.ty()),
+        (Type::List(a), Type::List(b)) => same_type(&a.ty(), &b.ty(), same_resource),
         (Type::FixedLengthList(a), Type::FixedLengthList(b)) => {
-            a.len() == b.len() && same_type(&a.ty(), &b.ty())
+            a.len() == b.len() && same_type(&a.ty(), &b.ty(), same_resource)
         }
-        (Type::Map(a), Type::Map(b)) => same_type(&a.key(), &b.key()) && same_type(&a.value(), &b.value()),
+        (Type::Map(a), Type::Map(b)) => {
+            same_type(&a.key(), &b.key(), same_resource) && same_type(&a.value(), &b.value(), same_resource)
+        }
         (Type::Record(a), Type::Record(b)) => {
             a.fields().len() == b.fields().len()
                 && a.fields()
                     .zip(b.fields())
-                    .all(|(a, b)| a.name == b.name && same_type(&a.ty, &b.ty))
+                    .all(|(a, b)| a.name == b.name && same_type(&a.ty, &b.ty, same_resource))
         }
         (Type::Tuple(a), Type::Tuple(b)) => {
-            a.types().len() == b.types().len() && a.types().zip(b.types()).all(|(a, b)| same_type(&a, &b))
+            a.types().len() == b.types().len()
+                && a.types()
+                    .zip(b.types())
+                    .all(|(a, b)| same_type(&a, &b, same_resource))
         }
         (Type::Variant(a), Type::Variant(b)) => {
             a.cases().len() == b.cases().len()
@@ -710,9 +765,9 @@ fn same_type(a: &Type, b: &Type) -> bool {
         }
         (Type::Enum(a), Type::Enum(b)) => a.names().eq(b.names()),
         (Type::Flags(a), Type::Flags(b)) => a.names().eq(b.names()),
-        (Type::Option(a), Type::Option(b)) => same_type(&a.ty(), &b.ty()),
+        (Type::Option(a), Type::Option(b)) => same_type(&a.ty(), &b.ty(), same_resource),
         (Type::Result(a), Type::Result(b)) => same(a.ok(), b.ok()) && same(a.err(), b.err()),
-        (Type::Own(_), Type::Own(_)) | (Type::Borrow(_), Type::Borrow(_)) => true,
+        (Type::Own(a), Type::Own(b)) | (Type::Borrow(a), Type::Borrow(b)) => same_resource(a, b),
         // Futures, streams and error contexts are refused when called.
         (Type::Future(_), Type::Future(_)) | (Type::Stream(_), Type::Stream(_)) => true,
         (Type::ErrorContext, Type::ErrorContext) => true,

@@ -19,6 +19,7 @@ const API: &str = "test:link/api";
 const PROVIDER: &str = r#"
 (component
   (type $counter (resource (rep i32)))
+  (type $other (resource (rep i32)))
   (core func $new (canon resource.new $counter))
   (core func $rep (canon resource.rep $counter))
   (core func $drop (canon resource.drop $counter))
@@ -56,6 +57,12 @@ const PROVIDER: &str = r#"
       (i32.const 16))
     (func (export "try-boom") (result i32) unreachable)
     (func (export "maybe-boom") (result i32) unreachable)
+    (func (export "try-take2") (param i32 i32) (result i32)
+      (call $drop (local.get 0))
+      (call $drop (local.get 1))
+      (i32.store8 (i32.const 16) (i32.const 0))
+      (i32.store (i32.const 20) (i32.const 2))
+      (i32.const 16))
   )
   (core instance $i (instantiate $m
     (with "" (instance
@@ -76,6 +83,8 @@ const PROVIDER: &str = r#"
   (func $try-boom (result (result u32 (error string)))
     (canon lift (core func $i "try-boom") (memory $mem) (realloc $realloc)))
   (func $maybe-boom (result (result)) (canon lift (core func $i "maybe-boom")))
+  (func $try-take2 (param "a" (own $counter)) (param "b" (own $counter)) (result (result u32 (error string)))
+    (canon lift (core func $i "try-take2") (memory $mem) (realloc $realloc)))
   (type $color (enum "red" "green"))
   (func $pick (result $color) (canon lift (core func $i "pick")))
   (func $peek (param "c" (borrow $counter)) (result u32) (canon lift (core func $i "get")))
@@ -83,6 +92,8 @@ const PROVIDER: &str = r#"
   ;; re-exported by a small component, as wit-component does it.
   (component $api
     (import "counter" (type $c (sub resource)))
+    (import "other" (type $o (sub resource)))
+    (export "other" (type $o))
     (import "add" (func $add (param "a" u32) (param "b" u32) (result u32)))
     (import "echo" (func $echo (param "s" string) (result string)))
     (import "[constructor]counter" (func $ctor (param "start" u32) (result (own $c))))
@@ -92,6 +103,8 @@ const PROVIDER: &str = r#"
     (import "try-add" (func $try-add (param "a" u32) (param "b" u32) (result (result u32 (error string)))))
     (import "try-boom" (func $try-boom (result (result u32 (error string)))))
     (import "maybe-boom" (func $maybe-boom (result (result))))
+    (import "try-take2" (func $try-take2 (param "a" (own $c)) (param "b" (own $c))
+      (result (result u32 (error string)))))
     (type $color (enum "red" "green"))
     (import "color" (type $k (eq $color)))
     (import "pick" (func $pick (result $k)))
@@ -106,9 +119,12 @@ const PROVIDER: &str = r#"
     (export "boom" (func $boom))
     (export "try-add" (func $try-add))
     (export "try-boom" (func $try-boom))
-    (export "maybe-boom" (func $maybe-boom)))
+    (export "maybe-boom" (func $maybe-boom))
+    (export "try-take2" (func $try-take2)
+      (func (param "a" (own $e)) (param "b" (own $e)) (result (result u32 (error string))))))
   (instance $api (instantiate $api
     (with "counter" (type $counter))
+    (with "other" (type $other))
     (with "add" (func $add))
     (with "echo" (func $echo))
     (with "[constructor]counter" (func $ctor))
@@ -118,6 +134,7 @@ const PROVIDER: &str = r#"
     (with "try-add" (func $try-add))
     (with "try-boom" (func $try-boom))
     (with "maybe-boom" (func $maybe-boom))
+    (with "try-take2" (func $try-take2))
     (with "color" (type $color))
     (with "pick" (func $pick))))
   ;; A second interface that uses the first one's counter.
@@ -160,6 +177,8 @@ const CALLER_IMPORTS: &str = r#"
     (export "try-add" (func (param "a" u32) (param "b" u32) (result (result u32 (error string)))))
     (export "try-boom" (func (result (result u32 (error string)))))
     (export "maybe-boom" (func (result (result))))
+    (export "try-take2" (func (param "a" (own $counter)) (param "b" (own $counter))
+      (result (result u32 (error string)))))
     (type $color (enum "red" "green"))
     (export "color" (type $k (eq $color)))
     (export "pick" (func (result $k)))
@@ -185,6 +204,7 @@ const CALLER_MODULE: &str = r#"
   (alias export $api "try-add" (func $try-add))
   (alias export $api "try-boom" (func $try-boom))
   (alias export $api "maybe-boom" (func $maybe-boom))
+  (alias export $api "try-take2" (func $try-take2))
   (import "test:link/more" (instance $more
     (export "counter" (type (eq $counter)))
     (export "peek" (func (param "c" (borrow $counter)) (result u32)))))
@@ -200,6 +220,7 @@ const CALLER_MODULE: &str = r#"
   (core func $try-add (canon lower (func $try-add) (memory (core memory $libc "mem")) (realloc (core func $libc "realloc"))))
   (core func $try-boom (canon lower (func $try-boom) (memory (core memory $libc "mem")) (realloc (core func $libc "realloc"))))
   (core func $maybe-boom (canon lower (func $maybe-boom)))
+  (core func $try-take2 (canon lower (func $try-take2) (memory (core memory $libc "mem")) (realloc (core func $libc "realloc"))))
   (core func $drop (canon resource.drop $counter))
   (core module $m
     (import "libc" "mem" (memory 1))
@@ -215,6 +236,7 @@ const CALLER_MODULE: &str = r#"
     (import "api" "try-add" (func $try-add (param i32 i32 i32)))
     (import "api" "try-boom" (func $try-boom (param i32)))
     (import "api" "maybe-boom" (func $maybe-boom (result i32)))
+    (import "api" "try-take2" (func $try-take2 (param i32 i32 i32)))
     (global $kept (mut i32) (i32.const 0))
     (data (i32.const 100) "hello, link")
     (func (export "add") (result i32) (call $add (i32.const 2) (i32.const 40)))
@@ -277,7 +299,12 @@ const CALLER_MODULE: &str = r#"
     ;; Make a counter, and keep it for `get-kept` and `drop-kept`.
     (func (export "keep") (global.set $kept (call $ctor (i32.const 5))))
     (func (export "get-kept") (result i32) (call $get (global.get $kept)))
-    (func (export "drop-kept") (call $drop (global.get $kept))))
+    (func (export "drop-kept") (call $drop (global.get $kept)))
+    ;; Give the kept counter and a new one to `try-take2`: 1 for an error
+    ;; result (its message is then `last-error`), 0 if not.
+    (func (export "take-both") (result i32)
+      (call $try-take2 (global.get $kept) (call $ctor (i32.const 9)) (i32.const 300))
+      (i32.load8_u (i32.const 300))))
   (core instance $i (instantiate $m
     (with "libc" (instance $libc))
     (with "api" (instance
@@ -292,7 +319,8 @@ const CALLER_MODULE: &str = r#"
       (export "peek" (func $peek))
       (export "try-add" (func $try-add))
       (export "try-boom" (func $try-boom))
-      (export "maybe-boom" (func $maybe-boom))))))
+      (export "maybe-boom" (func $maybe-boom))
+      (export "try-take2" (func $try-take2))))))
 "#;
 
 const CALLER_EXPORTS: &str = r#"
@@ -312,6 +340,7 @@ const CALLER_EXPORTS: &str = r#"
   (func (export "keep") (canon lift (core func $i "keep")))
   (func (export "get-kept") (result u32) (canon lift (core func $i "get-kept")))
   (func (export "drop-kept") (canon lift (core func $i "drop-kept")))
+  (func (export "take-both") (result u32) (canon lift (core func $i "take-both")))
 "#;
 
 struct Caller {
@@ -665,6 +694,35 @@ fn resources_are_gone_with_the_instance_that_trapped() -> Result<()> {
 }
 
 #[test]
+fn a_call_with_a_resource_from_before_a_trap_fails_whole() -> Result<()> {
+    run(|scheduler| async move {
+        let (mut store, instance, id, _) = restarting(&scheduler, &full_caller()).await?;
+        // Both counters go to the provider when it is running as before.
+        call::<(), ()>(&mut store, &instance, "keep", ()).await?;
+        assert_eq!(
+            call::<(), (u32,)>(&mut store, &instance, "take-both", ()).await?,
+            (0,)
+        );
+        assert_eq!(store.data().links.handles(id), 0);
+        // After a trap, the kept counter is from before it: the call fails,
+        // and the new counter, which the caller gave up, goes too.
+        call::<(), ()>(&mut store, &instance, "keep", ()).await?;
+        assert_eq!(
+            call::<(), (u32,)>(&mut store, &instance, "try-boom", ()).await?,
+            (1,)
+        );
+        assert_eq!(
+            call::<(), (u32,)>(&mut store, &instance, "take-both", ()).await?,
+            (1,)
+        );
+        let (message,) = call::<(), (String,)>(&mut store, &instance, "last-error", ()).await?;
+        assert_eq!(message, "the resource was in provider before it trapped");
+        assert_eq!(store.data().links.handles(id), 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn dropping_a_resource_from_an_instance_that_trapped_does_nothing() -> Result<()> {
     run(|scheduler| async move {
         let (mut store, instance, id, _) = restarting(&scheduler, &full_caller()).await?;
@@ -747,6 +805,21 @@ fn borrowing_what_the_provider_owns_fails_to_link() {
         (core func $take (canon lower (func $take)))"#;
     let err = link_error(caller(imports, module, ""));
     assert!(err.contains("different type"), "{err}");
+}
+
+#[test]
+fn a_different_resource_fails_to_link() {
+    // The caller would hand `take` an `other`, where the provider takes a
+    // counter.
+    let imports = r#"(export "other" (type $other (sub resource)))
+        (export "take" (func (param "c" (own $other)) (result u32)))"#;
+    let module = r#"(alias export $api "take" (func $take))
+        (core func $take (canon lower (func $take)))"#;
+    let err = link_error(caller(imports, module, ""));
+    assert!(
+        err.contains("take in test:link/api has a different type"),
+        "{err}"
+    );
 }
 
 #[test]
