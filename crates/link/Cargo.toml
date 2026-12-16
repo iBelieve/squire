@@ -7,10 +7,12 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-wasmtime = { workspace = true, features = ["runtime", "component-model"] }
+squire-sched.workspace = true
+wasmtime = { workspace = true, features = ["runtime", "component-model-async"] }
 
 [dev-dependencies]
 squire-engine.workspace = true
+squire-sched.workspace = true
 wasmtime = { workspace = true, features = ["cranelift", "pulley", "std", "wat"] }
 
 [lints.rust]

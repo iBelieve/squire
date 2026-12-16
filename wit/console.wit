@@ -16,5 +16,10 @@ world app {
   /// Run the program. `args` are its arguments, the first being the name it
   /// was started under, as in Unix's argv. An error is a message for the
   /// console.
-  export run: func(args: list<string>) -> result<_, string>;
+  ///
+  /// An async function, like `run` in WASI 0.3's `wasi:cli`: a program may
+  /// wait inside it, and run tasks of its own at once (as `apps/beat`
+  /// does). A program that does neither can still implement it as a plain
+  /// function (wit-bindgen's `sync` option).
+  export run: async func(args: list<string>) -> result<_, string>;
 }

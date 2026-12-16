@@ -23,8 +23,11 @@
 //! does nothing if `boot.img` was built from the same arguments (kept in
 //! `boot.img.inputs`) and is newer than all of the files and this tool.
 //! `run` does on the host what the kernel does at boot, with the same code
-//! (`squire-runtime`): compile init with Pulley and start it with
-//! `arg...`. It is handy for debugging.
+//! (`squire-runtime`, on the `squire-sched` scheduler): compile init with
+//! Pulley and start it with `arg...`. A thread advances the epoch 100 times
+//! a second, as the kernel's timer does. It runs until every task is done,
+//! which is never if init spawned something that loops forever (Ctrl-C
+//! then). It is handy for debugging.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -32,7 +35,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use wasmtime::Engine;
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
@@ -173,13 +176,51 @@ fn run(image: &Path, args: &[PathBuf]) -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let options = squire_runtime::Options { args: &args };
     let engine = Engine::new(&squire_engine::config())?;
+    let ticker = engine.weak();
+    std::thread::spawn(move || {
+        while let Some(engine) = ticker.upgrade() {
+            engine.increment_epoch();
+            drop(engine);
+            std::thread::sleep(TICK);
+        }
+    });
+    let mut scheduler = squire_sched::Scheduler::new(&Host);
     // SAFETY: the image came from `build` with this same Wasmtime and
     // configuration (deserializing checks both).
-    unsafe { squire_runtime::run_boot_image(&engine, &Host, &files, &options) }
+    let boot = unsafe { squire_runtime::boot(&engine, &Host, scheduler.handle(), &files, &options)? };
+    let failed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let result = failed.clone();
+    scheduler.handle().spawn(async move {
+        if let Err(e) = boot.await {
+            *result.lock().unwrap() = Some(e);
+        }
+    });
+    scheduler.run();
+    match failed.lock().unwrap().take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
-/// The terminal and the host's clock, for the runtime.
+/// How often the epoch advances, like the kernel's timer.
+const TICK: Duration = Duration::from_millis(10);
+
+/// The terminal and the host's clock, for the runtime and the scheduler.
 struct Host;
+
+impl squire_sched::Clock for Host {
+    fn now_ns(&self) -> u64 {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+
+    fn idle(&self, until: Option<u64>) {
+        let wait = until.map_or(TICK, |until| {
+            Duration::from_nanos(until.saturating_sub(self.now_ns())).min(TICK)
+        });
+        std::thread::sleep(wait);
+    }
+}
 
 impl squire_runtime::Platform for Host {
     fn log(&self, line: fmt::Arguments<'_>) {
@@ -196,11 +237,6 @@ impl squire_runtime::Platform for Host {
         for line in lines {
             println!("    {}", escape(line));
         }
-    }
-
-    fn now_ns(&self) -> u64 {
-        static START: OnceLock<Instant> = OnceLock::new();
-        START.get_or_init(Instant::now).elapsed().as_nanos() as u64
     }
 }
 

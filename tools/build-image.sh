@@ -31,6 +31,8 @@ components=(
     hello=apps/hello.wasm
     ping=apps/ping.wasm
     pong=services/pong.wasm
+    spinner=apps/spinner.wasm
+    beat=apps/beat.wasm
 )
 
 wasm_crates=(-p squire-compiler)

@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 squire-engine.workspace = true
 squire-runtime.workspace = true
+squire-sched.workspace = true
 tar = { version = "0.4.47", default-features = false }
-wasmtime = { workspace = true, features = ["cranelift", "runtime", "component-model", "pulley", "std"] }
+wasmtime = { workspace = true, features = ["cranelift", "runtime", "component-model-async", "pulley", "std"] }
 wit-component.workspace = true

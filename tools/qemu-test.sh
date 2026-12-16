@@ -5,16 +5,20 @@
 # hello greets the argument the graph gives it through its console link;
 # ping calls a shared pong instance over kernel links, then a copy of itself
 # composed with pong on the device (fused links), timing its calls both
-# ways. Then system/tests/no-console.graph, the same hello without its
-# console link: init cannot start it, so it cannot log. Then the timer
-# ticks. The kernel powers off by itself after a few seconds of ticking
+# ways; two spinners loop forever in tasks of their own, never waiting, and
+# beat waits on the timer twice at once inside one component, while init
+# waits for it. Then system/tests/no-console.graph, the same hello without
+# its console link: init cannot start it, so it cannot log. Then, with init
+# done, the kernel counts seconds while the spinners keep running: both must
+# keep making progress, which only the timer preempting them allows
+# (milestone 6). The kernel powers off by itself after a few seconds
 # (`test-exit-after`), and on panic.
 #
 #   tools/qemu-test.sh [--debug]
 #
 # Environment:
-#   SQUIRE_TEST_SECONDS  seconds of ticking to wait for, at least 1 (default: 3)
-#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 120)
+#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 3)
+#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file)
 set -euo pipefail
 
@@ -24,7 +28,9 @@ if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
 seconds="${SQUIRE_TEST_SECONDS:-3}"
-timeout_s="${SQUIRE_TEST_TIMEOUT:-120}"
+# Compiling seven components on the device takes 3 minutes here and up to
+# 5 on a slow CI runner.
+timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-qemu.XXXXXX)}"
 
 fail() {
@@ -32,7 +38,7 @@ fail() {
     exit 1
 }
 
-[[ "$seconds" =~ ^[1-9][0-9]*$ ]] || fail "SQUIRE_TEST_SECONDS must be a whole number of at least 1"
+[[ "$seconds" =~ ^([2-9]|[1-9][0-9]+)$ ]] || fail "SQUIRE_TEST_SECONDS must be a whole number of at least 2"
 [[ "$timeout_s" =~ ^[1-9][0-9]*$ ]] || fail "SQUIRE_TEST_TIMEOUT must be a whole number of at least 1"
 
 # Build from kernel/ so its .cargo/config.toml (target, runner) applies.
@@ -128,16 +134,29 @@ expected=(
     "[ping-fused] pong's counter: 40 + 2 = 42"
     "[ping-fused] calls to pong, in ns per call"
     "[init] ping-fused finished"
+    "wasm: compiled spinner ("
+    "wasm: compiled beat ("
+    "[init] started spinner-1: console <- kernel, clock <- kernel"
+    "[init] started spinner-2: console <- kernel, clock <- kernel"
+    "[init] spawned spinner-1"
+    "[init] spawned spinner-2"
+    "[init] started beat: console <- kernel, timer <- kernel"
+    # Two loops at once inside beat: ticks every 300 ms, tocks every 500 ms.
+    "[beat] tick 1"
+    "[beat] tock 1"
+    "[beat] tick 2"
+    "[beat] tick 3"
+    "[beat] tock 2"
+    "[beat] tick 4"
+    "[beat] 4 ticks and 2 tocks, at the same time"
+    "[init] beat finished"
     "[init] following $test_graph"
     "[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0"
     "[init] line 7: the instance hello did not start"
     "wasm: init failed: 2 steps failed"
-    "tick 1s"
+    "tick 1s ("
 )
-if ((seconds > 1)); then
-    expected+=("tick ${seconds}s")
-fi
-expected+=("test run complete")
+expected+=("tick ${seconds}s (" "test run complete")
 line=0
 for pattern in "${expected[@]}"; do
     found=$(tr -d '\r' <"$log" | tail -n "+$((line + 1))" | grep -n -m1 -F -- "$pattern" | cut -d: -f1 || true)
@@ -159,6 +178,20 @@ done
     fail "hello greeted without a console link"
 [[ $(grep -cF "wasm: compiled hello (" <<<"$serial") -eq 1 ]] ||
     fail "hello was compiled more than once"
+# The milestone 6 check: with init done, both spinners kept counting, each
+# printing a line about once a second, though neither ever waits. Their
+# counts only go up.
+after_init=$(sed -n '/^wasm: init failed: 2 steps failed$/,$p' <<<"$serial")
+for spinner in spinner-1 spinner-2; do
+    rounds=$(sed -n "s/^\[$spinner\] [0-9]* s: \([0-9]*\) rounds\$/\1/p" <<<"$after_init")
+    lines=$(grep -c . <<<"$rounds" || true)
+    ((lines >= seconds - 1)) ||
+        fail "$spinner made progress $lines times in the ${seconds}s after init, expected at least $((seconds - 1))"
+    sort -n -c <<<"$rounds" 2>/dev/null || fail "$spinner's count went down"
+done
+# And the kernel counted preemptions while it ran.
+grep -qE "^tick ${seconds}s \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
+    fail "expected preemptions in the last tick line"
 # Nothing failed but what the test graph makes fail.
 failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" || true)
 expected_failures="[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0
@@ -167,4 +200,4 @@ wasm: init failed: 2 steps failed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
 
-echo "PASS: kernel booted; init compiled and ran hello, linked ping to pong both ways and timed the calls, could not start hello without its console link; ticked for ${seconds}s and powered off"
+echo "PASS: kernel booted; init compiled and ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"

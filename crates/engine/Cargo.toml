@@ -7,4 +7,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-wasmtime.workspace = true
+# Concurrency support (the component model's async ABI) changes how code is
+# compiled, so the compilers and the kernel must all have it.
+wasmtime = { workspace = true, features = ["component-model-async"] }

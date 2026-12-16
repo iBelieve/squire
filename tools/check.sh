@@ -30,18 +30,19 @@ step "rustdoc (kernel)"
 (cd kernel && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items)
 
 step "clippy (WebAssembly: compiler component and apps)"
-cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p init -p hello -p ping -p pong -- -D warnings
+cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p init -p hello -p ping -p pong -p spinner -p beat -- -D warnings
 
 step "clippy (host tools, $host)"
-cargo clippy --all-targets -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p init -p hello -p ping -p pong -- -D warnings
+cargo clippy --all-targets -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p init -p hello -p ping -p pong -p spinner -p beat -- -D warnings
 
 step "unit tests ($host)"
 (cd kernel && cargo test --lib --target "$host")
-cargo test -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p init -p hello -p ping -p pong
+cargo test -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p init -p hello -p ping -p pong -p spinner -p beat
 
 if cargo +nightly miri --version >/dev/null 2>&1; then
-    step "kernel unit tests under Miri"
+    step "kernel and scheduler unit tests under Miri"
     (cd kernel && cargo +nightly miri test --lib --target "$host")
+    cargo +nightly miri test -p squire-sched
 else
     step "skipping Miri (rustup +nightly component add miri)"
 fi

@@ -1,8 +1,9 @@
 //! Runs a Squire boot image on Wasmtime.
 //!
 //! The kernel and `squire-mkimage run` (the same thing on a host, for
-//! debugging) both call [`run_boot_image`]; only printing and the clock
-//! differ, and those come from a [`Platform`].
+//! debugging) both call [`boot`] and run the task it returns on their
+//! scheduler (`squire-sched`); only printing, the clock and idling differ,
+//! and those come from a [`Platform`].
 //!
 //! The boot image holds:
 //!
@@ -19,6 +20,13 @@
 //! with each import linked to the kernel or to another instance (see
 //! [`squire_link`]), and runs them (milestone 5). Nothing else is started
 //! by the runtime, so what init links is all that any component can do.
+//!
+//! All of it runs as tasks on the kernel's scheduler (milestone 6). Every
+//! call into WebAssembly is async: a guest gives the CPU back when it waits
+//! (for a timer, or for a busy component it calls) and when the timer
+//! interrupt advances the engine's epoch, so guests that never wait share
+//! the CPU too. Init can spawn an instance's `run` as a task of its own,
+//! which keeps running after init is done.
 
 #![no_std]
 
@@ -27,26 +35,34 @@ extern crate alloc;
 mod init;
 
 use alloc::format;
-use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use core::future::Future;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use squire_link::Links;
-use wasmtime::component::{Component, HasSelf, Linker};
+use squire_sched::Handle;
+use wasmtime::component::{Accessor, Component, HasSelf, Linker};
 use wasmtime::{
     Engine, ResourceLimiter, Result, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, bail,
 };
 
 /// Bindings for the compiler component (`wit/compiler.wit`).
 mod compiler {
-    wasmtime::component::bindgen!({ path: "../../wit/compiler.wit" });
+    wasmtime::component::bindgen!({
+        path: "../../wit/compiler.wit",
+        exports: { default: async },
+    });
 }
 
 /// Bindings for apps (`wit/console.wit`).
 mod console {
-    wasmtime::component::bindgen!({ path: "../../wit/console.wit", world: "app" });
+    wasmtime::component::bindgen!({
+        path: "../../wit/console.wit",
+        world: "app",
+        exports: { default: async },
+    });
 }
 
 /// Bindings for the kernel's own capabilities, which init can link
@@ -55,12 +71,14 @@ mod capabilities {
     wasmtime::component::bindgen!({
         path: ["../../wit/console.wit", "../../wit/clock.wit", "../../wit/init.wit"],
         world: "squire:init/capabilities",
+        imports: { "squire:clock/timer.wait-for": trappable },
         with: { "squire:console/console": crate::console::squire::console::console },
     });
 }
 
-/// What the runtime needs from wherever it runs.
-pub trait Platform: Sync {
+/// What the runtime needs from wherever it runs: a console, and a clock to
+/// schedule by.
+pub trait Platform: squire_sched::Clock {
     /// Print a line of the runtime's own.
     fn log(&self, line: fmt::Arguments<'_>);
 
@@ -72,9 +90,6 @@ pub trait Platform: Sync {
     /// message, a trap with its backtrace) and span lines: the platform has
     /// to show each line safely, the ones after the first indented.
     fn report(&self, prefix: &str, text: &str);
-
-    /// A clock, in nanoseconds from any starting point.
-    fn now_ns(&self) -> u64;
 }
 
 macro_rules! log {
@@ -101,6 +116,9 @@ const CONSOLE: &str = "squire:console/console@0.1.0";
 /// The clock interface, which the kernel provides.
 const CLOCK: &str = "squire:clock/clock@0.1.0";
 
+/// The timer interface, which the kernel provides.
+const TIMER: &str = "squire:clock/timer@0.1.0";
+
 /// Where init is in the boot image.
 pub const INIT: &str = "system/init.wasm";
 
@@ -116,19 +134,20 @@ pub const INSTANCES_MEMORY: usize = 256 << 20;
 /// The compiler's memory limit. It is trusted code, but its input is not.
 pub const COMPILER_MEMORY: usize = 256 << 20;
 
-/// Epoch deadlines reached by guests, counted for the log. A guest that
-/// reaches its deadline is where a scheduler will preempt it later
-/// (milestone 6); for now it just carries on.
-static YIELDS: AtomicU64 = AtomicU64::new(0);
+/// Times a guest was preempted: the timer advanced the epoch while it ran,
+/// and it yielded to the scheduler.
+static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// Epoch deadlines reached by guests so far.
-pub fn yields() -> u64 {
-    YIELDS.load(Ordering::Relaxed)
+/// Times guests were preempted so far.
+pub fn preemptions() -> u64 {
+    PREEMPTIONS.load(Ordering::Relaxed)
 }
 
-/// Compile init from the boot image `files` and run it, with `options.args`
-/// after its name. Init failing or trapping is reported; only a broken boot
-/// image, or a compiler or init that will not start, is an error.
+/// Load the boot image `files`, for a task that compiles init and runs it
+/// with `options.args` after its name, on `scheduler`. Init failing or
+/// trapping is reported, and the instances it spawned keep running; only a
+/// broken boot image, or a compiler or init that will not start, is an
+/// error.
 ///
 /// # Safety
 ///
@@ -136,19 +155,19 @@ pub fn yields() -> u64 {
 /// which Wasmtime cannot fully check: it must have been made by
 /// `tools/mkimage` with this Wasmtime version and `squire_engine::config()`.
 /// The boot image is as trusted as the kernel.
-pub unsafe fn run_boot_image(
+pub unsafe fn boot(
     engine: &Engine,
     platform: &'static dyn Platform,
+    scheduler: Handle,
     files: &[File<'_>],
     options: &Options<'_>,
-) -> Result<()> {
+) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
     let start = platform.now_ns();
     let Some(cwasm) = files.iter().find(|f| f.name == "compiler.cwasm") else {
         bail!("the boot image has no compiler.cwasm");
     };
     // SAFETY: the caller vouches for the boot image (see above).
     let compiler_component = unsafe { Component::deserialize(engine, cwasm.data)? };
-    let compiler = Compiler::start(engine, platform, compiler_component)?;
     log!(
         platform,
         "wasm: loaded the compiler component ({} KiB of Pulley bytecode) in {} ms",
@@ -157,12 +176,17 @@ pub unsafe fn run_boot_image(
     );
 
     // Init can read every other file, so keep them (they are small).
-    let files: Vec<(String, Rc<[u8]>)> = files
+    let files: Vec<(String, Arc<[u8]>)> = files
         .iter()
         .filter(|f| f.name != "compiler.cwasm")
-        .map(|f| (f.name.to_string(), Rc::from(f.data)))
+        .map(|f| (f.name.to_string(), Arc::from(f.data)))
         .collect();
-    init::run(engine, platform, compiler, files, options.args)
+    let args: Vec<String> = options.args.iter().map(ToString::to_string).collect();
+    let engine = engine.clone();
+    Ok(async move {
+        let compiler = Compiler::start(&engine, platform, compiler_component).await?;
+        init::run(&engine, platform, scheduler, compiler, files, &args).await
+    })
 }
 
 /// The compiler component, in a store of its own.
@@ -176,11 +200,12 @@ struct Compiler {
 
 impl Compiler {
     /// Instantiate the compiler component.
-    fn start(engine: &Engine, platform: &'static dyn Platform, component: Component) -> Result<Self> {
+    async fn start(engine: &Engine, platform: &'static dyn Platform, component: Component) -> Result<Self> {
         let mut store = Store::new(engine, limits(COMPILER_MEMORY));
         store.limiter(|limits| limits);
-        count_epochs(&mut store);
-        let instance = compiler::Compiler::instantiate(&mut store, &component, &Linker::new(engine))?;
+        preempt_on_tick(&mut store);
+        let instance =
+            compiler::Compiler::instantiate_async(&mut store, &component, &Linker::new(engine)).await?;
         Ok(Compiler {
             engine: engine.clone(),
             platform,
@@ -193,20 +218,20 @@ impl Compiler {
     /// Compile `wasm` (a component called `name`) on the device. An error is
     /// a message for whoever asked: the compiler's own error message, or its
     /// trap (say, running out of memory on a big input).
-    fn compile(&mut self, name: &str, wasm: &[u8]) -> Result<Result<Component, String>> {
+    async fn compile(&mut self, name: &str, wasm: &[u8]) -> Result<Result<Component, String>> {
         let start = self.platform.now_ns();
-        let yields_before = yields();
-        let result = self.instance.call_compile_component(&mut self.store, wasm);
-        let compiled = match self.result(&format!("compile {name}"), result)? {
+        let preempted_before = preemptions();
+        let result = self.instance.call_compile_component(&mut self.store, wasm).await;
+        let compiled = match self.result(&format!("compile {name}"), result).await? {
             Ok(compiled) => compiled,
             Err(e) => return Ok(Err(e)),
         };
         log!(
             self.platform,
-            "wasm: compiled {name} ({} bytes) on the device in {} ms ({} epoch ticks)",
+            "wasm: compiled {name} ({} bytes) on the device in {} ms ({} preemptions)",
             wasm.len(),
             (self.platform.now_ns() - start) / 1_000_000,
-            yields() - yields_before,
+            preemptions() - preempted_before,
         );
         // SAFETY: deserializing trusts the bytes to be Wasmtime output for
         // this engine. They come from the compiler component, which uses
@@ -217,15 +242,20 @@ impl Compiler {
     }
 
     /// Compose `socket` with `plugs` (see `wit/compiler.wit`).
-    fn compose(&mut self, name: &str, socket: &[u8], plugs: &[Vec<u8>]) -> Result<Result<Vec<u8>, String>> {
-        let result = self.instance.call_compose(&mut self.store, socket, plugs);
-        self.result(&format!("compose {name}"), result)
+    async fn compose(
+        &mut self,
+        name: &str,
+        socket: &[u8],
+        plugs: &[Vec<u8>],
+    ) -> Result<Result<Vec<u8>, String>> {
+        let result = self.instance.call_compose(&mut self.store, socket, plugs).await;
+        self.result(&format!("compose {name}"), result).await
     }
 
     /// What the compiler gave back for `what` ("compile x"). After a trap
     /// the compiler instance cannot be used again, so it is replaced; only
     /// failing to start it again is an error.
-    fn result(
+    async fn result(
         &mut self,
         what: &str,
         result: Result<Result<Vec<u8>, String>>,
@@ -237,7 +267,7 @@ impl Compiler {
                     &format!("wasm: the compiler trapped trying to {what}: "),
                     &format!("{trap:?}"),
                 );
-                *self = Compiler::start(&self.engine, self.platform, self.component.clone())?;
+                *self = Compiler::start(&self.engine, self.platform, self.component.clone()).await?;
                 Ok(Err(format!("the compiler trapped: {}", trap.root_cause())))
             }
         }
@@ -250,21 +280,32 @@ struct Guest {
     limits: Limits,
     links: Links<Guest>,
     platform: &'static dyn Platform,
+    scheduler: Handle,
+    /// Its `wait-for` calls in progress (see [`MAX_TIMERS`]).
+    timers: Arc<AtomicUsize>,
 }
 
+/// The most `wait-for` calls one instance can have in progress at once.
+pub const MAX_TIMERS: usize = 256;
+
 impl Guest {
-    /// A store for the guest `name`, with its limits, taking memory from
-    /// `budget`.
-    fn store(engine: &Engine, platform: &'static dyn Platform, name: &str, budget: &Budget) -> Store<Guest> {
-        let guest = Guest {
+    /// The data for the guest `name`, taking memory from `budget`.
+    fn new(platform: &'static dyn Platform, scheduler: &Handle, name: &str, budget: &Budget) -> Guest {
+        Guest {
             name: name.into(),
             limits: Limits::new(budget),
-            links: Links::new(),
+            links: Links::new(scheduler.clone(), Default::default()),
             platform,
-        };
+            scheduler: scheduler.clone(),
+            timers: Arc::default(),
+        }
+    }
+
+    /// A store for `guest`, with its limits, preempted by the timer.
+    fn store(engine: &Engine, guest: Guest) -> Store<Guest> {
         let mut store = Store::new(engine, guest);
         store.limiter(|guest| &mut guest.limits);
-        count_epochs(&mut store);
+        preempt_on_tick(&mut store);
         store
     }
 }
@@ -281,22 +322,52 @@ impl capabilities::squire::clock::clock::Host for Guest {
     }
 }
 
+impl capabilities::squire::clock::timer::Host for Guest {}
+
+impl<T> capabilities::squire::clock::timer::HostWithStore<T> for HasSelf<Guest> {
+    /// A trap past [`MAX_TIMERS`] waits at once: each is a timer in the
+    /// kernel's heap, outside the guest's memory limit.
+    async fn wait_for(accessor: &Accessor<T, Self>, ns: u64) -> Result<()> {
+        let (sleep, timers) = accessor.with(|mut access| {
+            let guest = access.get();
+            (guest.scheduler.sleep(ns), guest.timers.clone())
+        });
+        // Counted until done, or until the guest cancels the call.
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let counted = Counted(timers);
+        if counted.0.fetch_add(1, Ordering::AcqRel) >= MAX_TIMERS {
+            bail!("too many timers at once (at most {MAX_TIMERS})");
+        }
+        sleep.await;
+        drop(counted);
+        Ok(())
+    }
+}
+
 /// Link `interface` to the kernel's own implementation of it in `linker`.
 /// An error if the kernel does not provide it.
 fn link_to_kernel(linker: &mut Linker<Guest>, interface: &str) -> Result<()> {
     match interface {
         CONSOLE => console::squire::console::console::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         CLOCK => capabilities::squire::clock::clock::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
+        TIMER => capabilities::squire::clock::timer::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         _ => bail!("the kernel does not provide {interface}"),
     }
 }
 
-/// Let a store's guests run indefinitely, counting each epoch they cross.
-fn count_epochs<T: 'static>(store: &mut Store<T>) {
+/// Have a store's guests yield to the scheduler whenever the timer advances
+/// the epoch, so that they get one tick's worth of CPU at a time, and count
+/// each time.
+fn preempt_on_tick<T: 'static>(store: &mut Store<T>) {
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|_| {
-        YIELDS.fetch_add(1, Ordering::Relaxed);
-        Ok(UpdateDeadline::Continue(1))
+        PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
+        Ok(UpdateDeadline::Yield(1))
     });
 }
 

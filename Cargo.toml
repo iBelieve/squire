@@ -5,9 +5,12 @@ members = [
     "crates/engine",
     "crates/link",
     "crates/runtime",
+    "crates/sched",
     "components/compiler",
     "apps/hello",
     "apps/ping",
+    "apps/spinner",
+    "apps/beat",
     "components/pong",
     "system/init",
     "tools/mkimage",
@@ -30,6 +33,7 @@ wit-component = "0.264.0"
 squire-engine = { path = "crates/engine" }
 squire-link = { path = "crates/link" }
 squire-runtime = { path = "crates/runtime" }
+squire-sched = { path = "crates/sched" }
 
 [profile.dev]
 panic = "abort"

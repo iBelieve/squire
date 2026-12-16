@@ -16,9 +16,9 @@
 //!
 //! A step that fails is reported and the others still run (an instance that
 //! did not start fails the steps that use it). A graph that does not parse
-//! runs no steps at all. The instances a graph started stop once its last
-//! step has run: for now nothing runs after boot (milestone 6 brings tasks
-//! that keep running).
+//! runs no steps at all. Once a graph's last step has run, init lets go of
+//! its instances: those that were spawned keep running in tasks of their own
+//! (milestone 6), and the rest stop.
 
 mod graph;
 
@@ -26,6 +26,9 @@ wit_bindgen::generate!({
     path: ["../../wit/console.wit", "../../wit/clock.wit", "../../wit/init.wit"],
     world: "squire:init/init",
     generate_all,
+    // `run` is async in WIT; init waits only through the kernel interface,
+    // whose functions are not async, so `run` is a plain function.
+    sync: ["export:run"],
 });
 
 use graph::{Graph, Provider, Source, StepKind};
@@ -131,6 +134,7 @@ fn follow(graph: &Graph<'_>, components: &mut Components) -> usize {
                     instances.push((name, instance));
                 }),
             StepKind::Run { instance, args } => run(instance, args, &instances),
+            StepKind::Spawn { instance, args } => spawn(instance, args, &instances),
         };
         if let Err(message) = result {
             print(&format!("line {}: {message}", step.line));
@@ -183,16 +187,33 @@ fn start(
     Instance::start(name, component, &resolved).map_err(|e| format!("cannot start {name}: {e}"))
 }
 
-/// Run the instance `name` with `args` after its name.
+/// Run the instance `name` with `args` after its name, and wait for it.
 fn run(name: &str, args: &[&str], instances: &[(&str, Instance)]) -> Result<(), String> {
     let instance = find(instances, name, "instance")?;
-    let argv: Vec<String> = core::iter::once(name)
-        .chain(args.iter().copied())
-        .map(ToString::to_string)
-        .collect();
-    instance.run(&argv).map_err(|e| format!("{name} failed: {e}"))?;
+    instance
+        .run(&argv(name, args))
+        .map_err(|e| format!("{name} failed: {e}"))?;
     print(&format!("{name} finished"));
     Ok(())
+}
+
+/// Run the instance `name` with `args` after its name in a task of its
+/// own, without waiting for it.
+fn spawn(name: &str, args: &[&str], instances: &[(&str, Instance)]) -> Result<(), String> {
+    let instance = find(instances, name, "instance")?;
+    instance
+        .spawn(&argv(name, args))
+        .map_err(|e| format!("cannot spawn {name}: {e}"))?;
+    print(&format!("spawned {name}"));
+    Ok(())
+}
+
+/// An instance's arguments: its name, then `args`.
+fn argv(name: &str, args: &[&str]) -> Vec<String> {
+    core::iter::once(name)
+        .chain(args.iter().copied())
+        .map(ToString::to_string)
+        .collect()
 }
 
 /// The component or instance called `name`. Missing only if the step that
