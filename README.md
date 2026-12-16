@@ -10,9 +10,25 @@ A small, exploratory operating system: a tiny Rust kernel hosting WebAssembly co
 
 ## Status
 
-Early planning. First target: boot a Rust kernel on aarch64 in QEMU's `virt` machine.
+Milestone 1: a Rust kernel boots on aarch64 in QEMU's `virt` machine, prints to the serial console, has a heap and a frame allocator, and takes timer interrupts. Next: embed Wasmtime and run a first `.wasm` module.
 
 This is a hobby project, built for fun and curiosity.
+
+## Getting started
+
+You need [rustup](https://rustup.rs) and QEMU (`qemu-system-aarch64`: `brew install qemu` or `apt install qemu-system-arm`).
+
+```sh
+cd kernel
+cargo run --release       # boot in QEMU; quit with Ctrl-A X
+```
+
+```sh
+tools/check.sh            # everything CI runs: fmt, clippy, unit tests, Miri, cargo-deny, ShellCheck, QEMU boot test
+tools/qemu-test.sh        # just the QEMU end-to-end boot test
+```
+
+See [kernel/README.md](kernel/README.md) for more.
 
 ## Repository layout (planned)
 
