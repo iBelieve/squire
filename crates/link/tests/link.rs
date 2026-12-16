@@ -2,7 +2,7 @@
 //! model's text format: a provider exporting `test:link/api` and a caller
 //! importing it.
 
-use squire_link::{Callee, Links, MAX_HANDLES, ProviderId};
+use squire_link::{Callee, Cleanups, Links, MAX_HANDLES, ProviderId};
 use squire_sched::{Clock, Handle, Scheduler};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -321,8 +321,19 @@ async fn link_to(
     callee: Arc<Callee<()>>,
     caller: &str,
 ) -> Result<(Store<Caller>, wasmtime::component::Instance, ProviderId)> {
+    link_counting(scheduler, engine, callee, caller, &Cleanups::default()).await
+}
+
+/// Like [`link_to`], counting the caller's cleanup in `cleanups`.
+async fn link_counting(
+    scheduler: &Handle,
+    engine: &Engine,
+    callee: Arc<Callee<()>>,
+    caller: &str,
+    cleanups: &Cleanups,
+) -> Result<(Store<Caller>, wasmtime::component::Instance, ProviderId)> {
     let engine = engine.clone();
-    let mut links = Links::new(scheduler.clone());
+    let mut links = Links::new(scheduler.clone(), cleanups.clone());
     let id = links.add(callee);
 
     let caller = Component::new(&engine, caller)?;
@@ -530,7 +541,9 @@ fn callers_share_a_callee() -> Result<()> {
     run(|scheduler| async move {
         let engine = engine();
         let callee = provider(&engine).await?;
-        let (mut a, a_instance, a_id) = link_to(&scheduler, &engine, callee.clone(), &full_caller()).await?;
+        let cleanups = Cleanups::default();
+        let (mut a, a_instance, a_id) =
+            link_counting(&scheduler, &engine, callee.clone(), &full_caller(), &cleanups).await?;
         let (mut b, b_instance, b_id) = link_to(&scheduler, &engine, callee.clone(), &full_caller()).await?;
         assert_eq!(Arc::strong_count(&callee), 3);
         call::<(u32,), ()>(&mut a, &a_instance, "hoard", (3,)).await?;
@@ -541,12 +554,14 @@ fn callers_share_a_callee() -> Result<()> {
         // A caller that goes lets go of the callee, once a task has dropped
         // the resources it held.
         drop(a);
+        assert_eq!(cleanups.pending(), 1);
         for _ in 0..100 {
-            if Arc::strong_count(&callee) == 2 {
+            if cleanups.pending() == 0 {
                 break;
             }
             squire_sched::yield_now().await;
         }
+        assert_eq!(cleanups.pending(), 0);
         assert_eq!(Arc::strong_count(&callee), 2);
         assert_eq!(call::<(), (u32,)>(&mut b, &b_instance, "add", ()).await?, (42,));
         Ok(())
@@ -558,7 +573,7 @@ fn the_same_callee_gets_the_same_id() -> Result<()> {
     run(|scheduler| async move {
         let engine = engine();
         let callee = provider(&engine).await?;
-        let mut links = Links::<()>::new(scheduler);
+        let mut links = Links::<()>::new(scheduler, Cleanups::default());
         let a = links.add(callee.clone());
         assert_eq!(links.add(callee), a);
         assert_ne!(links.add(provider(&engine).await?), a);

@@ -239,10 +239,55 @@ fn a_waiter_that_gives_up_passes_the_lock_on() {
 }
 
 #[test]
+fn a_waiter_that_never_comes_for_the_lock_loses_it() {
+    let (mut scheduler, _) = scheduler!();
+    let mutex = Arc::new(Mutex::new(Vec::new()));
+    let guard = mutex.try_lock().unwrap();
+    // A waiter that is polled once and then left pending, never dropped
+    // (like a host call parked in a store nobody drives any more).
+    let mut parked = Box::pin(mutex.lock());
+    assert!(poll_once(parked.as_mut()).is_pending());
+    let waiter = mutex.clone();
+    scheduler.handle().spawn(async move {
+        waiter.lock().await.push("got it");
+    });
+    // The task queues up behind `parked`. Unlocking hands the lock to
+    // `parked`, which never takes it, so it goes to the task.
+    scheduler.step();
+    drop(guard);
+    scheduler.run();
+    assert_eq!(*mutex.try_lock().unwrap(), ["got it"]);
+    // If `parked` is polled after all, it waits its turn again.
+    let guard = mutex.try_lock().unwrap();
+    assert!(poll_once(parked.as_mut()).is_pending());
+    drop(guard);
+    assert!(poll_once(parked.as_mut()).is_ready());
+}
+
+#[test]
+fn locking_an_arc_gives_an_owned_guard() {
+    let (mut scheduler, _) = scheduler!();
+    let mutex = Arc::new(Mutex::new(0));
+    let guard = mutex.try_lock_owned().unwrap();
+    for _ in 0..2 {
+        let mutex = mutex.clone();
+        scheduler.handle().spawn(async move {
+            let mut guard = mutex.lock_owned().await;
+            *guard += 1;
+        });
+    }
+    scheduler.step();
+    drop(guard);
+    scheduler.run();
+    assert_eq!(*mutex.try_lock().unwrap(), 2);
+}
+
+#[test]
 fn handles_are_send_and_sync() {
     fn check<T: Send + Sync>() {}
     check::<Handle>();
     check::<Mutex<Vec<u8>>>();
+    check::<super::OwnedMutexGuard<Vec<u8>>>();
     check::<super::Sleep>();
 }
 

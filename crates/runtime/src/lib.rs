@@ -71,6 +71,7 @@ mod capabilities {
     wasmtime::component::bindgen!({
         path: ["../../wit/console.wit", "../../wit/clock.wit", "../../wit/init.wit"],
         world: "squire:init/capabilities",
+        imports: { "squire:clock/timer.wait-for": trappable },
         with: { "squire:console/console": crate::console::squire::console::console },
     });
 }
@@ -280,7 +281,12 @@ struct Guest {
     links: Links<Guest>,
     platform: &'static dyn Platform,
     scheduler: Handle,
+    /// Its `wait-for` calls in progress (see [`MAX_TIMERS`]).
+    timers: Arc<AtomicUsize>,
 }
+
+/// The most `wait-for` calls one instance can have in progress at once.
+pub const MAX_TIMERS: usize = 256;
 
 impl Guest {
     /// The data for the guest `name`, taking memory from `budget`.
@@ -288,9 +294,10 @@ impl Guest {
         Guest {
             name: name.into(),
             limits: Limits::new(budget),
-            links: Links::new(scheduler.clone()),
+            links: Links::new(scheduler.clone(), Default::default()),
             platform,
             scheduler: scheduler.clone(),
+            timers: Arc::default(),
         }
     }
 
@@ -318,8 +325,27 @@ impl capabilities::squire::clock::clock::Host for Guest {
 impl capabilities::squire::clock::timer::Host for Guest {}
 
 impl<T> capabilities::squire::clock::timer::HostWithStore<T> for HasSelf<Guest> {
-    async fn wait_for(accessor: &Accessor<T, Self>, ns: u64) {
-        accessor.with(|mut access| access.get().scheduler.sleep(ns)).await;
+    /// A trap past [`MAX_TIMERS`] waits at once: each is a timer in the
+    /// kernel's heap, outside the guest's memory limit.
+    async fn wait_for(accessor: &Accessor<T, Self>, ns: u64) -> Result<()> {
+        let (sleep, timers) = accessor.with(|mut access| {
+            let guest = access.get();
+            (guest.scheduler.sleep(ns), guest.timers.clone())
+        });
+        // Counted until done, or until the guest cancels the call.
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let counted = Counted(timers);
+        if counted.0.fetch_add(1, Ordering::AcqRel) >= MAX_TIMERS {
+            bail!("too many timers at once (at most {MAX_TIMERS})");
+        }
+        sleep.await;
+        drop(counted);
+        Ok(())
     }
 }
 

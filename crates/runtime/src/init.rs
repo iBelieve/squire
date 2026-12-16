@@ -15,14 +15,16 @@
 //!
 //! Init is a task on the kernel's scheduler, and so is each instance it
 //! spawns (milestone 6): `spawn` runs an instance's `run` export in a task
-//! of its own, which outlives init's handle to the instance.
+//! of its own, which outlives init's handle to the instance. The kernel
+//! keeps count of every instance that is alive, spawned or not, so names
+//! stay unique and the number of instances bounded.
 
 use crate::{Budget, Compiler, Guest, INIT, INSTANCES_MEMORY, Platform, console, link_to_kernel};
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use squire_link::{Callee, Links};
+use squire_link::{Callee, Cleanups, Links};
 use squire_sched::{Handle, OwnedMutexGuard};
 use wasmtime::component::{Component, HasSelf, Linker, Resource};
 use wasmtime::{Engine, Result, Store, bail, format_err};
@@ -43,10 +45,16 @@ mod bindings {
 
 use bindings::squire::init::kernel::{self, Link, Provider};
 
-/// The most instances init may hold handles to at once. Their memory is
-/// bounded by `INSTANCES_MEMORY`, which they share; this bounds the rest
-/// (stores, links, the kernel's tables).
+/// The most instances alive at once, whether init holds handles to them or
+/// they run in tasks of their own. Their memory is bounded by
+/// `INSTANCES_MEMORY`, which they share; this bounds the rest (stores,
+/// fiber stacks, links, the kernel's tables).
 pub const MAX_INSTANCES: usize = 32;
+
+/// How long starting an instance waits for callers that are gone to drop
+/// the resources they held in their callees (see [`Cleanups`]), so that
+/// their callees' memory is back in the budget.
+const CLEANUP_WAIT_NS: u64 = 100_000_000;
 
 /// The longest name an instance can have.
 pub const MAX_NAME: usize = 64;
@@ -63,8 +71,14 @@ pub struct Loaded {
     component: Component,
 }
 
-/// A running instance that init holds a handle to, and its name.
-pub struct Running(Arc<Callee<Guest>>, String);
+/// A running instance that init holds a handle to.
+pub struct Running {
+    callee: Arc<Callee<Guest>>,
+    name: String,
+    /// Whether its `run` is in a task of its own, which holds its store
+    /// for as long as it runs.
+    spawned: bool,
+}
 
 /// Init's store data: its own console, and what the kernel interface works
 /// with.
@@ -79,6 +93,9 @@ struct Init {
     scheduler: Handle,
     components: Table<Loaded>,
     instances: Table<Running>,
+    /// Every instance started, by name, for as long as it is alive.
+    live: Vec<(String, Weak<Callee<Guest>>)>,
+    cleanups: Cleanups,
 }
 
 /// Compile init from `files` and run it with `args` after its name.
@@ -114,6 +131,8 @@ pub async fn run(
         scheduler,
         components: Table::new(MAX_COMPONENTS),
         instances: Table::new(MAX_INSTANCES),
+        live: Vec::new(),
+        cleanups: Cleanups::default(),
     };
     let mut store = Store::new(engine, init);
     store.limiter(|init| &mut init.guest.limits);
@@ -226,46 +245,81 @@ impl kernel::HostInstance for Init {
         links: Vec<Link>,
     ) -> Result<Result<Resource<Running>, String>> {
         let component = self.components.get(&component)?.component.clone();
-        if self.instances.is_full() {
+        // Let instances that are gone go first, with their memory.
+        let deadline = self.scheduler.now_ns().saturating_add(CLEANUP_WAIT_NS);
+        while self.cleanups.pending() > 0 && self.scheduler.now_ns() < deadline {
+            squire_sched::yield_now().await;
+        }
+        self.live.retain(|(_, callee)| callee.strong_count() > 0);
+        if self.instances.is_full() || self.live.len() >= MAX_INSTANCES {
             return Ok(Err(format!("too many instances (at most {MAX_INSTANCES})")));
         }
         // The console labels an instance's lines with its name, so it has
-        // to be plain and its own.
+        // to be plain and its own, while any instance with it is alive.
         if !valid_name(&name) {
             return Ok(Err(format!(
                 "an instance name is 1 to {MAX_NAME} letters, digits and - _ + ."
             )));
         }
-        if name == "init" || self.instances.values().any(|running| running.1 == name) {
+        if name == "init" || self.live.iter().any(|(live, _)| *live == name) {
             return Ok(Err(format!("the name {name} is taken")));
         }
         let mut providers = Vec::new();
         for link in links {
             let provider = match link.provider {
                 Provider::Kernel => None,
-                Provider::Instance(instance) => Some(self.instances.get(&instance)?.0.clone()),
+                Provider::Instance(instance) => {
+                    let provider = self.instances.get(&instance)?;
+                    // Its store is busy for as long as its `run` runs, so
+                    // calls to it would wait forever.
+                    if provider.spawned {
+                        return Ok(Err(format!(
+                            "{} runs in a task of its own, so nothing can link to it",
+                            provider.name
+                        )));
+                    }
+                    Some(provider.callee.clone())
+                }
             };
             providers.push((link.name, provider));
         }
         let guest = Guest::new(self.platform, &self.scheduler, &name, &self.budget);
-        match start(&self.engine, guest, &component, providers).await {
-            Ok(callee) => self.instances.insert(Running(callee, name)),
+        match start(&self.engine, guest, &component, providers, &self.cleanups).await {
+            Ok(callee) => {
+                self.live.push((name.clone(), Arc::downgrade(&callee)));
+                self.instances.insert(Running {
+                    callee,
+                    name,
+                    spawned: false,
+                })
+            }
             Err(e) => Ok(Err(e)),
         }
     }
 
     async fn run(&mut self, instance: Resource<Running>, args: Vec<String>) -> Result<Result<(), String>> {
-        Ok(match self.app(&instance)? {
+        Ok(match self.app(&instance).await? {
             Ok(app) => app.run(args).await,
             Err(e) => Err(e),
         })
     }
 
     async fn spawn(&mut self, instance: Resource<Running>, args: Vec<String>) -> Result<Result<(), String>> {
-        let app = match self.app(&instance)? {
+        let running = self.instances.get(&instance)?;
+        // A spawned `run` holds the store for as long as it runs, so calls
+        // from its callers would wait forever.
+        if Arc::strong_count(&running.callee) > 1 {
+            return Ok(Err(format!(
+                "{} has callers linked to it, so it cannot run in a task of its own",
+                running.name
+            )));
+        }
+        let callee = running.callee.clone();
+        let app = match self.app(&instance).await? {
             Ok(app) => app,
             Err(e) => return Ok(Err(e)),
         };
+        self.instances.get_mut(&instance)?.spawned = true;
         let platform = self.platform;
         self.scheduler.spawn(async move {
             let name = app.store.data().name.clone();
@@ -273,6 +327,8 @@ impl kernel::HostInstance for Init {
                 Ok(()) => crate::log!(platform, "wasm: {name} finished"),
                 Err(e) => platform.report(&format!("wasm: {name} failed: "), &e),
             }
+            // Alive (and counted) until its `run` is done.
+            drop(callee);
         });
         Ok(Ok(()))
     }
@@ -284,14 +340,16 @@ impl kernel::HostInstance for Init {
 }
 
 impl Init {
-    /// The instance `instance` as an app, ready to run. An error if the
-    /// instance is busy or not an app.
-    fn app(&self, instance: &Resource<Running>) -> Result<Result<App, String>> {
-        let callee = &self.instances.get(instance)?.0;
-        let mut store = match callee.try_store_owned() {
-            Ok(store) => store,
-            Err(e) => return Ok(Err(format!("{e}"))),
-        };
+    /// The instance `instance` as an app, ready to run, once it is done
+    /// with the calls it is serving. An error if it runs in a task of its
+    /// own or is not an app.
+    async fn app(&self, instance: &Resource<Running>) -> Result<Result<App, String>> {
+        let running = self.instances.get(instance)?;
+        if running.spawned {
+            return Ok(Err(format!("{} runs in a task of its own already", running.name)));
+        }
+        let mut store = running.callee.store_owned().await;
+        let callee = &running.callee;
         Ok(match console::App::new(&mut *store, &callee.instance()) {
             Ok(app) => Ok(App {
                 app,
@@ -341,6 +399,7 @@ async fn start(
     mut guest: Guest,
     component: &Component,
     links: Vec<(String, Option<Arc<Callee<Guest>>>)>,
+    cleanups: &Cleanups,
 ) -> Result<Arc<Callee<Guest>>, String> {
     let name = guest.name.clone();
     let imports: Vec<String> = component
@@ -361,7 +420,7 @@ async fn start(
     }
 
     let mut linker = Linker::new(engine);
-    let mut kernel_links = Links::new(guest.scheduler.clone());
+    let mut kernel_links = Links::new(guest.scheduler.clone(), cleanups.clone());
     for (interface, provider) in links {
         let linked = match provider {
             None => link_to_kernel(&mut linker, &interface),
@@ -434,14 +493,17 @@ impl<T: 'static> Table<T> {
         Ok(Ok(Resource::new_own(slot)))
     }
 
-    fn values(&self) -> impl Iterator<Item = &T> {
-        self.slots.iter().flatten()
-    }
-
     fn get(&self, handle: &Resource<T>) -> Result<&T> {
         self.slots
             .get(handle.rep() as usize)
             .and_then(Option::as_ref)
+            .ok_or_else(|| format_err!("an unknown handle"))
+    }
+
+    fn get_mut(&mut self, handle: &Resource<T>) -> Result<&mut T> {
+        self.slots
+            .get_mut(handle.rep() as usize)
+            .and_then(Option::as_mut)
             .ok_or_else(|| format_err!("an unknown handle"))
     }
 

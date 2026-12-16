@@ -12,6 +12,14 @@ use core::task::{Context, Poll, Waker};
 /// [`lock`](Mutex::lock) it while it is held queue up, and get it in that
 /// order: unlocking hands it straight to the first in line, so no task can
 /// take it out of turn.
+///
+/// A [`Lock`] future that is handed the lock has to take it within a
+/// scheduler pass of being woken. One that is left pending and never polled
+/// again (a future parked in a guest's store, say) would otherwise keep the
+/// mutex locked forever. So the next in line keeps an eye on it, polling
+/// again each pass until the lock is taken, and after two passes the lock
+/// goes to it instead. The future that let it go waits again at the back of
+/// the line if it is ever polled.
 pub struct Mutex<T> {
     state: spin::Mutex<State>,
     value: UnsafeCell<T>,
@@ -29,24 +37,57 @@ struct State {
     locked: bool,
     /// Waiting [`Lock`] futures, by ticket, first in line first.
     queue: VecDeque<(u64, Waker)>,
-    /// The ticket that was handed the lock and has not taken it yet.
-    granted: Option<u64>,
+    /// The ticket that was handed the lock and has not taken it yet, and
+    /// the scheduler pass it was handed over in.
+    granted: Option<(u64, u64)>,
     next_ticket: u64,
 }
 
 impl State {
-    /// Unlock, or hand the lock to the first in line. Returns whom to wake.
-    fn release(&mut self) -> Option<Waker> {
+    /// Unlock, or hand the lock to the first in line. Returns whom to wake:
+    /// the one handed the lock, and the next in line, who watches that it
+    /// takes it.
+    fn release(&mut self) -> Wakers {
         match self.queue.pop_front() {
             Some((ticket, waker)) => {
-                self.granted = Some(ticket);
-                Some(waker)
+                self.granted = Some((ticket, crate::pass()));
+                Wakers([Some(waker), self.queue.front().map(|(_, waker)| waker.clone())])
             }
             None => {
                 self.locked = false;
-                None
+                Wakers::default()
             }
         }
+    }
+
+    /// Take the lock back from a waiter that was handed it two passes ago
+    /// and has not taken it, and hand it on. Returns whom to wake.
+    fn expire(&mut self) -> Wakers {
+        match self.granted {
+            Some((_, pass)) if crate::pass().wrapping_sub(pass) >= 2 => {
+                self.granted = None;
+                self.release()
+            }
+            _ => Wakers::default(),
+        }
+    }
+
+    /// Join the back of the line.
+    fn enqueue(&mut self, waker: &Waker) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.queue.push_back((ticket, waker.clone()));
+        ticket
+    }
+}
+
+/// Wakers to wake once the state is unlocked.
+#[derive(Default)]
+struct Wakers([Option<Waker>; 2]);
+
+fn wake(wakers: Wakers) {
+    for waker in wakers.0.into_iter().flatten() {
+        waker.wake();
     }
 }
 
@@ -66,14 +107,27 @@ impl<T> Mutex<T> {
         }
     }
 
+    /// Wait for the lock of a mutex in an [`Arc`]: the guard keeps the
+    /// mutex alive, so it can move into a task of its own.
+    pub fn lock_owned(self: &Arc<Self>) -> impl Future<Output = OwnedMutexGuard<T>> + use<T> {
+        let mutex = self.clone();
+        async move {
+            core::mem::forget(mutex.lock().await);
+            OwnedMutexGuard { mutex }
+        }
+    }
+
     /// The lock, if nobody holds it or waits for it.
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         let mut state = self.state.lock();
-        if state.locked {
-            return None;
+        let next = state.expire();
+        let locked = state.locked;
+        if !locked {
+            state.locked = true;
         }
-        state.locked = true;
-        Some(MutexGuard { mutex: self })
+        drop(state);
+        wake(next);
+        (!locked).then(|| MutexGuard { mutex: self })
     }
 
     /// Like [`Mutex::try_lock`], for a mutex in an [`Arc`]: the guard keeps
@@ -112,32 +166,43 @@ impl<'a, T> Future for Lock<'a, T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<MutexGuard<'a, T>> {
         let mutex = self.mutex;
         let mut state = mutex.state.lock();
-        match self.ticket {
+        let next = state.expire();
+        if let (Some(ticket), Some((granted, _))) = (self.ticket, state.granted)
+            && ticket == granted
+        {
+            state.granted = None;
+            drop(state);
+            self.ticket = None;
+            wake(next);
+            return Poll::Ready(MutexGuard { mutex });
+        }
+        let poll = match self.ticket {
             None if !state.locked => {
                 state.locked = true;
                 Poll::Ready(MutexGuard { mutex })
             }
             None => {
-                let ticket = state.next_ticket;
-                state.next_ticket += 1;
-                state.queue.push_back((ticket, cx.waker().clone()));
-                drop(state);
-                self.ticket = Some(ticket);
+                self.ticket = Some(state.enqueue(cx.waker()));
                 Poll::Pending
             }
-            Some(ticket) if state.granted == Some(ticket) => {
-                state.granted = None;
-                drop(state);
-                self.ticket = None;
-                Poll::Ready(MutexGuard { mutex })
-            }
             Some(ticket) => {
-                if let Some((_, waker)) = state.queue.iter_mut().find(|(t, _)| *t == ticket) {
-                    waker.clone_from(cx.waker());
+                match state.queue.iter_mut().find(|(t, _)| *t == ticket) {
+                    Some((_, waker)) => waker.clone_from(cx.waker()),
+                    // It was handed the lock and let it go (see `Mutex`).
+                    None => self.ticket = Some(state.enqueue(cx.waker())),
                 }
                 Poll::Pending
             }
+        };
+        // The first in line watches a lock that was handed over and not
+        // yet taken (see `Mutex`).
+        if poll.is_pending() && state.granted.is_some() && state.queue.front().map(|(t, _)| *t) == self.ticket
+        {
+            cx.waker().wake_by_ref();
         }
+        drop(state);
+        wake(next);
+        poll
     }
 }
 
@@ -145,14 +210,12 @@ impl<T> Drop for Lock<'_, T> {
     fn drop(&mut self) {
         let Some(ticket) = self.ticket else { return };
         let mut state = self.mutex.state.lock();
-        if state.granted == Some(ticket) {
+        if state.granted.is_some_and(|(granted, _)| granted == ticket) {
             // It was handed the lock but never took it: pass it on.
             state.granted = None;
             let next = state.release();
             drop(state);
-            if let Some(waker) = next {
-                waker.wake();
-            }
+            wake(next);
         } else {
             state.queue.retain(|(t, _)| *t != ticket);
         }
@@ -190,9 +253,7 @@ impl<T> DerefMut for MutexGuard<'_, T> {
 impl<T> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
         let next = self.mutex.state.lock().release();
-        if let Some(waker) = next {
-            waker.wake();
-        }
+        wake(next);
     }
 }
 
@@ -201,6 +262,10 @@ impl<T> Drop for MutexGuard<'_, T> {
 pub struct OwnedMutexGuard<T> {
     mutex: Arc<Mutex<T>>,
 }
+
+// SAFETY: as for `MutexGuard`: sharing the guard shares `&T`. (Without this,
+// the guard would be `Sync` whenever `T: Send`, through its `Arc`.)
+unsafe impl<T: Sync> Sync for OwnedMutexGuard<T> {}
 
 impl<T> Deref for OwnedMutexGuard<T> {
     type Target = T;
@@ -223,8 +288,6 @@ impl<T> DerefMut for OwnedMutexGuard<T> {
 impl<T> Drop for OwnedMutexGuard<T> {
     fn drop(&mut self) {
         let next = self.mutex.state.lock().release();
-        if let Some(waker) = next {
-            waker.wake();
-        }
+        wake(next);
     }
 }

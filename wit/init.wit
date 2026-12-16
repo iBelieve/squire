@@ -50,20 +50,25 @@ interface kernel {
     /// Start an instance of `component` called `name` (the console labels
     /// its lines with it). `links` says who provides each of its imports.
     /// Every import needs exactly one link: a component can use nothing it
-    /// was not given.
+    /// was not given. A spawned instance cannot provide links (see
+    /// `spawn`), and a name stays taken while an instance with it is alive,
+    /// spawned ones included.
     start: static func(name: string, component: borrow<component>, links: list<link>) -> result<instance, string>;
 
     /// Call its `run` export (from the `squire:console/app` world) with
     /// `args`, and wait for it to return. Other tasks run meanwhile. A trap
     /// in it is an error too, and after one the instance cannot be called
-    /// again. An error if the instance is busy with another call.
+    /// again. Waits for calls the instance is serving to finish first. An
+    /// error if it runs in a task of its own (`spawn`).
     run: func(args: list<string>) -> result<_, string>;
 
     /// Like `run`, but in a task of its own, without waiting: the kernel's
     /// scheduler runs it alongside everything else, for as long as it runs
-    /// (forever, for a service loop). The kernel reports on the console
-    /// when it returns, fails or traps. The instance stays busy until then.
-    /// An error if it is busy already, or not an app.
+    /// (forever, for a loop that never ends). The kernel reports on the
+    /// console when it returns, fails or traps. The instance is busy until
+    /// then, so it cannot serve calls: nothing can be linked to it, and an
+    /// instance that has callers linked to it cannot be spawned. An error
+    /// then, if it is spawned already, or if it is not an app.
     spawn: func(args: list<string>) -> result<_, string>;
   }
 }

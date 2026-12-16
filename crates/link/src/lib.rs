@@ -51,6 +51,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use squire_sched::{Handle, MutexGuard, OwnedMutexGuard};
 use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
 use wasmtime::component::{
@@ -99,9 +101,9 @@ impl<U: Send + 'static> Callee<U> {
                 let Some(index) = instance.get_export_index(&mut store, Some(&export), name) else {
                     continue;
                 };
-                if let Some(func) = instance.get_func(&mut store, &index) {
+                if let Some(func) = instance.get_func(&mut store, index) {
                     items.push((name.into(), Export::Func(func, func.ty(&store))));
-                } else if let Some(ty) = instance.get_resource(&mut store, &index) {
+                } else if let Some(ty) = instance.get_resource(&mut store, index) {
                     items.push((name.into(), Export::Resource(ty)));
                 }
             }
@@ -125,18 +127,16 @@ impl<U: Send + 'static> Callee<U> {
         self.store.lock().await
     }
 
+    /// Like [`Callee::store`], with a guard that can move into a task of
+    /// its own.
+    pub fn store_owned(&self) -> impl Future<Output = OwnedMutexGuard<Store<U>>> + Send + use<U> {
+        self.store.lock_owned()
+    }
+
     /// The callee's store, or an error if it is busy with a call.
     pub fn try_store(&self) -> Result<MutexGuard<'_, Store<U>>> {
         self.store
             .try_lock()
-            .ok_or_else(|| format_err!("it is busy with another call"))
-    }
-
-    /// Like [`Callee::try_store`], with a guard that can move into a task
-    /// of its own.
-    pub fn try_store_owned(&self) -> Result<OwnedMutexGuard<Store<U>>> {
-        self.store
-            .try_lock_owned()
             .ok_or_else(|| format_err!("it is busy with another call"))
     }
 }
@@ -152,6 +152,36 @@ pub struct Links<U: Send + 'static> {
     next_type: u32,
     /// Where dropping the caller's leftover resources runs (see `Drop`).
     scheduler: Handle,
+    cleanups: Cleanups,
+}
+
+/// Counts the tasks that drop callers' leftover resources (see [`Links`])
+/// and have not finished. A callee stays alive, memory and all, until its
+/// task is done, so whoever hands out memory can wait for them.
+#[derive(Clone, Default)]
+pub struct Cleanups(Arc<AtomicUsize>);
+
+impl Cleanups {
+    /// How many are still running.
+    pub fn pending(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// One pending cleanup, counted until it is dropped.
+struct Cleanup(Cleanups);
+
+impl Cleanup {
+    fn new(cleanups: &Cleanups) -> Self {
+        cleanups.0.fetch_add(1, Ordering::AcqRel);
+        Cleanup(cleanups.clone())
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Names a callee added with [`Links::add`].
@@ -182,11 +212,15 @@ impl<U: Send + 'static> Drop for Links<U> {
                 continue;
             }
             let callee = provider.callee.clone();
+            let cleanup = Cleanup::new(&self.cleanups);
             self.scheduler.spawn(async move {
                 let mut store = callee.store().await;
                 for resource in resources {
                     let _ = resource.resource_drop_async(&mut *store).await;
                 }
+                drop(store);
+                drop(callee);
+                drop(cleanup);
             });
         }
     }
@@ -194,12 +228,13 @@ impl<U: Send + 'static> Drop for Links<U> {
 
 impl<U: Send + 'static> Links<U> {
     /// No links yet. Dropping resources left over when the caller goes runs
-    /// on `scheduler`.
-    pub fn new(scheduler: Handle) -> Self {
+    /// on `scheduler`, counted in `cleanups`.
+    pub fn new(scheduler: Handle, cleanups: Cleanups) -> Self {
         Links {
             providers: Vec::new(),
             next_type: 0,
             scheduler,
+            cleanups,
         }
     }
 
@@ -347,7 +382,12 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
         Ok(())
     })?;
 
-    // Swap them for the provider's resources, and call it.
+    // Wait for the provider first: a caller that goes while it waits must
+    // not have taken resources out of its handles yet (they would leak).
+    let callee = get(store.data_mut()).providers[provider_id.0].callee.clone();
+    let mut callee_store = callee.store().await;
+
+    // Swap the stand-ins for the provider's resources, and call it.
     let provider = &mut get(store.data_mut()).providers[provider_id.0];
     let mut resources = Vec::with_capacity(stand_ins.len());
     for stand_in in stand_ins {
@@ -370,9 +410,9 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
         Ok(())
     })?;
     let mut returned = vec![Val::Bool(false); results.len()];
-    let callee = provider.callee.clone();
-    func.call_async(&mut *callee.store().await, &params, &mut returned)
+    func.call_async(&mut *callee_store, &params, &mut returned)
         .await?;
+    drop(callee_store);
 
     // Keep the resources the provider returned, and hand the caller stand-ins.
     let provider = &mut get(store.data_mut()).providers[provider_id.0];

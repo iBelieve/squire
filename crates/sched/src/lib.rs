@@ -39,7 +39,7 @@ use alloc::task::Wake;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 /// Time, and waiting for it, from wherever the scheduler runs.
@@ -124,6 +124,7 @@ impl Scheduler {
         if self.tasks.iter().all(Option::is_none) {
             return false;
         }
+        PASSES.fetch_add(1, Ordering::Relaxed);
         let clock = self.shared.clock;
         self.shared.timers.fire(clock.now_ns());
         let mut polled = false;
@@ -190,6 +191,15 @@ impl Handle {
     pub fn sleep(&self, ns: u64) -> Sleep {
         self.sleep_until(self.now_ns().saturating_add(ns))
     }
+}
+
+/// Scheduler passes so far, in every scheduler (the kernel has one). The
+/// mutex uses it to notice a waiter that was handed the lock and never came
+/// for it.
+static PASSES: AtomicU64 = AtomicU64::new(0);
+
+fn pass() -> u64 {
+    PASSES.load(Ordering::Relaxed)
 }
 
 /// A future that is not ready the first time it is polled, but wakes its
