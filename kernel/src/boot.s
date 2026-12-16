@@ -2,7 +2,7 @@
 //
 // QEMU's `virt` machine jumps here with the MMU off. Depending on how QEMU is
 // configured, we start at EL2 (virtualization=on) or EL1. We drop to EL1 if
-// needed, enable FP/SIMD, set up the boot stack, clear .bss, install the
+// needed (EL3, as with secure=on, is not supported: we say so and stop), enable FP/SIMD, set up the boot stack, clear .bss, install the
 // exception vectors and call `kernel_main(dtb)`.
 
 .section .text.boot, "ax"
@@ -18,8 +18,10 @@ _start:
 
     mrs     x1, CurrentEL
     lsr     x1, x1, #2
+    cmp     x1, #1
+    b.eq    .Lin_el1
     cmp     x1, #2
-    b.ne    .Lin_el1
+    b.ne    .Lunsupported_el
 
     // At EL2: make EL1 AArch64, give it the timers and FP, then drop down.
     mov     x1, #(1 << 31)          // HCR_EL2.RW
@@ -65,3 +67,20 @@ _start:
 .Lpark:
     wfe
     b       .Lpark
+
+// Booted at EL3 (QEMU with secure=on). Dropping from EL3 would also mean
+// setting up the GIC's security groups and providing PSCI ourselves, so
+// instead print a message straight to the PL011 and stop.
+.Lunsupported_el:
+    ldr     x1, =0x09000000         // PL011 data register
+    adr     x2, .Lunsupported_msg
+1:  ldrb    w3, [x2], #1
+    cbz     w3, .Lpark
+2:  ldr     w4, [x1, #0x18]         // flag register
+    tbnz    w4, #5, 2b              // wait while the transmit FIFO is full
+    str     w3, [x1]
+    b       1b
+
+.Lunsupported_msg:
+    .asciz  "\r\nsquire: booted at EL3, which is not supported; boot at EL2 or EL1 (QEMU secure=off)\r\n"
+    .balign 4
