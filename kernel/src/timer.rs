@@ -1,7 +1,8 @@
 //! ARM generic timer, using the EL1 virtual timer.
 //!
-//! Each tick re-arms the comparator one interval later and bumps a counter.
-//! Later this is where Wasmtime's epoch gets incremented for preemption.
+//! Each tick re-arms the comparator one interval later, bumps a counter and
+//! advances Wasmtime's epoch, which is how running WebAssembly notices that
+//! time has passed (see `wasm.rs`).
 
 use crate::arch::{read_sysreg, write_sysreg};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +20,8 @@ pub fn counter_freq() -> u64 {
     read_sysreg!(cntfrq_el0)
 }
 
-fn counter() -> u64 {
+/// The virtual counter, ticking at [`counter_freq`] Hz.
+pub fn counter() -> u64 {
     read_sysreg!(cntvct_el0)
 }
 
@@ -45,4 +47,5 @@ pub fn handle_irq() {
     DEADLINE.store(deadline, Ordering::Relaxed);
     write_sysreg!(cntv_cval_el0, deadline);
     TICKS.fetch_add(1, Ordering::Relaxed);
+    crate::wasm::tick();
 }

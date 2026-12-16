@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# End-to-end test: build the kernel, boot it in QEMU and check the serial
-# output. The kernel powers off by itself after a few seconds of ticking
-# (`test-exit-after`), and on panic.
+# End-to-end test: build the kernel and the boot image, boot them in QEMU and
+# check the serial output: the compiler component compiles hello.wasm on the
+# device, hello prints through the kernel, then the timer ticks. The kernel
+# powers off by itself after a few seconds of ticking (`test-exit-after`),
+# and on panic.
 #
 #   tools/qemu-test.sh [--debug]
 #
 # Environment:
 #   SQUIRE_TEST_SECONDS  seconds of ticking to wait for, at least 1 (default: 3)
-#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 60)
+#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 120)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file)
 set -euo pipefail
 
@@ -17,7 +19,7 @@ if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
 seconds="${SQUIRE_TEST_SECONDS:-3}"
-timeout_s="${SQUIRE_TEST_TIMEOUT:-60}"
+timeout_s="${SQUIRE_TEST_TIMEOUT:-120}"
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-qemu.XXXXXX)}"
 
 fail() {
@@ -40,6 +42,7 @@ target_dir=$(cd "$root/kernel" && cargo metadata --format-version 1 --no-deps |
 [[ -n "$target_dir" ]] || fail "could not find cargo's target directory"
 kernel="$target_dir/aarch64-unknown-none/$profile/squire-kernel"
 [[ -f "$kernel" ]] || fail "no kernel at $kernel after building"
+boot_image=$("$root/tools/build-image.sh")
 
 # Run a command, killing it after $1 seconds. Returns 124 on timeout, like
 # GNU timeout (which stock macOS lacks).
@@ -71,7 +74,7 @@ run_with_timeout() {
 echo "booting $kernel in QEMU (log: $log)"
 qemu_stderr="$(mktemp -t squire-qemu-stderr.XXXXXX)"
 status=0
-SQUIRE_CMDLINE="test-exit-after=$seconds" SQUIRE_SERIAL="$log" \
+SQUIRE_CMDLINE="test-exit-after=$seconds" SQUIRE_SERIAL="$log" SQUIRE_IMAGE="$boot_image" \
     run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" </dev/null >"$qemu_stderr" 2>&1 || status=$?
 tr -d '\r' <"$log" 2>/dev/null | sed 's/^/  | /'
 if [[ -s "$qemu_stderr" ]]; then
@@ -89,7 +92,18 @@ if grep -q "kernel panic" "$log"; then
 fi
 
 # Lines that must appear, in this order.
-expected=("hello from squire" "heap: ok" "timer: 100 Hz" "tick 1s")
+expected=(
+    "hello from squire"
+    "mmu: on"
+    "heap: ok"
+    "timer: 100 Hz"
+    "wasm: loaded the compiler component"
+    "wasm: compiled hello.wasm"
+    "[hello] hello from WebAssembly!"
+    "[hello] fib(90) = 2880067194370816120"
+    "wasm: hello finished"
+    "tick 1s"
+)
 if ((seconds > 1)); then
     expected+=("tick ${seconds}s")
 fi
@@ -101,4 +115,4 @@ for pattern in "${expected[@]}"; do
     line=$((line + found))
 done
 
-echo "PASS: kernel booted, ticked for ${seconds}s and powered off"
+echo "PASS: kernel booted, compiled and ran hello.wasm, ticked for ${seconds}s and powered off"

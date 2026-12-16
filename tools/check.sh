@@ -7,30 +7,38 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$root/kernel"
+cd "$root"
 host="$(rustc -vV | sed -n 's/^host: //p')"
 
 step() { printf '\n==> %s\n' "$*"; }
 
 step "rustfmt"
 if [[ "${1:-}" == "--fix" ]]; then
-    cargo fmt
+    cargo fmt --all
 else
-    cargo fmt --check
+    cargo fmt --all --check
 fi
 
+# The kernel builds from kernel/, so its .cargo/config.toml (target) applies.
 step "clippy (kernel, aarch64)"
-cargo clippy --all-features -- -D warnings
+(cd kernel && cargo clippy --all-features -- -D warnings)
 
-step "clippy (unit tests, $host)"
-cargo clippy --lib --tests --target "$host" -- -D warnings
+step "clippy (kernel unit tests, $host)"
+(cd kernel && cargo clippy --lib --tests --target "$host" -- -D warnings)
+
+step "clippy (WebAssembly: compiler component and apps)"
+cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p hello -- -D warnings
+
+step "clippy (host tools, $host)"
+cargo clippy --all-targets -p squire-mkimage -p squire-engine -p hello -- -D warnings
 
 step "unit tests ($host)"
-cargo test --lib --target "$host"
+(cd kernel && cargo test --lib --target "$host")
+cargo test -p squire-mkimage -p squire-engine -p hello
 
 if cargo +nightly miri --version >/dev/null 2>&1; then
-    step "unit tests under Miri"
-    cargo +nightly miri test --lib --target "$host"
+    step "kernel unit tests under Miri"
+    (cd kernel && cargo +nightly miri test --lib --target "$host")
 else
     step "skipping Miri (rustup +nightly component add miri)"
 fi

@@ -5,8 +5,6 @@ use fdt::Fdt;
 
 use crate::psci::Conduit;
 
-/// QEMU puts the device tree at the start of RAM when booting an ELF kernel.
-const QEMU_VIRT_DTB: usize = 0x4000_0000;
 const FDT_MAGIC: u32 = 0xd00d_feed;
 
 pub struct Machine {
@@ -14,6 +12,8 @@ pub struct Machine {
     pub ram: Range<usize>,
     /// Where the device tree blob sits, so it is not handed out as free memory.
     pub dtb: Range<usize>,
+    /// The boot image the boot loader loaded next to the kernel (the initrd).
+    pub initrd: Option<Range<usize>>,
     /// The kernel command line (`-append` in QEMU).
     pub bootargs: &'static str,
     /// How to make PSCI calls, if the firmware (QEMU) supports them.
@@ -21,15 +21,15 @@ pub struct Machine {
 }
 
 impl Machine {
-    pub fn probe(boot_arg: usize) -> Machine {
-        let dtb_addr = [boot_arg, QEMU_VIRT_DTB]
-            .into_iter()
-            .find(|&addr| {
-                // SAFETY: both candidates are RAM addresses (QEMU passes the
-                // DTB's, the other is the start of RAM), readable with the MMU off.
-                addr != 0 && unsafe { looks_like_fdt(addr) }
-            })
-            .expect("no device tree found");
+    pub fn probe(dtb_addr: usize) -> Machine {
+        assert!(
+            dtb_addr != 0 && dtb_addr.is_multiple_of(8),
+            "boot loader passed no device tree"
+        );
+        // SAFETY: the boot protocol puts the device tree's address in x0;
+        // it is RAM, readable with the MMU off, and 8-byte aligned.
+        let is_fdt = unsafe { looks_like_fdt(dtb_addr) };
+        assert!(is_fdt, "no device tree at {dtb_addr:#x}");
 
         // SAFETY: the magic matched, and the frame allocator keeps this
         // memory reserved forever, so the 'static borrow holds.
@@ -48,9 +48,21 @@ impl Machine {
                 _ => None,
             });
 
+        let chosen = fdt.find_node("/chosen");
+        let chosen_addr = |name| {
+            chosen
+                .and_then(|node| node.property(name))
+                .and_then(|prop| prop.as_usize())
+        };
+        let initrd = match (chosen_addr("linux,initrd-start"), chosen_addr("linux,initrd-end")) {
+            (Some(start), Some(end)) if start < end => Some(start..end),
+            _ => None,
+        };
+
         Machine {
             ram: ram_start..ram_start + ram_size,
             dtb: dtb_addr..dtb_addr + fdt.total_size(),
+            initrd,
             bootargs: fdt.chosen().bootargs().unwrap_or(""),
             psci,
         }

@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = [
+    "kernel",
+    "crates/engine",
+    "components/compiler",
+    "apps/hello",
+    "tools/mkimage",
+]
+# The kernel and the WebAssembly crates only build for their own targets, so
+# a bare `cargo build` at the root builds just the host tools.
+default-members = ["tools/mkimage"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Keep every Wasmtime user on the same version: code compiled by one Wasmtime
+# only loads in the exact same version.
+wasmtime = { version = "=51.0.1", default-features = false }
+wit-bindgen = { version = "0.64.1", default-features = false }
+wit-component = "0.264.0"
+squire-engine = { path = "crates/engine" }
+
+[profile.dev]
+panic = "abort"
+
+# Debug kernels still run WebAssembly at a usable speed: the on-device
+# compiler is itself WebAssembly, interpreted by Pulley.
+[profile.dev.package.pulley-interpreter]
+opt-level = 3
+
+[profile.release]
+panic = "abort"
+debug = true
+
+# WebAssembly that goes into the boot image: optimized, no debug info.
+[profile.wasm]
+inherits = "release"
+debug = false
+strip = true

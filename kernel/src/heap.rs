@@ -1,20 +1,26 @@
 //! The kernel heap, carved out of physical frames.
 //!
-//! The MMU is off, so physical addresses are used directly. Do not allocate
-//! from interrupt handlers: the heap lock is not interrupt safe.
+//! Wasmtime allocates everything from here, linear memories included, so the
+//! heap takes the largest free run of RAM, leaving some frames for page
+//! tables. Do not allocate from interrupt handlers: the heap lock is not
+//! interrupt safe.
 
 use crate::frame::{self, FRAME_SIZE};
 use linked_list_allocator::LockedHeap;
 
-const HEAP_SIZE: usize = 8 << 20;
+/// Frames left out of the heap for other uses (translation tables).
+const RESERVED_FRAMES: usize = (16 << 20) / FRAME_SIZE;
 
 #[global_allocator]
 static HEAP: LockedHeap = LockedHeap::empty();
 
 pub fn init() {
-    let start = frame::alloc_contiguous(HEAP_SIZE / FRAME_SIZE).expect("no memory for the kernel heap");
+    let (free, _) = frame::stats();
+    let (start, frames) =
+        frame::alloc_largest(free.saturating_sub(RESERVED_FRAMES)).expect("no memory for the kernel heap");
+    let size = frames * FRAME_SIZE;
     // SAFETY: the frames were just allocated for the heap alone and are
-    // never freed; with the MMU off, their physical address is usable as is.
-    unsafe { HEAP.lock().init(start as *mut u8, HEAP_SIZE) };
-    println!("heap: {} MiB at {start:#x}", HEAP_SIZE >> 20);
+    // never freed; they are identity mapped as normal memory.
+    unsafe { HEAP.lock().init(start as *mut u8, size) };
+    println!("heap: {} MiB at {start:#x}", size >> 20);
 }

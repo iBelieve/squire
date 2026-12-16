@@ -1,0 +1,10 @@
+[package]
+name = "squire-engine"
+version = "0.1.0"
+description = "The one Wasmtime configuration shared by the Squire kernel, the on-device compiler and the boot image builder"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wasmtime.workspace = true

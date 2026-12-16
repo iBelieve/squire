@@ -1,0 +1,5 @@
+[toolchain]
+channel = "stable"
+# llvm-tools: llvm-objcopy turns the kernel ELF into a bootable Image.
+components = ["rustfmt", "clippy", "llvm-tools"]
+targets = ["aarch64-unknown-none", "wasm32-unknown-unknown"]
