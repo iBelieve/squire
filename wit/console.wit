@@ -1,0 +1,20 @@
+package squire:console@0.1.0;
+
+/// The text console. For now that is the kernel's serial port; later a
+/// trusted console component that draws all output.
+interface console {
+  /// Print one line of text. The console labels it with the program's name,
+  /// so programs cannot pass their output off as someone else's.
+  print: func(line: string);
+}
+
+/// A program that runs on the text console. This is the first world Squire
+/// apps target: everything they can do comes through its imports.
+world app {
+  import console;
+
+  /// Run the program. `args` are its arguments, the first being the name it
+  /// was started under, as in Unix's argv. An error is a message for the
+  /// console.
+  export run: func(args: list<string>) -> result<_, string>;
+}

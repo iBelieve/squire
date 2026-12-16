@@ -7,3 +7,6 @@ publish.workspace = true
 
 [lib]
 crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { workspace = true, features = ["macros", "realloc"] }

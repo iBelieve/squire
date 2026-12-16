@@ -2,8 +2,8 @@
 //! as a WebAssembly component.
 //!
 //! It exports one function (`wit/compiler.wit`) that turns a WebAssembly
-//! module into Wasmtime's precompiled format, targeting Pulley bytecode, with
-//! the engine configuration the kernel runs (`squire_engine::config`).
+//! component into Wasmtime's precompiled format, targeting Pulley bytecode,
+//! with the engine configuration the kernel runs (`squire_engine::config`).
 //!
 //! The boot image carries this component already compiled to Pulley (by
 //! `tools/mkimage`, the one host compilation step), and the kernel uses it to
@@ -29,10 +29,10 @@ impl Profiler for NoTiming {
 struct Compiler;
 
 impl Guest for Compiler {
-    fn compile(wasm: Vec<u8>) -> Result<Vec<u8>, String> {
+    fn compile_component(wasm: Vec<u8>) -> Result<Vec<u8>, String> {
         timing::set_thread_profiler(Box::new(NoTiming));
         let engine = wasmtime::Engine::new(&squire_engine::config()).map_err(|e| format!("{e:?}"))?;
-        engine.precompile_module(&wasm).map_err(|e| format!("{e:?}"))
+        engine.precompile_component(&wasm).map_err(|e| format!("{e:?}"))
     }
 }
 

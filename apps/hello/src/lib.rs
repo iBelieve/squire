@@ -1,58 +1,36 @@
-//! The first program Squire runs: a plain WebAssembly module (not yet a
-//! component) that prints through the kernel's one host function,
-//! `squire.log(ptr, len)`.
+//! The first program Squire runs: a WebAssembly component in the
+//! `squire:console/app` world (`wit/console.wit`).
 //!
-//! The kernel compiles it on the device with the compiler component, so this
-//! crate is shipped in the boot image as raw `.wasm`.
+//! It greets whoever its arguments name, through the console's `print`
+//! import. Its arguments come from the kernel command line, after `--`.
+//!
+//! Cargo builds it as a core module for `wasm32-unknown-unknown`, with the
+//! world's type information embedded by `wit-bindgen`. `tools/mkimage` turns
+//! that into a component (no code generation, just packaging), and the kernel
+//! compiles the component on the device.
 
-#![cfg_attr(target_arch = "wasm32", no_std)]
+wit_bindgen::generate!({ path: "../../wit/console.wit", world: "app" });
 
-use core::fmt::{self, Write};
+use squire::console::console::print;
 
-#[cfg(target_arch = "wasm32")]
-#[link(wasm_import_module = "squire")]
-unsafe extern "C" {
-    /// Print one line of UTF-8 text on the kernel console.
-    #[link_name = "log"]
-    fn squire_log(ptr: *const u8, len: usize);
-}
+struct Hello;
 
-fn log(message: &str) {
-    #[cfg(target_arch = "wasm32")]
-    // SAFETY: the kernel only reads `len` bytes at `ptr`, which is `message`.
-    unsafe {
-        squire_log(message.as_ptr(), message.len())
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = message;
-}
-
-/// A fixed-size line buffer, so formatting needs no allocator.
-struct Line {
-    buf: [u8; 128],
-    len: usize,
-}
-
-impl Write for Line {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let end = self.len + s.len();
-        self.buf
-            .get_mut(self.len..end)
-            .ok_or(fmt::Error)?
-            .copy_from_slice(s.as_bytes());
-        self.len = end;
+impl Guest for Hello {
+    fn run(args: Vec<String>) -> Result<(), String> {
+        print("hello from a WebAssembly component!");
+        print(&format!("hello, {}!", greetee(&args)));
+        print(&format!("fib(90) = {}", fib(90)));
         Ok(())
     }
 }
 
-fn logf(args: fmt::Arguments) {
-    let mut line = Line {
-        buf: [0; 128],
-        len: 0,
-    };
-    if line.write_fmt(args).is_ok() {
-        // Only whole `str`s were copied in, so this is valid UTF-8.
-        log(core::str::from_utf8(&line.buf[..line.len]).unwrap_or("?"));
+export!(Hello);
+
+/// Who to greet: the arguments after the program's name, or the world.
+fn greetee(args: &[String]) -> String {
+    match args.get(1..) {
+        Some(rest) if !rest.is_empty() => rest.join(" "),
+        _ => "world".into(),
     }
 }
 
@@ -64,25 +42,23 @@ fn fib(n: u32) -> u64 {
     a
 }
 
-/// Entry point, called by the kernel.
-#[unsafe(no_mangle)]
-pub extern "C" fn run() {
-    log("hello from WebAssembly!");
-    logf(format_args!("fib(90) = {}", fib(90)));
-}
-
-#[cfg(target_arch = "wasm32")]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    core::arch::wasm32::unreachable()
-}
-
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn fib() {
         assert_eq!(super::fib(0), 0);
         assert_eq!(super::fib(10), 55);
         assert_eq!(super::fib(90), 2_880_067_194_370_816_120);
+    }
+
+    #[test]
+    fn greets_the_arguments_after_the_name() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(greetee(&args(&[])), "world");
+        assert_eq!(greetee(&args(&["hello"])), "world");
+        assert_eq!(greetee(&args(&["hello", "Squire"])), "Squire");
+        assert_eq!(greetee(&args(&["hello", "dear", "Squire"])), "dear Squire");
     }
 }
