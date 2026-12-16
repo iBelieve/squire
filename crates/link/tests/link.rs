@@ -2,7 +2,8 @@
 //! model's text format: a provider exporting `test:link/api` and a caller
 //! importing it.
 
-use squire_link::{Links, MAX_HANDLES, ProviderId};
+use squire_link::{Callee, Links, MAX_HANDLES, ProviderId};
+use std::rc::Rc;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Engine, Result, Store};
 
@@ -263,14 +264,29 @@ fn store<T>(engine: &Engine, data: T) -> Store<T> {
     store
 }
 
+/// Instantiate the provider.
+fn provider(engine: &Engine) -> Result<Rc<Callee<()>>> {
+    let provider = Component::new(engine, PROVIDER)?;
+    let mut provider_store = store(engine, ());
+    let provider = Linker::new(engine).instantiate(&mut provider_store, &provider)?;
+    Ok(Callee::new(provider_store, provider))
+}
+
 /// Instantiate the provider and `caller` linked to it.
 fn link(caller: &str) -> Result<(Store<Caller>, wasmtime::component::Instance, ProviderId)> {
     let engine = engine();
-    let provider = Component::new(&engine, PROVIDER)?;
-    let mut provider_store = store(&engine, ());
-    let provider = Linker::new(&engine).instantiate(&mut provider_store, &provider)?;
+    link_to(&engine, provider(&engine)?, caller)
+}
+
+/// Instantiate `caller` linked to `callee`.
+fn link_to(
+    engine: &Engine,
+    callee: Rc<Callee<()>>,
+    caller: &str,
+) -> Result<(Store<Caller>, wasmtime::component::Instance, ProviderId)> {
+    let engine = engine.clone();
     let mut links = Links::new();
-    let id = links.add(provider_store, provider);
+    let id = links.add(callee);
 
     let caller = Component::new(&engine, caller)?;
     let mut linker = Linker::new(&engine);
@@ -355,8 +371,10 @@ fn a_provider_trap_fails_the_call() -> Result<()> {
 
 #[test]
 fn the_provider_can_be_called_directly() -> Result<()> {
-    let (mut store, _, id) = link(&full_caller())?;
-    let (provider_store, provider) = store.data_mut().links.provider(id);
+    let (store, _, id) = link(&full_caller())?;
+    let callee = store.data().links.callee(id);
+    let provider = callee.instance();
+    let mut provider_store = callee.store()?;
     let api = provider
         .get_export_index(&mut *provider_store, None, API)
         .unwrap();
@@ -425,5 +443,46 @@ fn resources_shared_between_interfaces_link() -> Result<()> {
     let (mut store, instance, id) = link(&full_caller())?;
     assert_eq!(call::<(), (u32,)>(&mut store, &instance, "peek", ())?, (7,));
     assert_eq!(store.data().links.handles(id), 0);
+    Ok(())
+}
+
+#[test]
+fn callers_share_a_callee() -> Result<()> {
+    let engine = engine();
+    let callee = provider(&engine)?;
+    let (mut a, a_instance, a_id) = link_to(&engine, callee.clone(), &full_caller())?;
+    let (mut b, b_instance, b_id) = link_to(&engine, callee.clone(), &full_caller())?;
+    assert_eq!(Rc::strong_count(&callee), 3);
+    call::<(u32,), ()>(&mut a, &a_instance, "hoard", (3,))?;
+    assert_eq!(call::<(), (u32,)>(&mut b, &b_instance, "add", ())?, (42,));
+    // Handles are each caller's own.
+    assert_eq!(a.data().links.handles(a_id), 3);
+    assert_eq!(b.data().links.handles(b_id), 0);
+    // A caller that goes lets go of the callee (and the resources it held).
+    drop(a);
+    assert_eq!(Rc::strong_count(&callee), 2);
+    assert_eq!(call::<(), (u32,)>(&mut b, &b_instance, "add", ())?, (42,));
+    Ok(())
+}
+
+#[test]
+fn the_same_callee_gets_the_same_id() -> Result<()> {
+    let engine = engine();
+    let callee = provider(&engine)?;
+    let mut links = Links::<()>::new();
+    let a = links.add(callee.clone());
+    assert_eq!(links.add(callee), a);
+    assert_ne!(links.add(provider(&engine)?), a);
+    Ok(())
+}
+
+#[test]
+fn a_busy_callee_is_an_error() -> Result<()> {
+    let callee = provider(&engine())?;
+    let _busy = callee.store()?;
+    let Err(err) = callee.store() else {
+        panic!("the store is in use");
+    };
+    assert!(format!("{err:?}").contains("busy"), "{err:?}");
     Ok(())
 }

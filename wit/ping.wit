@@ -1,8 +1,8 @@
 package squire:ping@0.1.0;
 
-/// The pong service's interface. Milestone 4 links the `ping` app's import
-/// of it to the `pong` component's export, then measures what a call across
-/// that link costs.
+/// The pong service's interface. The `ping` app imports it and the `pong`
+/// component exports it, so ping can measure what a call from one component
+/// to another costs (milestone 4).
 interface pong {
   /// Do nothing: the cost of a call and nothing else.
   nop: func();
@@ -21,37 +21,15 @@ interface pong {
   }
 }
 
-/// What the `ping` app measures for the kernel.
-interface bench {
-  /// The calls to time.
-  enum call {
-    /// A call to a function inside `ping` itself: the baseline.
-    local,
-    /// `pong.nop`.
-    nop,
-    /// `counter.add`, a method call on a resource.
-    counter-add,
-    /// Making a counter and dropping it again.
-    counter-new,
-    /// `pong.echo` with a string of the given size.
-    echo,
-  }
-
-  /// Make `iterations` calls of kind `call` (`size` is the string length for
-  /// `echo`) and return a checksum of the results, so that none of the
-  /// calls can be optimized away.
-  run: func(call: call, iterations: u32, size: u32) -> u64;
-}
-
 /// The service: a component that exports `pong` and needs nothing.
 world pong-service {
   export pong;
 }
 
-/// The app: a console app that also uses `pong`, and offers the kernel a
-/// benchmark of its calls to it.
+/// The app: a console app that also uses `pong`, and a clock to time its
+/// calls to it.
 world ping-app {
   include squire:console/app@0.1.0;
   import pong;
-  export bench;
+  import squire:clock/clock@0.1.0;
 }

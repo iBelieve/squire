@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # End-to-end test: build the kernel and the boot image, boot them in QEMU and
-# check the serial output: the compiler component compiles the components on
-# the device; hello greets its command line argument through the console
-# import; ping calls pong, first over kernel links and then composed with it
-# on the device (fused links), and the kernel times both; then the timer
+# check the serial output. The compiler component compiles init on the
+# device, and init follows two composition graphs. First system/boot.graph:
+# hello greets the argument the graph gives it through its console link;
+# ping calls a shared pong instance over kernel links, then a copy of itself
+# composed with pong on the device (fused links), timing its calls both
+# ways. Then system/tests/no-console.graph, the same hello without its
+# console link: init cannot start it, so it cannot log. Then the timer
 # ticks. The kernel powers off by itself after a few seconds of ticking
 # (`test-exit-after`), and on panic.
 #
@@ -44,7 +47,8 @@ target_dir=$(cd "$root/kernel" && cargo metadata --format-version 1 --no-deps |
 [[ -n "$target_dir" ]] || fail "could not find cargo's target directory"
 kernel="$target_dir/aarch64-unknown-none/$profile/squire-kernel"
 [[ -f "$kernel" ]] || fail "no kernel at $kernel after building"
-boot_image=$("$root/tools/build-image.sh")
+test_graph=system/tests/no-console.graph
+boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "$test_graph=$root/$test_graph")
 
 # Run a command, killing it after $1 seconds. Returns 124 on timeout, like
 # GNU timeout (which stock macOS lacks).
@@ -76,7 +80,7 @@ run_with_timeout() {
 echo "booting $kernel in QEMU (log: $log)"
 qemu_stderr="$(mktemp -t squire-qemu-stderr.XXXXXX)"
 status=0
-SQUIRE_CMDLINE="test-exit-after=$seconds -- Squire" SQUIRE_SERIAL="$log" SQUIRE_IMAGE="$boot_image" \
+SQUIRE_CMDLINE="test-exit-after=$seconds -- system/boot.graph $test_graph" SQUIRE_SERIAL="$log" SQUIRE_IMAGE="$boot_image" \
     run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" </dev/null >"$qemu_stderr" 2>&1 || status=$?
 tr -d '\r' <"$log" 2>/dev/null | sed 's/^/  | /'
 if [[ -s "$qemu_stderr" ]]; then
@@ -100,23 +104,34 @@ expected=(
     "heap: ok"
     "timer: 100 Hz"
     "wasm: loaded the compiler component"
-    "wasm: compiled pong ("
+    "wasm: compiled init ("
+    "wasm: starting init"
+    "[init] following system/boot.graph"
     "wasm: compiled hello ("
+    "[init] started hello: console <- kernel"
     "[hello] hello from a WebAssembly component!"
     "[hello] hello, Squire!"
     "[hello] fib(90) = 2880067194370816120"
-    "wasm: hello finished"
+    "[init] hello finished"
+    "wasm: compiled pong ("
     "wasm: compiled ping ("
-    "wasm: running ping with kernel links to pong"
+    "[init] started pong, with no links"
+    "[init] started ping: console <- kernel, clock <- kernel, pong <- pong"
     "[ping] pong echoed \"hello from ping\""
     "[ping] pong's counter: 40 + 2 = 42"
-    "wasm: ping finished"
-    "wasm: composing ping with pong on the device (fused links)"
+    "[ping] calls to pong, in ns per call"
+    "[init] ping finished"
+    "wasm: composing ping+pong on the device (fused links)"
     "wasm: compiled ping+pong ("
-    "[ping] pong echoed \"hello from ping\""
-    "[ping] pong's counter: 40 + 2 = 42"
-    "wasm: ping finished"
-    "bench: calls from ping to pong"
+    "[init] started ping-fused: console <- kernel, clock <- kernel"
+    "[ping-fused] pong echoed \"hello from ping\""
+    "[ping-fused] pong's counter: 40 + 2 = 42"
+    "[ping-fused] calls to pong, in ns per call"
+    "[init] ping-fused finished"
+    "[init] following $test_graph"
+    "[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0"
+    "[init] line 7: the instance hello did not start"
+    "wasm: init failed: 2 steps failed"
     "tick 1s"
 )
 if ((seconds > 1)); then
@@ -130,16 +145,26 @@ for pattern in "${expected[@]}"; do
     line=$((line + found))
 done
 
-# Every call was timed over both kinds of link.
 serial=$(tr -d '\r' <"$log")
-for row in "local call (baseline)" "pong.nop" "counter.add" "new counter + drop" "echo, 16 B string" "echo, 4 KiB string"; do
-    grep -qE "^bench:   ${row//[().+]/.} +[0-9]+ +[0-9]+\$" <<<"$serial" ||
-        fail "expected a fused and a kernel link timing for \"$row\""
+# Every call was timed over both kinds of link.
+for app in ping ping-fused; do
+    for row in "local call (baseline)" "pong.nop" "counter.add" "new counter + drop" "echo, 16 B string" "echo, 4 KiB string"; do
+        grep -qE "^\[$app\]   ${row//[().+]/.} +[0-9]+\$" <<<"$serial" ||
+            fail "expected a timing for \"$row\" from $app"
+    done
 done
-grep -qE "^bench:   kernel calls pong\.nop +- +[0-9]+\$" <<<"$serial" ||
-    fail "expected a timing for the kernel calling pong"
-if grep -qE "^(wasm|bench): .*(cannot|failed|trapped)" <<<"$serial"; then
-    fail "a component failed"
-fi
+# Without its console link, hello printed nothing: its greeting appears
+# once, from boot.graph. Init compiled it once for both graphs.
+[[ $(grep -cF "[hello] hello, Squire!" <<<"$serial") -eq 1 ]] ||
+    fail "hello greeted without a console link"
+[[ $(grep -cF "wasm: compiled hello (" <<<"$serial") -eq 1 ]] ||
+    fail "hello was compiled more than once"
+# Nothing failed but what the test graph makes fail.
+failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" || true)
+expected_failures="[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0
+[init] line 7: the instance hello did not start
+wasm: init failed: 2 steps failed"
+[[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
+$failures"
 
-echo "PASS: kernel booted, compiled and ran hello, linked ping to pong both ways and timed the calls, ticked for ${seconds}s and powered off"
+echo "PASS: kernel booted; init compiled and ran hello, linked ping to pong both ways and timed the calls, could not start hello without its console link; ticked for ${seconds}s and powered off"

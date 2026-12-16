@@ -4,11 +4,11 @@
 //! imports nothing, so all it can do is answer calls: `nop`, `echo` and a
 //! `counter` resource. The `ping` app calls it, either through a fused link
 //! (both composed into one component on the device) or through a kernel
-//! link (two instances, the kernel forwarding each call). See the kernel's
-//! `wasm` module.
+//! link (two instances, the kernel forwarding each call), as init's
+//! composition graph (`system/boot.graph`) says.
 
 wit_bindgen::generate!({
-    path: ["../../wit/console.wit", "../../wit/ping.wit"],
+    path: ["../../wit/console.wit", "../../wit/clock.wit", "../../wit/ping.wit"],
     world: "squire:ping/pong-service",
     generate_all,
 });

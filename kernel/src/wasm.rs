@@ -2,11 +2,11 @@
 //!
 //! Nothing is compiled on a host except the compiler itself. At boot the
 //! kernel loads the compiler component, which the boot image carries already
-//! compiled to Pulley, and has it compile every service and app in the image
-//! on the device, link them and run the apps. That is the `squire-runtime`
-//! crate (`crates/runtime`), which `squire-mkimage run` shares; this module
-//! gives Wasmtime what it needs from the kernel, and the runtime its console
-//! and clock.
+//! compiled to Pulley, has it compile init on the device, and starts init,
+//! which compiles, links and runs everything else as its composition graph
+//! says. That is the `squire-runtime` crate (`crates/runtime`), which
+//! `squire-mkimage run` shares; this module gives Wasmtime what it needs
+//! from the kernel, and the runtime its console and clock.
 
 use crate::timer;
 use alloc::vec::Vec;
@@ -82,11 +82,10 @@ impl Platform for Kernel {
     }
 }
 
-/// Compile and run the services and apps in the boot image, passing each
-/// app `args` after its name. An app that fails or traps is reported on the
-/// console and does not stop the others; only a broken boot image or
-/// compiler is an error.
-pub fn run_boot_image(image: BootImage<'_>, args: &[&str], bench_iterations: u32) -> Result<()> {
+/// Compile init from the boot image and run it, with `args` after its name.
+/// Whatever fails or traps after that is reported on the console; only a
+/// broken boot image, compiler or init is an error.
+pub fn run_boot_image(image: BootImage<'_>, args: &[&str]) -> Result<()> {
     let engine = ENGINE.get().expect("wasm::init not called");
     let files = image
         .files()
@@ -98,10 +97,7 @@ pub fn run_boot_image(image: BootImage<'_>, args: &[&str], bench_iterations: u32
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(wasmtime::Error::msg)?;
-    let options = Options {
-        args,
-        bench_iterations,
-    };
+    let options = Options { args };
     // SAFETY: the boot image is as trusted as the kernel itself, and its
     // compiler was precompiled by `tools/mkimage` with the same Wasmtime
     // version and `squire_engine::config()`, as `engine`.
