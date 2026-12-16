@@ -1,0 +1,6 @@
+[build]
+target = "aarch64-unknown-none"
+
+[target.aarch64-unknown-none]
+# `cargo run` boots the kernel in QEMU.
+runner = "../tools/qemu-run.sh"

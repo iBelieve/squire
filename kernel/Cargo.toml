@@ -1,0 +1,32 @@
+[package]
+name = "squire-kernel"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The Squire OS kernel: a tiny no_std Rust kernel for aarch64"
+publish = false
+
+[[bin]]
+name = "squire-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+fdt = "0.1.5"
+linked_list_allocator = "0.10.5"
+spin = { version = "0.12", default-features = false, features = ["spin_mutex"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"
