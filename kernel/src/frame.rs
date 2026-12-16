@@ -19,6 +19,8 @@ unsafe extern "C" {
 struct Frames {
     /// Physical address of frame 0.
     base: usize,
+    /// Where the bitmap's own storage lives.
+    storage: Range<usize>,
     bitmap: FrameBitmap<'static>,
 }
 
@@ -50,6 +52,7 @@ pub fn init(machine: &Machine) {
 
     let mut state = Frames {
         base,
+        storage: bitmap_start..bitmap_end,
         bitmap: FrameBitmap::new(words, frames),
     };
     state.reserve(machine.dtb.clone());
@@ -94,6 +97,11 @@ pub fn alloc_largest(max: usize) -> Option<(usize, usize)> {
         let count = f.bitmap.largest_free_run().min(max);
         f.bitmap.alloc(count).map(|i| (f.base + i * FRAME_SIZE, count))
     })
+}
+
+/// The memory holding the frame bitmap itself.
+pub fn bitmap_range() -> Range<usize> {
+    with_frames(|f| f.storage.clone())
 }
 
 /// (free frames, total frames)

@@ -63,8 +63,15 @@ _start:
     msr     cpacr_el1, x1
     isb
 
-    ldr     x1, =__stack_top
+    // Two stacks: the kernel runs on SP_EL0, and exceptions are taken on
+    // SP_EL1. Each has an unmapped guard page below it once the MMU is on,
+    // so a kernel stack overflow faults onto a healthy stack and panics
+    // cleanly instead of faulting over and over down through .bss.
+    ldr     x1, =__exception_stack_top
     mov     sp, x1
+    ldr     x1, =__stack_top
+    msr     sp_el0, x1
+    msr     spsel, #0
 
     // Zero .bss (16-byte aligned by the linker script).
     ldr     x1, =__bss_start

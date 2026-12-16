@@ -7,7 +7,7 @@
 //!   treated as device memory, which is slow on real hardware and faults on
 //!   unaligned accesses, which Wasmtime and its Pulley interpreter make.
 //! - W^X for the kernel: code is read-only, everything else non-executable.
-//! - An unmapped guard page below the boot stack.
+//! - Unmapped guard pages below the kernel stack and the exception stack.
 //!
 //! Guard pages around WebAssembly linear memories come later, with native
 //! code: Pulley checks every memory access explicitly.
@@ -16,6 +16,7 @@ use crate::arch::read_sysreg;
 use crate::dtb::Machine;
 use crate::frame::{self, FRAME_SIZE};
 use core::arch::asm;
+use core::ops::Range;
 use squire_kernel::paging::{self, AddressSpace, MAIR, Permissions, Table, TableAllocator, VA_BITS};
 
 unsafe extern "C" {
@@ -26,20 +27,36 @@ unsafe extern "C" {
     static __data_start: u8;
     static __stack_guard: u8;
     static __stack_bottom: u8;
+    static __stack_top: u8;
+    static __exception_stack_bottom: u8;
     static __kernel_end: u8;
 }
 
+/// Most translation tables the identity map can need: the root, a level 2
+/// table per GiB of RAM below 512 GiB is far more than QEMU gives us, plus
+/// level 3 tables for the kernel image.
+const MAX_TABLES: usize = 64;
+
 /// Translation tables come from the frame allocator and are reached through
-/// the identity map (or directly, while the MMU is still off).
-struct FrameTables;
+/// the identity map (or directly, while the MMU is still off). The tables
+/// handed out are remembered for cache maintenance.
+struct FrameTables {
+    tables: [usize; MAX_TABLES],
+    count: usize,
+}
 
 // SAFETY: frames from the allocator are used by nothing else, and they are
 // zeroed before being handed out.
 unsafe impl TableAllocator for FrameTables {
     fn alloc_table(&mut self) -> Option<usize> {
+        if self.count == MAX_TABLES {
+            return None;
+        }
         let pa = frame::alloc()?;
         // SAFETY: a fresh frame, identity mapped (or the MMU is off).
         unsafe { (pa as *mut Table).write(Table::empty()) };
+        self.tables[self.count] = pa;
+        self.count += 1;
         Some(pa)
     }
 
@@ -69,11 +86,41 @@ fn addr(symbol: &u8) -> usize {
     symbol as *const u8 as usize
 }
 
+/// Whether `va` is in the guard page below the kernel stack or the one below
+/// the exception stack (which sits right on top of the kernel stack).
+pub fn is_stack_guard(va: usize) -> bool {
+    // SAFETY: only the addresses of these linker symbols are taken.
+    let (guard, bottom, top, exception_bottom) = unsafe {
+        (
+            addr(&__stack_guard),
+            addr(&__stack_bottom),
+            addr(&__stack_top),
+            addr(&__exception_stack_bottom),
+        )
+    };
+    (guard..bottom).contains(&va) || (top..exception_bottom).contains(&va)
+}
+
+/// Invalidate the data cache lines covering `range`, to the point of
+/// coherency, so no stale line from before the kernel started shadows memory
+/// the kernel wrote with the caches off.
+fn invalidate_dcache(range: Range<usize>) {
+    // CTR_EL0.DminLine: log2 of the smallest data cache line, in words.
+    let line = 4 << ((read_sysreg!(ctr_el0) >> 16) & 0xf);
+    let mut va = range.start & !(line - 1);
+    while va < range.end {
+        // SAFETY: invalidating discards cached copies only; with the caches
+        // off since boot, everything the kernel wrote is in memory already.
+        unsafe { asm!("dc ivac, {}", in(reg) va, options(nostack)) };
+        va += line;
+    }
+}
+
 /// Build the identity map and turn on the MMU and caches. Call once, early,
 /// after the frame allocator is up.
 pub fn init(machine: &Machine) {
     // SAFETY: only the addresses of these linker symbols are taken.
-    let (kernel_start, text_end, rodata_start, rodata_end, data_start, guard, stack, kernel_end) = unsafe {
+    let (kernel_start, text_end, rodata_start, rodata_end, data_start, guard, stack, stack_top) = unsafe {
         (
             addr(&__kernel_start),
             addr(&__text_end),
@@ -82,13 +129,19 @@ pub fn init(machine: &Machine) {
             addr(&__data_start),
             addr(&__stack_guard),
             addr(&__stack_bottom),
-            addr(&__kernel_end),
+            addr(&__stack_top),
         )
     };
+    // SAFETY: as above.
+    let (exception_stack, kernel_end) = unsafe { (addr(&__exception_stack_bottom), addr(&__kernel_end)) };
     let ram = machine.ram.start..machine.ram.end & !(FRAME_SIZE - 1);
     assert!(ram.start.is_multiple_of(FRAME_SIZE) && kernel_start >= ram.start && kernel_end <= ram.end);
 
-    let mut space = AddressSpace::new(FrameTables).expect("no memory for translation tables");
+    let mut space = AddressSpace::new(FrameTables {
+        tables: [0; MAX_TABLES],
+        count: 0,
+    })
+    .expect("no memory for translation tables");
     let regions = [
         // QEMU's `virt` machine has all its devices below RAM.
         (0, ram.start, Permissions::DEVICE),
@@ -96,8 +149,9 @@ pub fn init(machine: &Machine) {
         (kernel_start, text_end, Permissions::CODE),
         (rodata_start, rodata_end, Permissions::READ_ONLY),
         (data_start, guard, Permissions::DATA),
-        // The stack guard page stays unmapped.
-        (stack, kernel_end, Permissions::DATA),
+        // The stack guard pages stay unmapped.
+        (stack, stack_top, Permissions::DATA),
+        (exception_stack, kernel_end, Permissions::DATA),
         (kernel_end, ram.end, Permissions::DATA),
     ];
     for (start, end, perms) in regions {
@@ -116,6 +170,17 @@ pub fn init(machine: &Machine) {
         | TCR_EPD1
         | (ips << TCR_IPS_SHIFT);
 
+    // Everything the kernel wrote so far went straight to memory (the caches
+    // are off). Make sure no stale cache line from before the kernel started
+    // (the boot loader's, say) can shadow it once the table walker and the
+    // CPU read through the caches: the tables, the kernel's data and stacks
+    // and the frame bitmap. This is what Linux does for its early tables.
+    let tables = space.allocator();
+    for &table in &tables.tables[..tables.count] {
+        invalidate_dcache(table..table + FRAME_SIZE);
+    }
+    invalidate_dcache(data_start..kernel_end);
+    invalidate_dcache(frame::bitmap_range());
     // SAFETY: the tables identity map all of RAM, including this code, its
     // stack and its data, with the permissions they need, and the devices
     // the kernel uses, so execution carries on unchanged once the MMU is on.
@@ -124,9 +189,9 @@ pub fn init(machine: &Machine) {
             "msr mair_el1, {mair}",
             "msr tcr_el1, {tcr}",
             "msr ttbr0_el1, {ttbr0}",
-            // Make the table writes visible to the table walker and drop any
-            // stale TLB entries before turning translation on.
-            "dsb ish",
+            // Wait for the cache maintenance and table writes to complete,
+            // and drop any stale TLB entries, before turning translation on.
+            "dsb sy",
             "tlbi vmalle1",
             "dsb ish",
             "isb",

@@ -167,6 +167,11 @@ impl<A: TableAllocator> AddressSpace<A> {
         Ok(AddressSpace { root, alloc })
     }
 
+    /// The table allocator, for example to find the tables it handed out.
+    pub fn allocator(&self) -> &A {
+        &self.alloc
+    }
+
     /// Physical address of the level 1 table, for TTBR0_EL1.
     pub fn root(&self) -> usize {
         self.root

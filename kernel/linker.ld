@@ -10,6 +10,7 @@
 ENTRY(_start)
 
 STACK_SIZE = 512K;
+EXCEPTION_STACK_SIZE = 64K;
 
 SECTIONS
 {
@@ -44,8 +45,9 @@ SECTIONS
     }
 
     /*
-     * Boot stack for the first core, with an unmapped guard page below it
-     * so an overflow faults instead of corrupting .bss.
+     * Stacks, each with an unmapped guard page below it so an overflow
+     * faults instead of corrupting what lies below. The kernel runs on the
+     * boot stack (SP_EL0); exceptions run on their own stack (SP_EL1).
      */
     .stack (NOLOAD) : ALIGN(4096) {
         __stack_guard = .;
@@ -53,6 +55,11 @@ SECTIONS
         __stack_bottom = .;
         . += STACK_SIZE;
         __stack_top = .;
+        __exception_stack_guard = .;
+        . += 4096;
+        __exception_stack_bottom = .;
+        . += EXCEPTION_STACK_SIZE;
+        __exception_stack_top = .;
     }
 
     . = ALIGN(4096);

@@ -4,11 +4,11 @@ A small `no_std` Rust kernel for aarch64, targeting QEMU's `virt` machine. It wi
 
 ## What it does today
 
-1. `boot.s` starts on core 0, drops from EL2 to EL1 if needed, enables FP/SIMD, sets up a stack, clears `.bss` and installs the exception vectors. The kernel carries a Linux arm64 `Image` header, so boot loaders (QEMU's included) load it 2 MiB into RAM and hand it a device tree and an initrd.
+1. `boot.s` starts on core 0, drops from EL2 to EL1 if needed, enables FP/SIMD, sets up the kernel and exception stacks, clears `.bss` and installs the exception vectors. The kernel carries a Linux arm64 `Image` header, so boot loaders (QEMU's included) load it 2 MiB into RAM and hand it a device tree and an initrd.
 2. Prints `hello from squire` on the PL011 UART.
 3. Reads RAM, the command line, the PSCI method and the boot image (initrd) location from the device tree.
 4. Sets up a bitmap frame allocator over all of RAM.
-5. Turns on the MMU with an identity map: RAM is normal cacheable memory, kernel code is read-only and the only executable memory (W^X), devices are device memory, and an unmapped guard page sits below the boot stack.
+5. Turns on the MMU with an identity map: RAM is normal cacheable memory, kernel code is read-only and the only executable memory (W^X), devices are device memory, and unmapped guard pages sit below the kernel stack and the exception stack. The kernel runs on SP_EL0 and takes exceptions on SP_EL1, so a stack overflow panics cleanly.
 6. Gives the largest free run of RAM to the heap (so `alloc` works).
 7. Configures the GICv2 and the ARM generic timer (virtual timer, 100 Hz). Each tick advances Wasmtime's epoch.
 8. Creates a Wasmtime engine (`no_std`, Pulley interpreter, component model) and loads the **compiler component** from the boot image. It is Wasmtime's own Cranelift compiler built as WebAssembly, precompiled to Pulley bytecode by `tools/mkimage`.

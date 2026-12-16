@@ -14,8 +14,9 @@
 //! ```
 //!
 //! `build` takes the compiler as the core module `cargo build` produces and
-//! turns it into a component first. It does nothing if `boot.img` is newer
-//! than its inputs and this tool. `run` does on the host what the kernel does
+//! turns it into a component first. It does nothing if `boot.img` was built
+//! from the same list of inputs (kept in `boot.img.inputs`) and is newer than
+//! all of them and this tool. `run` does on the host what the kernel does
 //! at boot (Pulley, compile, run), which is handy for debugging.
 
 use std::collections::BTreeMap;
@@ -43,9 +44,15 @@ fn main() -> Result<()> {
 }
 
 fn build(compiler: &Path, out: &Path, apps: &[PathBuf]) -> Result<()> {
-    let mut inputs = vec![compiler.to_path_buf(), std::env::current_exe()?];
+    let mut inputs = vec![compiler.to_path_buf()];
     inputs.extend_from_slice(apps);
-    if is_up_to_date(out, &inputs)? {
+    // The input list, so adding or removing an app forces a rebuild.
+    let manifest_path = out.with_extension("img.inputs");
+    let manifest: String = inputs.iter().map(|p| format!("{}\n", p.display())).collect();
+    let same_inputs = fs::read_to_string(&manifest_path).is_ok_and(|m| m == manifest);
+    let mut timestamps = inputs.clone();
+    timestamps.push(std::env::current_exe()?);
+    if same_inputs && is_up_to_date(out, &timestamps)? {
         eprintln!("{} is up to date", out.display());
         return Ok(());
     }
@@ -93,6 +100,7 @@ fn build(compiler: &Path, out: &Path, apps: &[PathBuf]) -> Result<()> {
     }
     tar.into_inner()?.sync_all()?;
     fs::rename(&tmp, out)?;
+    fs::write(&manifest_path, manifest)?;
     eprintln!("wrote {} ({} files)", out.display(), files.len());
     Ok(())
 }

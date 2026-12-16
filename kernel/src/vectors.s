@@ -24,12 +24,12 @@
 .balign 0x800
 .global exception_vectors
 exception_vectors:
-    // Current EL with SP_EL0
+    // Current EL with SP_EL0 (the kernel runs here; see boot.s)
     VECTOR 0
     VECTOR 1
     VECTOR 2
     VECTOR 3
-    // Current EL with SP_ELx (the kernel runs here)
+    // Current EL with SP_ELx (an exception inside an exception handler)
     VECTOR 4
     VECTOR 5
     VECTOR 6
