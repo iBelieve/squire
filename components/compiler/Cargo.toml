@@ -15,3 +15,8 @@ wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
 # Only to switch off Cranelift's pass timing, which reads a clock that
 # wasm32-unknown-unknown does not have. Keep in step with Wasmtime's.
 cranelift-codegen = { version = "=0.138.1", default-features = false }
+# Composing components (fused links between them), on the device.
+wac-graph = "0.12.1"
+
+[dev-dependencies]
+wat = "1"

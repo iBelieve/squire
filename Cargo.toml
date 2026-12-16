@@ -3,8 +3,12 @@ resolver = "3"
 members = [
     "kernel",
     "crates/engine",
+    "crates/link",
+    "crates/runtime",
     "components/compiler",
     "apps/hello",
+    "apps/ping",
+    "components/pong",
     "tools/mkimage",
 ]
 # The kernel and the WebAssembly crates only build for their own targets, so
@@ -23,6 +27,8 @@ wasmtime = { version = "=51.0.1", default-features = false }
 wit-bindgen = { version = "0.64.1", default-features = false }
 wit-component = "0.264.0"
 squire-engine = { path = "crates/engine" }
+squire-link = { path = "crates/link" }
+squire-runtime = { path = "crates/runtime" }
 
 [profile.dev]
 panic = "abort"

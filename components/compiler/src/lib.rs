@@ -1,9 +1,11 @@
 //! Squire's on-device compiler: Wasmtime's Cranelift-based compiler, built
 //! as a WebAssembly component.
 //!
-//! It exports one function (`wit/compiler.wit`) that turns a WebAssembly
-//! component into Wasmtime's precompiled format, targeting Pulley bytecode,
-//! with the engine configuration the kernel runs (`squire_engine::config`).
+//! It exports two functions (`wit/compiler.wit`): `compile-component` turns
+//! a WebAssembly component into Wasmtime's precompiled format, targeting
+//! Pulley bytecode, with the engine configuration the kernel runs
+//! (`squire_engine::config`); `compose` links components into one, so that
+//! their calls to each other need no kernel code (milestone 4).
 //!
 //! The boot image carries this component already compiled to Pulley (by
 //! `tools/mkimage`, the one host compilation step), and the kernel uses it to
@@ -34,6 +36,97 @@ impl Guest for Compiler {
         let engine = wasmtime::Engine::new(&squire_engine::config()).map_err(|e| format!("{e:?}"))?;
         engine.precompile_component(&wasm).map_err(|e| format!("{e:?}"))
     }
+
+    fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
+        compose(socket, plugs)
+    }
 }
 
 export!(Compiler);
+
+/// Plug the exports of `plugs` into the imports of `socket`, with
+/// `wac-graph` (as `wac plug` does).
+fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
+    use wac_graph::{CompositionGraph, EncodeOptions, types::Package};
+
+    let mut graph = CompositionGraph::new();
+    let mut register = |name: &str, bytes: Vec<u8>| {
+        let package = Package::from_bytes(name, None, bytes, graph.types_mut())
+            .map_err(|e| format!("{name}: {e:#}"))?;
+        graph
+            .register_package(package)
+            .map_err(|e| format!("{name}: {}", chain(&e)))
+    };
+    let socket = register("socket", socket)?;
+    let plugs = plugs
+        .into_iter()
+        .enumerate()
+        .map(|(i, bytes)| register(&format!("plug {i}"), bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+    wac_graph::plug(&mut graph, plugs, socket).map_err(|e| chain(&e))?;
+    graph.encode(EncodeOptions::default()).map_err(|e| chain(&e))
+}
+
+/// An error and its causes, as one message.
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut message = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        message += ": ";
+        message += &cause.to_string();
+        source = cause.source();
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compose;
+    use wac_graph::types::{Package, Types};
+
+    /// Exports `test:x/api` with `f: func() -> u32`.
+    const PLUG: &str = r#"(component
+        (core module $m (func (export "f") (result i32) (i32.const 42)))
+        (core instance $i (instantiate $m))
+        (func $f (result u32) (canon lift (core func $i "f")))
+        (instance $api (export "f" (func $f)))
+        (export "test:x/api" (instance $api)))"#;
+
+    /// Imports `test:x/api` and `test:x/log`, exports `g`, which calls `f`.
+    const SOCKET: &str = r#"(component
+        (import "test:x/api" (instance $api (export "f" (func (result u32)))))
+        (import "test:x/log" (instance $log (export "log" (func))))
+        (alias export $api "f" (func $f))
+        (core func $f (canon lower (func $f)))
+        (core module $m (import "" "f" (func $f (result i32)))
+            (func (export "g") (result i32) (call $f)))
+        (core instance $i (instantiate $m (with "" (instance (export "f" (func $f))))))
+        (func (export "g") (result u32) (canon lift (core func $i "g"))))"#;
+
+    fn wasm(wat: &str) -> Vec<u8> {
+        wat::parse_str(wat).unwrap()
+    }
+
+    #[test]
+    fn plugs_fill_the_imports_they_export() {
+        let composed = compose(wasm(SOCKET), vec![wasm(PLUG)]).unwrap();
+        let mut types = Types::default();
+        let package = Package::from_bytes("composed", None, composed, &mut types).unwrap();
+        let world = &types[package.ty()];
+        // `api` is linked inside; `log` is still needed from outside.
+        assert_eq!(world.imports.keys().collect::<Vec<_>>(), ["test:x/log"]);
+        assert_eq!(world.exports.keys().collect::<Vec<_>>(), ["g"]);
+    }
+
+    #[test]
+    fn plugs_that_fit_nothing_are_an_error() {
+        let err = compose(wasm(PLUG), vec![wasm(PLUG)]).unwrap_err();
+        assert!(err.contains("no matching imports"), "{err}");
+    }
+
+    #[test]
+    fn invalid_components_are_an_error() {
+        let err = compose(b"not wasm".to_vec(), vec![]).unwrap_err();
+        assert!(err.starts_with("socket: "), "{err}");
+    }
+}

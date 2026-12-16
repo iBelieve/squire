@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # End-to-end test: build the kernel and the boot image, boot them in QEMU and
-# check the serial output: the compiler component compiles the hello component
-# on the device, hello greets its command line argument through the console
-# import, then the timer ticks. The kernel
-# powers off by itself after a few seconds of ticking (`test-exit-after`),
-# and on panic.
+# check the serial output: the compiler component compiles the components on
+# the device; hello greets its command line argument through the console
+# import; ping calls pong, first over kernel links and then composed with it
+# on the device (fused links), and the kernel times both; then the timer
+# ticks. The kernel powers off by itself after a few seconds of ticking
+# (`test-exit-after`), and on panic.
 #
 #   tools/qemu-test.sh [--debug]
 #
@@ -99,11 +100,23 @@ expected=(
     "heap: ok"
     "timer: 100 Hz"
     "wasm: loaded the compiler component"
-    "wasm: compiled hello.wasm"
+    "wasm: compiled pong ("
+    "wasm: compiled hello ("
     "[hello] hello from a WebAssembly component!"
     "[hello] hello, Squire!"
     "[hello] fib(90) = 2880067194370816120"
     "wasm: hello finished"
+    "wasm: compiled ping ("
+    "wasm: running ping with kernel links to pong"
+    "[ping] pong echoed \"hello from ping\""
+    "[ping] pong's counter: 40 + 2 = 42"
+    "wasm: ping finished"
+    "wasm: composing ping with pong on the device (fused links)"
+    "wasm: compiled ping+pong ("
+    "[ping] pong echoed \"hello from ping\""
+    "[ping] pong's counter: 40 + 2 = 42"
+    "wasm: ping finished"
+    "bench: calls from ping to pong"
     "tick 1s"
 )
 if ((seconds > 1)); then
@@ -117,4 +130,16 @@ for pattern in "${expected[@]}"; do
     line=$((line + found))
 done
 
-echo "PASS: kernel booted, compiled and ran the hello component, ticked for ${seconds}s and powered off"
+# Every call was timed over both kinds of link.
+serial=$(tr -d '\r' <"$log")
+for row in "local call (baseline)" "pong.nop" "counter.add" "new counter + drop" "echo, 16 B string" "echo, 4 KiB string"; do
+    grep -qE "^bench:   ${row//[().+]/.} +[0-9]+ +[0-9]+\$" <<<"$serial" ||
+        fail "expected a fused and a kernel link timing for \"$row\""
+done
+grep -qE "^bench:   kernel calls pong\.nop +- +[0-9]+\$" <<<"$serial" ||
+    fail "expected a timing for the kernel calling pong"
+if grep -qE "^(wasm|bench): .*(cannot|failed|trapped)" <<<"$serial"; then
+    fail "a component failed"
+fi
+
+echo "PASS: kernel booted, compiled and ran hello, linked ping to pong both ways and timed the calls, ticked for ${seconds}s and powered off"
