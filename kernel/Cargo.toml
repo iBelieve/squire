@@ -15,7 +15,7 @@ bench = false
 [dependencies]
 fdt = "0.1.5"
 linked_list_allocator = "0.10.5"
-spin = { version = "0.10", default-features = false, features = ["spin_mutex"] }
+spin = { version = "0.12", default-features = false, features = ["spin_mutex"] }
 
 [profile.dev]
 panic = "abort"
