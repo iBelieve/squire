@@ -30,8 +30,13 @@ interface kernel {
   /// Who provides an import.
   variant provider {
     /// The kernel itself. It provides the interfaces in the `capabilities`
-    /// world below.
+    /// world below, except `squire:hw/device`.
     kernel,
+    /// The kernel, with the device of this name, such as `uart`: for a
+    /// driver's `squire:hw/device` import (milestone 7). A device has one
+    /// driver at a time: an instance holds it from its start until it is
+    /// gone.
+    device(string),
     /// An instance started before, which exports the interface under the
     /// same name. It is shared: every instance linked to it calls the same
     /// one, each through a kernel link of its own.
@@ -45,6 +50,20 @@ interface kernel {
     provider: provider,
   }
 
+  /// What the kernel does when an instance traps: the planning doc's
+  /// supervisor decision (milestone 7). Either way, the instance is gone,
+  /// and the call that trapped fails: the call's caller gets an error if
+  /// the function returns a `result` whose error is a `string` or nothing,
+  /// and traps too otherwise.
+  enum on-trap {
+    /// Leave it stopped: calls to it fail from then on.
+    stop,
+    /// Start a fresh instance of the same component in its place, linked
+    /// the same way, so that later calls reach it. Up to 5 times a minute;
+    /// after that it stays stopped.
+    restart,
+  }
+
   /// A running instance of a component, in a store of its own.
   resource instance {
     /// Start an instance of `component` called `name` (the console labels
@@ -52,14 +71,16 @@ interface kernel {
     /// Every import needs exactly one link: a component can use nothing it
     /// was not given. A spawned instance cannot provide links (see
     /// `spawn`), and a name stays taken while an instance with it is alive,
-    /// spawned ones included.
-    start: static func(name: string, component: borrow<component>, links: list<link>) -> result<instance, string>;
+    /// spawned ones included. `on-trap` says what happens if it traps; a
+    /// restarted instance serves calls, but does not `run` again.
+    start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<instance, string>;
 
     /// Call its `run` export (from the `squire:console/app` world) with
     /// `args`, and wait for it to return. Other tasks run meanwhile. A trap
-    /// in it is an error too, and after one the instance cannot be called
-    /// again. Waits for calls the instance is serving to finish first. An
-    /// error if it runs in a task of its own (`spawn`).
+    /// in it is an error too, and after one the instance is stopped or
+    /// restarted, as its `on-trap` says. Waits for calls the instance is
+    /// serving to finish first. An error if it runs in a task of its own
+    /// (`spawn`).
     run: func(args: list<string>) -> result<_, string>;
 
     /// Like `run`, but in a task of its own, without waiting: the kernel's
@@ -87,4 +108,5 @@ world capabilities {
   import squire:console/console@0.1.0;
   import squire:clock/clock@0.1.0;
   import squire:clock/timer@0.1.0;
+  import squire:hw/device@0.1.0;
 }

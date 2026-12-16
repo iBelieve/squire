@@ -13,7 +13,7 @@ A small `no_std` Rust kernel for aarch64, targeting QEMU's `virt` machine. It wi
 7. Configures the GICv2 and the ARM generic timer (virtual timer, 100 Hz). Each tick advances Wasmtime's epoch.
 8. Creates a Wasmtime engine (`no_std`, Pulley interpreter, component model) and loads the **compiler component** from the boot image. It is Wasmtime's own Cranelift compiler built as WebAssembly, precompiled to Pulley bytecode by `tools/mkimage`.
 9. Has the compiler component compile **init** (`system/init.wasm` in the boot image) on the device and starts it with two imports: the console (`../wit/console.wit`), which prints a line labeled with the component's name, control characters escaped so no component can pass its output off as another's, and `squire:init/kernel` (`../wit/init.wit`), which only init gets. Its arguments are the words after `--` on the kernel command line.
-10. Init follows the composition graph (`../system/boot.graph`): through `squire:init/kernel` it has the kernel compile components, compose them (fused links), start instances with each import linked to the kernel (the console, a clock, a timer) or to another instance (kernel links, `../crates/link`), and call their `run` exports, waiting for them (`run`) or in tasks of their own (`spawn`). The kernel starts an instance only if every import it has is linked to something that provides it with the same type. Each instance gets its own store with a 64 MiB memory limit (the compiler 256 MiB), so a guest cannot run the kernel heap dry; a step that fails or traps is reported and init carries on.
+10. Init follows the composition graph (`../system/boot.graph`, the driver and the shell; `../system/demos.graph` has the demos of milestones 3 to 6): through `squire:init/kernel` it has the kernel compile components, compose them (fused links), start instances with each import linked to the kernel (the console, a clock, a timer, a device) or to another instance (kernel links, `../crates/link`), and call their `run` exports, waiting for them (`run`) or in tasks of their own (`spawn`). The kernel starts an instance only if every import it has is linked to something that provides it with the same type. Each instance gets its own store with a 64 MiB memory limit (the compiler 256 MiB), so a guest cannot run the kernel heap dry; a step that fails or traps is reported and init carries on. An instance that traps is stopped, or restarted if the graph says `restart`; its callers' calls in progress fail, with an error result where the function has one. A driver gets a device (`src/devices.rs`, `../wit/hw.wit`): the UART's registers that the kernel shares, each access checked, and its interrupt. The interrupt handler masks the line and raises a signal (`squire_sched::Signal`), and the scheduler wakes the driver that waits for it.
 11. Once init has finished, prints a line every second, with the timer interrupts and preemptions since, while the instances init spawned keep running.
 
 All of this runs on the scheduler (`../crates/sched`): init's task, the tasks init spawns, and the kernel's own task (step 11). Calls into WebAssembly are async, each on a Wasmtime fiber (a stack of its own), so a guest that waits (for the timer, or for a busy component) lets the other tasks run. Each timer tick advances Wasmtime's epoch, and a guest that reaches its next function entry or loop header after that yields to the scheduler, so a guest that never waits cannot keep the CPU for more than a tick. When no task is ready, the kernel waits for the next interrupt (`wfi`).
@@ -32,6 +32,7 @@ Wasmtime needs very little from the kernel (`wasm.rs`): a heap, two thread-local
 | `src/mmu.rs` | Identity map and turning on the MMU (tables built by `paging.rs`) |
 | `src/wasm.rs` | Wasmtime: platform hooks, the engine, and the console and clock for `squire-runtime` |
 | `src/uart.rs` | PL011 serial console, `print!` and `println!` |
+| `src/devices.rs` | The devices drivers can get: the UART's input registers and interrupt |
 | `src/dtb.rs` | Device tree probing |
 | `src/frame.rs` | Physical frame allocator (on top of `bitmap.rs`) |
 | `src/heap.rs` | Global allocator |
@@ -46,7 +47,7 @@ Wasmtime needs very little from the kernel (`wasm.rs`): a heap, two thread-local
 cargo run              # debug build
 cargo run --release
 SQUIRE_CMDLINE="test-exit-after=3" cargo run   # power off 3 seconds after init has finished
-SQUIRE_CMDLINE="-- system/boot.graph" cargo run   # words after -- are init's arguments: the graphs to follow
+SQUIRE_CMDLINE="-- system/demos.graph system/boot.graph" cargo run   # words after -- are init's arguments: the graphs to follow
 SQUIRE_GDB=1 cargo run # wait for gdb: gdb ../target/aarch64-unknown-none/debug/squire-kernel -ex 'target remote :1234'
 ```
 
@@ -57,7 +58,7 @@ Debug builds compile the Pulley interpreter with optimizations (see the root `Ca
 ## Testing
 
 - **Unit tests** cover the hardware-independent code in the library crate (`src/lib.rs`), built for the host: `cargo test --lib --target $(rustc -vV | sed -n 's/^host: //p')`. They also run under Miri in CI.
-- **End-to-end test:** `../tools/qemu-test.sh` boots the release build and the boot image with `test-exit-after=3` and checks the serial output: init compiled on the device follows `system/boot.graph` (`hello` greets the argument the graph gives it, `ping` calls `pong` over both kinds of link and prints a complete timing table each way, two `spinner`s start looping forever, and `beat`'s ticks and tocks interleave), then `system/tests/no-console.graph`, where `hello` has no console link and so cannot start. After init, both spinners must keep making progress for the 3 seconds the kernel counts. The kernel powers off through PSCI when done, or as soon as it panics.
+- **End-to-end test:** `../tools/qemu-test.sh` boots the release build and the boot image with `test-exit-after=5` and checks the serial output: init compiled on the device follows `system/demos.graph` (`hello` greets the argument the graph gives it, `ping` calls `pong` over both kinds of link and prints a complete timing table each way, two `spinner`s start looping forever, and `beat`'s ticks and tocks interleave), then `system/tests/no-console.graph`, where `hello` has no console link and so cannot start, then `system/boot.graph`, the driver and the shell. After init, the test types commands at the serial console and checks the shell's answers, then types Ctrl-\ to crash the driver and checks that the kernel restarted it and the shell still answers. Both spinners must keep making progress for the 5 seconds the kernel counts. The kernel powers off through PSCI when done, or as soon as it panics.
 - `../tools/check.sh` runs everything CI runs.
 
 Code that touches hardware lives in the binary crate (`src/main.rs` and its modules). Keep anything that can be tested without hardware in the library, so it gets unit tests.

@@ -10,6 +10,23 @@ A small, exploratory operating system: a tiny Rust kernel hosting WebAssembly co
 
 ## Status
 
+Milestone 7: the first driver as a component. The PL011 UART driver ([`drivers/pl011`](drivers/pl011)) is an ordinary component. The kernel gives it a device ([`wit/hw.wit`](wit/hw.wit)): the UART's registers, only those it needs and only the bits it may write (the kernel keeps the line setup for its own console), and its interrupt line, which the driver waits on. Typing at the serial console reaches the **shell** ([`system/shell`](system/shell)) through the driver, over a kernel link to `squire:serial/port` ([`wit/serial.wit`](wit/serial.wit)). The composition graph ([`system/boot.graph`](system/boot.graph)) is now just that:
+
+```
+component pl011 = drivers/pl011.wasm
+instance serial = pl011 restart
+    console <- kernel
+    device <- kernel uart
+
+component shell = system/shell.wasm
+instance shell = shell
+    console <- kernel
+    port <- serial
+spawn shell
+```
+
+Typing Ctrl-\ makes the driver trap on purpose. The planning doc's crash decision is now built: the instance is gone, the call in progress fails, and its supervisor decides on a restart. The shell's `read` returns `result<list<u8>, string>`, so the shell gets an error rather than trapping too; `restart` in the graph has the kernel start a fresh driver in its place (at most 5 times a minute), and the shell carries on with it. The QEMU test types commands, crashes the driver and checks the shell still answers.
+
 Milestone 6: async and scheduling. Everything runs as a task on the kernel's scheduler ([`crates/sched`](crates/sched)): init, each instance it spawns, and the kernel's own bookkeeping. Every call into WebAssembly is async (Wasmtime's `call_async`), and a guest gives the CPU back in two ways: when it waits, and when the timer interrupt advances Wasmtime's epoch, 100 times a second. So a component that loops forever without calling anything still shares the CPU. The composition graph can `spawn` an instance's `run` in a task of its own:
 
 ```
@@ -26,11 +43,11 @@ spawn spinner-2
 
 Both spinners count in a loop that never ends and never waits, and both keep printing their progress, as does everything else (the QEMU test checks it). The kernel is also an async host for the component model, the ABI that WASI 0.3 is built on: apps export `run` as an `async func`, and the kernel's timer (`squire:clock/timer`, [`wit/clock.wit`](wit/clock.wit)) is one. `beat` ([`apps/beat`](apps/beat)) waits on it twice at once, a tick every 300 ms and a tock every 500 ms, so they interleave inside one component.
 
-Milestone 5 made init ([`system/init`](system/init)) the one component the kernel starts, with an interface no other component gets ([`wit/init.wit`](wit/init.wit)): compile a component, compose components, start an instance with each import linked to the kernel or to another instance, and run or spawn it. Init follows the **composition graph** ([`system/boot.graph`](system/boot.graph)), which is the boot configuration and the security policy in one: a component can use exactly what its links give it, and a component with an import left unlinked does not start. Take out hello's console link and hello cannot log (`system/tests/no-console.graph`, which the QEMU test checks).
+Milestone 5 made init ([`system/init`](system/init)) the one component the kernel starts, with an interface no other component gets ([`wit/init.wit`](wit/init.wit)): compile a component, compose components, start an instance with each import linked to the kernel or to another instance, and run or spawn it. Init follows the **composition graph** (the demos are in [`system/demos.graph`](system/demos.graph)), which is the boot configuration and the security policy in one: a component can use exactly what its links give it, and a component with an import left unlinked does not start. Take out hello's console link and hello cannot log (`system/tests/no-console.graph`, which the QEMU test checks).
 
 The graph also wires `ping` to `pong` both ways from milestone 4: over **kernel links** to one shared `pong` instance (each component in its own Wasmtime store, the kernel forwarding every call, [`crates/link`](crates/link)), and composed with `pong` into one component on the device (**fused links**, no kernel code between them). Under QEMU (Pulley interpreter, release build) a call that does nothing costs about 2.6 µs over a fused link and 27 to 37 µs over a kernel link, against 0.8 to 1.2 µs for a call inside one component. Before milestone 6 it was 1.3 and 4.9 µs: Wasmtime's component-model concurrency, which the async host needs, keeps track of a task for every call between components, and the kernel link now waits its turn for the callee and calls it on a fiber of its own.
 
-Milestones 1 (boot on aarch64 in QEMU's `virt` machine), 2 (Wasmtime compiling on the device), 3 (apps as components in the `squire:console` world, [`wit/console.wit`](wit/console.wit)) and 4 (two components talking) are done too. Next: the first driver as a component.
+Milestones 1 (boot on aarch64 in QEMU's `virt` machine), 2 (Wasmtime compiling on the device), 3 (apps as components in the `squire:console` world, [`wit/console.wit`](wit/console.wit)) and 4 (two components talking) are done too. Next: a tiny shell that starts and stops components, and storage.
 
 This is a hobby project, built for fun and curiosity.
 
@@ -40,7 +57,8 @@ You need [rustup](https://rustup.rs) and QEMU (`qemu-system-aarch64`: `brew inst
 
 ```sh
 cd kernel
-cargo run --release       # build the kernel and boot image, boot in QEMU; quit with Ctrl-A X
+cargo run --release       # build the kernel and boot image, boot in QEMU to the shell; quit with Ctrl-A X
+SQUIRE_CMDLINE="-- system/demos.graph system/boot.graph" cargo run --release   # the demos too
 ```
 
 ```sh
@@ -55,7 +73,7 @@ See [kernel/README.md](kernel/README.md) for more.
 
 On the host, once per build:
 
-1. `cargo` builds `components/compiler` (Wasmtime's Cranelift compiler), init (`system/init`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`) and the services (`components/pong`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
+1. `cargo` builds `components/compiler` (Wasmtime's Cranelift compiler), init and the shell (`system/init`, `system/shell`), the driver (`drivers/pl011`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`) and the services (`components/pong`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
 2. `tools/mkimage` turns them into components (packaging, not compilation), precompiles the compiler to Pulley bytecode, and packs it with the other components and the composition graph into `boot.img`, a tar archive.
 
 On the device, every boot:
@@ -63,9 +81,10 @@ On the device, every boot:
 1. QEMU loads the kernel and hands it `boot.img` as an initrd.
 2. The kernel loads the precompiled compiler component into Wasmtime.
 3. The compiler compiles init to Pulley bytecode, on the device, and the kernel starts it, as a task on its scheduler, with the console and `squire:init/kernel`. The words after `--` on the kernel command line are init's arguments: the graphs to follow, if not `system/boot.graph`.
-4. Init follows the graph: it has the kernel compile each component it names, start instances with the links it lists, and call their `run` exports. `hello` greets its arguments through `print`.
-5. `ping` imports `pong`, so the graph runs it twice: once linked to the `pong` instance through the kernel, once composed with `pong` into one component by the compiler. `ping` times calls of each kind both ways.
-6. Init spawns two `spinner` instances, which run forever in tasks of their own, and runs `beat` while they do. Once init is done the spinners keep going, preempted by the timer, alongside the kernel's own task.
+4. Init follows the graph: it has the kernel compile each component it names, start instances with the links it lists, and call their `run` exports. In `system/boot.graph` that is the driver, linked to the UART, and the shell, linked to the driver, spawned to run forever.
+5. Typing raises the UART's interrupt. The kernel masks it and raises a signal that the scheduler sees on its next pass; it wakes the driver, which was waiting for it inside the shell's `read`. The driver reads the bytes and returns them to the shell, which echoes them through the driver's `write`.
+
+With `system/demos.graph`, `hello` greets its arguments, `ping` calls `pong` over both kinds of link and times them, two `spinner`s run forever in tasks of their own, and `beat` waits on two timers at once.
 
 The kernel and `squire-mkimage run` (the same on a host, for debugging) share this code: [`crates/runtime`](crates/runtime).
 
@@ -77,10 +96,11 @@ Squire is a monorepo: the kernel, the system components, the shell, built-in app
 
 ```
 kernel/      Rust no_std kernel for aarch64 (boot, memory, interrupts, Wasmtime runtime, linker, scheduler)
-wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, init, the compiler, ping, demos)
-components/  Base components: on-device compiler and pong (today); console, storage, WASI adapter, drivers (planned)
+wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, devices, serial ports, init, the compiler, ping, demos)
+components/  Base components: on-device compiler and pong (today); console, storage, WASI adapter (planned)
+drivers/     Drivers, as components: the PL011 UART (today)
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler)
-system/      Higher-level OS: init and the boot composition graph (today); supervisors, shell, file browser, providers (planned)
+system/      Higher-level OS: init, the composition graphs and the shell (today); file browser, providers (planned)
 apps/        Built-in apps (today: hello, ping, spinner and beat, squire:console components)
 lang/        The Squire language (later)
 tools/       Boot image builder (mkimage), QEMU runner, dev scripts

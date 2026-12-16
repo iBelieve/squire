@@ -21,6 +21,13 @@
 //! [`squire_link`]), and runs them (milestone 5). Nothing else is started
 //! by the runtime, so what init links is all that any component can do.
 //!
+//! Init can also link a driver to a device (milestone 7): the device's
+//! registers and interrupt line, through `squire:hw/device` (see
+//! [`devices`]). And it says what happens when an instance traps: the
+//! instance is gone, the call that trapped fails (its caller gets an error
+//! where the function has one), and the instance stays stopped or a fresh
+//! one takes its place, up to [`MAX_RESTARTS`] times a minute.
+//!
 //! All of it runs as tasks on the kernel's scheduler (milestone 6). Every
 //! call into WebAssembly is async: a guest gives the CPU back when it waits
 //! (for a timer, or for a busy component it calls) and when the timer
@@ -32,6 +39,7 @@
 
 extern crate alloc;
 
+pub mod devices;
 mod init;
 
 use alloc::format;
@@ -69,10 +77,23 @@ mod console {
 /// components to (`wit/init.wit`).
 mod capabilities {
     wasmtime::component::bindgen!({
-        path: ["../../wit/console.wit", "../../wit/clock.wit", "../../wit/init.wit"],
+        path: [
+            "../../wit/console.wit",
+            "../../wit/clock.wit",
+            "../../wit/hw.wit",
+            "../../wit/init.wit",
+        ],
         world: "squire:init/capabilities",
-        imports: { "squire:clock/timer.wait-for": trappable },
-        with: { "squire:console/console": crate::console::squire::console::console },
+        imports: {
+            "squire:clock/timer.wait-for": trappable,
+            "squire:hw/irq.[method]line.wait": async | trappable,
+            default: trappable,
+        },
+        with: {
+            "squire:console/console": crate::console::squire::console::console,
+            "squire:hw/mmio.registers": crate::devices::Registers,
+            "squire:hw/irq.line": crate::devices::Line,
+        },
     });
 }
 
@@ -90,6 +111,12 @@ pub trait Platform: squire_sched::Clock {
     /// message, a trap with its backtrace) and span lines: the platform has
     /// to show each line safely, the ones after the first indented.
     fn report(&self, prefix: &str, text: &str);
+
+    /// The devices that init can link drivers to. None by default (a host
+    /// has no devices to give).
+    fn devices(&self) -> &'static [&'static devices::Device] {
+        &[]
+    }
 }
 
 macro_rules! log {
@@ -118,6 +145,22 @@ const CLOCK: &str = "squire:clock/clock@0.1.0";
 
 /// The timer interface, which the kernel provides.
 const TIMER: &str = "squire:clock/timer@0.1.0";
+
+/// The device interface, which the kernel provides with a device.
+const DEVICE: &str = "squire:hw/device@0.1.0";
+
+/// The interfaces of a device's resources, which the kernel provides with
+/// [`DEVICE`]: a driver imports them too, and the device's link covers
+/// them.
+const DEVICE_TYPES: [&str; 2] = ["squire:hw/mmio@0.1.0", "squire:hw/irq@0.1.0"];
+
+/// The most times an instance restarts within [`RESTART_WINDOW_NS`]. After
+/// that it stays stopped: a component that traps whenever it starts would
+/// otherwise keep the CPU busy restarting.
+pub const MAX_RESTARTS: usize = 5;
+
+/// See [`MAX_RESTARTS`]: a minute.
+pub const RESTART_WINDOW_NS: u64 = 60_000_000_000;
 
 /// Where init is in the boot image.
 pub const INIT: &str = "system/init.wasm";
@@ -274,11 +317,13 @@ impl Compiler {
     }
 }
 
-/// A component instance's store data: its name, limits and kernel links.
+/// A component instance's store data: its name, limits, kernel links, and
+/// the device it drives, if it is a driver.
 struct Guest {
     name: String,
     limits: Limits,
     links: Links<Guest>,
+    device: Option<devices::Claim>,
     platform: &'static dyn Platform,
     scheduler: Handle,
     /// Its `wait-for` calls in progress (see [`MAX_TIMERS`]).
@@ -295,6 +340,7 @@ impl Guest {
             name: name.into(),
             limits: Limits::new(budget),
             links: Links::new(scheduler.clone(), Default::default()),
+            device: None,
             platform,
             scheduler: scheduler.clone(),
             timers: Arc::default(),
@@ -317,8 +363,8 @@ impl console::squire::console::console::Host for Guest {
 }
 
 impl capabilities::squire::clock::clock::Host for Guest {
-    fn now(&mut self) -> u64 {
-        self.platform.now_ns()
+    fn now(&mut self) -> Result<u64> {
+        Ok(self.platform.now_ns())
     }
 }
 
@@ -350,14 +396,28 @@ impl<T> capabilities::squire::clock::timer::HostWithStore<T> for HasSelf<Guest> 
 }
 
 /// Link `interface` to the kernel's own implementation of it in `linker`.
-/// An error if the kernel does not provide it.
+/// An error if the kernel does not provide it, or only with a device.
 fn link_to_kernel(linker: &mut Linker<Guest>, interface: &str) -> Result<()> {
     match interface {
         CONSOLE => console::squire::console::console::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         CLOCK => capabilities::squire::clock::clock::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         TIMER => capabilities::squire::clock::timer::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
+        DEVICE => bail!("the kernel provides {interface} only with a device"),
+        _ if DEVICE_TYPES.contains(&interface) => bail!("the kernel provides {interface} with a device"),
         _ => bail!("the kernel does not provide {interface}"),
     }
+}
+
+/// Link `interface`, which must be `squire:hw/device`, to the kernel's
+/// implementation of it in `linker`, for the device the guest holds.
+fn link_to_device(linker: &mut Linker<Guest>, interface: &str) -> Result<()> {
+    use capabilities::squire::hw::{device, irq, mmio};
+    if interface != DEVICE {
+        bail!("a device provides {DEVICE}, not {interface}");
+    }
+    mmio::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
+    irq::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
+    device::add_to_linker::<_, HasSelf<_>>(linker, |g| g)
 }
 
 /// Have a store's guests yield to the scheduler whenever the timer advances

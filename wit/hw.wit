@@ -1,0 +1,58 @@
+package squire:hw@0.1.0;
+
+/// A device's memory-mapped registers, as the kernel hands them to a
+/// driver. Only the registers the kernel lets the driver use, and only the
+/// bits of them it may write: a device the kernel shares with the driver
+/// (the serial port, whose output the kernel keeps for its own console)
+/// stays shared safely.
+interface mmio {
+  resource registers {
+    /// Read the 32-bit register at byte `offset`. Traps if the driver may
+    /// not read it.
+    read32: func(offset: u32) -> u32;
+
+    /// Write `value` to the 32-bit register at byte `offset`. Traps if the
+    /// driver may not write it, or not those bits of it.
+    write32: func(offset: u32, value: u32);
+
+    /// Write each of `values` to the register at `offset`, in order, in
+    /// one go: to feed a device's FIFO (Linux's `writesl`). The same checks
+    /// as `write32`, for each value; at most 4096 values.
+    write32-each: func(offset: u32, values: list<u32>);
+  }
+}
+
+/// A device's interrupt line.
+interface irq {
+  resource line {
+    /// Wait for the interrupt. The kernel unmasks the line while the driver
+    /// waits, and masks it again when it fires, so the driver handles what
+    /// caused it (for a level-triggered line, makes the device lower it)
+    /// before it waits again. Other tasks run meanwhile.
+    wait: func();
+  }
+}
+
+/// The device a driver was given: init's composition graph links this
+/// import to the kernel with a device's name (`device <- kernel uart`). A
+/// device has one driver at a time.
+interface device {
+  use mmio.{registers};
+  use irq.{line};
+
+  /// What the device is, as the device tree says (`arm,pl011`).
+  compatible: func() -> string;
+
+  /// Its registers.
+  mmio: func() -> registers;
+
+  /// Its interrupt line.
+  interrupt: func() -> line;
+}
+
+/// A driver: a component that gets a device and nothing else from the
+/// kernel, except the console to log on.
+world driver {
+  import squire:console/console@0.1.0;
+  import device;
+}

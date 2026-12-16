@@ -7,7 +7,9 @@
 //! starts it on Wasmtime. Init follows the composition graph in the boot
 //! image to compile, link and run everything else (milestones 2 to 5).
 //! Everything runs as tasks on the scheduler (`squire-sched`), and the timer
-//! preempts guests that run for longer than a tick (milestone 6).
+//! preempts guests that run for longer than a tick (milestone 6). Drivers
+//! are components too: init can give one a device's registers and
+//! interrupt, such as the UART's input (milestone 7).
 //!
 //! Kernel command line options (QEMU `-append`):
 //!
@@ -27,6 +29,7 @@ extern crate alloc;
 mod uart;
 
 mod arch;
+mod devices;
 mod dtb;
 mod exceptions;
 mod frame;

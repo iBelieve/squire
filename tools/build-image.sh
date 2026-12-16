@@ -33,6 +33,8 @@ components=(
     pong=services/pong.wasm
     spinner=apps/spinner.wasm
     beat=apps/beat.wasm
+    pl011=drivers/pl011.wasm
+    shell=system/shell.wasm
 )
 
 wasm_crates=(-p squire-compiler)
@@ -43,7 +45,7 @@ cargo build --quiet --target wasm32-unknown-unknown --profile wasm "${wasm_crate
 cargo build --quiet --release -p squire-mkimage >&2
 
 wasm_dir="$target_dir/wasm32-unknown-unknown/wasm"
-files=("system/boot.graph=$root/system/boot.graph")
+files=("system/boot.graph=$root/system/boot.graph" "system/demos.graph=$root/system/demos.graph")
 for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")

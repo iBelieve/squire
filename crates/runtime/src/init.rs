@@ -18,20 +18,35 @@
 //! of its own, which outlives init's handle to the instance. The kernel
 //! keeps count of every instance that is alive, spawned or not, so names
 //! stay unique and the number of instances bounded.
+//!
+//! Init also says what happens when an instance traps (milestone 7): it
+//! stays stopped, or a fresh instance of the same component, linked the
+//! same way, takes its place ([`Supervise`]). Init can link a driver to a
+//! device ([`crate::devices`]), which the instance holds until it is gone.
 
-use crate::{Budget, Compiler, Guest, INIT, INSTANCES_MEMORY, Platform, console, link_to_kernel};
+use crate::devices::{Claim, Device};
+use crate::{
+    Budget, Compiler, DEVICE_TYPES, Guest, INIT, INSTANCES_MEMORY, MAX_RESTARTS, Platform, RESTART_WINDOW_NS,
+    console, link_to_device, link_to_kernel,
+};
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use squire_link::{Callee, Cleanups, Links};
+use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor};
 use squire_sched::{Handle, OwnedMutexGuard};
-use wasmtime::component::{Component, HasSelf, Linker, Resource};
-use wasmtime::{Engine, Result, Store, bail, format_err};
+use wasmtime::component::{Component, HasSelf, Instance, Linker, Resource};
+use wasmtime::{Engine, Error, Result, Store, WasmBacktrace, bail, format_err};
 
 mod bindings {
     wasmtime::component::bindgen!({
-        path: ["../../wit/console.wit", "../../wit/clock.wit", "../../wit/init.wit"],
+        path: [
+            "../../wit/console.wit",
+            "../../wit/clock.wit",
+            "../../wit/hw.wit",
+            "../../wit/init.wit",
+        ],
         world: "squire:init/init",
         imports: { default: async | trappable },
         exports: { default: async },
@@ -43,7 +58,7 @@ mod bindings {
     });
 }
 
-use bindings::squire::init::kernel::{self, Link, Provider};
+use bindings::squire::init::kernel::{self, Link, OnTrap, Provider};
 
 /// The most instances alive at once, whether init holds handles to them or
 /// they run in tasks of their own. Their memory is bounded by
@@ -243,6 +258,7 @@ impl kernel::HostInstance for Init {
         name: String,
         component: Resource<Loaded>,
         links: Vec<Link>,
+        on_trap: OnTrap,
     ) -> Result<Result<Resource<Running>, String>> {
         let component = self.components.get(&component)?.component.clone();
         // Let instances that are gone go first, with their memory.
@@ -267,7 +283,14 @@ impl kernel::HostInstance for Init {
         let mut providers = Vec::new();
         for link in links {
             let provider = match link.provider {
-                Provider::Kernel => None,
+                Provider::Kernel => Provided::Kernel,
+                Provider::Device(device) => {
+                    let found = self.platform.devices().iter().find(|d| d.name == device);
+                    match found {
+                        Some(device) => Provided::Device(device),
+                        None => return Ok(Err(format!("the kernel has no device called {device}"))),
+                    }
+                }
                 Provider::Instance(instance) => {
                     let provider = self.instances.get(&instance)?;
                     // Its store is busy for as long as its `run` runs, so
@@ -278,13 +301,22 @@ impl kernel::HostInstance for Init {
                             provider.name
                         )));
                     }
-                    Some(provider.callee.clone())
+                    Provided::Instance(provider.callee.clone())
                 }
             };
             providers.push((link.name, provider));
         }
-        let guest = Guest::new(self.platform, &self.scheduler, &name, &self.budget);
-        match start(&self.engine, guest, &component, providers, &self.cleanups).await {
+        let recipe = Recipe {
+            engine: self.engine.clone(),
+            platform: self.platform,
+            scheduler: self.scheduler.clone(),
+            budget: self.budget.clone(),
+            cleanups: self.cleanups.clone(),
+            name: name.clone(),
+            component,
+            links: providers,
+        };
+        match start(recipe, on_trap).await {
             Ok(callee) => {
                 self.live.push((name.clone(), Arc::downgrade(&callee)));
                 self.instances.insert(Running {
@@ -322,7 +354,7 @@ impl kernel::HostInstance for Init {
         self.instances.get_mut(&instance)?.spawned = true;
         let platform = self.platform;
         self.scheduler.spawn(async move {
-            let name = app.store.data().name.clone();
+            let name = app.live.name().to_string();
             match app.run(args).await {
                 Ok(()) => crate::log!(platform, "wasm: {name} finished"),
                 Err(e) => platform.report(&format!("wasm: {name} failed: "), &e),
@@ -342,71 +374,87 @@ impl kernel::HostInstance for Init {
 impl Init {
     /// The instance `instance` as an app, ready to run, once it is done
     /// with the calls it is serving. An error if it runs in a task of its
-    /// own or is not an app.
+    /// own, is stopped, or is not an app.
     async fn app(&self, instance: &Resource<Running>) -> Result<Result<App, String>> {
         let running = self.instances.get(instance)?;
         if running.spawned {
             return Ok(Err(format!("{} runs in a task of its own already", running.name)));
         }
-        let mut store = running.callee.store_owned().await;
-        let callee = &running.callee;
-        Ok(match console::App::new(&mut *store, &callee.instance()) {
-            Ok(app) => Ok(App {
-                app,
-                store,
-                platform: self.platform,
-            }),
-            Err(e) => Err(format!("{} is not an app: {}", store.data().name, e.root_cause())),
+        let mut live = running.callee.lock_owned().await;
+        let app = match live.running() {
+            None => return Ok(Err(format!("{} is stopped: {}", running.name, live.stopped()))),
+            Some((store, instance)) => console::App::new(store, &instance),
+        };
+        Ok(match app {
+            Ok(app) => Ok(App { app, live }),
+            Err(e) => Err(format!("{} is not an app: {}", running.name, e.root_cause())),
         })
     }
 }
 
 /// An instance with a `run` export (from the `squire:console/app` world),
-/// and its store, held until the call is done: the instance runs one call at
-/// a time.
+/// held until the call is done: the instance runs one call at a time.
 struct App {
     app: console::App,
-    store: OwnedMutexGuard<Store<Guest>>,
-    platform: &'static dyn Platform,
+    live: OwnedMutexGuard<Live<Guest>>,
 }
 
 impl App {
-    /// Call `run` with `args`. A trap is reported, and is an error too.
+    /// Call `run` with `args`. A trap is an error, and its supervisor
+    /// reports it, and stops or restarts the instance.
     async fn run(mut self, args: Vec<String>) -> Result<(), String> {
         let app = self.app;
-        let run = self
-            .store
+        let Some((store, _)) = self.live.running() else {
+            return Err(format!("{} is stopped", self.live.name()));
+        };
+        let run = store
             .run_concurrent(async |accessor| app.call_run(accessor, args).await)
             .await
             .and_then(|result| result);
         match run {
             Ok(result) => result,
             Err(trap) => {
-                let name = &self.store.data().name;
-                self.platform
-                    .report(&format!("wasm: {name} trapped: "), &format!("{trap:?}"));
-                Err(format!("trapped: {}", trap.root_cause()))
+                let message = format!("trapped: {}", trap.root_cause());
+                self.live.trapped(trap).await;
+                Err(message)
             }
         }
     }
 }
 
-/// Start an instance of `component` for `guest`, with each of its imports
-/// linked to what `links` says: the kernel (`None`) or a running instance.
-/// An error is a message for init.
-async fn start(
-    engine: &Engine,
-    mut guest: Guest,
-    component: &Component,
-    links: Vec<(String, Option<Arc<Callee<Guest>>>)>,
-    cleanups: &Cleanups,
-) -> Result<Arc<Callee<Guest>>, String> {
-    let name = guest.name.clone();
-    let imports: Vec<String> = component
+/// Who provides an import of an instance.
+#[derive(Clone)]
+enum Provided {
+    Kernel,
+    Device(&'static Device),
+    Instance(Arc<Callee<Guest>>),
+}
+
+/// All it takes to start an instance, again and again.
+#[derive(Clone)]
+struct Recipe {
+    engine: Engine,
+    platform: &'static dyn Platform,
+    scheduler: Handle,
+    budget: Budget,
+    cleanups: Cleanups,
+    name: String,
+    component: Component,
+    /// Who provides each of its imports.
+    links: Vec<(String, Provided)>,
+}
+
+/// Start an instance as `recipe` says, which stops or restarts when it
+/// traps as `on_trap` says. An error is a message for init.
+async fn start(recipe: Recipe, on_trap: OnTrap) -> Result<Arc<Callee<Guest>>, String> {
+    let name = &recipe.name;
+    let imports: Vec<String> = recipe
+        .component
         .component_type()
-        .imports(engine)
+        .imports(&recipe.engine)
         .map(|(name, _)| name.to_string())
         .collect();
+    let links = &recipe.links;
     for (i, (interface, _)) in links.iter().enumerate() {
         if !imports.contains(interface) {
             return Err(format!("{name} does not import {interface}"));
@@ -415,31 +463,124 @@ async fn start(
             return Err(format!("{interface} is linked twice"));
         }
     }
-    if let Some(open) = imports.iter().find(|i| !links.iter().any(|(l, _)| l == *i)) {
+    // A device provides the interfaces of its resources too.
+    let device = links.iter().any(|(_, p)| matches!(p, Provided::Device(_)));
+    let linked = |import: &String| {
+        links.iter().any(|(l, _)| l == import) || (device && DEVICE_TYPES.contains(&import.as_str()))
+    };
+    if let Some(open) = imports.iter().find(|i| !linked(i)) {
         return Err(format!("nothing is linked to its import {open}"));
     }
+    let (store, instance) = instantiate(&recipe).await?;
+    let component = recipe.component.clone();
+    let supervisor = Supervise {
+        recipe,
+        restart: matches!(on_trap, OnTrap::Restart),
+        restarts: Vec::new(),
+    };
+    Ok(Callee::new(
+        &supervisor.recipe.name.clone(),
+        store,
+        instance,
+        &component,
+        Some(Box::new(supervisor)),
+    ))
+}
 
-    let mut linker = Linker::new(engine);
-    let mut kernel_links = Links::new(guest.scheduler.clone(), cleanups.clone());
-    for (interface, provider) in links {
+/// A store with an instance in it, as `recipe` says, its imports checked
+/// already. An error is a message for init.
+async fn instantiate(recipe: &Recipe) -> Result<(Store<Guest>, Instance), String> {
+    let mut guest = Guest::new(recipe.platform, &recipe.scheduler, &recipe.name, &recipe.budget);
+    let mut linker = Linker::new(&recipe.engine);
+    let mut kernel_links = Links::new(recipe.scheduler.clone(), recipe.cleanups.clone());
+    for (interface, provider) in &recipe.links {
         let linked = match provider {
-            None => link_to_kernel(&mut linker, &interface),
-            Some(callee) => {
-                let id = kernel_links.add(callee);
-                kernel_links.link(&mut linker, component, &interface, id, |guest: &mut Guest| {
-                    &mut guest.links
-                })
+            Provided::Kernel => link_to_kernel(&mut linker, interface),
+            Provided::Device(device) => {
+                guest.device = Some(Claim::new(device)?);
+                link_to_device(&mut linker, interface)
+            }
+            Provided::Instance(callee) => {
+                let id = kernel_links.add(callee.clone());
+                kernel_links.link(
+                    &mut linker,
+                    &recipe.component,
+                    interface,
+                    id,
+                    |guest: &mut Guest| &mut guest.links,
+                )
             }
         };
         linked.map_err(|e| format!("cannot link {interface}: {}", e.root_cause()))?;
     }
     guest.links = kernel_links;
-    let mut store = Guest::store(engine, guest);
+    let mut store = Guest::store(&recipe.engine, guest);
     let instance = linker
-        .instantiate_async(&mut store, component)
+        .instantiate_async(&mut store, &recipe.component)
         .await
         .map_err(|e| format!("{}", e.root_cause()))?;
-    Ok(Callee::new(store, instance, component))
+    Ok((store, instance))
+}
+
+/// An instance's supervisor: when it traps, report it, and restart it if
+/// init said so, up to [`MAX_RESTARTS`] times within
+/// [`RESTART_WINDOW_NS`].
+struct Supervise {
+    recipe: Recipe,
+    restart: bool,
+    /// When it restarted, within the window.
+    restarts: Vec<u64>,
+}
+
+impl Supervise {
+    async fn restart(&mut self, error: &Error) -> Option<(Store<Guest>, Instance)> {
+        let (platform, name) = (self.recipe.platform, &self.recipe.name);
+        platform.report(&format!("wasm: {name} trapped: "), &trap_report(error));
+        if !self.restart {
+            return None;
+        }
+        let now = self.recipe.scheduler.now_ns();
+        self.restarts
+            .retain(|&then| now.saturating_sub(then) < RESTART_WINDOW_NS);
+        if self.restarts.len() >= MAX_RESTARTS {
+            crate::log!(
+                platform,
+                "wasm: {name} trapped {} times within a minute, so it stays stopped",
+                MAX_RESTARTS + 1
+            );
+            return None;
+        }
+        self.restarts.push(now);
+        match instantiate(&self.recipe).await {
+            Ok(fresh) => {
+                crate::log!(
+                    platform,
+                    "wasm: restarted {name} ({} of at most {MAX_RESTARTS} restarts a minute)",
+                    self.restarts.len()
+                );
+                Some(fresh)
+            }
+            Err(e) => {
+                platform.report(&format!("wasm: cannot restart {name}: "), &e);
+                None
+            }
+        }
+    }
+}
+
+/// What to report about the trap `error`: its cause first, then where it
+/// happened.
+fn trap_report(error: &Error) -> String {
+    match error.downcast_ref::<WasmBacktrace>() {
+        Some(backtrace) => format!("{}\n{backtrace}", error.root_cause()),
+        None => format!("{error:?}"),
+    }
+}
+
+impl Supervisor<Guest> for Supervise {
+    fn restart<'a>(&'a mut self, error: &'a Error) -> Restarted<'a, Guest> {
+        Box::pin(Supervise::restart(self, error))
+    }
 }
 
 /// Whether `name` can name an instance.

@@ -2,61 +2,31 @@
 #
 #   component NAME = PATH                    compile the component in PATH
 #   component NAME = compose SOCKET PLUG...  fuse components (fused links)
-#   instance NAME = COMPONENT                start an instance of COMPONENT
+#   instance NAME = COMPONENT [restart]      start an instance of COMPONENT,
+#                                            restarted if it traps
 #       IMPORT <- kernel                     link one of its imports to the kernel
+#       IMPORT <- kernel DEVICE              or to the kernel with a device
 #       IMPORT <- INSTANCE                   or to an instance started above
 #   run INSTANCE [ARG...]                    call the instance's run export
 #   spawn INSTANCE [ARG...]                  the same, in a task of its own
 #
 # An instance needs a link for each of its imports, and those links are all
 # it can use: this file is the boot configuration and the security policy
-# in one. Take out hello's console link and hello cannot log (it cannot even
-# start). See system/init for the details.
+# in one. Take out a component's console link and it cannot log (it cannot
+# even start). See system/init for the details, and system/demos.graph for
+# the demos of milestones 3 to 6.
 
-# hello greets its arguments on the console.
-component hello = apps/hello.wasm
-instance hello = hello
+# The serial driver: an ordinary component, which gets the UART's input
+# registers and interrupt from the kernel, and nothing else but the
+# console. If it traps, the kernel starts a fresh one in its place.
+component pl011 = drivers/pl011.wasm
+instance serial = pl011 restart
     console <- kernel
-run hello Squire
+    device <- kernel uart
 
-# ping calls pong, once over kernel links (pong is an instance of its own,
-# which other instances could share) ...
-component pong = services/pong.wasm
-component ping = apps/ping.wasm
-instance pong = pong
-instance ping = ping
+# The shell reads what is typed through the driver, and runs commands.
+component shell = system/shell.wasm
+instance shell = shell
     console <- kernel
-    clock <- kernel
-    pong <- pong
-run ping
-
-# ... and once composed with pong into one component (fused links: no kernel
-# code between them). ping times its calls both ways.
-component ping+pong = compose ping pong
-instance ping-fused = ping+pong
-    console <- kernel
-    clock <- kernel
-run ping-fused
-
-# Two spinners loop forever and never wait for anything; spawn starts each in a
-# task of its own and goes on at once. The timer preempts them every tick,
-# so both make progress, and so does everything else: init, beat, the
-# kernel's own task. (beat is compiled first: compiling is quicker before
-# the spinners share the CPU.)
-component spinner = apps/spinner.wasm
-component beat = apps/beat.wasm
-instance spinner-1 = spinner
-    console <- kernel
-    clock <- kernel
-instance spinner-2 = spinner
-    console <- kernel
-    clock <- kernel
-spawn spinner-1
-spawn spinner-2
-
-# beat waits on the timer (an async function), two loops at once inside
-# it, while the spinners run. Init waits for it to finish.
-instance beat = beat
-    console <- kernel
-    timer <- kernel
-run beat
+    port <- serial
+spawn shell

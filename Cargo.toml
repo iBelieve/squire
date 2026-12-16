@@ -12,7 +12,9 @@ members = [
     "apps/spinner",
     "apps/beat",
     "components/pong",
+    "drivers/pl011",
     "system/init",
+    "system/shell",
     "tools/mkimage",
 ]
 # The kernel and the WebAssembly crates only build for their own targets, so

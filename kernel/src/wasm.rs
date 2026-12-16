@@ -99,6 +99,10 @@ impl Platform for Kernel {
             println!("    {}", Untrusted(line));
         }
     }
+
+    fn devices(&self) -> &'static [&'static squire_runtime::devices::Device] {
+        &crate::devices::DEVICES
+    }
 }
 
 /// The task that compiles init from the boot image and runs it, with `args`

@@ -6,8 +6,9 @@
 //! # A comment.
 //! component NAME = PATH                      compile the component in PATH
 //! component NAME = compose SOCKET PLUG...    fuse components (fused links)
-//! instance NAME = COMPONENT                  start an instance of COMPONENT
+//! instance NAME = COMPONENT [restart]        start an instance of COMPONENT
 //!     IMPORT <- kernel                       link one of its imports to the kernel
+//!     IMPORT <- kernel DEVICE                or to the kernel with a device
 //!     IMPORT <- INSTANCE                     or to an instance started above
 //! run INSTANCE [ARG...]                      call the instance's run export
 //! spawn INSTANCE [ARG...]                    the same in a task of its own
@@ -19,6 +20,12 @@
 //! name (`console`) when that is unambiguous. Names are defined before they
 //! are used, so the graph has no cycles, and `kernel` is not an instance
 //! name, nor is `init`.
+//!
+//! An instance with `restart` is restarted when it traps (milestone 7): a
+//! fresh instance of the same component, linked the same way, takes its
+//! place. Without it, an instance that traps stays stopped. A link to the
+//! kernel with a device gives a driver the device's registers and
+//! interrupt (`device <- kernel uart`).
 //!
 //! `run` waits for the instance's `run` export to return before the next
 //! step; `spawn` does not wait, and the instance keeps running, alongside
@@ -50,6 +57,8 @@ pub enum StepKind<'a> {
         name: &'a str,
         component: &'a str,
         links: Vec<Link<'a>>,
+        /// Whether it is restarted when it traps.
+        restart: bool,
     },
     Run {
         instance: &'a str,
@@ -81,6 +90,8 @@ pub struct Link<'a> {
 #[derive(Debug, PartialEq)]
 pub enum Provider<'a> {
     Kernel,
+    /// The kernel, with the device of this name.
+    Device(&'a str),
     Instance(&'a str),
 }
 
@@ -88,6 +99,7 @@ impl fmt::Display for Link<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.provider {
             Provider::Kernel => write!(f, "{} <- kernel", self.import),
+            Provider::Device(device) => write!(f, "{} <- kernel {device}", self.import),
             Provider::Instance(name) => write!(f, "{} <- {name}", self.import),
         }
     }
@@ -131,19 +143,22 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                     "an indented line is a link, which belongs under an instance".into(),
                 ));
             };
-            let &[import, "<-", provider] = words.as_slice() else {
-                return Err(error("a link is IMPORT <- kernel, or IMPORT <- INSTANCE".into()));
+            let (import, provider) = match *words.as_slice() {
+                [import, "<-", "kernel", device] => (import, Provider::Device(device)),
+                [import, "<-", provider] => (import, Provider::Instance(provider)),
+                _ => {
+                    return Err(error(
+                        "a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE".into(),
+                    ));
+                }
             };
             if links.iter().any(|l| l.import == import) {
                 return Err(error(format!("{import} is linked twice")));
             }
             let provider = match provider {
-                "kernel" => Provider::Kernel,
-                _ if provider == *name => return Err(error(format!("{name} cannot be linked to itself"))),
-                _ if !instances.contains(&provider) => {
-                    return Err(error(format!("no instance {provider} is started above")));
-                }
-                _ => Provider::Instance(provider),
+                Provider::Instance("kernel") => Provider::Kernel,
+                Provider::Instance(provider) => provider_named(provider, name, &instances).map_err(error)?,
+                device => device,
             };
             links.push(Link { import, provider });
             continue;
@@ -175,7 +190,12 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                     source: Source::File(path),
                 }
             }
-            ["instance", name, "=", component] => {
+            ["instance", name, "=", component, options @ ..] => {
+                let restart = match options {
+                    [] => false,
+                    ["restart"] => true,
+                    _ => return Err(error("an instance can only be followed by restart".into())),
+                };
                 if matches!(*name, "kernel" | "init") {
                     return Err(error(format!("{name} is not a name for an instance")));
                 }
@@ -188,6 +208,7 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                     name,
                     component,
                     links: Vec::new(),
+                    restart,
                 }
             }
             [verb @ ("run" | "spawn"), instance, args @ ..] => {
@@ -210,6 +231,17 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
         steps.push(Step { line, kind });
     }
     Ok(Graph { steps })
+}
+
+/// The instance `provider`, for a link of the instance `name`'s.
+fn provider_named<'a>(provider: &'a str, name: &str, instances: &[&str]) -> Result<Provider<'a>, String> {
+    if provider == name {
+        return Err(format!("{name} cannot be linked to itself"));
+    }
+    if !instances.contains(&provider) {
+        return Err(format!("no instance {provider} is started above"));
+    }
+    Ok(Provider::Instance(provider))
 }
 
 /// Add `name` to `names`, unless it is there already.
@@ -276,7 +308,9 @@ mod tests {
              \t# comments may sit between links\n\
              \tsquire:ping/pong@0.1.0 <- pong\n\
              run ping 10 more\n\
-             spawn pong forever\n",
+             spawn pong forever\n\
+             instance uart = pong restart\n\
+             \x20   device <- kernel uart0\n",
         )
         .unwrap();
         let kinds: Vec<(usize, &StepKind)> = graph.steps.iter().map(|s| (s.line, &s.kind)).collect();
@@ -312,7 +346,8 @@ mod tests {
                     &StepKind::Instance {
                         name: "pong",
                         component: "pong",
-                        links: Vec::new()
+                        links: Vec::new(),
+                        restart: false,
                     }
                 ),
                 (
@@ -323,7 +358,8 @@ mod tests {
                         links: vec![
                             link("console", None),
                             link("squire:ping/pong@0.1.0", Some("pong"))
-                        ]
+                        ],
+                        restart: false,
                     }
                 ),
                 (
@@ -338,6 +374,18 @@ mod tests {
                     &StepKind::Spawn {
                         instance: "pong",
                         args: vec!["forever"]
+                    }
+                ),
+                (
+                    14,
+                    &StepKind::Instance {
+                        name: "uart",
+                        component: "pong",
+                        links: vec![Link {
+                            import: "device",
+                            provider: Provider::Device("uart0")
+                        }],
+                        restart: true,
                     }
                 ),
             ]
@@ -400,7 +448,7 @@ mod tests {
         );
         assert_eq!(
             error("component a = a.wasm\ninstance x = a\n  console kernel"),
-            "line 3: a link is IMPORT <- kernel, or IMPORT <- INSTANCE"
+            "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE"
         );
         assert_eq!(
             error("component a = a.wasm\ninstance x = a\n  c <- kernel\n  c <- kernel"),
@@ -418,6 +466,14 @@ mod tests {
         assert_eq!(
             error("component a = a.wasm\ncomponent b = compose a"),
             "line 2: compose needs a socket and at least one plug"
+        );
+        assert_eq!(
+            error("component a = a.wasm\ninstance x = a forever"),
+            "line 2: an instance can only be followed by restart"
+        );
+        assert_eq!(
+            error("component a = a.wasm\ninstance x = a\n  d <- kernel uart extra"),
+            "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE"
         );
     }
 
@@ -444,5 +500,10 @@ mod tests {
     fn links_display_as_written() {
         assert_eq!(link("console", None).to_string(), "console <- kernel");
         assert_eq!(link("pong", Some("p")).to_string(), "pong <- p");
+        let device = Link {
+            import: "device",
+            provider: Provider::Device("uart"),
+        };
+        assert_eq!(device.to_string(), "device <- kernel uart");
     }
 }
