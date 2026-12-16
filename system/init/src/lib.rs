@@ -1,0 +1,206 @@
+//! Init: the root component (milestone 5).
+//!
+//! The kernel starts init at boot, and nothing else. Init reads the
+//! composition graph (`system/boot.graph`, unless its arguments name other
+//! files in the boot image, which it follows one after the other), then
+//! follows it step by step: compile
+//! components, compose them, start instances with each import linked to the
+//! kernel or to another instance, and run them. It does all of that through
+//! `squire:init/kernel` (`wit/init.wit`), an interface no other component
+//! gets.
+//!
+//! So the graph is both the boot configuration and the security policy:
+//! a component can do exactly what its links in the graph let it do. Take
+//! out its link to the console and it cannot log; in fact it cannot start,
+//! because a component only runs with every import linked.
+//!
+//! A step that fails is reported and the others still run (an instance that
+//! did not start fails the steps that use it). A graph that does not parse
+//! runs no steps at all. The instances a graph started stop once its last
+//! step has run: for now nothing runs after boot (milestone 6 brings tasks
+//! that keep running).
+
+mod graph;
+
+wit_bindgen::generate!({
+    path: ["../../wit/console.wit", "../../wit/clock.wit", "../../wit/init.wit"],
+    world: "squire:init/init",
+    generate_all,
+});
+
+use graph::{Graph, Provider, Source, StepKind};
+use squire::console::console::print;
+use squire::init::kernel::{self, Component, Instance};
+
+/// The graph to follow unless init's arguments name others.
+const DEFAULT_GRAPH: &str = "system/boot.graph";
+
+struct Init;
+
+impl Guest for Init {
+    fn run(args: Vec<String>) -> Result<(), String> {
+        let default = [DEFAULT_GRAPH.to_string()];
+        let paths = match args.get(1..) {
+            Some(paths) if !paths.is_empty() => paths,
+            _ => &default,
+        };
+        let mut components = Components::default();
+        let mut failed = 0;
+        for path in paths {
+            failed += follow_file(path, &mut components);
+        }
+        match failed {
+            0 => Ok(()),
+            1 => Err("1 step failed".into()),
+            n => Err(format!("{n} steps failed")),
+        }
+    }
+}
+
+export!(Init);
+
+/// The components init has, by index. Each file is compiled once, however
+/// many graphs name it.
+#[derive(Default)]
+struct Components {
+    all: Vec<Component>,
+    /// Indexes into `all` of the files compiled so far, by path.
+    files: Vec<(String, usize)>,
+}
+
+impl Components {
+    /// The component in the boot image file `path`, compiled.
+    fn load(&mut self, path: &str) -> Result<usize, String> {
+        if let Some(&(_, i)) = self.files.iter().find(|(p, _)| p == path) {
+            return Ok(i);
+        }
+        let component = Component::load(path).map_err(|e| format!("cannot load {path}: {e}"))?;
+        self.all.push(component);
+        self.files.push((path.into(), self.all.len() - 1));
+        Ok(self.all.len() - 1)
+    }
+}
+
+/// Read, parse and follow the graph in the boot image file `path`, and
+/// return how many steps failed. A graph that cannot be read or parsed
+/// counts as one.
+fn follow_file(path: &str, components: &mut Components) -> usize {
+    let text = match kernel::read(path) {
+        Ok(text) => text,
+        Err(e) => {
+            print(&format!("cannot follow {path}: {e}"));
+            return 1;
+        }
+    };
+    match graph::parse(&text) {
+        Ok(graph) => {
+            print(&format!("following {path} ({} steps)", graph.steps.len()));
+            follow(&graph, components)
+        }
+        Err(e) => {
+            print(&format!("cannot follow {path}: {e}"));
+            1
+        }
+    }
+}
+
+/// Run the steps of `graph` in order, and return how many failed.
+fn follow(graph: &Graph<'_>, components: &mut Components) -> usize {
+    // The graph's names for components (indexes in `components`) and its
+    // instances.
+    let mut named: Vec<(&str, usize)> = Vec::new();
+    let mut instances: Vec<(&str, Instance)> = Vec::new();
+    let mut failed = 0;
+    for step in &graph.steps {
+        let result = match &step.kind {
+            StepKind::Component { name, source } => {
+                load(source, &named, components).map(|component| named.push((name, component)))
+            }
+            StepKind::Instance {
+                name,
+                component,
+                links,
+            } => find(&named, component, "component")
+                .and_then(|&component| start(name, &components.all[component], links, &instances))
+                .map(|instance| {
+                    let wiring: Vec<String> = links.iter().map(ToString::to_string).collect();
+                    match wiring.is_empty() {
+                        true => print(&format!("started {name}, with no links")),
+                        false => print(&format!("started {name}: {}", wiring.join(", "))),
+                    }
+                    instances.push((name, instance));
+                }),
+            StepKind::Run { instance, args } => run(instance, args, &instances),
+        };
+        if let Err(message) = result {
+            print(&format!("line {}: {message}", step.line));
+            failed += 1;
+        }
+    }
+    failed
+}
+
+/// Compile or compose a component, for its index in `components`.
+fn load(source: &Source<'_>, named: &[(&str, usize)], components: &mut Components) -> Result<usize, String> {
+    match source {
+        Source::File(path) => components.load(path),
+        Source::Compose { socket, plugs } => {
+            let socket = &components.all[*find(named, socket, "component")?];
+            let plugs = plugs
+                .iter()
+                .map(|plug| Ok(&components.all[*find(named, plug, "component")?]))
+                .collect::<Result<Vec<_>, String>>()?;
+            let composed = Component::compose(socket, &plugs).map_err(|e| format!("cannot compose: {e}"))?;
+            components.all.push(composed);
+            Ok(components.all.len() - 1)
+        }
+    }
+}
+
+/// Start the instance `name` of `component`, linked as `links` say.
+fn start(
+    name: &str,
+    component: &Component,
+    links: &[graph::Link<'_>],
+    instances: &[(&str, Instance)],
+) -> Result<Instance, String> {
+    let imports = component.imports();
+    let mut resolved = Vec::new();
+    for link in links {
+        let import =
+            graph::resolve(link.import, &imports).map_err(|e| format!("cannot start {name}: {e}"))?;
+        let provider = match link.provider {
+            Provider::Kernel => kernel::Provider::Kernel,
+            Provider::Instance(instance) => {
+                kernel::Provider::Instance(find(instances, instance, "instance")?)
+            }
+        };
+        resolved.push(kernel::Link {
+            name: import.to_string(),
+            provider,
+        });
+    }
+    Instance::start(name, component, &resolved).map_err(|e| format!("cannot start {name}: {e}"))
+}
+
+/// Run the instance `name` with `args` after its name.
+fn run(name: &str, args: &[&str], instances: &[(&str, Instance)]) -> Result<(), String> {
+    let instance = find(instances, name, "instance")?;
+    let argv: Vec<String> = core::iter::once(name)
+        .chain(args.iter().copied())
+        .map(ToString::to_string)
+        .collect();
+    instance.run(&argv).map_err(|e| format!("{name} failed: {e}"))?;
+    print(&format!("{name} finished"));
+    Ok(())
+}
+
+/// The component or instance called `name`. Missing only if the step that
+/// made it failed.
+fn find<'a, T>(items: &'a [(&str, T)], name: &str, what: &str) -> Result<&'a T, String> {
+    items
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, item)| item)
+        .ok_or_else(|| format!("the {what} {name} did not start"))
+}

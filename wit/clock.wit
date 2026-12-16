@@ -1,0 +1,10 @@
+package squire:clock@0.1.0;
+
+/// A monotonic clock. A clock is a capability like any other: precise time
+/// lets a component measure things it should not see (cache timing, how long
+/// another component takes), so only components that init links to it can
+/// read it.
+interface clock {
+  /// Nanoseconds since some fixed point in the past. Never goes backwards.
+  now: func() -> u64;
+}

@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Build the boot image: compile the compiler component, the apps and the
-# services to WebAssembly, then have tools/mkimage precompile the compiler to Pulley and
-# pack everything into a tar archive the kernel gets as its initrd.
+# Build the boot image: compile the compiler component, init and the
+# components the composition graph names to WebAssembly, then have
+# tools/mkimage precompile the compiler to Pulley and pack everything into a
+# tar archive the kernel gets as its initrd.
 #
-#   tools/build-image.sh [out.img]    (default: target/squire/boot.img)
+#   tools/build-image.sh [out.img [PATH=FILE...]]
 #
+# Extra PATH=FILE arguments put more files in the image (tools/qemu-test.sh
+# adds a test graph that way). The default image is target/squire/boot.img.
 # Prints the image's path on the last line. Does little when nothing changed.
 set -euo pipefail
 
@@ -19,27 +22,29 @@ target_dir=$(cargo metadata --format-version 1 --no-deps |
     exit 1
 }
 out="${1:-$target_dir/squire/boot.img}"
+shift || true
 mkdir -p "$(dirname "$out")"
 
-# The apps and services that go into the image, as crate names.
-apps=(hello ping)
-services=(pong)
+# The components that go into the image: crate name and path in the image.
+components=(
+    init=system/init.wasm
+    hello=apps/hello.wasm
+    ping=apps/ping.wasm
+    pong=services/pong.wasm
+)
 
 wasm_crates=(-p squire-compiler)
-for crate in "${apps[@]}" "${services[@]}"; do
-    wasm_crates+=(-p "$crate")
+for component in "${components[@]}"; do
+    wasm_crates+=(-p "${component%%=*}")
 done
 cargo build --quiet --target wasm32-unknown-unknown --profile wasm "${wasm_crates[@]}" >&2
 cargo build --quiet --release -p squire-mkimage >&2
 
 wasm_dir="$target_dir/wasm32-unknown-unknown/wasm"
-files=()
-for app in "${apps[@]}"; do
-    files+=("$wasm_dir/${app//-/_}.wasm")
+files=("system/boot.graph=$root/system/boot.graph")
+for component in "${components[@]}"; do
+    crate="${component%%=*}"
+    files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
-files+=(--services)
-for service in "${services[@]}"; do
-    files+=("$wasm_dir/${service//-/_}.wasm")
-done
-"$target_dir/release/squire-mkimage" build "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" >&2
+"$target_dir/release/squire-mkimage" build "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
 echo "$out"

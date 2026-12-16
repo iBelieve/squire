@@ -5,27 +5,26 @@
 //! - `compiler.cwasm`: the compiler component (`components/compiler`),
 //!   precompiled to Pulley bytecode. This is the one thing compiled on the
 //!   host: it is how the device gets a compiler in the first place.
-//! - `services/*.wasm`: components that export interfaces for apps to use
-//!   (`pong`, in `wit/ping.wit`).
-//! - `apps/*.wasm`: apps, as WebAssembly components in the `squire:console`
-//!   world (`wit/console.wit`), which may also import what services export.
-//!   The kernel compiles them and the services on the device with the
-//!   compiler component, links them and runs them.
+//! - `system/init.wasm`: init, the root component (`system/init`), which
+//!   the kernel compiles on the device and starts.
+//! - Whatever init reads: the composition graph `system/boot.graph`, and the
+//!   components it names, such as `apps/hello.wasm` and
+//!   `services/pong.wasm`.
 //!
 //! ```text
-//! squire-mkimage build <compiler.wasm> <boot.img> [app.wasm...] [--services service.wasm...]
+//! squire-mkimage build <compiler.wasm> <boot.img> [PATH=FILE...]
 //! squire-mkimage run <boot.img> [arg...]
 //! ```
 //!
-//! `build` takes the compiler, the apps and the services as the core modules
-//! `cargo build` produces, with their WIT embedded by `wit-bindgen`, and
-//! turns them into components first. That is packaging, not compilation:
-//! they stay WebAssembly. It does nothing if `boot.img` was built from the
-//! same list of inputs (kept in `boot.img.inputs`) and is newer than all of
-//! them and this tool. `run` does on the host what the kernel does at boot,
-//! with the same code (`squire-runtime`): Pulley, compile, link, run each
-//! app with `arg...` and time calls between components (as many of each as
-//! `SQUIRE_BENCH_ITERATIONS` says, default 1000). It is handy for debugging.
+//! `build` puts each `FILE` in the image at `PATH`. A `.wasm` file is a core
+//! module as `cargo build` produces it, with its WIT world embedded by
+//! `wit-bindgen`, and is turned into a component first. That is packaging,
+//! not compilation: it stays WebAssembly. Other files go in as they are. It
+//! does nothing if `boot.img` was built from the same arguments (kept in
+//! `boot.img.inputs`) and is newer than all of the files and this tool.
+//! `run` does on the host what the kernel does at boot, with the same code
+//! (`squire-runtime`): compile init with Pulley and start it with
+//! `arg...`. It is handy for debugging.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -38,41 +37,50 @@ use wasmtime::Engine;
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
-const USAGE: &str =
-    "usage: squire-mkimage build <compiler.wasm> <boot.img> [app.wasm...] [--services service.wasm...]
+const USAGE: &str = "usage: squire-mkimage build <compiler.wasm> <boot.img> [PATH=FILE...]
        squire-mkimage run <boot.img> [arg...]";
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     match args.split_first() {
-        Some((cmd, rest)) if cmd == "build" && rest.len() >= 2 => {
-            let (apps, services) = split_services(&rest[2..]);
-            build(&rest[0], &rest[1], apps, services)
+        Some((cmd, [compiler, out, files @ ..])) if cmd == "build" => {
+            let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
+            build(compiler, out, &files)
         }
         Some((cmd, [image, args @ ..])) if cmd == "run" => run(image, args),
         _ => bail!("{USAGE}"),
     }
 }
 
-/// Split `build`'s file arguments into apps and the services after
-/// `--services`.
-fn split_services(files: &[PathBuf]) -> (&[PathBuf], &[PathBuf]) {
-    match files.iter().position(|f| f == "--services") {
-        Some(i) => (&files[..i], &files[i + 1..]),
-        None => (files, &[]),
+/// `PATH=FILE`, as the path in the image and the file to put there.
+fn parse_file(arg: &Path) -> Result<(String, PathBuf)> {
+    let arg = arg
+        .to_str()
+        .with_context(|| format!("{} is not UTF-8", arg.display()))?;
+    let Some((path, file)) = arg.split_once('=') else {
+        bail!("{arg} is not PATH=FILE\n{USAGE}");
+    };
+    let valid = !path.is_empty()
+        && !path.starts_with('/')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    if !valid || path == "compiler.cwasm" {
+        bail!("{path} cannot be a path in the boot image");
     }
+    Ok((path.to_string(), PathBuf::from(file)))
 }
 
-fn build(compiler: &Path, out: &Path, apps: &[PathBuf], services: &[PathBuf]) -> Result<()> {
-    let mut inputs = vec![compiler.to_path_buf()];
-    inputs.extend_from_slice(apps);
-    inputs.push("--services".into());
-    inputs.extend_from_slice(services);
-    // The input list, so adding or removing an app forces a rebuild.
+fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()> {
+    // The argument list, so adding or removing a file forces a rebuild.
     let manifest_path = out.with_extension("img.inputs");
-    let manifest: String = inputs.iter().map(|p| format!("{}\n", p.display())).collect();
+    let mut manifest = format!("{}\n", compiler.display());
+    for (path, file) in inputs {
+        manifest += &format!("{path}={}\n", file.display());
+    }
     let same_inputs = fs::read_to_string(&manifest_path).is_ok_and(|m| m == manifest);
-    let mut timestamps: Vec<PathBuf> = inputs.iter().filter(|p| *p != "--services").cloned().collect();
+    let mut timestamps: Vec<PathBuf> = vec![compiler.to_path_buf()];
+    timestamps.extend(inputs.iter().map(|(_, file)| file.clone()));
     timestamps.push(std::env::current_exe()?);
     if same_inputs && is_up_to_date(out, &timestamps)? {
         eprintln!("{} is up to date", out.display());
@@ -95,15 +103,15 @@ fn build(compiler: &Path, out: &Path, apps: &[PathBuf], services: &[PathBuf]) ->
     );
     files.push(("compiler.cwasm".to_string(), cwasm));
 
-    for (dir, paths) in [("services", services), ("apps", apps)] {
-        for path in paths {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| n.ends_with(".wasm"))
-                .with_context(|| format!("{} is not a .wasm file", path.display()))?;
-            files.push((format!("{dir}/{name}"), componentize(path)?));
+    for (path, file) in inputs {
+        if files.iter().any(|(p, _)| p == path) {
+            bail!("{path} is in the image twice");
         }
+        let data = match file.extension().is_some_and(|e| e == "wasm") {
+            true => componentize(file)?,
+            false => fs::read(file).with_context(|| format!("reading {}", file.display()))?,
+        };
+        files.push((path.clone(), data));
     }
 
     // Write next to the output and rename, so a failed build never leaves a
@@ -150,7 +158,7 @@ fn is_up_to_date(out: &Path, inputs: &[PathBuf]) -> Result<bool> {
     Ok(true)
 }
 
-/// Do what the kernel does at boot, on the host: run each app with `args`
+/// Do what the kernel does at boot, on the host: start init with `args`
 /// after its name.
 fn run(image: &Path, args: &[PathBuf]) -> Result<()> {
     let files = read_image(image)?;
@@ -163,14 +171,7 @@ fn run(image: &Path, args: &[PathBuf]) -> Result<()> {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let bench_iterations = match std::env::var("SQUIRE_BENCH_ITERATIONS") {
-        Ok(n) => n.parse::<u32>().context("SQUIRE_BENCH_ITERATIONS")?,
-        Err(_) => 1000,
-    };
-    let options = squire_runtime::Options {
-        args: &args,
-        bench_iterations,
-    };
+    let options = squire_runtime::Options { args: &args };
     let engine = Engine::new(&squire_engine::config())?;
     // SAFETY: the image came from `build` with this same Wasmtime and
     // configuration (deserializing checks both).
@@ -229,26 +230,32 @@ fn read_image(path: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_services;
-    use std::path::PathBuf;
+    use super::parse_file;
+    use std::path::{Path, PathBuf};
 
-    fn paths(names: &[&str]) -> Vec<PathBuf> {
-        names.iter().map(PathBuf::from).collect()
+    #[test]
+    fn files_go_where_their_argument_says() {
+        let (path, file) = parse_file(Path::new("apps/hello.wasm=target/hello.wasm")).unwrap();
+        assert_eq!(path, "apps/hello.wasm");
+        assert_eq!(file, PathBuf::from("target/hello.wasm"));
+        // Only the first `=` splits.
+        let (path, file) = parse_file(Path::new("a=b=c")).unwrap();
+        assert_eq!((path.as_str(), file), ("a", PathBuf::from("b=c")));
     }
 
     #[test]
-    fn services_follow_the_flag() {
-        let files = paths(&["a.wasm", "b.wasm", "--services", "s.wasm"]);
-        let (apps, services) = split_services(&files);
-        assert_eq!(apps, paths(&["a.wasm", "b.wasm"]));
-        assert_eq!(services, paths(&["s.wasm"]));
-    }
-
-    #[test]
-    fn without_the_flag_everything_is_an_app() {
-        let files = paths(&["a.wasm"]);
-        assert_eq!(split_services(&files), (&files[..], &[][..]));
-        let (apps, services) = split_services(&[]);
-        assert!(apps.is_empty() && services.is_empty());
+    fn paths_stay_inside_the_image() {
+        for arg in [
+            "hello.wasm",
+            "=x",
+            "/etc/passwd=x",
+            "../x=x",
+            "a//b=x",
+            "./a=x",
+            "a/=x",
+            "compiler.cwasm=x",
+        ] {
+            assert!(parse_file(Path::new(arg)).is_err(), "{arg}");
+        }
     }
 }

@@ -1,7 +1,7 @@
 [package]
 name = "squire-runtime"
 version = "0.1.0"
-description = "Runs a Squire boot image on Wasmtime: compiles components on the device, links them and runs the apps"
+description = "Runs a Squire boot image on Wasmtime: compiles init on the device and gives it the kernel interface it wires the system with"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -9,6 +9,10 @@ publish.workspace = true
 [dependencies]
 squire-link.workspace = true
 wasmtime = { workspace = true, features = ["runtime", "component-model"] }
+
+[dev-dependencies]
+# Host tests run on Wasmtime's std platform (the kernel brings its own).
+wasmtime = { workspace = true, features = ["std"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

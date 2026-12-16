@@ -10,64 +10,104 @@
 //! - A **kernel link**, this crate, keeps them apart: each has its own store,
 //!   memory limit and instance state, and the kernel forwards every call.
 //!   That costs more per call. It is also where the planning doc's crash
-//!   decision will go: today a trap in the provider fails the caller's call
+//!   decision will go: today a trap in the callee fails the caller's call
 //!   (and so traps the caller too); later the kernel can turn it into an
-//!   error result and have a supervisor restart the provider.
+//!   error result and have a supervisor restart the callee.
+//!
+//! A [`Callee`] is an instance that serves calls through kernel links. Many
+//! callers can link to the same one (milestone 5: init's composition graph
+//! shares one `pong` between its callers). Each caller has its own
+//! [`Links`], holding the callees it is linked to and the resources it holds
+//! in each.
 //!
 //! The caller imports an interface; [`Links::link`] defines each function in
 //! it, in the caller's [`Linker`], as a call to the function of the same
-//! name that the provider instance exports. Values are passed through as
-//! they are (the canonical ABI copies them out of the caller and into the
-//! provider), except resources: a resource handle belongs to one store, so
-//! the provider's resources are held here, and the caller gets a handle of
-//! a host resource type standing in for each.
+//! name that the callee exports. Values are passed through as they are (the
+//! canonical ABI copies them out of the caller and into the callee), except
+//! resources: a resource handle belongs to one store, so the callee's
+//! resources are held here, and the caller gets a handle of a host resource
+//! type standing in for each.
 //!
 //! Types are checked when linking: every function the caller imports must
-//! have the same type in the provider, down to whether each resource is
-//! owned or borrowed. Values are checked again when they cross: Wasmtime
-//! checks them against the provider's function type, and a stand-in handle
-//! only maps back to the provider's resource of the same type. A caller that
-//! imports something the provider does not export fails to link.
+//! have the same type in the callee, down to whether each resource is owned
+//! or borrowed. Values are checked again when they cross: Wasmtime checks
+//! them against the callee's function type, and a stand-in handle only maps
+//! back to the callee's resource of the same type. A caller that imports
+//! something the callee does not export fails to link.
 
 #![no_std]
 
 extern crate alloc;
 
+use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::{RefCell, RefMut};
 use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
 use wasmtime::component::{
     Component, Func, Instance, Linker, ResourceAny, ResourceDynamic, ResourceType, Val,
 };
 use wasmtime::{Result, Store, StoreContextMut, bail, format_err};
 
-/// The most resources a caller may hold through one provider at a time.
-/// Each takes a slot in the kernel's heap, so a caller that made resources
-/// in a loop would otherwise grow it without bound.
+/// The most resources a caller may hold through one link at a time. Each
+/// takes a slot in the kernel's heap, so a caller that made resources in a
+/// loop would otherwise grow it without bound.
 pub const MAX_HANDLES: usize = 1 << 16;
 
-/// The instances one caller is linked to, and the resources the caller holds
+/// An instance that serves calls through kernel links, in a store of its
+/// own. Shared (through [`Rc`]) by every caller linked to it, and by
+/// whoever started it.
+pub struct Callee<U: 'static> {
+    store: RefCell<Store<U>>,
+    instance: Instance,
+}
+
+impl<U: 'static> Callee<U> {
+    /// `instance`, which lives in `store`, as a callee.
+    pub fn new(store: Store<U>, instance: Instance) -> Rc<Self> {
+        Rc::new(Callee {
+            store: RefCell::new(store),
+            instance,
+        })
+    }
+
+    /// The instance.
+    pub fn instance(&self) -> Instance {
+        self.instance
+    }
+
+    /// The callee's store, to call it directly. An error while a call into
+    /// it is running: calls cannot go round in a cycle back into a
+    /// component that is already busy.
+    pub fn store(&self) -> Result<RefMut<'_, Store<U>>> {
+        self.store.try_borrow_mut().map_err(|_| {
+            format_err!("the callee is busy: calls between components cannot go round in a cycle")
+        })
+    }
+}
+
+/// The callees one caller is linked to, and the resources the caller holds
 /// in them. Lives in the caller's store data, where the functions
-/// [`Links::link`] defines find it.
+/// [`Links::link`] defines find it. Dropping it drops the resources the
+/// caller still holds, in their callees.
 pub struct Links<U: 'static> {
     providers: Vec<Provider<U>>,
-    /// The next host resource type number to stand in for a provider's
+    /// The next host resource type number to stand in for a callee's
     /// resource type in the caller.
     next_type: u32,
 }
 
-/// Names a provider added with [`Links::add`].
+/// Names a callee added with [`Links::add`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProviderId(usize);
 
-/// An instance that serves calls through kernel links, in its own store.
+/// A callee, as one caller sees it.
 struct Provider<U: 'static> {
-    store: Store<U>,
-    instance: Instance,
-    /// The provider's resources that the caller holds handles to. A stand-in
+    callee: Rc<Callee<U>>,
+    /// The callee's resources that the caller holds handles to. A stand-in
     /// handle's representation is its index here.
     handles: Handles,
-    /// The provider's resource types, each with the number of the host
+    /// The callee's resource types, each with the number of the host
     /// resource type standing in for it in the caller.
     types: Vec<(ResourceType, u32)>,
 }
@@ -81,27 +121,45 @@ impl<U: 'static> Default for Links<U> {
     }
 }
 
+impl<U: 'static> Drop for Links<U> {
+    fn drop(&mut self) {
+        for provider in &mut self.providers {
+            // A busy callee is in a call that is unwinding; a callee that
+            // trapped cannot run destructors. Either way its resources stay
+            // until it goes too.
+            let Ok(mut store) = provider.callee.store() else {
+                continue;
+            };
+            for resource in provider.handles.drain() {
+                let _ = resource.resource_drop(&mut *store);
+            }
+        }
+    }
+}
+
 impl<U: 'static> Links<U> {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Add `instance`, which lives in `store`, as a provider. The links own
-    /// it from now on.
-    pub fn add(&mut self, store: Store<U>, instance: Instance) -> ProviderId {
+    /// Add `callee`, which the caller can then be linked to. Adding the same
+    /// callee again gives the same id, so that resources shared between its
+    /// interfaces stay the same resources.
+    pub fn add(&mut self, callee: Rc<Callee<U>>) -> ProviderId {
+        if let Some(i) = self.providers.iter().position(|p| Rc::ptr_eq(&p.callee, &callee)) {
+            return ProviderId(i);
+        }
         self.providers.push(Provider {
-            store,
-            instance,
+            callee,
             handles: Handles::default(),
             types: Vec::new(),
         });
         ProviderId(self.providers.len() - 1)
     }
 
-    /// A provider's store and instance, to call it directly.
-    pub fn provider(&mut self, id: ProviderId) -> (&mut Store<U>, Instance) {
-        let provider = &mut self.providers[id.0];
-        (&mut provider.store, provider.instance)
+    /// The callee `id`.
+    pub fn callee(&self, id: ProviderId) -> &Rc<Callee<U>> {
+        &self.providers[id.0].callee
     }
 
     /// How many of `id`'s resources the caller holds.
@@ -111,7 +169,7 @@ impl<U: 'static> Links<U> {
 
     /// Define every function and resource that `component` imports from
     /// `interface` (a name like `squire:ping/pong@0.1.0`) in `linker`, as
-    /// calls to what `provider` exports under the same names. `get` finds
+    /// calls to what the callee `provider` exports under the same names. `get` finds
     /// these links in the data of the store the caller is instantiated in;
     /// they must be in it by then.
     pub fn link<T: 'static>(
@@ -130,12 +188,9 @@ impl<U: 'static> Links<U> {
         let ComponentItem::ComponentInstance(import) = import.ty else {
             bail!("{interface} is not an interface");
         };
-        let Provider {
-            store,
-            instance,
-            types,
-            ..
-        } = &mut self.providers[provider.0];
+        let Provider { callee, types, .. } = &mut self.providers[provider.0];
+        let mut store = callee.store()?;
+        let instance = callee.instance;
         let Some(export) = instance.get_export_index(&mut *store, None, interface) else {
             bail!("the provider does not export {interface}");
         };
@@ -170,7 +225,7 @@ impl<U: 'static> Links<U> {
                             let Some(resource) = provider.handles.take(rep) else {
                                 bail!("dropped an unknown handle");
                             };
-                            resource.resource_drop(&mut provider.store)
+                            resource.resource_drop(&mut *provider.callee.store()?)
                         },
                     )?;
                 }
@@ -191,8 +246,8 @@ impl<U: 'static> Links<U> {
                         // Nothing in these values belongs to a store, so they
                         // go straight through.
                         linker.func_new(name, move |mut store, _, params, results| {
-                            let provider = &mut get(store.data_mut()).providers[provider.0];
-                            func.call(&mut provider.store, params, results)
+                            let provider = &get(store.data_mut()).providers[provider.0];
+                            func.call(&mut *provider.callee.store()?, params, results)
                         })?;
                     }
                 }
@@ -245,7 +300,7 @@ fn call_with_resources<T: 'static, U: 'static>(
         Ok(())
     })?;
     let mut returned = vec![Val::Bool(false); results.len()];
-    func.call(&mut provider.store, &params, &mut returned)?;
+    func.call(&mut *provider.callee.store()?, &params, &mut returned)?;
 
     // Keep the resources the provider returned, and hand the caller stand-ins.
     let mut stand_ins = Vec::new();
@@ -449,5 +504,11 @@ impl Handles {
 
     fn len(&self) -> usize {
         self.slots.len() - self.free.len()
+    }
+
+    /// Take every resource out.
+    fn drain(&mut self) -> impl Iterator<Item = ResourceAny> + '_ {
+        self.free.clear();
+        self.slots.drain(..).flatten()
     }
 }

@@ -1,0 +1,38 @@
+# Squire's composition graph. Init follows it at boot, one step per line:
+#
+#   component NAME = PATH                    compile the component in PATH
+#   component NAME = compose SOCKET PLUG...  fuse components (fused links)
+#   instance NAME = COMPONENT                start an instance of COMPONENT
+#       IMPORT <- kernel                     link one of its imports to the kernel
+#       IMPORT <- INSTANCE                   or to an instance started above
+#   run INSTANCE [ARG...]                    call the instance's run export
+#
+# An instance needs a link for each of its imports, and those links are all
+# it can use: this file is the boot configuration and the security policy
+# in one. Take out hello's console link and hello cannot log (it cannot even
+# start). See system/init for the details.
+
+# hello greets its arguments on the console.
+component hello = apps/hello.wasm
+instance hello = hello
+    console <- kernel
+run hello Squire
+
+# ping calls pong, once over kernel links (pong is an instance of its own,
+# which other instances could share) ...
+component pong = services/pong.wasm
+component ping = apps/ping.wasm
+instance pong = pong
+instance ping = ping
+    console <- kernel
+    clock <- kernel
+    pong <- pong
+run ping
+
+# ... and once composed with pong into one component (fused links: no kernel
+# code between them). ping times its calls both ways.
+component ping+pong = compose ping pong
+instance ping-fused = ping+pong
+    console <- kernel
+    clock <- kernel
+run ping-fused
