@@ -77,7 +77,7 @@ const VALID: u64 = 1 << 0;
 /// this bit must be set for a page.
 const TABLE_OR_PAGE: u64 = 1 << 1;
 const ATTR_INDEX_SHIFT: u64 = 2;
-/// AP[2]: read-only at EL1.
+/// `AP[2]`: read-only at EL1.
 const READ_ONLY: u64 = 1 << 7;
 /// Inner shareable.
 const SH_INNER: u64 = 0b11 << 8;
@@ -87,7 +87,7 @@ const ACCESSED: u64 = 1 << 10;
 const PXN: u64 = 1 << 53;
 /// Unprivileged execute never.
 const UXN: u64 = 1 << 54;
-/// Output address bits [47:12].
+/// Output address bits `[47:12]`.
 const ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
 
 /// Bytes covered by one entry at `level` (1 to 3).

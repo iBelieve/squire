@@ -26,6 +26,9 @@ step "clippy (kernel, aarch64)"
 step "clippy (kernel unit tests, $host)"
 (cd kernel && cargo clippy --lib --tests --target "$host" -- -D warnings)
 
+step "rustdoc (kernel)"
+(cd kernel && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items)
+
 step "clippy (WebAssembly: compiler component and apps)"
 cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p hello -- -D warnings
 
