@@ -10,6 +10,7 @@
 //!     IMPORT <- kernel                       link one of its imports to the kernel
 //!     IMPORT <- INSTANCE                     or to an instance started above
 //! run INSTANCE [ARG...]                      call the instance's run export
+//! spawn INSTANCE [ARG...]                    the same in a task of its own
 //! ```
 //!
 //! The indented lines after an `instance` line are its links: one for each
@@ -18,6 +19,11 @@
 //! name (`console`) when that is unambiguous. Names are defined before they
 //! are used, so the graph has no cycles, and `kernel` is not an instance
 //! name, nor is `init`.
+//!
+//! `run` waits for the instance's `run` export to return before the next
+//! step; `spawn` does not wait, and the instance keeps running, alongside
+//! the rest of the graph and after it, for as long as it likes (milestone
+//! 6).
 
 use std::fmt;
 
@@ -46,6 +52,10 @@ pub enum StepKind<'a> {
         links: Vec<Link<'a>>,
     },
     Run {
+        instance: &'a str,
+        args: Vec<&'a str>,
+    },
+    Spawn {
         instance: &'a str,
         args: Vec<&'a str>,
     },
@@ -180,18 +190,20 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                     links: Vec::new(),
                 }
             }
-            ["run", instance, args @ ..] => {
+            [verb @ ("run" | "spawn"), instance, args @ ..] => {
                 if !instances.contains(instance) {
                     return Err(error(format!("no instance {instance} is started above")));
                 }
-                StepKind::Run {
-                    instance,
-                    args: args.to_vec(),
+                let args = args.to_vec();
+                match *verb {
+                    "run" => StepKind::Run { instance, args },
+                    _ => StepKind::Spawn { instance, args },
                 }
             }
             _ => {
                 return Err(error(
-                    "expected component NAME = ..., instance NAME = COMPONENT or run INSTANCE".into(),
+                    "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE or spawn INSTANCE"
+                        .into(),
                 ));
             }
         };
@@ -263,7 +275,8 @@ mod tests {
              \n\
              \t# comments may sit between links\n\
              \tsquire:ping/pong@0.1.0 <- pong\n\
-             run ping 10 more\n",
+             run ping 10 more\n\
+             spawn pong forever\n",
         )
         .unwrap();
         let kinds: Vec<(usize, &StepKind)> = graph.steps.iter().map(|s| (s.line, &s.kind)).collect();
@@ -320,6 +333,13 @@ mod tests {
                         args: vec!["10", "more"]
                     }
                 ),
+                (
+                    13,
+                    &StepKind::Spawn {
+                        instance: "pong",
+                        args: vec!["forever"]
+                    }
+                ),
             ]
         );
     }
@@ -341,6 +361,7 @@ mod tests {
             "line 3: x cannot be linked to itself"
         );
         assert_eq!(error("run x"), "line 1: no instance x is started above");
+        assert_eq!(error("spawn x"), "line 1: no instance x is started above");
         assert_eq!(
             error("component a = a.wasm\ncomponent b = compose a c"),
             "line 2: no component c is defined above"
@@ -389,8 +410,10 @@ mod tests {
 
     #[test]
     fn malformed_steps_are_errors() {
-        let expected = "expected component NAME = ..., instance NAME = COMPONENT or run INSTANCE";
+        let expected =
+            "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE or spawn INSTANCE";
         assert_eq!(error("start x"), format!("line 1: {expected}"));
+        assert_eq!(error("spawn"), format!("line 1: {expected}"));
         assert_eq!(error("component a a.wasm"), format!("line 1: {expected}"));
         assert_eq!(
             error("component a = a.wasm\ncomponent b = compose a"),

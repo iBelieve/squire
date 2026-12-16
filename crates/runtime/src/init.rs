@@ -12,13 +12,18 @@
 //! same type (see [`squire_link`]). A component cannot be started with an
 //! import left open, so taking a link out of the graph takes the capability
 //! away.
+//!
+//! Init is a task on the kernel's scheduler, and so is each instance it
+//! spawns (milestone 6): `spawn` runs an instance's `run` export in a task
+//! of its own, which outlives init's handle to the instance.
 
-use crate::{Budget, Compiler, Guest, INIT, INSTANCES_MEMORY, Limits, Platform, console, link_to_kernel};
+use crate::{Budget, Compiler, Guest, INIT, INSTANCES_MEMORY, Platform, console, link_to_kernel};
 use alloc::format;
-use alloc::rc::Rc;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use squire_link::{Callee, Links};
+use squire_sched::{Handle, OwnedMutexGuard};
 use wasmtime::component::{Component, HasSelf, Linker, Resource};
 use wasmtime::{Engine, Result, Store, bail, format_err};
 
@@ -26,7 +31,8 @@ mod bindings {
     wasmtime::component::bindgen!({
         path: ["../../wit/console.wit", "../../wit/clock.wit", "../../wit/init.wit"],
         world: "squire:init/init",
-        imports: { default: trappable },
+        imports: { default: async | trappable },
+        exports: { default: async },
         with: {
             "squire:console/console": crate::console::squire::console::console,
             "squire:init/kernel.component": super::Loaded,
@@ -53,12 +59,12 @@ pub struct Loaded {
     /// A short name for the log, such as `hello` for `apps/hello.wasm`.
     name: String,
     /// Its WebAssembly, for composing.
-    wasm: Rc<[u8]>,
+    wasm: Arc<[u8]>,
     component: Component,
 }
 
 /// A running instance that init holds a handle to, and its name.
-pub struct Running(Rc<Callee<Guest>>, String);
+pub struct Running(Arc<Callee<Guest>>, String);
 
 /// Init's store data: its own console, and what the kernel interface works
 /// with.
@@ -67,25 +73,27 @@ struct Init {
     engine: Engine,
     platform: &'static dyn Platform,
     compiler: Compiler,
-    files: Vec<(String, Rc<[u8]>)>,
+    files: Vec<(String, Arc<[u8]>)>,
     /// The memory instances share.
     budget: Budget,
+    scheduler: Handle,
     components: Table<Loaded>,
     instances: Table<Running>,
 }
 
 /// Compile init from `files` and run it with `args` after its name.
-pub fn run(
+pub async fn run(
     engine: &Engine,
     platform: &'static dyn Platform,
+    scheduler: Handle,
     mut compiler: Compiler,
-    files: Vec<(String, Rc<[u8]>)>,
-    args: &[&str],
+    files: Vec<(String, Arc<[u8]>)>,
+    args: &[String],
 ) -> Result<()> {
     let Some((_, wasm)) = files.iter().find(|(name, _)| name == INIT) else {
         bail!("the boot image has no {INIT}");
     };
-    let component = match compiler.compile("init", wasm)? {
+    let component = match compiler.compile("init", wasm).await? {
         Ok(component) => component,
         Err(e) => bail!("cannot compile init: {e}"),
     };
@@ -97,31 +105,30 @@ pub fn run(
     })?;
     kernel::add_to_linker::<_, HasSelf<Init>>(&mut linker, |init| init)?;
     let init = Init {
-        guest: Guest {
-            name: "init".into(),
-            limits: Limits::new(&budget),
-            links: Links::new(),
-            platform,
-        },
+        guest: Guest::new(platform, &scheduler, "init", &budget),
         engine: engine.clone(),
         platform,
         compiler,
         files,
         budget,
+        scheduler,
         components: Table::new(MAX_COMPONENTS),
         instances: Table::new(MAX_INSTANCES),
     };
     let mut store = Store::new(engine, init);
     store.limiter(|init| &mut init.guest.limits);
-    crate::count_epochs(&mut store);
-    let init = bindings::Init::instantiate(&mut store, &component, &linker)?;
+    crate::preempt_on_tick(&mut store);
+    let init = bindings::Init::instantiate_async(&mut store, &component, &linker).await?;
 
-    let argv: Vec<String> = core::iter::once("init")
-        .chain(args.iter().copied())
-        .map(ToString::to_string)
+    let argv: Vec<String> = core::iter::once("init".to_string())
+        .chain(args.iter().cloned())
         .collect();
     crate::log!(platform, "wasm: starting init");
-    match init.call_run(&mut store, &argv) {
+    let run = store
+        .run_concurrent(async |accessor| init.call_run(accessor, argv).await)
+        .await
+        .and_then(|result| result);
+    match run {
         Ok(Ok(())) => crate::log!(platform, "wasm: init finished"),
         Ok(Err(message)) => platform.report("wasm: init failed: ", &message),
         Err(trap) => platform.report("wasm: init trapped: ", &format!("{trap:?}")),
@@ -130,7 +137,7 @@ pub fn run(
 }
 
 impl kernel::Host for Init {
-    fn read(&mut self, path: String) -> Result<Result<String, String>> {
+    async fn read(&mut self, path: String) -> Result<Result<String, String>> {
         let Some((_, data)) = self.files.iter().find(|(name, _)| *name == path) else {
             return Ok(Err(format!("the boot image has no {path}")));
         };
@@ -139,7 +146,7 @@ impl kernel::Host for Init {
 }
 
 impl kernel::HostComponent for Init {
-    fn load(&mut self, path: String) -> Result<Result<Resource<Loaded>, String>> {
+    async fn load(&mut self, path: String) -> Result<Result<Resource<Loaded>, String>> {
         let Some((_, wasm)) = self.files.iter().find(|(name, _)| *name == path) else {
             return Ok(Err(format!("the boot image has no {path}")));
         };
@@ -148,7 +155,7 @@ impl kernel::HostComponent for Init {
             return Ok(Err(format!("too many components (at most {MAX_COMPONENTS})")));
         }
         let name = short_name(&path).to_string();
-        let component = match self.compiler.compile(&name, &wasm)? {
+        let component = match self.compiler.compile(&name, &wasm).await? {
             Ok(component) => component,
             Err(e) => return Ok(Err(e)),
         };
@@ -159,7 +166,7 @@ impl kernel::HostComponent for Init {
         })
     }
 
-    fn compose(
+    async fn compose(
         &mut self,
         socket: Resource<Loaded>,
         plugs: Vec<Resource<Loaded>>,
@@ -181,11 +188,11 @@ impl kernel::HostComponent for Init {
             self.platform,
             "wasm: composing {name} on the device (fused links)"
         );
-        let wasm: Rc<[u8]> = match self.compiler.compose(&name, &socket_wasm, &plug_wasm)? {
+        let wasm: Arc<[u8]> = match self.compiler.compose(&name, &socket_wasm, &plug_wasm).await? {
             Ok(wasm) => wasm.into(),
             Err(e) => return Ok(Err(e)),
         };
-        let component = match self.compiler.compile(&name, &wasm)? {
+        let component = match self.compiler.compile(&name, &wasm).await? {
             Ok(component) => component,
             Err(e) => return Ok(Err(e)),
         };
@@ -196,7 +203,7 @@ impl kernel::HostComponent for Init {
         })
     }
 
-    fn imports(&mut self, component: Resource<Loaded>) -> Result<Vec<String>> {
+    async fn imports(&mut self, component: Resource<Loaded>) -> Result<Vec<String>> {
         let component = &self.components.get(&component)?.component;
         Ok(component
             .component_type()
@@ -205,14 +212,14 @@ impl kernel::HostComponent for Init {
             .collect())
     }
 
-    fn drop(&mut self, component: Resource<Loaded>) -> Result<()> {
+    async fn drop(&mut self, component: Resource<Loaded>) -> Result<()> {
         self.components.remove(&component)?;
         Ok(())
     }
 }
 
 impl kernel::HostInstance for Init {
-    fn start(
+    async fn start(
         &mut self,
         name: String,
         component: Resource<Loaded>,
@@ -240,56 +247,102 @@ impl kernel::HostInstance for Init {
             };
             providers.push((link.name, provider));
         }
-        match start(
-            &self.engine,
-            self.platform,
-            &self.budget,
-            &name,
-            &component,
-            providers,
-        ) {
+        let guest = Guest::new(self.platform, &self.scheduler, &name, &self.budget);
+        match start(&self.engine, guest, &component, providers).await {
             Ok(callee) => self.instances.insert(Running(callee, name)),
             Err(e) => Ok(Err(e)),
         }
     }
 
-    fn run(&mut self, instance: Resource<Running>, args: Vec<String>) -> Result<Result<(), String>> {
-        let callee = self.instances.get(&instance)?.0.clone();
-        let Ok(mut store) = callee.store() else {
-            return Ok(Err("it is busy".into()));
-        };
-        let name = store.data().name.clone();
-        let app = match console::App::new(&mut *store, &callee.instance()) {
-            Ok(app) => app,
-            Err(e) => return Ok(Err(format!("{name} is not an app: {}", e.root_cause()))),
-        };
-        match app.call_run(&mut *store, &args) {
-            Ok(result) => Ok(result),
-            Err(trap) => {
-                self.platform
-                    .report(&format!("wasm: {name} trapped: "), &format!("{trap:?}"));
-                Ok(Err(format!("trapped: {}", trap.root_cause())))
-            }
-        }
+    async fn run(&mut self, instance: Resource<Running>, args: Vec<String>) -> Result<Result<(), String>> {
+        Ok(match self.app(&instance)? {
+            Ok(app) => app.run(args).await,
+            Err(e) => Err(e),
+        })
     }
 
-    fn drop(&mut self, instance: Resource<Running>) -> Result<()> {
+    async fn spawn(&mut self, instance: Resource<Running>, args: Vec<String>) -> Result<Result<(), String>> {
+        let app = match self.app(&instance)? {
+            Ok(app) => app,
+            Err(e) => return Ok(Err(e)),
+        };
+        let platform = self.platform;
+        self.scheduler.spawn(async move {
+            let name = app.store.data().name.clone();
+            match app.run(args).await {
+                Ok(()) => crate::log!(platform, "wasm: {name} finished"),
+                Err(e) => platform.report(&format!("wasm: {name} failed: "), &e),
+            }
+        });
+        Ok(Ok(()))
+    }
+
+    async fn drop(&mut self, instance: Resource<Running>) -> Result<()> {
         self.instances.remove(&instance)?;
         Ok(())
     }
 }
 
-/// Start an instance of `component` called `name`, with each of its imports
+impl Init {
+    /// The instance `instance` as an app, ready to run. An error if the
+    /// instance is busy or not an app.
+    fn app(&self, instance: &Resource<Running>) -> Result<Result<App, String>> {
+        let callee = &self.instances.get(instance)?.0;
+        let mut store = match callee.try_store_owned() {
+            Ok(store) => store,
+            Err(e) => return Ok(Err(format!("{e}"))),
+        };
+        Ok(match console::App::new(&mut *store, &callee.instance()) {
+            Ok(app) => Ok(App {
+                app,
+                store,
+                platform: self.platform,
+            }),
+            Err(e) => Err(format!("{} is not an app: {}", store.data().name, e.root_cause())),
+        })
+    }
+}
+
+/// An instance with a `run` export (from the `squire:console/app` world),
+/// and its store, held until the call is done: the instance runs one call at
+/// a time.
+struct App {
+    app: console::App,
+    store: OwnedMutexGuard<Store<Guest>>,
+    platform: &'static dyn Platform,
+}
+
+impl App {
+    /// Call `run` with `args`. A trap is reported, and is an error too.
+    async fn run(mut self, args: Vec<String>) -> Result<(), String> {
+        let app = self.app;
+        let run = self
+            .store
+            .run_concurrent(async |accessor| app.call_run(accessor, args).await)
+            .await
+            .and_then(|result| result);
+        match run {
+            Ok(result) => result,
+            Err(trap) => {
+                let name = &self.store.data().name;
+                self.platform
+                    .report(&format!("wasm: {name} trapped: "), &format!("{trap:?}"));
+                Err(format!("trapped: {}", trap.root_cause()))
+            }
+        }
+    }
+}
+
+/// Start an instance of `component` for `guest`, with each of its imports
 /// linked to what `links` says: the kernel (`None`) or a running instance.
 /// An error is a message for init.
-fn start(
+async fn start(
     engine: &Engine,
-    platform: &'static dyn Platform,
-    budget: &Budget,
-    name: &str,
+    mut guest: Guest,
     component: &Component,
-    links: Vec<(String, Option<Rc<Callee<Guest>>>)>,
-) -> Result<Rc<Callee<Guest>>, String> {
+    links: Vec<(String, Option<Arc<Callee<Guest>>>)>,
+) -> Result<Arc<Callee<Guest>>, String> {
+    let name = guest.name.clone();
     let imports: Vec<String> = component
         .component_type()
         .imports(engine)
@@ -308,7 +361,7 @@ fn start(
     }
 
     let mut linker = Linker::new(engine);
-    let mut kernel_links = Links::new();
+    let mut kernel_links = Links::new(guest.scheduler.clone());
     for (interface, provider) in links {
         let linked = match provider {
             None => link_to_kernel(&mut linker, &interface),
@@ -321,12 +374,13 @@ fn start(
         };
         linked.map_err(|e| format!("cannot link {interface}: {}", e.root_cause()))?;
     }
-    let mut store = Guest::store(engine, platform, name, budget);
-    store.data_mut().links = kernel_links;
+    guest.links = kernel_links;
+    let mut store = Guest::store(engine, guest);
     let instance = linker
-        .instantiate(&mut store, component)
+        .instantiate_async(&mut store, component)
+        .await
         .map_err(|e| format!("{}", e.root_cause()))?;
-    Ok(Callee::new(store, instance))
+    Ok(Callee::new(store, instance, component))
 }
 
 /// Whether `name` can name an instance.

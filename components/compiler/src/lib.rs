@@ -13,6 +13,9 @@
 //! `wasm32-unknown-unknown`, so it imports nothing: no WASI, no clock, no
 //! filesystem. A pure function from bytes to bytes.
 
+#[cfg(target_family = "wasm")]
+mod runtime_hooks;
+
 use cranelift_codegen::timing::{self, Pass, Profiler};
 use std::any::Any;
 

@@ -6,6 +6,7 @@
 #       IMPORT <- kernel                     link one of its imports to the kernel
 #       IMPORT <- INSTANCE                   or to an instance started above
 #   run INSTANCE [ARG...]                    call the instance's run export
+#   spawn INSTANCE [ARG...]                  the same, in a task of its own
 #
 # An instance needs a link for each of its imports, and those links are all
 # it can use: this file is the boot configuration and the security policy
@@ -36,3 +37,26 @@ instance ping-fused = ping+pong
     console <- kernel
     clock <- kernel
 run ping-fused
+
+# Two spinners loop forever and never wait for anything; spawn starts each in a
+# task of its own and goes on at once. The timer preempts them every tick,
+# so both make progress, and so does everything else: init, beat, the
+# kernel's own task. (beat is compiled first: compiling is quicker before
+# the spinners share the CPU.)
+component spinner = apps/spinner.wasm
+component beat = apps/beat.wasm
+instance spinner-1 = spinner
+    console <- kernel
+    clock <- kernel
+instance spinner-2 = spinner
+    console <- kernel
+    clock <- kernel
+spawn spinner-1
+spawn spinner-2
+
+# beat waits on the timer (an async function), two loops at once inside
+# it, while the spinners run. Init waits for it to finish.
+instance beat = beat
+    console <- kernel
+    timer <- kernel
+run beat

@@ -1,0 +1,17 @@
+[package]
+name = "squire-sched"
+version = "0.1.0"
+description = "The kernel's scheduler: a single-core async executor with timers and an async mutex"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+spin = { version = "0.12", default-features = false, features = ["spin_mutex"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"

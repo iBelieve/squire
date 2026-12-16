@@ -8,3 +8,13 @@ interface clock {
   /// Nanoseconds since some fixed point in the past. Never goes backwards.
   now: func() -> u64;
 }
+
+/// Waiting. A capability of its own, apart from reading the clock: a
+/// component can wait without being able to time anything precisely.
+interface timer {
+  /// Wait at least `ns` nanoseconds. Other tasks run meanwhile, and so may
+  /// the caller's own other tasks: this is an async function of the
+  /// component model, as in WASI 0.3. The kernel's timer ticks 100 times a
+  /// second, so waits end on a tick.
+  wait-for: async func(ns: u64);
+}

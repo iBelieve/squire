@@ -9,7 +9,9 @@
 //! that into a component (no code generation, just packaging), and the kernel
 //! compiles the component on the device.
 
-wit_bindgen::generate!({ path: "../../wit/console.wit", world: "app" });
+// `run` is async in WIT; hello never waits, so it implements it as a plain
+// function.
+wit_bindgen::generate!({ path: "../../wit/console.wit", world: "app", sync: ["export:run"] });
 
 use squire::console::console::print;
 

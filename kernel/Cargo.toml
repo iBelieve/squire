@@ -22,7 +22,8 @@ spin = { version = "0.12", default-features = false, features = ["spin_mutex", "
 [target.'cfg(target_os = "none")'.dependencies]
 squire-engine.workspace = true
 squire-runtime.workspace = true
-wasmtime = { workspace = true, features = ["runtime", "pulley", "component-model"] }
+squire-sched.workspace = true
+wasmtime = { workspace = true, features = ["runtime", "pulley", "component-model-async"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

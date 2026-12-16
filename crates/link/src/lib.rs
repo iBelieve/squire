@@ -20,6 +20,13 @@
 //! [`Links`], holding the callees it is linked to and the resources it holds
 //! in each.
 //!
+//! Calls are async (milestone 6): each caller runs in a task of the kernel's
+//! scheduler (`squire-sched`), and a callee runs one call at a time. A call
+//! to a callee that is busy, say with another caller's call that was
+//! preempted halfway, waits its turn instead of failing; other tasks run
+//! meanwhile. Callers can only link to instances started before them, so
+//! calls cannot go round in a cycle and wait for each other forever.
+//!
 //! The caller imports an interface; [`Links::link`] defines each function in
 //! it, in the caller's [`Linker`], as a call to the function of the same
 //! name that the callee exports. Values are passed through as they are (the
@@ -39,10 +46,12 @@
 
 extern crate alloc;
 
-use alloc::rc::Rc;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::{RefCell, RefMut};
+use squire_sched::{Handle, MutexGuard, OwnedMutexGuard};
 use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
 use wasmtime::component::{
     Component, Func, Instance, Linker, ResourceAny, ResourceDynamic, ResourceType, Val,
@@ -55,19 +64,53 @@ use wasmtime::{Result, Store, StoreContextMut, bail, format_err};
 pub const MAX_HANDLES: usize = 1 << 16;
 
 /// An instance that serves calls through kernel links, in a store of its
-/// own. Shared (through [`Rc`]) by every caller linked to it, and by
+/// own. Shared (through [`Arc`]) by every caller linked to it, and by
 /// whoever started it.
 pub struct Callee<U: 'static> {
-    store: RefCell<Store<U>>,
+    store: Arc<squire_sched::Mutex<Store<U>>>,
     instance: Instance,
+    /// What it exports, by interface: functions and resources by name.
+    exports: Vec<(String, Vec<(String, Export)>)>,
 }
 
-impl<U: 'static> Callee<U> {
-    /// `instance`, which lives in `store`, as a callee.
-    pub fn new(store: Store<U>, instance: Instance) -> Rc<Self> {
-        Rc::new(Callee {
-            store: RefCell::new(store),
+/// A function or resource that a callee exports.
+#[derive(Clone)]
+enum Export {
+    Func(Func, ComponentFunc),
+    Resource(ResourceType),
+}
+
+impl<U: Send + 'static> Callee<U> {
+    /// `instance` of `component`, which lives in `store`, as a callee. Its
+    /// exports are looked up now, so that linking to it never has to wait
+    /// for a call it is busy with.
+    pub fn new(mut store: Store<U>, instance: Instance, component: &Component) -> Arc<Self> {
+        let engine = store.engine().clone();
+        let mut exports = Vec::new();
+        for (interface, item) in component.component_type().exports(&engine) {
+            let ComponentItem::ComponentInstance(ty) = item.ty else {
+                continue;
+            };
+            let Some(export) = instance.get_export_index(&mut store, None, interface) else {
+                continue;
+            };
+            let mut items = Vec::new();
+            for (name, _) in ty.exports(&engine) {
+                let Some(index) = instance.get_export_index(&mut store, Some(&export), name) else {
+                    continue;
+                };
+                if let Some(func) = instance.get_func(&mut store, &index) {
+                    items.push((name.into(), Export::Func(func, func.ty(&store))));
+                } else if let Some(ty) = instance.get_resource(&mut store, &index) {
+                    items.push((name.into(), Export::Resource(ty)));
+                }
+            }
+            exports.push((interface.into(), items));
+        }
+        Arc::new(Callee {
+            store: Arc::new(squire_sched::Mutex::new(store)),
             instance,
+            exports,
         })
     }
 
@@ -76,13 +119,25 @@ impl<U: 'static> Callee<U> {
         self.instance
     }
 
-    /// The callee's store, to call it directly. An error while a call into
-    /// it is running: calls cannot go round in a cycle back into a
-    /// component that is already busy.
-    pub fn store(&self) -> Result<RefMut<'_, Store<U>>> {
-        self.store.try_borrow_mut().map_err(|_| {
-            format_err!("the callee is busy: calls between components cannot go round in a cycle")
-        })
+    /// The callee's store, to call it directly, once its current call (and
+    /// any others waiting before this one) is done.
+    pub async fn store(&self) -> MutexGuard<'_, Store<U>> {
+        self.store.lock().await
+    }
+
+    /// The callee's store, or an error if it is busy with a call.
+    pub fn try_store(&self) -> Result<MutexGuard<'_, Store<U>>> {
+        self.store
+            .try_lock()
+            .ok_or_else(|| format_err!("it is busy with another call"))
+    }
+
+    /// Like [`Callee::try_store`], with a guard that can move into a task
+    /// of its own.
+    pub fn try_store_owned(&self) -> Result<OwnedMutexGuard<Store<U>>> {
+        self.store
+            .try_lock_owned()
+            .ok_or_else(|| format_err!("it is busy with another call"))
     }
 }
 
@@ -90,11 +145,13 @@ impl<U: 'static> Callee<U> {
 /// in them. Lives in the caller's store data, where the functions
 /// [`Links::link`] defines find it. Dropping it drops the resources the
 /// caller still holds, in their callees.
-pub struct Links<U: 'static> {
+pub struct Links<U: Send + 'static> {
     providers: Vec<Provider<U>>,
     /// The next host resource type number to stand in for a callee's
     /// resource type in the caller.
     next_type: u32,
+    /// Where dropping the caller's leftover resources runs (see `Drop`).
+    scheduler: Handle,
 }
 
 /// Names a callee added with [`Links::add`].
@@ -103,7 +160,7 @@ pub struct ProviderId(usize);
 
 /// A callee, as one caller sees it.
 struct Provider<U: 'static> {
-    callee: Rc<Callee<U>>,
+    callee: Arc<Callee<U>>,
     /// The callee's resources that the caller holds handles to. A stand-in
     /// handle's representation is its index here.
     handles: Handles,
@@ -112,41 +169,49 @@ struct Provider<U: 'static> {
     types: Vec<(ResourceType, u32)>,
 }
 
-impl<U: 'static> Default for Links<U> {
-    fn default() -> Self {
+impl<U: Send + 'static> Drop for Links<U> {
+    /// Drop the resources the caller still holds, in their callees. That
+    /// runs their destructors, which is guest code: it waits for each callee
+    /// to be free, and then runs and can be preempted like any call, so it
+    /// is a task of its own. Errors are ignored: a callee that trapped
+    /// cannot run destructors, and its resources go when it does.
+    fn drop(&mut self) {
+        for provider in &mut self.providers {
+            let resources: Vec<ResourceAny> = provider.handles.drain().collect();
+            if resources.is_empty() {
+                continue;
+            }
+            let callee = provider.callee.clone();
+            self.scheduler.spawn(async move {
+                let mut store = callee.store().await;
+                for resource in resources {
+                    let _ = resource.resource_drop_async(&mut *store).await;
+                }
+            });
+        }
+    }
+}
+
+impl<U: Send + 'static> Links<U> {
+    /// No links yet. Dropping resources left over when the caller goes runs
+    /// on `scheduler`.
+    pub fn new(scheduler: Handle) -> Self {
         Links {
             providers: Vec::new(),
             next_type: 0,
+            scheduler,
         }
-    }
-}
-
-impl<U: 'static> Drop for Links<U> {
-    fn drop(&mut self) {
-        for provider in &mut self.providers {
-            // A busy callee is in a call that is unwinding; a callee that
-            // trapped cannot run destructors. Either way its resources stay
-            // until it goes too.
-            let Ok(mut store) = provider.callee.store() else {
-                continue;
-            };
-            for resource in provider.handles.drain() {
-                let _ = resource.resource_drop(&mut *store);
-            }
-        }
-    }
-}
-
-impl<U: 'static> Links<U> {
-    pub fn new() -> Self {
-        Self::default()
     }
 
     /// Add `callee`, which the caller can then be linked to. Adding the same
     /// callee again gives the same id, so that resources shared between its
     /// interfaces stay the same resources.
-    pub fn add(&mut self, callee: Rc<Callee<U>>) -> ProviderId {
-        if let Some(i) = self.providers.iter().position(|p| Rc::ptr_eq(&p.callee, &callee)) {
+    pub fn add(&mut self, callee: Arc<Callee<U>>) -> ProviderId {
+        if let Some(i) = self
+            .providers
+            .iter()
+            .position(|p| Arc::ptr_eq(&p.callee, &callee))
+        {
             return ProviderId(i);
         }
         self.providers.push(Provider {
@@ -158,7 +223,7 @@ impl<U: 'static> Links<U> {
     }
 
     /// The callee `id`.
-    pub fn callee(&self, id: ProviderId) -> &Rc<Callee<U>> {
+    pub fn callee(&self, id: ProviderId) -> &Arc<Callee<U>> {
         &self.providers[id.0].callee
     }
 
@@ -172,7 +237,7 @@ impl<U: 'static> Links<U> {
     /// calls to what the callee `provider` exports under the same names. `get` finds
     /// these links in the data of the store the caller is instantiated in;
     /// they must be in it by then.
-    pub fn link<T: 'static>(
+    pub fn link<T: Send + 'static>(
         &mut self,
         linker: &mut Linker<T>,
         component: &Component,
@@ -189,21 +254,21 @@ impl<U: 'static> Links<U> {
             bail!("{interface} is not an interface");
         };
         let Provider { callee, types, .. } = &mut self.providers[provider.0];
-        let mut store = callee.store()?;
-        let instance = callee.instance;
-        let Some(export) = instance.get_export_index(&mut *store, None, interface) else {
+        let Some((_, exports)) = callee.exports.iter().find(|(name, _)| name == interface) else {
             bail!("the provider does not export {interface}");
         };
         let mut linker = linker.instance(interface)?;
         for (name, item) in import.exports(&engine) {
-            let Some(index) = instance.get_export_index(&mut *store, Some(&export), name) else {
+            // Named types (records, enums and so on) need no definition.
+            if let ComponentItem::Type(_) = item.ty {
+                continue;
+            }
+            let Some((_, export)) = exports.iter().find(|(n, _)| n == name) else {
                 bail!("the provider does not export {name} in {interface}");
             };
             match item.ty {
-                // Named types (records, enums and so on) need no definition.
-                ComponentItem::Type(_) => continue,
                 ComponentItem::Resource(_) => {
-                    let Some(ty) = instance.get_resource(&mut *store, index) else {
+                    let Export::Resource(ty) = *export else {
                         bail!("{name} in {interface} is not a resource in the provider");
                     };
                     // One interface can `use` another's resource: it is the
@@ -217,37 +282,42 @@ impl<U: 'static> Links<U> {
                             stand_in
                         }
                     };
-                    linker.resource(
+                    linker.resource_async(
                         name,
                         ResourceType::host_dynamic(stand_in),
                         move |mut store, rep| {
-                            let provider = &mut get(store.data_mut()).providers[provider.0];
-                            let Some(resource) = provider.handles.take(rep) else {
-                                bail!("dropped an unknown handle");
-                            };
-                            resource.resource_drop(&mut *provider.callee.store()?)
+                            Box::new(async move {
+                                let provider = &mut get(store.data_mut()).providers[provider.0];
+                                let Some(resource) = provider.handles.take(rep) else {
+                                    bail!("dropped an unknown handle");
+                                };
+                                let callee = provider.callee.clone();
+                                resource.resource_drop_async(&mut *callee.store().await).await
+                            })
                         },
                     )?;
                 }
                 ComponentItem::ComponentFunc(ty) => {
-                    let Some(func) = instance.get_func(&mut *store, index) else {
+                    let Export::Func(func, ref func_ty) = *export else {
                         bail!("{name} in {interface} is not a function in the provider");
                     };
-                    if !same_func_type(&ty, &func.ty(&*store)) {
+                    if !same_func_type(&ty, func_ty) {
                         bail!("{name} in {interface} has a different type in the provider");
                     }
                     let resources = ty.params().any(|(_, ty)| has_resources(&ty))
                         || ty.results().any(|ty| has_resources(&ty));
                     if resources {
-                        linker.func_new(name, move |store, _, params, results| {
-                            call_with_resources(store, get, provider, func, params, results)
+                        linker.func_new_async(name, move |store, _, params, results| {
+                            Box::new(call_with_resources(store, get, provider, func, params, results))
                         })?;
                     } else {
                         // Nothing in these values belongs to a store, so they
                         // go straight through.
-                        linker.func_new(name, move |mut store, _, params, results| {
-                            let provider = &get(store.data_mut()).providers[provider.0];
-                            func.call(&mut *provider.callee.store()?, params, results)
+                        linker.func_new_async(name, move |mut store, _, params, results| {
+                            Box::new(async move {
+                                let callee = get(store.data_mut()).providers[provider.0].callee.clone();
+                                func.call_async(&mut *callee.store().await, params, results).await
+                            })
                         })?;
                     }
                 }
@@ -261,10 +331,10 @@ impl<U: 'static> Links<U> {
 /// Call `func` in `provider` for the caller whose store is `store`, swapping
 /// the caller's stand-in handles for the provider's resources on the way in
 /// and the other way round on the way out.
-fn call_with_resources<T: 'static, U: 'static>(
+async fn call_with_resources<T: 'static, U: Send + 'static>(
     mut store: StoreContextMut<'_, T>,
     get: fn(&mut T) -> &mut Links<U>,
-    provider: ProviderId,
+    provider_id: ProviderId,
     func: Func,
     params: &[Val],
     results: &mut [Val],
@@ -278,7 +348,7 @@ fn call_with_resources<T: 'static, U: 'static>(
     })?;
 
     // Swap them for the provider's resources, and call it.
-    let provider = &mut get(store.data_mut()).providers[provider.0];
+    let provider = &mut get(store.data_mut()).providers[provider_id.0];
     let mut resources = Vec::with_capacity(stand_ins.len());
     for stand_in in stand_ins {
         let Some(&(ty, _)) = provider.types.iter().find(|&&(_, n)| n == stand_in.ty()) else {
@@ -300,9 +370,12 @@ fn call_with_resources<T: 'static, U: 'static>(
         Ok(())
     })?;
     let mut returned = vec![Val::Bool(false); results.len()];
-    func.call(&mut *provider.callee.store()?, &params, &mut returned)?;
+    let callee = provider.callee.clone();
+    func.call_async(&mut *callee.store().await, &params, &mut returned)
+        .await?;
 
     // Keep the resources the provider returned, and hand the caller stand-ins.
+    let provider = &mut get(store.data_mut()).providers[provider_id.0];
     let mut stand_ins = Vec::new();
     for_each_resource(&mut returned, &mut |resource| {
         let Some(&(_, ty)) = provider.types.iter().find(|&&(ty, _)| ty == resource.ty()) else {

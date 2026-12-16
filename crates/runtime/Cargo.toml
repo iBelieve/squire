@@ -8,7 +8,8 @@ publish.workspace = true
 
 [dependencies]
 squire-link.workspace = true
-wasmtime = { workspace = true, features = ["runtime", "component-model"] }
+squire-sched.workspace = true
+wasmtime = { workspace = true, features = ["runtime", "component-model-async"] }
 
 [dev-dependencies]
 # Host tests run on Wasmtime's std platform (the kernel brings its own).

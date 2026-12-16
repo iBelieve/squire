@@ -54,9 +54,17 @@ interface kernel {
     start: static func(name: string, component: borrow<component>, links: list<link>) -> result<instance, string>;
 
     /// Call its `run` export (from the `squire:console/app` world) with
-    /// `args`. A trap in it is an error too, and after one the instance
-    /// cannot be called again.
+    /// `args`, and wait for it to return. Other tasks run meanwhile. A trap
+    /// in it is an error too, and after one the instance cannot be called
+    /// again. An error if the instance is busy with another call.
     run: func(args: list<string>) -> result<_, string>;
+
+    /// Like `run`, but in a task of its own, without waiting: the kernel's
+    /// scheduler runs it alongside everything else, for as long as it runs
+    /// (forever, for a service loop). The kernel reports on the console
+    /// when it returns, fails or traps. The instance stays busy until then.
+    /// An error if it is busy already, or not an app.
+    spawn: func(args: list<string>) -> result<_, string>;
   }
 }
 
@@ -73,4 +81,5 @@ world init {
 world capabilities {
   import squire:console/console@0.1.0;
   import squire:clock/clock@0.1.0;
+  import squire:clock/timer@0.1.0;
 }

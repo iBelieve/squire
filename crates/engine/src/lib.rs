@@ -28,9 +28,17 @@ pub fn config() -> Config {
         .expect("Wasmtime was built without Pulley support");
 
     // The timer interrupt bumps the engine's epoch, and compiled code checks
-    // it at function entries and loop headers. That is how long-running
-    // guests get preempted (the scheduler arrives in milestone 6).
+    // it at function entries and loop headers. When it has moved on, the
+    // running guest yields to the kernel's scheduler: that is how guests that
+    // never call the kernel still share the CPU (milestone 6).
     config.epoch_interruption(true);
+
+    // Components may use the component model's async ABI (async functions,
+    // futures and streams, which WASI 0.3 is built on), and the kernel runs
+    // them concurrently. Wasmtime only loads code compiled with the same
+    // setting, so it lives here.
+    config.concurrency_support(true);
+    config.wasm_component_model_async(true);
 
     // The kernel gives Wasmtime no virtual memory tricks yet, so linear
     // memories are plain heap allocations: no address space reservation, no

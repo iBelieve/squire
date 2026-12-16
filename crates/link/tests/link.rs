@@ -3,7 +3,9 @@
 //! importing it.
 
 use squire_link::{Callee, Links, MAX_HANDLES, ProviderId};
-use std::rc::Rc;
+use squire_sched::{Clock, Handle, Scheduler};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Engine, Result, Store};
 
@@ -253,6 +255,35 @@ struct Caller {
     links: Links<()>,
 }
 
+/// The host's clock, for the scheduler the tests run on.
+struct HostClock(std::sync::OnceLock<Instant>);
+
+impl Clock for HostClock {
+    fn now_ns(&self) -> u64 {
+        self.0.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+
+    fn idle(&self, _until: Option<u64>) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+static CLOCK: HostClock = HostClock(std::sync::OnceLock::new());
+
+/// Run `test` as a task on a scheduler of its own, with other tasks that it
+/// spawns, until all are done.
+fn run<F: Future<Output = Result<()>> + Send + 'static>(test: impl FnOnce(Handle) -> F) -> Result<()> {
+    let mut scheduler = Scheduler::new(&CLOCK);
+    let result = Arc::new(Mutex::new(None));
+    let test = test(scheduler.handle());
+    let out = result.clone();
+    scheduler.handle().spawn(async move {
+        *out.lock().unwrap() = Some(test.await);
+    });
+    scheduler.run();
+    result.lock().unwrap().take().expect("the test did not finish")
+}
+
 fn engine() -> Engine {
     Engine::new(&squire_engine::config()).unwrap()
 }
@@ -265,38 +296,49 @@ fn store<T>(engine: &Engine, data: T) -> Store<T> {
 }
 
 /// Instantiate the provider.
-fn provider(engine: &Engine) -> Result<Rc<Callee<()>>> {
-    let provider = Component::new(engine, PROVIDER)?;
+async fn provider(engine: &Engine) -> Result<Arc<Callee<()>>> {
+    let component = Component::new(engine, PROVIDER)?;
     let mut provider_store = store(engine, ());
-    let provider = Linker::new(engine).instantiate(&mut provider_store, &provider)?;
-    Ok(Callee::new(provider_store, provider))
+    let provider = Linker::new(engine)
+        .instantiate_async(&mut provider_store, &component)
+        .await?;
+    Ok(Callee::new(provider_store, provider, &component))
 }
 
 /// Instantiate the provider and `caller` linked to it.
-fn link(caller: &str) -> Result<(Store<Caller>, wasmtime::component::Instance, ProviderId)> {
+async fn link(
+    scheduler: &Handle,
+    caller: &str,
+) -> Result<(Store<Caller>, wasmtime::component::Instance, ProviderId)> {
     let engine = engine();
-    link_to(&engine, provider(&engine)?, caller)
+    link_to(scheduler, &engine, provider(&engine).await?, caller).await
 }
 
 /// Instantiate `caller` linked to `callee`.
-fn link_to(
+async fn link_to(
+    scheduler: &Handle,
     engine: &Engine,
-    callee: Rc<Callee<()>>,
+    callee: Arc<Callee<()>>,
     caller: &str,
 ) -> Result<(Store<Caller>, wasmtime::component::Instance, ProviderId)> {
     let engine = engine.clone();
-    let mut links = Links::new();
+    let mut links = Links::new(scheduler.clone());
     let id = links.add(callee);
 
     let caller = Component::new(&engine, caller)?;
     let mut linker = Linker::new(&engine);
-    for (interface, _) in caller.component_type().imports(&engine) {
-        links.link(&mut linker, &caller, interface, id, |caller: &mut Caller| {
+    let imports: Vec<String> = caller
+        .component_type()
+        .imports(&engine)
+        .map(|(name, _)| name.to_string())
+        .collect();
+    for interface in imports {
+        links.link(&mut linker, &caller, &interface, id, |caller: &mut Caller| {
             &mut caller.links
         })?;
     }
     let mut store = store(&engine, Caller { links });
-    let instance = linker.instantiate(&mut store, &caller)?;
+    let instance = linker.instantiate_async(&mut store, &caller).await?;
     Ok((store, instance, id))
 }
 
@@ -304,86 +346,128 @@ fn full_caller() -> String {
     caller(CALLER_IMPORTS, CALLER_MODULE, CALLER_EXPORTS)
 }
 
-fn call<P, R>(
+async fn call<P, R>(
     store: &mut Store<Caller>,
     instance: &wasmtime::component::Instance,
     name: &str,
     params: P,
 ) -> Result<R>
 where
-    P: wasmtime::component::ComponentNamedList + wasmtime::component::Lower,
-    R: wasmtime::component::ComponentNamedList + wasmtime::component::Lift,
+    P: wasmtime::component::ComponentNamedList + wasmtime::component::Lower + Send + Sync,
+    R: wasmtime::component::ComponentNamedList + wasmtime::component::Lift + Send + Sync + 'static,
 {
     instance
         .get_typed_func::<P, R>(&mut *store, name)?
-        .call(&mut *store, params)
+        .call_async(&mut *store, params)
+        .await
 }
 
 #[test]
 fn calls_reach_the_provider() -> Result<()> {
-    let (mut store, instance, _) = link(&full_caller())?;
-    assert_eq!(call::<(), (u32,)>(&mut store, &instance, "add", ())?, (42,));
-    Ok(())
+    run(|scheduler| async move {
+        let (mut store, instance, _) = link(&scheduler, &full_caller()).await?;
+        assert_eq!(call::<(), (u32,)>(&mut store, &instance, "add", ()).await?, (42,));
+        Ok(())
+    })
 }
 
 #[test]
 fn strings_are_copied_both_ways() -> Result<()> {
-    let (mut store, instance, _) = link(&full_caller())?;
-    assert_eq!(call::<(), (i32,)>(&mut store, &instance, "echo", ())?, (11,));
-    Ok(())
+    run(|scheduler| async move {
+        let (mut store, instance, _) = link(&scheduler, &full_caller()).await?;
+        assert_eq!(
+            call::<(), (i32,)>(&mut store, &instance, "echo", ()).await?,
+            (11,)
+        );
+        Ok(())
+    })
 }
 
 #[test]
 fn resources_stay_in_the_provider() -> Result<()> {
-    let (mut store, instance, id) = link(&full_caller())?;
-    // 40 + 2 through borrows, then 40 back from `take`.
-    assert_eq!(call::<(), (u32,)>(&mut store, &instance, "counters", ())?, (82,));
-    // `take` moved one counter to the provider and the caller dropped the
-    // other, so the links hold none.
-    assert_eq!(store.data().links.handles(id), 0);
-    Ok(())
+    run(|scheduler| async move {
+        let (mut store, instance, id) = link(&scheduler, &full_caller()).await?;
+        // 40 + 2 through borrows, then 40 back from `take`.
+        assert_eq!(
+            call::<(), (u32,)>(&mut store, &instance, "counters", ()).await?,
+            (82,)
+        );
+        // `take` moved one counter to the provider and the caller dropped
+        // the other, so the links hold none.
+        assert_eq!(store.data().links.handles(id), 0);
+        Ok(())
+    })
 }
 
 #[test]
 fn held_resources_are_counted_and_capped() -> Result<()> {
-    let (mut store, instance, id) = link(&full_caller())?;
-    call::<(u32,), ()>(&mut store, &instance, "hoard", (3,))?;
-    assert_eq!(store.data().links.handles(id), 3);
-    let err = call::<(u32,), ()>(&mut store, &instance, "hoard", (MAX_HANDLES as u32,)).unwrap_err();
-    assert!(format!("{err:?}").contains("too many handles"), "{err:?}");
-    Ok(())
+    run(|scheduler| async move {
+        let (mut store, instance, id) = link(&scheduler, &full_caller()).await?;
+        call::<(u32,), ()>(&mut store, &instance, "hoard", (3,)).await?;
+        assert_eq!(store.data().links.handles(id), 3);
+        let err = call::<(u32,), ()>(&mut store, &instance, "hoard", (MAX_HANDLES as u32,))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("too many handles"), "{err:?}");
+        Ok(())
+    })
 }
 
 #[test]
 fn forged_handles_trap() -> Result<()> {
-    let (mut store, instance, _) = link(&full_caller())?;
-    assert!(call::<(), (u32,)>(&mut store, &instance, "forge", ()).is_err());
-    Ok(())
+    run(|scheduler| async move {
+        let (mut store, instance, _) = link(&scheduler, &full_caller()).await?;
+        assert!(
+            call::<(), (u32,)>(&mut store, &instance, "forge", ())
+                .await
+                .is_err()
+        );
+        Ok(())
+    })
 }
 
 #[test]
 fn a_provider_trap_fails_the_call() -> Result<()> {
-    let (mut store, instance, _) = link(&full_caller())?;
-    let err = call::<(), ()>(&mut store, &instance, "boom", ()).unwrap_err();
-    assert!(format!("{err:?}").contains("unreachable"), "{err:?}");
-    Ok(())
+    run(|scheduler| async move {
+        let (mut store, instance, _) = link(&scheduler, &full_caller()).await?;
+        let err = call::<(), ()>(&mut store, &instance, "boom", ())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("unreachable"), "{err:?}");
+        Ok(())
+    })
 }
 
 #[test]
 fn the_provider_can_be_called_directly() -> Result<()> {
-    let (store, _, id) = link(&full_caller())?;
-    let callee = store.data().links.callee(id);
-    let provider = callee.instance();
-    let mut provider_store = callee.store()?;
-    let api = provider
-        .get_export_index(&mut *provider_store, None, API)
-        .unwrap();
-    let add = provider
-        .get_export_index(&mut *provider_store, Some(&api), "add")
-        .unwrap();
-    let add = provider.get_typed_func::<(u32, u32), (u32,)>(&mut *provider_store, &add)?;
-    assert_eq!(add.call(&mut *provider_store, (1, 2))?, (3,));
-    Ok(())
+    run(|scheduler| async move {
+        let (store, _, id) = link(&scheduler, &full_caller()).await?;
+        let callee = store.data().links.callee(id).clone();
+        let provider = callee.instance();
+        let mut provider_store = callee.store().await;
+        let api = provider
+            .get_export_index(&mut *provider_store, None, API)
+            .unwrap();
+        let add = provider
+            .get_export_index(&mut *provider_store, Some(&api), "add")
+            .unwrap();
+        let add = provider.get_typed_func::<(u32, u32), (u32,)>(&mut *provider_store, &add)?;
+        assert_eq!(add.call_async(&mut *provider_store, (1, 2)).await?, (3,));
+        Ok(())
+    })
+}
+
+/// Link `caller`, which should fail, and return the error.
+fn link_error(caller: String) -> String {
+    let err = run(|scheduler| async move {
+        let err = link(&scheduler, &caller)
+            .await
+            .err()
+            .expect("linking should fail");
+        Err(err)
+    })
+    .unwrap_err();
+    format!("{err:?}")
 }
 
 #[test]
@@ -392,10 +476,8 @@ fn imports_the_provider_lacks_fail_to_link() {
     let module = r#"(alias export $api "missing" (func $missing)) (core func $missing (canon lower (func $missing)))
         (core module $m (import "" "f" (func)))
         (core instance $i (instantiate $m (with "" (instance (export "f" (func $missing))))))"#;
-    let err = link(&caller(imports, module, ""))
-        .err()
-        .expect("linking should fail");
-    assert!(format!("{err:?}").contains("does not export missing"), "{err:?}");
+    let err = link_error(caller(imports, module, ""));
+    assert!(err.contains("does not export missing"), "{err}");
 }
 
 #[test]
@@ -408,13 +490,8 @@ fn mismatched_types_fail_to_link() {
       (core instance $libc (instantiate $libc))
       (alias export $api "add" (func $add))
       (core func $add (canon lower (func $add) (memory (core memory $libc "mem"))))"#;
-    let err = link(&caller(imports, module, ""))
-        .err()
-        .expect("linking should fail");
-    assert!(
-        format!("{err:?}").contains("add in test:link/api has a different type"),
-        "{err:?}"
-    );
+    let err = link_error(caller(imports, module, ""));
+    assert!(err.contains("add in test:link/api has a different type"), "{err}");
 }
 
 #[test]
@@ -424,65 +501,100 @@ fn borrowing_what_the_provider_owns_fails_to_link() {
     let imports = r#"(export "take" (func (param "c" (borrow $counter)) (result u32)))"#;
     let module = r#"(alias export $api "take" (func $take))
         (core func $take (canon lower (func $take)))"#;
-    let err = link(&caller(imports, module, ""))
-        .err()
-        .expect("linking should fail");
-    assert!(format!("{err:?}").contains("different type"), "{err:?}");
+    let err = link_error(caller(imports, module, ""));
+    assert!(err.contains("different type"), "{err}");
 }
 
 #[test]
 fn named_types_link() -> Result<()> {
-    let (mut store, instance, _) = link(&full_caller())?;
-    // "green", the second case.
-    assert_eq!(call::<(), (u32,)>(&mut store, &instance, "pick", ())?, (1,));
-    Ok(())
+    run(|scheduler| async move {
+        let (mut store, instance, _) = link(&scheduler, &full_caller()).await?;
+        // "green", the second case.
+        assert_eq!(call::<(), (u32,)>(&mut store, &instance, "pick", ()).await?, (1,));
+        Ok(())
+    })
 }
 
 #[test]
 fn resources_shared_between_interfaces_link() -> Result<()> {
-    let (mut store, instance, id) = link(&full_caller())?;
-    assert_eq!(call::<(), (u32,)>(&mut store, &instance, "peek", ())?, (7,));
-    assert_eq!(store.data().links.handles(id), 0);
-    Ok(())
+    run(|scheduler| async move {
+        let (mut store, instance, id) = link(&scheduler, &full_caller()).await?;
+        assert_eq!(call::<(), (u32,)>(&mut store, &instance, "peek", ()).await?, (7,));
+        assert_eq!(store.data().links.handles(id), 0);
+        Ok(())
+    })
 }
 
 #[test]
 fn callers_share_a_callee() -> Result<()> {
-    let engine = engine();
-    let callee = provider(&engine)?;
-    let (mut a, a_instance, a_id) = link_to(&engine, callee.clone(), &full_caller())?;
-    let (mut b, b_instance, b_id) = link_to(&engine, callee.clone(), &full_caller())?;
-    assert_eq!(Rc::strong_count(&callee), 3);
-    call::<(u32,), ()>(&mut a, &a_instance, "hoard", (3,))?;
-    assert_eq!(call::<(), (u32,)>(&mut b, &b_instance, "add", ())?, (42,));
-    // Handles are each caller's own.
-    assert_eq!(a.data().links.handles(a_id), 3);
-    assert_eq!(b.data().links.handles(b_id), 0);
-    // A caller that goes lets go of the callee (and the resources it held).
-    drop(a);
-    assert_eq!(Rc::strong_count(&callee), 2);
-    assert_eq!(call::<(), (u32,)>(&mut b, &b_instance, "add", ())?, (42,));
-    Ok(())
+    run(|scheduler| async move {
+        let engine = engine();
+        let callee = provider(&engine).await?;
+        let (mut a, a_instance, a_id) = link_to(&scheduler, &engine, callee.clone(), &full_caller()).await?;
+        let (mut b, b_instance, b_id) = link_to(&scheduler, &engine, callee.clone(), &full_caller()).await?;
+        assert_eq!(Arc::strong_count(&callee), 3);
+        call::<(u32,), ()>(&mut a, &a_instance, "hoard", (3,)).await?;
+        assert_eq!(call::<(), (u32,)>(&mut b, &b_instance, "add", ()).await?, (42,));
+        // Handles are each caller's own.
+        assert_eq!(a.data().links.handles(a_id), 3);
+        assert_eq!(b.data().links.handles(b_id), 0);
+        // A caller that goes lets go of the callee, once a task has dropped
+        // the resources it held.
+        drop(a);
+        for _ in 0..100 {
+            if Arc::strong_count(&callee) == 2 {
+                break;
+            }
+            squire_sched::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&callee), 2);
+        assert_eq!(call::<(), (u32,)>(&mut b, &b_instance, "add", ()).await?, (42,));
+        Ok(())
+    })
 }
 
 #[test]
 fn the_same_callee_gets_the_same_id() -> Result<()> {
-    let engine = engine();
-    let callee = provider(&engine)?;
-    let mut links = Links::<()>::new();
-    let a = links.add(callee.clone());
-    assert_eq!(links.add(callee), a);
-    assert_ne!(links.add(provider(&engine)?), a);
-    Ok(())
+    run(|scheduler| async move {
+        let engine = engine();
+        let callee = provider(&engine).await?;
+        let mut links = Links::<()>::new(scheduler);
+        let a = links.add(callee.clone());
+        assert_eq!(links.add(callee), a);
+        assert_ne!(links.add(provider(&engine).await?), a);
+        Ok(())
+    })
 }
 
 #[test]
-fn a_busy_callee_is_an_error() -> Result<()> {
-    let callee = provider(&engine())?;
-    let _busy = callee.store()?;
-    let Err(err) = callee.store() else {
-        panic!("the store is in use");
-    };
-    assert!(format!("{err:?}").contains("busy"), "{err:?}");
-    Ok(())
+fn a_busy_callee_waits_its_turn() -> Result<()> {
+    run(|scheduler| async move {
+        let engine = engine();
+        let callee = provider(&engine).await?;
+        let (mut store, instance, _) = link_to(&scheduler, &engine, callee.clone(), &full_caller()).await?;
+        let busy = callee.try_store()?;
+        // Linking another caller does not wait for the busy callee.
+        link_to(&scheduler, &engine, callee.clone(), &full_caller()).await?;
+        let Err(err) = callee.try_store() else {
+            panic!("the store is in use");
+        };
+        assert!(format!("{err:?}").contains("busy"), "{err:?}");
+        // A call through a link waits until the store is free again.
+        let done = Arc::new(Mutex::new(None));
+        let out = done.clone();
+        scheduler.spawn(async move {
+            let result = call::<(), (u32,)>(&mut store, &instance, "add", ()).await;
+            *out.lock().unwrap() = Some(result.map(|(n,)| n).map_err(|e| format!("{e:?}")));
+        });
+        for _ in 0..3 {
+            squire_sched::yield_now().await;
+        }
+        assert!(done.lock().unwrap().is_none(), "the call did not wait");
+        drop(busy);
+        while done.lock().unwrap().is_none() {
+            squire_sched::yield_now().await;
+        }
+        assert_eq!(done.lock().unwrap().take(), Some(Ok(42)));
+        Ok(())
+    })
 }

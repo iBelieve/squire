@@ -15,6 +15,9 @@ wit_bindgen::generate!({
     path: ["../../wit/console.wit", "../../wit/clock.wit", "../../wit/ping.wit"],
     world: "squire:ping/ping-app",
     generate_all,
+    // `run` is async in WIT; ping never waits, so it implements it as a
+    // plain function.
+    sync: ["export:run"],
 });
 
 use core::hint::black_box;
