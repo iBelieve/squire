@@ -10,37 +10,55 @@ A small, exploratory operating system: a tiny Rust kernel hosting WebAssembly co
 
 ## Status
 
-Milestone 1: a Rust kernel boots on aarch64 in QEMU's `virt` machine, prints to the serial console, has a heap and a frame allocator, and takes timer interrupts. Next: embed Wasmtime and run a first `.wasm` module.
+Milestone 2: the kernel embeds Wasmtime and runs WebAssembly it compiled itself. The boot image carries Wasmtime's own compiler, built as a WebAssembly component and precompiled to Pulley bytecode; at boot the kernel uses it to compile a Rust-built `.wasm` module on the device, then runs it, and the module prints through a `log` host function. Milestone 1 (boot on aarch64 in QEMU's `virt` machine, serial console, frame allocator, heap, timer interrupts) is done too. Next: the component model and a `squire:console` WIT world.
 
 This is a hobby project, built for fun and curiosity.
 
 ## Getting started
 
-You need [rustup](https://rustup.rs) and QEMU (`qemu-system-aarch64`: `brew install qemu` or `apt install qemu-system-arm`).
+You need [rustup](https://rustup.rs) and QEMU (`qemu-system-aarch64`: `brew install qemu` or `apt install qemu-system-arm`). `rust-toolchain.toml` pulls in the targets and components (aarch64, wasm32, `llvm-tools`).
 
 ```sh
 cd kernel
-cargo run --release       # boot in QEMU; quit with Ctrl-A X
+cargo run --release       # build the kernel and boot image, boot in QEMU; quit with Ctrl-A X
 ```
 
 ```sh
 tools/check.sh            # everything CI runs: fmt, clippy, unit tests, Miri, cargo-deny, ShellCheck, QEMU boot test
 tools/qemu-test.sh        # just the QEMU end-to-end boot test
+tools/build-image.sh      # just the boot image (target/squire/boot.img)
 ```
 
 See [kernel/README.md](kernel/README.md) for more.
 
-## Repository layout (planned)
+## How a program gets to run
 
-Squire is a monorepo: the kernel, the system components, the shell, built-in apps and, later, the Squire language all live here.
+On the host, once per build:
+
+1. `cargo` builds `components/compiler` (Wasmtime's Cranelift compiler) and `apps/hello` for `wasm32-unknown-unknown`.
+2. `tools/mkimage` turns the compiler into a component, precompiles it to Pulley bytecode, and packs it with `hello.wasm` into `boot.img`, a tar archive.
+
+On the device, every boot:
+
+1. QEMU loads the kernel and hands it `boot.img` as an initrd.
+2. The kernel loads the precompiled compiler component into Wasmtime.
+3. The compiler compiles `hello.wasm` to Pulley bytecode, on the device.
+4. The kernel runs it, and `hello` prints through the `squire.log` host function.
+
+Only the compiler is compiled on the host, because the device needs a compiler to start with. Everything else is compiled by the device itself. All three Wasmtime users (mkimage, the compiler component and the kernel) share one engine configuration (`crates/engine`) and one pinned Wasmtime version.
+
+## Repository layout
+
+Squire is a monorepo: the kernel, the system components, the shell, built-in apps and, later, the Squire language all live here. One Cargo workspace; each crate builds for its own target.
 
 ```
 kernel/      Rust no_std kernel for aarch64 (boot, memory, interrupts, Wasmtime runtime, linker, scheduler)
-wit/         The Squire WIT world: system interfaces, resources and labels
-components/  Base components: console, storage, WASI adapter, on-device compiler, drivers
-system/      Higher-level OS: init and supervisors, shell, file browser, providers
-apps/        Built-in apps
+wit/         The Squire WIT world: system interfaces, resources and labels (today: the compiler's interface)
+components/  Base components: on-device compiler (today); console, storage, WASI adapter, drivers (planned)
+crates/      Rust libraries shared by the kernel, components and tools (today: the Wasmtime engine config)
+system/      Higher-level OS: init and supervisors, shell, file browser, providers (planned)
+apps/        Built-in apps (today: hello, a plain WebAssembly module)
 lang/        The Squire language (later)
-tools/       Boot image builder, QEMU runner, dev scripts
-docs/        Design notes
+tools/       Boot image builder (mkimage), QEMU runner, dev scripts
+docs/        Design notes (planned)
 ```

@@ -1,0 +1,9 @@
+package squire:compiler@0.1.0;
+
+/// The on-device compiler (components/compiler).
+world compiler {
+  /// Compile a WebAssembly module to Wasmtime's precompiled format, as Pulley
+  /// bytecode for the kernel's engine. Errors are human-readable messages,
+  /// for instance when the module is invalid.
+  export compile: func(wasm: list<u8>) -> result<list<u8>, string>;
+}

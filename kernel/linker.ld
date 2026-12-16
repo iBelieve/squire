@@ -1,12 +1,16 @@
 /*
  * Squire kernel layout for QEMU's aarch64 `virt` machine.
  *
- * RAM starts at 0x4000_0000. When QEMU boots an ELF with `-kernel`, it puts
- * the device tree blob (1 MiB) at the start of RAM, but only if it fits below
- * the kernel; otherwise it silently skips it. So the kernel is linked 2 MiB
- * into RAM, which also keeps it 2 MiB aligned for block mappings later.
+ * RAM starts at 0x4000_0000. The kernel boots as a Linux arm64 Image (see
+ * boot.s), which boot loaders place 2 MiB into RAM, so it is linked there.
+ *
+ * Sections are page aligned so the MMU can map code read-only and
+ * executable and everything else non-executable (see mmu.rs).
  */
 ENTRY(_start)
+
+STACK_SIZE = 512K;
+EXCEPTION_STACK_SIZE = 64K;
 
 SECTIONS
 {
@@ -17,12 +21,18 @@ SECTIONS
         KEEP(*(.text.boot))
         *(.text .text.*)
     }
+    . = ALIGN(4096);
+    __text_end = .;
 
-    .rodata : ALIGN(16) {
+    .rodata : ALIGN(4096) {
+        __rodata_start = .;
         *(.rodata .rodata.*)
     }
+    . = ALIGN(4096);
+    __rodata_end = .;
 
-    .data : ALIGN(16) {
+    .data : ALIGN(4096) {
+        __data_start = .;
         *(.data .data.*)
     }
 
@@ -34,15 +44,28 @@ SECTIONS
         __bss_end = .;
     }
 
-    /* Boot stack for the first core. */
+    /*
+     * Stacks, each with an unmapped guard page below it so an overflow
+     * faults instead of corrupting what lies below. The kernel runs on the
+     * boot stack (SP_EL0); exceptions run on their own stack (SP_EL1).
+     */
     .stack (NOLOAD) : ALIGN(4096) {
+        __stack_guard = .;
+        . += 4096;
         __stack_bottom = .;
-        . += 64K;
+        . += STACK_SIZE;
         __stack_top = .;
+        __exception_stack_guard = .;
+        . += 4096;
+        __exception_stack_bottom = .;
+        . += EXCEPTION_STACK_SIZE;
+        __exception_stack_top = .;
     }
 
     . = ALIGN(4096);
     __kernel_end = .;
+    /* For the Image header: how much memory the loaded kernel occupies. */
+    __image_size = __kernel_end - __kernel_start;
 
     /DISCARD/ : {
         *(.comment)

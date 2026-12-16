@@ -1,10 +1,10 @@
 [package]
 name = "squire-kernel"
 version = "0.1.0"
-edition = "2024"
-license = "MIT"
+edition.workspace = true
+license.workspace = true
 description = "The Squire OS kernel: a tiny no_std Rust kernel for aarch64"
-publish = false
+publish.workspace = true
 
 [[bin]]
 name = "squire-kernel"
@@ -15,14 +15,13 @@ bench = false
 [dependencies]
 fdt = "0.1.5"
 linked_list_allocator = "0.10.5"
-spin = { version = "0.12", default-features = false, features = ["spin_mutex"] }
+spin = { version = "0.12", default-features = false, features = ["spin_mutex", "once"] }
 
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"
-debug = true
+# Only the kernel binary runs WebAssembly. Keeping Wasmtime out of host builds
+# keeps the library's unit tests (and Miri) quick.
+[target.'cfg(target_os = "none")'.dependencies]
+squire-engine.workspace = true
+wasmtime = { workspace = true, features = ["runtime", "pulley", "component-model"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

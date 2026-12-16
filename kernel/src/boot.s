@@ -1,14 +1,31 @@
 // Squire kernel entry point.
 //
-// QEMU's `virt` machine jumps here with the MMU off. Depending on how QEMU is
-// configured, we start at EL2 (virtualization=on) or EL1. We drop to EL1 if
-// needed (EL3, as with secure=on, is not supported: we say so and stop), enable FP/SIMD, set up the boot stack, clear .bss, install the
-// exception vectors and call `kernel_main(dtb)`.
+// The kernel is booted as a Linux arm64 `Image` (see the header below), so a
+// boot loader, QEMU's built-in one included, loads it 2 MiB into RAM, places
+// the boot image next to it as an initrd and passes the device tree address
+// in x0, all with the MMU off. Depending on how QEMU is configured, we start
+// at EL2 (virtualization=on) or EL1. We drop to EL1 if needed (EL3, as with
+// secure=on, is not supported: we say so and stop), enable FP/SIMD, set up
+// the boot stack, clear .bss, install the exception vectors and call
+// `kernel_main(dtb)`.
 
 .section .text.boot, "ax"
 .global _start
 _start:
-    // Keep the device tree pointer QEMU may pass in x0.
+    // Linux arm64 Image header (Documentation/arch/arm64/booting.rst in the
+    // Linux tree). The kernel is linked to run at RAM start + 2 MiB, which is
+    // where QEMU's `virt` machine puts it, so it is not relocatable.
+    b       .Lentry                 // code0: jump over the header
+    .long   0                       // code1
+    .quad   0x200000                // text_offset: load 2 MiB into RAM
+    .quad   __image_size            // image_size, including .bss and the stack
+    .quad   0b0010                  // flags: little endian, 4 KiB pages, base near the start of RAM
+    .quad   0, 0, 0                 // reserved
+    .ascii  "ARM\x64"               // magic
+    .long   0                       // reserved (no PE/COFF header)
+
+.Lentry:
+    // Keep the device tree pointer the boot loader passes in x0.
     mov     x19, x0
 
     // Only core 0 boots; park any others (QEMU keeps them off via PSCI anyway).
@@ -46,8 +63,15 @@ _start:
     msr     cpacr_el1, x1
     isb
 
-    ldr     x1, =__stack_top
+    // Two stacks: the kernel runs on SP_EL0, and exceptions are taken on
+    // SP_EL1. Each has an unmapped guard page below it once the MMU is on,
+    // so a kernel stack overflow faults onto a healthy stack and panics
+    // cleanly instead of faulting over and over down through .bss.
+    ldr     x1, =__exception_stack_top
     mov     sp, x1
+    ldr     x1, =__stack_top
+    msr     sp_el0, x1
+    msr     spsel, #0
 
     // Zero .bss (16-byte aligned by the linker script).
     ldr     x1, =__bss_start

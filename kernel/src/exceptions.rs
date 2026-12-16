@@ -46,11 +46,16 @@ const KINDS: [&str; 16] = [
 #[unsafe(no_mangle)]
 extern "C" fn handle_exception(kind: u64, frame: &mut TrapFrame) {
     match kind {
-        5 => crate::gic::handle_irq(),
-        4 => {
+        // The kernel runs on SP_EL0; 5 is an IRQ taken while handling an
+        // exception, which only happens if a handler unmasks IRQs.
+        1 | 5 => crate::gic::handle_irq(),
+        0 | 4 => {
             let esr = read_sysreg!(esr_el1);
             let far = read_sysreg!(far_el1);
             let ec = (esr >> 26) & 0x3f;
+            if crate::mmu::is_stack_guard(far as usize) && matches!(ec, 0x24 | 0x25) {
+                panic!("kernel stack overflow at {:#x} (FAR {far:#x})", frame.elr);
+            }
             panic!(
                 "{} at {:#x}: {} (ESR {esr:#x}, FAR {far:#x})",
                 KINDS[kind as usize],

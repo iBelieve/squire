@@ -2,15 +2,20 @@
 
 A small `no_std` Rust kernel for aarch64, targeting QEMU's `virt` machine. It will host the Wasmtime runtime; everything else in Squire runs as WebAssembly components on top of it.
 
-## What it does today (milestone 1)
+## What it does today
 
-1. `boot.s` starts on core 0, drops from EL2 to EL1 if needed, enables FP/SIMD, sets up a stack, clears `.bss` and installs the exception vectors.
+1. `boot.s` starts on core 0, drops from EL2 to EL1 if needed, enables FP/SIMD, sets up the kernel and exception stacks, clears `.bss` and installs the exception vectors. The kernel carries a Linux arm64 `Image` header, so boot loaders (QEMU's included) load it 2 MiB into RAM and hand it a device tree and an initrd.
 2. Prints `hello from squire` on the PL011 UART.
-3. Reads RAM size, the command line and the PSCI method from the device tree.
-4. Sets up a bitmap frame allocator over all of RAM, then an 8 MiB heap from it (so `alloc` works).
-5. Configures the GICv2 and the ARM generic timer (virtual timer, 100 Hz) and prints a line every second.
+3. Reads RAM, the command line, the PSCI method and the boot image (initrd) location from the device tree.
+4. Sets up a bitmap frame allocator over all of RAM.
+5. Turns on the MMU with an identity map: RAM is normal cacheable memory, kernel code is read-only and the only executable memory (W^X), devices are device memory, and unmapped guard pages sit below the kernel stack and the exception stack. The kernel runs on SP_EL0 and takes exceptions on SP_EL1, so a stack overflow panics cleanly.
+6. Gives the largest free run of RAM to the heap (so `alloc` works).
+7. Configures the GICv2 and the ARM generic timer (virtual timer, 100 Hz). Each tick advances Wasmtime's epoch.
+8. Creates a Wasmtime engine (`no_std`, Pulley interpreter, component model) and loads the **compiler component** from the boot image. It is Wasmtime's own Cranelift compiler built as WebAssembly, precompiled to Pulley bytecode by `tools/mkimage`.
+9. For every `apps/*.wasm` in the boot image: has the compiler component compile it on the device, then runs its `run` export with one host function, `squire.log(ptr, len)`, which prints a line.
+10. Prints a line every second.
 
-The MMU is still off, so physical addresses are used directly. Turning it on (with an identity map first) comes with milestone 2, since Wasmtime needs guard pages and executable memory.
+Wasmtime needs very little from the kernel (`wasm.rs`): a heap, two thread-local pointers (`wasmtime_tls_get`/`set`) and no virtual memory. Linear memories are plain heap allocations, and Pulley bounds-checks every access, so there are no guard pages around them yet; those come with native code.
 
 ## Layout
 
@@ -19,30 +24,34 @@ The MMU is still off, so physical addresses are used directly. Turning it on (wi
 | `src/boot.s` | Entry point, EL2 to EL1, stack, `.bss` |
 | `src/vectors.s`, `src/exceptions.rs` | Exception vector table and handlers |
 | `src/main.rs` | `kernel_main`: the boot sequence and tick loop |
+| `src/mmu.rs` | Identity map and turning on the MMU (tables built by `paging.rs`) |
+| `src/wasm.rs` | Wasmtime: platform hooks, the compiler component, running modules |
 | `src/uart.rs` | PL011 serial console, `print!` and `println!` |
 | `src/dtb.rs` | Device tree probing |
 | `src/frame.rs` | Physical frame allocator (on top of `bitmap.rs`) |
 | `src/heap.rs` | Global allocator |
 | `src/gic.rs`, `src/timer.rs` | Interrupt controller and timer |
 | `src/psci.rs` | Power off through PSCI |
-| `src/lib.rs`, `src/bitmap.rs`, `src/cmdline.rs` | Hardware-independent code, unit tested on the host |
-| `linker.ld` | Memory layout: the kernel is linked at `0x4020_0000` |
+| `src/lib.rs`, `src/bitmap.rs`, `src/cmdline.rs`, `src/paging.rs`, `src/bootimage.rs` | Hardware-independent code (frame bitmap, command line, translation tables, boot image tar reader), unit tested on the host |
+| `linker.ld` | Memory layout: the kernel is linked at `0x4020_0000`, sections page aligned |
 
 ## Running
 
 ```sh
 cargo run              # debug build
 cargo run --release
-SQUIRE_CMDLINE="test-exit-after=3" cargo run   # power off after 3 seconds
-SQUIRE_GDB=1 cargo run # wait for gdb: gdb target/aarch64-unknown-none/debug/squire-kernel -ex 'target remote :1234'
+SQUIRE_CMDLINE="test-exit-after=3" cargo run   # power off 3 seconds after running the boot image
+SQUIRE_GDB=1 cargo run # wait for gdb: gdb ../target/aarch64-unknown-none/debug/squire-kernel -ex 'target remote :1234'
 ```
 
-`cargo run` uses `tools/qemu-run.sh` as its runner. Quit QEMU with Ctrl-A X.
+`cargo run` uses `tools/qemu-run.sh` as its runner: it turns the ELF into an `Image` with `llvm-objcopy` (rustup component `llvm-tools`), builds the boot image with `tools/build-image.sh` and boots both. Quit QEMU with Ctrl-A X.
+
+Debug builds compile the Pulley interpreter with optimizations (see the root `Cargo.toml`); otherwise compiling even a tiny module on the device takes minutes.
 
 ## Testing
 
 - **Unit tests** cover the hardware-independent code in the library crate (`src/lib.rs`), built for the host: `cargo test --lib --target $(rustc -vV | sed -n 's/^host: //p')`. They also run under Miri in CI.
-- **End-to-end test:** `../tools/qemu-test.sh` boots the release build with `test-exit-after=3` and checks the serial output. The kernel powers off through PSCI when done, or as soon as it panics.
+- **End-to-end test:** `../tools/qemu-test.sh` boots the release build and the boot image with `test-exit-after=3` and checks the serial output, including the output of `hello.wasm` compiled on the device. The kernel powers off through PSCI when done, or as soon as it panics.
 - `../tools/check.sh` runs everything CI runs.
 
 Code that touches hardware lives in the binary crate (`src/main.rs` and its modules). Keep anything that can be tested without hardware in the library, so it gets unit tests.

@@ -1,7 +1,14 @@
 # cargo-deny: https://embarkstudios.github.io/cargo-deny/
 
 [graph]
-targets = ["aarch64-unknown-none"]
+# The kernel, the WebAssembly in the boot image, and the host tools (CI and
+# a Mac).
+targets = [
+    "aarch64-unknown-none",
+    "wasm32-unknown-unknown",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
 
 [advisories]
 # Fail on any RustSec advisory, including unmaintained and yanked crates.

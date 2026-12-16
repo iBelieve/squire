@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boot a Squire kernel ELF in QEMU's aarch64 `virt` machine, with the serial
+# Boot a Squire kernel in QEMU's aarch64 `virt` machine, with the serial
 # console on this terminal. Press Ctrl-A X to quit QEMU.
 #
 #   tools/qemu-run.sh <kernel-elf> [extra QEMU args...]
@@ -7,8 +7,14 @@
 # This is also the `cargo run` runner for the kernel (kernel/.cargo/config.toml),
 # so `cd kernel && cargo run` builds and boots it.
 #
+# The kernel boots as a Linux arm64 Image, made from the ELF with llvm-objcopy
+# (rustup component llvm-tools), so QEMU loads the boot image as its initrd.
+# The boot image is built with tools/build-image.sh unless SQUIRE_IMAGE names
+# one.
+#
 # Environment:
 #   SQUIRE_CMDLINE  kernel command line (QEMU -append)
+#   SQUIRE_IMAGE    boot image to use instead of building one
 #   SQUIRE_GDB=1    wait for a debugger on localhost:1234 before booting
 #   SQUIRE_SERIAL   send the serial console here (a file) instead of the terminal
 #   QEMU            QEMU binary to use (default: qemu-system-aarch64)
@@ -18,15 +24,29 @@ if [[ $# -lt 1 ]]; then
     echo "usage: $0 <kernel-elf> [extra QEMU args...]" >&2
     exit 2
 fi
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 kernel="$1"
 shift
+
+sysroot="$(rustc --print sysroot)"
+host="$(rustc -vV | sed -n 's/^host: //p')"
+objcopy="$sysroot/lib/rustlib/$host/bin/llvm-objcopy"
+if [[ ! -x "$objcopy" ]]; then
+    echo "llvm-objcopy not found; install it with: rustup component add llvm-tools" >&2
+    exit 1
+fi
+image="$kernel.bin"
+"$objcopy" -O binary "$kernel" "$image"
+
+boot_image="${SQUIRE_IMAGE:-$("$root/tools/build-image.sh")}"
 
 args=(
     -machine "virt,gic-version=2"
     -cpu cortex-a72
-    -m 512M
+    -m 1G
     -nic none
-    -kernel "$kernel"
+    -kernel "$image"
+    -initrd "$boot_image"
 )
 if [[ -n "${SQUIRE_SERIAL:-}" ]]; then
     args+=(-display none -monitor none -serial "file:$SQUIRE_SERIAL")

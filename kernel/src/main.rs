@@ -1,13 +1,16 @@
 //! The Squire kernel.
 //!
-//! Milestone 1: boot on aarch64 in QEMU's `virt` machine, print to the PL011
-//! UART, set up a physical frame allocator and a heap, and take a periodic
-//! interrupt from the ARM generic timer through the GIC.
+//! Boots on aarch64 in QEMU's `virt` machine, prints to the PL011 UART, sets
+//! up a frame allocator, the MMU and a heap, takes a periodic interrupt from
+//! the ARM generic timer through the GIC (milestone 1), then has the
+//! on-device compiler component compile the WebAssembly modules in the boot
+//! image and runs them on Wasmtime (milestone 2).
 //!
 //! Kernel command line options (QEMU `-append`):
 //!
-//! - `test-exit-after=N`: power off after N seconds of ticking, and on
-//!   panic. Used by the end-to-end test in `tools/qemu-test.sh`.
+//! - `test-exit-after=N`: after running the boot image, power off after N
+//!   seconds of ticking; also power off on panic. Used by the end-to-end
+//!   test in `tools/qemu-test.sh`.
 
 #![no_std]
 #![no_main]
@@ -23,23 +26,25 @@ mod exceptions;
 mod frame;
 mod gic;
 mod heap;
+mod mmu;
 mod panic;
 mod psci;
 mod timer;
+mod wasm;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::arch::global_asm;
-use squire_kernel::cmdline;
+use squire_kernel::{bootimage::BootImage, cmdline};
 
 global_asm!(include_str!("boot.s"));
 global_asm!(include_str!("vectors.s"));
 
-/// Timer interrupts per second. This also sets the granularity of Wasmtime
-/// epochs once components run.
+/// Timer interrupts per second, which is also how often Wasmtime's epoch
+/// advances.
 const TICK_HZ: u64 = 100;
 
 /// Rust entry point, called from `boot.s` on core 0 at EL1 with the MMU off
-/// and interrupts masked.
+/// and interrupts masked, with the device tree's address.
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     uart::init();
@@ -62,9 +67,18 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     if !machine.bootargs.is_empty() {
         println!("command line: {}", machine.bootargs);
     }
+    if let Some(initrd) = &machine.initrd {
+        println!(
+            "boot image: {:#x}..{:#x} ({} KiB)",
+            initrd.start,
+            initrd.end,
+            (initrd.end - initrd.start) >> 10
+        );
+    }
 
     frame::init(&machine);
     frame::self_test();
+    mmu::init(&machine);
     heap::init();
     {
         let v: Vec<u64> = (1..=10).collect();
@@ -83,9 +97,25 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     arch::enable_irqs();
     println!("timer: {TICK_HZ} Hz, counter at {} Hz", timer::counter_freq());
 
+    wasm::init();
+    match &machine.initrd {
+        Some(initrd) => {
+            // SAFETY: the boot loader loaded the boot image here; the frame
+            // allocator keeps it reserved forever and nothing writes to it.
+            let bytes =
+                unsafe { core::slice::from_raw_parts(initrd.start as *const u8, initrd.end - initrd.start) };
+            if let Err(e) = wasm::run_boot_image(BootImage::new(bytes)) {
+                panic!("running the boot image failed: {e:?}");
+            }
+        }
+        None => println!("wasm: no boot image (QEMU -initrd), nothing to run"),
+    }
+
+    // Count seconds of ticking from here, after the boot image ran.
+    let start = timer::ticks();
     let mut last_second = 0;
     loop {
-        let ticks = timer::ticks();
+        let ticks = timer::ticks() - start;
         let second = ticks / TICK_HZ;
         if second != last_second {
             last_second = second;

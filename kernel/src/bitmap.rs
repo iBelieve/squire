@@ -100,6 +100,20 @@ impl<'a> FrameBitmap<'a> {
         None
     }
 
+    /// Length of the longest run of free frames.
+    pub fn largest_free_run(&self) -> usize {
+        let (mut best, mut run) = (0, 0);
+        for frame in 0..self.frames {
+            if self.is_used(frame) {
+                run = 0;
+            } else {
+                run += 1;
+                best = best.max(run);
+            }
+        }
+        best
+    }
+
     /// Free `count` frames starting at `first`.
     ///
     /// # Panics
@@ -131,6 +145,17 @@ mod tests {
             #[allow(unused_mut)]
             let mut $name = FrameBitmap::new(&mut words, $frames);
         };
+    }
+
+    #[test]
+    fn finds_the_largest_free_run() {
+        bitmap!(b, 100);
+        assert_eq!(b.largest_free_run(), 100);
+        b.reserve(10, 20);
+        b.reserve(60, 61);
+        assert_eq!(b.largest_free_run(), 40);
+        b.reserve(0, 100);
+        assert_eq!(b.largest_free_run(), 0);
     }
 
     #[test]

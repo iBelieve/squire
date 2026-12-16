@@ -18,33 +18,32 @@ env:
   RUSTFLAGS: -D warnings
   RUSTDOCFLAGS: -D warnings
 
-defaults:
-  run:
-    working-directory: kernel
-
 jobs:
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - run: rustup component add rustfmt
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
 
   clippy:
     name: clippy and docs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - run: rustup component add clippy
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: kernel
       - name: clippy (kernel, aarch64)
+        working-directory: kernel
         run: cargo clippy --all-features -- -D warnings
-      - name: clippy (unit tests, host)
+      - name: clippy (kernel unit tests, host)
+        working-directory: kernel
         run: cargo clippy --lib --tests --target x86_64-unknown-linux-gnu -- -D warnings
-      - name: rustdoc
+      - name: clippy (WebAssembly)
+        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p hello -- -D warnings
+      - name: clippy (host tools)
+        run: cargo clippy --all-targets -p squire-mkimage -p squire-engine -p hello -- -D warnings
+      - name: rustdoc (kernel)
+        working-directory: kernel
         run: cargo doc --no-deps --document-private-items
 
   test:
@@ -53,9 +52,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: kernel
-      - run: cargo test --lib --target x86_64-unknown-linux-gnu
+      - name: kernel library
+        working-directory: kernel
+        run: cargo test --lib --target x86_64-unknown-linux-gnu
+      - name: host tools and apps
+        run: cargo test -p squire-mkimage -p squire-engine -p hello
 
   miri:
     name: unit tests under Miri
@@ -64,7 +65,8 @@ jobs:
       - uses: actions/checkout@v6
       - run: rustup toolchain install nightly --profile minimal --component miri
       - run: cargo +nightly miri setup
-      - run: cargo +nightly miri test --lib --target x86_64-unknown-linux-gnu
+      - working-directory: kernel
+        run: cargo +nightly miri test --lib --target x86_64-unknown-linux-gnu
 
   deny:
     name: cargo deny
@@ -73,15 +75,12 @@ jobs:
       - uses: actions/checkout@v6
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          manifest-path: kernel/Cargo.toml
+          manifest-path: Cargo.toml
           command: check
 
   shellcheck:
     name: shellcheck
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: .
     steps:
       - uses: actions/checkout@v6
       - run: shellcheck tools/*.sh
@@ -101,10 +100,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-arm
           qemu-system-aarch64 --version
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: kernel
       - name: Boot test
-        working-directory: .
         env:
           SQUIRE_TEST_LOG: ${{ runner.temp }}/serial.log
         run: tools/qemu-test.sh ${{ matrix.profile == 'debug' && '--debug' || '' }}

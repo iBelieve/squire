@@ -1,8 +1,8 @@
 //! Physical frame allocator.
 //!
 //! A [`FrameBitmap`] over all of RAM, one bit per 4 KiB frame. Frames
-//! holding the device tree, the kernel image and the bitmap itself start
-//! out used.
+//! holding the kernel image, the device tree, the boot image and the bitmap
+//! itself start out used.
 
 use crate::dtb::Machine;
 use core::ops::Range;
@@ -19,6 +19,8 @@ unsafe extern "C" {
 struct Frames {
     /// Physical address of frame 0.
     base: usize,
+    /// Where the bitmap's own storage lives.
+    storage: Range<usize>,
     bitmap: FrameBitmap<'static>,
 }
 
@@ -37,21 +39,27 @@ pub fn init(machine: &Machine) {
     let frames = (machine.ram.end - base) / FRAME_SIZE;
     let kernel = (&raw const __kernel_start as usize)..(&raw const __kernel_end as usize);
 
-    // Put the bitmap in the first frame past both the kernel and the DTB.
-    let bitmap_start = align_up(kernel.end.max(machine.dtb.end), FRAME_SIZE);
+    // Put the bitmap in the first frame past the kernel, the DTB and the
+    // boot image.
+    let initrd_end = machine.initrd.as_ref().map_or(0, |r| r.end);
+    let bitmap_start = align_up(kernel.end.max(machine.dtb.end).max(initrd_end), FRAME_SIZE);
     let word_count = FrameBitmap::words_needed(frames);
     let bitmap_end = bitmap_start + word_count * size_of::<u64>();
     assert!(bitmap_end <= machine.ram.end, "no room for the frame bitmap");
-    // SAFETY: this memory is RAM past the kernel image and the DTB, and is
+    // SAFETY: this memory is RAM past everything the boot loader loaded, and is
     // reserved below so nothing else is ever handed it.
     let words = unsafe { core::slice::from_raw_parts_mut(bitmap_start as *mut u64, word_count) };
 
     let mut state = Frames {
         base,
+        storage: bitmap_start..bitmap_end,
         bitmap: FrameBitmap::new(words, frames),
     };
     state.reserve(machine.dtb.clone());
     state.reserve(kernel);
+    if let Some(initrd) = &machine.initrd {
+        state.reserve(initrd.clone());
+    }
     state.reserve(bitmap_start..bitmap_end);
     *FRAMES.lock() = Some(state);
 }
@@ -80,6 +88,20 @@ pub fn free(addr: usize, count: usize) {
         );
         f.bitmap.dealloc((addr - f.base) / FRAME_SIZE, count);
     });
+}
+
+/// Allocate the largest physically contiguous run of frames that is at most
+/// `max` frames long, returning its address and length in frames.
+pub fn alloc_largest(max: usize) -> Option<(usize, usize)> {
+    with_frames(|f| {
+        let count = f.bitmap.largest_free_run().min(max);
+        f.bitmap.alloc(count).map(|i| (f.base + i * FRAME_SIZE, count))
+    })
+}
+
+/// The memory holding the frame bitmap itself.
+pub fn bitmap_range() -> Range<usize> {
+    with_frames(|f| f.storage.clone())
 }
 
 /// (free frames, total frames)
