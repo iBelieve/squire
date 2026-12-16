@@ -4,7 +4,7 @@ A small `no_std` Rust kernel for aarch64, targeting QEMU's `virt` machine. It wi
 
 ## What it does today (milestone 1)
 
-1. `boot.S` starts on core 0, drops from EL2 to EL1 if needed, enables FP/SIMD, sets up a stack, clears `.bss` and installs the exception vectors.
+1. `boot.s` starts on core 0, drops from EL2 to EL1 if needed, enables FP/SIMD, sets up a stack, clears `.bss` and installs the exception vectors.
 2. Prints `hello from squire` on the PL011 UART.
 3. Reads RAM size, the command line and the PSCI method from the device tree.
 4. Sets up a bitmap frame allocator over all of RAM, then an 8 MiB heap from it (so `alloc` works).
@@ -16,8 +16,8 @@ The MMU is still off, so physical addresses are used directly. Turning it on (wi
 
 | File | What |
 | --- | --- |
-| `src/boot.S` | Entry point, EL2 to EL1, stack, `.bss` |
-| `src/vectors.S`, `src/exceptions.rs` | Exception vector table and handlers |
+| `src/boot.s` | Entry point, EL2 to EL1, stack, `.bss` |
+| `src/vectors.s`, `src/exceptions.rs` | Exception vector table and handlers |
 | `src/main.rs` | `kernel_main`: the boot sequence and tick loop |
 | `src/uart.rs` | PL011 serial console, `print!` and `println!` |
 | `src/dtb.rs` | Device tree probing |

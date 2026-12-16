@@ -31,14 +31,14 @@ use alloc::{boxed::Box, vec::Vec};
 use core::arch::global_asm;
 use squire_kernel::cmdline;
 
-global_asm!(include_str!("boot.S"));
-global_asm!(include_str!("vectors.S"));
+global_asm!(include_str!("boot.s"));
+global_asm!(include_str!("vectors.s"));
 
 /// Timer interrupts per second. This also sets the granularity of Wasmtime
 /// epochs once components run.
 const TICK_HZ: u64 = 100;
 
-/// Rust entry point, called from `boot.S` on core 0 at EL1 with the MMU off
+/// Rust entry point, called from `boot.s` on core 0 at EL1 with the MMU off
 /// and interrupts masked.
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main(dtb_ptr: usize) -> ! {

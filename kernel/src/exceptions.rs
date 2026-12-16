@@ -1,9 +1,9 @@
-//! Exception handling. The vector table lives in `vectors.S`.
+//! Exception handling. The vector table lives in `vectors.s`.
 
 use crate::arch::read_sysreg;
 use core::mem::{offset_of, size_of};
 
-/// Register state saved on exception entry. Must match `vectors.S`.
+/// Register state saved on exception entry. Must match `vectors.s`.
 #[repr(C)]
 pub struct TrapFrame {
     pub x: [u64; 31],
