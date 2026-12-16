@@ -29,12 +29,15 @@ mod init;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use squire_link::Links;
 use wasmtime::component::{Component, HasSelf, Linker};
-use wasmtime::{Engine, Result, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, bail};
+use wasmtime::{
+    Engine, ResourceLimiter, Result, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, bail,
+};
 
 /// Bindings for the compiler component (`wit/compiler.wit`).
 mod compiler {
@@ -103,6 +106,12 @@ pub const INIT: &str = "system/init.wasm";
 
 /// Each component instance's memory limit.
 pub const APP_MEMORY: usize = 64 << 20;
+
+/// The memory all component instances share, init's included (not the
+/// compiler's). Sized for QEMU's 1 GiB: the kernel heap is about 870 MiB,
+/// and the compiler, compiled code and growing memories (which briefly need
+/// their old and new size at once) need the rest.
+pub const INSTANCES_MEMORY: usize = 256 << 20;
 
 /// The compiler's memory limit. It is trusted code, but its input is not.
 pub const COMPILER_MEMORY: usize = 256 << 20;
@@ -235,21 +244,21 @@ impl Compiler {
     }
 }
 
-/// A component instance's store data: its name, memory limit and kernel
-/// links.
+/// A component instance's store data: its name, limits and kernel links.
 struct Guest {
     name: String,
-    limits: StoreLimits,
+    limits: Limits,
     links: Links<Guest>,
     platform: &'static dyn Platform,
 }
 
 impl Guest {
-    /// A store for the guest `name`, with its memory limit.
-    fn store(engine: &Engine, platform: &'static dyn Platform, name: &str) -> Store<Guest> {
+    /// A store for the guest `name`, with its limits, taking memory from
+    /// `budget`.
+    fn store(engine: &Engine, platform: &'static dyn Platform, name: &str, budget: &Budget) -> Store<Guest> {
         let guest = Guest {
             name: name.into(),
-            limits: limits(APP_MEMORY),
+            limits: Limits::new(budget),
             links: Links::new(),
             platform,
         };
@@ -291,6 +300,117 @@ fn count_epochs<T: 'static>(store: &mut Store<T>) {
     });
 }
 
+/// Bytes left of [`INSTANCES_MEMORY`], shared by every instance's store.
+/// (An atomic only because Wasmtime wants limiters to be `Send`.)
+#[derive(Clone)]
+struct Budget(Arc<AtomicUsize>);
+
+impl Budget {
+    fn new(bytes: usize) -> Self {
+        Budget(Arc::new(AtomicUsize::new(bytes)))
+    }
+
+    /// Take `bytes`, if there are that many left.
+    fn take(&self, bytes: usize) -> bool {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_ok()
+    }
+
+    fn give_back(&self, bytes: usize) {
+        self.0.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// An instance's limits: its own ([`limits`]), and what its memories and
+/// tables take from the shared [`Budget`], so that many instances together
+/// cannot run the kernel heap dry either. What a store took goes back when
+/// it is dropped.
+struct Limits {
+    own: StoreLimits,
+    budget: Budget,
+    /// Bytes this store took from the budget.
+    taken: usize,
+    /// Bytes taken for the growth in progress, given back if it fails.
+    growing: usize,
+}
+
+impl Limits {
+    fn new(budget: &Budget) -> Self {
+        Limits {
+            own: limits(APP_MEMORY),
+            budget: budget.clone(),
+            taken: 0,
+            growing: 0,
+        }
+    }
+
+    /// Take `bytes` more from the budget, if the store's own limit allowed
+    /// the growth.
+    fn take(&mut self, allowed: bool, bytes: usize) -> bool {
+        self.growing = 0;
+        if !allowed || !self.budget.take(bytes) {
+            return false;
+        }
+        self.taken += bytes;
+        self.growing = bytes;
+        true
+    }
+
+    /// Give back what the failed growth took.
+    fn grow_failed(&mut self) {
+        self.budget.give_back(self.growing);
+        self.taken -= self.growing;
+        self.growing = 0;
+    }
+}
+
+impl ResourceLimiter for Limits {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool> {
+        let allowed = self.own.memory_growing(current, desired, maximum)?;
+        Ok(self.take(allowed, desired.saturating_sub(current)))
+    }
+
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> Result<()> {
+        self.grow_failed();
+        self.own.memory_grow_failed(error)
+    }
+
+    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool> {
+        let allowed = self.own.table_growing(current, desired, maximum)?;
+        // Wasmtime takes a pointer's worth of memory per table element.
+        let bytes = desired
+            .saturating_sub(current)
+            .saturating_mul(core::mem::size_of::<usize>());
+        Ok(self.take(allowed, bytes))
+    }
+
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> Result<()> {
+        self.grow_failed();
+        self.own.table_grow_failed(error)
+    }
+
+    fn instances(&self) -> usize {
+        self.own.instances()
+    }
+
+    fn tables(&self) -> usize {
+        self.own.tables()
+    }
+
+    fn memories(&self) -> usize {
+        self.own.memories()
+    }
+}
+
+impl Drop for Limits {
+    fn drop(&mut self) {
+        self.budget.give_back(self.taken);
+    }
+}
+
 /// Limits for a store, so a guest cannot run the kernel heap dry: Wasmtime
 /// allocates linear memories and tables on the heap, and an allocation
 /// failure there panics the kernel. With `memory_may_move`, growing a
@@ -303,4 +423,56 @@ fn limits(memory_size: usize) -> StoreLimits {
         .tables(32)
         .table_elements(1 << 16)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{APP_MEMORY, Budget, Limits};
+    use wasmtime::ResourceLimiter;
+
+    const MIB: usize = 1 << 20;
+
+    fn left(budget: &Budget) -> usize {
+        budget.0.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn instances_share_one_memory_budget() {
+        let budget = Budget::new(100 * MIB);
+        let mut a = Limits::new(&budget);
+        let mut b = Limits::new(&budget);
+        assert!(a.memory_growing(0, 60 * MIB, None).unwrap());
+        // Within b's own limit, but not what is left of the budget.
+        assert!(!b.memory_growing(0, 60 * MIB, None).unwrap());
+        assert!(b.memory_growing(0, 40 * MIB, None).unwrap());
+        assert_eq!(left(&budget), 0);
+        // Dropping a store gives its memory back.
+        drop(a);
+        assert_eq!(left(&budget), 60 * MIB);
+        assert!(b.memory_growing(40 * MIB, 50 * MIB, None).unwrap());
+        assert_eq!(left(&budget), 50 * MIB);
+    }
+
+    #[test]
+    fn the_own_limit_still_applies() {
+        let budget = Budget::new(1 << 30);
+        let mut limits = Limits::new(&budget);
+        assert!(!limits.memory_growing(0, APP_MEMORY + 1, None).unwrap());
+        assert_eq!(left(&budget), 1 << 30);
+    }
+
+    #[test]
+    fn failed_growth_gives_back_what_it_took() {
+        let budget = Budget::new(10 * MIB);
+        let mut limits = Limits::new(&budget);
+        assert!(limits.memory_growing(0, 4 * MIB, None).unwrap());
+        limits
+            .memory_grow_failed(wasmtime::format_err!("out of memory"))
+            .unwrap();
+        assert_eq!(left(&budget), 10 * MIB);
+        assert!(limits.table_growing(0, 1024, None).unwrap());
+        assert_eq!(left(&budget), 10 * MIB - 1024 * size_of::<usize>());
+        drop(limits);
+        assert_eq!(left(&budget), 10 * MIB);
+    }
 }

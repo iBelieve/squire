@@ -187,7 +187,7 @@ impl squire_runtime::Platform for Host {
     }
 
     fn guest_line(&self, name: &str, line: &str) {
-        println!("[{name}] {}", escape(line));
+        println!("[{}] {}", escape(name), escape(line));
     }
 
     fn report(&self, prefix: &str, text: &str) {

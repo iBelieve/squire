@@ -17,7 +17,7 @@
 //! interface's full name (`squire:console/console@0.1.0`) or just its own
 //! name (`console`) when that is unambiguous. Names are defined before they
 //! are used, so the graph has no cycles, and `kernel` is not an instance
-//! name.
+//! name, nor is `init`.
 
 use std::fmt;
 
@@ -166,8 +166,8 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                 }
             }
             ["instance", name, "=", component] => {
-                if *name == "kernel" {
-                    return Err(error("kernel is not a name for an instance".into()));
+                if matches!(*name, "kernel" | "init") {
+                    return Err(error(format!("{name} is not a name for an instance")));
                 }
                 if !components.contains(component) {
                     return Err(error(format!("no component {component} is defined above")));
@@ -360,6 +360,10 @@ mod tests {
         assert_eq!(
             error("component a = a.wasm\ninstance kernel = a"),
             "line 2: kernel is not a name for an instance"
+        );
+        assert_eq!(
+            error("component a = a.wasm\ninstance init = a"),
+            "line 2: init is not a name for an instance"
         );
     }
 

@@ -13,7 +13,7 @@
 //! import left open, so taking a link out of the graph takes the capability
 //! away.
 
-use crate::{APP_MEMORY, Compiler, Guest, INIT, Platform, console, limits, link_to_kernel};
+use crate::{Budget, Compiler, Guest, INIT, INSTANCES_MEMORY, Limits, Platform, console, link_to_kernel};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -37,9 +37,13 @@ mod bindings {
 
 use bindings::squire::init::kernel::{self, Link, Provider};
 
-/// The most instances init may have at once. Each has its own memory limit
-/// (`APP_MEMORY`), and together they must fit in the kernel heap.
+/// The most instances init may hold handles to at once. Their memory is
+/// bounded by `INSTANCES_MEMORY`, which they share; this bounds the rest
+/// (stores, links, the kernel's tables).
 pub const MAX_INSTANCES: usize = 32;
+
+/// The longest name an instance can have.
+pub const MAX_NAME: usize = 64;
 
 /// The most components init may hold at once.
 pub const MAX_COMPONENTS: usize = 64;
@@ -53,8 +57,8 @@ pub struct Loaded {
     component: Component,
 }
 
-/// A running instance that init holds a handle to.
-pub struct Running(Rc<Callee<Guest>>);
+/// A running instance that init holds a handle to, and its name.
+pub struct Running(Rc<Callee<Guest>>, String);
 
 /// Init's store data: its own console, and what the kernel interface works
 /// with.
@@ -64,6 +68,8 @@ struct Init {
     platform: &'static dyn Platform,
     compiler: Compiler,
     files: Vec<(String, Rc<[u8]>)>,
+    /// The memory instances share.
+    budget: Budget,
     components: Table<Loaded>,
     instances: Table<Running>,
 }
@@ -84,6 +90,7 @@ pub fn run(
         Err(e) => bail!("cannot compile init: {e}"),
     };
 
+    let budget = Budget::new(INSTANCES_MEMORY);
     let mut linker = Linker::<Init>::new(engine);
     console::squire::console::console::add_to_linker::<_, HasSelf<Guest>>(&mut linker, |init| {
         &mut init.guest
@@ -92,7 +99,7 @@ pub fn run(
     let init = Init {
         guest: Guest {
             name: "init".into(),
-            limits: limits(APP_MEMORY),
+            limits: Limits::new(&budget),
             links: Links::new(),
             platform,
         },
@@ -100,6 +107,7 @@ pub fn run(
         platform,
         compiler,
         files,
+        budget,
         components: Table::new(MAX_COMPONENTS),
         instances: Table::new(MAX_INSTANCES),
     };
@@ -214,6 +222,16 @@ impl kernel::HostInstance for Init {
         if self.instances.is_full() {
             return Ok(Err(format!("too many instances (at most {MAX_INSTANCES})")));
         }
+        // The console labels an instance's lines with its name, so it has
+        // to be plain and its own.
+        if !valid_name(&name) {
+            return Ok(Err(format!(
+                "an instance name is 1 to {MAX_NAME} letters, digits and - _ + ."
+            )));
+        }
+        if name == "init" || self.instances.values().any(|running| running.1 == name) {
+            return Ok(Err(format!("the name {name} is taken")));
+        }
         let mut providers = Vec::new();
         for link in links {
             let provider = match link.provider {
@@ -222,8 +240,15 @@ impl kernel::HostInstance for Init {
             };
             providers.push((link.name, provider));
         }
-        match start(&self.engine, self.platform, &name, &component, providers) {
-            Ok(callee) => self.instances.insert(Running(callee)),
+        match start(
+            &self.engine,
+            self.platform,
+            &self.budget,
+            &name,
+            &component,
+            providers,
+        ) {
+            Ok(callee) => self.instances.insert(Running(callee, name)),
             Err(e) => Ok(Err(e)),
         }
     }
@@ -260,6 +285,7 @@ impl kernel::HostInstance for Init {
 fn start(
     engine: &Engine,
     platform: &'static dyn Platform,
+    budget: &Budget,
     name: &str,
     component: &Component,
     links: Vec<(String, Option<Rc<Callee<Guest>>>)>,
@@ -295,12 +321,21 @@ fn start(
         };
         linked.map_err(|e| format!("cannot link {interface}: {}", e.root_cause()))?;
     }
-    let mut store = Guest::store(engine, platform, name);
+    let mut store = Guest::store(engine, platform, name, budget);
     store.data_mut().links = kernel_links;
     let instance = linker
         .instantiate(&mut store, component)
         .map_err(|e| format!("{}", e.root_cause()))?;
     Ok(Callee::new(store, instance))
+}
+
+/// Whether `name` can name an instance.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.'))
 }
 
 /// `apps/hello.wasm` is `hello`.
@@ -345,6 +380,10 @@ impl<T: 'static> Table<T> {
         Ok(Ok(Resource::new_own(slot)))
     }
 
+    fn values(&self) -> impl Iterator<Item = &T> {
+        self.slots.iter().flatten()
+    }
+
     fn get(&self, handle: &Resource<T>) -> Result<&T> {
         self.slots
             .get(handle.rep() as usize)
@@ -365,7 +404,7 @@ impl<T: 'static> Table<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Table, short_name};
+    use super::{Table, short_name, valid_name};
     use wasmtime::component::Resource;
 
     #[test]
@@ -374,6 +413,15 @@ mod tests {
         assert_eq!(short_name("a/b/c.wasm"), "c");
         assert_eq!(short_name("pong.wasm"), "pong");
         assert_eq!(short_name("system/boot.graph"), "boot.graph");
+    }
+
+    #[test]
+    fn instance_names_are_plain() {
+        assert!(valid_name("ping+pong"));
+        assert!(valid_name("hello-2.x_y"));
+        for name in ["", "a b", "a\u{1b}[2J", "a\nb", "naïve", &"x".repeat(65)] {
+            assert!(!valid_name(name), "{name:?}");
+        }
     }
 
     #[test]
