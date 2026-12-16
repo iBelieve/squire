@@ -104,7 +104,8 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             // allocator keeps it reserved forever and nothing writes to it.
             let bytes =
                 unsafe { core::slice::from_raw_parts(initrd.start as *const u8, initrd.end - initrd.start) };
-            if let Err(e) = wasm::run_boot_image(BootImage::new(bytes)) {
+            let args: Vec<&str> = cmdline::program_args(machine.bootargs).collect();
+            if let Err(e) = wasm::run_boot_image(BootImage::new(bytes), &args) {
                 panic!("running the boot image failed: {e:?}");
             }
         }

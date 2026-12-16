@@ -2,22 +2,31 @@
 //!
 //! Nothing is compiled on a host except the compiler itself. At boot the
 //! kernel loads the compiler component, which the boot image carries already
-//! compiled to Pulley, and has it compile every `.wasm` module in the image
-//! on the device. Then it runs each module with one host function:
-//!
-//! ```wit
-//! squire.log(ptr: i32, len: i32)   // print a UTF-8 line from linear memory
-//! ```
+//! compiled to Pulley, and has it compile every app in the image on the
+//! device. Apps are components in the `squire:console/app` world
+//! (`wit/console.wit`): the kernel provides their one import, the console,
+//! and calls their `run` export.
 
 use crate::timer;
-use alloc::string::String;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use spin::Once;
 use squire_kernel::bootimage::BootImage;
-use wasmtime::component::{Component, Linker as ComponentLinker};
-use wasmtime::{Caller, Engine, Extern, Linker, Module, Result, Store, UpdateDeadline};
+use squire_kernel::console::Untrusted;
+use wasmtime::component::{Component, HasSelf, Linker};
+use wasmtime::{Engine, Result, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
 
-wasmtime::component::bindgen!({ path: "../wit/compiler.wit" });
+/// Bindings for the compiler component (`wit/compiler.wit`).
+mod compiler {
+    wasmtime::component::bindgen!({ path: "../wit/compiler.wit" });
+}
+
+/// Bindings for apps (`wit/console.wit`).
+mod console {
+    wasmtime::component::bindgen!({ path: "../wit/console.wit", world: "app" });
+}
 
 /// The one engine. The timer interrupt bumps its epoch.
 static ENGINE: Once<Engine> = Once::new();
@@ -75,12 +84,45 @@ fn count_epochs<T: 'static>(store: &mut Store<T>) {
     });
 }
 
+/// Limits for a store, so a guest cannot run the kernel heap dry: Wasmtime
+/// allocates linear memories and tables on the heap, and an allocation
+/// failure there panics the kernel. With `memory_may_move`, growing a
+/// memory briefly needs its old and new size at once.
+fn limits(memory_size: usize) -> StoreLimits {
+    StoreLimitsBuilder::new()
+        .memory_size(memory_size)
+        .memories(4)
+        .instances(32)
+        .tables(32)
+        .table_elements(1 << 16)
+        .build()
+}
+
+/// The compiler's memory limit. It is trusted code, but its input is not.
+const COMPILER_MEMORY: usize = 256 << 20;
+
+/// Each app's memory limit.
+const APP_MEMORY: usize = 64 << 20;
+
+/// Print `text` from (or about) an app, one console line per line of text,
+/// each shown safely ([`Untrusted`]).
+fn report(prefix: &str, text: &str) {
+    let mut lines = text.lines();
+    println!("{prefix}{}", Untrusted(lines.next().unwrap_or("")));
+    for line in lines {
+        println!("    {}", Untrusted(line));
+    }
+}
+
 fn millis_since(start: u64) -> u64 {
     (timer::counter() - start) * 1000 / timer::counter_freq()
 }
 
-/// Compile and run every module in `apps/` of the boot image.
-pub fn run_boot_image(image: BootImage<'_>) -> Result<()> {
+/// Compile and run every app in `apps/` of the boot image, passing each
+/// `args` after its name. An app that fails or traps is reported on the
+/// console and does not stop the others; only a broken boot image or
+/// compiler is an error.
+pub fn run_boot_image(image: BootImage<'_>, args: &[&str]) -> Result<()> {
     let engine = engine();
 
     let start = timer::counter();
@@ -92,14 +134,18 @@ pub fn run_boot_image(image: BootImage<'_>) -> Result<()> {
     // Wasmtime version and `squire_engine::config()`, and the boot image is
     // as trusted as the kernel itself.
     let component = unsafe { Component::deserialize(engine, cwasm)? };
-    let mut store = Store::new(engine, ());
+    let mut store = Store::new(engine, limits(COMPILER_MEMORY));
+    store.limiter(|limits| limits);
     count_epochs(&mut store);
-    let compiler = Compiler::instantiate(&mut store, &component, &ComponentLinker::new(engine))?;
+    let compiler = compiler::Compiler::instantiate(&mut store, &component, &Linker::new(engine))?;
     println!(
         "wasm: loaded the compiler component ({} KiB of Pulley bytecode) in {} ms",
         cwasm.len() >> 10,
         millis_since(start)
     );
+
+    let mut linker = Linker::<Console>::new(engine);
+    console::App::add_to_linker::<_, HasSelf<_>>(&mut linker, |console| console)?;
 
     for file in image.files() {
         let file = file.map_err(wasmtime::Error::msg)?;
@@ -113,9 +159,13 @@ pub fn run_boot_image(image: BootImage<'_>) -> Result<()> {
 
         let start = timer::counter();
         let yields = YIELDS.load(Ordering::Relaxed);
-        let compiled = compiler
-            .call_compile(&mut store, file.data)?
-            .map_err(|e| wasmtime::format_err!("compiling {name}: {e}"))?;
+        let compiled = match compiler.call_compile_component(&mut store, file.data)? {
+            Ok(compiled) => compiled,
+            Err(e) => {
+                report(&format!("wasm: cannot compile {name}.wasm: "), &e);
+                continue;
+            }
+        };
         println!(
             "wasm: compiled {name}.wasm ({} bytes) on the device in {} ms ({} epoch ticks)",
             file.data.len(),
@@ -126,46 +176,49 @@ pub fn run_boot_image(image: BootImage<'_>) -> Result<()> {
         // SAFETY: as above, but this code comes from the compiler component.
         // Pulley bytecode is trusted like native code, so the compiler is
         // part of the trusted computing base (see the planning doc).
-        let module = unsafe { Module::deserialize(engine, &compiled)? };
-        run_module(name, &module)?;
+        let component = unsafe { Component::deserialize(engine, &compiled)? };
+        match run_app(name, &component, &linker, args) {
+            Ok(Ok(())) => println!("wasm: {name} finished"),
+            Ok(Err(message)) => report(&format!("wasm: {name} failed: "), &message),
+            Err(e) => report(&format!("wasm: {name} trapped: "), &format!("{e:?}")),
+        }
     }
     Ok(())
 }
 
-/// Per-instance state: the module's name, for log lines.
-struct App {
-    name: String,
-}
-
-/// Instantiate `module` with the `squire.log` host function and call its
-/// `run` export.
-fn run_module(name: &str, module: &Module) -> Result<()> {
-    let engine = engine();
-    let mut linker = Linker::<App>::new(engine);
-    linker.func_wrap("squire", "log", log)?;
-    let mut store = Store::new(engine, App { name: name.into() });
+/// Instantiate the app `component` in its own store and call its `run`
+/// export with `name` and `args` as its arguments. The outer error is a trap
+/// (or a failure to instantiate), the inner one the app's own error message.
+fn run_app(
+    name: &str,
+    component: &Component,
+    linker: &Linker<Console>,
+    args: &[&str],
+) -> Result<Result<(), String>> {
+    let console = Console {
+        name: name.into(),
+        limits: limits(APP_MEMORY),
+    };
+    let mut store = Store::new(engine(), console);
+    store.limiter(|console| &mut console.limits);
     count_epochs(&mut store);
-    let instance = linker.instantiate(&mut store, module)?;
-    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
-    run.call(&mut store, ())?;
-    println!("wasm: {name} finished");
-    Ok(())
+    let app = console::App::instantiate(&mut store, component, linker)?;
+    let argv: Vec<String> = core::iter::once(name)
+        .chain(args.iter().copied())
+        .map(ToString::to_string)
+        .collect();
+    app.call_run(&mut store, &argv)
 }
 
-/// `squire.log(ptr, len)`: print `len` bytes of UTF-8 at `ptr` in the
-/// caller's exported memory.
-fn log(mut caller: Caller<'_, App>, ptr: u32, len: u32) -> Result<()> {
-    let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
-        wasmtime::bail!("squire.log: the module exports no memory");
-    };
-    let (start, len) = (ptr as usize, len as usize);
-    let (data, app) = memory.data_and_store_mut(&mut caller);
-    let Some(bytes) = start.checked_add(len).and_then(|end| data.get(start..end)) else {
-        wasmtime::bail!("squire.log: {ptr:#x}+{len} is outside linear memory");
-    };
-    match core::str::from_utf8(bytes) {
-        Ok(text) => println!("[{}] {text}", app.name),
-        Err(_) => println!("[{}] {}", app.name, String::from_utf8_lossy(bytes)),
+/// The host side of `squire:console/console` for one app instance: lines go
+/// to the serial console, labeled with the app's name.
+struct Console {
+    name: String,
+    limits: StoreLimits,
+}
+
+impl console::squire::console::console::Host for Console {
+    fn print(&mut self, line: String) {
+        println!("[{}] {}", self.name, Untrusted(&line));
     }
-    Ok(())
 }

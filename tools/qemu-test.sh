@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end test: build the kernel and the boot image, boot them in QEMU and
-# check the serial output: the compiler component compiles hello.wasm on the
-# device, hello prints through the kernel, then the timer ticks. The kernel
+# check the serial output: the compiler component compiles the hello component
+# on the device, hello greets its command line argument through the console
+# import, then the timer ticks. The kernel
 # powers off by itself after a few seconds of ticking (`test-exit-after`),
 # and on panic.
 #
@@ -74,7 +75,7 @@ run_with_timeout() {
 echo "booting $kernel in QEMU (log: $log)"
 qemu_stderr="$(mktemp -t squire-qemu-stderr.XXXXXX)"
 status=0
-SQUIRE_CMDLINE="test-exit-after=$seconds" SQUIRE_SERIAL="$log" SQUIRE_IMAGE="$boot_image" \
+SQUIRE_CMDLINE="test-exit-after=$seconds -- Squire" SQUIRE_SERIAL="$log" SQUIRE_IMAGE="$boot_image" \
     run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" </dev/null >"$qemu_stderr" 2>&1 || status=$?
 tr -d '\r' <"$log" 2>/dev/null | sed 's/^/  | /'
 if [[ -s "$qemu_stderr" ]]; then
@@ -99,7 +100,8 @@ expected=(
     "timer: 100 Hz"
     "wasm: loaded the compiler component"
     "wasm: compiled hello.wasm"
-    "[hello] hello from WebAssembly!"
+    "[hello] hello from a WebAssembly component!"
+    "[hello] hello, Squire!"
     "[hello] fib(90) = 2880067194370816120"
     "wasm: hello finished"
     "tick 1s"
@@ -115,4 +117,4 @@ for pattern in "${expected[@]}"; do
     line=$((line + found))
 done
 
-echo "PASS: kernel booted, compiled and ran hello.wasm, ticked for ${seconds}s and powered off"
+echo "PASS: kernel booted, compiled and ran the hello component, ticked for ${seconds}s and powered off"
