@@ -22,10 +22,12 @@
 //! the provider's resources are held here, and the caller gets a handle of
 //! a host resource type standing in for each.
 //!
-//! Types are checked when values cross: Wasmtime checks every value against
-//! the provider's function type, and a stand-in handle only maps back to the
-//! provider's resource of the same type. A caller that imports something the
-//! provider does not export fails to link.
+//! Types are checked when linking: every function the caller imports must
+//! have the same type in the provider, down to whether each resource is
+//! owned or borrowed. Values are checked again when they cross: Wasmtime
+//! checks them against the provider's function type, and a stand-in handle
+//! only maps back to the provider's resource of the same type. A caller that
+//! imports something the provider does not export fails to link.
 
 #![no_std]
 
@@ -33,7 +35,7 @@ extern crate alloc;
 
 use alloc::vec;
 use alloc::vec::Vec;
-use wasmtime::component::types::{ComponentItem, Type};
+use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
 use wasmtime::component::{
     Component, Func, Instance, Linker, ResourceAny, ResourceDynamic, ResourceType, Val,
 };
@@ -143,13 +145,23 @@ impl<U: 'static> Links<U> {
                 bail!("the provider does not export {name} in {interface}");
             };
             match item.ty {
+                // Named types (records, enums and so on) need no definition.
+                ComponentItem::Type(_) => continue,
                 ComponentItem::Resource(_) => {
                     let Some(ty) = instance.get_resource(&mut *store, index) else {
                         bail!("{name} in {interface} is not a resource in the provider");
                     };
-                    let stand_in = self.next_type;
-                    self.next_type += 1;
-                    types.push((ty, stand_in));
+                    // One interface can `use` another's resource: it is the
+                    // same resource, so it gets the same stand-in.
+                    let stand_in = match types.iter().find(|&&(t, _)| t == ty) {
+                        Some(&(_, stand_in)) => stand_in,
+                        None => {
+                            let stand_in = self.next_type;
+                            self.next_type += 1;
+                            types.push((ty, stand_in));
+                            stand_in
+                        }
+                    };
                     linker.resource(
                         name,
                         ResourceType::host_dynamic(stand_in),
@@ -166,6 +178,9 @@ impl<U: 'static> Links<U> {
                     let Some(func) = instance.get_func(&mut *store, index) else {
                         bail!("{name} in {interface} is not a function in the provider");
                     };
+                    if !same_func_type(&ty, &func.ty(&*store)) {
+                        bail!("{name} in {interface} has a different type in the provider");
+                    }
                     let resources = ty.params().any(|(_, ty)| has_resources(&ty))
                         || ty.results().any(|ty| has_resources(&ty));
                     if resources {
@@ -249,6 +264,71 @@ fn call_with_resources<T: 'static, U: 'static>(
     })?;
     results.clone_from_slice(&returned);
     Ok(())
+}
+
+/// Whether the caller's function type `a` is the provider's `b`: the same
+/// shape of parameters and results, and resources owned or borrowed in the
+/// same places. Which resource each handle is gets checked per value.
+fn same_func_type(a: &ComponentFunc, b: &ComponentFunc) -> bool {
+    a.params().len() == b.params().len()
+        && a.results().len() == b.results().len()
+        && a.params()
+            .zip(b.params())
+            .all(|((_, a), (_, b))| same_type(&a, &b))
+        && a.results().zip(b.results()).all(|(a, b)| same_type(&a, &b))
+}
+
+/// Whether `a` and `b` have the same structure (see [`same_func_type`]).
+fn same_type(a: &Type, b: &Type) -> bool {
+    let same = |a: Option<Type>, b: Option<Type>| match (a, b) {
+        (Some(a), Some(b)) => same_type(&a, &b),
+        (None, None) => true,
+        _ => false,
+    };
+    match (a, b) {
+        (Type::List(a), Type::List(b)) => same_type(&a.ty(), &b.ty()),
+        (Type::FixedLengthList(a), Type::FixedLengthList(b)) => {
+            a.len() == b.len() && same_type(&a.ty(), &b.ty())
+        }
+        (Type::Map(a), Type::Map(b)) => same_type(&a.key(), &b.key()) && same_type(&a.value(), &b.value()),
+        (Type::Record(a), Type::Record(b)) => {
+            a.fields().len() == b.fields().len()
+                && a.fields()
+                    .zip(b.fields())
+                    .all(|(a, b)| a.name == b.name && same_type(&a.ty, &b.ty))
+        }
+        (Type::Tuple(a), Type::Tuple(b)) => {
+            a.types().len() == b.types().len() && a.types().zip(b.types()).all(|(a, b)| same_type(&a, &b))
+        }
+        (Type::Variant(a), Type::Variant(b)) => {
+            a.cases().len() == b.cases().len()
+                && a.cases()
+                    .zip(b.cases())
+                    .all(|(a, b)| a.name == b.name && same(a.ty, b.ty))
+        }
+        (Type::Enum(a), Type::Enum(b)) => a.names().eq(b.names()),
+        (Type::Flags(a), Type::Flags(b)) => a.names().eq(b.names()),
+        (Type::Option(a), Type::Option(b)) => same_type(&a.ty(), &b.ty()),
+        (Type::Result(a), Type::Result(b)) => same(a.ok(), b.ok()) && same(a.err(), b.err()),
+        (Type::Own(_), Type::Own(_)) | (Type::Borrow(_), Type::Borrow(_)) => true,
+        // Futures, streams and error contexts are refused when called.
+        (Type::Future(_), Type::Future(_)) | (Type::Stream(_), Type::Stream(_)) => true,
+        (Type::ErrorContext, Type::ErrorContext) => true,
+        (Type::Bool, Type::Bool)
+        | (Type::S8, Type::S8)
+        | (Type::U8, Type::U8)
+        | (Type::S16, Type::S16)
+        | (Type::U16, Type::U16)
+        | (Type::S32, Type::S32)
+        | (Type::U32, Type::U32)
+        | (Type::S64, Type::S64)
+        | (Type::U64, Type::U64)
+        | (Type::Float32, Type::Float32)
+        | (Type::Float64, Type::Float64)
+        | (Type::Char, Type::Char)
+        | (Type::String, Type::String) => true,
+        _ => false,
+    }
 }
 
 /// Whether values of type `ty` can hold resources (or other values tied to a

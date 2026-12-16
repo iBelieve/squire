@@ -12,3 +12,6 @@ wasmtime = { workspace = true, features = ["runtime", "component-model"] }
 [dev-dependencies]
 squire-engine.workspace = true
 wasmtime = { workspace = true, features = ["cranelift", "pulley", "std", "wat"] }
+
+[lints.rust]
+unsafe_code = "forbid"

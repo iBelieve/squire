@@ -43,6 +43,7 @@ const PROVIDER: &str = r#"
       (call $drop (local.get 0))
       (local.get $r))
     (func (export "boom") unreachable)
+    (func (export "pick") (result i32) (i32.const 1))
   )
   (core instance $i (instantiate $m
     (with "" (instance
@@ -58,6 +59,9 @@ const PROVIDER: &str = r#"
   (func $get (param "self" (borrow $counter)) (result u32) (canon lift (core func $i "get")))
   (func $take (param "c" (own $counter)) (result u32) (canon lift (core func $i "take")))
   (func $boom (canon lift (core func $i "boom")))
+  (type $color (enum "red" "green"))
+  (func $pick (result $color) (canon lift (core func $i "pick")))
+  (func $peek (param "c" (borrow $counter)) (result u32) (canon lift (core func $i "get")))
   ;; Exported functions must name the resource type they use, so they are
   ;; re-exported by a small component, as wit-component does it.
   (component $api
@@ -68,7 +72,12 @@ const PROVIDER: &str = r#"
     (import "[method]counter.get" (func $get (param "self" (borrow $c)) (result u32)))
     (import "take" (func $take (param "c" (own $c)) (result u32)))
     (import "boom" (func $boom))
+    (type $color (enum "red" "green"))
+    (import "color" (type $k (eq $color)))
+    (import "pick" (func $pick (result $k)))
     (export $e "counter" (type $c))
+    (export $ke "color" (type $k))
+    (export "pick" (func $pick) (func (result $ke)))
     (export "add" (func $add))
     (export "echo" (func $echo))
     (export "[constructor]counter" (func $ctor) (func (param "start" u32) (result (own $e))))
@@ -82,7 +91,17 @@ const PROVIDER: &str = r#"
     (with "[constructor]counter" (func $ctor))
     (with "[method]counter.get" (func $get))
     (with "take" (func $take))
-    (with "boom" (func $boom))))
+    (with "boom" (func $boom))
+    (with "color" (type $color))
+    (with "pick" (func $pick))))
+  ;; A second interface that uses the first one's counter.
+  (component $more
+    (import "counter" (type $c (sub resource)))
+    (import "peek" (func $peek (param "c" (borrow $c)) (result u32)))
+    (export $e "counter" (type $c))
+    (export "peek" (func $peek) (func (param "c" (borrow $e)) (result u32))))
+  (instance $more (instantiate $more (with "counter" (type $counter)) (with "peek" (func $peek))))
+  (export "test:link/more" (instance $more))
   (export "test:link/api" (instance $api))
 )
 "#;
@@ -112,6 +131,9 @@ const CALLER_IMPORTS: &str = r#"
     (export "[method]counter.get" (func (param "self" (borrow $counter)) (result u32)))
     (export "take" (func (param "c" (own $counter)) (result u32)))
     (export "boom" (func))
+    (type $color (enum "red" "green"))
+    (export "color" (type $k (eq $color)))
+    (export "pick" (func (result $k)))
 "#;
 
 const CALLER_MODULE: &str = r#"
@@ -130,12 +152,19 @@ const CALLER_MODULE: &str = r#"
   (alias export $api "[method]counter.get" (func $get))
   (alias export $api "take" (func $take))
   (alias export $api "boom" (func $boom))
+  (alias export $api "pick" (func $pick))
+  (import "test:link/more" (instance $more
+    (export "counter" (type (eq $counter)))
+    (export "peek" (func (param "c" (borrow $counter)) (result u32)))))
+  (alias export $more "peek" (func $peek))
   (core func $add (canon lower (func $add)))
   (core func $echo (canon lower (func $echo) (memory (core memory $libc "mem")) (realloc (core func $libc "realloc"))))
   (core func $ctor (canon lower (func $ctor)))
   (core func $get (canon lower (func $get)))
   (core func $take (canon lower (func $take)))
   (core func $boom (canon lower (func $boom)))
+  (core func $pick (canon lower (func $pick)))
+  (core func $peek (canon lower (func $peek)))
   (core func $drop (canon resource.drop $counter))
   (core module $m
     (import "libc" "mem" (memory 1))
@@ -146,6 +175,8 @@ const CALLER_MODULE: &str = r#"
     (import "api" "take" (func $take (param i32) (result i32)))
     (import "api" "boom" (func $boom))
     (import "api" "drop" (func $drop (param i32)))
+    (import "api" "pick" (func $pick (result i32)))
+    (import "api" "peek" (func $peek (param i32) (result i32)))
     (data (i32.const 100) "hello, link")
     (func (export "add") (result i32) (call $add (i32.const 2) (i32.const 40)))
     ;; Echo "hello, link" and return the length of what came back, if its
@@ -183,7 +214,15 @@ const CALLER_MODULE: &str = r#"
         (br_if $next (local.get $n))))
     ;; Use a handle that was never handed out.
     (func (export "forge") (result i32) (call $get (i32.const 7)))
-    (func (export "boom") (call $boom)))
+    (func (export "boom") (call $boom))
+    (func (export "pick") (result i32) (call $pick))
+    ;; Make a counter through one interface and read it through the other.
+    (func (export "peek") (result i32)
+      (local $c i32) (local $v i32)
+      (local.set $c (call $ctor (i32.const 7)))
+      (local.set $v (call $peek (local.get $c)))
+      (call $drop (local.get $c))
+      (local.get $v)))
   (core instance $i (instantiate $m
     (with "libc" (instance $libc))
     (with "api" (instance
@@ -193,7 +232,9 @@ const CALLER_MODULE: &str = r#"
       (export "get" (func $get))
       (export "take" (func $take))
       (export "boom" (func $boom))
-      (export "drop" (func $drop))))))
+      (export "drop" (func $drop))
+      (export "pick" (func $pick))
+      (export "peek" (func $peek))))))
 "#;
 
 const CALLER_EXPORTS: &str = r#"
@@ -203,6 +244,8 @@ const CALLER_EXPORTS: &str = r#"
   (func (export "hoard") (param "n" u32) (canon lift (core func $i "hoard")))
   (func (export "forge") (result u32) (canon lift (core func $i "forge")))
   (func (export "boom") (canon lift (core func $i "boom")))
+  (func (export "pick") (result u32) (canon lift (core func $i "pick")))
+  (func (export "peek") (result u32) (canon lift (core func $i "peek")))
 "#;
 
 struct Caller {
@@ -231,9 +274,11 @@ fn link(caller: &str) -> Result<(Store<Caller>, wasmtime::component::Instance, P
 
     let caller = Component::new(&engine, caller)?;
     let mut linker = Linker::new(&engine);
-    links.link(&mut linker, &caller, API, id, |caller: &mut Caller| {
-        &mut caller.links
-    })?;
+    for (interface, _) in caller.component_type().imports(&engine) {
+        links.link(&mut linker, &caller, interface, id, |caller: &mut Caller| {
+            &mut caller.links
+        })?;
+    }
     let mut store = store(&engine, Caller { links });
     let instance = linker.instantiate(&mut store, &caller)?;
     Ok((store, instance, id))
@@ -336,7 +381,7 @@ fn imports_the_provider_lacks_fail_to_link() {
 }
 
 #[test]
-fn mismatched_types_fail_when_called() -> Result<()> {
+fn mismatched_types_fail_to_link() {
     // The caller thinks `add` takes one string.
     let imports = r#"(export "add" (func (param "s" string) (result u32)))"#;
     let module = r#"
@@ -344,12 +389,41 @@ fn mismatched_types_fail_when_called() -> Result<()> {
         (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024)))
       (core instance $libc (instantiate $libc))
       (alias export $api "add" (func $add))
-      (core func $add (canon lower (func $add) (memory (core memory $libc "mem"))))
-      (core module $m (import "" "add" (func $add (param i32 i32) (result i32)))
-        (func (export "go") (result i32) (call $add (i32.const 0) (i32.const 4))))
-      (core instance $i (instantiate $m (with "" (instance (export "add" (func $add))))))"#;
-    let exports = r#"(func (export "go") (result u32) (canon lift (core func $i "go")))"#;
-    let (mut store, instance, _) = link(&caller(imports, module, exports))?;
-    assert!(call::<(), (u32,)>(&mut store, &instance, "go", ()).is_err());
+      (core func $add (canon lower (func $add) (memory (core memory $libc "mem"))))"#;
+    let err = link(&caller(imports, module, ""))
+        .err()
+        .expect("linking should fail");
+    assert!(
+        format!("{err:?}").contains("add in test:link/api has a different type"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn borrowing_what_the_provider_owns_fails_to_link() {
+    // The caller would lend its counter to `take`, which the provider
+    // consumes: the kernel would keep a handle to a resource that is gone.
+    let imports = r#"(export "take" (func (param "c" (borrow $counter)) (result u32)))"#;
+    let module = r#"(alias export $api "take" (func $take))
+        (core func $take (canon lower (func $take)))"#;
+    let err = link(&caller(imports, module, ""))
+        .err()
+        .expect("linking should fail");
+    assert!(format!("{err:?}").contains("different type"), "{err:?}");
+}
+
+#[test]
+fn named_types_link() -> Result<()> {
+    let (mut store, instance, _) = link(&full_caller())?;
+    // "green", the second case.
+    assert_eq!(call::<(), (u32,)>(&mut store, &instance, "pick", ())?, (1,));
+    Ok(())
+}
+
+#[test]
+fn resources_shared_between_interfaces_link() -> Result<()> {
+    let (mut store, instance, id) = link(&full_caller())?;
+    assert_eq!(call::<(), (u32,)>(&mut store, &instance, "peek", ())?, (7,));
+    assert_eq!(store.data().links.handles(id), 0);
     Ok(())
 }

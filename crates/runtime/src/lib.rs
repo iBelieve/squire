@@ -111,7 +111,7 @@ pub fn yields() -> u64 {
 
 /// Compile and run every app in the boot image `files`. An app that fails to
 /// compile, link or run is reported and does not stop the others; only a
-/// broken boot image or compiler is an error.
+/// broken boot image, or a compiler that will not start, is an error.
 ///
 /// # Safety
 ///
@@ -130,11 +130,8 @@ pub unsafe fn run_boot_image(
         bail!("the boot image has no compiler.cwasm");
     };
     // SAFETY: the caller vouches for the boot image (see above).
-    let component = unsafe { Component::deserialize(engine, cwasm.data)? };
-    let mut compiler_store = Store::new(engine, limits(COMPILER_MEMORY));
-    compiler_store.limiter(|limits| limits);
-    count_epochs(&mut compiler_store);
-    let compiler = compiler::Compiler::instantiate(&mut compiler_store, &component, &Linker::new(engine))?;
+    let compiler_component = unsafe { Component::deserialize(engine, cwasm.data)? };
+    let (compiler, compiler_store) = start_compiler(engine, &compiler_component)?;
     log!(
         platform,
         "wasm: loaded the compiler component ({} KiB of Pulley bytecode) in {} ms",
@@ -147,6 +144,7 @@ pub unsafe fn run_boot_image(
     let mut boot = Boot {
         engine,
         platform,
+        compiler_component,
         compiler,
         compiler_store,
         console,
@@ -168,6 +166,18 @@ pub unsafe fn run_boot_image(
         }
     }
     Ok(())
+}
+
+/// Instantiate the compiler component in a store of its own.
+fn start_compiler(
+    engine: &Engine,
+    component: &Component,
+) -> Result<(compiler::Compiler, Store<StoreLimits>)> {
+    let mut store = Store::new(engine, limits(COMPILER_MEMORY));
+    store.limiter(|limits| limits);
+    count_epochs(&mut store);
+    let compiler = compiler::Compiler::instantiate(&mut store, component, &Linker::new(engine))?;
+    Ok((compiler, store))
 }
 
 /// The `*.wasm` files in `dir` (which ends in `/`), by name without the
@@ -196,6 +206,7 @@ struct Provider<'s, 'a> {
 struct Boot<'e> {
     engine: &'e Engine,
     platform: &'static dyn Platform,
+    compiler_component: Component,
     compiler: compiler::Compiler,
     compiler_store: Store<StoreLimits>,
     /// A linker that provides the console.
@@ -204,20 +215,16 @@ struct Boot<'e> {
 
 impl Boot<'_> {
     /// Compile `wasm` (a component called `name`) on the device. A
-    /// compilation error is reported and gives `None`; a trap in the
-    /// compiler is an error.
+    /// compilation error, or a trap in the compiler (say, running out of
+    /// memory on a big input), is reported and gives `None`.
     fn compile(&mut self, name: &str, wasm: &[u8]) -> Result<Option<Component>> {
         let start = self.platform.now_ns();
         let yields_before = yields();
-        let compiled = match self
+        let result = self
             .compiler
-            .call_compile_component(&mut self.compiler_store, wasm)?
-        {
-            Ok(compiled) => compiled,
-            Err(e) => {
-                self.report(&format!("wasm: cannot compile {name}: "), &e);
-                return Ok(None);
-            }
+            .call_compile_component(&mut self.compiler_store, wasm);
+        let Some(compiled) = self.compiler_result(&format!("compile {name}"), result)? else {
+            return Ok(None);
         };
         log!(
             self.platform,
@@ -284,26 +291,21 @@ impl Boot<'_> {
         );
         let plugs: Vec<Vec<u8>> = providers.iter().map(|p| p.service.wasm.to_vec()).collect();
         let mut fused = None;
-        match self
-            .compiler
-            .call_compose(&mut self.compiler_store, wasm, &plugs)?
-        {
-            Ok(composed) => {
-                let composed_name = format!("{name}+{}", names.replace(", ", "+"));
-                if let Some(composed) = self.compile(&composed_name, &composed)? {
-                    match self.instantiate(name, &composed, &[]) {
-                        Ok((mut store, instance, _)) => {
-                            self.run(name, &mut store, &instance, options.args);
-                            fused = self.bench(name, &mut store, &instance, options, None);
-                        }
-                        Err(e) => self.report(
-                            &format!("wasm: cannot start {composed_name}: "),
-                            &format!("{e:?}"),
-                        ),
+        let result = self.compiler.call_compose(&mut self.compiler_store, wasm, &plugs);
+        if let Some(composed) = self.compiler_result(&format!("compose {name}"), result)? {
+            let composed_name = format!("{name}+{}", names.replace(", ", "+"));
+            if let Some(composed) = self.compile(&composed_name, &composed)? {
+                match self.instantiate(name, &composed, &[]) {
+                    Ok((mut store, instance, _)) => {
+                        self.run(name, &mut store, &instance, options.args);
+                        fused = self.bench(name, &mut store, &instance, options, None);
                     }
+                    Err(e) => self.report(
+                        &format!("wasm: cannot start {composed_name}: "),
+                        &format!("{e:?}"),
+                    ),
                 }
             }
-            Err(e) => self.report(&format!("wasm: cannot compose {name}: "), &e),
         }
 
         if fused.is_some() || kernel.is_some() {
@@ -319,8 +321,36 @@ impl Boot<'_> {
         Ok(())
     }
 
+    /// What the compiler gave back for `what` ("compile x"): the output, or
+    /// `None` after reporting its error message or trap. After a trap the
+    /// compiler instance cannot be used again, so it is replaced; only
+    /// failing to start it again is an error.
+    fn compiler_result(
+        &mut self,
+        what: &str,
+        result: Result<Result<Vec<u8>, String>>,
+    ) -> Result<Option<Vec<u8>>> {
+        match result {
+            Ok(Ok(output)) => Ok(Some(output)),
+            Ok(Err(e)) => {
+                self.report(&format!("wasm: cannot {what}: "), &e);
+                Ok(None)
+            }
+            Err(trap) => {
+                self.report(
+                    &format!("wasm: the compiler trapped trying to {what}: "),
+                    &format!("{trap:?}"),
+                );
+                (self.compiler, self.compiler_store) = start_compiler(self.engine, &self.compiler_component)?;
+                Ok(None)
+            }
+        }
+    }
+
     /// The services that provide what `component` imports, apart from the
-    /// console. An error names an import nothing provides.
+    /// console. An error names an import nothing provides, or one that more
+    /// than one service provides (which to use is for the composition graph
+    /// to say, from milestone 5).
     fn providers<'s, 'a>(
         &self,
         component: &Component,
@@ -331,14 +361,21 @@ impl Boot<'_> {
             if import == CONSOLE {
                 continue;
             }
-            let Some(service) = services.iter().find(|s| {
+            let mut candidates = services.iter().filter(|s| {
                 s.component
                     .component_type()
                     .get_export(self.engine, import)
                     .is_some()
-            }) else {
+            });
+            let Some(service) = candidates.next() else {
                 return Err(format!("nothing provides {import}"));
             };
+            if let Some(other) = candidates.next() {
+                return Err(format!(
+                    "both {} and {} provide {import}",
+                    service.name, other.name
+                ));
+            }
             match providers.iter_mut().find(|p| core::ptr::eq(p.service, service)) {
                 Some(provider) => provider.interfaces.push(import.to_owned()),
                 None => providers.push(Provider {
