@@ -29,12 +29,15 @@ fi
 kernel="$root/kernel/target/aarch64-unknown-none/$profile/squire-kernel"
 
 echo "booting $kernel in QEMU (log: $log)"
+qemu_stderr="$(mktemp -t squire-qemu-stderr.XXXXXX)"
 status=0
-SQUIRE_CMDLINE="test-exit-after=$seconds" \
-    timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" -serial "file:$log" -monitor none \
-    </dev/null >/dev/null 2>&1 || status=$?
-# -nographic plus -serial file: sends the console to the log only.
-tr -d '\r' <"$log" | sed 's/^/  | /'
+SQUIRE_CMDLINE="test-exit-after=$seconds" SQUIRE_SERIAL="$log" \
+    timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" </dev/null >"$qemu_stderr" 2>&1 || status=$?
+tr -d '\r' <"$log" 2>/dev/null | sed 's/^/  | /'
+if [[ -s "$qemu_stderr" ]]; then
+    echo "QEMU output:"
+    sed 's/^/  ! /' "$qemu_stderr"
+fi
 
 fail() {
     echo "FAIL: $*" >&2

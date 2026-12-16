@@ -10,6 +10,7 @@
 # Environment:
 #   SQUIRE_CMDLINE  kernel command line (QEMU -append)
 #   SQUIRE_GDB=1    wait for a debugger on localhost:1234 before booting
+#   SQUIRE_SERIAL   send the serial console here (a file) instead of the terminal
 #   QEMU            QEMU binary to use (default: qemu-system-aarch64)
 set -euo pipefail
 
@@ -24,9 +25,13 @@ args=(
     -machine "virt,gic-version=2"
     -cpu cortex-a72
     -m 512M
-    -nographic
     -kernel "$kernel"
 )
+if [[ -n "${SQUIRE_SERIAL:-}" ]]; then
+    args+=(-display none -monitor none -serial "file:$SQUIRE_SERIAL")
+else
+    args+=(-nographic)
+fi
 if [[ -n "${SQUIRE_CMDLINE:-}" ]]; then
     args+=(-append "$SQUIRE_CMDLINE")
 fi
