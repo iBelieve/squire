@@ -25,6 +25,7 @@ args=(
     -machine "virt,gic-version=2"
     -cpu cortex-a72
     -m 512M
+    -nic none
     -kernel "$kernel"
 )
 if [[ -n "${SQUIRE_SERIAL:-}" ]]; then
