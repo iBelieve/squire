@@ -18,7 +18,7 @@
 #
 # Environment:
 #   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 3)
-#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 300)
+#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file)
 set -euo pipefail
 
@@ -28,7 +28,9 @@ if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
 seconds="${SQUIRE_TEST_SECONDS:-3}"
-timeout_s="${SQUIRE_TEST_TIMEOUT:-300}"
+# Compiling seven components on the device takes 3 minutes here and up to
+# 5 on a slow CI runner.
+timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-qemu.XXXXXX)}"
 
 fail() {
