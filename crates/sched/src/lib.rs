@@ -23,7 +23,7 @@
 //! came: a component instance runs one call at a time, and callers queue
 //! for it.
 //!
-//! A [`Signal`] is how interrupts reach tasks (milestone 7): an interrupt
+//! A [`Signal`] is how interrupts reach tasks (milestone 8): an interrupt
 //! handler raises it, and the scheduler wakes the task that waits for it on
 //! its next pass.
 

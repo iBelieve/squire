@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
 # End-to-end test: build the kernel and the boot image, boot them in QEMU,
-# type into it and check the serial output. The compiler component compiles
-# init on the device, and init follows three composition graphs. First
-# system/boot.graph: the PL011 driver component, linked to the UART, and the
-# shell reading through it (milestone 7). Then system/demos.graph: hello
+# type into it and check the serial output. The compiler component, running
+# as native code, compiles init on the device, and init follows four
+# composition graphs. First system/boot.graph: the PL011 driver component,
+# linked to the UART, and the shell reading through it (milestone 8). Then system/demos.graph: hello
 # greets the argument the graph gives it through its console link; ping
 # calls a shared pong instance over kernel links, then a copy of itself
 # composed with pong on the device (fused links), timing its calls both
 # ways; two spinners loop forever in tasks of their own, never waiting, and
 # beat waits on the timer twice at once inside one component, while init
 # waits for it. Then system/tests/no-console.graph, the same hello without
-# its console link: init cannot start it, so it cannot log.
+# its console link: init cannot start it, so it cannot log. Last,
+# system/tests/cache.graph composes ping with pong again, which the kernel
+# finds in its compile cache rather than compiling it twice (milestone 7).
 #
 # With init done, the kernel counts seconds while the spinners keep running:
 # both must keep making progress, which only the timer preempting them
 # allows (milestone 6). Meanwhile the test types into the serial console:
 # commands for the shell, then Ctrl-\, which makes the driver trap. The
 # kernel restarts the driver, the shell carries on, and the next command
-# works (milestone 7). The kernel powers off by itself after a few seconds
+# works (milestone 8). The kernel powers off by itself after a few seconds
 # (`test-exit-after`), and on panic.
 #
 #   tools/qemu-test.sh [--debug]
@@ -34,8 +36,9 @@ if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
 seconds="${SQUIRE_TEST_SECONDS:-5}"
-# Compiling nine components on the device takes 3 to 4 minutes here and up
-# to 6 on a slow CI runner.
+# Compiling nine components on the device takes about 20 seconds with the
+# native compiler (it was 3 to 4 minutes on Pulley), and CI runners can be
+# 2.5 times slower than that.
 timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-qemu.XXXXXX)}"
 
@@ -59,11 +62,15 @@ target_dir=$(cd "$root/kernel" && cargo metadata --format-version 1 --no-deps |
 [[ -n "$target_dir" ]] || fail "could not find cargo's target directory"
 kernel="$target_dir/aarch64-unknown-none/$profile/squire-kernel"
 [[ -f "$kernel" ]] || fail "no kernel at $kernel after building"
-test_graph=system/tests/no-console.graph
+test_graphs=(system/tests/no-console.graph system/tests/cache.graph)
 # The driver and the shell first: compiling them is quicker before the
 # demos' spinners share the CPU.
-graphs="system/boot.graph system/demos.graph $test_graph"
-boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "$test_graph=$root/$test_graph")
+graphs="system/boot.graph system/demos.graph ${test_graphs[*]}"
+image_files=()
+for graph in "${test_graphs[@]}"; do
+    image_files+=("$graph=$root/$graph")
+done
+boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "${image_files[@]}")
 
 # Run a command, killing it after $1 seconds. Returns 124 on timeout, like
 # GNU timeout (which stock macOS lacks).
@@ -216,10 +223,15 @@ expected=(
     "[beat] tick 4"
     "[beat] 4 ticks and 2 tocks, at the same time"
     "[init] beat finished"
-    "[init] following $test_graph"
+    "[init] following system/tests/no-console.graph"
     "[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0"
     "[init] line 7: the instance hello did not start"
+    # The same composition again: found in the compile cache (milestone 7).
+    "[init] following system/tests/cache.graph"
+    "wasm: composing ping+pong on the device (fused links)"
+    "wasm: ping+pong ("
     "wasm: init failed: 2 steps failed"
+    "wasm: compiled 9 components, found 1 in the compile cache"
     # help
     "commands:"
     "  echo TEXT    print TEXT"
@@ -257,6 +269,14 @@ done
     fail "hello greeted without a console link"
 [[ $(grep -cF "wasm: compiled hello (" <<<"$serial") -eq 1 ]] ||
     fail "hello was compiled more than once"
+# The compiler ran as native code, and ping+pong, composed twice, was
+# compiled once: the second time came from the compile cache.
+grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 code\)" <<<"$serial" ||
+    fail "expected the native compiler"
+[[ $(grep -cF "wasm: compiled ping+pong (" <<<"$serial") -eq 1 ]] ||
+    fail "ping+pong was compiled more than once"
+grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{12}\)" <<<"$serial" ||
+    fail "expected ping+pong from the compile cache"
 # The milestone 6 check: with init done, both spinners kept counting, each
 # printing a line about once a second, though neither ever waits. Their
 # counts only go up.
@@ -291,4 +311,4 @@ wasm: serial trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
 
-echo "PASS: kernel booted; init compiled and ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"
+echo "PASS: kernel booted; the native compiler compiled each component once (ping+pong the second time came from the compile cache); init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"

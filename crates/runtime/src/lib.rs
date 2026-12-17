@@ -7,8 +7,12 @@
 //!
 //! The boot image holds:
 //!
-//! - `compiler.cwasm`: the compiler component, already compiled to Pulley.
-//!   It compiles everything else on the device, and composes components.
+//! - The compiler component, the one thing compiled on a host, twice:
+//!   [`NATIVE_COMPILER`], native aarch64 code for the kernel, and
+//!   [`PULLEY_COMPILER`], Pulley bytecode, to compare with (milestone 7).
+//!   Whichever the platform picks ([`CompilerCode`]) compiles everything
+//!   else on the device, to Pulley, and composes components. What it
+//!   compiles is kept in a [`cache`] for the rest of the boot.
 //! - `system/init.wasm`: init, the root component (`system/init`).
 //! - Everything else init asks for: the composition graph
 //!   (`system/boot.graph`) and the components it names, such as
@@ -21,7 +25,7 @@
 //! [`squire_link`]), and runs them (milestone 5). Nothing else is started
 //! by the runtime, so what init links is all that any component can do.
 //!
-//! Init can also link a driver to a device (milestone 7): the device's
+//! Init can also link a driver to a device (milestone 8): the device's
 //! registers and interrupt line, through `squire:hw/device` (see
 //! [`devices`]). And it says what happens when an instance traps: the
 //! instance is gone, the call that trapped fails (its caller gets an error
@@ -39,6 +43,7 @@
 
 extern crate alloc;
 
+pub mod cache;
 pub mod devices;
 mod init;
 
@@ -124,6 +129,24 @@ macro_rules! log {
 }
 pub(crate) use log;
 
+/// Where the boot image has the compiler component as native aarch64 code.
+pub const NATIVE_COMPILER: &str = "compiler/aarch64.cwasm";
+
+/// Where the boot image has the compiler component as Pulley bytecode.
+pub const PULLEY_COMPILER: &str = "compiler/pulley.cwasm";
+
+/// The compiler component, compiled, and the engine to run it in.
+pub struct CompilerCode<'a> {
+    /// What the code is, for the log: "native aarch64", say.
+    pub kind: &'a str,
+    /// Wasmtime's output for `engine`: one of the compilers in the boot
+    /// image, say.
+    pub code: &'a [u8],
+    /// An engine for `squire_engine::compiler_config`, or for
+    /// `squire_engine::config` if `code` is Pulley bytecode.
+    pub engine: &'a Engine,
+}
+
 /// One file in the boot image.
 #[derive(Clone, Copy)]
 pub struct File<'a> {
@@ -186,83 +209,118 @@ pub fn preemptions() -> u64 {
     PREEMPTIONS.load(Ordering::Relaxed)
 }
 
-/// Load the boot image `files`, for a task that compiles init and runs it
-/// with `options.args` after its name, on `scheduler`. Init failing or
-/// trapping is reported, and the instances it spawned keep running; only a
-/// broken boot image, or a compiler or init that will not start, is an
-/// error.
+/// Load the boot image `files`, for a task that has `compiler` compile init
+/// and runs it with `options.args` after its name, on `scheduler`. Init
+/// failing or trapping is reported, and the instances it spawned keep
+/// running; only a broken boot image, or a compiler or init that will not
+/// start, is an error. Components run in `engine`, which is for
+/// `squire_engine::config`.
 ///
 /// # Safety
 ///
-/// `compiler.cwasm` in `files` is loaded as Wasmtime output for `engine`,
+/// `compiler.code` is loaded as Wasmtime output for `compiler.engine`,
 /// which Wasmtime cannot fully check: it must have been made by
-/// `tools/mkimage` with this Wasmtime version and `squire_engine::config()`.
-/// The boot image is as trusted as the kernel.
+/// `tools/mkimage` with this Wasmtime version and that engine's
+/// configuration. The boot image is as trusted as the kernel.
 pub unsafe fn boot(
     engine: &Engine,
+    compiler: CompilerCode<'_>,
     platform: &'static dyn Platform,
     scheduler: Handle,
     files: &[File<'_>],
     options: &Options<'_>,
 ) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
     let start = platform.now_ns();
-    let Some(cwasm) = files.iter().find(|f| f.name == "compiler.cwasm") else {
-        bail!("the boot image has no compiler.cwasm");
-    };
-    // SAFETY: the caller vouches for the boot image (see above).
-    let compiler_component = unsafe { Component::deserialize(engine, cwasm.data)? };
+    // SAFETY: the caller vouches for the compiler's code (see above).
+    let compiler_component = unsafe { Component::deserialize(compiler.engine, compiler.code)? };
     log!(
         platform,
-        "wasm: loaded the compiler component ({} KiB of Pulley bytecode) in {} ms",
-        cwasm.data.len() >> 10,
+        "wasm: loaded the compiler component ({} KiB of {} code) in {} ms",
+        compiler.code.len() >> 10,
+        compiler.kind,
         (platform.now_ns() - start) / 1_000_000
     );
 
     // Init can read every other file, so keep them (they are small).
     let files: Vec<(String, Arc<[u8]>)> = files
         .iter()
-        .filter(|f| f.name != "compiler.cwasm")
+        .filter(|f| !f.name.starts_with("compiler/"))
         .map(|f| (f.name.to_string(), Arc::from(f.data)))
         .collect();
     let args: Vec<String> = options.args.iter().map(ToString::to_string).collect();
     let engine = engine.clone();
+    let compiler_engine = compiler.engine.clone();
     Ok(async move {
-        let compiler = Compiler::start(&engine, platform, compiler_component).await?;
+        let compiler = Compiler::start(&engine, &compiler_engine, platform, compiler_component).await?;
         init::run(&engine, platform, scheduler, compiler, files, &args).await
     })
 }
 
-/// The compiler component, in a store of its own.
+/// The compiler component, in a store of its own, and what it compiled.
 struct Compiler {
+    /// The engine for what it compiles.
     engine: Engine,
+    /// The engine it runs in.
+    compiler_engine: Engine,
     platform: &'static dyn Platform,
     component: Component,
     instance: compiler::Compiler,
     store: Store<StoreLimits>,
+    cache: cache::Cache<Component>,
 }
 
 impl Compiler {
-    /// Instantiate the compiler component.
-    async fn start(engine: &Engine, platform: &'static dyn Platform, component: Component) -> Result<Self> {
-        let mut store = Store::new(engine, limits(COMPILER_MEMORY));
-        store.limiter(|limits| limits);
-        preempt_on_tick(&mut store);
-        let instance =
-            compiler::Compiler::instantiate_async(&mut store, &component, &Linker::new(engine)).await?;
+    /// Instantiate the compiler component, in `compiler_engine`, to compile
+    /// for `engine`.
+    async fn start(
+        engine: &Engine,
+        compiler_engine: &Engine,
+        platform: &'static dyn Platform,
+        component: Component,
+    ) -> Result<Self> {
+        let (store, instance) = Self::instantiate(compiler_engine, &component).await?;
         Ok(Compiler {
             engine: engine.clone(),
+            compiler_engine: compiler_engine.clone(),
             platform,
             component,
             instance,
             store,
+            cache: cache::Cache::default(),
         })
     }
 
-    /// Compile `wasm` (a component called `name`) on the device. An error is
-    /// a message for whoever asked: the compiler's own error message, or its
-    /// trap (say, running out of memory on a big input).
+    /// A fresh instance of the compiler component.
+    async fn instantiate(
+        compiler_engine: &Engine,
+        component: &Component,
+    ) -> Result<(Store<StoreLimits>, compiler::Compiler)> {
+        let mut store = Store::new(compiler_engine, limits(COMPILER_MEMORY));
+        store.limiter(|limits| limits);
+        preempt_on_tick(&mut store);
+        let instance =
+            compiler::Compiler::instantiate_async(&mut store, component, &Linker::new(compiler_engine))
+                .await?;
+        Ok((store, instance))
+    }
+
+    /// Compile `wasm` (a component called `name`) on the device, unless it
+    /// was compiled before this boot (see [`cache`]). An error is a message
+    /// for whoever asked: the compiler's own error message, or its trap
+    /// (say, running out of memory on a big input).
     async fn compile(&mut self, name: &str, wasm: &[u8]) -> Result<Result<Component, String>> {
         let start = self.platform.now_ns();
+        let key = self.cache.key(wasm);
+        if let Some(component) = self.cache.get(&key) {
+            log!(
+                self.platform,
+                "wasm: {name} ({} bytes) is in the compile cache ({}), found in {} us",
+                wasm.len(),
+                key.short(),
+                (self.platform.now_ns() - start) / 1_000,
+            );
+            return Ok(Ok(component));
+        }
         let preempted_before = preemptions();
         let result = self.instance.call_compile_component(&mut self.store, wasm).await;
         let compiled = match self.result(&format!("compile {name}"), result).await? {
@@ -281,7 +339,9 @@ impl Compiler {
         // the same Wasmtime and configuration. Pulley bytecode is trusted
         // like native code, so the compiler is part of the trusted
         // computing base (see the planning doc).
-        Ok(Ok(unsafe { Component::deserialize(&self.engine, &compiled)? }))
+        let component = unsafe { Component::deserialize(&self.engine, &compiled)? };
+        self.cache.insert(key, component.clone(), compiled.len());
+        Ok(Ok(component))
     }
 
     /// Compose `socket` with `plugs` (see `wit/compiler.wit`).
@@ -310,7 +370,9 @@ impl Compiler {
                     &format!("wasm: the compiler trapped trying to {what}: "),
                     &format!("{trap:?}"),
                 );
-                *self = Compiler::start(&self.engine, self.platform, self.component.clone()).await?;
+                // The cache stays: what is in it was compiled before.
+                (self.store, self.instance) =
+                    Self::instantiate(&self.compiler_engine, &self.component).await?;
                 Ok(Err(format!("the compiler trapped: {}", trap.root_cause())))
             }
         }

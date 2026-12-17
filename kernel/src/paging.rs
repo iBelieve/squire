@@ -3,6 +3,8 @@
 //!
 //! [`AddressSpace::map`] picks the largest block that fits each piece of a
 //! range: 1 GiB at level 1, 2 MiB at level 2, else 4 KiB pages at level 3.
+//! [`AddressSpace::protect`] changes the permissions of mapped memory,
+//! splitting blocks where the change covers only part of one.
 //! This module only builds descriptors in memory; loading them into the MMU is
 //! the kernel's job (`mmu.rs`). It works on the host too, for unit tests.
 
@@ -128,6 +130,10 @@ pub enum MapError {
     AlreadyMapped(usize),
     /// No memory for another translation table.
     OutOfMemory,
+    /// Part of the range is not mapped.
+    NotMapped(usize),
+    /// Changing permissions cannot change the memory kind.
+    KindChange(usize),
 }
 
 impl fmt::Display for MapError {
@@ -137,8 +143,22 @@ impl fmt::Display for MapError {
             MapError::OutOfRange => write!(f, "range is outside the {VA_BITS}-bit address space"),
             MapError::AlreadyMapped(va) => write!(f, "{va:#x} is already mapped"),
             MapError::OutOfMemory => write!(f, "out of memory for translation tables"),
+            MapError::NotMapped(va) => write!(f, "{va:#x} is not mapped"),
+            MapError::KindChange(va) => write!(f, "{va:#x} would change its memory kind"),
         }
     }
+}
+
+/// TLB maintenance for [`AddressSpace::protect`]. The kernel's drops the
+/// CPU's TLB entries; tests can count calls.
+pub trait Tlb {
+    /// A descriptor translating `va` changed, or went away: no TLB entry
+    /// from before may be used after this returns.
+    fn invalidate(&mut self, va: usize);
+
+    /// The table at physical address `pa` was filled in and is about to be
+    /// linked into the tree: make the writes visible to the table walker.
+    fn table_written(&mut self, pa: usize);
 }
 
 /// Where new translation tables come from, and how to reach them.
@@ -237,6 +257,113 @@ impl<A: TableAllocator> AddressSpace<A> {
         // SAFETY: the allocator hands out valid tables, and the index is
         // below 512.
         unsafe { (&raw mut (*table).0).cast::<u64>().add(index(va, level)) }
+    }
+
+    /// Change the permissions of the `len` bytes mapped at `va` to `perms`,
+    /// keeping where they map to. A block only partly in the range is split
+    /// into smaller ones first, with the mapping and permissions it had.
+    /// The memory kind cannot change, and the whole range must be mapped;
+    /// on an error, the part of the range before it may have changed.
+    ///
+    /// `tlb` hears of every descriptor that changed or went away, in time to
+    /// drop stale TLB entries before the next change: a block being split is
+    /// made invalid first and replaced by its table after `tlb` heard of it
+    /// (the architecture's break-before-make rule), so its memory is briefly
+    /// unmapped, and nothing may touch it meanwhile.
+    pub fn protect(
+        &mut self,
+        va: usize,
+        len: usize,
+        perms: Permissions,
+        tlb: &mut impl Tlb,
+    ) -> Result<(), MapError> {
+        if !(va | len).is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Unaligned);
+        }
+        let end = va.checked_add(len).ok_or(MapError::OutOfRange)?;
+        if end > 1 << VA_BITS {
+            return Err(MapError::OutOfRange);
+        }
+        let mut va = va;
+        while va < end {
+            va += self.protect_one(va, end, perms, tlb)?;
+        }
+        Ok(())
+    }
+
+    /// Change the permissions of the leaf mapping `va`, splitting blocks
+    /// until one starts at `va` and fits before `end`. Returns the size of
+    /// the leaf changed.
+    fn protect_one(
+        &mut self,
+        va: usize,
+        end: usize,
+        perms: Permissions,
+        tlb: &mut impl Tlb,
+    ) -> Result<usize, MapError> {
+        let mut table = self.root;
+        for level in 1..=3 {
+            let entry = self.entry(table, va, level);
+            // SAFETY: `entry` points into a live table owned by this tree.
+            let desc = unsafe { *entry };
+            if desc & VALID == 0 {
+                return Err(MapError::NotMapped(va));
+            }
+            if level < 3 && desc & TABLE_OR_PAGE != 0 {
+                table = (desc & ADDRESS_MASK) as usize;
+                continue;
+            }
+            let size = entry_size(level);
+            if level < 3 && !(va.is_multiple_of(size) && end - va >= size) {
+                // Split the block into a table of the next level's blocks
+                // (or pages), then carry on down into it.
+                table = self.split(entry, va & !(size - 1), level, tlb)?;
+                continue;
+            }
+            if (desc >> ATTR_INDEX_SHIFT) & 0b111 != perms.kind as u64 {
+                return Err(MapError::KindChange(va));
+            }
+            let pa = (desc & ADDRESS_MASK) as usize;
+            // Permissions only: no break-before-make needed.
+            // SAFETY: as above.
+            unsafe { *entry = leaf_descriptor(pa, level, perms) };
+            tlb.invalidate(va);
+            return Ok(size);
+        }
+        unreachable!("level 3 entries are always leaves")
+    }
+
+    /// Replace the block descriptor at `entry` (at `level`, mapping `va`)
+    /// with a table of the next level's descriptors mapping the same memory
+    /// the same way. Returns the new table.
+    fn split(
+        &mut self,
+        entry: *mut u64,
+        va: usize,
+        level: usize,
+        tlb: &mut impl Tlb,
+    ) -> Result<usize, MapError> {
+        let child_level = level + 1;
+        let child_size = entry_size(child_level);
+        let next = self.alloc.alloc_table().ok_or(MapError::OutOfMemory)?;
+        // SAFETY: `entry` points into a live table owned by this tree.
+        let block = unsafe { *entry };
+        let attrs = block & !ADDRESS_MASK & !TABLE_OR_PAGE;
+        let base = (block & ADDRESS_MASK) as usize;
+        let page_bit = if child_level == 3 { TABLE_OR_PAGE } else { 0 };
+        let children = self.alloc.table_at(next);
+        for i in 0..ENTRIES {
+            // SAFETY: a fresh table from the allocator; `i` is below 512.
+            unsafe { (*children).0[i] = (base + i * child_size) as u64 | attrs | page_bit };
+        }
+        tlb.table_written(next);
+        // SAFETY: as above. Break, then make.
+        unsafe { *entry = 0 };
+        tlb.invalidate(va);
+        // SAFETY: as above.
+        unsafe { *entry = next as u64 | VALID | TABLE_OR_PAGE };
+        tlb.invalidate(va);
+        Ok(next)
     }
 
     /// Walk the tables for `va`: the physical address it maps to and its
@@ -387,6 +514,125 @@ mod tests {
         assert_eq!(page, 0x4020_0000 | 0b11 | ACCESSED | SH_INNER | READ_ONLY | UXN);
         let block = leaf_descriptor(0x4000_0000, 1, Permissions::DEVICE);
         assert_eq!(block, 0x4000_0000 | 0b01 | (1 << 2) | ACCESSED | UXN | PXN);
+    }
+
+    /// Records the TLB maintenance `protect` asks for.
+    #[derive(Default)]
+    struct Recorder {
+        invalidated: Vec<usize>,
+        tables: usize,
+    }
+
+    impl Tlb for Recorder {
+        fn invalidate(&mut self, va: usize) {
+            self.invalidated.push(va);
+        }
+
+        fn table_written(&mut self, _pa: usize) {
+            self.tables += 1;
+        }
+    }
+
+    #[test]
+    fn protect_splits_blocks_down_to_pages() {
+        let mut s = space();
+        let base = GIB + 4 * MIB;
+        s.map(base, base, 4 * MIB, Permissions::DATA).unwrap();
+        assert_eq!(s.alloc.0.len(), 2);
+        // Two pages in the middle of the second 2 MiB block become code.
+        let code = base + 2 * MIB + 3 * PAGE_SIZE;
+        let mut tlb = Recorder::default();
+        s.protect(code, 2 * PAGE_SIZE, Permissions::CODE, &mut tlb)
+            .unwrap();
+        // One level 3 table for the split block; the first block is untouched.
+        assert_eq!(s.alloc.0.len(), 3);
+        assert_eq!(tlb.tables, 1);
+        // The block went away and came back as a table, then two pages changed.
+        assert_eq!(
+            tlb.invalidated,
+            [base + 2 * MIB, base + 2 * MIB, code, code + PAGE_SIZE]
+        );
+        assert_eq!(s.translate(code), Some((code, Permissions::CODE)));
+        assert_eq!(
+            s.translate(code + PAGE_SIZE + 8),
+            Some((code + PAGE_SIZE + 8, Permissions::CODE))
+        );
+        // Everything around keeps its mapping and permissions.
+        for va in [
+            base,
+            base + 2 * MIB,
+            code - 1,
+            code + 2 * PAGE_SIZE,
+            base + 4 * MIB - 1,
+        ] {
+            assert_eq!(s.translate(va), Some((va, Permissions::DATA)), "{va:#x}");
+        }
+        // Back to data: the table stays, and no new one is needed.
+        s.protect(code, 2 * PAGE_SIZE, Permissions::DATA, &mut tlb)
+            .unwrap();
+        assert_eq!(s.alloc.0.len(), 3);
+        assert_eq!(s.translate(code), Some((code, Permissions::DATA)));
+    }
+
+    #[test]
+    fn protect_changes_whole_blocks_in_place() {
+        let mut s = space();
+        // Not 1 GiB aligned, so 2 MiB blocks (and pages before them).
+        let base = GIB + 2 * MIB;
+        s.map(base, base, 6 * MIB, Permissions::DATA).unwrap();
+        let tables = s.alloc.0.len();
+        let mut tlb = Recorder::default();
+        s.protect(base + 2 * MIB, 2 * MIB, Permissions::READ_ONLY, &mut tlb)
+            .unwrap();
+        assert_eq!(s.alloc.0.len(), tables);
+        assert_eq!(tlb.invalidated, [base + 2 * MIB]);
+        assert_eq!(
+            s.translate(base + 3 * MIB),
+            Some((base + 3 * MIB, Permissions::READ_ONLY))
+        );
+        assert_eq!(
+            s.translate(base + 4 * MIB),
+            Some((base + 4 * MIB, Permissions::DATA))
+        );
+    }
+
+    #[test]
+    fn protect_splits_gib_blocks_twice() {
+        let mut s = space();
+        s.map(GIB, 0x8000_0000, GIB, Permissions::DATA).unwrap();
+        let mut tlb = Recorder::default();
+        s.protect(GIB + PAGE_SIZE, PAGE_SIZE, Permissions::CODE, &mut tlb)
+            .unwrap();
+        // A level 2 table, then a level 3 table.
+        assert_eq!(tlb.tables, 2);
+        assert_eq!(
+            s.translate(GIB + PAGE_SIZE),
+            Some((0x8000_1000, Permissions::CODE))
+        );
+        assert_eq!(s.translate(GIB), Some((0x8000_0000, Permissions::DATA)));
+        assert_eq!(
+            s.translate(GIB + 512 * MIB),
+            Some((0x8000_0000 + 512 * MIB, Permissions::DATA))
+        );
+    }
+
+    #[test]
+    fn protect_refuses_what_it_cannot_do() {
+        let mut s = space();
+        let mut tlb = Recorder::default();
+        s.map(GIB, GIB, 2 * PAGE_SIZE, Permissions::DATA).unwrap();
+        assert_eq!(
+            s.protect(GIB, 3 * PAGE_SIZE, Permissions::CODE, &mut tlb),
+            Err(MapError::NotMapped(GIB + 2 * PAGE_SIZE))
+        );
+        assert_eq!(
+            s.protect(GIB, PAGE_SIZE, Permissions::DEVICE, &mut tlb),
+            Err(MapError::KindChange(GIB))
+        );
+        assert_eq!(
+            s.protect(GIB + 1, PAGE_SIZE, Permissions::CODE, &mut tlb),
+            Err(MapError::Unaligned)
+        );
     }
 
     #[test]

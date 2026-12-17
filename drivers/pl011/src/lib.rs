@@ -1,5 +1,5 @@
 //! The PL011 UART driver: Squire's first driver, and an ordinary component
-//! (milestone 7).
+//! (milestone 8).
 //!
 //! It is in the `squire:serial/driver` world (`wit/serial.wit`): all it
 //! gets from the kernel is the console to log on and a device

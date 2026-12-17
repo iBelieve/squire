@@ -9,15 +9,24 @@
 //! - W^X for the kernel: code is read-only, everything else non-executable.
 //! - Unmapped guard pages below the kernel stack and the exception stack.
 //!
+//! - Memory made executable on purpose, page by page, for native code that
+//!   Wasmtime loads: the compiler component (milestone 7). It is read-only
+//!   while executable ([`make_executable`]), and only data again once
+//!   Wasmtime is done with it ([`make_data`]).
+//!
 //! Guard pages around WebAssembly linear memories come later, with native
-//! code: Pulley checks every memory access explicitly.
+//! code for every component: Pulley and the compiler check every memory
+//! access explicitly.
 
 use crate::arch::read_sysreg;
 use crate::dtb::Machine;
 use crate::frame::{self, FRAME_SIZE};
 use core::arch::asm;
 use core::ops::Range;
-use squire_kernel::paging::{self, AddressSpace, MAIR, Permissions, Table, TableAllocator, VA_BITS};
+use spin::Mutex;
+use squire_kernel::paging::{
+    self, AddressSpace, MAIR, PAGE_SIZE, Permissions, Table, TableAllocator, Tlb, VA_BITS,
+};
 
 unsafe extern "C" {
     static __kernel_start: u8;
@@ -33,9 +42,14 @@ unsafe extern "C" {
 }
 
 /// Most translation tables the identity map can need: the root, a level 2
-/// table per GiB of RAM below 512 GiB is far more than QEMU gives us, plus
-/// level 3 tables for the kernel image.
-const MAX_TABLES: usize = 64;
+/// table per GiB of RAM below 512 GiB is far more than QEMU gives us, level
+/// 3 tables for the kernel image, and a level 3 table for each 2 MiB block
+/// of the heap that executable code was loaded into (the native compiler
+/// takes about 20).
+const MAX_TABLES: usize = 256;
+
+/// The identity map, once the MMU is on.
+static SPACE: Mutex<Option<AddressSpace<FrameTables>>> = Mutex::new(None);
 
 /// Translation tables come from the frame allocator and are reached through
 /// the identity map (or directly, while the MMU is still off). The tables
@@ -209,9 +223,83 @@ pub fn init(machine: &Machine) {
             options(nostack),
         );
     }
+    *SPACE.lock() = Some(space);
     println!(
         "mmu: on, {} MiB of RAM identity mapped, kernel code read-only, {} KiB pages",
         (ram.end - ram.start) >> 20,
         paging::PAGE_SIZE >> 10
     );
+}
+
+/// TLB maintenance on this core, for [`AddressSpace::protect`].
+struct CpuTlb;
+
+impl Tlb for CpuTlb {
+    fn invalidate(&mut self, va: usize) {
+        // SAFETY: drops TLB entries only; the barriers order it after the
+        // descriptor write and before anything that follows.
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "tlbi vaae1is, {page}",
+                "dsb ish",
+                "isb",
+                page = in(reg) (va >> 12) as u64,
+                options(nostack),
+            )
+        };
+    }
+
+    fn table_written(&mut self, _pa: usize) {
+        // The table walker reads through the caches (TCR_EL1 says so), so
+        // the writes only have to be complete before the table is linked.
+        // SAFETY: a barrier only.
+        unsafe { asm!("dsb ishst", options(nostack)) };
+    }
+}
+
+/// Change the permissions of `range`, which must be page aligned and in
+/// RAM. IRQs stay masked meanwhile: splitting a block unmaps it for a
+/// moment, and an interrupt handler must not find its data gone.
+fn protect(range: Range<usize>, perms: Permissions) -> Result<(), paging::MapError> {
+    let mut space = SPACE.lock();
+    let space = space.as_mut().expect("mmu::init not called");
+    let daif = crate::arch::mask_irqs();
+    let result = space.protect(range.start, range.len(), perms, &mut CpuTlb);
+    crate::arch::restore_irqs(daif);
+    result
+}
+
+/// Make `range` executable code: read-only and executable, with the
+/// instruction cache seeing what was written there. `range` must be page
+/// aligned, in the heap, and owned by the caller, who must not write to it
+/// until [`make_data`].
+pub fn make_executable(range: Range<usize>) -> Result<(), paging::MapError> {
+    if !(range.start | range.end).is_multiple_of(PAGE_SIZE) {
+        return Err(paging::MapError::Unaligned);
+    }
+    // The code was written through the data cache: clean it to the point
+    // of unification, where instruction fetches see it.
+    // CTR_EL0.DminLine: log2 of the smallest data cache line, in words.
+    let line = 4 << ((read_sysreg!(ctr_el0) >> 16) & 0xf);
+    let mut va = range.start;
+    while va < range.end {
+        // SAFETY: cleaning writes dirty lines back; memory is unchanged.
+        unsafe { asm!("dc cvau, {}", in(reg) va, options(nostack)) };
+        va += line;
+    }
+    // SAFETY: a barrier only.
+    unsafe { asm!("dsb ish", options(nostack)) };
+    protect(range, Permissions::CODE)?;
+    // Drop stale instructions (this memory may have held other code), and
+    // make this core fetch afresh.
+    // SAFETY: invalidating the instruction cache only costs refetches.
+    unsafe { asm!("ic iallu", "dsb ish", "isb", options(nostack)) };
+    Ok(())
+}
+
+/// Make code from [`make_executable`] plain data again: read/write, never
+/// executable. Nothing may run from it any more.
+pub fn make_data(range: Range<usize>) -> Result<(), paging::MapError> {
+    protect(range, Permissions::DATA)
 }

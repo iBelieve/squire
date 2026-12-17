@@ -19,7 +19,7 @@
 //! keeps count of every instance that is alive, spawned or not, so names
 //! stay unique and the number of instances bounded.
 //!
-//! Init also says what happens when an instance traps (milestone 7): it
+//! Init also says what happens when an instance traps (milestone 8): it
 //! stays stopped, or a fresh instance of the same component, linked the
 //! same way, takes its place ([`Supervise`]). Init can link a driver to a
 //! device ([`crate::devices`]), which the instance holds until it is gone.
@@ -167,6 +167,11 @@ pub async fn run(
         Ok(Err(message)) => platform.report("wasm: init failed: ", &message),
         Err(trap) => platform.report("wasm: init trapped: ", &format!("{trap:?}")),
     }
+    let (hits, misses) = store.data().compiler.cache.stats();
+    crate::log!(
+        platform,
+        "wasm: compiled {misses} components, found {hits} in the compile cache"
+    );
     Ok(())
 }
 

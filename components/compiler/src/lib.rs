@@ -7,9 +7,11 @@
 //! (`squire_engine::config`); `compose` links components into one, so that
 //! their calls to each other need no kernel code (milestone 4).
 //!
-//! The boot image carries this component already compiled to Pulley (by
-//! `tools/mkimage`, the one host compilation step), and the kernel uses it to
-//! compile everything else on the device. It is built for
+//! The boot image carries this component already compiled to native
+//! aarch64 code, and to Pulley to compare with (by `tools/mkimage`, the one
+//! host compilation step), and the kernel uses it to compile everything else
+//! on the device (milestone 7: native, it compiles about 17 times faster
+//! than interpreted). It is built for
 //! `wasm32-unknown-unknown`, so it imports nothing: no WASI, no clock, no
 //! filesystem. A pure function from bytes to bytes.
 

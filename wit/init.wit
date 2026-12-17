@@ -33,7 +33,7 @@ interface kernel {
     /// world below, except `squire:hw/device`.
     kernel,
     /// The kernel, with the device of this name, such as `uart`: for a
-    /// driver's `squire:hw/device` import (milestone 7). A device has one
+    /// driver's `squire:hw/device` import (milestone 8). A device has one
     /// driver at a time: an instance holds it from its start until it is
     /// gone.
     device(string),
@@ -51,7 +51,7 @@ interface kernel {
   }
 
   /// What the kernel does when an instance traps: the planning doc's
-  /// supervisor decision (milestone 7). Either way, the instance is gone,
+  /// supervisor decision (milestone 8). Either way, the instance is gone,
   /// and the call that trapped fails: the call's caller gets an error if
   /// the function returns a `result` whose error is a `string` or nothing,
   /// and traps too otherwise.

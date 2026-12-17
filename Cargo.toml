@@ -40,8 +40,9 @@ squire-sched = { path = "crates/sched" }
 [profile.dev]
 panic = "abort"
 
-# Debug kernels still run WebAssembly at a usable speed: the on-device
-# compiler is itself WebAssembly, interpreted by Pulley.
+# Debug kernels still run WebAssembly at a usable speed: every component is
+# interpreted by Pulley (and the on-device compiler too, with
+# `compiler=pulley`).
 [profile.dev.package.pulley-interpreter]
 opt-level = 3
 
