@@ -7,11 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-squire-engine.workspace = true
+# With Wasmtime's compilers: `run` has engines for baseline (Winch) code.
+squire-engine = { workspace = true, features = ["compiler"] }
 squire-runtime.workspace = true
 squire-sched.workspace = true
 tar = { version = "0.4.47", default-features = false }
+# The host's target triple, for the compiler component to compile `run`'s
+# components for.
+target-lexicon = "0.13.5"
 # all-arch: the compiler component is precompiled for aarch64 whatever the
 # host is.
-wasmtime = { workspace = true, features = ["cranelift", "all-arch", "runtime", "component-model-async", "pulley", "std"] }
+wasmtime = { workspace = true, features = ["cranelift", "winch", "all-arch", "runtime", "component-model-async", "pulley", "std"] }
 wit-component.workspace = true

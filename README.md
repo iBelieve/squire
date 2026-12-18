@@ -10,6 +10,17 @@ A small, exploratory operating system: a tiny Rust kernel hosting WebAssembly co
 
 ## Status
 
+Tiered compiles: components run as **native code**, compiled on the device by **Winch** first and by **Cranelift** in the background. Winch, Wasmtime's single-pass compiler, compiles about 3 to 4 times faster than Cranelift, so components start soon; once an instance of a component starts and the compiler has been idle for half a second, a second compiler instance recompiles it with Cranelift and swaps the result into the compile cache, so everything that starts afterwards (a new instance, an instance restarting after a trap) runs the faster code. Running instances keep their code: Wasmtime cannot swap code under them. Winch's code raises traps by faulting (an undefined instruction where the trap is), so the kernel's exception handler hands faults in WebAssembly code to Wasmtime's trap handler. Loading Winch's code without a compiler built in takes a small Wasmtime patch, carried in [`third_party/`](third_party/README.md). `code=optimized` (Cranelift only) and `code=pulley` (the interpreter, as before) are there to compare:
+
+| QEMU, release kernel | `code=tiered` (Winch first) | `code=optimized` (Cranelift) | `code=pulley` |
+| --- | --- | --- | --- |
+| compile init (48 KB) | 1.5 s | 4.1 s | 2.8 s |
+| compile hello (21 KB) | 0.3 s | 1.3 s | 0.8 s |
+| call in one component | 91 ns | 59 ns | 765 ns |
+| fused call to pong.nop | 5.7 µs | 0.09 µs | 2.5 µs |
+
+Winch's code is fast inside a component but slow at crossing into a fused one (the last row); Cranelift's code takes over there once the background compile is done.
+
 Milestone 7: compile once, compile fast. The compiler component now runs as **native aarch64 code** instead of Pulley bytecode: the boot image carries it precompiled both ways, and the kernel makes the pages of its code read-only and executable (and plain data again when it is unloaded). Native code needs nothing else from the kernel: with signals-based traps off, it checks bounds and raises traps by calling into Wasmtime, as Pulley does. What it compiles is still Pulley bytecode. Every component it compiles goes into a **compile cache** for the rest of the boot ([`crates/runtime/src/cache.rs`](crates/runtime/src/cache.rs)), keyed by a SHA-256 of the component and of the Wasmtime version and engine configuration, so the same component is compiled once. The QEMU test composes `ping` with `pong` twice and checks the second comes from the cache.
 
 | init (48 KB) compiled with | Pulley compiler | native compiler |
@@ -82,15 +93,15 @@ See [kernel/README.md](kernel/README.md) for more.
 
 On the host, once per build:
 
-1. `cargo` builds `components/compiler` (Wasmtime's Cranelift compiler), init and the shell (`system/init`, `system/shell`), the driver (`drivers/pl011`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`) and the services (`components/pong`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
+1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the driver (`drivers/pl011`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`) and the services (`components/pong`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
 2. `tools/mkimage` turns them into components (packaging, not compilation), precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), and packs it with the other components and the composition graphs into `boot.img`, a tar archive.
 
 On the device, every boot:
 
 1. QEMU loads the kernel and hands it `boot.img` as an initrd.
 2. The kernel loads the precompiled compiler component into Wasmtime, in an engine of its own for native code, with its code pages made executable.
-3. The compiler compiles init to Pulley bytecode, on the device, and the kernel starts it, as a task on its scheduler, with the console and `squire:init/kernel`. The words after `--` on the kernel command line are init's arguments: the graphs to follow, if not `system/boot.graph`.
-4. Init follows the graph: it has the kernel compile each component it names (each once: the kernel keeps what it compiled in a cache for the rest of the boot), start instances with the links it lists, and call their `run` exports. In `system/boot.graph` that is the driver, linked to the UART, and the shell, linked to the driver, spawned to run forever.
+3. The compiler compiles init to native code with Winch, on the device, and the kernel starts it, as a task on its scheduler, with the console and `squire:init/kernel`. The words after `--` on the kernel command line are init's arguments: the graphs to follow, if not `system/boot.graph`.
+4. Init follows the graph: it has the kernel compile each component it names (each once: the kernel keeps what it compiled in a cache for the rest of the boot; what starts is compiled again with Cranelift in the background), start instances with the links it lists, and call their `run` exports. In `system/boot.graph` that is the driver, linked to the UART, and the shell, linked to the driver, spawned to run forever.
 5. Typing raises the UART's interrupt. The kernel masks it and raises a signal that the scheduler sees on its next pass; it wakes the driver, which was waiting for it inside the shell's `read`. The driver reads the bytes and returns them to the shell, which echoes them through the driver's `write`.
 
 With `system/demos.graph`, `hello` greets its arguments, `ping` calls `pong` over both kinds of link and times them, two `spinner`s run forever in tasks of their own, and `beat` waits on two timers at once.

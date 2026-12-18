@@ -1,11 +1,12 @@
-//! Squire's on-device compiler: Wasmtime's Cranelift-based compiler, built
-//! as a WebAssembly component.
+//! Squire's on-device compiler: Wasmtime's compilers, Cranelift and Winch,
+//! built as a WebAssembly component.
 //!
 //! It exports two functions (`wit/compiler.wit`): `compile-component` turns
-//! a WebAssembly component into Wasmtime's precompiled format, targeting
-//! Pulley bytecode, with the engine configuration the kernel runs
-//! (`squire_engine::config`); `compose` links components into one, so that
-//! their calls to each other need no kernel code (milestone 4).
+//! a WebAssembly component into Wasmtime's precompiled format, as native
+//! code from Winch (quick to compile) or Cranelift (quick to run), or as
+//! Pulley bytecode, with the engine configuration the kernel runs that tier
+//! with (`squire_engine::Tier`); `compose` links components into one, so
+//! that their calls to each other need no kernel code (milestone 4).
 //!
 //! The boot image carries this component already compiled to native
 //! aarch64 code, and to Pulley to compare with (by `tools/mkimage`, the one
@@ -36,10 +37,8 @@ impl Profiler for NoTiming {
 struct Compiler;
 
 impl Guest for Compiler {
-    fn compile_component(wasm: Vec<u8>) -> Result<Vec<u8>, String> {
-        timing::set_thread_profiler(Box::new(NoTiming));
-        let engine = wasmtime::Engine::new(&squire_engine::config()).map_err(|e| format!("{e:?}"))?;
-        engine.precompile_component(&wasm).map_err(|e| format!("{e:?}"))
+    fn compile_component(wasm: Vec<u8>, tier: Tier, target: String) -> Result<Vec<u8>, String> {
+        compile(&wasm, tier, &target)
     }
 
     fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
@@ -48,6 +47,19 @@ impl Guest for Compiler {
 }
 
 export!(Compiler);
+
+/// Compile the component `wasm` to code of `tier` for `target`.
+fn compile(wasm: &[u8], tier: Tier, target: &str) -> Result<Vec<u8>, String> {
+    timing::set_thread_profiler(Box::new(NoTiming));
+    let tier = match tier {
+        Tier::Pulley => squire_engine::Tier::Pulley,
+        Tier::Baseline => squire_engine::Tier::Baseline,
+        Tier::Optimized => squire_engine::Tier::Optimized,
+    };
+    let config = tier.config(Some(target)).map_err(|e| format!("{e:?}"))?;
+    let engine = wasmtime::Engine::new(&config).map_err(|e| format!("{e:?}"))?;
+    engine.precompile_component(wasm).map_err(|e| format!("{e:?}"))
+}
 
 /// Plug the exports of `plugs` into the imports of `socket`, with
 /// `wac-graph` (as `wac plug` does).
@@ -86,7 +98,7 @@ fn chain(e: &dyn std::error::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::compose;
+    use super::{Tier, compile, compose};
     use wac_graph::types::{Package, Types};
 
     /// Exports `test:x/api` with `f: func() -> u32`.
@@ -127,6 +139,14 @@ mod tests {
     fn plugs_that_fit_nothing_are_an_error() {
         let err = compose(wasm(PLUG), vec![wasm(PLUG)]).unwrap_err();
         assert!(err.contains("no matching imports"), "{err}");
+    }
+
+    #[test]
+    fn every_tier_compiles_for_the_device() {
+        for tier in [Tier::Pulley, Tier::Baseline, Tier::Optimized] {
+            let code = compile(&wasm(PLUG), tier, squire_engine::DEVICE_TARGET).unwrap();
+            assert!(!code.is_empty());
+        }
     }
 
     #[test]

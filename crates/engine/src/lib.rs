@@ -12,78 +12,131 @@
 //! All three take their [`Config`] from here, and the workspace pins one
 //! Wasmtime version.
 //!
-//! There are two configurations, the same but for the target:
+//! What the compiler component compiles (init, drivers, services, apps) can
+//! be code of three kinds, its [`Tier`]:
 //!
-//! - [`config`]: everything the compiler component compiles on the device
-//!   (init, drivers, services, apps) is Pulley bytecode, run by Wasmtime's
-//!   interpreter. Native code for them comes later (the native code
-//!   milestone, with guard pages).
-//! - [`compiler_config`]: the compiler component itself runs as native
-//!   aarch64 code (milestone 7, "compile once, compile fast"). Interpreting
-//!   Cranelift was most of what compiling on the device cost.
+//! - [`Tier::Baseline`]: native code from Winch, Wasmtime's single-pass
+//!   compiler. It compiles several times faster than Cranelift, and its
+//!   code runs slower than Cranelift's but far faster than Pulley. This is
+//!   what a component runs as first.
+//! - [`Tier::Optimized`]: native code from Cranelift, Wasmtime's optimizing
+//!   compiler. The kernel recompiles components that start to this in the
+//!   background and swaps it in (the compile cache's tiers). The compiler
+//!   component itself is this too: [`compiler_config`].
+//! - [`Tier::Pulley`]: Pulley bytecode, which Wasmtime's interpreter runs.
+//!   It costs a full Cranelift compile and runs about ten times slower than
+//!   native code; it is there to compare with, and for hosts whose
+//!   architecture the compiler component has no backend for.
+//!
+//! Native code has no guard pages yet (the native code milestone): it checks
+//! the bounds of every memory access.
 
 #![no_std]
 
+use core::fmt;
 use wasmtime::Config;
 
-/// What the compiler component compiles everything else to: Pulley,
-/// Wasmtime's portable interpreter bytecode.
-pub const TARGET: &str = "pulley64";
+/// The target of Pulley bytecode.
+pub const PULLEY_TARGET: &str = "pulley64";
 
-/// What the boot image builder compiles the compiler component to for the
-/// kernel: native code for the kernel's own target, so that the kernel's
-/// Wasmtime can run it.
-pub const COMPILER_TARGET: &str = "aarch64-unknown-none";
+/// The kernel's target: what native code for the device is compiled for.
+pub const DEVICE_TARGET: &str = "aarch64-unknown-none";
 
 /// The Wasmtime version that the workspace pins (`Cargo.toml`). Part of
-/// [`fingerprint`]; a unit test in `tools/mkimage` keeps it in step.
+/// [`Tier::fingerprint`]; a unit test in `tools/mkimage` keeps it in step.
 pub const WASMTIME_VERSION: &str = "51.0.1";
 
-/// The engine configuration for everything the compiler component compiles:
-/// the kernel's engine for components, and the compiler's output.
+/// What kind of code a component is compiled to. See the crate docs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    /// Pulley bytecode, interpreted.
+    Pulley,
+    /// Native code from Winch: quick to compile.
+    Baseline,
+    /// Native code from Cranelift: quick to run.
+    Optimized,
+}
+
+impl Tier {
+    /// A name for the log.
+    pub fn name(self) -> &'static str {
+        match self {
+            Tier::Pulley => "Pulley",
+            Tier::Baseline => "baseline (Winch)",
+            Tier::Optimized => "optimized (Cranelift)",
+        }
+    }
+
+    /// The engine configuration for code of this tier: native code for
+    /// `target`, or for the host if `None`. Pulley ignores the target.
+    ///
+    /// Winch's code reports traps by faulting (an undefined instruction
+    /// where a trap is), so [`Tier::Baseline`] has signals-based traps:
+    /// the kernel hands such faults to Wasmtime. Cranelift's code and
+    /// Pulley check for traps and call into Wasmtime instead, and need
+    /// nothing from the kernel.
+    pub fn config(self, target: Option<&str>) -> wasmtime::Result<Config> {
+        let mut config = shared();
+        match self {
+            Tier::Pulley => {
+                config.target(PULLEY_TARGET)?;
+            }
+            Tier::Optimized => {
+                if let Some(target) = target {
+                    config.target(target)?;
+                }
+            }
+            Tier::Baseline => {
+                if let Some(target) = target {
+                    config.target(target)?;
+                }
+                config.signals_based_traps(true);
+                // An engine with a compiler says it compiles with Winch; one
+                // without (the kernel's) says it loads Winch's code. The
+                // second needs Squire's Wasmtime patch (third_party/).
+                #[cfg(feature = "compiler")]
+                config.strategy(wasmtime::Strategy::Winch);
+                config.winch_callable(true);
+            }
+        }
+        Ok(config)
+    }
+
+    /// A summary of what code of this tier, for `target`, depends on
+    /// besides its source: the Wasmtime version, the tier, the target and
+    /// the engine configuration. Compile caches key their entries by it
+    /// along with the component's own hash, so that a new Wasmtime or a
+    /// changed setting never picks up old code. (Wasmtime also refuses code
+    /// from another version or configuration when loading it.) The kernel's
+    /// differs from a host tool's: Wasmtime shows compiler settings only
+    /// where it has a compiler.
+    pub fn fingerprint(self, target: Option<&str>) -> impl fmt::Display {
+        struct Fingerprint(Tier, Option<Config>);
+        impl fmt::Display for Fingerprint {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "wasmtime {WASMTIME_VERSION} {:?} {:?}", self.0, self.1)
+            }
+        }
+        Fingerprint(self, self.config(target).ok())
+    }
+}
+
+/// The engine configuration for Pulley bytecode: [`Tier::Pulley`].
 pub fn config() -> Config {
-    let mut config = shared();
-    config
-        .target(TARGET)
-        .expect("Wasmtime was built without Pulley support");
-    config
+    Tier::Pulley
+        .config(None)
+        .expect("Wasmtime was built without Pulley support")
 }
 
 /// The engine configuration that the compiler component itself runs in:
-/// [`config`], but native code for `target`, or for the host if `None`.
-/// The kernel's target is [`COMPILER_TARGET`].
-///
-/// Native code needs no signal handlers here: with signals-based traps off,
-/// Cranelift checks bounds, division and the stack explicitly and raises
-/// traps through calls into Wasmtime, as it does for Pulley. All the kernel
-/// has to give it is memory it can execute (see the kernel's `wasm.rs`).
+/// native Cranelift code ([`Tier::Optimized`]) for `target`, or for the
+/// host if `None` (milestone 7: interpreting Cranelift was most of what
+/// compiling on the device cost).
 pub fn compiler_config(target: Option<&str>) -> wasmtime::Result<Config> {
-    let mut config = shared();
-    if let Some(target) = target {
-        config.target(target)?;
-    }
-    Ok(config)
+    Tier::Optimized.config(target)
 }
 
-/// A summary of what compiled code depends on besides its source: the
-/// Wasmtime version, the target and the engine configuration of the code
-/// the compiler produces. Compile caches key their entries by it along with
-/// the component's own hash, so that a new Wasmtime or a changed setting
-/// never picks up old code. (Wasmtime also refuses code from another
-/// version or configuration when loading it.) It is the same for every run
-/// of one program, but the kernel's differs from a host tool's: Wasmtime
-/// shows compiler settings only where it has a compiler.
-pub fn fingerprint() -> impl core::fmt::Display {
-    struct Fingerprint;
-    impl core::fmt::Display for Fingerprint {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            write!(f, "wasmtime {WASMTIME_VERSION} {TARGET} {:?}", config())
-        }
-    }
-    Fingerprint
-}
-
-/// The settings both configurations share.
+/// The settings every tier shares.
 fn shared() -> Config {
     let mut config = Config::new();
 
@@ -104,8 +157,8 @@ fn shared() -> Config {
     // memories are plain heap allocations: no address space reservation, no
     // guard pages, explicit bounds checks, and memories that move when they
     // grow. Pulley needs explicit bounds checks anyway. Without signals,
-    // native code raises traps by calling into Wasmtime rather than by
-    // faulting.
+    // Cranelift's native code raises traps by calling into Wasmtime rather
+    // than by faulting (Winch's cannot: see `Tier::config`).
     config.signals_based_traps(false);
     config.memory_reservation(0);
     config.memory_guard_size(0);

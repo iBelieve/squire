@@ -13,19 +13,26 @@
 # its console link: init cannot start it, so it cannot log. Last,
 # system/tests/cache.graph composes ping with pong again, which the kernel
 # finds in its compile cache rather than compiling it twice (milestone 7).
+# Everything is compiled to native code with Winch first; components that
+# start are compiled again with Cranelift in the background.
 #
 # With init done, the kernel counts seconds while the spinners keep running:
 # both must keep making progress, which only the timer preempting them
 # allows (milestone 6). Meanwhile the test types into the serial console:
-# commands for the shell, then Ctrl-\, which makes the driver trap. The
-# kernel restarts the driver, the shell carries on, and the next command
-# works (milestone 8). The kernel powers off by itself after a few seconds
-# (`test-exit-after`), and on panic.
+# commands for the shell, then Ctrl-\, which makes the driver trap. It
+# traps in Winch's code (it started before its optimized code was ready),
+# which raises traps by faulting, so the kernel hands the fault to
+# Wasmtime. The kernel restarts the driver (with Cranelift's code if that is
+# ready by then), the shell carries on, and the next command works
+# (milestone 8). The background compiler shares the CPU with the spinners,
+# so the test runs long enough after init for it to optimize the driver.
+# The kernel powers off by itself after that (`test-exit-after`), and on
+# panic.
 #
 #   tools/qemu-test.sh [--debug]
 #
 # Environment:
-#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 5)
+#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 15)
 #   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file)
 set -euo pipefail
@@ -35,10 +42,10 @@ profile=release
 if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
-seconds="${SQUIRE_TEST_SECONDS:-5}"
-# Compiling nine components on the device takes about 20 seconds with the
-# native compiler (it was 3 to 4 minutes on Pulley), and CI runners can be
-# 2.5 times slower than that.
+seconds="${SQUIRE_TEST_SECONDS:-15}"
+# Compiling nine components on the device takes about 10 seconds with Winch
+# (20 to Pulley, 3 to 4 minutes with the compiler on Pulley too), and CI
+# runners can be 2.5 times slower than that.
 timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-qemu.XXXXXX)}"
 
@@ -242,7 +249,7 @@ expected=(
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
     "[serial] Ctrl-\\ typed: trapping on purpose"
     "wasm: serial trapped: "
-    "wasm: restarted serial (1 of at most 5 restarts a minute)"
+    "wasm: restarted serial (1 of at most 5 restarts a minute), running "
     "[shell] lost the serial port, trying again: serial trapped: "
     "[serial] PL011 driver ready"
     "still here"
@@ -273,6 +280,13 @@ done
 # compiled once: the second time came from the compile cache.
 grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 code\)" <<<"$serial" ||
     fail "expected the native compiler"
+# Everything was compiled with Winch first, and the driver again with
+# Cranelift in the background (the shell too, if there was time).
+compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
+baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
+((compiled == 9 && baseline == 9)) || fail "expected 9 components compiled to baseline code, got $baseline of $compiled"
+grep -qE "^wasm: optimized pl011 in the background in [0-9]+ ms" <<<"$serial" ||
+    fail "expected the driver to be optimized in the background"
 [[ $(grep -cF "wasm: compiled ping+pong (" <<<"$serial") -eq 1 ]] ||
     fail "ping+pong was compiled more than once"
 grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{12}\)" <<<"$serial" ||
@@ -311,4 +325,4 @@ wasm: serial trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
 
-echo "PASS: kernel booted; the native compiler compiled each component once (ping+pong the second time came from the compile cache); init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"
+echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"

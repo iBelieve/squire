@@ -24,10 +24,11 @@
 //! same way, takes its place ([`Supervise`]). Init can link a driver to a
 //! device ([`crate::devices`]), which the instance holds until it is gone.
 
+use crate::compiler::{Compiled, Compiler};
 use crate::devices::{Claim, Device};
 use crate::{
-    Budget, Compiler, DEVICE_TYPES, Guest, INIT, INSTANCES_MEMORY, MAX_RESTARTS, Platform, RESTART_WINDOW_NS,
-    console, link_to_device, link_to_kernel,
+    Budget, DEVICE_TYPES, Guest, INIT, INSTANCES_MEMORY, MAX_RESTARTS, Platform, RESTART_WINDOW_NS, console,
+    link_to_device, link_to_kernel,
 };
 use alloc::boxed::Box;
 use alloc::format;
@@ -37,7 +38,7 @@ use alloc::vec::Vec;
 use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor};
 use squire_sched::{Handle, OwnedMutexGuard};
 use wasmtime::component::{Component, HasSelf, Instance, Linker, Resource};
-use wasmtime::{Engine, Error, Result, Store, WasmBacktrace, bail, format_err};
+use wasmtime::{Error, Result, Store, WasmBacktrace, bail, format_err};
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -83,7 +84,7 @@ pub struct Loaded {
     name: String,
     /// Its WebAssembly, for composing.
     wasm: Arc<[u8]>,
-    component: Component,
+    compiled: Compiled,
 }
 
 /// A running instance that init holds a handle to.
@@ -99,7 +100,6 @@ pub struct Running {
 /// with.
 struct Init {
     guest: Guest,
-    engine: Engine,
     platform: &'static dyn Platform,
     compiler: Compiler,
     files: Vec<(String, Arc<[u8]>)>,
@@ -115,7 +115,6 @@ struct Init {
 
 /// Compile init from `files` and run it with `args` after its name.
 pub async fn run(
-    engine: &Engine,
     platform: &'static dyn Platform,
     scheduler: Handle,
     mut compiler: Compiler,
@@ -125,20 +124,20 @@ pub async fn run(
     let Some((_, wasm)) = files.iter().find(|(name, _)| name == INIT) else {
         bail!("the boot image has no {INIT}");
     };
-    let component = match compiler.compile("init", wasm).await? {
-        Ok(component) => component,
+    let (component, _) = match compiler.compile("init", wasm).await? {
+        Ok(compiled) => compiled.current(),
         Err(e) => bail!("cannot compile init: {e}"),
     };
+    let engine = component.engine().clone();
 
     let budget = Budget::new(INSTANCES_MEMORY);
-    let mut linker = Linker::<Init>::new(engine);
+    let mut linker = Linker::<Init>::new(&engine);
     console::squire::console::console::add_to_linker::<_, HasSelf<Guest>>(&mut linker, |init| {
         &mut init.guest
     })?;
     kernel::add_to_linker::<_, HasSelf<Init>>(&mut linker, |init| init)?;
     let init = Init {
         guest: Guest::new(platform, &scheduler, "init", &budget),
-        engine: engine.clone(),
         platform,
         compiler,
         files,
@@ -149,7 +148,7 @@ pub async fn run(
         live: Vec::new(),
         cleanups: Cleanups::default(),
     };
-    let mut store = Store::new(engine, init);
+    let mut store = Store::new(&engine, init);
     store.limiter(|init| &mut init.guest.limits);
     crate::preempt_on_tick(&mut store);
     let init = bindings::Init::instantiate_async(&mut store, &component, &linker).await?;
@@ -167,7 +166,7 @@ pub async fn run(
         Ok(Err(message)) => platform.report("wasm: init failed: ", &message),
         Err(trap) => platform.report("wasm: init trapped: ", &format!("{trap:?}")),
     }
-    let (hits, misses) = store.data().compiler.cache.stats();
+    let (hits, misses) = store.data().compiler.cache_stats();
     crate::log!(
         platform,
         "wasm: compiled {misses} components, found {hits} in the compile cache"
@@ -194,15 +193,11 @@ impl kernel::HostComponent for Init {
             return Ok(Err(format!("too many components (at most {MAX_COMPONENTS})")));
         }
         let name = short_name(&path).to_string();
-        let component = match self.compiler.compile(&name, &wasm).await? {
-            Ok(component) => component,
+        let compiled = match self.compiler.compile(&name, &wasm).await? {
+            Ok(compiled) => compiled,
             Err(e) => return Ok(Err(e)),
         };
-        self.components.insert(Loaded {
-            name,
-            wasm,
-            component,
-        })
+        self.components.insert(Loaded { name, wasm, compiled })
     }
 
     async fn compose(
@@ -231,22 +226,18 @@ impl kernel::HostComponent for Init {
             Ok(wasm) => wasm.into(),
             Err(e) => return Ok(Err(e)),
         };
-        let component = match self.compiler.compile(&name, &wasm).await? {
-            Ok(component) => component,
+        let compiled = match self.compiler.compile(&name, &wasm).await? {
+            Ok(compiled) => compiled,
             Err(e) => return Ok(Err(e)),
         };
-        self.components.insert(Loaded {
-            name,
-            wasm,
-            component,
-        })
+        self.components.insert(Loaded { name, wasm, compiled })
     }
 
     async fn imports(&mut self, component: Resource<Loaded>) -> Result<Vec<String>> {
-        let component = &self.components.get(&component)?.component;
+        let (component, _) = self.components.get(&component)?.compiled.current();
         Ok(component
             .component_type()
-            .imports(&self.engine)
+            .imports(component.engine())
             .map(|(name, _)| name.to_string())
             .collect())
     }
@@ -265,7 +256,9 @@ impl kernel::HostInstance for Init {
         links: Vec<Link>,
         on_trap: OnTrap,
     ) -> Result<Result<Resource<Running>, String>> {
-        let component = self.components.get(&component)?.component.clone();
+        let loaded = self.components.get(&component)?;
+        let (component_name, wasm, compiled) =
+            (loaded.name.clone(), loaded.wasm.clone(), loaded.compiled.clone());
         // Let instances that are gone go first, with their memory.
         let deadline = self.scheduler.now_ns().saturating_add(CLEANUP_WAIT_NS);
         while self.cleanups.pending() > 0 && self.scheduler.now_ns() < deadline {
@@ -312,17 +305,18 @@ impl kernel::HostInstance for Init {
             providers.push((link.name, provider));
         }
         let recipe = Recipe {
-            engine: self.engine.clone(),
             platform: self.platform,
             scheduler: self.scheduler.clone(),
             budget: self.budget.clone(),
             cleanups: self.cleanups.clone(),
             name: name.clone(),
-            component,
+            compiled: compiled.clone(),
             links: providers,
         };
         match start(recipe, on_trap).await {
             Ok(callee) => {
+                // In use: worth optimizing, if it is not yet.
+                self.compiler.started(&component_name, &wasm, &compiled);
                 self.live.push((name.clone(), Arc::downgrade(&callee)));
                 self.instances.insert(Running {
                     callee,
@@ -438,13 +432,14 @@ enum Provided {
 /// All it takes to start an instance, again and again.
 #[derive(Clone)]
 struct Recipe {
-    engine: Engine,
     platform: &'static dyn Platform,
     scheduler: Handle,
     budget: Budget,
     cleanups: Cleanups,
     name: String,
-    component: Component,
+    /// Its code: whatever is the best there is when it starts (see
+    /// [`Compiled`]), so that a restart may run faster code.
+    compiled: Compiled,
     /// Who provides each of its imports.
     links: Vec<(String, Provided)>,
 }
@@ -453,10 +448,10 @@ struct Recipe {
 /// traps as `on_trap` says. An error is a message for init.
 async fn start(recipe: Recipe, on_trap: OnTrap) -> Result<Arc<Callee<Guest>>, String> {
     let name = &recipe.name;
-    let imports: Vec<String> = recipe
-        .component
+    let (component, _) = recipe.compiled.current();
+    let imports: Vec<String> = component
         .component_type()
-        .imports(&recipe.engine)
+        .imports(component.engine())
         .map(|(name, _)| name.to_string())
         .collect();
     let links = &recipe.links;
@@ -476,8 +471,7 @@ async fn start(recipe: Recipe, on_trap: OnTrap) -> Result<Arc<Callee<Guest>>, St
     if let Some(open) = imports.iter().find(|i| !linked(i)) {
         return Err(format!("nothing is linked to its import {open}"));
     }
-    let (store, instance) = instantiate(&recipe).await?;
-    let component = recipe.component.clone();
+    let (store, instance, component) = instantiate(&recipe, component).await?;
     let supervisor = Supervise {
         recipe,
         restart: matches!(on_trap, OnTrap::Restart),
@@ -492,11 +486,16 @@ async fn start(recipe: Recipe, on_trap: OnTrap) -> Result<Arc<Callee<Guest>>, St
     ))
 }
 
-/// A store with an instance in it, as `recipe` says, its imports checked
-/// already. An error is a message for init.
-async fn instantiate(recipe: &Recipe) -> Result<(Store<Guest>, Instance), String> {
+/// A store with an instance of `component` in it, as `recipe` says, its
+/// imports checked already, and the component. An error is a message for
+/// init.
+async fn instantiate(
+    recipe: &Recipe,
+    component: Component,
+) -> Result<(Store<Guest>, Instance, Component), String> {
+    let engine = component.engine().clone();
     let mut guest = Guest::new(recipe.platform, &recipe.scheduler, &recipe.name, &recipe.budget);
-    let mut linker = Linker::new(&recipe.engine);
+    let mut linker = Linker::new(&engine);
     let mut kernel_links = Links::new(recipe.scheduler.clone(), recipe.cleanups.clone());
     for (interface, provider) in &recipe.links {
         let linked = match provider {
@@ -507,24 +506,20 @@ async fn instantiate(recipe: &Recipe) -> Result<(Store<Guest>, Instance), String
             }
             Provided::Instance(callee) => {
                 let id = kernel_links.add(callee.clone());
-                kernel_links.link(
-                    &mut linker,
-                    &recipe.component,
-                    interface,
-                    id,
-                    |guest: &mut Guest| &mut guest.links,
-                )
+                kernel_links.link(&mut linker, &component, interface, id, |guest: &mut Guest| {
+                    &mut guest.links
+                })
             }
         };
         linked.map_err(|e| format!("cannot link {interface}: {}", e.root_cause()))?;
     }
     guest.links = kernel_links;
-    let mut store = Guest::store(&recipe.engine, guest);
+    let mut store = Guest::store(&engine, guest);
     let instance = linker
-        .instantiate_async(&mut store, &recipe.component)
+        .instantiate_async(&mut store, &component)
         .await
         .map_err(|e| format!("{}", e.root_cause()))?;
-    Ok((store, instance))
+    Ok((store, instance, component))
 }
 
 /// An instance's supervisor: when it traps, report it, and restart it if
@@ -538,7 +533,7 @@ struct Supervise {
 }
 
 impl Supervise {
-    async fn restart(&mut self, error: &Error) -> Option<(Store<Guest>, Instance)> {
+    async fn restart(&mut self, error: &Error) -> Option<(Store<Guest>, Instance, Component)> {
         let (platform, name) = (self.recipe.platform, &self.recipe.name);
         platform.report(&format!("wasm: {name} trapped: "), &trap_report(error));
         if !self.restart {
@@ -556,12 +551,14 @@ impl Supervise {
             return None;
         }
         self.restarts.push(now);
-        match instantiate(&self.recipe).await {
+        let (component, tier) = self.recipe.compiled.current();
+        match instantiate(&self.recipe, component).await {
             Ok(fresh) => {
                 crate::log!(
                     platform,
-                    "wasm: restarted {name} ({} of at most {MAX_RESTARTS} restarts a minute)",
-                    self.restarts.len()
+                    "wasm: restarted {name} ({} of at most {MAX_RESTARTS} restarts a minute), running {} code",
+                    self.restarts.len(),
+                    tier.name()
                 );
                 Some(fresh)
             }

@@ -16,7 +16,7 @@
 //!
 //! ```text
 //! squire-mkimage build <compiler.wasm> <boot.img> [PATH=FILE...]
-//! squire-mkimage run [--compiler native|pulley] <boot.img> [arg...]
+//! squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
 //! ```
 //!
 //! `build` puts each `FILE` in the image at `PATH`. A `.wasm` file is a core
@@ -30,8 +30,12 @@
 //! compile init and start it with `arg...`. The compiler runs as native
 //! code for the host by default, compiled from the `compiler.wasm` the
 //! image was built from (and kept next to the image), or as the image's
-//! Pulley bytecode with `--compiler pulley`. A thread advances the epoch 100
-//! times a second, as the kernel's timer does. It runs until every task is
+//! Pulley bytecode with `--compiler pulley`. It compiles components as the
+//! kernel does (`--code`, like the kernel's `code=`): to native code for the
+//! host, Winch's first and Cranelift's in the background, by default on an
+//! aarch64 host; to Pulley bytecode by default on any other, because the
+//! compiler component only has aarch64 backends. A thread advances the
+//! epoch 100 times a second, as the kernel's timer does. It runs until every task is
 //! done, which is never if init spawned something that loops forever
 //! (Ctrl-C then). It is handy for debugging, and for timing compiles on the
 //! host. The host has no devices to give drivers, so `system/boot.graph`
@@ -50,7 +54,7 @@ use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
 const USAGE: &str = "usage: squire-mkimage build <compiler.wasm> <boot.img> [PATH=FILE...]
-       squire-mkimage run [--compiler native|pulley] <boot.img> [arg...]";
+       squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]";
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -59,14 +63,31 @@ fn main() -> Result<()> {
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
             build(compiler, out, &files)
         }
-        Some((cmd, [flag, kind, image, args @ ..])) if cmd == "run" && flag == "--compiler" => {
-            match kind.to_str() {
-                Some("native") => run(image, Kind::Native, args),
-                Some("pulley") => run(image, Kind::Pulley, args),
-                _ => bail!("--compiler is native or pulley\n{USAGE}"),
+        Some((cmd, mut args)) if cmd == "run" => {
+            let mut kind = Kind::Native;
+            // Native code only where the compiler component has a backend.
+            let mut code = match cfg!(target_arch = "aarch64") {
+                true => squire_runtime::Code::Tiered,
+                false => squire_runtime::Code::Pulley,
+            };
+            while let [flag, value, rest @ ..] = args
+                && flag.to_str().is_some_and(|f| f.starts_with("--"))
+            {
+                match (flag.to_str(), value.to_str()) {
+                    (Some("--compiler"), Some("native")) => kind = Kind::Native,
+                    (Some("--compiler"), Some("pulley")) => kind = Kind::Pulley,
+                    (Some("--code"), Some(value)) if let Some(c) = squire_runtime::Code::parse(value) => {
+                        code = c
+                    }
+                    _ => bail!("{USAGE}"),
+                }
+                args = rest;
             }
+            let [image, args @ ..] = args else {
+                bail!("{USAGE}");
+            };
+            run(image, kind, code, args)
         }
-        Some((cmd, [image, args @ ..])) if cmd == "run" => run(image, Kind::Native, args),
         _ => bail!("{USAGE}"),
     }
 }
@@ -144,16 +165,16 @@ fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()
 /// the kernel and Pulley bytecode, at their paths in the image. The two
 /// compile at once, each on a thread of its own.
 fn precompile_compiler(component: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
-    let native = squire_engine::compiler_config(Some(squire_engine::COMPILER_TARGET))?;
+    let native = squire_engine::compiler_config(Some(squire_engine::DEVICE_TARGET))?;
     let targets = [
         (
             squire_runtime::NATIVE_COMPILER,
-            squire_engine::COMPILER_TARGET,
+            squire_engine::DEVICE_TARGET,
             native,
         ),
         (
             squire_runtime::PULLEY_COMPILER,
-            squire_engine::TARGET,
+            squire_engine::PULLEY_TARGET,
             squire_engine::config(),
         ),
     ];
@@ -221,10 +242,19 @@ enum Kind {
 }
 
 /// Do what the kernel does at boot, on the host: have the compiler of
-/// `kind` compile init, and start init with `args` after its name.
-fn run(image: &Path, kind: Kind, args: &[PathBuf]) -> Result<()> {
+/// `kind` compile init to code of `code`, and start init with `args` after
+/// its name.
+fn run(image: &Path, kind: Kind, code: squire_runtime::Code, args: &[PathBuf]) -> Result<()> {
+    use squire_engine::Tier;
     let files = read_image(image)?;
-    let engine = Engine::new(&squire_engine::config())?;
+    let host = target_lexicon::HOST.to_string();
+    let engines = squire_runtime::Engines {
+        pulley: Engine::new(&squire_engine::config())?,
+        baseline: Engine::new(&Tier::Baseline.config(Some(&host))?)?,
+        optimized: Engine::new(&Tier::Optimized.config(Some(&host))?)?,
+        target: host,
+    };
+    let engine = &engines.pulley;
     let (compiler_engine, compiler_code, compiler_kind) = match kind {
         Kind::Native => {
             let engine = Engine::new(&squire_engine::compiler_config(None)?)?;
@@ -247,13 +277,13 @@ fn run(image: &Path, kind: Kind, args: &[PathBuf]) -> Result<()> {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let options = squire_runtime::Options { args: &args };
-    // One ticker per engine (with the Pulley compiler, there is one engine).
-    let engines = match kind {
-        Kind::Native => vec![&engine, &compiler_engine],
-        Kind::Pulley => vec![&engine],
-    };
-    for engine in engines {
+    let options = squire_runtime::Options { args: &args, code };
+    // One ticker per engine (the Pulley compiler runs in the Pulley engine).
+    let mut tickers = vec![&engines.pulley, &engines.baseline, &engines.optimized];
+    if !Engine::same(&compiler_engine, &engines.pulley) {
+        tickers.push(&compiler_engine);
+    }
+    for engine in tickers {
         let ticker = engine.weak();
         std::thread::spawn(move || {
             while let Some(engine) = ticker.upgrade() {
@@ -271,8 +301,16 @@ fn run(image: &Path, kind: Kind, args: &[PathBuf]) -> Result<()> {
     let mut scheduler = squire_sched::Scheduler::new(&Host);
     // SAFETY: the compiler's code came from `build` or `host_compiler` with
     // this same Wasmtime and configuration (deserializing checks both).
-    let boot =
-        unsafe { squire_runtime::boot(&engine, compiler, &Host, scheduler.handle(), &files, &options)? };
+    let boot = unsafe {
+        squire_runtime::boot(
+            engines.clone(),
+            compiler,
+            &Host,
+            scheduler.handle(),
+            &files,
+            &options,
+        )?
+    };
     let failed = std::sync::Arc::new(std::sync::Mutex::new(None));
     let result = failed.clone();
     scheduler.handle().spawn(async move {

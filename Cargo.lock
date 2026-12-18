@@ -1170,6 +1170,7 @@ dependencies = [
  "wac-graph",
  "wasmtime",
  "wat",
+ "winch-codegen",
  "wit-bindgen",
 ]
 
@@ -1210,6 +1211,7 @@ dependencies = [
  "squire-runtime",
  "squire-sched",
  "tar",
+ "target-lexicon",
  "wasmtime",
  "wit-component 0.264.0",
 ]
@@ -1219,6 +1221,7 @@ name = "squire-runtime"
 version = "0.1.0"
 dependencies = [
  "sha2 0.11.3",
+ "spin",
  "squire-engine",
  "squire-link",
  "squire-sched",
@@ -1561,8 +1564,6 @@ dependencies = [
 [[package]]
 name = "wasmtime"
 version = "51.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fe4d7f7bae504c067d5eaf3c990f706f416d9aba0c86fbd17f69aa1625514c9"
 dependencies = [
  "addr2line",
  "async-trait",

@@ -20,6 +20,8 @@ members = [
 # The kernel and the WebAssembly crates only build for their own targets, so
 # a bare `cargo build` at the root builds just the host tools.
 default-members = ["tools/mkimage"]
+# Vendored dependencies, patched (see third_party/README.md).
+exclude = ["third_party"]
 
 [workspace.package]
 edition = "2024"
@@ -36,6 +38,11 @@ squire-engine = { path = "crates/engine" }
 squire-link = { path = "crates/link" }
 squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
+
+# Wasmtime with `Config::winch_callable`, so that the kernel can load code
+# that Winch compiled (see third_party/README.md).
+[patch.crates-io]
+wasmtime = { path = "third_party/wasmtime" }
 
 [profile.dev]
 panic = "abort"

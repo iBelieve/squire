@@ -403,10 +403,10 @@ async fn instantiate(engine: &Engine, component: &Component) -> Result<(Store<()
     Ok((store, instance))
 }
 
-/// Restarts the provider when it traps, and counts the restarts.
+/// Restarts the provider when it traps, compiled again (as the kernel does
+/// once it has optimized code for it), and counts the restarts.
 struct Restarter {
     engine: Engine,
-    component: Component,
     restarts: Arc<AtomicUsize>,
 }
 
@@ -414,7 +414,9 @@ impl Supervisor<()> for Restarter {
     fn restart<'a>(&'a mut self, _error: &'a wasmtime::Error) -> Restarted<'a, ()> {
         Box::pin(async move {
             self.restarts.fetch_add(1, Ordering::Relaxed);
-            instantiate(&self.engine, &self.component).await.ok()
+            let component = Component::new(&self.engine, PROVIDER).ok()?;
+            let (store, instance) = instantiate(&self.engine, &component).await.ok()?;
+            Some((store, instance, component))
         })
     }
 }
@@ -431,7 +433,6 @@ async fn restarting(
     let restarts = Arc::new(AtomicUsize::new(0));
     let supervisor = Restarter {
         engine: engine.clone(),
-        component: component.clone(),
         restarts: restarts.clone(),
     };
     let callee = Callee::new(
