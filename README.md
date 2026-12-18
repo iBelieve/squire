@@ -17,9 +17,9 @@ Tiered compiles: components run as **native code**, compiled on the device by **
 | compile init (48 KB) | 1.5 s | 4.1 s | 2.8 s |
 | compile hello (21 KB) | 0.3 s | 1.3 s | 0.8 s |
 | call in one component | 91 ns | 59 ns | 765 ns |
-| fused call to pong.nop | 5.7 µs | 0.09 µs | 2.5 µs |
+| fused call to pong.nop | 0.12 µs | 0.09 µs | 2.5 µs |
 
-Winch's code is fast inside a component but slow at crossing into a fused one (the last row); Cranelift's code takes over there once the background compile is done.
+Calls over fused links are nearly as fast in Winch's code as in Cranelift's because of a second patch in Squire's Wasmtime fork: Winch now handles the fused adapter's task bookkeeping inline, as Cranelift does, rather than calling the host on every call (5.7 µs before).
 
 Milestone 7: compile once, compile fast. The compiler component now runs as **native aarch64 code** instead of Pulley bytecode: the boot image carries it precompiled both ways, and the kernel makes the pages of its code read-only and executable (and plain data again when it is unloaded). Native code needs nothing else from the kernel: with signals-based traps off, it checks bounds and raises traps by calling into Wasmtime, as Pulley does. What it compiles is still Pulley bytecode. Every component it compiles goes into a **compile cache** for the rest of the boot ([`crates/runtime/src/cache.rs`](crates/runtime/src/cache.rs)), keyed by a SHA-256 of the component and of the Wasmtime version and engine configuration, so the same component is compiled once. The QEMU test composes `ping` with `pong` twice and checks the second comes from the cache.
 
