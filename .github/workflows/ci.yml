@@ -127,7 +127,7 @@ jobs:
         run: tools/qemu-test.sh ${{ matrix.profile == 'debug' && '--debug' || '' }}
       - name: Upload serial log
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: serial-log-${{ matrix.profile }}
           path: |
