@@ -337,8 +337,9 @@ grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{
 # printing a line about once a second, though neither ever waits. Their
 # counts only go up.
 after_init=$(sed -n '/^wasm: init failed: 7 steps failed$/,$p' <<<"$serial")
-# The shell printed 40 random bytes, 32 to a line.
-grep -A1 -xE "[0-9a-f]{64}" <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
+# The shell printed 40 random bytes, 32 to a line. Other tasks (the
+# spinners, the background compiler) may log between the two lines.
+sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
     fail "expected 40 random bytes from the shell's random command"
 # The driver started (and once more after its restart), and the shell
 # greeted.
