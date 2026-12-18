@@ -49,6 +49,7 @@ mod heap;
 mod mmu;
 mod panic;
 mod psci;
+mod rtc;
 mod timer;
 mod wasm;
 
@@ -114,6 +115,7 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     );
 
     gic::init();
+    rtc::init(machine.rtc);
     devices::init(&machine);
     timer::init(TICK_HZ);
     arch::enable_irqs();

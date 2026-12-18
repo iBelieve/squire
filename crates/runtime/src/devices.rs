@@ -342,6 +342,9 @@ mod tests {
         fn log(&self, _: core::fmt::Arguments<'_>) {}
         fn guest_line(&self, _: &str, _: &str) {}
         fn report(&self, _: &str, _: &str) {}
+        fn unix_time(&self) -> u64 {
+            0
+        }
     }
 
     struct FakeIo {
