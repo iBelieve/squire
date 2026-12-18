@@ -1,0 +1,672 @@
+//! The interpreter: walks the checked syntax tree.
+//!
+//! The checker has ruled out type errors, so what can still go wrong here
+//! is what types cannot see: an index out of range, an Int overflowing,
+//! dividing by zero. Those stop the program with an error. So do running
+//! too long and nesting too deep, which keep the REPL responsive and its
+//! stack bounded.
+
+use crate::ast::{BinOp, Block, Expr, FnDef, Stmt, StmtKind, Target, UnOp};
+use crate::builtins;
+use crate::value::{Closure, Value, equal};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// How many steps one input may take before it is stopped.
+pub const MAX_STEPS: u64 = 10_000_000;
+
+/// How deeply evaluation may nest (expressions within expressions, calls
+/// within calls), so the interpreter stays within its stack: a Squire call
+/// takes 3 to 5 levels. The tightest stack is not the component's own
+/// (`STACK_SIZE`) but Wasmtime's limit on the native stack that WebAssembly
+/// frames take (512 KiB by default), with Winch's big frames: under QEMU,
+/// 1,500 levels fit and 2,000 did not.
+pub const MAX_DEPTH: u32 = 1_000;
+
+/// The most output one input may print, in bytes.
+pub const MAX_OUTPUT: usize = 64 * 1024;
+
+/// The longest list or string a program may build.
+pub const MAX_LEN: usize = 1 << 20;
+
+/// How many items copied or bytes scanned count as one step.
+const WORK_PER_STEP: usize = 16;
+
+/// Local variables: a scope and the scopes around it.
+pub type Env = Rc<Scope>;
+
+pub struct Scope {
+    vars: RefCell<Vec<(Rc<str>, Value)>>,
+    parent: Option<Env>,
+}
+
+impl Scope {
+    fn new(parent: Option<Env>) -> Env {
+        Rc::new(Scope {
+            vars: RefCell::new(Vec::new()),
+            parent,
+        })
+    }
+
+    fn define(&self, name: &Rc<str>, value: Value) {
+        let mut vars = self.vars.borrow_mut();
+        match vars.iter_mut().find(|(n, _)| n == name) {
+            Some((_, slot)) => *slot = value,
+            None => vars.push((name.clone(), value)),
+        }
+    }
+}
+
+/// Why a program stopped.
+#[derive(Debug)]
+pub struct Error {
+    pub message: String,
+    /// The line it stopped on, in the source of the function it was in.
+    pub line: u32,
+    /// Where it was: the functions it was in, innermost first, with lines.
+    pub frames: Vec<String>,
+}
+
+impl Error {
+    /// The error as the REPL shows it.
+    pub fn report(&self, multiline: bool) -> String {
+        let mut text = format!("error: {}", self.message);
+        if !self.frames.is_empty() {
+            text.push_str(&format!(" (in {}", self.frames.join(", called from ")));
+            if multiline {
+                text.push_str(&format!(", called from line {}", self.line));
+            }
+            text.push(')');
+        } else if multiline {
+            text.push_str(&format!(" (line {})", self.line));
+        }
+        text
+    }
+}
+
+/// How evaluation leaves an expression early.
+pub enum Flow {
+    Error(Box<Error>),
+    Return(Value),
+    Break,
+    Continue,
+}
+
+type Eval = Result<Value, Flow>;
+
+pub struct Interp {
+    pub globals: HashMap<Rc<str>, Value>,
+    /// What the program printed, a line each.
+    pub output: Vec<String>,
+    output_bytes: usize,
+    steps: u64,
+    pub max_steps: u64,
+    depth: u32,
+    line: u32,
+}
+
+impl Default for Interp {
+    fn default() -> Interp {
+        Interp {
+            globals: HashMap::new(),
+            output: Vec::new(),
+            output_bytes: 0,
+            steps: 0,
+            max_steps: MAX_STEPS,
+            depth: 0,
+            line: 1,
+        }
+    }
+}
+
+impl Interp {
+    /// Start an input: a fresh step count and output.
+    pub fn start(&mut self) {
+        self.steps = 0;
+        self.depth = 0;
+        self.output.clear();
+        self.output_bytes = 0;
+    }
+
+    /// Define a top-level program's functions, before any of it runs.
+    pub fn hoist_globals(&mut self, program: &Block) {
+        for stmt in &program.stmts {
+            if let StmtKind::Fn(def) = &stmt.kind {
+                let name = def.name.clone().expect("named");
+                self.globals.insert(name, closure(def, None));
+            }
+        }
+    }
+
+    /// Run one top-level statement, for its value.
+    pub fn run_top(&mut self, stmt: &Stmt) -> Result<Value, Box<Error>> {
+        match self.stmt(stmt, None) {
+            Ok(value) => Ok(value),
+            Err(Flow::Error(e)) => Err(e),
+            Err(Flow::Return(_) | Flow::Break | Flow::Continue) => {
+                Err(self.error("return, break or continue outside where it belongs".into()))
+            }
+        }
+    }
+
+    /// Print a line (or several, if `text` has newlines).
+    pub fn print(&mut self, text: &str) -> Result<(), String> {
+        self.output_bytes += text.len() + 1;
+        if self.output_bytes > MAX_OUTPUT {
+            return Err(format!("printed more than {} KiB", MAX_OUTPUT / 1024));
+        }
+        self.output.extend(text.split('\n').map(String::from));
+        Ok(())
+    }
+
+    fn error(&self, message: String) -> Box<Error> {
+        Box::new(Error {
+            message,
+            line: self.line,
+            frames: Vec::new(),
+        })
+    }
+
+    fn fail<T>(&self, message: String) -> Result<T, Flow> {
+        Err(Flow::Error(self.error(message)))
+    }
+
+    fn lookup(&self, name: &str, env: &Option<Env>) -> Option<Value> {
+        let mut scope = env.as_deref();
+        while let Some(s) = scope {
+            if let Some((_, value)) = s.vars.borrow().iter().find(|(n, _)| **n == *name) {
+                return Some(value.clone());
+            }
+            scope = s.parent.as_deref();
+        }
+        self.globals.get(name).cloned()
+    }
+
+    fn set(&mut self, name: &Rc<str>, value: Value, env: &Option<Env>) {
+        let mut scope = env.as_deref();
+        while let Some(s) = scope {
+            if let Some((_, slot)) = s.vars.borrow_mut().iter_mut().find(|(n, _)| n == name) {
+                *slot = value;
+                return;
+            }
+            scope = s.parent.as_deref();
+        }
+        self.globals.insert(name.clone(), value);
+    }
+
+    fn define(&mut self, name: &Rc<str>, value: Value, env: &Option<Env>) {
+        match env {
+            Some(scope) => scope.define(name, value),
+            None => {
+                self.globals.insert(name.clone(), value);
+            }
+        }
+    }
+
+    // Statements.
+
+    fn block(&mut self, block: &Block, env: &Option<Env>) -> Eval {
+        let scope = Some(Scope::new(env.clone()));
+        self.block_in(block, &scope)
+    }
+
+    /// Run `block` in `env`, which is its own scope.
+    fn block_in(&mut self, block: &Block, env: &Option<Env>) -> Eval {
+        for stmt in &block.stmts {
+            if let StmtKind::Fn(def) = &stmt.kind {
+                self.define(def.name.as_ref().expect("named"), closure(def, env.clone()), env);
+            }
+        }
+        let mut result = Ok(Value::Nil);
+        for stmt in &block.stmts {
+            result = self.stmt(stmt, env.clone());
+            if result.is_err() {
+                break;
+            }
+        }
+        if let Some(scope) = env {
+            release(scope);
+        }
+        result
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, env: Option<Env>) -> Eval {
+        self.line = stmt.line;
+        let env = &env;
+        match &stmt.kind {
+            StmtKind::Expr(expr) => self.expr(expr, env),
+            StmtKind::Let(name, _, value) => {
+                let value = self.expr(value, env)?;
+                self.define(name, value, env);
+                Ok(Value::Nil)
+            }
+            // Defined when the block started.
+            StmtKind::Fn(_) => Ok(Value::Nil),
+            StmtKind::Assign(Target::Var(name), op, value) => {
+                let mut value = self.expr(value, env)?;
+                if let Some(op) = op {
+                    let Some(old) = self.lookup(name, env) else {
+                        return self.fail(format!("{name} has no value yet"));
+                    };
+                    value = self.binary(*op, old, value)?;
+                }
+                self.set(name, value, env);
+                Ok(Value::Nil)
+            }
+            StmtKind::Assign(Target::Index(list, index), op, value) => {
+                let list = self.expr(list, env)?;
+                let index = self.expr(index, env)?;
+                let mut value = self.expr(value, env)?;
+                let Value::List(items) = list else {
+                    return self.fail("only lists can be assigned into".into());
+                };
+                let i = self.index(&index, items.borrow().len())?;
+                if let Some(op) = op {
+                    let old = items.borrow()[i].clone();
+                    value = self.binary(*op, old, value)?;
+                }
+                items.borrow_mut()[i] = value;
+                Ok(Value::Nil)
+            }
+            StmtKind::Return(value) => {
+                let value = match value {
+                    Some(value) => self.expr(value, env)?,
+                    None => Value::Nil,
+                };
+                Err(Flow::Return(value))
+            }
+            StmtKind::Break => Err(Flow::Break),
+            StmtKind::Continue => Err(Flow::Continue),
+        }
+    }
+
+    // Expressions.
+
+    fn expr(&mut self, expr: &Expr, env: &Option<Env>) -> Eval {
+        self.steps += 1;
+        if self.steps > self.max_steps {
+            return self.fail(format!(
+                "stopped after {} steps: is there an endless loop?",
+                self.max_steps
+            ));
+        }
+        self.depth += 1;
+        let value = if self.depth > MAX_DEPTH {
+            self.fail("nested too deeply: is there endless recursion?".into())
+        } else {
+            self.eval(expr, env)
+        };
+        self.depth -= 1;
+        value
+    }
+
+    fn eval(&mut self, expr: &Expr, env: &Option<Env>) -> Eval {
+        Ok(match expr {
+            Expr::Nil => Value::Nil,
+            Expr::Bool(b) => Value::Bool(*b),
+            Expr::Int(n) => Value::Int(*n),
+            Expr::Float(x) => Value::Float(*x),
+            Expr::Str(s) => Value::Str(s.clone()),
+            Expr::List(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(self.expr(item, env)?);
+                }
+                Value::list(values)
+            }
+            Expr::Var(name) => match self.lookup(name, env) {
+                Some(value) => value,
+                None => return self.fail(format!("{name} has no value yet (its definition has not run)")),
+            },
+            Expr::Unary(op, operand) => match (op, self.expr(operand, env)?) {
+                (UnOp::Neg, Value::Int(n)) => match n.checked_neg() {
+                    Some(n) => Value::Int(n),
+                    None => return self.fail("Int overflow".into()),
+                },
+                (UnOp::Neg, Value::Float(x)) => Value::Float(-x),
+                (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+                _ => return self.fail("bad operand".into()),
+            },
+            Expr::Binary(op, left, right) => {
+                let l = self.expr(left, env)?;
+                let r = self.expr(right, env)?;
+                self.binary(*op, l, r)?
+            }
+            Expr::And(left, right) => Value::Bool(self.truth(left, env)? && self.truth(right, env)?),
+            Expr::Or(left, right) => Value::Bool(self.truth(left, env)? || self.truth(right, env)?),
+            Expr::Range(start, end) => match (self.expr(start, env)?, self.expr(end, env)?) {
+                (Value::Int(start), Value::Int(end)) => Value::Range(start, end),
+                _ => return self.fail("ranges are of Ints".into()),
+            },
+            Expr::Call(callee, args) => {
+                let args: Vec<&Expr> = args.iter().collect();
+                match &**callee {
+                    Expr::Var(name) => self.call_named(name, &args, env)?,
+                    callee => {
+                        let f = self.expr(callee, env)?;
+                        let args = self.args(&args, env)?;
+                        self.call(&f, args)?
+                    }
+                }
+            }
+            Expr::Method(receiver, name, args) => {
+                let args: Vec<&Expr> = std::iter::once(&**receiver).chain(args.iter()).collect();
+                self.call_named(name, &args, env)?
+            }
+            Expr::Index(base, index) => {
+                let base = self.expr(base, env)?;
+                let index = self.expr(index, env)?;
+                match base {
+                    Value::List(items) => {
+                        let items = items.borrow();
+                        let i = self.index(&index, items.len())?;
+                        items[i].clone()
+                    }
+                    Value::Str(s) => {
+                        self.charge(s.len())?;
+                        let i = self.index(&index, s.chars().count())?;
+                        Value::str(&s.chars().nth(i).expect("in range").to_string())
+                    }
+                    Value::Range(start, end) => match index {
+                        Value::Int(i) if (0..range_len(start, end)).contains(&i) => Value::Int(start + i),
+                        Value::Int(i) => {
+                            return self.fail(format!(
+                                "index {i} is out of range (the length is {})",
+                                range_len(start, end)
+                            ));
+                        }
+                        _ => return self.fail("indexes are Ints".into()),
+                    },
+                    _ => return self.fail("cannot index that".into()),
+                }
+            }
+            Expr::Block(block) => self.block(block, env)?,
+            Expr::If(cond, then, otherwise) => {
+                if self.truth(cond, env)? {
+                    self.block(then, env)?
+                } else if let Some(otherwise) = otherwise {
+                    self.expr(otherwise, env)?
+                } else {
+                    Value::Nil
+                }
+            }
+            Expr::While(cond, body) => {
+                while self.truth(cond, env)? {
+                    match self.block(body, env) {
+                        Ok(_) | Err(Flow::Continue) => {}
+                        Err(Flow::Break) => break,
+                        Err(flow) => return Err(flow),
+                    }
+                }
+                Value::Nil
+            }
+            Expr::For(name, iter, body) => {
+                let items: Box<dyn Iterator<Item = Value>> = match self.expr(iter, env)? {
+                    Value::List(items) => {
+                        self.charge(items.borrow().len())?;
+                        Box::new(items.borrow().clone().into_iter())
+                    }
+                    Value::Range(start, end) => Box::new((start..end).map(Value::Int)),
+                    Value::Str(s) => Box::new(
+                        s.chars()
+                            .map(|c| Value::str(&c.to_string()))
+                            .collect::<Vec<_>>()
+                            .into_iter(),
+                    ),
+                    _ => return self.fail("cannot loop over that".into()),
+                };
+                for item in items {
+                    // A scope for each round, so closures keep their round's item.
+                    let scope = Scope::new(env.clone());
+                    scope.define(name, item);
+                    self.steps += 1;
+                    match self.block(body, &Some(scope)) {
+                        Ok(_) | Err(Flow::Continue) => {}
+                        Err(Flow::Break) => break,
+                        Err(flow) => return Err(flow),
+                    }
+                }
+                Value::Nil
+            }
+            Expr::Fn(def) => closure(def, env.clone()),
+        })
+    }
+
+    fn truth(&mut self, expr: &Expr, env: &Option<Env>) -> Result<bool, Flow> {
+        match self.expr(expr, env)? {
+            Value::Bool(b) => Ok(b),
+            _ => self.fail("conditions are Bools".into()),
+        }
+    }
+
+    /// An index into something `len` long.
+    fn index(&self, index: &Value, len: usize) -> Result<usize, Flow> {
+        match index {
+            Value::Int(i) if *i >= 0 && (*i as u64) < len as u64 => Ok(*i as usize),
+            Value::Int(i) => self.fail(format!("index {i} is out of range (the length is {len})")),
+            _ => self.fail("indexes are Ints".into()),
+        }
+    }
+
+    fn args(&mut self, args: &[&Expr], env: &Option<Env>) -> Result<Vec<Value>, Flow> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.expr(arg, env)?);
+        }
+        Ok(values)
+    }
+
+    fn call_named(&mut self, name: &str, args: &[&Expr], env: &Option<Env>) -> Eval {
+        match self.lookup(name, env) {
+            Some(f) => {
+                let args = self.args(args, env)?;
+                self.call(&f, args)
+            }
+            None => {
+                let Some(builtin) = builtins::find(name) else {
+                    return self.fail(format!("{name} has no value yet (its definition has not run)"));
+                };
+                let args = self.args(args, env)?;
+                if builtin.walks {
+                    self.charge(args.iter().map(size).sum())?;
+                }
+                match (builtin.run)(self, args) {
+                    Ok(value) => Ok(value),
+                    Err(message) => self.fail(format!("{name}: {message}")),
+                }
+            }
+        }
+    }
+
+    /// Call the function `f`.
+    pub fn call(&mut self, f: &Value, args: Vec<Value>) -> Eval {
+        let Value::Fn(f) = f else {
+            return self.fail("only functions can be called".into());
+        };
+        let def = &f.def;
+        if args.len() != def.params.len() {
+            return self.fail(format!(
+                "expected {} arguments, got {}",
+                def.params.len(),
+                args.len()
+            ));
+        }
+        let scope = Scope::new(f.env.clone());
+        for (param, arg) in def.params.iter().zip(args) {
+            scope.define(&param.name, arg);
+        }
+        let caller_line = self.line;
+        self.depth += 1;
+        let result = if self.depth > MAX_DEPTH {
+            self.fail("nested too deeply: is there endless recursion?".into())
+        } else {
+            self.block_in(&def.body, &Some(scope))
+        };
+        self.depth -= 1;
+        self.line = caller_line;
+        match result {
+            Ok(value) | Err(Flow::Return(value)) => Ok(value),
+            Err(Flow::Error(mut e)) => {
+                if e.frames.len() < 8 {
+                    let name = def.name.as_deref().unwrap_or("fn");
+                    e.frames
+                        .push(format!("{name} line {}", e.line.saturating_sub(def.line) + 1));
+                }
+                e.line = caller_line;
+                Err(Flow::Error(e))
+            }
+            Err(flow) => Err(flow),
+        }
+    }
+
+    pub fn binary(&mut self, op: BinOp, l: Value, r: Value) -> Result<Value, Flow> {
+        use Value::{Float, Int, Str};
+        let overflow = || format!("Int overflow in {op}");
+        Ok(match (op, l, r) {
+            (BinOp::Eq | BinOp::Ne, l, r) => {
+                self.charge(size(&l))?;
+                Value::Bool(equal(&l, &r, 0).or_else(|e| self.fail(e))? == (op == BinOp::Eq))
+            }
+            (BinOp::Add, Int(a), Int(b)) => {
+                Int(a.checked_add(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
+            }
+            (BinOp::Sub, Int(a), Int(b)) => {
+                Int(a.checked_sub(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
+            }
+            (BinOp::Mul, Int(a), Int(b)) => {
+                Int(a.checked_mul(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
+            }
+            (BinOp::Div | BinOp::Rem, Int(_), Int(0)) => return self.fail("division by zero".into()),
+            (BinOp::Div, Int(a), Int(b)) => {
+                Int(a.checked_div(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
+            }
+            (BinOp::Rem, Int(a), Int(b)) => {
+                Int(a.checked_rem(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
+            }
+            (BinOp::Add, Float(a), Float(b)) => Float(a + b),
+            (BinOp::Sub, Float(a), Float(b)) => Float(a - b),
+            (BinOp::Mul, Float(a), Float(b)) => Float(a * b),
+            (BinOp::Div, Float(a), Float(b)) => Float(a / b),
+            (BinOp::Rem, Float(a), Float(b)) => Float(a % b),
+            (BinOp::Add, Str(a), Str(b)) => {
+                self.charge(a.len() + b.len())?;
+                if a.len() + b.len() > MAX_LEN {
+                    return self.fail(format!("strings can be at most {} MiB", MAX_LEN >> 20));
+                }
+                Value::str(&format!("{a}{b}"))
+            }
+            (BinOp::Add, Value::List(a), Value::List(b)) => {
+                self.charge(a.borrow().len() + b.borrow().len())?;
+                let mut items = a.borrow().clone();
+                items.extend(b.borrow().iter().cloned());
+                if items.len() > MAX_LEN {
+                    return self.fail(format!("lists can hold at most {MAX_LEN} items"));
+                }
+                Value::list(items)
+            }
+            (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
+                let ordering = match (&l, &r) {
+                    (Int(a), Int(b)) => a.partial_cmp(b),
+                    (Float(a), Float(b)) => a.partial_cmp(b),
+                    (Str(a), Str(b)) => {
+                        self.charge(a.len().min(b.len()))?;
+                        a.partial_cmp(b)
+                    }
+                    _ => return self.fail(format!("cannot order these with {op}")),
+                };
+                Value::Bool(match ordering {
+                    None => false,
+                    Some(o) => match op {
+                        BinOp::Lt => o.is_lt(),
+                        BinOp::Le => o.is_le(),
+                        BinOp::Gt => o.is_gt(),
+                        _ => o.is_ge(),
+                    },
+                })
+            }
+            (op, _, _) => return self.fail(format!("bad operands for {op}")),
+        })
+    }
+
+    /// Count `work` (items copied, bytes scanned) against the step limit: a
+    /// step that copies a big list costs as much as many small ones.
+    pub fn charge(&mut self, work: usize) -> Result<(), Flow> {
+        self.steps += (work / WORK_PER_STEP) as u64;
+        if self.steps > self.max_steps {
+            return self.fail(format!(
+                "stopped after {} steps: is there an endless loop?",
+                self.max_steps
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`charge`](Self::charge), for built-ins.
+    pub fn charge_builtin(&mut self, work: usize) -> Result<(), String> {
+        match self.charge(work) {
+            Ok(()) => Ok(()),
+            Err(Flow::Error(e)) => Err(e.message),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Check that a list or string of `len` may be built.
+    pub fn check_len(len: usize) -> Result<(), String> {
+        if len > MAX_LEN {
+            return Err(format!("lists and strings can hold at most {MAX_LEN} items"));
+        }
+        Ok(())
+    }
+}
+
+/// How many Ints `start..end` holds (at most `i64::MAX`). In i64, not
+/// usize: the component's usize is 32 bits.
+pub fn range_len(start: i64, end: i64) -> i64 {
+    if end <= start {
+        0
+    } else {
+        end.checked_sub(start).unwrap_or(i64::MAX)
+    }
+}
+
+/// Roughly how much work looking at all of `value` takes.
+fn size(value: &Value) -> usize {
+    match value {
+        Value::Str(s) => s.len(),
+        Value::List(items) => items.borrow().len(),
+        _ => 1,
+    }
+}
+
+/// Break the reference cycles a finished block leaves behind: a function
+/// defined in a scope holds the scope, which holds the function. If
+/// nothing else holds the scope or those functions (they did not escape:
+/// returned, stored, captured), empty it. Cycles through escaped functions
+/// still leak until a real collector (WebAssembly GC) takes over.
+fn release(scope: &Env) {
+    let vars = scope.vars.borrow();
+    let mut cycles = 0;
+    for (_, value) in vars.iter() {
+        if let Value::Fn(f) = value
+            && f.env.as_ref().is_some_and(|env| Rc::ptr_eq(env, scope))
+        {
+            if Rc::strong_count(f) > 1 {
+                return;
+            }
+            cycles += 1;
+        }
+    }
+    if cycles > 0 && Rc::strong_count(scope) == 1 + cycles {
+        drop(vars);
+        let vars = std::mem::take(&mut *scope.vars.borrow_mut());
+        drop(vars);
+    }
+}
+
+fn closure(def: &Rc<FnDef>, env: Option<Env>) -> Value {
+    Value::Fn(Rc::new(Closure {
+        def: def.clone(),
+        env,
+    }))
+}
