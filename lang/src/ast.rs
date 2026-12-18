@@ -20,10 +20,10 @@ pub enum Expr {
     Range(Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     /// `x.f(args)`: the method `f` of `x`'s type (`fn Type.f(self, ...)`),
-    /// or else the built-in `f(x, args)`. The checker notes which, so that
-    /// the code runs what it was checked against: the method's global
-    /// name, or none for the built-in.
-    Method(Box<Expr>, Rc<str>, Vec<Expr>, RefCell<Option<Rc<str>>>),
+    /// or else the built-in `f(x, args)`; or `Type.f(args)`, a static
+    /// function (`fn Type.f(...)`, no self). The checker notes which, so
+    /// that the code runs what it was checked against.
+    Method(Box<Expr>, Rc<str>, Vec<Expr>, RefCell<Callee>),
     Index(Box<Expr>, Box<Expr>),
     Block(Block),
     If(Box<Expr>, Block, Option<Box<Expr>>),
@@ -39,6 +39,19 @@ pub enum Expr {
     Match(Box<Expr>, Vec<Arm>),
     /// `x?`: the value in a `Some` or `Ok`, or return the `None` or `Err`.
     Try(Box<Expr>),
+}
+
+/// What `x.f(args)` calls, as the checker chose it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Callee {
+    /// The built-in `f`, with `x` first.
+    #[default]
+    Builtin,
+    /// The method with this global name (`Point.norm`), with `x` as self.
+    Method(Rc<str>),
+    /// The static function with this global name (`Counter.new`): `x` is
+    /// its type, not a value, and is not passed.
+    Static(Rc<str>),
 }
 
 /// A piece of an interpolated string.
@@ -127,7 +140,7 @@ pub enum StmtKind {
     /// `let name = value`, or `var name = value` (`mutable`), which can
     /// be assigned again.
     Let(Rc<str>, Option<TypeExpr>, Expr, Mutable),
-    /// `record` or `enum`.
+    /// `record`, `class` or `enum`.
     Type(Rc<TypeDef>),
     /// `fn name(...) { ... }`.
     Fn(Rc<FnDef>),
@@ -143,7 +156,8 @@ pub enum StmtKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mutable(pub bool);
 
-/// A type definition: `record Point { x: Int, y: Int }`, or
+/// A type definition: `record Point { x: Int, y: Int }`,
+/// `class Counter { name: Str, var count: Int }`, or
 /// `enum Shape { Circle(Float), Empty }`.
 #[derive(Debug)]
 pub struct TypeDef {
@@ -157,6 +171,8 @@ pub struct TypeDef {
 pub enum TypeBody {
     /// Its fields and their types.
     Record(Vec<(Rc<str>, TypeExpr)>),
+    /// A class's fields, their types, and whether each is a `var`.
+    Class(Vec<(Rc<str>, TypeExpr, Mutable)>),
     /// Its cases, and the type of the value each holds, if any.
     Enum(Vec<(Rc<str>, Option<TypeExpr>)>),
 }
@@ -165,6 +181,8 @@ pub enum TypeBody {
 pub enum Target {
     Var(Rc<str>),
     Index(Expr, Expr),
+    /// `x.field`: a class's `var` field.
+    Field(Expr, Rc<str>),
 }
 
 /// A function: named by a `fn` statement, or a value (`fn(x) { ... }`).
@@ -184,6 +202,14 @@ pub struct FnDef {
     pub source: Rc<str>,
     /// The line it starts on.
     pub line: u32,
+}
+
+impl FnDef {
+    /// Whether it is a static function, `fn Counter.new(name: Str)`: one
+    /// named after a type that takes no self.
+    pub fn is_static(&self) -> bool {
+        self.receiver.is_some() && self.params.first().is_none_or(|p| &*p.name != "self")
+    }
 }
 
 #[derive(Debug)]

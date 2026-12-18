@@ -615,7 +615,7 @@ fn records() {
     );
     assert_eq!(
         eval(&[point, "let p = Point { x: 1, y: 2 }", "p.x = 3"]),
-        ["syntax error: a record's fields do not change: make a new one, like Point { x: ..., ..p }"]
+        ["type error: a record's fields do not change: make a new one, like Point { x: ..., ..p }"]
     );
     // After if, while, for and match, a brace starts the block.
     assert_eq!(
@@ -645,7 +645,7 @@ fn records() {
     );
     assert_eq!(
         one("fn f() { record P { x: Int } }"),
-        "type error: records and enums are defined at the top level, not inside a block"
+        "type error: records, classes and enums are defined at the top level, not inside a block"
     );
 }
 
@@ -952,7 +952,7 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         one("fn Cat.x(c) -> Int { 1 }"),
-        "syntax error: a method's first parameter is self: fn Point.norm(self) -> Int"
+        "type error: Cat.x: give the parameter c a type, or name it self to make Cat.x a method"
     );
     assert_eq!(
         one("fn f(self) -> Int { 1 }"),
@@ -985,4 +985,137 @@ fn transcript(inputs: &[&str]) -> Vec<String> {
         }
     }
     out
+}
+
+#[test]
+fn classes() {
+    let counter = "class Counter {\n  let name: Str\n  var count: Int\n}";
+    let new = "fn Counter.new(name: Str) -> Counter { Counter { name, count: 0 } }";
+    let bump = "fn Counter.bump(self) { self.count += 1 }";
+    assert_eq!(one(counter), "class Counter");
+    assert_eq!(eval(&[counter, new]), ["Counter.new : fn(Str) -> Counter"]);
+    // Two names for one object: a change through one shows through both.
+    assert_eq!(
+        eval(&[
+            counter,
+            new,
+            bump,
+            "let c = Counter.new(\"clicks\")",
+            "let d = c",
+            "d.bump()",
+            "d.count += 10",
+            "c"
+        ]),
+        ["Counter { name: \"clicks\", count: 11 } : Counter"]
+    );
+    // Objects are equal only to themselves.
+    assert_eq!(
+        eval(&[
+            counter,
+            new,
+            "let c = Counter.new(\"a\")",
+            "[c == c, c == Counter.new(\"a\")]"
+        ]),
+        ["[true, false] : List<Bool>"]
+    );
+    // A closure, a list and a copy.
+    assert_eq!(
+        eval(&[
+            counter,
+            new,
+            "let c = Counter.new(\"a\")",
+            "let inc = fn() { c.count += 1 }",
+            "inc()",
+            "let cs = [c, Counter { count: 5, ..c }]",
+            "cs[1].count *= 2",
+            "[c.count, cs[0].count, cs[1].count]"
+        ]),
+        ["[1, 1, 10] : List<Int>"]
+    );
+    // An object can hold itself.
+    assert_eq!(
+        eval(&[
+            "class Node { value: Int, var next: Option<Node> }",
+            "let n = Node { value: 1, next: None }",
+            "n.next = Some(n)",
+            "n.next.unwrap_or(n).value"
+        ]),
+        ["1 : Int"]
+    );
+    assert_eq!(
+        eval(&[counter, ":show Counter"]),
+        counter.lines().collect::<Vec<_>>()
+    );
+    assert!(eval(&[counter, ":defs"]).contains(&"class Counter".to_string()));
+}
+
+#[test]
+fn class_errors() {
+    let counter = "class Counter { name: Str, var count: Int }";
+    let new = "fn Counter.new(name: Str) -> Counter { Counter { name, count: 0 } }";
+    let bump = "fn Counter.bump(self) { self.count += 1 }";
+    let c = "let c = Counter.new(\"a\")";
+    assert_eq!(
+        eval(&[counter, new, c, "c.name = \"b\""]),
+        ["type error: the field name of Counter does not change: declare it var name to make it change"]
+    );
+    assert_eq!(
+        eval(&[counter, new, c, "c.count = \"b\""]),
+        ["type error: the field count should be Int, not Str"]
+    );
+    assert_eq!(
+        eval(&[counter, new, c, "c.new(\"b\")"]),
+        ["type error: Counter.new is a static function: call it on the type, like Counter.new(...)"]
+    );
+    assert_eq!(
+        eval(&[counter, bump, "Counter.bump()"]),
+        ["type error: Counter.bump is a method: call it on a Counter, like x.bump()"]
+    );
+    assert_eq!(
+        eval(&[counter, "Counter.make()"]),
+        ["type error: Counter has no static function make: fn Counter.make(...) defines one"]
+    );
+    assert_eq!(
+        eval(&[counter, new, "Counter.new(1)"]),
+        ["type error: argument 1 of Counter.new should be Str, not Int"]
+    );
+    assert_eq!(
+        eval(&[counter, new, "let f = Counter"]),
+        ["type error: Counter is a type: call Counter.new(...), or make one with Counter { ... }"]
+    );
+    assert_eq!(
+        one("record Point { x: Int, var y: Int }"),
+        "syntax error: a record's fields do not change: make Point a class to give it var fields"
+    );
+    assert_eq!(
+        one("fn Point.norm(x: Int, self) -> Int { x }"),
+        "syntax error: self is a method's first parameter: fn Point.norm(self) -> Int"
+    );
+}
+
+#[test]
+fn static_functions() {
+    // On records and built-in types too.
+    assert_eq!(
+        eval(&[
+            "record Point { x: Int, y: Int }",
+            "fn Point.origin() -> Point { Point { x: 0, y: 0 } }",
+            "Point.origin()"
+        ]),
+        ["Point { x: 0, y: 0 } : Point"]
+    );
+    assert_eq!(
+        eval(&["fn List<T>.of(x: T) -> List<T> { [x, x] }", "List.of(\"a\")"]),
+        ["[\"a\", \"a\"] : List<Str>"]
+    );
+    // A variable named like a type is a value, not the type.
+    assert_eq!(
+        eval(&[
+            "record Point { x: Int, y: Int }",
+            "fn Point.origin() -> Point { Point { x: 0, y: 0 } }",
+            "fn Point.sum(self) -> Int { self.x + self.y }",
+            "let Point = 3",
+        ]),
+        ["Point : Int"]
+    );
 }
