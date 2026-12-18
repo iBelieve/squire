@@ -23,6 +23,7 @@ spin = { version = "0.12", default-features = false, features = ["spin_mutex", "
 squire-engine.workspace = true
 squire-runtime.workspace = true
 squire-sched.workspace = true
+squire-virtio.workspace = true
 wasmtime = { workspace = true, features = ["runtime", "pulley", "component-model-async"] }
 
 [lints.rust]

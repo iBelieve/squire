@@ -34,7 +34,9 @@ components=(
     spinner=apps/spinner.wasm
     beat=apps/beat.wasm
     pl011=drivers/pl011.wasm
+    virtio-rng=drivers/virtio-rng.wasm
     shell=system/shell.wasm
+    rogue-driver=system/tests/rogue-driver.wasm
 )
 
 wasm_crates=(-p squire-compiler)

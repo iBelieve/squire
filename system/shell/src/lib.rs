@@ -12,22 +12,35 @@
 //! carries on, and its next calls reach the driver the kernel restarted.
 //! If the port keeps failing, the shell gives up.
 //!
+//! It also imports entropy (`squire:shell/shell` in `wit/shell.wit`),
+//! which the graph links to the virtio-rng driver component, for its
+//! `random` command (the virtio foundation milestone).
+//!
 //! It only knows a few commands for now; starting and stopping components
 //! is milestone 8.
 
 mod editor;
 
 wit_bindgen::generate!({
-    path: ["../../wit/console.wit", "../../wit/hw.wit", "../../wit/serial.wit"],
-    world: "squire:serial/terminal-app",
+    path: [
+        "../../wit/console.wit",
+        "../../wit/hw.wit",
+        "../../wit/virtio.wit",
+        "../../wit/serial.wit",
+        "../../wit/random.wit",
+        "../../wit/shell.wit",
+    ],
+    world: "squire:shell/shell",
     generate_all,
-    // `run` is async in WIT; the shell waits only through the port, whose
-    // functions are not async, so `run` is a plain function.
+    // `run` is async in WIT; the shell waits only through the port and
+    // the entropy driver, whose functions are not async, so `run` is a
+    // plain function.
     sync: ["export:run"],
 });
 
 use editor::{Edit, Editor};
 use squire::console::console::print;
+use squire::random::entropy;
 use squire::serial::port;
 
 /// The prompt.
@@ -69,7 +82,7 @@ impl Guest for Shell {
                     Edit::Cancel => write(&format!("^C\r\n{PROMPT}")),
                     Edit::Enter(line) => {
                         write("\r\n");
-                        for out in command(&line) {
+                        for out in command(&line, &mut entropy::read) {
                             write(&out);
                             write("\r\n");
                         }
@@ -91,8 +104,12 @@ fn write(text: &str) {
     }
 }
 
-/// Run the command `line`, for the lines it prints.
-fn command(line: &str) -> Vec<String> {
+/// The most bytes `random` prints.
+const MAX_RANDOM: u32 = 256;
+
+/// Run the command `line`, for the lines it prints. `entropy` reads that
+/// many bytes of entropy.
+fn command(line: &str, entropy: &mut dyn FnMut(u32) -> Result<Vec<u8>, String>) -> Vec<String> {
     let mut words = line.split_whitespace();
     match words.next() {
         None => Vec::new(),
@@ -100,11 +117,26 @@ fn command(line: &str) -> Vec<String> {
             "commands:",
             "  help         this list",
             "  echo TEXT    print TEXT",
+            "  random [N]   N random bytes from the entropy device (16; at most 256)",
             "Ctrl-\\ makes the serial driver trap, to see it restarted.",
         ]
         .map(String::from)
         .to_vec(),
         Some("echo") => vec![words.collect::<Vec<_>>().join(" ")],
+        Some("random") => {
+            let len = match words.next().map(str::parse) {
+                None => 16,
+                Some(Ok(n @ 1..=MAX_RANDOM)) => n,
+                Some(_) => return vec![format!("random takes a count of 1 to {MAX_RANDOM}")],
+            };
+            match entropy(len) {
+                Ok(bytes) => bytes
+                    .chunks(32)
+                    .map(|line| line.iter().map(|b| format!("{b:02x}")).collect())
+                    .collect(),
+                Err(e) => vec![format!("no entropy: {e}")],
+            }
+        }
         Some(other) => vec![format!("unknown command: {other} (try help)")],
     }
 }
@@ -113,12 +145,36 @@ fn command(line: &str) -> Vec<String> {
 mod tests {
     use super::command;
 
+    /// Bytes counting up, as many as asked for.
+    fn counting(len: u32) -> Result<Vec<u8>, String> {
+        Ok((0..len).map(|i| i as u8).collect())
+    }
+
+    fn run(line: &str) -> Vec<String> {
+        command(line, &mut counting)
+    }
+
     #[test]
     fn commands_print_lines() {
-        assert_eq!(command("  echo  hello   squire "), ["hello squire"]);
-        assert_eq!(command("echo"), [""]);
-        assert!(command("help")[0].starts_with("commands"));
-        assert!(command("").is_empty());
-        assert_eq!(command("ls -l"), ["unknown command: ls (try help)"]);
+        assert_eq!(run("  echo  hello   squire "), ["hello squire"]);
+        assert_eq!(run("echo"), [""]);
+        assert!(run("help")[0].starts_with("commands"));
+        assert!(run("").is_empty());
+        assert_eq!(run("ls -l"), ["unknown command: ls (try help)"]);
+    }
+
+    #[test]
+    fn random_prints_hex_32_bytes_a_line() {
+        assert_eq!(run("random 3"), ["000102"]);
+        let lines = run("random 40");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), 64);
+        assert_eq!(lines[1], "2021222324252627");
+        assert_eq!(run("random")[0].len(), 32);
+        for bad in ["random 0", "random 257", "random x"] {
+            assert_eq!(run(bad), ["random takes a count of 1 to 256"]);
+        }
+        let failing = |_| Err("rng trapped".to_string());
+        assert_eq!(command("random", &mut { failing }), ["no entropy: rng trapped"]);
     }
 }

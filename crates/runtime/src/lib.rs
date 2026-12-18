@@ -27,7 +27,8 @@
 //!
 //! Init can also link a driver to a device (milestone 8): the device's
 //! registers and interrupt line, through `squire:hw/device` (see
-//! [`devices`]). And it says what happens when an instance traps: the
+//! [`devices`]), or a virtio device, whose queues and DMA memory the kernel
+//! owns, through `squire:virtio/device` (see [`virtio`]). And it says what happens when an instance traps: the
 //! instance is gone, the call that trapped fails (its caller gets an error
 //! where the function has one), and the instance stays stopped or a fresh
 //! one takes its place, up to [`MAX_RESTARTS`] times a minute.
@@ -46,6 +47,8 @@ extern crate alloc;
 pub mod cache;
 pub mod devices;
 mod init;
+mod table;
+pub mod virtio;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -86,18 +89,22 @@ mod capabilities {
             "../../wit/console.wit",
             "../../wit/clock.wit",
             "../../wit/hw.wit",
+            "../../wit/virtio.wit",
             "../../wit/init.wit",
         ],
         world: "squire:init/capabilities",
         imports: {
             "squire:clock/timer.wait-for": trappable,
             "squire:hw/irq.[method]line.wait": async | trappable,
+            "squire:virtio/virtqueue.[method]queue.wait": async | trappable,
             default: trappable,
         },
         with: {
             "squire:console/console": crate::console::squire::console::console,
             "squire:hw/mmio.registers": crate::devices::Registers,
             "squire:hw/irq.line": crate::devices::Line,
+            "squire:virtio/dma.buffer": squire_virtio::Buffer,
+            "squire:virtio/virtqueue.queue": crate::virtio::QueueHandle,
         },
     });
 }
@@ -176,6 +183,14 @@ const DEVICE: &str = "squire:hw/device@0.1.0";
 /// [`DEVICE`]: a driver imports them too, and the device's link covers
 /// them.
 const DEVICE_TYPES: [&str; 2] = ["squire:hw/mmio@0.1.0", "squire:hw/irq@0.1.0"];
+
+/// The virtio device interface, which the kernel provides with a virtio
+/// device.
+const VIRTIO_DEVICE: &str = "squire:virtio/device@0.1.0";
+
+/// The interfaces of a virtio device's resources, which the kernel
+/// provides with [`VIRTIO_DEVICE`], as [`DEVICE_TYPES`] for [`DEVICE`].
+const VIRTIO_TYPES: [&str; 2] = ["squire:virtio/dma@0.1.0", "squire:virtio/virtqueue@0.1.0"];
 
 /// The most times an instance restarts within [`RESTART_WINDOW_NS`]. After
 /// that it stays stopped: a component that traps whenever it starts would
@@ -385,7 +400,15 @@ struct Guest {
     name: String,
     limits: Limits,
     links: Links<Guest>,
+    /// Declared before `buffers`, so a virtio device is reset before any
+    /// of its memory goes back (the buffers in the table are not in
+    /// flight, but this keeps the rule simple).
     device: Option<devices::Claim>,
+    /// A virtio driver's DMA buffers, by handle.
+    buffers: table::Table<squire_virtio::Buffer>,
+    /// The memory they take, in flight or not (see
+    /// [`virtio::DMA_BUDGET`]).
+    dma_used: usize,
     platform: &'static dyn Platform,
     scheduler: Handle,
     /// Its `wait-for` calls in progress (see [`MAX_TIMERS`]).
@@ -403,6 +426,8 @@ impl Guest {
             limits: Limits::new(budget),
             links: Links::new(scheduler.clone(), Default::default()),
             device: None,
+            buffers: table::Table::new(virtio::MAX_BUFFERS),
+            dma_used: 0,
             platform,
             scheduler: scheduler.clone(),
             timers: Arc::default(),
@@ -464,22 +489,35 @@ fn link_to_kernel(linker: &mut Linker<Guest>, interface: &str) -> Result<()> {
         CONSOLE => console::squire::console::console::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         CLOCK => capabilities::squire::clock::clock::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         TIMER => capabilities::squire::clock::timer::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
-        DEVICE => bail!("the kernel provides {interface} only with a device"),
-        _ if DEVICE_TYPES.contains(&interface) => bail!("the kernel provides {interface} with a device"),
+        DEVICE | VIRTIO_DEVICE => bail!("the kernel provides {interface} only with a device"),
+        _ if DEVICE_TYPES.contains(&interface) || VIRTIO_TYPES.contains(&interface) => {
+            bail!("the kernel provides {interface} with a device")
+        }
         _ => bail!("the kernel does not provide {interface}"),
     }
 }
 
-/// Link `interface`, which must be `squire:hw/device`, to the kernel's
-/// implementation of it in `linker`, for the device the guest holds.
-fn link_to_device(linker: &mut Linker<Guest>, interface: &str) -> Result<()> {
-    use capabilities::squire::hw::{device, irq, mmio};
-    if interface != DEVICE {
-        bail!("a device provides {DEVICE}, not {interface}");
+/// Link `interface`, which must be the one `device` provides
+/// (`squire:hw/device` or `squire:virtio/device`), to the kernel's
+/// implementation of it in `linker`, with the interfaces of its resources.
+fn link_to_device(linker: &mut Linker<Guest>, device: &devices::Device, interface: &str) -> Result<()> {
+    use capabilities::squire::{hw, virtio};
+    let provided = device.interface();
+    if interface != provided {
+        bail!("{} provides {provided}, not {interface}", device.name);
     }
-    mmio::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
-    irq::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
-    device::add_to_linker::<_, HasSelf<_>>(linker, |g| g)
+    match device.kind {
+        devices::Kind::Registers { .. } => {
+            hw::mmio::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
+            hw::irq::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
+            hw::device::add_to_linker::<_, HasSelf<_>>(linker, |g| g)
+        }
+        devices::Kind::Virtio { .. } => {
+            virtio::dma::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
+            virtio::virtqueue::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
+            virtio::device::add_to_linker::<_, HasSelf<_>>(linker, |g| g)
+        }
+    }
 }
 
 /// Have a store's guests yield to the scheduler whenever the timer advances

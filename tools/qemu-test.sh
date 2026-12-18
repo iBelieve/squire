@@ -10,16 +10,21 @@
 # ways; two spinners loop forever in tasks of their own, never waiting, and
 # beat waits on the timer twice at once inside one component, while init
 # waits for it. Then system/tests/no-console.graph, the same hello without
-# its console link: init cannot start it, so it cannot log. Last,
+# its console link: init cannot start it, so it cannot log. Then
 # system/tests/cache.graph composes ping with pong again, which the kernel
 # finds in its compile cache rather than compiling it twice (milestone 7).
+# Last, system/tests/virtio.graph runs a virtio driver that misbehaves on
+# purpose, on a second entropy device: the kernel refuses everything it
+# tries, and resets the device before freeing a buffer the device had (the
+# virtio foundation).
 #
 # With init done, the kernel counts seconds while the spinners keep running:
 # both must keep making progress, which only the timer preempting them
 # allows (milestone 6). Meanwhile the test types into the serial console:
-# commands for the shell, then Ctrl-\, which makes the driver trap. The
-# kernel restarts the driver, the shell carries on, and the next command
-# works (milestone 8). The kernel powers off by itself after a few seconds
+# commands for the shell, one of which reads entropy through the virtio-rng
+# driver, then Ctrl-\, which makes the serial driver trap. The kernel
+# restarts the driver, the shell carries on, and the next command works
+# (milestone 8). The kernel powers off by itself after a few seconds
 # (`test-exit-after`), and on panic.
 #
 #   tools/qemu-test.sh [--debug]
@@ -36,7 +41,7 @@ if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
 seconds="${SQUIRE_TEST_SECONDS:-5}"
-# Compiling nine components on the device takes about 20 seconds with the
+# Compiling eleven components on the device takes about 30 seconds with the
 # native compiler (it was 3 to 4 minutes on Pulley), and CI runners can be
 # 2.5 times slower than that.
 timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
@@ -62,7 +67,7 @@ target_dir=$(cd "$root/kernel" && cargo metadata --format-version 1 --no-deps |
 [[ -n "$target_dir" ]] || fail "could not find cargo's target directory"
 kernel="$target_dir/aarch64-unknown-none/$profile/squire-kernel"
 [[ -f "$kernel" ]] || fail "no kernel at $kernel after building"
-test_graphs=(system/tests/no-console.graph system/tests/cache.graph)
+test_graphs=(system/tests/no-console.graph system/tests/cache.graph system/tests/virtio.graph)
 # The driver and the shell first: compiling them is quicker before the
 # demos' spinners share the CPU.
 graphs="system/boot.graph system/demos.graph ${test_graphs[*]}"
@@ -115,15 +120,26 @@ wait_for_line() {
     done
 }
 
+# Wait until the serial log has a line matching the extended regular
+# expression $1, or give up after the time QEMU has left.
+wait_for_match() {
+    until tr -d '\r' <"$log" | grep -qE -- "$1"; do
+        [[ -e "$typing/qemu-done" ]] && return 1
+        sleep 0.1
+    done
+}
+
 # Type at the serial console: the shell's commands, and Ctrl-\ to crash
 # the driver. Each step waits for the one before to show. Writes
 # $typing/done when it is through.
 typist() {
-    wait_for_line "wasm: init failed: 2 steps failed" || return 0
+    wait_for_line "wasm: init failed: 7 steps failed" || return 0
     printf 'help\r'
     wait_for_line "  echo TEXT    print TEXT" || return 0
     printf 'ech\x7fho hello,  squire\r'
     wait_for_line "hello, squire" || return 0
+    printf 'random 40\r'
+    wait_for_match "^[0-9a-f]{16}\$" || return 0
     printf 'oops\x15unknown\r'
     wait_for_line "unknown command: unknown (try help)" || return 0
     printf '\x1c'
@@ -147,7 +163,7 @@ status=0
 # The serial console is QEMU's stdin and stdout (-nographic): keys from the
 # typist, output to the log.
 SQUIRE_CMDLINE="test-exit-after=$seconds -- $graphs" SQUIRE_IMAGE="$boot_image" \
-    run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" <&3 >"$log" 2>"$qemu_stderr" || status=$?
+    run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" -device virtio-rng-device <&3 >"$log" 2>"$qemu_stderr" || status=$?
 touch "$typing/qemu-done"
 wait "$typist_pid" || true
 exec 3>&-
@@ -230,13 +246,40 @@ expected=(
     "[init] following system/tests/cache.graph"
     "wasm: composing ping+pong on the device (fused links)"
     "wasm: ping+pong ("
-    "wasm: init failed: 2 steps failed"
-    "wasm: compiled 9 components, found 1 in the compile cache"
+    # A virtio driver that misbehaves on purpose, on the second entropy
+    # device: every attempt is refused, and the device is reset before a
+    # buffer it had is freed.
+    "[init] following system/tests/virtio.graph"
+    "wasm: compiled rogue-driver ("
+    "[init] started rogue (restarts if it traps): console <- kernel, device <- kernel virtio-rng-2"
+    "[rogue] asking for indirect descriptors: feature bit 28 is the kernel's, not the driver's (0 to 23)"
+    "[rogue] asking for virtio 1.0: feature bit 32 is the kernel's, not the driver's (0 to 23)"
+    "[rogue] asking for device feature 0: the device does not offer feature bit 0"
+    "[rogue] read 64 bytes of entropy through the queue"
+    "[rogue] allocated 16 buffers of 64 KiB, then: a driver's buffers come to at most 1024 KiB"
+    "[rogue] asking the device to write 4096 bytes into a 16-byte buffer"
+    "wasm: reset virtio-rng-2 as its driver went (requests in flight: 0)"
+    "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)"
+    "wasm: restarted rogue (1 of at most 5 restarts a minute)"
+    "[rogue] reading a buffer the device has, through its old handle"
+    "wasm: reset virtio-rng-2 as its driver went (requests in flight: 1)"
+    "wasm: rogue trapped: unknown handle index"
+    "wasm: restarted rogue (2 of at most 5 restarts a minute)"
+    "[rogue] trapping while the device has a buffer"
+    "wasm: reset virtio-rng-2 as its driver went (requests in flight: 1)"
+    "wasm: restarted rogue (3 of at most 5 restarts a minute)"
+    "[rogue] read 64 bytes of entropy through the queue"
+    "[init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already"
+    "[init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0"
+    "wasm: init failed: 7 steps failed"
+    "wasm: compiled 11 components, found 1 in the compile cache"
     # help
     "commands:"
     "  echo TEXT    print TEXT"
     # echo, typed with a typo and a backspace
     "hello, squire"
+    # random: 40 bytes from the entropy driver, through its virtqueue
+    "[rng] virtio-rng driver ready (a queue of 4)"
     # a line erased with Ctrl-U, then an unknown command
     "unknown command: unknown (try help)"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
@@ -280,7 +323,10 @@ grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{
 # The milestone 6 check: with init done, both spinners kept counting, each
 # printing a line about once a second, though neither ever waits. Their
 # counts only go up.
-after_init=$(sed -n '/^wasm: init failed: 2 steps failed$/,$p' <<<"$serial")
+after_init=$(sed -n '/^wasm: init failed: 7 steps failed$/,$p' <<<"$serial")
+# The shell printed 40 random bytes, 32 to a line.
+grep -A1 -xE "[0-9a-f]{64}" <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
+    fail "expected 40 random bytes from the shell's random command"
 # The driver started (and once more after its restart), and the shell
 # greeted.
 has_line "[serial] PL011 driver ready" 2 || fail "expected the driver to start twice"
@@ -292,6 +338,12 @@ for shell_line in "hello, squire" "still here" "unknown command: unknown (try he
 done
 # The driver trapped once and was restarted once.
 [[ $(grep -c "^wasm: restarted serial " <<<"$serial") -eq 1 ]] || fail "expected one restart of the driver"
+# The rogue driver's buffer was in flight when it trapped on purpose (the
+# kernel counts what the driver has not taken back), and the kernel reset
+# the device before the trap was even reported.
+grep -B1 -F "wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed" <<<"$serial" |
+    grep -qxF "wasm: reset virtio-rng-2 as its driver went (requests in flight: 1)" ||
+    fail "expected the rogue driver's buffer in flight when it trapped"
 for spinner in spinner-1 spinner-2; do
     rounds=$(sed -n "s/^\[$spinner\] [0-9]* s: \([0-9]*\) rounds\$/\1/p" <<<"$after_init")
     lines=$(grep -c . <<<"$rounds" || true)
@@ -306,9 +358,17 @@ grep -qE "^tick ${seconds}s \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)
 failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" || true)
 expected_failures="[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0
 [init] line 7: the instance hello did not start
-wasm: init failed: 2 steps failed
+wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
+[init] line 15: rogue failed: trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
+wasm: rogue trapped: unknown handle index 2
+[init] line 16: rogue failed: trapped: unknown handle index 2
+wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
+[init] line 17: rogue failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
+[init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
+[init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
+wasm: init failed: 7 steps failed
 wasm: serial trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
 
-echo "PASS: kernel booted; the native compiler compiled each component once (ping+pong the second time came from the compile cache); init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"
+echo "PASS: kernel booted; the native compiler compiled each component once (ping+pong the second time came from the compile cache); init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"

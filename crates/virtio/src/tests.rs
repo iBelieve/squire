@@ -1,0 +1,572 @@
+//! Tests against a simulated virtio-mmio entropy device, which reads the
+//! rings the way a device does: through the addresses in them, and only
+//! into memory the allocator handed out and has not taken back.
+
+extern crate std;
+
+use crate::transport::{self, Mmio};
+use crate::{
+    Buffer, BufferError, Dma, PAGE_SIZE, Part, Region, Session, StartError, SubmitError, device_type,
+};
+use std::alloc::Layout;
+use std::ptr::NonNull;
+use std::sync::Mutex;
+use std::vec;
+use std::vec::Vec;
+
+/// What happened, in order: to check that a device is reset before the
+/// memory it had goes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Alloc(u64),
+    Free(u64),
+    Reset,
+}
+
+/// DMA memory from the heap. The "physical" address is the address.
+struct TestDma {
+    live: Mutex<Vec<(u64, NonNull<u8>, usize)>>,
+    events: &'static Mutex<Vec<Event>>,
+}
+
+// SAFETY: the pointers are only used under the mutex or by their owner.
+unsafe impl Sync for TestDma {}
+
+impl TestDma {
+    const fn new(events: &'static Mutex<Vec<Event>>) -> Self {
+        TestDma {
+            live: Mutex::new(Vec::new()),
+            events,
+        }
+    }
+
+    /// A pointer to `len` bytes at device address `phys`, which must lie
+    /// in memory that is allocated: what a device may touch.
+    fn resolve(&self, phys: u64, len: usize) -> NonNull<u8> {
+        let live = self.live.lock().unwrap();
+        for &(start, ptr, bytes) in live.iter() {
+            if phys >= start && phys + len as u64 <= start + bytes as u64 {
+                // SAFETY: inside that allocation.
+                return unsafe { ptr.add((phys - start) as usize) };
+            }
+        }
+        panic!("the device touched {len} bytes at {phys:#x}, which is not DMA memory");
+    }
+
+    fn live(&self) -> usize {
+        self.live.lock().unwrap().len()
+    }
+}
+
+fn layout(pages: usize) -> Layout {
+    Layout::from_size_align(pages * PAGE_SIZE, PAGE_SIZE).unwrap()
+}
+
+// SAFETY: zeroed, aligned, exclusively owned heap memory, which "devices"
+// here reach at the same address.
+unsafe impl Dma for TestDma {
+    fn alloc(&self, pages: usize) -> Option<Region> {
+        // SAFETY: a non-zero size.
+        let ptr = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout(pages)) })?;
+        let phys = ptr.addr().get() as u64;
+        self.live.lock().unwrap().push((phys, ptr, pages * PAGE_SIZE));
+        self.events.lock().unwrap().push(Event::Alloc(phys));
+        Some(Region {
+            phys,
+            virt: ptr,
+            pages,
+        })
+    }
+
+    unsafe fn free(&self, region: Region) {
+        let mut live = self.live.lock().unwrap();
+        let i = live
+            .iter()
+            .position(|&(phys, _, _)| phys == region.phys)
+            .expect("freed twice");
+        live.remove(i);
+        self.events.lock().unwrap().push(Event::Free(region.phys));
+        // SAFETY: allocated above with this layout.
+        unsafe { std::alloc::dealloc(region.virt.as_ptr(), layout(region.pages)) };
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct QueueState {
+    num: u32,
+    desc: u64,
+    driver: u64,
+    device: u64,
+    ready: bool,
+    /// The next available ring index to take.
+    next_avail: u16,
+    used_idx: u16,
+}
+
+struct State {
+    status: u32,
+    device_features_sel: u32,
+    driver_features: [u32; 2],
+    driver_features_sel: u32,
+    queue_sel: u32,
+    queues: [QueueState; 2],
+    interrupt: u32,
+    /// Whether it serves requests when notified (or leaves them pending).
+    serve: bool,
+    /// What it fills the next byte it writes with.
+    next_byte: u8,
+}
+
+/// A virtio-mmio entropy device: fills each device-writable buffer it is
+/// given with bytes counting up.
+struct FakeRng {
+    state: Mutex<State>,
+    dma: &'static TestDma,
+    offered: u64,
+    /// Accepts FEATURES_OK.
+    accept: bool,
+}
+
+impl FakeRng {
+    const fn new(dma: &'static TestDma, offered: u64) -> Self {
+        FakeRng {
+            state: Mutex::new(State {
+                status: 0,
+                device_features_sel: 0,
+                driver_features: [0; 2],
+                driver_features_sel: 0,
+                queue_sel: 0,
+                queues: [QueueState {
+                    num: 0,
+                    desc: 0,
+                    driver: 0,
+                    device: 0,
+                    ready: false,
+                    next_avail: 0,
+                    used_idx: 0,
+                }; 2],
+                interrupt: 0,
+                serve: true,
+                next_byte: 0,
+            }),
+            dma,
+            offered,
+            accept: true,
+        }
+    }
+
+    fn set_serving(&self, serve: bool) {
+        self.state.lock().unwrap().serve = serve;
+    }
+
+    fn driver_features(&self) -> u64 {
+        let s = self.state.lock().unwrap();
+        u64::from(s.driver_features[1]) << 32 | u64::from(s.driver_features[0])
+    }
+
+    fn read<T: Copy>(&self, phys: u64) -> T {
+        // SAFETY: `resolve` checked it is allocated memory.
+        unsafe { self.dma.resolve(phys, size_of::<T>()).cast::<T>().read_volatile() }
+    }
+
+    fn write<T: Copy>(&self, phys: u64, value: T) {
+        // SAFETY: as in `read`.
+        unsafe {
+            self.dma
+                .resolve(phys, size_of::<T>())
+                .cast::<T>()
+                .write_volatile(value)
+        }
+    }
+
+    /// Serve what is in queue `index`'s available ring.
+    fn serve(&self, s: &mut State, index: usize) {
+        let q = s.queues[index];
+        assert!(q.ready, "notified queue {index}, which is not ready");
+        let num = q.num as u16;
+        let avail_idx: u16 = self.read(q.driver + 2);
+        let mut next_avail = q.next_avail;
+        let mut used_idx = q.used_idx;
+        while next_avail != avail_idx {
+            let head: u16 = self.read(q.driver + 4 + 2 * u64::from(next_avail % num));
+            let mut written = 0u32;
+            let mut desc = head;
+            loop {
+                let at = q.desc + 16 * u64::from(desc);
+                let addr: u64 = self.read(at);
+                let len: u32 = self.read(at + 8);
+                let flags: u16 = self.read(at + 12);
+                let next: u16 = self.read(at + 14);
+                assert_eq!(flags & 4, 0, "indirect descriptors are never used");
+                // Checks the whole buffer is DMA memory, too.
+                let bytes = self.dma.resolve(addr, len as usize);
+                if flags & 2 != 0 {
+                    for i in 0..len as usize {
+                        // SAFETY: resolved above.
+                        unsafe { bytes.add(i).write(s.next_byte) };
+                        s.next_byte = s.next_byte.wrapping_add(1);
+                    }
+                    written += len;
+                }
+                if flags & 1 == 0 {
+                    break;
+                }
+                desc = next;
+            }
+            let slot = q.device + 4 + 8 * u64::from(used_idx % num);
+            self.write(slot, u32::from(head));
+            self.write(slot + 4, written);
+            used_idx = used_idx.wrapping_add(1);
+            self.write(q.device + 2, used_idx);
+            next_avail = next_avail.wrapping_add(1);
+        }
+        s.queues[index].next_avail = next_avail;
+        s.queues[index].used_idx = used_idx;
+        s.interrupt |= 1;
+    }
+}
+
+impl Mmio for FakeRng {
+    fn read32(&self, offset: usize) -> u32 {
+        let s = self.state.lock().unwrap();
+        let q = s.queues.get(s.queue_sel as usize).copied().unwrap_or_default();
+        match offset {
+            transport::MAGIC_VALUE => transport::MAGIC,
+            transport::VERSION => 2,
+            transport::DEVICE_ID => device_type::ENTROPY,
+            transport::DEVICE_FEATURES => (self.offered >> (32 * s.device_features_sel)) as u32,
+            transport::QUEUE_NUM_MAX => {
+                if (s.queue_sel as usize) < s.queues.len() {
+                    8
+                } else {
+                    0
+                }
+            }
+            transport::QUEUE_READY => u32::from(q.ready),
+            transport::INTERRUPT_STATUS => s.interrupt,
+            transport::STATUS => s.status,
+            _ if offset >= transport::CONFIG => 0x1234_5678,
+            _ => panic!("read of register {offset:#x}"),
+        }
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        let mut s = self.state.lock().unwrap();
+        let sel = s.queue_sel as usize;
+        match offset {
+            transport::DEVICE_FEATURES_SEL => s.device_features_sel = value,
+            transport::DRIVER_FEATURES_SEL => s.driver_features_sel = value,
+            transport::DRIVER_FEATURES => {
+                let i = s.driver_features_sel as usize;
+                s.driver_features[i] = value;
+            }
+            transport::QUEUE_SEL => s.queue_sel = value,
+            transport::QUEUE_NUM => s.queues[sel].num = value,
+            transport::QUEUE_DESC_LOW => {
+                s.queues[sel].desc = s.queues[sel].desc & !0xffff_ffff | u64::from(value)
+            }
+            transport::QUEUE_DESC_HIGH => {
+                s.queues[sel].desc = s.queues[sel].desc & 0xffff_ffff | u64::from(value) << 32
+            }
+            transport::QUEUE_DRIVER_LOW => {
+                s.queues[sel].driver = s.queues[sel].driver & !0xffff_ffff | u64::from(value)
+            }
+            transport::QUEUE_DRIVER_HIGH => {
+                s.queues[sel].driver = s.queues[sel].driver & 0xffff_ffff | u64::from(value) << 32
+            }
+            transport::QUEUE_DEVICE_LOW => {
+                s.queues[sel].device = s.queues[sel].device & !0xffff_ffff | u64::from(value)
+            }
+            transport::QUEUE_DEVICE_HIGH => {
+                s.queues[sel].device = s.queues[sel].device & 0xffff_ffff | u64::from(value) << 32
+            }
+            transport::QUEUE_READY => s.queues[sel].ready = value == 1,
+            transport::QUEUE_NOTIFY => {
+                if s.serve {
+                    self.serve(&mut s, value as usize);
+                }
+            }
+            transport::INTERRUPT_ACK => s.interrupt &= !value,
+            transport::STATUS => {
+                if value == 0 {
+                    s.queues = Default::default();
+                    s.interrupt = 0;
+                    s.status = 0;
+                    self.dma.events.lock().unwrap().push(Event::Reset);
+                } else if value & transport::FEATURES_OK != 0 && !self.accept {
+                    s.status = value & !transport::FEATURES_OK;
+                } else {
+                    s.status = value;
+                }
+            }
+            _ => panic!("write of register {offset:#x}"),
+        }
+    }
+
+    fn read16(&self, offset: usize) -> u16 {
+        self.read32(offset) as u16
+    }
+
+    fn read8(&self, offset: usize) -> u8 {
+        self.read32(offset) as u8
+    }
+}
+
+/// A test's own allocator and device, which live for the test binary.
+macro_rules! rig {
+    ($offered:expr) => {{
+        static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+        static DMA: TestDma = TestDma::new(&EVENTS);
+        static DEVICE: FakeRng = FakeRng::new(&DMA, $offered);
+        (&DMA, &DEVICE, &EVENTS)
+    }};
+}
+
+fn writable(dma: &'static TestDma, size: u32) -> Part {
+    Part {
+        buffer: Buffer::new(dma, size).unwrap(),
+        len: size,
+        device_writes: true,
+    }
+}
+
+#[test]
+fn a_driver_reads_entropy_through_a_queue() {
+    let (dma, device, _) = rig!(transport::VERSION_1);
+    assert_eq!(transport::probe(device), Ok(device_type::ENTROPY));
+    let mut session = Session::start(device, dma, 0, &[8]).unwrap();
+    assert_eq!(device.driver_features(), transport::VERSION_1);
+    assert_eq!(session.queues(), 1);
+    let status = device.read32(transport::STATUS);
+    assert_eq!(
+        status,
+        transport::ACKNOWLEDGE | transport::DRIVER | transport::FEATURES_OK | transport::DRIVER_OK
+    );
+
+    let token = session.submit(0, vec![writable(dma, 16)]).unwrap();
+    assert_eq!(session.acknowledge_interrupt(), 1);
+    assert_eq!(session.acknowledge_interrupt(), 0);
+    let used = session.pop_used(0).unwrap().unwrap();
+    assert_eq!(used.token, token);
+    assert_eq!(used.written, 16);
+    let mut bytes = [0u8; 16];
+    used.buffers[0].read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, core::array::from_fn(|i| i as u8));
+    assert!(session.pop_used(0).unwrap().is_none());
+    assert_eq!(session.queue(0).unwrap().room(), 8);
+}
+
+#[test]
+fn chains_and_wraparound() {
+    let (dma, device, _) = rig!(transport::VERSION_1);
+    let mut session = Session::start(device, dma, 0, &[4]).unwrap();
+    // Many more chains than the ring has slots, so indexes wrap; each
+    // chain a device-readable part, then two it writes.
+    for round in 0..40u32 {
+        let mut header = Buffer::new(dma, 8).unwrap();
+        header.write(0, &round.to_le_bytes()).unwrap();
+        let chain = vec![
+            Part {
+                buffer: header,
+                len: 4,
+                device_writes: false,
+            },
+            writable(dma, 3),
+            Part {
+                buffer: Buffer::new(dma, 100).unwrap(),
+                len: 2,
+                device_writes: true,
+            },
+        ];
+        session.submit(0, chain).unwrap();
+        assert_eq!(session.queue(0).unwrap().room(), 1);
+        let used = session.pop_used(0).unwrap().unwrap();
+        assert_eq!(used.written, 5);
+        assert_eq!(used.buffers.len(), 3);
+        let mut header = [0u8; 4];
+        used.buffers[0].read(0, &mut header).unwrap();
+        assert_eq!(u32::from_le_bytes(header), round, "read-only part untouched");
+        assert_eq!(session.queue(0).unwrap().room(), 4);
+    }
+    // The fake device counted 5 bytes per chain.
+    let mut session_bytes = [0u8; 2];
+    session.submit(0, vec![writable(dma, 2)]).unwrap();
+    let used = session.pop_used(0).unwrap().unwrap();
+    used.buffers[0].read(0, &mut session_bytes).unwrap();
+    assert_eq!(session_bytes, [200, 201]);
+}
+
+#[test]
+fn bad_chains_are_refused_whole() {
+    let (dma, device, _) = rig!(transport::VERSION_1);
+    let mut session = Session::start(device, dma, 0, &[2]).unwrap();
+    let too_long = Part {
+        buffer: Buffer::new(dma, 16).unwrap(),
+        len: 17,
+        device_writes: true,
+    };
+    let (error, back) = session.submit(0, vec![too_long]).unwrap_err();
+    assert_eq!(
+        error,
+        SubmitError::BadLength {
+            part: 0,
+            len: 17,
+            size: 16
+        }
+    );
+    assert_eq!(back.len(), 1);
+    let empty = Part {
+        buffer: Buffer::new(dma, 16).unwrap(),
+        len: 0,
+        device_writes: true,
+    };
+    assert!(matches!(
+        session.submit(0, vec![empty]),
+        Err((SubmitError::BadLength { .. }, _))
+    ));
+    assert!(matches!(
+        session.submit(0, Vec::new()),
+        Err((SubmitError::Empty, _))
+    ));
+    let read_after_write = vec![
+        writable(dma, 4),
+        Part {
+            buffer: Buffer::new(dma, 4).unwrap(),
+            len: 4,
+            device_writes: false,
+        },
+    ];
+    assert_eq!(
+        session.submit(0, read_after_write).unwrap_err().0,
+        SubmitError::ReadAfterWrite { part: 1 }
+    );
+    let three = vec![writable(dma, 1), writable(dma, 1), writable(dma, 1)];
+    assert_eq!(
+        session.submit(0, three).unwrap_err().0,
+        SubmitError::NoRoom { parts: 3, room: 2 }
+    );
+    // Nothing reached the device.
+    assert_eq!(session.queue(0).unwrap().in_flight(), 0);
+    assert!(session.pop_used(0).unwrap().is_none());
+}
+
+#[test]
+fn the_device_is_reset_before_buffers_in_flight_are_freed() {
+    let (dma, device, events) = rig!(transport::VERSION_1);
+    let mut session = Session::start(device, dma, 0, &[8, 2]).unwrap();
+    device.set_serving(false);
+    session.submit(0, vec![writable(dma, 64)]).unwrap();
+    session.submit(1, vec![writable(dma, 5000)]).unwrap();
+    assert_eq!(session.queue(0).unwrap().in_flight(), 1);
+    let before = events.lock().unwrap().len();
+    // Two rings and two buffers in flight.
+    assert_eq!(dma.live(), 4);
+    drop(session);
+    let after: Vec<Event> = events.lock().unwrap()[before..].to_vec();
+    assert_eq!(after[0], Event::Reset, "reset first: {after:?}");
+    assert_eq!(after.iter().filter(|e| matches!(e, Event::Free(_))).count(), 4);
+    assert_eq!(dma.live(), 0);
+    assert_eq!(device.read32(transport::STATUS), 0);
+}
+
+#[test]
+fn feature_bits_are_checked() {
+    let (dma, device, _) = rig!(transport::VERSION_1 | 1 << 3 | 1 << 28);
+    // Bit 28 (indirect descriptors) is the kernel's to choose, and it
+    // does not.
+    assert_eq!(
+        Session::start(device, dma, 1 << 28, &[8]).err(),
+        Some(StartError::NotDriverFeature(28))
+    );
+    assert_eq!(
+        Session::start(device, dma, 1 << 5, &[8]).err(),
+        Some(StartError::NotOffered(5))
+    );
+    assert_eq!(
+        device.read32(transport::STATUS),
+        0,
+        "left reset after a failed start"
+    );
+    let _session = Session::start(device, dma, 1 << 3, &[8]).unwrap();
+    assert_eq!(device.driver_features(), transport::VERSION_1 | 1 << 3);
+}
+
+#[test]
+fn a_device_without_virtio_1_is_refused() {
+    let (dma, device, _) = rig!(0);
+    assert_eq!(
+        Session::start(device, dma, 0, &[8]).err(),
+        Some(StartError::NotVersion1)
+    );
+}
+
+#[test]
+fn queue_sizes_are_checked() {
+    let (dma, device, _) = rig!(transport::VERSION_1);
+    let bad = |sizes: &[u16]| Session::start(device, dma, 0, sizes).err();
+    assert_eq!(
+        bad(&[16]),
+        Some(StartError::BadQueueSize {
+            queue: 0,
+            size: 16,
+            max: 8
+        })
+    );
+    assert_eq!(
+        bad(&[3]),
+        Some(StartError::BadQueueSize {
+            queue: 0,
+            size: 3,
+            max: 8
+        })
+    );
+    assert_eq!(bad(&[8, 8, 8]), Some(StartError::QueueUnavailable(2)));
+    assert_eq!(bad(&[1; 9]), Some(StartError::TooManyQueues(9)));
+    assert_eq!(dma.live(), 0, "the rings of a failed start are freed");
+}
+
+#[test]
+fn buffers_are_bounds_checked() {
+    let (dma, _, _) = rig!(0);
+    assert_eq!(Buffer::new(dma, 0).err(), Some(BufferError::BadSize(0)));
+    assert_eq!(
+        Buffer::new(dma, crate::MAX_BUFFER + 1).err(),
+        Some(BufferError::BadSize(crate::MAX_BUFFER + 1))
+    );
+    let mut buffer = Buffer::new(dma, 10).unwrap();
+    let mut out = [0u8; 4];
+    buffer.read(6, &mut out).unwrap();
+    assert_eq!(out, [0; 4], "new buffers are zeroed");
+    buffer.write(8, &[1, 2]).unwrap();
+    assert!(buffer.write(9, &[1, 2]).is_err());
+    assert!(buffer.read(u32::MAX, &mut out).is_err());
+    buffer.read(6, &mut out).unwrap();
+    assert_eq!(out, [0, 0, 1, 2]);
+    // One page for 10 bytes.
+    assert_eq!(dma.live(), 1);
+    drop(buffer);
+    assert_eq!(dma.live(), 0);
+}
+
+#[test]
+fn config_reads_are_checked() {
+    let (dma, device, _) = rig!(transport::VERSION_1);
+    let _session = Session::start(device, dma, 0, &[]).unwrap();
+    let read = |offset, width| transport::read_config(device, offset, width);
+    assert_eq!(read(0, 4), Some(0x1234_5678));
+    assert_eq!(read(2, 2), Some(0x5678));
+    assert_eq!(read(1, 1), Some(0x78));
+    assert_eq!(read(1, 2), None, "unaligned");
+    assert_eq!(read(0, 8), None, "not a width");
+    assert_eq!(read(0xfc, 4), Some(0x1234_5678));
+    assert_eq!(read(0x100, 1), None, "past the window");
+}
+
+#[test]
+fn only_devices_without_addresses_in_requests_go_to_drivers() {
+    assert!(crate::driver_may_have(device_type::ENTROPY));
+    assert!(crate::driver_may_have(device_type::BLOCK));
+    assert!(!crate::driver_may_have(device_type::GPU));
+    assert!(!crate::driver_may_have(device_type::BALLOON));
+    assert!(!crate::driver_may_have(0));
+}

@@ -10,6 +10,24 @@ A small, exploratory operating system: a tiny Rust kernel hosting WebAssembly co
 
 ## Status
 
+The virtio foundation: safe DMA for driver components. Every device after the UART (disk, network, display, input, entropy) is a virtio device that reads and writes memory by physical address, and QEMU's `virt` machine has no IOMMU to fence it in. So the **kernel owns the rings**, and drivers stay untrusted ([`wit/virtio.wit`](wit/virtio.wit), [`crates/virtio`](crates/virtio)):
+
+- A **DMA buffer** is physically contiguous memory from the kernel. A driver reads and writes its bytes by handle, and never learns its address.
+- A **virtqueue**'s descriptor table and rings are the kernel's. A driver submits a chain of buffer handles; the kernel checks the chain, writes the real addresses into the descriptors and notifies the device. The handles move into the call, so the driver cannot touch, free or resubmit a buffer while the device has it; it gets the buffers back, with what the device wrote, when the device is done (`wait` is an async wait on the device's interrupt).
+- The kernel drives the **virtio-mmio transport** itself: reset, feature negotiation (the driver picks the device's own feature bits, the kernel the transport's, so no indirect descriptors), queue setup. When a driver traps or goes away, the kernel **resets the device before it frees** any buffer the device still had.
+- Devices come from the device tree's `virtio,mmio` nodes, named by type (`virtio-rng`, `virtio-rng-2`), and the graph hands one to a driver like the UART: `device <- kernel virtio-rng`. Only device types whose requests carry no addresses of their own are handed out (not a GPU or a balloon, yet). Each driver gets at most 1 MiB of buffers.
+
+The first virtio driver is **virtio-rng** ([`drivers/virtio-rng`](drivers/virtio-rng)), which serves `squire:random/entropy` ([`wit/random.wit`](wit/random.wit)); the shell's new `random` command reads from it:
+
+```
+component virtio-rng = drivers/virtio-rng.wasm
+instance rng = virtio-rng restart
+    console <- kernel
+    device <- kernel virtio-rng
+```
+
+The QEMU test also runs a driver that misbehaves on purpose ([`system/tests/rogue-driver`](system/tests/rogue-driver), on a second entropy device): it asks for the kernel's feature bits, allocates past its budget, has the device write 4096 bytes into a 16-byte buffer, reads a buffer through a handle it already gave the device, and traps with a buffer in flight. Each is refused or trapped, the device is reset under the buffer it had, and after three restarts the driver still reads entropy. The queue and transport code is unit tested against a simulated device that only touches memory the kernel allocated, under Miri too. An SMMUv3 can come later behind the same interface, for real hardware.
+
 Milestone 7: compile once, compile fast. The compiler component now runs as **native aarch64 code** instead of Pulley bytecode: the boot image carries it precompiled both ways, and the kernel makes the pages of its code read-only and executable (and plain data again when it is unloaded). Native code needs nothing else from the kernel: with signals-based traps off, it checks bounds and raises traps by calling into Wasmtime, as Pulley does. What it compiles is still Pulley bytecode. Every component it compiles goes into a **compile cache** for the rest of the boot ([`crates/runtime/src/cache.rs`](crates/runtime/src/cache.rs)), keyed by a SHA-256 of the component and of the Wasmtime version and engine configuration, so the same component is compiled once. The QEMU test composes `ping` with `pong` twice and checks the second comes from the cache.
 
 | init (48 KB) compiled with | Pulley compiler | native compiler |
@@ -56,7 +74,7 @@ Milestone 5 made init ([`system/init`](system/init)) the one component the kerne
 
 The graph also wires `ping` to `pong` both ways from milestone 4: over **kernel links** to one shared `pong` instance (each component in its own Wasmtime store, the kernel forwarding every call, [`crates/link`](crates/link)), and composed with `pong` into one component on the device (**fused links**, no kernel code between them). Under QEMU (Pulley interpreter, release build) a call that does nothing costs about 2.6 µs over a fused link and 27 to 37 µs over a kernel link, against 0.8 to 1.2 µs for a call inside one component. Before milestone 6 it was 1.3 and 4.9 µs: Wasmtime's component-model concurrency, which the async host needs, keeps track of a task for every call between components, and the kernel link now waits its turn for the callee and calls it on a fiber of its own.
 
-Milestones 1 (boot on aarch64 in QEMU's `virt` machine), 2 (Wasmtime compiling on the device), 3 (apps as components in the `squire:console` world, [`wit/console.wit`](wit/console.wit)) and 4 (two components talking) are done too. Next: a tiny shell that starts and stops components, and storage.
+Milestones 1 (boot on aarch64 in QEMU's `virt` machine), 2 (Wasmtime compiling on the device), 3 (apps as components in the `squire:console` world, [`wit/console.wit`](wit/console.wit)) and 4 (two components talking) are done too. Next: a tiny shell that starts and stops components, and storage on a virtio-blk disk.
 
 This is a hobby project, built for fun and curiosity.
 
@@ -82,7 +100,7 @@ See [kernel/README.md](kernel/README.md) for more.
 
 On the host, once per build:
 
-1. `cargo` builds `components/compiler` (Wasmtime's Cranelift compiler), init and the shell (`system/init`, `system/shell`), the driver (`drivers/pl011`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`) and the services (`components/pong`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
+1. `cargo` builds `components/compiler` (Wasmtime's Cranelift compiler), init and the shell (`system/init`, `system/shell`), the drivers (`drivers/pl011`, `drivers/virtio-rng`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`) and the services (`components/pong`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
 2. `tools/mkimage` turns them into components (packaging, not compilation), precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), and packs it with the other components and the composition graphs into `boot.img`, a tar archive.
 
 On the device, every boot:
@@ -90,8 +108,9 @@ On the device, every boot:
 1. QEMU loads the kernel and hands it `boot.img` as an initrd.
 2. The kernel loads the precompiled compiler component into Wasmtime, in an engine of its own for native code, with its code pages made executable.
 3. The compiler compiles init to Pulley bytecode, on the device, and the kernel starts it, as a task on its scheduler, with the console and `squire:init/kernel`. The words after `--` on the kernel command line are init's arguments: the graphs to follow, if not `system/boot.graph`.
-4. Init follows the graph: it has the kernel compile each component it names (each once: the kernel keeps what it compiled in a cache for the rest of the boot), start instances with the links it lists, and call their `run` exports. In `system/boot.graph` that is the driver, linked to the UART, and the shell, linked to the driver, spawned to run forever.
+4. Init follows the graph: it has the kernel compile each component it names (each once: the kernel keeps what it compiled in a cache for the rest of the boot), start instances with the links it lists, and call their `run` exports. In `system/boot.graph` that is the serial driver, linked to the UART, the entropy driver, linked to a virtio entropy device, and the shell, linked to both, spawned to run forever.
 5. Typing raises the UART's interrupt. The kernel masks it and raises a signal that the scheduler sees on its next pass; it wakes the driver, which was waiting for it inside the shell's `read`. The driver reads the bytes and returns them to the shell, which echoes them through the driver's `write`.
+6. `random` in the shell calls the entropy driver, which hands a buffer to its device's queue and waits. The kernel writes the buffer's address into the ring and notifies the device; the device fills the buffer and raises its interrupt, and the kernel gives the buffer back to the driver, which copies the bytes out for the shell.
 
 With `system/demos.graph`, `hello` greets its arguments, `ping` calls `pong` over both kinds of link and times them, two `spinner`s run forever in tasks of their own, and `beat` waits on two timers at once.
 
@@ -105,11 +124,11 @@ Squire is a monorepo: the kernel, the system components, the shell, built-in app
 
 ```
 kernel/      Rust no_std kernel for aarch64 (boot, memory, interrupts, Wasmtime runtime, linker, scheduler)
-wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, devices, serial ports, init, the compiler, ping, demos)
+wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, devices, virtio, serial ports, entropy, the shell, init, the compiler, ping, demos)
 components/  Base components: on-device compiler and pong (today); console, storage, WASI adapter (planned)
-drivers/     Drivers, as components: the PL011 UART (today)
-crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler)
-system/      Higher-level OS: init, the composition graphs and the shell (today); file browser, providers (planned)
+drivers/     Drivers, as components: the PL011 UART and virtio entropy (today)
+crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers)
+system/      Higher-level OS: init, the composition graphs, the shell and test components (today); file browser, providers (planned)
 apps/        Built-in apps (today: hello, ping, spinner and beat, squire:console components)
 lang/        The Squire language (later)
 tools/       Boot image builder (mkimage), QEMU runner, dev scripts

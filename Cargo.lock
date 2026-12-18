@@ -979,6 +979,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rogue-driver"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1190,6 +1197,7 @@ dependencies = [
  "squire-engine",
  "squire-runtime",
  "squire-sched",
+ "squire-virtio",
  "wasmtime",
 ]
 
@@ -1222,6 +1230,7 @@ dependencies = [
  "squire-engine",
  "squire-link",
  "squire-sched",
+ "squire-virtio",
  "wasmtime",
 ]
 
@@ -1231,6 +1240,10 @@ version = "0.1.0"
 dependencies = [
  "spin",
 ]
+
+[[package]]
+name = "squire-virtio"
+version = "0.1.0"
 
 [[package]]
 name = "stable_deref_trait"
@@ -1402,6 +1415,13 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "virtio-rng"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
 
 [[package]]
 name = "wac-graph"
