@@ -6,10 +6,10 @@
 //! too long and nesting too deep, which keep the REPL responsive and its
 //! stack bounded.
 
-use crate::ast::{BinOp, Block, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp};
+use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp};
 use crate::builtins;
 use crate::check::built_in_case;
-use crate::value::{Closure, Held, Record, Value, equal};
+use crate::value::{Closure, Held, Object, Record, Value, equal};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -96,12 +96,27 @@ pub enum Flow {
 
 type Eval = Result<Value, Flow>;
 
-/// What the interpreter needs of records and enums: the order of each
-/// record's fields, and the names of cases.
+/// What the interpreter needs of records, enums and traits: the order of
+/// each record's fields, the enum each case belongs to, and the traits'
+/// default methods.
 #[derive(Clone, Default)]
 pub struct Types {
     records: HashMap<Rc<str>, Rc<[Rc<str>]>>,
-    cases: HashSet<Rc<str>>,
+    /// The records above that are classes.
+    classes: HashSet<Rc<str>>,
+    cases: HashMap<Rc<str>, Rc<str>>,
+    traits: HashMap<Rc<str>, TraitDefaults>,
+}
+
+/// A trait's default methods, and the types that use them.
+#[derive(Clone, Default)]
+struct TraitDefaults {
+    /// Each default method, by its name.
+    methods: HashMap<Rc<str>, Rc<FnDef>>,
+    /// For each type with the trait, the defaults it uses.
+    users: HashMap<Rc<str>, Vec<Rc<str>>>,
+    /// For each type with the trait, every method its impl gave it.
+    impls: HashMap<Rc<str>, Vec<Rc<str>>>,
 }
 
 pub struct Interp {
@@ -143,27 +158,114 @@ impl Interp {
     /// Define a top-level program's functions, before any of it runs.
     pub fn hoist_globals(&mut self, program: &Block) {
         for stmt in &program.stmts {
-            match &stmt.kind {
-                StmtKind::Fn(def) => {
-                    let name = def.name.clone().expect("named");
-                    self.globals.insert(name, closure(def, None));
+            let StmtKind::Type(def) = &stmt.kind else {
+                continue;
+            };
+            match &def.body {
+                TypeBody::Record(fields) => {
+                    let names = fields.iter().map(|(f, _)| f.clone()).collect();
+                    self.types.records.insert(def.name.clone(), names);
+                    self.types.classes.remove(&def.name);
                 }
-                StmtKind::Type(def) => match &def.body {
-                    TypeBody::Record(fields) => {
-                        let names = fields.iter().map(|(f, _)| f.clone()).collect();
-                        self.types.records.insert(def.name.clone(), names);
+                TypeBody::Class(fields) => {
+                    let names = fields.iter().map(|(f, ..)| f.clone()).collect();
+                    self.types.records.insert(def.name.clone(), names);
+                    self.types.classes.insert(def.name.clone());
+                }
+                TypeBody::Enum(cases) => {
+                    for (case, _) in cases {
+                        self.types.cases.insert(case.clone(), def.name.clone());
                     }
-                    TypeBody::Enum(cases) => {
-                        self.types.cases.extend(cases.iter().map(|(c, _)| c.clone()));
+                }
+            }
+        }
+        // Traits before impls, which take their defaults. A trait defined
+        // again gives its new defaults to the types that use them.
+        for stmt in &program.stmts {
+            if let StmtKind::Trait(def) = &stmt.kind {
+                let entry = self.types.traits.entry(def.name.clone()).or_default();
+                entry.methods = def
+                    .methods
+                    .iter()
+                    .filter(|m| m.default)
+                    .map(|m| (Rc::from(m.def.method_name()), m.def.clone()))
+                    .collect();
+                for (key, methods) in &entry.users {
+                    for method in methods {
+                        if let Some(def) = entry.methods.get(method) {
+                            self.globals
+                                .insert(format!("{key}.{method}").into(), closure(def, None));
+                        }
                     }
-                },
-                _ => {}
+                }
+            }
+        }
+        // An impl defined again first loses the methods it gave its type:
+        // its trait may have dropped some.
+        for stmt in &program.stmts {
+            if let StmtKind::Impl(def) = &stmt.kind {
+                let entry = self.types.traits.entry(def.trait_name.clone()).or_default();
+                for method in entry.impls.remove(&def.target).unwrap_or_default() {
+                    self.globals.remove(&*format!("{}.{method}", def.target));
+                }
+                entry.impls.insert(
+                    def.target.clone(),
+                    def.methods.iter().map(|m| m.method_name().into()).collect(),
+                );
+                for method in &def.methods {
+                    let name = method.name.clone().expect("named");
+                    self.globals.insert(name, closure(method, None));
+                }
+                let entry = self.types.traits.entry(def.trait_name.clone()).or_default();
+                let inherited: Vec<Rc<str>> = entry
+                    .methods
+                    .keys()
+                    .filter(|m| !def.methods.iter().any(|d| d.method_name() == &***m))
+                    .cloned()
+                    .collect();
+                for method in &inherited {
+                    let name: Rc<str> = format!("{}.{method}", def.target).into();
+                    self.globals.insert(name, closure(&entry.methods[method], None));
+                }
+                entry
+                    .impls
+                    .get_mut(&def.target)
+                    .expect("inserted")
+                    .extend(inherited.iter().cloned());
+                entry.users.insert(def.target.clone(), inherited);
+            }
+        }
+        for stmt in &program.stmts {
+            if let StmtKind::Fn(def) = &stmt.kind {
+                let name = def.name.clone().expect("named");
+                self.globals.insert(name, closure(def, None));
             }
         }
     }
 
+    /// The name a value's type's methods go under, as the checker's
+    /// [`type_key`](crate::check::type_key): `Point`, `List`, `Option`.
+    fn type_key(&self, value: &Value) -> Option<Rc<str>> {
+        Some(match value {
+            Value::Nil => "Nil".into(),
+            Value::Bool(_) => "Bool".into(),
+            Value::Int(_) => "Int".into(),
+            Value::Float(_) => "Float".into(),
+            Value::Str(_) => "Str".into(),
+            Value::List(_) => "List".into(),
+            Value::Range(..) => "Range".into(),
+            Value::Record(record) => record.name.clone(),
+            Value::Object(object) => object.name.clone(),
+            Value::Case(case, _) => match built_in_case(case) {
+                Some(owner) => owner.into(),
+                None => self.types.cases.get(case)?.clone(),
+            },
+            Value::Fn(_) => return None,
+        })
+    }
+
     fn is_case(&self, name: &str) -> bool {
-        built_in_case(name).is_some() || self.types.cases.contains(name)
+        built_in_case(name).is_some() || self.types.cases.contains_key(name)
     }
 
     /// Run one top-level statement, for its value.
@@ -269,7 +371,7 @@ impl Interp {
                 Ok(Value::Nil)
             }
             // Defined when the block started.
-            StmtKind::Fn(_) | StmtKind::Type(_) => Ok(Value::Nil),
+            StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Value::Nil),
             StmtKind::Assign(Target::Var(name), op, value) => {
                 let mut value = self.expr(value, env)?;
                 if let Some(op) = op {
@@ -294,6 +396,24 @@ impl Interp {
                     value = self.binary(*op, old, value)?;
                 }
                 items.borrow_mut()[i] = value;
+                Ok(Value::Nil)
+            }
+            StmtKind::Assign(Target::Field(base, field), op, value) => {
+                let base = self.expr(base, env)?;
+                let mut value = self.expr(value, env)?;
+                let Value::Object(object) = base else {
+                    return self.fail(format!("only an object's fields can change, not .{field}"));
+                };
+                if let Some(op) = op {
+                    let Some(old) = object.get(field) else {
+                        return self.fail(format!("{} has no field {field}", object.name));
+                    };
+                    value = self.binary(*op, old, value)?;
+                }
+                match object.set(field, value) {
+                    Some(old) => drop(old),
+                    None => return self.fail(format!("{} has no field {field}", object.name)),
+                }
                 Ok(Value::Nil)
             }
             StmtKind::Return(value) => {
@@ -367,8 +487,15 @@ impl Interp {
                 (Value::Int(start), Value::Int(end)) => Value::Range(start, end),
                 _ => return self.fail("ranges are of Ints".into()),
             },
-            Expr::Call(callee, args) => {
+            Expr::Call(callee, args, new) => {
                 let args: Vec<&Expr> = args.iter().collect();
+                if let Some(f) = &*new.borrow() {
+                    let values = self.args(&args, env)?;
+                    return match self.globals.get(f).cloned() {
+                        Some(f) => self.call(&f, values),
+                        None => self.fail(format!("no function {f}")),
+                    };
+                }
                 match &**callee {
                     Expr::Var(name) => self.call_named(name, &args, env)?,
                     callee => {
@@ -379,6 +506,14 @@ impl Interp {
                 }
             }
             Expr::Method(receiver, name, args, chosen) => {
+                if let Callee::Static(f) = &*chosen.borrow() {
+                    let args: Vec<&Expr> = args.iter().collect();
+                    let values = self.args(&args, env)?;
+                    return match self.globals.get(f).cloned() {
+                        Some(f) => self.call(&f, values),
+                        None => self.fail(format!("no function {f}")),
+                    };
+                }
                 let receiver = self.expr(receiver, env)?;
                 let args: Vec<&Expr> = args.iter().collect();
                 let mut values = vec![receiver];
@@ -386,12 +521,20 @@ impl Interp {
                 // What the checker chose: a later method of the same name
                 // does not change what this code calls.
                 let chosen = chosen.borrow().clone();
-                match chosen {
-                    Some(method) => match self.globals.get(&method).cloned() {
-                        Some(f) => self.call(&f, values)?,
-                        None => return self.fail(format!("no method {method}")),
+                let method = match chosen {
+                    Callee::Builtin => return self.call_builtin(name, values),
+                    Callee::Method(method) => method,
+                    Callee::Static(_) => unreachable!("handled above"),
+                    // A trait's method: the one of the type the receiver
+                    // has, now.
+                    Callee::Trait(name) => match self.type_key(&values[0]) {
+                        Some(key) => format!("{key}.{name}").into(),
+                        None => return self.fail(format!("a function has no method {name}")),
                     },
-                    None => self.call_builtin(name, values)?,
+                };
+                match self.globals.get(&method).cloned() {
+                    Some(f) => self.call(&f, values)?,
+                    None => return self.fail(format!("no method {method}")),
                 }
             }
             Expr::Index(base, index) => {
@@ -501,10 +644,13 @@ impl Interp {
                         values[i] = Some(value);
                     }
                 }
-                let base = match base {
+                let base: Option<Vec<Value>> = match base {
                     Some(base) => match self.expr(base, env)? {
-                        Value::Record(base) => Some(base),
-                        _ => return self.fail("only a record can follow ..".into()),
+                        Value::Record(base) => Some(base.fields.iter().map(|(_, v)| v.clone()).collect()),
+                        Value::Object(base) => {
+                            Some(base.fields.borrow().iter().map(|(_, v)| v.clone()).collect())
+                        }
+                        _ => return self.fail("only a record or an object can follow ..".into()),
                     },
                     None => None,
                 };
@@ -513,22 +659,33 @@ impl Interp {
                 for (i, (field, value)) in order.iter().zip(values).enumerate() {
                     let value = match (value, &base) {
                         (Some(value), _) => value,
-                        (None, Some(base)) if base.fields.len() == order.len() => base.fields[i].1.clone(),
+                        (None, Some(base)) if base.len() == order.len() => base[i].clone(),
                         _ => return self.fail(format!("{name} has no value for {field}")),
                     };
                     out.push((field.clone(), value));
                 }
-                Value::Record(Rc::new(Record {
-                    name: name.clone(),
-                    fields: out.into(),
-                }))
+                if self.types.classes.contains(name) {
+                    Value::Object(Rc::new(Object {
+                        name: name.clone(),
+                        fields: RefCell::new(out.into()),
+                    }))
+                } else {
+                    Value::Record(Rc::new(Record {
+                        name: name.clone(),
+                        fields: out.into(),
+                    }))
+                }
             }
             Expr::Field(base, field) => match self.expr(base, env)? {
                 Value::Record(record) => match record.fields.iter().find(|(f, _)| f == field) {
                     Some((_, value)) => value.clone(),
                     None => return self.fail(format!("{} has no field {field}", record.name)),
                 },
-                _ => return self.fail(format!("only records have fields, like .{field}")),
+                Value::Object(object) => match object.get(field) {
+                    Some(value) => value,
+                    None => return self.fail(format!("{} has no field {field}", object.name)),
+                },
+                _ => return self.fail(format!("only records and objects have fields, like .{field}")),
             },
             Expr::Match(subject, arms) => {
                 let subject = self.expr(subject, env)?;

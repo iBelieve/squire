@@ -11,8 +11,8 @@
 use super::helpers;
 use super::resolve::{self, key};
 use super::{Compiler, Lowered, concrete, reference, rt};
-use crate::ast::{BinOp, Block, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
-use crate::check::built_in_case;
+use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
+use crate::check::{built_in_case, type_key};
 use crate::types::Ty;
 use std::rc::Rc;
 use wasm_encoder::{BlockType, Function, HeapType, Instruction as I, ValType};
@@ -481,7 +481,45 @@ impl FnGen {
                 }
                 self.emit(I::I32Const(0));
             }
-            StmtKind::Fn(_) | StmtKind::Type(_) => self.emit(I::I32Const(0)),
+            StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => {
+                self.emit(I::I32Const(0))
+            }
+            StmtKind::Assign(Target::Field(object, field), op, value) => {
+                let ty = self.ty(c, object);
+                let Lowered::Record { ty: st, fields } = c.lower(&ty) else {
+                    return Err(format!("a {ty} has no fields"));
+                };
+                let index = fields
+                    .iter()
+                    .position(|(f, _)| f == field)
+                    .ok_or_else(|| format!("{ty} has no field {field}"))? as u32;
+                let field_ty = fields[index as usize].1.clone();
+                let val = c.val(&field_ty);
+                // The object first, then the value, as the interpreter.
+                self.expr(c, object)?;
+                let o = self.local(reference(st));
+                self.emit(I::LocalSet(o));
+                self.expr(c, value)?;
+                let v = self.local(val);
+                self.emit(I::LocalSet(v));
+                if let Some(op) = op {
+                    self.emit(I::LocalGet(o));
+                    self.emit(I::StructGet {
+                        struct_type_index: st,
+                        field_index: index,
+                    });
+                    self.emit(I::LocalGet(v));
+                    self.binary_op(c, *op, &field_ty)?;
+                    self.emit(I::LocalSet(v));
+                }
+                self.emit(I::LocalGet(o));
+                self.emit(I::LocalGet(v));
+                self.emit(I::StructSet {
+                    struct_type_index: st,
+                    field_index: index,
+                });
+                self.emit(I::I32Const(0));
+            }
             StmtKind::Assign(Target::Var(name), op, value) => {
                 let ty = self.ty(c, value);
                 let val = c.val(&ty);
@@ -623,26 +661,25 @@ impl FnGen {
                 self.expr(c, end)?;
                 self.emit(I::StructNew(rt::ty::range));
             }
-            Expr::Call(callee, args) => self.call(c, e, callee, args)?,
+            Expr::Call(callee, args, new) => match &*new.borrow() {
+                // `Counter(args)`: `Counter.new(args)`.
+                Some(f) => self.call_global(c, e, f, None, args)?,
+                None => self.call(c, e, callee, args)?,
+            },
             Expr::Method(receiver, name, args, chosen) => {
                 let chosen = chosen.borrow().clone();
                 match chosen {
-                    Some(method) => {
-                        let callee_ty = self.concrete(
-                            c.rec
-                                .callees
-                                .get(&(e as *const Expr))
-                                .ok_or("a method call without a type")?,
-                        );
-                        let type_args = c.type_args(&method, &callee_ty);
-                        let func = c.instance(&method, type_args)?;
-                        self.expr(c, receiver)?;
-                        for arg in args {
-                            self.expr(c, arg)?;
-                        }
-                        self.emit(I::Call(func));
+                    Callee::Method(method) => self.call_global(c, e, &method, Some(receiver), args)?,
+                    Callee::Static(f) => self.call_global(c, e, &f, None, args)?,
+                    // With the program's types known, a trait's method is
+                    // the method of the receiver's type.
+                    Callee::Trait(_) => {
+                        let ty = self.ty(c, receiver);
+                        let key = type_key(&ty).ok_or_else(|| format!("a {ty} has no methods"))?;
+                        let method: Rc<str> = format!("{key}.{name}").into();
+                        self.call_global(c, e, &method, Some(receiver), args)?;
                     }
-                    None => {
+                    Callee::Builtin => {
                         let mut all: Vec<&Expr> = vec![receiver];
                         all.extend(args.iter());
                         self.builtin(c, e, name, &all)?;
@@ -867,6 +904,37 @@ impl FnGen {
             (None, None) => self.emit(I::StructNew(base)),
             _ => return Err(format!("{name} holds the wrong number of values")),
         }
+        Ok(())
+    }
+
+    /// A call `e` of the top-level function `name` (a method or a static
+    /// function), with `receiver` as self if it is a method.
+    fn call_global(
+        &mut self,
+        c: &mut Compiler,
+        e: &Expr,
+        name: &Rc<str>,
+        receiver: Option<&Expr>,
+        args: &[Expr],
+    ) -> Gen {
+        let callee_ty = self.concrete(
+            c.rec
+                .callees
+                .get(&(e as *const Expr))
+                .ok_or_else(|| format!("a call of {name} without a type"))?,
+        );
+        if !c.fns.contains_key(name) {
+            return Err(format!("{name} is not a function the compiler knows"));
+        }
+        let type_args = c.type_args(name, &callee_ty);
+        let func = c.instance(name, type_args)?;
+        if let Some(receiver) = receiver {
+            self.expr(c, receiver)?;
+        }
+        for arg in args {
+            self.expr(c, arg)?;
+        }
+        self.emit(I::Call(func));
         Ok(())
     }
 

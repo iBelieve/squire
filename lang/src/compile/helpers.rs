@@ -33,6 +33,38 @@ fn helper(
     Ok(index)
 }
 
+/// How many lists and objects deep printing may go before it shows
+/// `short` instead, as the interpreter: past that, they likely hold
+/// themselves (an object can).
+const MAX_NEST: i32 = 16;
+
+/// Start printing a list or an object: if printing is [`MAX_NEST`] deep
+/// already, return `short`; else count one more level. The global that
+/// counts them, for [`leave`].
+fn enter(c: &mut Compiler, f: &mut FnGen, short: &str) -> u32 {
+    let nest = c.nest_global();
+    f.emit(I::GlobalGet(nest));
+    f.emit(I::I32Const(MAX_NEST));
+    f.emit(I::I32GtS);
+    f.open(I::If(BlockType::Empty));
+    f.text(c, short);
+    f.emit(I::Return);
+    f.close();
+    f.emit(I::GlobalGet(nest));
+    f.emit(I::I32Const(1));
+    f.emit(I::I32Add);
+    f.emit(I::GlobalSet(nest));
+    nest
+}
+
+/// Count one level less, after [`enter`].
+fn leave(f: &mut FnGen, nest: u32) {
+    f.emit(I::GlobalGet(nest));
+    f.emit(I::I32Const(1));
+    f.emit(I::I32Sub);
+    f.emit(I::GlobalSet(nest));
+}
+
 fn list_parts(c: &mut Compiler, list_ty: &Ty) -> (u32, u32, ValType) {
     let Ty::List(item) = list_ty else {
         unreachable!("not a list type")
@@ -382,6 +414,10 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.close();
                 f.emit(I::I32Const(1));
             }
+            // Objects are equal only to themselves.
+            Ty::Named(name, _) if c.checker.type_info(name).is_some_and(|info| info.class) => {
+                f.emit(I::I32Const(0));
+            }
             Ty::Named(..) => match c.lower(ty) {
                 Lowered::Record { ty: st, fields } => {
                     for (i, (_, fty)) in fields.iter().enumerate() {
@@ -502,6 +538,7 @@ pub fn repr(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 let item_repr = repr(c, item)?;
                 let i = f.local(ValType::I32);
                 let acc = f.local(bytes);
+                let nest = enter(c, f, "[...]");
                 f.text(c, "[");
                 f.emit(I::LocalSet(acc));
                 let done = f.open(I::Block(BlockType::Empty));
@@ -534,9 +571,15 @@ pub fn repr(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.emit(I::LocalGet(acc));
                 f.text(c, "]");
                 f.emit(I::Call(rt::func::concat));
+                leave(f, nest);
             }
             Ty::Named(name, _) => match c.lower(ty) {
                 Lowered::Record { ty: st, fields } => {
+                    let class = c.checker.type_info(name).is_some_and(|info| info.class);
+                    let nest = match class {
+                        true => Some(enter(c, f, &format!("{name} {{ ... }}"))),
+                        false => None,
+                    };
                     f.text(c, &format!("{name} {{ "));
                     for (i, (field, fty)) in fields.iter().enumerate() {
                         let text = if i > 0 {
@@ -557,6 +600,9 @@ pub fn repr(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     }
                     f.text(c, " }");
                     f.emit(I::Call(rt::func::concat));
+                    if let Some(nest) = nest {
+                        leave(f, nest);
+                    }
                 }
                 Lowered::Enum { base, cases } => {
                     let done = f.open(I::Block(BlockType::Result(bytes)));

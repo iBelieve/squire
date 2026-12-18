@@ -131,8 +131,14 @@ pub struct Compiler<'a> {
     pub checker: &'a Checker,
     pub rec: &'a Recorded,
     pub m: ModuleBuilder,
-    /// The top-level functions, by name (methods as `Type.name`).
+    /// The top-level functions, by name (methods as `Type.name`, an
+    /// impl's too).
     pub fns: HashMap<Rc<str>, Rc<FnDef>>,
+    /// The methods a type gets from a trait's default: the type the impl
+    /// is for (with the impl's type parameters) and how many type
+    /// parameters the impl has. The default's body was checked with
+    /// `Self` as its first type parameter, then the method's own.
+    defaults: HashMap<Rc<str>, (Ty, usize)>,
     /// Top-level `let`s and `var`s: their global and type.
     pub globals: HashMap<Rc<str>, (u32, Ty)>,
     /// Binding sites whose variable lives in a box.
@@ -146,24 +152,57 @@ pub struct Compiler<'a> {
     trampolines: HashMap<(Rc<str>, Vec<Ty>), u32>,
     pub helpers: HashMap<(&'static str, Ty), u32>,
     jobs: Vec<Job>,
+    /// How many lists and objects deep printing is, once something prints
+    /// one.
+    nest: Option<u32>,
 }
 
 impl<'a> Compiler<'a> {
     fn new(checker: &'a Checker, rec: &'a Recorded, blocks: &[&'a Block]) -> Compiler<'a> {
         let mut fns = HashMap::new();
+        let mut defaults = HashMap::new();
+        let mut traits = HashMap::new();
         for block in blocks {
             for stmt in &block.stmts {
-                if let StmtKind::Fn(def) = &stmt.kind {
-                    fns.insert(def.name.clone().expect("named"), def.clone());
+                match &stmt.kind {
+                    StmtKind::Fn(def) => {
+                        fns.insert(def.name.clone().expect("named"), def.clone());
+                    }
+                    StmtKind::Trait(def) => {
+                        traits.insert(def.name.clone(), def.clone());
+                    }
+                    _ => {}
                 }
             }
         }
-        let boxed = resolve::boxed(fns.values().map(|d| &**d), blocks);
+        for block in blocks {
+            for stmt in &block.stmts {
+                let StmtKind::Impl(def) = &stmt.kind else { continue };
+                for method in &def.methods {
+                    fns.insert(method.name.clone().expect("named"), method.clone());
+                }
+                let (Some(t), Ok(target)) = (traits.get(&def.trait_name), checker.impl_target(def)) else {
+                    continue;
+                };
+                for m in &t.methods {
+                    let name: Rc<str> = format!("{}.{}", def.target, m.def.method_name()).into();
+                    if m.default && !fns.contains_key(&name) {
+                        fns.insert(name.clone(), m.def.clone());
+                        defaults.insert(name, (target.clone(), def.generics.len()));
+                    }
+                }
+            }
+        }
+        let mut all: Vec<&FnDef> = fns.values().map(|d| &**d).collect();
+        all.sort_by_key(|d| *d as *const FnDef);
+        all.dedup_by_key(|d| *d as *const FnDef);
+        let boxed = resolve::boxed(all.into_iter(), blocks);
         Compiler {
             checker,
             rec,
             m: ModuleBuilder::default(),
             fns,
+            defaults,
             globals: HashMap::new(),
             boxed,
             types: HashMap::new(),
@@ -174,6 +213,7 @@ impl<'a> Compiler<'a> {
             trampolines: HashMap::new(),
             helpers: HashMap::new(),
             jobs: Vec::new(),
+            nest: None,
         }
     }
 
@@ -282,8 +322,15 @@ impl<'a> Compiler<'a> {
     fn generate(&mut self, job: Job) -> Result<(), String> {
         let def = self.fns[&job.name].clone();
         let (params, ret) = self.signature(&job.name, &job.args)?;
+        // A trait's default: its body's first type parameter is `Self`.
+        let subst: Vec<Ty> = match self.defaults.get(&job.name) {
+            Some((target, n)) => std::iter::once(concrete(target, &job.args[..*n]))
+                .chain(job.args[*n..].iter().cloned())
+                .collect(),
+            None => job.args,
+        };
         let mut f = FnGen::new(
-            job.args.into(),
+            subst.into(),
             params.iter().map(|p| self.val(p)).collect(),
             ret,
             false,
@@ -292,6 +339,23 @@ impl<'a> Compiler<'a> {
         let body = f.finish();
         self.m.define_func(job.index, body);
         Ok(())
+    }
+
+    /// The global counting how many lists and objects deep printing is.
+    pub fn nest_global(&mut self) -> u32 {
+        if let Some(nest) = self.nest {
+            return nest;
+        }
+        let nest = self.m.add_global(
+            GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            zero(ValType::I32),
+        );
+        self.nest = Some(nest);
+        nest
     }
 
     /// A closure of the top-level function `name` (with type arguments
@@ -410,8 +474,11 @@ impl<'a> Compiler<'a> {
                             fields: fields.clone(),
                         };
                         self.types.insert(ty.clone(), lowered.clone());
-                        let vals: Vec<FieldType> =
-                            fields.iter().map(|(_, t)| field(self.val(t), false)).collect();
+                        // A class's `var` fields change.
+                        let vals: Vec<FieldType> = fields
+                            .iter()
+                            .map(|(f, t)| field(self.val(t), info.class && info.vars.contains(f)))
+                            .collect();
                         self.m.define_type(
                             index,
                             sub(

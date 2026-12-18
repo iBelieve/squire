@@ -474,6 +474,92 @@ print(shadow())
 }
 
 #[test]
+fn classes_and_static_functions() {
+    agree(
+        r#"
+class Counter {
+    let name: Str
+    var count: Int
+}
+fn Counter.new(name: Str) -> Counter { Counter { name, count: 0 } }
+fn Counter.bump(self) { self.count += 1 }
+let c = Counter.new("clicks")
+let d = c
+d.bump()
+d.count += 10
+print(c, c.count, d == c, c == Counter.new("clicks"))
+let e = Counter("b")
+e.bump()
+print(e)
+let inc = fn() { c.count *= 2 }
+inc()
+let cs = [c, Counter { count: 5, ..c }]
+cs[1].count -= 1
+print(c.count, cs[0].count, cs[1].count, cs)
+class Node { value: Int, var next: Option<Node> }
+let n = Node { value: 1, next: None }
+n.next = Some(n)
+print(n.next.unwrap_or(n).value)
+print(n)
+print([n])
+record Pair { a: Int, b: Int }
+fn Pair.swap(self) -> Pair { Pair { a: self.b, b: self.a } }
+fn Pair.origin() -> Pair { Pair { a: 0, b: 0 } }
+print(Pair.origin(), Pair { a: 1, b: 2 }.swap())
+"#,
+    );
+}
+
+#[test]
+fn traits() {
+    agree(
+        r##"
+trait Show {
+  fn show(self) -> Str
+  fn loud(self) -> Str { self.show() + "!" }
+}
+record Point { x: Int, y: Int }
+impl Show for Point {
+  fn show(self) -> Str { "({self.x}, {self.y})" }
+}
+impl Show for Int { fn show(self) -> Str { str(self) } }
+impl<T: Show> Show for List<T> {
+  fn show(self) -> Str { "[" + self.map(fn(x) { x.show() }).join(", ") + "]" }
+}
+print(Point { x: 1, y: 2 }.show(), Point { x: 1, y: 2 }.loud(), 3.loud())
+print([[1, 2], [3]].loud())
+class Counter { var n: Int }
+impl Show for Counter { fn show(self) -> Str { "#{self.n}" } }
+fn all<T: Show>(xs: List<T>) -> Str { xs.map(fn(x) { x.loud() }).join(" ") }
+let c = Counter { n: 1 }
+c.n += 1
+print(all([c, Counter { n: 5 }]), all([1, 2]), all([[Point { x: 0, y: 0 }]]))
+trait Eq {
+  fn eq(self, other: Self) -> Bool
+  fn ne(self, other: Self) -> Bool { !self.eq(other) }
+}
+enum Color { Red, Green }
+impl Eq for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }
+print([Red.eq(Red), Red.ne(Red), Red.ne(Green)])
+trait Each { fn each<U>(self, f: fn(Int) -> U) -> List<U> }
+impl Each for Range {
+  fn each<U>(self, f: fn(Int) -> U) -> List<U> {
+    let out = []
+    for i in self { out.push(f(i)) }
+    out
+  }
+}
+fn strs<T: Each>(x: T) -> List<Str> { x.each(fn(i) { str(i) }) }
+print((0..3).each(fn(i) { i * 2 }), strs(1..3))
+enum Shape { Dot, Line(Int) }
+impl Show for Shape { fn show(self) -> Str { match self { Dot => ".", Line(n) => str(n) } } }
+impl<T: Show> Show for Option<T> { fn show(self) -> Str { match self { Some(x) => x.show(), None => "none" } } }
+print(all([Some(Line(3)), Some(Dot), None]))
+"##,
+    );
+}
+
+#[test]
 fn bigger_programs() {
     agree(
         r#"

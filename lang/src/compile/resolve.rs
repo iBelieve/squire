@@ -124,7 +124,7 @@ impl Resolver {
     /// A top-level statement: what it defines is global.
     fn stmt_top(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::Fn(_) | StmtKind::Type(_) => {}
+            StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => {}
             StmtKind::Let(_, _, value, _) => self.expr(value),
             _ => self.stmt(stmt),
         }
@@ -137,7 +137,11 @@ impl Resolver {
                 self.bind(name, key(&stmt.kind), mutable.0);
             }
             StmtKind::Fn(def) => self.function(def, true),
-            StmtKind::Type(_) | StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::Type(_)
+            | StmtKind::Trait(_)
+            | StmtKind::Impl(_)
+            | StmtKind::Break
+            | StmtKind::Continue => {}
             StmtKind::Assign(target, _, value) => {
                 match target {
                     Target::Var(name) => self.use_name(name),
@@ -145,6 +149,7 @@ impl Resolver {
                         self.expr(list);
                         self.expr(index);
                     }
+                    Target::Field(object, _) => self.expr(object),
                 }
                 self.expr(value);
             }
@@ -179,7 +184,7 @@ impl Resolver {
                 self.expr(a);
                 self.expr(b);
             }
-            Expr::Call(callee, args) => {
+            Expr::Call(callee, args, _) => {
                 self.expr(callee);
                 args.iter().for_each(|e| self.expr(e));
             }
@@ -262,6 +267,7 @@ fn walk_block(block: &Block, add: &mut impl FnMut(&Rc<str>)) {
                         walk(list, add);
                         walk(index, add);
                     }
+                    Target::Field(object, _) => walk(object, add),
                 }
                 walk(value, add);
             }
@@ -280,7 +286,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
             walk(a, add);
             walk(b, add);
         }
-        Expr::Call(callee, args) => {
+        Expr::Call(callee, args, _) => {
             walk(callee, add);
             args.iter().for_each(|e| walk(e, add));
         }
