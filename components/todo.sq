@@ -12,18 +12,19 @@ fn add(text: Str) -> Result<Item, Str> {
     if len(text) == 0 {
         return Err("say what to do: todo add TEXT")
     }
-    let item = Item { id: len(items) + 1, text: text, done: false }
+    let item = Item { id: u32(len(items) + 1), text: text, done: false }
     items.push(item)
     Console.print("added item {item.id}")
     Ok(item)
 }
 
-fn finish(id: Int) -> Result<Item, Str> {
-    if id < 1 || id > len(items) {
+fn finish(id: U32) -> Result<Item, Str> {
+    let i = int(id)
+    if i < 1 || i > len(items) {
         return Err("there is no item {id}")
     }
-    let item = Item { done: true, ..items[id - 1] }
-    items[id - 1] = item
+    let item = Item { done: true, ..items[i - 1] }
+    items[i - 1] = item
     Ok(item)
 }
 

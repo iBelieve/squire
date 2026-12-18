@@ -10,7 +10,7 @@
 //! var items: List<Item> = []
 //!
 //! fn add(text: Str) -> Item {
-//!     let item = Item { id: len(items) + 1, text: text, done: false }
+//!     let item = Item { id: u32(len(items) + 1), text: text, done: false }
 //!     items.push(item)
 //!     Console.print("added {item.id}")
 //!     item
@@ -39,7 +39,7 @@ use crate::check::{Checker, Kind};
 use crate::interp::{Flow, HostFn, Interp, PrintFn};
 use crate::parser::parse;
 use crate::session::PRELUDE;
-use crate::types::{Scheme, Ty};
+use crate::types::{Scheme, Ty, Width};
 use crate::value::Value;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -121,7 +121,7 @@ pub fn world_of(source: &str) -> Result<(&str, String), String> {
         let Some(world) = trimmed
             .strip_prefix("world ")
             .map(str::trim)
-            .filter(|w| !w.is_empty())
+            .filter(|w| w.contains(':'))
         else {
             break;
         };
@@ -141,9 +141,17 @@ impl Descriptor {
         use AbiType::*;
         match ty {
             Bool => Ty::Bool,
-            S8 | U8 | S16 | U16 | S32 | U32 | S64 | U64 => Ty::Int,
+            S8 => Width::S8.ty(),
+            U8 => Width::U8.ty(),
+            S16 => Width::S16.ty(),
+            U16 => Width::U16.ty(),
+            S32 => Width::S32.ty(),
+            U32 => Width::U32.ty(),
+            S64 => Ty::Int,
+            U64 => Width::U64.ty(),
             F32 | F64 => Ty::Float,
             Char | String => Ty::Str,
+            List(t) if **t == U8 => Ty::Bytes,
             List(t) => Ty::list(self.squire_type(t)),
             Option(t) => Ty::option(self.squire_type(t)),
             Result(ok, err) => {
@@ -634,7 +642,7 @@ var items: List<Item> = []
 Console.print(\"starting\")
 
 fn add(text: Str) -> Item {
-    let item = Item { id: len(items) + 1, text: text, done: false }
+    let item = Item { id: u32(len(items) + 1), text: text, done: false }
     items.push(item)
     print(\"added {item.id}\")
     item

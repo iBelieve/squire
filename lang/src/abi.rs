@@ -12,9 +12,10 @@
 //! differ, and with this representation the conversions that joining
 //! needs leave the bits as they are.
 //!
-//! WIT's integers are all Squire `Int`s for now: an `Int` that does not
-//! fit the WIT type is an error, as is a `u64` past `Int`'s largest.
+//! WIT's integers are Squire's sized integers (`u32` is `U32`; `s64` is
+//! `Int`), and `list<u8>` is `Bytes`.
 
+use crate::types::Width;
 use crate::value::{Held, Record, Value};
 use std::rc::Rc;
 
@@ -300,14 +301,7 @@ impl<'a> Abi<'a> {
         };
         Ok(match ty {
             Bool => Value::Bool(next()? as u32 != 0),
-            S8 => Value::Int(next()? as u8 as i8 as i64),
-            U8 => Value::Int(next()? as u8 as i64),
-            S16 => Value::Int(next()? as u16 as i16 as i64),
-            U16 => Value::Int(next()? as u16 as i64),
-            S32 => Value::Int(next()? as u32 as i32 as i64),
-            U32 => Value::Int(next()? as u32 as i64),
-            S64 => Value::Int(next()? as i64),
-            U64 => u64_to_int(next()?)?,
+            S8 | U8 | S16 | U16 | S32 | U32 | S64 | U64 => Value::of_bits(width(ty), next()?),
             F32 => Value::Float(f32::from_bits(next()? as u32) as f64),
             F64 => Value::Float(f64::from_bits(next()?)),
             Char => char_value(next()? as u32)?,
@@ -360,6 +354,14 @@ impl<'a> Abi<'a> {
                 let text = std::string::String::from_utf8(bytes).map_err(|_| "a string is not UTF-8")?;
                 Ok(Value::str(&text))
             }
+            AbiType::List(item) if **item == AbiType::U8 => {
+                let mut bytes = vec![0; len as usize];
+                mem.read(ptr, &mut bytes)?;
+                if owned {
+                    mem.free(ptr, len, 1);
+                }
+                Ok(Value::bytes(bytes))
+            }
             AbiType::List(item) => {
                 let (size, align) = self.layout(item);
                 let mut items = Vec::new();
@@ -389,14 +391,9 @@ impl<'a> Abi<'a> {
         };
         Ok(match ty {
             Bool => Value::Bool(int(mem, 1)? != 0),
-            S8 => Value::Int(int(mem, 1)? as u8 as i8 as i64),
-            U8 => Value::Int(int(mem, 1)? as i64),
-            S16 => Value::Int(int(mem, 2)? as u16 as i16 as i64),
-            U16 => Value::Int(int(mem, 2)? as i64),
-            S32 => Value::Int(int(mem, 4)? as u32 as i32 as i64),
-            U32 => Value::Int(int(mem, 4)? as i64),
-            S64 => Value::Int(int(mem, 8)? as i64),
-            U64 => u64_to_int(int(mem, 8)?)?,
+            S8 | U8 | S16 | U16 | S32 | U32 | S64 | U64 => {
+                Value::of_bits(width(ty), int(mem, size as usize)?)
+            }
             F32 => Value::Float(f32::from_bits(int(mem, 4)? as u32) as f64),
             F64 => Value::Float(f64::from_bits(int(mem, 8)?)),
             Char => char_value(int(mem, 4)? as u32)?,
@@ -467,8 +464,9 @@ impl<'a> Abi<'a> {
         use AbiType::*;
         match ty {
             Bool => out.push(as_bool(value)? as u64),
-            S8 | U8 | S16 | U16 | S32 | U32 => out.push(int_in_range(ty, value)? as u32 as u64),
-            S64 | U64 => out.push(int_in_range(ty, value)? as u64),
+            // A signed integer is an `i32` holding the same number.
+            S8 | S16 | S32 => out.push(int_bits(ty, value).map(|b| width(ty).value(b) as i32 as u32 as u64)?),
+            U8 | U16 | U32 | S64 | U64 => out.push(int_bits(ty, value)?),
             F32 => out.push((as_float(value)? as f32).to_bits() as u64),
             F64 => out.push(as_float(value)?.to_bits()),
             Char => out.push(as_char(value)? as u64),
@@ -507,6 +505,14 @@ impl<'a> Abi<'a> {
         allocs: &mut Allocs,
     ) -> Result<(u32, u32), String> {
         match (ty, value) {
+            (AbiType::List(item), Value::Bytes(bytes)) if **item == AbiType::U8 => {
+                let bytes = bytes.borrow();
+                let len = u32::try_from(bytes.len()).map_err(|_| "a list is too long")?;
+                let ptr = mem.alloc(len, 1)?;
+                allocs.push((ptr, len, 1));
+                mem.write(ptr, &bytes)?;
+                Ok((ptr, len))
+            }
             (AbiType::String, Value::Str(s)) => {
                 let len = u32::try_from(s.len()).map_err(|_| "a string is too long")?;
                 let ptr = mem.alloc(len, 1)?;
@@ -545,10 +551,9 @@ impl<'a> Abi<'a> {
         let put = |mem: &mut dyn Memory, bits: u64, len: usize| mem.write(ptr, &bits.to_le_bytes()[..len]);
         match ty {
             Bool => put(mem, as_bool(value)? as u64, 1),
-            S8 | U8 => put(mem, int_in_range(ty, value)? as u64, 1),
-            S16 | U16 => put(mem, int_in_range(ty, value)? as u64, 2),
-            S32 | U32 => put(mem, int_in_range(ty, value)? as u64, 4),
-            S64 | U64 => put(mem, int_in_range(ty, value)? as u64, 8),
+            S8 | U8 | S16 | U16 | S32 | U32 | S64 | U64 => {
+                put(mem, int_bits(ty, value)?, self.layout(ty).0 as usize)
+            }
             F32 => put(mem, (as_float(value)? as f32).to_bits() as u64, 4),
             F64 => put(mem, as_float(value)?.to_bits(), 8),
             Char => put(mem, as_char(value)? as u64, 4),
@@ -606,10 +611,19 @@ impl<'a> Abi<'a> {
     }
 }
 
-fn u64_to_int(n: u64) -> Result<Value, String> {
-    i64::try_from(n)
-        .map(Value::Int)
-        .map_err(|_| format!("{n} is too big for an Int"))
+/// The sized integer type a WIT integer type is.
+fn width(ty: &AbiType) -> Width {
+    match ty {
+        AbiType::S8 => Width::S8,
+        AbiType::U8 => Width::U8,
+        AbiType::S16 => Width::S16,
+        AbiType::U16 => Width::U16,
+        AbiType::S32 => Width::S32,
+        AbiType::U32 => Width::U32,
+        AbiType::S64 => Width::S64,
+        AbiType::U64 => Width::U64,
+        _ => unreachable!("an integer type"),
+    }
 }
 
 fn char_value(c: u32) -> Result<Value, String> {
@@ -638,6 +652,7 @@ fn type_word(ty: &AbiType) -> &'static str {
         AbiType::Bool => "Bool",
         AbiType::F32 | AbiType::F64 => "Float",
         AbiType::Char | AbiType::String => "Str",
+        AbiType::List(item) if **item == AbiType::U8 => "Bytes",
         AbiType::List(_) => "List",
         AbiType::Option(_) | AbiType::Result(..) | AbiType::Named(_) => "case or record",
         _ => "Int",
@@ -668,25 +683,12 @@ fn as_char(value: &Value) -> Result<u32, String> {
     Err(format!("expected one character, not {}", value.repr()))
 }
 
-/// An `Int` as the bits of the integer type `ty`, if it fits.
-fn int_in_range(ty: &AbiType, value: &Value) -> Result<i64, String> {
-    let Value::Int(n) = *value else {
-        return Err(format!("expected an Int, not {}", value.repr()));
-    };
-    let (min, max, name) = match ty {
-        AbiType::S8 => (i8::MIN as i64, i8::MAX as i64, "s8"),
-        AbiType::U8 => (0, u8::MAX as i64, "u8"),
-        AbiType::S16 => (i16::MIN as i64, i16::MAX as i64, "s16"),
-        AbiType::U16 => (0, u16::MAX as i64, "u16"),
-        AbiType::S32 => (i32::MIN as i64, i32::MAX as i64, "s32"),
-        AbiType::U32 => (0, u32::MAX as i64, "u32"),
-        AbiType::S64 => (i64::MIN, i64::MAX, "s64"),
-        _ => (0, i64::MAX, "u64"),
-    };
-    if n < min || n > max {
-        return Err(format!("{n} does not fit in a {name}"));
+/// The bits of an integer of the type `ty`.
+fn int_bits(ty: &AbiType, value: &Value) -> Result<u64, String> {
+    match value.bits() {
+        Some((w, bits)) if w == width(ty) => Ok(bits),
+        _ => Err(format!("expected a {}, not {}", width(ty).ty(), value.repr())),
     }
-    Ok(n)
 }
 
 fn record_fields<'v>(
@@ -805,7 +807,7 @@ mod tests {
         let item = record(
             "Item",
             vec![
-                ("id".into(), Value::Int(7)),
+                ("id".into(), Value::Sized(Width::U32, 7)),
                 ("text".into(), Value::str("milk")),
                 ("done".into(), Value::Bool(true)),
             ],
@@ -835,8 +837,24 @@ mod tests {
             "Some(\"é\")",
             Value::Case("Some".into(), Some(Held::new(Value::str("é")))),
         );
-        round_trip(abi, &AbiType::S8, "-128", Value::Int(-128));
-        round_trip(abi, &AbiType::U64, "9", Value::Int(9));
+        let s8 = |n| Value::of_int(Width::S8, n).unwrap();
+        round_trip(abi, &AbiType::S8, "-128", s8(-128));
+        let u64 = Value::of_int(Width::U64, u64::MAX.into()).unwrap();
+        round_trip(abi, &AbiType::U64, "18446744073709551615", u64);
+        round_trip(abi, &AbiType::S64, "-9", Value::Int(-9));
+        let bytes = AbiType::List(Box::new(AbiType::U8));
+        round_trip(abi, &bytes, "bytes([0x01, 0xff])", Value::bytes(vec![1, 255]));
+    }
+
+    #[test]
+    fn signed_integers_flatten_to_the_same_number() {
+        let abi = Abi { defs: &[] };
+        let mut mem = TestMemory::default();
+        let mut out = Vec::new();
+        let minus_one = Value::of_int(Width::S8, -1).unwrap();
+        abi.lower_flat(&mut mem, &AbiType::S8, &minus_one, &mut out, &mut Vec::new())
+            .unwrap();
+        assert_eq!(out, [0xffff_ffff]);
     }
 
     #[test]
@@ -856,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    fn values_that_do_not_fit_are_errors() {
+    fn values_of_another_type_are_errors() {
         let abi = Abi { defs: &[] };
         let mut mem = TestMemory::default();
         let mut out = Vec::new();
@@ -867,9 +885,15 @@ mod tests {
             &mut out,
             &mut Vec::new(),
         );
-        assert_eq!(err.err().unwrap(), "256 does not fit in a u8");
-        let err = abi.lift_flat(&mut mem, &AbiType::U64, &mut &[u64::MAX][..], false);
-        assert!(err.err().unwrap().contains("too big for an Int"));
+        assert_eq!(err.err().unwrap(), "expected a U8, not 256");
+        let err = abi.lower_flat(
+            &mut mem,
+            &AbiType::U8,
+            &Value::Sized(Width::U16, 1),
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert!(err.is_err());
         let err = abi.lift_flat(&mut mem, &AbiType::Char, &mut &[0xd800][..], false);
         assert!(err.is_err());
     }

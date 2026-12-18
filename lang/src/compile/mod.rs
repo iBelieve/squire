@@ -60,6 +60,14 @@ pub fn component(source: &str) -> Result<Vec<u8>, String> {
 /// imports the console's `print` and exports `run`, `memory` and
 /// `cabi_realloc` as the component model expects.
 pub fn module(source: &str) -> Result<Vec<u8>, String> {
+    // A file that names a world is a component of that world, with
+    // exports and imports (`crate::module`): squire-mkimage runs those with
+    // the interpreter for now. Compiled, a program is its top-level code.
+    if let Ok((world, _)) = crate::module::world_of(source) {
+        return Err(format!(
+            "this file is a component of the world {world}: squire build compiles programs (top-level code, no world line) for now, and squire-mkimage runs a world's file with the interpreter"
+        ));
+    }
     let prelude = parse(PRELUDE).map_err(|e| format!("the prelude: {}", e.message))?;
     let program = parse(source).map_err(|e| format!("syntax error: {e}"))?;
     let mut checker = Checker::recording();

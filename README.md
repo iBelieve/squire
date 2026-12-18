@@ -61,14 +61,14 @@ fn add(text: Str) -> Result<Item, Str> {
     if len(text) == 0 {
         return Err("say what to do: todo add TEXT")
     }
-    let item = Item { id: len(items) + 1, text: text, done: false }
+    let item = Item { id: u32(len(items) + 1), text: text, done: false }
     items.push(item)
     Console.print("added item {item.id}")
     Ok(item)
 }
 ```
 
-`tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and packs it into the interpreter's core module ([`lang/runtime`](lang/runtime)), with glue for each import and export, to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, and WIT's integers are `Int`s, checked at the boundary; resources, tuples and flags are not supported yet. Each such component carries its own copy of the interpreter for now (about 470 KB); the WebAssembly GC compiler will make them small.
+`tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and packs it into the interpreter's core module ([`lang/runtime`](lang/runtime)), with glue for each import and export, to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`) and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. Each such component carries its own copy of the interpreter for now (about 470 KB); the WebAssembly GC compiler will make them small.
 
 The network ([`wit/net.wit`](wit/net.wit)): three untrusted components, and only the last one reaches anything outside.
 
