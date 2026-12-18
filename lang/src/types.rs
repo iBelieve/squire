@@ -8,9 +8,15 @@ use std::rc::Rc;
 pub enum Ty {
     Nil,
     Bool,
+    /// A 64-bit signed integer (WIT's `s64`): the integer to use unless a
+    /// size matters.
     Int,
+    /// An integer of a given size, as WIT has them: `U8`, `S16`.
+    Sized(Width),
     Float,
     Str,
+    /// A buffer of bytes (WIT's `list<u8>`), which can change.
+    Bytes,
     /// `start..end`: a range of Ints.
     Range,
     List(Rc<Ty>),
@@ -26,7 +32,145 @@ pub enum Ty {
     Param(u32),
 }
 
+/// The size of an integer type, and whether it is signed. [`Width::S64`]
+/// is `Int`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Width {
+    U8,
+    U16,
+    U32,
+    U64,
+    S8,
+    S16,
+    S32,
+    S64,
+}
+
+impl Width {
+    /// The sized integer types, by name.
+    pub const ALL: [Width; 8] = [
+        Width::U8,
+        Width::U16,
+        Width::U32,
+        Width::U64,
+        Width::S8,
+        Width::S16,
+        Width::S32,
+        Width::S64,
+    ];
+
+    /// Its type's name; `Int` for [`Width::S64`].
+    pub fn name(self) -> &'static str {
+        match self {
+            Width::U8 => "U8",
+            Width::U16 => "U16",
+            Width::U32 => "U32",
+            Width::U64 => "U64",
+            Width::S8 => "S8",
+            Width::S16 => "S16",
+            Width::S32 => "S32",
+            Width::S64 => "Int",
+        }
+    }
+
+    /// Its type's name with "a" or "an" before it: "a U8", "an S8".
+    pub fn a_name(self) -> String {
+        let name = self.name();
+        let article = if name.starts_with(['I', 'S']) { "an" } else { "a" };
+        format!("{article} {name}")
+    }
+
+    /// The width a type's name names: `U8`, or `Int`.
+    pub fn named(name: &str) -> Option<Width> {
+        Width::ALL.into_iter().find(|w| w.name() == name)
+    }
+
+    /// Its type.
+    pub fn ty(self) -> Ty {
+        match self {
+            Width::S64 => Ty::Int,
+            width => Ty::Sized(width),
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            Width::U8 | Width::S8 => 8,
+            Width::U16 | Width::S16 => 16,
+            Width::U32 | Width::S32 => 32,
+            Width::U64 | Width::S64 => 64,
+        }
+    }
+
+    pub fn signed(self) -> bool {
+        matches!(self, Width::S8 | Width::S16 | Width::S32 | Width::S64)
+    }
+
+    /// The same size, signed the other way: `S16` for `U16`.
+    pub fn flip(self) -> Width {
+        match self {
+            Width::U8 => Width::S8,
+            Width::U16 => Width::S16,
+            Width::U32 => Width::S32,
+            Width::U64 => Width::S64,
+            Width::S8 => Width::U8,
+            Width::S16 => Width::U16,
+            Width::S32 => Width::U32,
+            Width::S64 => Width::U64,
+        }
+    }
+
+    pub fn min(self) -> i128 {
+        if self.signed() {
+            -(1 << (self.bits() - 1))
+        } else {
+            0
+        }
+    }
+
+    pub fn max(self) -> i128 {
+        if self.signed() {
+            (1 << (self.bits() - 1)) - 1
+        } else {
+            (1 << self.bits()) - 1
+        }
+    }
+
+    pub fn fits(self, n: i128) -> bool {
+        (self.min()..=self.max()).contains(&n)
+    }
+
+    /// Its bits, as many as it has, with the rest zero.
+    pub fn mask(self) -> u64 {
+        u64::MAX >> (64 - self.bits())
+    }
+
+    /// The number that `bits` (as many as it has) stand for.
+    pub fn value(self, bits: u64) -> i128 {
+        let bits = bits & self.mask();
+        if self.signed() && bits >> (self.bits() - 1) & 1 == 1 {
+            bits as i128 - (1i128 << self.bits())
+        } else {
+            bits as i128
+        }
+    }
+
+    /// `n`'s low bits, as many as it has: two's complement, cut to size.
+    pub fn bits_of(self, n: i128) -> u64 {
+        n as u64 & self.mask()
+    }
+}
+
 impl Ty {
+    /// An integer type's width.
+    pub fn width(&self) -> Option<Width> {
+        match self {
+            Ty::Int => Some(Width::S64),
+            Ty::Sized(width) => Some(*width),
+            _ => None,
+        }
+    }
+
     pub fn list(item: Ty) -> Ty {
         Ty::List(Rc::new(item))
     }
@@ -90,6 +234,8 @@ impl fmt::Display for Show<'_> {
             Ty::Nil => f.write_str("Nil"),
             Ty::Bool => f.write_str("Bool"),
             Ty::Int => f.write_str("Int"),
+            Ty::Sized(width) => f.write_str(width.name()),
+            Ty::Bytes => f.write_str("Bytes"),
             Ty::Float => f.write_str("Float"),
             Ty::Str => f.write_str("Str"),
             Ty::Range => f.write_str("Range"),
@@ -213,5 +359,27 @@ mod tests {
             Ty::result(Ty::option(Ty::Int), Ty::Str).to_string(),
             "Result<Option<Int>, Str>"
         );
+        assert_eq!(Ty::list(Width::U8.ty()).to_string(), "List<U8>");
+        assert_eq!(Width::S64.ty(), Ty::Int);
+    }
+
+    #[test]
+    fn widths_hold_their_numbers() {
+        assert_eq!((Width::U8.min(), Width::U8.max()), (0, 255));
+        assert_eq!((Width::S8.min(), Width::S8.max()), (-128, 127));
+        assert_eq!(Width::U64.max(), u64::MAX as i128);
+        assert_eq!(Width::S64.min(), i64::MIN as i128);
+        assert_eq!(Width::S8.bits_of(-1), 0xff);
+        assert_eq!(Width::S8.value(0xff), -1);
+        assert_eq!(Width::U8.value(0xff), 255);
+        assert_eq!(Width::S64.value(u64::MAX), -1);
+        assert_eq!(Width::U64.value(u64::MAX), u64::MAX as i128);
+        assert!(Width::U16.fits(65535) && !Width::U16.fits(65536) && !Width::U16.fits(-1));
+        for w in Width::ALL {
+            assert_eq!(Width::named(w.name()), Some(w));
+            assert_eq!(w.flip().flip(), w);
+            assert_eq!(w.value(w.bits_of(w.min())), w.min());
+            assert_eq!(w.value(w.bits_of(w.max())), w.max());
+        }
     }
 }

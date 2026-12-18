@@ -2,8 +2,8 @@
 
 use crate::check::Checker;
 use crate::interp::{Interp, range_len};
-use crate::types::Ty;
-use crate::value::Value;
+use crate::types::{Ty, Width};
+use crate::value::{Held, Value};
 
 /// A built-in function.
 ///
@@ -69,17 +69,21 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "len",
         walks: false,
-        doc: "len(x) -> Int       the length of a list, string or range",
+        doc: "len(x) -> Int       the length of a list, string, Bytes or range",
         check: |c, args| {
             arity(args, 1)?;
             match c.resolve(&args[0]) {
-                Ty::List(_) | Ty::Str | Ty::Range => Ok(Ty::Int),
-                ty => Err(format!("takes a list, string or range, not {}", c.display(&ty))),
+                Ty::List(_) | Ty::Str | Ty::Bytes | Ty::Range => Ok(Ty::Int),
+                ty => Err(format!(
+                    "takes a list, string, Bytes or range, not {}",
+                    c.display(&ty)
+                )),
             }
         },
         run: |interp, args| {
             let len = match &args[0] {
                 Value::List(items) => items.borrow().len() as i64,
+                Value::Bytes(bytes) => bytes.borrow().len() as i64,
                 Value::Str(s) => {
                     interp.charge_builtin(s.len())?;
                     s.chars().count() as i64
@@ -93,14 +97,27 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "push",
         walks: false,
-        doc: "push(xs, x)         add x to the end of the list xs",
+        doc: "push(xs, x)         add x to the end of the list (or Bytes) xs",
         check: |c, args| {
             arity(args, 2)?;
+            if c.resolve(&args[0]) == Ty::Bytes {
+                c.want(&args[1], &Ty::Sized(Width::U8), "the byte")?;
+                return Ok(Ty::Nil);
+            }
             c.want(&args[0], &Ty::list(args[1].clone()), "the list")?;
             Ok(Ty::Nil)
         },
         run: |_, mut args| {
             let item = args.pop().expect("two arguments");
+            if let Value::Bytes(bytes) = &args[0] {
+                let Value::Sized(Width::U8, byte) = item else {
+                    return Err("bad argument".into());
+                };
+                let mut bytes = bytes.borrow_mut();
+                Interp::check_len(bytes.len() + 1)?;
+                bytes.push(byte as u8);
+                return Ok(Value::Nil);
+            }
             let Value::List(items) = &args[0] else {
                 return Err("bad argument".into());
             };
@@ -113,28 +130,34 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "pop",
         walks: false,
-        doc: "pop(xs) -> T        take the last item off the list xs",
+        doc: "pop(xs) -> T        take the last item off the list (or Bytes) xs",
         check: |c, args| {
             arity(args, 1)?;
+            if c.resolve(&args[0]) == Ty::Bytes {
+                return Ok(Ty::Sized(Width::U8));
+            }
             let item = c.fresh();
             c.want(&args[0], &Ty::list(item.clone()), "the list")?;
             Ok(item)
         },
-        run: |_, args| {
-            let Value::List(items) = &args[0] else {
-                return Err("bad argument".into());
-            };
-            items.borrow_mut().pop().ok_or_else(|| "the list is empty".into())
+        run: |_, args| match &args[0] {
+            Value::List(items) => items.borrow_mut().pop().ok_or_else(|| "the list is empty".into()),
+            Value::Bytes(bytes) => match bytes.borrow_mut().pop() {
+                Some(byte) => Ok(Value::of_bits(Width::U8, byte.into())),
+                None => Err("the Bytes are empty".into()),
+            },
+            _ => Err("bad argument".into()),
         },
     },
     Builtin {
         name: "list",
         walks: true,
-        doc: "list(x) -> List     a new list of a range's Ints, a string's characters or a list's items",
+        doc: "list(x) -> List     a new list of a range's Ints, a string's characters, a list's items or Bytes' U8s",
         check: |c, args| {
             arity(args, 1)?;
             match c.resolve(&args[0]) {
                 Ty::Range => Ok(Ty::list(Ty::Int)),
+                Ty::Bytes => Ok(Ty::list(Ty::Sized(Width::U8))),
                 Ty::Str => Ok(Ty::list(Ty::Str)),
                 ty @ Ty::List(_) => Ok(ty),
                 ty => Err(format!("takes a range, string or list, not {}", c.display(&ty))),
@@ -150,6 +173,11 @@ pub const BUILTINS: &[Builtin] = &[
                 }
                 Value::Str(s) => s.chars().map(|c| Value::str(&c.to_string())).collect(),
                 Value::List(items) => items.borrow().clone(),
+                Value::Bytes(bytes) => bytes
+                    .borrow()
+                    .iter()
+                    .map(|b| Value::of_bits(Width::U8, (*b).into()))
+                    .collect(),
                 _ => return Err("bad argument".into()),
             }))
         },
@@ -157,16 +185,18 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "int",
         walks: true,
-        doc: "int(x) -> Int       a Float (rounded toward zero) or a Str as an Int",
+        doc: "int(x) -> Int       an integer, a Float (rounded toward zero) or a Str as an Int",
         check: |c, args| {
             arity(args, 1)?;
             match c.resolve(&args[0]) {
-                Ty::Int | Ty::Float | Ty::Str => Ok(Ty::Int),
-                ty => Err(format!("takes a Float or Str, not {}", c.display(&ty))),
+                _ if c.is_integer(&args[0]) => Ok(Ty::Int),
+                Ty::Float | Ty::Str => Ok(Ty::Int),
+                ty => Err(format!("takes an integer, Float or Str, not {}", c.display(&ty))),
             }
         },
         run: |_, args| match &args[0] {
             Value::Int(n) => Ok(Value::Int(*n)),
+            Value::Sized(..) => convert(&args[0], Width::S64),
             Value::Float(x) if x.is_finite() && x.abs() < 9.2e18 => Ok(Value::Int(*x as i64)),
             Value::Float(x) => Err(format!("{x} does not fit in an Int")),
             Value::Str(s) => s
@@ -180,16 +210,18 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "float",
         walks: true,
-        doc: "float(x) -> Float   an Int or a Str as a Float",
+        doc: "float(x) -> Float   an integer or a Str as a Float",
         check: |c, args| {
             arity(args, 1)?;
             match c.resolve(&args[0]) {
-                Ty::Int | Ty::Float | Ty::Str => Ok(Ty::Float),
-                ty => Err(format!("takes an Int or Str, not {}", c.display(&ty))),
+                _ if c.is_integer(&args[0]) => Ok(Ty::Float),
+                Ty::Float | Ty::Str => Ok(Ty::Float),
+                ty => Err(format!("takes an integer or Str, not {}", c.display(&ty))),
             }
         },
         run: |_, args| match &args[0] {
             Value::Int(n) => Ok(Value::Float(*n as f64)),
+            Value::Sized(width, bits) => Ok(Value::Float(width.value(*bits) as f64)),
             Value::Float(x) => Ok(Value::Float(*x)),
             Value::Str(s) => s
                 .trim()
@@ -247,16 +279,16 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "abs",
         walks: false,
-        doc: "abs(x)              the size of an Int or Float",
+        doc: "abs(x)              the size of an integer or Float",
         check: |c, args| {
             arity(args, 1)?;
             number(c, &args[0])
         },
         run: |_, args| match &args[0] {
-            Value::Int(n) => n
-                .checked_abs()
-                .map(Value::Int)
-                .ok_or_else(|| "Int overflow".into()),
+            value @ (Value::Int(_) | Value::Sized(..)) => {
+                let (width, n) = value.int().expect("an integer");
+                Value::of_int(width, n.abs()).ok_or_else(|| format!("{} overflow", width.name()))
+            }
             Value::Float(x) => Ok(Value::Float(x.abs())),
             _ => Err("bad argument".into()),
         },
@@ -264,14 +296,14 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "min",
         walks: false,
-        doc: "min(a, b)           the smaller of two Ints, Floats or Strs",
+        doc: "min(a, b)           the smaller of two integers, Floats or Strs",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, true)),
     },
     Builtin {
         name: "max",
         walks: false,
-        doc: "max(a, b)           the larger of two Ints, Floats or Strs",
+        doc: "max(a, b)           the larger of two integers, Floats or Strs",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, false)),
     },
@@ -292,13 +324,14 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "sort",
         walks: true,
-        doc: "sort(xs) -> List    a sorted copy of a list of Ints, Floats or Strs",
+        doc: "sort(xs) -> List    a sorted copy of a list of integers, Floats or Strs",
         check: |c, args| {
             arity(args, 1)?;
             let item = c.fresh();
             c.want(&args[0], &Ty::list(item.clone()), "the argument")?;
             match c.resolve(&item) {
-                Ty::Int | Ty::Float | Ty::Str => Ok(args[0].clone()),
+                _ if c.is_integer(&item) => Ok(args[0].clone()),
+                Ty::Float | Ty::Str => Ok(args[0].clone()),
                 Ty::Var(_) => Err("cannot tell what the list holds: add a type".into()),
                 ty => Err(format!("cannot sort {}s", c.display(&ty))),
             }
@@ -310,6 +343,7 @@ pub const BUILTINS: &[Builtin] = &[
             let mut items = items.borrow().clone();
             items.sort_by(|a, b| match (a, b) {
                 (Value::Int(a), Value::Int(b)) => a.cmp(b),
+                (Value::Sized(..), Value::Sized(..)) => a.int().map(|i| i.1).cmp(&b.int().map(|i| i.1)),
                 (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
                 (Value::Str(a), Value::Str(b)) => a.cmp(b),
                 _ => std::cmp::Ordering::Equal,
@@ -320,14 +354,14 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "slice",
         walks: true,
-        doc: "slice(x, start, end)   items start to end (not included) of a list or string",
+        doc: "slice(x, start, end)   items start to end (not included) of a list, string or Bytes",
         check: |c, args| {
             arity(args, 3)?;
             c.want(&args[1], &Ty::Int, "the start")?;
             c.want(&args[2], &Ty::Int, "the end")?;
             match c.resolve(&args[0]) {
-                ty @ (Ty::List(_) | Ty::Str) => Ok(ty),
-                ty => Err(format!("takes a list or string, not {}", c.display(&ty))),
+                ty @ (Ty::List(_) | Ty::Str | Ty::Bytes) => Ok(ty),
+                ty => Err(format!("takes a list, string or Bytes, not {}", c.display(&ty))),
             }
         },
         run: |_, args| {
@@ -346,6 +380,11 @@ pub const BUILTINS: &[Builtin] = &[
                     let items = items.borrow();
                     let (start, end) = bounds(items.len())?;
                     Ok(Value::list(items[start..end].to_vec()))
+                }
+                Value::Bytes(bytes) => {
+                    let bytes = bytes.borrow();
+                    let (start, end) = bounds(bytes.len())?;
+                    Ok(Value::bytes(bytes[start..end].to_vec()))
                 }
                 Value::Str(s) => {
                     let (start, end) = bounds(s.chars().count())?;
@@ -372,8 +411,257 @@ pub const BUILTINS: &[Builtin] = &[
             (_, why) => Err(why.display()),
         },
     },
+    Builtin {
+        name: "u8",
+        walks: false,
+        doc: "u8(x) -> U8         an integer as a U8 (0 to 255); an error if it does not fit",
+        check: |c, args| to_width(c, args, Width::U8),
+        run: |_, args| convert(&args[0], Width::U8),
+    },
+    Builtin {
+        name: "u16",
+        walks: false,
+        doc: "u16(x) -> U16       an integer as a U16; also u32, u64, s8, s16, s32 and int",
+        check: |c, args| to_width(c, args, Width::U16),
+        run: |_, args| convert(&args[0], Width::U16),
+    },
+    Builtin {
+        name: "u32",
+        walks: false,
+        doc: "u32(x) -> U32       an integer as a U32",
+        check: |c, args| to_width(c, args, Width::U32),
+        run: |_, args| convert(&args[0], Width::U32),
+    },
+    Builtin {
+        name: "u64",
+        walks: false,
+        doc: "u64(x) -> U64       an integer as a U64",
+        check: |c, args| to_width(c, args, Width::U64),
+        run: |_, args| convert(&args[0], Width::U64),
+    },
+    Builtin {
+        name: "s8",
+        walks: false,
+        doc: "s8(x) -> S8         an integer as an S8 (-128 to 127)",
+        check: |c, args| to_width(c, args, Width::S8),
+        run: |_, args| convert(&args[0], Width::S8),
+    },
+    Builtin {
+        name: "s16",
+        walks: false,
+        doc: "s16(x) -> S16       an integer as an S16",
+        check: |c, args| to_width(c, args, Width::S16),
+        run: |_, args| convert(&args[0], Width::S16),
+    },
+    Builtin {
+        name: "s32",
+        walks: false,
+        doc: "s32(x) -> S32       an integer as an S32",
+        check: |c, args| to_width(c, args, Width::S32),
+        run: |_, args| convert(&args[0], Width::S32),
+    },
+    Builtin {
+        name: "signed",
+        walks: false,
+        doc: "signed(x)           the same bits as a signed integer: S8 for a U8, Int for a U64",
+        check: |c, args| {
+            arity(args, 1)?;
+            match c.concrete(&args[0]).width() {
+                Some(w) if !w.signed() => Ok(w.flip().ty()),
+                _ => Err(format!("takes an unsigned integer, not {}", c.display(&args[0]))),
+            }
+        },
+        run: |_, args| match args[0].bits() {
+            Some((width, bits)) => Ok(Value::of_bits(width.flip(), bits)),
+            None => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "unsigned",
+        walks: false,
+        doc: "unsigned(x)         the same bits as an unsigned integer: U8 for an S8, U64 for an Int",
+        check: |c, args| {
+            arity(args, 1)?;
+            match c.concrete(&args[0]).width() {
+                Some(w) if w.signed() => Ok(w.flip().ty()),
+                _ => Err(format!("takes a signed integer, not {}", c.display(&args[0]))),
+            }
+        },
+        run: |_, args| match args[0].bits() {
+            Some((width, bits)) => Ok(Value::of_bits(width.flip(), bits)),
+            None => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "wrapping_add",
+        walks: false,
+        doc: "wrapping_add(a, b)  a + b, wrapping around instead of overflowing",
+        check: wrapping,
+        run: |_, args| wrap(&args, i128::wrapping_add),
+    },
+    Builtin {
+        name: "wrapping_sub",
+        walks: false,
+        doc: "wrapping_sub(a, b)  a - b, wrapping around instead of overflowing",
+        check: wrapping,
+        run: |_, args| wrap(&args, i128::wrapping_sub),
+    },
+    Builtin {
+        name: "wrapping_mul",
+        walks: false,
+        doc: "wrapping_mul(a, b)  a * b, wrapping around instead of overflowing",
+        check: wrapping,
+        run: |_, args| wrap(&args, i128::wrapping_mul),
+    },
+    Builtin {
+        name: "hex",
+        walks: true,
+        doc: "hex(x) -> Str       an integer's bits or Bytes in hex; a sized integer has all its digits",
+        check: |c, args| {
+            arity(args, 1)?;
+            if c.resolve(&args[0]) == Ty::Bytes {
+                return Ok(Ty::Str);
+            }
+            integer(c, &args[0], "the argument")?;
+            Ok(Ty::Str)
+        },
+        run: |interp, args| match &args[0] {
+            Value::Int(n) => Ok(Value::str(&format!("{n:x}"))),
+            Value::Sized(width, bits) => Ok(Value::str(&format!(
+                "{bits:0digits$x}",
+                digits = width.bits() as usize / 4
+            ))),
+            Value::Bytes(bytes) => {
+                let bytes = bytes.borrow();
+                Interp::check_len(bytes.len() * 2)?;
+                interp.charge_builtin(bytes.len())?;
+                let mut text = String::with_capacity(bytes.len() * 2);
+                for byte in bytes.iter() {
+                    text.push_str(&format!("{byte:02x}"));
+                }
+                Ok(Value::str(&text))
+            }
+            _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "bytes",
+        walks: true,
+        doc: "bytes(x) -> Bytes   new Bytes: x zeros (an Int), a List<U8>'s, a Str's UTF-8, or a copy",
+        check: |c, args| {
+            arity(args, 1)?;
+            match c.resolve(&args[0]) {
+                Ty::Str | Ty::Bytes => {}
+                Ty::List(_) => c.want(&args[0], &Ty::list(Ty::Sized(Width::U8)), "the list")?,
+                _ if c.is_integer(&args[0]) => c.want(&args[0], &Ty::Int, "the length")?,
+                Ty::Var(_) => return Err("cannot tell what to make Bytes of: add a type".into()),
+                ty => {
+                    return Err(format!(
+                        "takes an Int, a List<U8>, a Str or Bytes, not {}",
+                        c.display(&ty)
+                    ));
+                }
+            }
+            Ok(Ty::Bytes)
+        },
+        run: |interp, args| {
+            Ok(Value::bytes(match &args[0] {
+                Value::Int(n) => {
+                    let n = usize::try_from(*n).map_err(|_| format!("cannot make {n} bytes"))?;
+                    Interp::check_len(n)?;
+                    interp.charge_builtin(n)?;
+                    vec![0; n]
+                }
+                Value::List(items) => items
+                    .borrow()
+                    .iter()
+                    .map(|item| match item {
+                        Value::Sized(Width::U8, byte) => Ok(*byte as u8),
+                        _ => Err("bad argument".to_string()),
+                    })
+                    .collect::<Result<_, _>>()?,
+                Value::Str(s) => s.as_bytes().to_vec(),
+                Value::Bytes(bytes) => bytes.borrow().clone(),
+                _ => return Err("bad argument".into()),
+            }))
+        },
+    },
+    Builtin {
+        name: "utf8",
+        walks: true,
+        doc: "utf8(b) -> Option<Str>   Bytes as text, or None if they are not UTF-8",
+        check: |c, args| {
+            arity(args, 1)?;
+            c.want(&args[0], &Ty::Bytes, "the argument")?;
+            Ok(Ty::option(Ty::Str))
+        },
+        run: |_, args| {
+            let Value::Bytes(bytes) = &args[0] else {
+                return Err("bad argument".into());
+            };
+            Ok(match std::str::from_utf8(&bytes.borrow()) {
+                Ok(text) => Value::Case("Some".into(), Some(Held::new(Value::str(text)))),
+                Err(_) => Value::Case("None".into(), None),
+            })
+        },
+    },
+    Builtin {
+        name: "u16_be",
+        walks: false,
+        doc: "u16_be(b, at) -> U16   the big-endian U16 at byte at of b; also u32_be, u64_be",
+        check: |c, args| read_check(c, args, Width::U16),
+        run: |_, args| read(&args, Width::U16, true),
+    },
+    Builtin {
+        name: "u16_le",
+        walks: false,
+        doc: "u16_le(b, at) -> U16   the little-endian U16 at byte at of b; also u32_le, u64_le",
+        check: |c, args| read_check(c, args, Width::U16),
+        run: |_, args| read(&args, Width::U16, false),
+    },
+    Builtin {
+        name: "u32_be",
+        walks: false,
+        doc: "u32_be(b, at) -> U32",
+        check: |c, args| read_check(c, args, Width::U32),
+        run: |_, args| read(&args, Width::U32, true),
+    },
+    Builtin {
+        name: "u32_le",
+        walks: false,
+        doc: "u32_le(b, at) -> U32",
+        check: |c, args| read_check(c, args, Width::U32),
+        run: |_, args| read(&args, Width::U32, false),
+    },
+    Builtin {
+        name: "u64_be",
+        walks: false,
+        doc: "u64_be(b, at) -> U64",
+        check: |c, args| read_check(c, args, Width::U64),
+        run: |_, args| read(&args, Width::U64, true),
+    },
+    Builtin {
+        name: "u64_le",
+        walks: false,
+        doc: "u64_le(b, at) -> U64",
+        check: |c, args| read_check(c, args, Width::U64),
+        run: |_, args| read(&args, Width::U64, false),
+    },
+    Builtin {
+        name: "set_be",
+        walks: false,
+        doc: "set_be(b, at, x)    write the integer x into b at byte at, big-endian, in as many bytes as its type has",
+        check: write_check,
+        run: |_, args| write(&args, true),
+    },
+    Builtin {
+        name: "set_le",
+        walks: false,
+        doc: "set_le(b, at, x)    write x little-endian, like set_be",
+        check: write_check,
+        run: |_, args| write(&args, false),
+    },
 ];
-
 fn arity(args: &[Ty], n: usize) -> Result<(), String> {
     if args.len() == n {
         return Ok(());
@@ -387,17 +675,140 @@ fn arity(args: &[Ty], n: usize) -> Result<(), String> {
 
 fn number(c: &mut Checker, ty: &Ty) -> Result<Ty, String> {
     match c.resolve(ty) {
-        ty @ (Ty::Int | Ty::Float) => Ok(ty),
-        ty => Err(format!("takes an Int or Float, not {}", c.display(&ty))),
+        _ if c.is_integer(ty) => Ok(ty.clone()),
+        ty @ Ty::Float => Ok(ty),
+        ty => Err(format!("takes an integer or Float, not {}", c.display(&ty))),
     }
+}
+
+/// An integer type, or an unknown that must be one.
+fn integer(c: &mut Checker, ty: &Ty, what: &str) -> Result<Ty, String> {
+    if c.is_integer(ty) {
+        return Ok(c.resolve(ty));
+    }
+    let int = c.fresh_int();
+    if c.unify(ty, &int) {
+        return Ok(int);
+    }
+    Err(format!("{what} should be an integer, not {}", c.display(ty)))
+}
+
+/// The type rule of a conversion to `width`: from any integer.
+fn to_width(c: &mut Checker, args: &[Ty], width: Width) -> Result<Ty, String> {
+    arity(args, 1)?;
+    // (A literal argument was checked as a `width` already.)
+    integer(c, &args[0], "the argument")?;
+    Ok(width.ty())
+}
+
+/// The integer `value` as a `width`, if it fits.
+fn convert(value: &Value, width: Width) -> Result<Value, String> {
+    let Some((_, n)) = value.int() else {
+        return Err("bad argument".into());
+    };
+    Value::of_int(width, n).ok_or_else(|| {
+        format!(
+            "{n} does not fit in {} ({} to {})",
+            width.a_name(),
+            width.min(),
+            width.max()
+        )
+    })
+}
+
+/// The type rule of `wrapping_add` and the like: two of one integer type.
+fn wrapping(c: &mut Checker, args: &[Ty]) -> Result<Ty, String> {
+    arity(args, 2)?;
+    c.want(&args[1], &args[0], "the second argument")?;
+    integer(c, &args[0], "the first argument")
+}
+
+/// `a op b` in `a`'s type, wrapping around (two's complement) instead of
+/// overflowing.
+fn wrap(args: &[Value], op: fn(i128, i128) -> i128) -> Result<Value, String> {
+    let (Some((width, a)), Some((_, b))) = (args[0].int(), args[1].int()) else {
+        return Err("bad arguments".into());
+    };
+    // Wrapping in 128 bits keeps the low 64 right.
+    Ok(Value::of_bits(width, width.bits_of(op(a, b))))
+}
+
+/// The type rule of a read of a `width` out of Bytes, at an Int.
+fn read_check(c: &mut Checker, args: &[Ty], width: Width) -> Result<Ty, String> {
+    arity(args, 2)?;
+    c.want(&args[0], &Ty::Bytes, "the Bytes")?;
+    c.want(&args[1], &Ty::Int, "where to read")?;
+    Ok(width.ty())
+}
+
+/// Where in `bytes` a `size`-byte number at `at` is, if it is all there.
+fn place(bytes: &[u8], at: &Value, size: usize) -> Result<std::ops::Range<usize>, String> {
+    let Value::Int(at) = at else {
+        return Err("bad argument".into());
+    };
+    match usize::try_from(*at) {
+        Ok(start) if start <= bytes.len() && bytes.len() - start >= size => Ok(start..start + size),
+        _ => Err(format!(
+            "{size} bytes at {at} are not within the {} there are",
+            bytes.len()
+        )),
+    }
+}
+
+/// Read a `width` out of Bytes: big-endian or little-endian.
+fn read(args: &[Value], width: Width, big: bool) -> Result<Value, String> {
+    let Value::Bytes(bytes) = &args[0] else {
+        return Err("bad argument".into());
+    };
+    let bytes = bytes.borrow();
+    let size = width.bits() as usize / 8;
+    let at = place(&bytes, &args[1], size)?;
+    let mut buf = [0; 8];
+    if big {
+        buf[8 - size..].copy_from_slice(&bytes[at]);
+        Ok(Value::of_bits(width, u64::from_be_bytes(buf)))
+    } else {
+        buf[..size].copy_from_slice(&bytes[at]);
+        Ok(Value::of_bits(width, u64::from_le_bytes(buf)))
+    }
+}
+
+/// The type rule of `set_be` and `set_le`: the value's type says how many
+/// bytes it takes, so it must be known.
+fn write_check(c: &mut Checker, args: &[Ty]) -> Result<Ty, String> {
+    arity(args, 3)?;
+    c.want(&args[0], &Ty::Bytes, "the Bytes")?;
+    c.want(&args[1], &Ty::Int, "where to write")?;
+    if c.is_int_var(&args[2]) {
+        return Err("cannot tell how many bytes to write: give the value a type, like u16(x)".into());
+    }
+    integer(c, &args[2], "the value")?;
+    Ok(Ty::Nil)
+}
+
+/// Write an integer into Bytes, in as many bytes as its type has.
+fn write(args: &[Value], big: bool) -> Result<Value, String> {
+    let (Value::Bytes(bytes), Some((width, bits))) = (&args[0], args[2].bits()) else {
+        return Err("bad arguments".into());
+    };
+    let mut bytes = bytes.borrow_mut();
+    let size = width.bits() as usize / 8;
+    let at = place(&bytes, &args[1], size)?;
+    if big {
+        bytes[at].copy_from_slice(&bits.to_be_bytes()[8 - size..]);
+    } else {
+        bytes[at].copy_from_slice(&bits.to_le_bytes()[..size]);
+    }
+    Ok(Value::Nil)
 }
 
 fn ordered_pair(c: &mut Checker, args: &[Ty]) -> Result<Ty, String> {
     arity(args, 2)?;
     c.want(&args[1], &args[0], "the second argument")?;
     match c.resolve(&args[0]) {
-        ty @ (Ty::Int | Ty::Float | Ty::Str) => Ok(ty),
-        ty => Err(format!("takes Ints, Floats or Strs, not {}", c.display(&ty))),
+        _ if c.is_integer(&args[0]) => Ok(args[0].clone()),
+        ty @ (Ty::Float | Ty::Str) => Ok(ty),
+        ty => Err(format!("takes integers, Floats or Strs, not {}", c.display(&ty))),
     }
 }
 
@@ -407,6 +818,7 @@ fn pick(mut args: Vec<Value>, smaller: bool) -> Value {
     let a = args.pop().expect("two arguments");
     let less = match (&a, &b) {
         (Value::Int(x), Value::Int(y)) => x <= y,
+        (Value::Sized(..), Value::Sized(..)) => a.int().map(|i| i.1) <= b.int().map(|i| i.1),
         (Value::Float(x), Value::Float(y)) => x <= y,
         (Value::Str(x), Value::Str(y)) => x <= y,
         _ => true,

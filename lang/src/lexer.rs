@@ -13,7 +13,9 @@ use std::rc::Rc;
 /// A token.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
-    Int(i64),
+    /// An integer literal: its type comes from where it is used (`Int`
+    /// unless something says otherwise), so it can be as big as a `U64`.
+    Int(u64),
     Float(f64),
     Str(Rc<str>),
     Ident(Rc<str>),
@@ -62,6 +64,11 @@ pub enum Tok {
     MinusAssign,
     StarAssign,
     SlashAssign,
+    AmpAssign,
+    PipeAssign,
+    CaretAssign,
+    ShlAssign,
+    ShrAssign,
     Eq,
     Ne,
     Lt,
@@ -73,6 +80,11 @@ pub enum Tok {
     Star,
     Slash,
     Percent,
+    Amp,
+    Pipe,
+    Caret,
+    Shl,
+    Shr,
     Bang,
     AndAnd,
     OrOr,
@@ -129,6 +141,11 @@ impl fmt::Display for Tok {
             Tok::MinusAssign => "-=",
             Tok::StarAssign => "*=",
             Tok::SlashAssign => "/=",
+            Tok::AmpAssign => "&=",
+            Tok::PipeAssign => "|=",
+            Tok::CaretAssign => "^=",
+            Tok::ShlAssign => "<<=",
+            Tok::ShrAssign => ">>=",
             Tok::Eq => "==",
             Tok::Ne => "!=",
             Tok::Lt => "<",
@@ -140,6 +157,11 @@ impl fmt::Display for Tok {
             Tok::Star => "*",
             Tok::Slash => "/",
             Tok::Percent => "%",
+            Tok::Amp => "&",
+            Tok::Pipe => "|",
+            Tok::Caret => "^",
+            Tok::Shl => "<<",
+            Tok::Shr => ">>",
             Tok::Bang => "!",
             Tok::AndAnd => "&&",
             Tok::OrOr => "||",
@@ -227,6 +249,27 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                     i += 1;
                 }
             }
+            b'0' if matches!(bytes.get(i + 1), Some(b'x' | b'b' | b'o')) => {
+                // `0xff`, `0b1010`, `0o17`.
+                let radix = match bytes[i + 1] {
+                    b'x' => 16,
+                    b'b' => 2,
+                    _ => 8,
+                };
+                i += 2;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let digits: String = source[start + 2..i].chars().filter(|&c| c != '_').collect();
+                let n = u64::from_str_radix(&digits, radix).map_err(|e| {
+                    let text = &source[start..i];
+                    match e.kind() {
+                        std::num::IntErrorKind::PosOverflow => error(line, too_big(text)),
+                        _ => error(line, format!("bad number {text}")),
+                    }
+                })?;
+                push(&mut tokens, Tok::Int(n));
+            }
             b'0'..=b'9' => {
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
@@ -246,10 +289,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                             .map_err(|_| error(line, format!("bad number {text}")))?,
                     )
                 } else {
-                    Tok::Int(
-                        text.parse()
-                            .map_err(|_| error(line, format!("{text} is too big for an Int")))?,
-                    )
+                    Tok::Int(text.parse().map_err(|_| error(line, too_big(&text)))?)
                 };
                 push(&mut tokens, tok);
             }
@@ -355,49 +395,62 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
             }
             _ => {
                 let two = bytes.get(i..i + 2);
-                let (tok, len) = match two {
-                    Some(b"..") => (Tok::DotDot, 2),
-                    Some(b"->") => (Tok::Arrow, 2),
-                    Some(b"=>") => (Tok::FatArrow, 2),
-                    Some(b"+=") => (Tok::PlusAssign, 2),
-                    Some(b"-=") => (Tok::MinusAssign, 2),
-                    Some(b"*=") => (Tok::StarAssign, 2),
-                    Some(b"/=") => (Tok::SlashAssign, 2),
-                    Some(b"==") => (Tok::Eq, 2),
-                    Some(b"!=") => (Tok::Ne, 2),
-                    Some(b"<=") => (Tok::Le, 2),
-                    Some(b">=") => (Tok::Ge, 2),
-                    Some(b"&&") => (Tok::AndAnd, 2),
-                    Some(b"||") => (Tok::OrOr, 2),
-                    _ => {
-                        let tok = match c {
-                            b'(' => Tok::LParen,
-                            b')' => Tok::RParen,
-                            b'[' => Tok::LBracket,
-                            b']' => Tok::RBracket,
-                            b'{' => Tok::LBrace,
-                            b'}' => Tok::RBrace,
-                            b',' => Tok::Comma,
-                            b':' => Tok::Colon,
-                            b';' => Tok::Semi,
-                            b'.' => Tok::Dot,
-                            b'=' => Tok::Assign,
-                            b'<' => Tok::Lt,
-                            b'>' => Tok::Gt,
-                            b'+' => Tok::Plus,
-                            b'-' => Tok::Minus,
-                            b'*' => Tok::Star,
-                            b'/' => Tok::Slash,
-                            b'%' => Tok::Percent,
-                            b'!' => Tok::Bang,
-                            b'?' => Tok::Question,
-                            _ => {
-                                let ch = source[i..].chars().next().unwrap_or('?');
-                                return Err(error(line, format!("unexpected character {ch:?}")));
-                            }
-                        };
-                        (tok, 1)
-                    }
+                let three = bytes.get(i..i + 3);
+                let (tok, len) = match (three, two) {
+                    (Some(b"<<="), _) => (Tok::ShlAssign, 3),
+                    (Some(b">>="), _) => (Tok::ShrAssign, 3),
+                    (_, two) => match two {
+                        Some(b"..") => (Tok::DotDot, 2),
+                        Some(b"->") => (Tok::Arrow, 2),
+                        Some(b"=>") => (Tok::FatArrow, 2),
+                        Some(b"+=") => (Tok::PlusAssign, 2),
+                        Some(b"-=") => (Tok::MinusAssign, 2),
+                        Some(b"*=") => (Tok::StarAssign, 2),
+                        Some(b"/=") => (Tok::SlashAssign, 2),
+                        Some(b"==") => (Tok::Eq, 2),
+                        Some(b"!=") => (Tok::Ne, 2),
+                        Some(b"<=") => (Tok::Le, 2),
+                        Some(b">=") => (Tok::Ge, 2),
+                        Some(b"&&") => (Tok::AndAnd, 2),
+                        Some(b"||") => (Tok::OrOr, 2),
+                        Some(b"&=") => (Tok::AmpAssign, 2),
+                        Some(b"|=") => (Tok::PipeAssign, 2),
+                        Some(b"^=") => (Tok::CaretAssign, 2),
+                        Some(b"<<") => (Tok::Shl, 2),
+                        Some(b">>") => (Tok::Shr, 2),
+                        _ => {
+                            let tok = match c {
+                                b'(' => Tok::LParen,
+                                b')' => Tok::RParen,
+                                b'[' => Tok::LBracket,
+                                b']' => Tok::RBracket,
+                                b'{' => Tok::LBrace,
+                                b'}' => Tok::RBrace,
+                                b',' => Tok::Comma,
+                                b':' => Tok::Colon,
+                                b';' => Tok::Semi,
+                                b'.' => Tok::Dot,
+                                b'=' => Tok::Assign,
+                                b'<' => Tok::Lt,
+                                b'>' => Tok::Gt,
+                                b'+' => Tok::Plus,
+                                b'-' => Tok::Minus,
+                                b'*' => Tok::Star,
+                                b'/' => Tok::Slash,
+                                b'%' => Tok::Percent,
+                                b'&' => Tok::Amp,
+                                b'|' => Tok::Pipe,
+                                b'^' => Tok::Caret,
+                                b'!' => Tok::Bang,
+                                b'?' => Tok::Question,
+                                _ => {
+                                    let ch = source[i..].chars().next().unwrap_or('?');
+                                    return Err(error(line, format!("unexpected character {ch:?}")));
+                                }
+                            };
+                            (tok, 1)
+                        }
+                    },
                 };
                 match tok {
                     Tok::LParen => open.push(b'('),
@@ -419,6 +472,10 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
         line,
     });
     Ok(tokens)
+}
+
+fn too_big(text: &str) -> String {
+    format!("{text} is too big: integers go up to {} (a U64)", u64::MAX)
 }
 
 /// Where the code that starts at `start`, inside a string's braces, ends:
@@ -474,6 +531,20 @@ mod tests {
             ]
         );
         assert!(lex("99999999999999999999").is_err());
+        assert_eq!(
+            toks("0xff 0b1010 0o17 0xFFFF_FFFF_FFFF_FFFF 18446744073709551615"),
+            [
+                Tok::Int(255),
+                Tok::Int(10),
+                Tok::Int(15),
+                Tok::Int(u64::MAX),
+                Tok::Int(u64::MAX),
+                Tok::Eof
+            ]
+        );
+        assert!(lex("0x1_0000_0000_0000_0000").is_err());
+        assert!(lex("0x").is_err());
+        assert!(lex("0b2").is_err());
         assert!(lex("\"open").is_err());
         assert!(lex("@").is_err());
     }
@@ -528,6 +599,28 @@ mod tests {
 
     #[test]
     fn keywords_operators_and_comments() {
+        assert_eq!(
+            toks("a & b | c ^ d << e >> f &= |= ^= <<= >>="),
+            [
+                Tok::Ident("a".into()),
+                Tok::Amp,
+                Tok::Ident("b".into()),
+                Tok::Pipe,
+                Tok::Ident("c".into()),
+                Tok::Caret,
+                Tok::Ident("d".into()),
+                Tok::Shl,
+                Tok::Ident("e".into()),
+                Tok::Shr,
+                Tok::Ident("f".into()),
+                Tok::AmpAssign,
+                Tok::PipeAssign,
+                Tok::CaretAssign,
+                Tok::ShlAssign,
+                Tok::ShrAssign,
+                Tok::Eof
+            ]
+        );
         assert_eq!(
             toks("let x += -> // a comment\n!="),
             [
