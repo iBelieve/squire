@@ -1,0 +1,8 @@
+package squire:shell@0.1.0;
+
+/// The shell (`system/shell`): a program on the serial terminal that can
+/// also ask for entropy, for its `random` command.
+world shell {
+  include squire:serial/terminal-app@0.1.0;
+  import squire:random/entropy@0.1.0;
+}

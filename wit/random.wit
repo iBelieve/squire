@@ -1,0 +1,20 @@
+package squire:random@0.1.0;
+
+/// Entropy: unpredictable bytes from hardware, as a driver serves them
+/// (the virtio foundation milestone). Randomness is a capability like the
+/// clock: a component gets it only through a link.
+///
+/// The function returns a `result` with a message as the error, so a
+/// caller linked to the driver through the kernel gets an error, not a
+/// trap, if the driver traps.
+interface entropy {
+  /// `len` bytes of entropy, 1 to 4096.
+  read: func(len: u32) -> result<list<u8>, string>;
+}
+
+/// An entropy driver: drives a virtio entropy device the kernel gives it,
+/// and serves its bytes.
+world driver {
+  include squire:virtio/driver@0.1.0;
+  export entropy;
+}

@@ -1,0 +1,119 @@
+package squire:virtio@0.1.0;
+
+/// Memory a device can read and write (DMA).
+///
+/// A buffer is physically contiguous memory from the kernel, zeroed when it
+/// is made. Its holder reads and writes its bytes, but never learns where
+/// it is: only the kernel puts addresses in front of a device. That is what
+/// keeps a driver untrusted although its device writes to memory (the
+/// virtio foundation milestone).
+interface dma {
+  resource buffer {
+    /// How many bytes it has.
+    size: func() -> u32;
+
+    /// `len` bytes from byte `offset`. Traps if that goes past its end.
+    read: func(offset: u32, len: u32) -> list<u8>;
+
+    /// Write `bytes` at byte `offset`. Traps if that goes past its end.
+    write: func(offset: u32, bytes: list<u8>);
+  }
+
+  /// A new buffer of `size` bytes, 1 to 65536, all zero. An error if the
+  /// driver's buffers would come to more than 1 MiB, or the kernel has no
+  /// memory for it.
+  allocate: func(size: u32) -> result<buffer, string>;
+}
+
+/// A virtqueue: the rings a driver and its device trade buffers through.
+///
+/// The kernel owns the rings. A driver hands the kernel a chain of buffers,
+/// the kernel writes their addresses into the ring and tells the device,
+/// and the buffers are the kernel's until the device is done with them.
+/// Then the driver gets them back, with what the device wrote in them.
+interface virtqueue {
+  use dma.{buffer};
+
+  /// One buffer of a chain.
+  record part {
+    buffer: buffer,
+    /// How many of its bytes the device uses, from its start: 1 to its
+    /// size.
+    len: u32,
+    /// Whether the device writes these bytes (otherwise it reads them).
+    /// The parts the device reads come first in a chain.
+    device-writes: bool,
+  }
+
+  /// A chain the device is done with.
+  record used {
+    /// What `submit` returned for it.
+    token: u32,
+    /// How many bytes the device wrote into the chain's device-writable
+    /// parts, in order.
+    written: u32,
+    /// The chain's buffers, in the order they were submitted.
+    buffers: list<buffer>,
+  }
+
+  resource queue {
+    /// How many buffers it can hold at once.
+    size: func() -> u32;
+
+    /// How many more buffers it can take now.
+    room: func() -> u32;
+
+    /// Give the device `chain`, and return a token for it. Traps if the
+    /// chain is empty, has a part longer than its buffer, a part the
+    /// device writes before one it reads, or more parts than `room`.
+    submit: func(chain: list<part>) -> u32;
+
+    /// A chain the device is done with, if there is one, without waiting.
+    poll: func() -> option<used>;
+
+    /// Wait for the device to be done with a chain, and return it. Other
+    /// tasks run meanwhile.
+    wait: func() -> used;
+  }
+}
+
+/// A virtio device, as the kernel hands it to its driver: init's graph
+/// links this import to the kernel with a device's name (`device <- kernel
+/// virtio-rng`). A device has one driver at a time.
+///
+/// The kernel drives the virtio-mmio transport itself: resetting the
+/// device, agreeing on features, and setting up its queues. The driver
+/// sees the device's own part: its type, features, configuration and
+/// queues. When the driver is gone, the kernel resets the device before it
+/// frees any buffer the device still had.
+interface device {
+  use virtqueue.{queue};
+
+  /// The virtio device type, such as 4 for an entropy source.
+  device-type: func() -> u32;
+
+  /// The device-specific feature bits it offers (bits 0 to 23).
+  features: func() -> u64;
+
+  /// Reset the device, accept `features` (some of what it offers), set up
+  /// a queue for each of `queue-sizes` (each a power of two, at most 256
+  /// and at most what the device can take), and start it. Once per driver.
+  /// An error if a feature is not on offer, a queue cannot be set up, or
+  /// the device refuses.
+  start: func(features: u64, queue-sizes: list<u16>) -> result<list<queue>, string>;
+
+  /// The configuration space's generation: if it changes between two
+  /// reads, the configuration changed in between.
+  config-generation: func() -> u32;
+
+  /// Read the configuration field at byte `offset`, 1, 2 or 4 bytes wide
+  /// (aligned to its width). Traps outside the configuration space.
+  read-config: func(offset: u32, width: u8) -> u32;
+}
+
+/// A virtio driver: a component that gets a virtio device and nothing else
+/// from the kernel, except the console to log on.
+world driver {
+  import squire:console/console@0.1.0;
+  import device;
+}

@@ -1,26 +1,30 @@
-//! Devices that drivers get (milestone 8): a device's registers and its
-//! interrupt line, as `squire:hw/device` (`wit/hw.wit`) hands them to the
-//! one component the composition graph links to the device.
+//! Devices that drivers get: a device's registers and its interrupt line,
+//! as `squire:hw/device` (`wit/hw.wit`) hands them to the one component
+//! the composition graph links to the device (milestone 8), or a virtio
+//! device, as `squire:virtio/device` (`wit/virtio.wit`) hands it out, with
+//! the kernel in charge of its queues and memory (see [`crate::virtio`]).
 //!
 //! The platform says which devices there are ([`Platform::devices`]) and
-//! does the actual register access and interrupt masking ([`DeviceIo`]).
-//! This module checks what a driver asks for against the device's
-//! [`Register`] list first: a driver can touch only those registers, and
-//! write only the bits of them that the list allows. A driver that tries
-//! more traps, and the kernel is none the worse.
+//! does the actual register access and interrupt masking ([`DeviceIo`],
+//! [`Interrupt`]). This module checks what a driver asks for against the
+//! device's [`Register`] list first: a driver can touch only those
+//! registers, and write only the bits of them that the list allows. A
+//! driver that tries more traps, and the kernel is none the worse. A virtio
+//! driver gets no registers at all.
 //!
 //! [`Platform::devices`]: crate::Platform::devices
 
-use crate::Guest;
 use crate::capabilities::squire::hw::{device, irq, mmio};
+use crate::{Guest, Platform};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use squire_sched::Signal;
+use squire_virtio::{Dma, Mmio, Session};
 use wasmtime::component::Resource;
 use wasmtime::{Result, bail, format_err};
 
-/// Access to a device's hardware, which only the platform can do.
+/// Access to a device's registers, which only the platform can do.
 pub trait DeviceIo: Sync {
     /// Read the 32-bit register at byte `offset`. The offset is one of the
     /// device's [`Register`]s, and readable.
@@ -30,13 +34,16 @@ pub trait DeviceIo: Sync {
     /// one of the device's [`Register`]s, and `value` only has bits it may
     /// write.
     fn write32(&self, offset: u32, value: u32);
+}
 
-    /// Let the device's interrupt through. When it fires, the platform
-    /// masks it again and raises the device's [`Device::irq`] signal.
-    fn unmask_irq(&self);
+/// A device's interrupt line, which only the platform can mask.
+pub trait Interrupt: Sync {
+    /// Let the interrupt through. When it fires, the platform masks it
+    /// again and raises the device's [`Device::irq`] signal.
+    fn unmask(&self);
 
-    /// Keep the device's interrupt out.
-    fn mask_irq(&self);
+    /// Keep the interrupt out.
+    fn mask(&self);
 }
 
 /// One register a driver may use.
@@ -50,16 +57,37 @@ pub struct Register {
     pub write: u32,
 }
 
+/// What kind of device it is, and what its driver gets.
+pub enum Kind {
+    /// Registers the driver reads and writes itself, through
+    /// `squire:hw/device`.
+    Registers {
+        /// The registers a driver may use. The rest are the kernel's, or
+        /// nobody's.
+        registers: &'static [Register],
+        io: &'static dyn DeviceIo,
+    },
+    /// A virtio-mmio device, through `squire:virtio/device`: the kernel
+    /// drives the transport, and the driver gets queues and buffers.
+    Virtio {
+        /// Its virtio device type (4 for entropy).
+        device_type: u32,
+        /// Its register window, which only the kernel touches.
+        io: &'static dyn Mmio,
+        /// Where its queues and its driver's buffers come from.
+        dma: &'static dyn Dma,
+    },
+}
+
 /// A device that a driver can be given.
 pub struct Device {
-    /// Its name, which the graph links a driver to (`uart`).
+    /// Its name, which the graph links a driver to (`uart`,
+    /// `virtio-rng`).
     pub name: &'static str,
-    /// What it is, as the device tree says (`arm,pl011`).
+    /// What it is, as the device tree says (`arm,pl011`, `virtio,mmio`).
     pub compatible: &'static str,
-    /// The registers a driver may use. The rest are the kernel's, or
-    /// nobody's.
-    pub registers: &'static [Register],
-    pub io: &'static dyn DeviceIo,
+    pub kind: Kind,
+    pub interrupt: &'static dyn Interrupt,
     /// Raised when its interrupt fires.
     pub irq: &'static Signal,
     /// Whether a driver has it.
@@ -70,36 +98,73 @@ impl Device {
     pub const fn new(
         name: &'static str,
         compatible: &'static str,
-        registers: &'static [Register],
-        io: &'static dyn DeviceIo,
+        kind: Kind,
+        interrupt: &'static dyn Interrupt,
         irq: &'static Signal,
     ) -> Self {
         Device {
             name,
             compatible,
-            registers,
-            io,
+            kind,
+            interrupt,
             irq,
             claimed: AtomicBool::new(false),
         }
     }
 
+    /// The interface its driver imports to get it.
+    pub fn interface(&self) -> &'static str {
+        match self.kind {
+            Kind::Registers { .. } => crate::DEVICE,
+            Kind::Virtio { .. } => crate::VIRTIO_DEVICE,
+        }
+    }
+
+    /// The interfaces of the resources it hands out, which its driver
+    /// imports too: linking the driver to the device covers them.
+    pub fn resource_interfaces(&self) -> &'static [&'static str] {
+        match self.kind {
+            Kind::Registers { .. } => &crate::DEVICE_TYPES,
+            Kind::Virtio { .. } => &crate::VIRTIO_TYPES,
+        }
+    }
+
     /// The register at `offset`, if the driver may use it.
     fn register(&self, offset: u32) -> Result<&Register> {
-        self.registers
+        let Kind::Registers { registers, .. } = &self.kind else {
+            bail!("{} has no registers for its driver", self.name);
+        };
+        registers
             .iter()
             .find(|r| r.offset == offset)
             .ok_or_else(|| format_err!("{} has no register at {offset:#x} for its driver", self.name))
+    }
+
+    /// Its registers' access, if it is that kind of device.
+    fn io(&self) -> Result<&'static dyn DeviceIo> {
+        match self.kind {
+            Kind::Registers { io, .. } => Ok(io),
+            Kind::Virtio { .. } => bail!(
+                "{} is a virtio device, with no registers for its driver",
+                self.name
+            ),
+        }
     }
 }
 
 /// A device that an instance holds, from when it is linked to it until its
 /// store is dropped. One instance at a time can hold a device.
-pub struct Claim(&'static Device);
+pub struct Claim {
+    pub(crate) device: &'static Device,
+    platform: &'static dyn Platform,
+    /// The virtio device, once its driver started it. Dropped first, which
+    /// resets the device before its memory goes back.
+    pub(crate) session: Option<Session>,
+}
 
 impl Claim {
     /// Take `device` for an instance, unless another one has it.
-    pub fn new(device: &'static Device) -> Result<Claim, String> {
+    pub fn new(device: &'static Device, platform: &'static dyn Platform) -> Result<Claim, String> {
         if device
             .claimed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -108,18 +173,35 @@ impl Claim {
             return Err(alloc::format!("the device {} has a driver already", device.name));
         }
         // Whatever the last driver left behind.
-        device.io.mask_irq();
+        device.interrupt.mask();
         device.irq.take();
-        Ok(Claim(device))
+        Ok(Claim {
+            device,
+            platform,
+            session: None,
+        })
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        // Reset a virtio device, and only then free its rings and the
+        // buffers it still had.
+        if let Some(mut session) = self.session.take() {
+            let in_flight: usize = (0..session.queues())
+                .filter_map(|i| session.queue(i).map(|q| q.in_flight()))
+                .sum();
+            drop(session);
+            crate::log!(
+                self.platform,
+                "wasm: reset {} as its driver went (requests in flight: {in_flight})",
+                self.device.name
+            );
+        }
         // A driver that is gone cannot handle its interrupt any more.
-        self.0.io.mask_irq();
-        self.0.irq.take();
-        self.0.claimed.store(false, Ordering::Release);
+        self.device.interrupt.mask();
+        self.device.irq.take();
+        self.device.claimed.store(false, Ordering::Release);
     }
 }
 
@@ -151,9 +233,9 @@ pub struct Registers;
 pub struct Line;
 
 impl Guest {
-    fn device(&self) -> Result<&'static Device> {
+    pub(crate) fn device(&self) -> Result<&'static Device> {
         match &self.device {
-            Some(Claim(device)) => Ok(device),
+            Some(claim) => Ok(claim.device),
             None => bail!("{} has no device", self.name),
         }
     }
@@ -165,7 +247,7 @@ impl device::Host for Guest {
     }
 
     fn mmio(&mut self) -> Result<Resource<Registers>> {
-        self.device()?;
+        self.device()?.io()?;
         Ok(Resource::new_own(REP))
     }
 
@@ -186,14 +268,14 @@ impl mmio::HostRegisters for Guest {
                 device.name
             );
         }
-        Ok(device.io.read32(offset))
+        Ok(device.io()?.read32(offset))
     }
 
     fn write32(&mut self, _: Resource<Registers>, offset: u32, value: u32) -> Result<()> {
         let device = self.device()?;
         let register = device.register(offset)?;
         check_write(device, register, value)?;
-        device.io.write32(offset, value);
+        device.io()?.write32(offset, value);
         Ok(())
     }
 
@@ -210,8 +292,9 @@ impl mmio::HostRegisters for Guest {
         for &value in &values {
             check_write(device, register, value)?;
         }
+        let io = device.io()?;
         for value in values {
-            device.io.write32(offset, value);
+            io.write32(offset, value);
         }
         Ok(())
     }
@@ -230,7 +313,7 @@ impl irq::HostLine for Guest {
     async fn wait(&mut self, _: Resource<Line>) -> Result<()> {
         let device = self.device()?;
         let wait = self.scheduler.wait(device.irq);
-        device.io.unmask_irq();
+        device.interrupt.unmask();
         wait.await;
         Ok(())
     }
@@ -242,9 +325,24 @@ impl irq::HostLine for Guest {
 
 #[cfg(test)]
 mod tests {
-    use super::{Claim, Device, DeviceIo, Register};
+    use super::{Claim, Device, DeviceIo, Interrupt, Kind, Register};
     use core::sync::atomic::{AtomicU32, Ordering};
     use squire_sched::Signal;
+
+    struct NoPlatform;
+
+    impl squire_sched::Clock for NoPlatform {
+        fn now_ns(&self) -> u64 {
+            0
+        }
+        fn idle(&self, _: Option<u64>) {}
+    }
+
+    impl crate::Platform for NoPlatform {
+        fn log(&self, _: core::fmt::Arguments<'_>) {}
+        fn guest_line(&self, _: &str, _: &str) {}
+        fn report(&self, _: &str, _: &str) {}
+    }
 
     struct FakeIo {
         masked: AtomicU32,
@@ -255,10 +353,13 @@ mod tests {
             0
         }
         fn write32(&self, _: u32, _: u32) {}
-        fn unmask_irq(&self) {
+    }
+
+    impl Interrupt for FakeIo {
+        fn unmask(&self) {
             self.masked.store(0, Ordering::Relaxed);
         }
-        fn mask_irq(&self) {
+        fn mask(&self) {
             self.masked.store(1, Ordering::Relaxed);
         }
     }
@@ -272,23 +373,32 @@ mod tests {
         read: true,
         write: 0xff,
     }];
-    static DEVICE: Device = Device::new("fake", "test,fake", &REGISTERS, &IO, &IRQ);
+    static DEVICE: Device = Device::new(
+        "fake",
+        "test,fake",
+        Kind::Registers {
+            registers: &REGISTERS,
+            io: &IO,
+        },
+        &IO,
+        &IRQ,
+    );
 
     #[test]
     fn a_device_has_one_driver_at_a_time() {
-        let claim = Claim::new(&DEVICE).unwrap();
+        let claim = Claim::new(&DEVICE, &NoPlatform).unwrap();
         assert_eq!(IO.masked.load(Ordering::Relaxed), 1);
-        let Err(e) = Claim::new(&DEVICE) else {
+        let Err(e) = Claim::new(&DEVICE, &NoPlatform) else {
             panic!("claimed twice");
         };
         assert_eq!(e, "the device fake has a driver already");
         // A driver that goes leaves its line masked and its signal down.
-        IO.unmask_irq();
+        IO.unmask();
         IRQ.raise();
         drop(claim);
         assert_eq!(IO.masked.load(Ordering::Relaxed), 1);
         assert!(!IRQ.is_raised());
-        drop(Claim::new(&DEVICE).unwrap());
+        drop(Claim::new(&DEVICE, &NoPlatform).unwrap());
     }
 
     #[test]

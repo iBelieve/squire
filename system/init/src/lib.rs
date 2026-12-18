@@ -30,6 +30,7 @@ wit_bindgen::generate!({
         "../../wit/console.wit",
         "../../wit/clock.wit",
         "../../wit/hw.wit",
+        "../../wit/virtio.wit",
         "../../wit/init.wit",
     ],
     world: "squire:init/init",

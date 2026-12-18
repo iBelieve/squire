@@ -30,12 +30,13 @@ interface kernel {
   /// Who provides an import.
   variant provider {
     /// The kernel itself. It provides the interfaces in the `capabilities`
-    /// world below, except `squire:hw/device`.
+    /// world below, except the devices.
     kernel,
     /// The kernel, with the device of this name, such as `uart`: for a
-    /// driver's `squire:hw/device` import (milestone 8). A device has one
-    /// driver at a time: an instance holds it from its start until it is
-    /// gone.
+    /// driver's `squire:hw/device` import (milestone 8), or its
+    /// `squire:virtio/device` import for a virtio device such as
+    /// `virtio-rng`. A device has one driver at a time: an instance holds
+    /// it from its start until it is gone.
     device(string),
     /// An instance started before, which exports the interface under the
     /// same name. It is shared: every instance linked to it calls the same
@@ -109,4 +110,5 @@ world capabilities {
   import squire:clock/clock@0.1.0;
   import squire:clock/timer@0.1.0;
   import squire:hw/device@0.1.0;
+  import squire:virtio/device@0.1.0;
 }

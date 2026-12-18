@@ -24,9 +24,20 @@ instance serial = pl011 restart
     console <- kernel
     device <- kernel uart
 
-# The shell reads what is typed through the driver, and runs commands.
+# The entropy driver: another ordinary component, which gets a virtio
+# entropy device. It never sees a register or an address: the kernel owns
+# the device's queue and the memory the device writes, and the driver
+# names buffers by handle.
+component virtio-rng = drivers/virtio-rng.wasm
+instance rng = virtio-rng restart
+    console <- kernel
+    device <- kernel virtio-rng
+
+# The shell reads what is typed through the serial driver, and runs
+# commands. Its random command reads from the entropy driver.
 component shell = system/shell.wasm
 instance shell = shell
     console <- kernel
     port <- serial
+    entropy <- rng
 spawn shell
