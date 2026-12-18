@@ -421,7 +421,8 @@ impl Checker {
             let Some(old) = saved.types.get(name) else {
                 continue;
             };
-            if old.body == self.types[name].body {
+            let new = &self.types[name];
+            if old.body == new.body && old.class == new.class && old.vars == new.vars {
                 continue;
             }
             // The types that hold it, as they were, change with it: a
@@ -956,6 +957,13 @@ impl Checker {
                 }
                 (None, _) => self.fresh(),
             });
+        }
+        // A static function's type is checked here, as a method's is as
+        // the type of self.
+        if def.is_static()
+            && let Some(receiver) = &def.receiver
+        {
+            self.type_expr(receiver)?;
         }
         let ret = match &def.ret {
             Some(te) => self.type_expr(te)?,
@@ -1660,6 +1668,7 @@ impl Checker {
         // `Counter.new(...)`: a type's name, not a value's.
         if let Expr::Var(ty_name) = receiver
             && !self.is_value_name(ty_name)
+            && self.case_type(ty_name).is_none()
             && (self.types.contains_key(ty_name) || BUILT_IN_TYPES.contains(&&**ty_name))
         {
             return self.static_call(ty_name, name, args, chosen);
@@ -1668,12 +1677,15 @@ impl Checker {
         let resolved = self.resolve(&receiver_ty);
         if let Some(key) = type_key(&resolved) {
             let method: Rc<str> = format!("{key}.{name}").into();
-            if self.globals.get(&method).is_some_and(|g| g.static_fn) {
+            // A static function is not a method: a built-in of its name
+            // still is.
+            let static_fn = self.globals.get(&method).is_some_and(|g| g.static_fn);
+            if static_fn && builtins::find(name).is_none() {
                 return Err(format!(
                     "{method} is a static function: call it on the type, like {key}.{name}(...)"
                 ));
             }
-            if let Some(scheme) = self.scheme_of(&method) {
+            if !static_fn && let Some(scheme) = self.scheme_of(&method) {
                 let ty = self.instantiate(&scheme);
                 let Ty::Fn(params, ret) = ty else {
                     return Err(format!("{method} is not a function"));

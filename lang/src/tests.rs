@@ -1098,6 +1098,43 @@ fn class_errors() {
         eval(&[counter, new, "Counter(1)"]),
         ["type error: argument 1 of Counter.new should be Str, not Int"]
     );
+    // A static function is for a type that exists.
+    assert_eq!(
+        one("fn Nope.make() -> Int { 1 }"),
+        "type error: unknown type Nope (the types: Nil, Bool, Int, Float, Str, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+    );
+    // A static function does not hide a built-in method of its name.
+    assert_eq!(
+        eval(&["fn List<T>.len() -> Int { 0 }", "[1, 2].len()"]),
+        ["2 : Int"]
+    );
+    // A case named like a type is the case.
+    assert_eq!(
+        eval(&[
+            "record Empty { x: Int }",
+            "enum E { Empty, Full }",
+            "fn E.d(self) -> Int { 1 }",
+            "Empty.d()"
+        ]),
+        ["1 : Int"]
+    );
+    // A type that becomes a class, or loses a var, takes its users along.
+    assert_eq!(
+        eval(&[
+            "record P { x: Int }",
+            "let p = P { x: 1 }",
+            "class P { var x: Int }"
+        ]),
+        ["type error: P would change, but p uses it: redefine it too, in the same input"]
+    );
+    assert_eq!(
+        eval(&[
+            "class C { var n: Int }",
+            "fn C.up(self) { self.n += 1 }",
+            "class C { n: Int }"
+        ]),
+        ["type error: C would change, but C.up uses it: redefine it too, in the same input"]
+    );
     assert_eq!(
         one("record Point { x: Int, var y: Int }"),
         "syntax error: a record's fields do not change: make Point a class to give it var fields"
