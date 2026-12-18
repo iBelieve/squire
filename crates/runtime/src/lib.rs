@@ -190,13 +190,20 @@ pub const INIT: &str = "system/init.wasm";
 pub const APP_MEMORY: usize = 64 << 20;
 
 /// The memory all component instances share, init's included (not the
-/// compiler's). Sized for QEMU's 1 GiB: the kernel heap is about 870 MiB,
-/// and the compiler, compiled code and growing memories (which briefly need
-/// their old and new size at once) need the rest.
+/// compilers'). Sized for QEMU's 1 GiB: the kernel heap is about 870 MiB.
+/// The rest goes to the two compilers (256 + 128 MiB), the compile cache
+/// (64 MiB), the compilers' own code (about 50 MiB), and growing memories,
+/// which briefly need their old and new size at once.
 pub const INSTANCES_MEMORY: usize = 256 << 20;
 
 /// The compiler's memory limit. It is trusted code, but its input is not.
 pub const COMPILER_MEMORY: usize = 256 << 20;
+
+/// The background compiler's memory limit, which runs alongside the
+/// foreground compiler: less than [`COMPILER_MEMORY`], so that the two fit in
+/// the heap together. A component too big to optimize within it keeps its
+/// baseline code.
+pub const BACKGROUND_COMPILER_MEMORY: usize = 128 << 20;
 
 /// Times a guest was preempted: the timer advanced the epoch while it ran,
 /// and it yielded to the scheduler.

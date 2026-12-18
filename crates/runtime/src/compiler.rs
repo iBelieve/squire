@@ -22,7 +22,9 @@
 //! the boot, and a swap updates the cache too.
 
 use crate::cache::{self, Cache};
-use crate::{COMPILER_MEMORY, Platform, limits, log, preempt_on_tick, preemptions};
+use crate::{
+    BACKGROUND_COMPILER_MEMORY, COMPILER_MEMORY, Platform, limits, log, preempt_on_tick, preemptions,
+};
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -202,7 +204,7 @@ impl Compiler {
         platform: &'static dyn Platform,
         scheduler: Handle,
     ) -> Result<Self> {
-        let (store, instance) = instantiate(compiler_engine, &compiler).await?;
+        let (store, instance) = instantiate(compiler_engine, &compiler, COMPILER_MEMORY).await?;
         let fingerprint = match code {
             Code::Tiered => format!(
                 "{} then {}",
@@ -341,8 +343,12 @@ impl Compiler {
                     &format!("{trap:?}"),
                 );
                 // The cache stays: what is in it was compiled before.
-                (self.store, self.instance) =
-                    instantiate(&self.shared.compiler_engine, &self.shared.compiler).await?;
+                (self.store, self.instance) = instantiate(
+                    &self.shared.compiler_engine,
+                    &self.shared.compiler,
+                    COMPILER_MEMORY,
+                )
+                .await?;
                 Ok(Err(format!("the compiler trapped: {}", trap.root_cause())))
             }
         }
@@ -359,12 +365,13 @@ impl From<Tier> for bindings::Tier {
     }
 }
 
-/// A fresh instance of the compiler component.
+/// A fresh instance of the compiler component, which may use `memory` bytes.
 async fn instantiate(
     compiler_engine: &Engine,
     compiler: &Component,
+    memory: usize,
 ) -> Result<(Store<StoreLimits>, Instance)> {
-    let mut store = Store::new(compiler_engine, limits(COMPILER_MEMORY));
+    let mut store = Store::new(compiler_engine, limits(memory));
     store.limiter(|limits| limits);
     preempt_on_tick(&mut store);
     let instance = Instance::instantiate_async(&mut store, compiler, &Linker::new(compiler_engine)).await?;
@@ -411,7 +418,13 @@ async fn optimize(shared: Arc<Shared>) {
         };
         let (store, instance) = match &mut compiler {
             Some(compiler) => compiler,
-            None => match instantiate(&shared.compiler_engine, &shared.compiler).await {
+            None => match instantiate(
+                &shared.compiler_engine,
+                &shared.compiler,
+                BACKGROUND_COMPILER_MEMORY,
+            )
+            .await
+            {
                 Ok(fresh) => compiler.insert(fresh),
                 Err(e) => {
                     platform.report("wasm: cannot start the background compiler: ", &format!("{e:?}"));
