@@ -2,6 +2,7 @@
 
 use crate::ast::FnDef;
 use crate::interp::Env;
+use crate::types::Width;
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -23,8 +24,13 @@ pub enum Value {
     Nil,
     Bool(bool),
     Int(i64),
+    /// A sized integer (never [`Width::S64`], which is `Int`): its bits,
+    /// as many as it has, with the rest zero.
+    Sized(Width, u64),
     Float(f64),
     Str(Rc<str>),
+    /// Bytes are shared and can change, like lists.
+    Bytes(Rc<RefCell<Vec<u8>>>),
     /// Lists are shared and can change: `let b = a` makes `b` the same list.
     List(Rc<RefCell<Vec<Value>>>),
     /// `start..end`, end excluded.
@@ -160,6 +166,44 @@ pub struct Closure {
 }
 
 impl Value {
+    /// An integer of the type `width` holding `n`, if it fits.
+    pub fn of_int(width: Width, n: i128) -> Option<Value> {
+        if !width.fits(n) {
+            return None;
+        }
+        Some(Value::of_bits(width, width.bits_of(n)))
+    }
+
+    /// An integer of the type `width` with these bits (as many as it has).
+    pub fn of_bits(width: Width, bits: u64) -> Value {
+        match width {
+            Width::S64 => Value::Int(bits as i64),
+            width => Value::Sized(width, bits & width.mask()),
+        }
+    }
+
+    /// An integer's type and number.
+    pub fn int(&self) -> Option<(Width, i128)> {
+        match self {
+            Value::Int(n) => Some((Width::S64, (*n).into())),
+            Value::Sized(width, bits) => Some((*width, width.value(*bits))),
+            _ => None,
+        }
+    }
+
+    /// An integer's type and bits.
+    pub fn bits(&self) -> Option<(Width, u64)> {
+        match self {
+            Value::Int(n) => Some((Width::S64, *n as u64)),
+            Value::Sized(width, bits) => Some((*width, *bits)),
+            _ => None,
+        }
+    }
+
+    pub fn bytes(bytes: Vec<u8>) -> Value {
+        Value::Bytes(Rc::new(RefCell::new(bytes)))
+    }
+
     pub fn list(items: Vec<Value>) -> Value {
         Value::List(Rc::new(RefCell::new(items)))
     }
@@ -201,7 +245,21 @@ impl Value {
             Value::Nil => out.push_str("nil"),
             Value::Bool(b) => _ = write!(out, "{b}"),
             Value::Int(n) => _ = write!(out, "{n}"),
+            Value::Sized(width, bits) => _ = write!(out, "{}", width.value(*bits)),
             Value::Float(x) => out.push_str(&float_text(*x)),
+            Value::Bytes(bytes) => {
+                out.push_str("bytes([");
+                for (i, byte) in bytes.borrow().iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    _ = write!(out, "0x{byte:02x}");
+                    if out.len() > MAX_TEXT {
+                        return;
+                    }
+                }
+                out.push_str("])");
+            }
             Value::Str(s) => _ = write!(out, "{:?}", &**s),
             Value::List(items) => {
                 // A list may hold itself.
@@ -311,6 +369,15 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
         (Value::Nil, Value::Nil) => true,
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Int(a), Value::Int(b)) => a == b,
+        (Value::Sized(a, x), Value::Sized(b, y)) => a == b && x == y,
+        (Value::Bytes(a), Value::Bytes(b)) => {
+            if Rc::ptr_eq(a, b) {
+                return Ok(true);
+            }
+            let (a, b) = (a.borrow(), b.borrow());
+            *work += a.len().min(b.len()) / 16;
+            *a == *b
+        }
         (Value::Float(a), Value::Float(b)) => a == b,
         (Value::Int(a), Value::Float(b)) | (Value::Float(b), Value::Int(a)) => *a as f64 == *b,
         (Value::Str(a), Value::Str(b)) => a == b,
@@ -393,6 +460,15 @@ mod tests {
         assert_eq!(point.repr(), "Point { x: 1, y: None }");
         let some = Value::Case("Some".into(), Some(Held::new(Value::str("a"))));
         assert_eq!(some.display(), r#"Some("a")"#);
+        assert_eq!(Value::of_int(Width::S8, -1).unwrap().repr(), "-1");
+        assert_eq!(
+            Value::of_int(Width::U64, u64::MAX.into()).unwrap().repr(),
+            "18446744073709551615"
+        );
+        assert!(Value::of_int(Width::U8, 256).is_none());
+        assert!(matches!(Value::of_int(Width::S64, -2), Some(Value::Int(-2))));
+        assert_eq!(Value::bytes(vec![1, 255]).repr(), "bytes([0x01, 0xff])");
+        assert_eq!(Value::bytes(vec![]).repr(), "bytes([])");
     }
 
     #[test]
@@ -420,5 +496,16 @@ mod tests {
         let a = Value::list(vec![Value::Int(1), Value::list(vec![Value::Nil])]);
         let b = Value::list(vec![Value::Int(1), Value::list(vec![Value::Nil])]);
         assert_eq!(equal(&a, &b, &mut 0), Ok(true));
+        let byte = |n| Value::of_int(Width::U8, n).unwrap();
+        assert_eq!(equal(&byte(1), &byte(1), &mut 0), Ok(true));
+        assert_eq!(equal(&byte(1), &byte(2), &mut 0), Ok(false));
+        assert_eq!(
+            equal(&Value::bytes(vec![1, 2]), &Value::bytes(vec![1, 2]), &mut 0),
+            Ok(true)
+        );
+        assert_eq!(
+            equal(&Value::bytes(vec![1, 2]), &Value::bytes(vec![1]), &mut 0),
+            Ok(false)
+        );
     }
 }

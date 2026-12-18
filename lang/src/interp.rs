@@ -9,6 +9,7 @@
 use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp};
 use crate::builtins;
 use crate::check::built_in_case;
+use crate::types::Width;
 use crate::value::{Closure, Held, Object, Record, Value, equal};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -96,14 +97,27 @@ pub enum Flow {
 
 type Eval = Result<Value, Flow>;
 
-/// What the interpreter needs of records and enums: the order of each
-/// record's fields, and the names of cases.
+/// What the interpreter needs of records, enums and traits: the order of
+/// each record's fields, the enum each case belongs to, and the traits'
+/// default methods.
 #[derive(Clone, Default)]
 pub struct Types {
     records: HashMap<Rc<str>, Rc<[Rc<str>]>>,
     /// The records above that are classes.
     classes: HashSet<Rc<str>>,
-    cases: HashSet<Rc<str>>,
+    cases: HashMap<Rc<str>, Rc<str>>,
+    traits: HashMap<Rc<str>, TraitDefaults>,
+}
+
+/// A trait's default methods, and the types that use them.
+#[derive(Clone, Default)]
+struct TraitDefaults {
+    /// Each default method, by its name.
+    methods: HashMap<Rc<str>, Rc<FnDef>>,
+    /// For each type with the trait, the defaults it uses.
+    users: HashMap<Rc<str>, Vec<Rc<str>>>,
+    /// For each type with the trait, every method its impl gave it.
+    impls: HashMap<Rc<str>, Vec<Rc<str>>>,
 }
 
 pub struct Interp {
@@ -159,33 +173,116 @@ impl Interp {
     /// Define a top-level program's functions, before any of it runs.
     pub fn hoist_globals(&mut self, program: &Block) {
         for stmt in &program.stmts {
-            match &stmt.kind {
-                StmtKind::Fn(def) => {
-                    let name = def.name.clone().expect("named");
-                    self.globals.insert(name, closure(def, None));
+            let StmtKind::Type(def) = &stmt.kind else {
+                continue;
+            };
+            match &def.body {
+                TypeBody::Record(fields) => {
+                    let names = fields.iter().map(|(f, _)| f.clone()).collect();
+                    self.types.records.insert(def.name.clone(), names);
+                    self.types.classes.remove(&def.name);
                 }
-                StmtKind::Type(def) => match &def.body {
-                    TypeBody::Record(fields) => {
-                        let names = fields.iter().map(|(f, _)| f.clone()).collect();
-                        self.types.records.insert(def.name.clone(), names);
-                        self.types.classes.remove(&def.name);
+                TypeBody::Class(fields) => {
+                    let names = fields.iter().map(|(f, ..)| f.clone()).collect();
+                    self.types.records.insert(def.name.clone(), names);
+                    self.types.classes.insert(def.name.clone());
+                }
+                TypeBody::Enum(cases) => {
+                    for (case, _) in cases {
+                        self.types.cases.insert(case.clone(), def.name.clone());
                     }
-                    TypeBody::Class(fields) => {
-                        let names = fields.iter().map(|(f, ..)| f.clone()).collect();
-                        self.types.records.insert(def.name.clone(), names);
-                        self.types.classes.insert(def.name.clone());
+                }
+            }
+        }
+        // Traits before impls, which take their defaults. A trait defined
+        // again gives its new defaults to the types that use them.
+        for stmt in &program.stmts {
+            if let StmtKind::Trait(def) = &stmt.kind {
+                let entry = self.types.traits.entry(def.name.clone()).or_default();
+                entry.methods = def
+                    .methods
+                    .iter()
+                    .filter(|m| m.default)
+                    .map(|m| (Rc::from(m.def.method_name()), m.def.clone()))
+                    .collect();
+                for (key, methods) in &entry.users {
+                    for method in methods {
+                        if let Some(def) = entry.methods.get(method) {
+                            self.globals
+                                .insert(format!("{key}.{method}").into(), closure(def, None));
+                        }
                     }
-                    TypeBody::Enum(cases) => {
-                        self.types.cases.extend(cases.iter().map(|(c, _)| c.clone()));
-                    }
-                },
-                _ => {}
+                }
+            }
+        }
+        // An impl defined again first loses the methods it gave its type:
+        // its trait may have dropped some.
+        for stmt in &program.stmts {
+            if let StmtKind::Impl(def) = &stmt.kind {
+                let entry = self.types.traits.entry(def.trait_name.clone()).or_default();
+                for method in entry.impls.remove(&def.target).unwrap_or_default() {
+                    self.globals.remove(&*format!("{}.{method}", def.target));
+                }
+                entry.impls.insert(
+                    def.target.clone(),
+                    def.methods.iter().map(|m| m.method_name().into()).collect(),
+                );
+                for method in &def.methods {
+                    let name = method.name.clone().expect("named");
+                    self.globals.insert(name, closure(method, None));
+                }
+                let entry = self.types.traits.entry(def.trait_name.clone()).or_default();
+                let inherited: Vec<Rc<str>> = entry
+                    .methods
+                    .keys()
+                    .filter(|m| !def.methods.iter().any(|d| d.method_name() == &***m))
+                    .cloned()
+                    .collect();
+                for method in &inherited {
+                    let name: Rc<str> = format!("{}.{method}", def.target).into();
+                    self.globals.insert(name, closure(&entry.methods[method], None));
+                }
+                entry
+                    .impls
+                    .get_mut(&def.target)
+                    .expect("inserted")
+                    .extend(inherited.iter().cloned());
+                entry.users.insert(def.target.clone(), inherited);
+            }
+        }
+        for stmt in &program.stmts {
+            if let StmtKind::Fn(def) = &stmt.kind {
+                let name = def.name.clone().expect("named");
+                self.globals.insert(name, closure(def, None));
             }
         }
     }
 
+    /// The name a value's type's methods go under, as the checker's
+    /// [`type_key`](crate::check::type_key): `Point`, `List`, `Option`.
+    fn type_key(&self, value: &Value) -> Option<Rc<str>> {
+        Some(match value {
+            Value::Nil => "Nil".into(),
+            Value::Bool(_) => "Bool".into(),
+            Value::Int(_) => "Int".into(),
+            Value::Sized(width, _) => width.name().into(),
+            Value::Float(_) => "Float".into(),
+            Value::Str(_) => "Str".into(),
+            Value::Bytes(_) => "Bytes".into(),
+            Value::List(_) => "List".into(),
+            Value::Range(..) => "Range".into(),
+            Value::Record(record) => record.name.clone(),
+            Value::Object(object) => object.name.clone(),
+            Value::Case(case, _) => match built_in_case(case) {
+                Some(owner) => owner.into(),
+                None => self.types.cases.get(case)?.clone(),
+            },
+            Value::Fn(_) => return None,
+        })
+    }
+
     fn is_case(&self, name: &str) -> bool {
-        built_in_case(name).is_some() || self.types.cases.contains(name)
+        built_in_case(name).is_some() || self.types.cases.contains_key(name)
     }
 
     /// Run one top-level statement, for its value.
@@ -295,7 +392,7 @@ impl Interp {
                 Ok(Value::Nil)
             }
             // Defined when the block started.
-            StmtKind::Fn(_) | StmtKind::Type(_) => Ok(Value::Nil),
+            StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Value::Nil),
             StmtKind::Assign(Target::Var(name), op, value) => {
                 let mut value = self.expr(value, env)?;
                 if let Some(op) = op {
@@ -311,6 +408,18 @@ impl Interp {
                 let list = self.expr(list, env)?;
                 let index = self.expr(index, env)?;
                 let mut value = self.expr(value, env)?;
+                if let Value::Bytes(bytes) = list {
+                    let i = self.index(&index, bytes.borrow().len())?;
+                    if let Some(op) = op {
+                        let old = Value::of_bits(Width::U8, bytes.borrow()[i].into());
+                        value = self.binary(*op, old, value)?;
+                    }
+                    let Value::Sized(Width::U8, byte) = value else {
+                        return self.fail("only U8s go in Bytes".into());
+                    };
+                    bytes.borrow_mut()[i] = byte as u8;
+                    return Ok(Value::Nil);
+                }
                 let Value::List(items) = list else {
                     return self.fail("only lists can be assigned into".into());
                 };
@@ -376,7 +485,10 @@ impl Interp {
         Ok(match expr {
             Expr::Nil => Value::Nil,
             Expr::Bool(b) => Value::Bool(*b),
-            Expr::Int(n) => Value::Int(*n),
+            Expr::Int(n, width) => match Value::of_int(width.get(), *n) {
+                Some(value) => value,
+                None => return self.fail(format!("{n} does not fit in {}", width.get().name())),
+            },
             Expr::Float(x) => Value::Float(*x),
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::List(items) => {
@@ -396,6 +508,14 @@ impl Interp {
                     Some(n) => Value::Int(n),
                     None => return self.fail("Int overflow".into()),
                 },
+                (UnOp::Neg, Value::Sized(width, bits)) => match Value::of_int(width, -width.value(bits)) {
+                    Some(value) => value,
+                    None => return self.fail(format!("{} overflow in -", width.name())),
+                },
+                (UnOp::Not, value @ (Value::Int(_) | Value::Sized(..))) => {
+                    let (width, bits) = value.bits().expect("an integer");
+                    Value::of_bits(width, !bits)
+                }
                 (UnOp::Neg, Value::Float(x)) => Value::Float(-x),
                 (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
                 _ => return self.fail("bad operand".into()),
@@ -445,13 +565,20 @@ impl Interp {
                 // What the checker chose: a later method of the same name
                 // does not change what this code calls.
                 let chosen = chosen.borrow().clone();
-                match chosen {
-                    Callee::Method(method) => match self.globals.get(&method).cloned() {
-                        Some(f) => self.call(&f, values)?,
-                        None => return self.fail(format!("no method {method}")),
-                    },
-                    Callee::Builtin => self.call_builtin(name, values)?,
+                let method = match chosen {
+                    Callee::Builtin => return self.call_builtin(name, values),
+                    Callee::Method(method) => method,
                     Callee::Static(_) => unreachable!("handled above"),
+                    // A trait's method: the one of the type the receiver
+                    // has, now.
+                    Callee::Trait(name) => match self.type_key(&values[0]) {
+                        Some(key) => format!("{key}.{name}").into(),
+                        None => return self.fail(format!("a function has no method {name}")),
+                    },
+                };
+                match self.globals.get(&method).cloned() {
+                    Some(f) => self.call(&f, values)?,
+                    None => return self.fail(format!("no method {method}")),
                 }
             }
             Expr::Index(base, index) => {
@@ -462,6 +589,11 @@ impl Interp {
                         let items = items.borrow();
                         let i = self.index(&index, items.len())?;
                         items[i].clone()
+                    }
+                    Value::Bytes(bytes) => {
+                        let bytes = bytes.borrow();
+                        let i = self.index(&index, bytes.len())?;
+                        Value::of_bits(Width::U8, bytes[i].into())
                     }
                     Value::Str(s) => {
                         self.charge(s.len())?;
@@ -506,6 +638,11 @@ impl Interp {
                     Value::List(items) => {
                         self.charge(items.borrow().len())?;
                         Box::new(items.borrow().clone().into_iter())
+                    }
+                    Value::Bytes(bytes) => {
+                        self.charge(bytes.borrow().len())?;
+                        let bytes = bytes.borrow().clone();
+                        Box::new(bytes.into_iter().map(|b| Value::of_bits(Width::U8, b.into())))
                     }
                     Value::Range(start, end) => Box::new((start..end).map(Value::Int)),
                     Value::Str(s) => Box::new(
@@ -635,7 +772,9 @@ impl Interp {
                 scope.define(name, value.clone());
                 true
             }
-            (Pattern::Int(n), Value::Int(m)) => n == m,
+            (Pattern::Int(n), value @ (Value::Int(_) | Value::Sized(..))) => {
+                value.int().is_some_and(|(_, m)| *n == m)
+            }
             (Pattern::Str(s), Value::Str(t)) => s == t,
             (Pattern::Bool(b), Value::Bool(c)) => b == c,
             (Pattern::Case(name, inner), Value::Case(case, holds)) => {
@@ -759,30 +898,18 @@ impl Interp {
     }
 
     pub fn binary(&mut self, op: BinOp, l: Value, r: Value) -> Result<Value, Flow> {
-        use Value::{Float, Int, Str};
-        let overflow = || format!("Int overflow in {op}");
+        use Value::{Float, Str};
+        if let (Some((width, a)), Some((_, b))) = (l.int(), r.int())
+            && !matches!(op, BinOp::Eq | BinOp::Ne)
+        {
+            return self.integers(op, width, a, b).or_else(|e| self.fail(e));
+        }
         Ok(match (op, l, r) {
             (BinOp::Eq | BinOp::Ne, l, r) => {
                 let mut work = 0;
                 let eq = equal(&l, &r, &mut work);
                 self.charge(size(&l) + work)?;
                 Value::Bool(eq.or_else(|e| self.fail(e))? == (op == BinOp::Eq))
-            }
-            (BinOp::Add, Int(a), Int(b)) => {
-                Int(a.checked_add(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
-            }
-            (BinOp::Sub, Int(a), Int(b)) => {
-                Int(a.checked_sub(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
-            }
-            (BinOp::Mul, Int(a), Int(b)) => {
-                Int(a.checked_mul(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
-            }
-            (BinOp::Div | BinOp::Rem, Int(_), Int(0)) => return self.fail("division by zero".into()),
-            (BinOp::Div, Int(a), Int(b)) => {
-                Int(a.checked_div(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
-            }
-            (BinOp::Rem, Int(a), Int(b)) => {
-                Int(a.checked_rem(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
             }
             (BinOp::Add, Float(a), Float(b)) => Float(a + b),
             (BinOp::Sub, Float(a), Float(b)) => Float(a - b),
@@ -796,6 +923,14 @@ impl Interp {
                 }
                 Value::str(&format!("{a}{b}"))
             }
+            (BinOp::Add, Value::Bytes(a), Value::Bytes(b)) => {
+                let (a, b) = (a.borrow(), b.borrow());
+                self.charge(a.len() + b.len())?;
+                if a.len() + b.len() > MAX_LEN {
+                    return self.fail(format!("Bytes can hold at most {} MiB", MAX_LEN >> 20));
+                }
+                Value::bytes([&a[..], &b[..]].concat())
+            }
             (BinOp::Add, Value::List(a), Value::List(b)) => {
                 self.charge(a.borrow().len() + b.borrow().len())?;
                 let mut items = a.borrow().clone();
@@ -807,7 +942,6 @@ impl Interp {
             }
             (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
                 let ordering = match (&l, &r) {
-                    (Int(a), Int(b)) => a.partial_cmp(b),
                     (Float(a), Float(b)) => a.partial_cmp(b),
                     (Str(a), Str(b)) => {
                         self.charge(a.len().min(b.len()))?;
@@ -826,6 +960,47 @@ impl Interp {
                 })
             }
             (op, _, _) => return self.fail(format!("bad operands for {op}")),
+        })
+    }
+
+    /// `a op b`, on integers: `a` is of the type `width`, and so is `b`,
+    /// except for how far a shift goes. Overflow is an error; shifts drop
+    /// the bits shifted out.
+    fn integers(&mut self, op: BinOp, width: Width, a: i128, b: i128) -> Result<Value, String> {
+        let overflow = || format!("{} overflow in {op}", width.name());
+        let checked = |n: Option<i128>| n.and_then(|n| Value::of_int(width, n)).ok_or_else(overflow);
+        let (x, y) = (width.bits_of(a), width.bits_of(b));
+        Ok(match op {
+            BinOp::Add => checked(a.checked_add(b))?,
+            BinOp::Sub => checked(a.checked_sub(b))?,
+            BinOp::Mul => checked(a.checked_mul(b))?,
+            BinOp::Div | BinOp::Rem if b == 0 => return Err("division by zero".into()),
+            BinOp::Div => checked(a.checked_div(b))?,
+            BinOp::Rem => checked(a.checked_rem(b))?,
+            BinOp::BitAnd => Value::of_bits(width, x & y),
+            BinOp::BitOr => Value::of_bits(width, x | y),
+            BinOp::BitXor => Value::of_bits(width, x ^ y),
+            BinOp::Shl | BinOp::Shr => {
+                if !(0..width.bits() as i128).contains(&b) {
+                    return Err(format!(
+                        "cannot shift {} by {b}: it has {} bits",
+                        width.a_name(),
+                        width.bits()
+                    ));
+                }
+                let b = b as u32;
+                match op {
+                    BinOp::Shl => Value::of_bits(width, x << b),
+                    // Signed: the sign fills in from the left.
+                    _ if width.signed() => Value::of_bits(width, width.bits_of(a >> b)),
+                    _ => Value::of_bits(width, x >> b),
+                }
+            }
+            BinOp::Lt => Value::Bool(a < b),
+            BinOp::Le => Value::Bool(a <= b),
+            BinOp::Gt => Value::Bool(a > b),
+            BinOp::Ge => Value::Bool(a >= b),
+            BinOp::Eq | BinOp::Ne => Value::Bool((a == b) == (op == BinOp::Eq)),
         })
     }
 
@@ -875,6 +1050,7 @@ fn size(value: &Value) -> usize {
     match value {
         Value::Str(s) => s.len(),
         Value::List(items) => items.borrow().len(),
+        Value::Bytes(bytes) => bytes.borrow().len(),
         _ => 1,
     }
 }

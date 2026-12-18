@@ -42,7 +42,8 @@
 # the to-do service written in Squire (system/boot.graph), and a session
 # with the Squire language's REPL component (a function over several
 # lines, a type error, endless recursion stopped, a record and a match,
-# a class whose object changes),
+# a binary packet decoded into a record, a trait, a class whose object
+# changes),
 # then Ctrl-\, which
 # makes the serial driver trap. It traps in
 # Winch's code (it started before its optimized code was ready), which
@@ -58,7 +59,9 @@
 # and the kernel keeps what it compiles after them in the store. The test
 # types storage commands: it lists and reads the disk, saves a file twice
 # and reverts it, then runs hello.wasm from the disk, and spawns
-# spinner.wasm from it and stops it (the storage milestone). After QEMU
+# spinner.wasm from it and stops it (the storage milestone). Then it
+# compiles fib.sq, a Squire program on the disk, with `squire build`, and
+# runs the component it made (the language's compiler). After QEMU
 # powers off, e2fsck checks the disk (and, with SQUIRE_TEST_MOUNT=1 and
 # sudo, Linux mounts it and checks the saved file's blob). Then the test
 # boots the same disk again with only boot.graph: the drivers and the
@@ -82,16 +85,18 @@ profile=release
 if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
-# The typing takes about 50 seconds after init (the shell shares the CPU
-# with the spinners and the background compiler, and every disk request
-# waits its turn behind the compile cache's saves), and CI runners can be
-# 2.5 times slower: a release run on CI stopped the spinner from the disk
-# 112 seconds after init, and a debug one reached `revert` only after 117
-# seconds once the two Squire components (each with its own interpreter)
-# were compiled, optimized and saved too. Compiling 21 components on the
-# device takes about 35 seconds with Winch (several minutes with the
-# compiler on Pulley), and CI runners can be 2.5 times slower than that; a
-# debug kernel took 12 minutes to finish init on CI.
+# The typing takes 60 to 180 seconds after init (the shell shares the
+# CPU with the spinners and the background compiler, and every disk
+# request waits its turn behind the compile cache's saves; one run reached
+# squire build after 113 seconds, and compiling fib.sq's component with
+# Cranelift took 36 more), and CI runners can be 2.5 times slower: a
+# release run on CI stopped the spinner from the disk 112 seconds after
+# init, and a debug one reached `revert` only after 117 seconds once the
+# two Squire components (each with its own interpreter) were compiled,
+# optimized and saved too. Compiling 22 components on the device takes
+# about 35 seconds with Winch (several minutes with the compiler on
+# Pulley), and CI runners can be 2.5 times slower than that; a debug
+# kernel took 12 minutes to finish init on CI.
 if [[ "$profile" == debug ]]; then
     seconds="${SQUIRE_TEST_SECONDS:-300}"
     timeout_s="${SQUIRE_TEST_TIMEOUT:-1800}"
@@ -291,6 +296,25 @@ typist() {
     wait_for_line "ps : List<P>" || return 0
     printf 'ps.map(fn(p) { match p.mail { Some(m) => m, None => "{p.name}: none" } })\r'
     wait_for_line '["a@x", "Al: none"] : List<Str>' || return 0
+    # Sized integers and Bytes: a UDP header decoded into a record, and
+    # a U8 that overflows.
+    printf 'record Udp { src: U16, dst: U16, len: U16 }\r'
+    wait_for_line "record Udp" || return 0
+    printf 'fn udp(b: Bytes) -> Udp { Udp { src: b.u16_be(0), dst: b.u16_be(2), len: b.u16_be(4) } }\r'
+    wait_for_line "udp : fn(Bytes) -> Udp" || return 0
+    printf 'udp(bytes([0x30, 0x39, 0x00, 0x35, 0x00, 0x08]))\r'
+    wait_for_line "Udp { src: 12345, dst: 53, len: 8 } : Udp" || return 0
+    printf 'u8(255) + 1\r'
+    wait_for_line "error: U8 overflow in +" || return 0
+    # A trait, an impl of it, and generic code bounded by it.
+    printf 'trait Hi { fn hi(self) -> Str }\r'
+    wait_for_line "trait Hi" || return 0
+    printf 'impl Hi for P { fn hi(self) -> Str { "hi {self.name}" } }\r'
+    wait_for_line "impl Hi for P" || return 0
+    printf 'fn his<T: Hi>(xs: List<T>) -> Str { xs.map(fn(x) { x.hi() }).join(", ") }\r'
+    wait_for_line "his : fn<T: Hi>(List<T>) -> Str" || return 0
+    printf 'his(ps)\r'
+    wait_for_line '"hi Ada, hi Al" : Str' || return 0
     printf 'class C { var n: Int }\r'
     wait_for_line "class C" || return 0
     printf 'fn C.up(self) { self.n += 1 }\r'
@@ -306,7 +330,7 @@ typist() {
     wait_for_line "still here" || return 0
     # Storage: the shell starts in the user's zone.
     printf 'ls\r'
-    wait_for_match "^readme\\.txt +430 bytes  v1\$" || return 0
+    wait_for_match "^readme\\.txt +562 bytes  v1\$" || return 0
     printf 'cat readme.txt\r'
     wait_for_line "This is Squire's disk: an ext4 file system with Squire's store on it." || return 0
     printf 'write note.txt first\r'
@@ -330,6 +354,13 @@ typist() {
     wait_for_match "^\\[spinner\\] 1 s: [0-9]+ rounds\$" || return 0
     printf 'stop spinner\r'
     wait_for_line "wasm: stopped spinner" || return 0
+    # A Squire program compiled on the device, by the language component,
+    # to a WebAssembly GC component, which the shell then runs.
+    printf 'cd ..\r'
+    printf 'squire build fib.sq\r'
+    wait_for_match "^built fib\\.wasm version 1 \\([0-9]+ KiB\\) in [0-9]+ ms: run fib\\.wasm runs it\$" || return 0
+    printf 'run fib.wasm\r'
+    wait_for_line "fib finished" || return 0
     touch "$typing/done"
 }
 
@@ -445,7 +476,7 @@ expected=(
     "[init] started shell-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng, sockets <- net"
     "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: compiled shell ("
-    "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, clock <- kernel, files <- store, zones <- store, launcher <- kernel, todos <- todo"
+    "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, compiler <- lang, clock <- kernel, files <- store, zones <- store, launcher <- kernel, todos <- todo"
     "[init] spawned shell"
     "[init] following system/demos.graph"
     "wasm: compiled hello ("
@@ -595,6 +626,14 @@ expected=(
     "record P"
     "ps : List<P>"
     '["a@x", "Al: none"] : List<Str>'
+    "record Udp"
+    "udp : fn(Bytes) -> Udp"
+    "Udp { src: 12345, dst: 53, len: 8 } : Udp"
+    "error: U8 overflow in +"
+    "trait Hi"
+    "impl Hi for P"
+    "his : fn<T: Hi>(List<T>) -> Str"
+    '"hi Ada, hi Al" : Str'
     "back in the shell"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
     "[serial] Ctrl-\\ typed: trapping on purpose"
@@ -620,6 +659,13 @@ expected=(
     "started spinner in "
     "spinner runs in the background: stop spinner stops it"
     "wasm: stopped spinner"
+    # fib.sq, compiled by squire build and run: Winch cannot compile GC
+    # code, so Cranelift does
+    "built fib.wasm version 1 ("
+    "wasm: Winch cannot compile fib"
+    "[fib] fib(25) = 75025"
+    "[fib] the first 12: [0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89]"
+    "fib finished"
 )
 expected+=("tick ${seconds}s (" "test run complete")
 line=0
@@ -650,12 +696,12 @@ done
 # compiled once: the second time came from the compile cache.
 grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 code\)" <<<"$serial" ||
     fail "expected the native compiler"
-# Everything was compiled with Winch first but the GC component, which
-# Winch cannot compile, and the driver again with Cranelift in the
-# background (the shell too, if there was time).
+# Everything was compiled with Winch first but the GC components, which
+# Winch cannot compile (gc and the compiled fib.sq), and the driver again
+# with Cranelift in the background (the shell too, if there was time).
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 21 && baseline == 20)) || fail "expected 20 of 21 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 22 && baseline == 20)) || fail "expected 20 of 22 components compiled to baseline code, got $baseline of $compiled"
 grep -qE "^wasm: compiled gc \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
     fail "expected the GC component compiled with Cranelift"
 grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
@@ -711,9 +757,9 @@ done
 grep -qE "^tick ${seconds}s \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
     fail "expected preemptions in the last tick line"
 # Nothing failed but what the test graph makes fail. (That Winch cannot
-# compile the GC component was checked above.)
+# compile the GC components was checked above.)
 failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" |
-    grep -vF "wasm: Winch cannot compile gc (" || true)
+    grep -vF -e "wasm: Winch cannot compile gc (" -e "wasm: Winch cannot compile fib" || true)
 expected_failures="[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0
 [init] line 7: the instance hello did not start
 wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
@@ -791,4 +837,4 @@ failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$s
 $failures"
 log=$first_log
 
-echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it and stopped endless recursion; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"
+echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"

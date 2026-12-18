@@ -57,6 +57,7 @@ disk_files=(
     hello=user/apps/hello.wasm
     spinner=user/apps/spinner.wasm
     system/disk-readme.txt=user/readme.txt
+    lang/examples/fib.sq=user/fib.sq
 )
 
 wasm_crates=(-p squire-compiler)
