@@ -135,7 +135,7 @@ See [kernel/README.md](kernel/README.md) for more.
 On the host, once per build:
 
 1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the Squire language's REPL (`lang`), the drivers (`drivers/pl011`, `drivers/virtio-rng`, `drivers/virtio-net`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`, `apps/fetch`) and the services (`components/pong`, `components/netstack`, `components/egress`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
-2. `tools/mkimage` turns them into components (packaging, not compilation), precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), and packs it with the other components and the composition graphs into `boot.img`, a tar archive.
+2. `tools/mkimage` turns them into components (packaging, not compilation), precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), keeping both next to the image until the compiler or mkimage changes, and packs it with the other components and the composition graphs into `boot.img`, a tar archive.
 
 On the device, every boot:
 
