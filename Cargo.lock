@@ -71,6 +71,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "async-lock"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0876700b0d007ad25d5508865a4259c3af9af6d296bf663a0d586d0bc3369f6f"
+dependencies = [
+ "event-listener",
+ "event-listener-strategy",
+ "pin-project-lite",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -409,6 +420,21 @@ version = "0.138.1"
 source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
 
 [[package]]
+name = "crc"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+dependencies = [
+ "crc-catalog",
+]
+
+[[package]]
+name = "crc-catalog"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -709,6 +735,39 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "event-listener"
+version = "5.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
+dependencies = [
+ "pin-project-lite",
+]
+
+[[package]]
+name = "event-listener-strategy"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
+dependencies = [
+ "event-listener",
+ "pin-project-lite",
+]
+
+[[package]]
+name = "ext4plus"
+version = "0.1.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c83a722564b63b6ed4265a3bff5888bc50ce66c2f7eccb33e716d384a884144"
+dependencies = [
+ "async-lock",
+ "async-trait",
+ "bitflags 2.13.2",
+ "crc",
+ "maybe-async",
+ "spin 0.10.1",
 ]
 
 [[package]]
@@ -1215,6 +1274,17 @@ name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
+
+[[package]]
+name = "maybe-async"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "746873a384ad60adc5db74471dfaba74bd278afbdcfd81db93fafcdfc8b5ca0c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "memchr"
@@ -1825,6 +1895,15 @@ dependencies = [
 
 [[package]]
 name = "spin"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
+dependencies = [
+ "lock_api",
+]
+
+[[package]]
+name = "spin"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
@@ -1885,7 +1964,7 @@ version = "0.1.0"
 dependencies = [
  "fdt",
  "linked_list_allocator",
- "spin",
+ "spin 0.12.3",
  "squire-engine",
  "squire-runtime",
  "squire-sched",
@@ -1910,6 +1989,7 @@ dependencies = [
  "squire-engine",
  "squire-runtime",
  "squire-sched",
+ "squire-store",
  "tar",
  "target-lexicon",
  "wasmtime",
@@ -1921,8 +2001,9 @@ dependencies = [
 name = "squire-runtime"
 version = "0.1.0"
 dependencies = [
+ "hmac",
  "sha2 0.11.3",
- "spin",
+ "spin 0.12.3",
  "squire-engine",
  "squire-link",
  "squire-sched",
@@ -1934,7 +2015,15 @@ dependencies = [
 name = "squire-sched"
 version = "0.1.0"
 dependencies = [
- "spin",
+ "spin 0.12.3",
+]
+
+[[package]]
+name = "squire-store"
+version = "0.1.0"
+dependencies = [
+ "ext4plus",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1946,6 +2035,14 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "store"
+version = "0.1.0"
+dependencies = [
+ "squire-store",
+ "wit-bindgen",
+]
 
 [[package]]
 name = "subtle"
@@ -2133,6 +2230,13 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "virtio-blk"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
 
 [[package]]
 name = "virtio-net"

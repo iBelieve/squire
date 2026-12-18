@@ -7,10 +7,13 @@
 # This is also the `cargo run` runner for the kernel (kernel/.cargo/config.toml),
 # so `cd kernel && cargo run` builds and boots it.
 #
-# The machine has a virtio entropy device and a virtio network card on
-# QEMU's user networking, which reaches the internet through the host
-# (virtio-mmio version 2: QEMU's default for `virt` is the legacy version
-# 1, which the kernel does not drive).
+# The machine has a virtio entropy device, a virtio network card on
+# QEMU's user networking, which reaches the internet through the host, and
+# a virtio disk (virtio-mmio version 2: QEMU's default for `virt` is the
+# legacy version 1, which the kernel does not drive). The disk is
+# target/squire/disk.img, next to the boot image, which keeps what is
+# written to it from one boot to the next; the first boot gets a copy of
+# the fresh disk tools/build-image.sh makes.
 #
 # The kernel boots as a Linux arm64 Image, made from the ELF with llvm-objcopy
 # (rustup component llvm-tools), so QEMU loads the boot image as its initrd.
@@ -20,6 +23,8 @@
 # Environment:
 #   SQUIRE_CMDLINE  kernel command line (QEMU -append)
 #   SQUIRE_IMAGE    boot image to use instead of building one
+#   SQUIRE_DISK     disk image to use instead of disk.img next to the boot
+#                   image (made from the fresh disk if it does not exist)
 #   SQUIRE_GDB=1    wait for a debugger on localhost:1234 before booting
 #   SQUIRE_SERIAL   send the serial console here (a file) instead of the terminal
 #   QEMU            QEMU binary to use (default: qemu-system-aarch64)
@@ -44,6 +49,13 @@ image="$kernel.bin"
 "$objcopy" -O binary "$kernel" "$image"
 
 boot_image="${SQUIRE_IMAGE:-$("$root/tools/build-image.sh")}"
+disk="${SQUIRE_DISK:-$(dirname "$boot_image")/disk.img}"
+if [[ ! -e "$disk" ]]; then
+    fresh="${boot_image%.img}-fresh-disk.img"
+    [[ -e "$fresh" ]] || fresh="$(dirname "$("$root/tools/build-image.sh")")/boot-fresh-disk.img"
+    cp "$fresh" "$disk"
+    echo "made $disk, a copy of $fresh" >&2
+fi
 
 args=(
     -machine "virt,gic-version=2"
@@ -58,6 +70,8 @@ args=(
     -nic none
     -netdev "user,id=net0"
     -device "virtio-net-device,netdev=net0"
+    -drive "file=$disk,if=none,format=raw,id=disk"
+    -device "virtio-blk-device,drive=disk"
     -kernel "$image"
     -initrd "$boot_image"
 )

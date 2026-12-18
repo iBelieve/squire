@@ -10,16 +10,28 @@
 //! nominal, defined at the top level, and follow the same rule: a type
 //! changes only along with the code that uses it.
 //!
+//! Traits name methods a type can have: `impl Show for Point` gives
+//! `Point` the trait `Show`'s methods (a method the impl leaves out is the
+//! trait's default), and `fn f<T: Show>` lets `f` call them on a `T`. Which
+//! type's method runs is found when the code runs, from the value; the
+//! checker has made sure the type has one. A call of a generic function
+//! notes the traits its type arguments need, checked once the input's types
+//! are solved. An impl is for every instance of its type (`impl<T: Show>
+//! Show for List<T>`), two traits cannot give one type the same method
+//! name, and every trait method takes `self`. A trait changes only with
+//! its impls and the code that uses it, like a type.
+//!
 //! Records and enums are shaped like WIT's types, so they can cross a
 //! component boundary as they are: a record is a WIT record, and an enum
 //! is a WIT `enum` if no case holds a value, or a WIT `variant` if some do
 //! (each case holds at most one).
 
 use crate::ast::{
-    BinOp, Block, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, TypeDef, TypeExpr, UnOp,
+    BinOp, Block, Callee, Expr, FnDef, ImplDef, Pattern, Piece, Stmt, StmtKind, Target, TraitDef, TypeBody,
+    TypeDef, TypeExpr, UnOp,
 };
 use crate::builtins;
-use crate::types::{Scheme, Ty};
+use crate::types::{Bounds, Scheme, Ty};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -58,6 +70,9 @@ pub struct Global {
     pub scheme: Scheme,
     pub kind: Kind,
     pub uses: BTreeSet<Rc<str>>,
+    /// Whether it is a static function, `fn Counter.new(...)`, called on
+    /// the type rather than on a value.
+    pub static_fn: bool,
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -73,10 +88,11 @@ pub enum Shown {
     Note(String),
 }
 
-/// What a record or enum holds, in [`Ty`]s: [`Ty::Param`] for its type
-/// parameters.
+/// What a record, class or enum holds, in [`Ty`]s: [`Ty::Param`] for its
+/// type parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Body {
+    /// A record's fields, or a class's.
     Record(Vec<(Rc<str>, Ty)>),
     Enum(Vec<(Rc<str>, Option<Ty>)>),
 }
@@ -93,15 +109,83 @@ impl Body {
     }
 }
 
-/// A record or enum.
+/// A record, class or enum.
 #[derive(Debug, Clone)]
 pub struct TypeInfo {
     /// How many type parameters it takes (only the built-in Option and
     /// Result take any, for now).
     pub params: usize,
     pub body: Body,
+    /// Whether it is a class: an object that can change, not a value.
+    pub class: bool,
+    /// A class's `var` fields, which can be assigned.
+    pub vars: Rc<[Rc<str>]>,
     /// Its definition, for `:show`; none for built-in types.
     pub source: Option<Rc<str>>,
+}
+
+/// A trait: the methods a type that has it has.
+#[derive(Debug, Clone)]
+pub struct TraitInfo {
+    pub methods: Vec<TraitMethodInfo>,
+    /// Its definition, for `:show`.
+    pub source: Rc<str>,
+    /// The globals and types its default methods use.
+    pub uses: BTreeSet<Rc<str>>,
+}
+
+/// A trait's method. Its scheme's first type parameter is `Self`, the
+/// type that has the trait.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethodInfo {
+    pub name: Rc<str>,
+    pub scheme: Scheme,
+    /// Whether it has a default body.
+    pub default: bool,
+}
+
+/// `impl Trait for Type`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplInfo {
+    /// The traits each of the type's arguments must have, by position:
+    /// `[Show]` for `impl<T: Show> Show for List<T>`.
+    pub arg_bounds: Vec<Rc<[Rc<str>]>>,
+    /// `Show for List<T>`, for `:defs`.
+    pub title: String,
+}
+
+/// That the type `ty` must implement `trait_name`: from a call of a
+/// generic function whose type parameter has the trait. Checked once the
+/// whole input is, when its unknowns are solved.
+struct Obligation {
+    ty: Ty,
+    trait_name: Rc<str>,
+    line: u32,
+    /// The code it is for: which impls it relies on are noted there.
+    user: User,
+    /// The type parameters of the function it is in, and their bounds.
+    generics: Rc<[Rc<str>]>,
+    bounds: Bounds,
+}
+
+/// Whose code is being checked: what it relies on is noted there, so
+/// that a change to it takes that code along.
+#[derive(Debug, Clone, Default)]
+enum User {
+    /// Code that runs now and is gone.
+    #[default]
+    Now,
+    /// A global's: a function or a method.
+    Global(Rc<str>),
+    /// A trait's default methods.
+    Trait(Rc<str>),
+    /// Code a top-level statement stores somewhere (pinned).
+    Stored,
+}
+
+/// How code that relies on an impl notes it in its uses.
+fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
+    format!("impl {trait_name} for {key}").into()
 }
 
 /// Names of built-in types, which cannot be defined again.
@@ -120,6 +204,8 @@ fn built_in_type(name: &str) -> Option<TypeInfo> {
     Some(TypeInfo {
         params: if name == "Option" { 1 } else { 2 },
         body,
+        class: false,
+        vars: Rc::new([]),
         source: None,
     })
 }
@@ -155,11 +241,27 @@ pub struct Checker {
     types: BTreeMap<Rc<str>, TypeInfo>,
     /// Each case of a defined enum, and its enum.
     cases: BTreeMap<Rc<str>, Rc<str>>,
+    traits: BTreeMap<Rc<str>, TraitInfo>,
+    /// Each impl, by its trait and its type's name.
+    impls: BTreeMap<(Rc<str>, Rc<str>), Rc<ImplInfo>>,
+    /// The trait each impl's method comes from, by the method's global
+    /// name: `Point.show` is `Show`'s.
+    owners: BTreeMap<Rc<str>, Rc<str>>,
     fns: Vec<FnCtx>,
     /// Loops at the top level, outside any function.
     top_loops: u32,
     /// The type parameters of the generic function being checked.
     generics: Rc<[Rc<str>]>,
+    /// The traits each of them must have.
+    bounds: Bounds,
+    /// What `Self` is, in an impl.
+    self_ty: Option<Ty>,
+    /// The traits types must implement, to check at the end of the input.
+    obligations: Vec<Obligation>,
+    /// Whose code is being checked.
+    user: User,
+    /// Methods an impl lost, its trait having dropped them, this input.
+    removed: BTreeSet<Rc<str>>,
     /// Globals that code stored by a top-level expression or assignment
     /// uses (`fs.push(fn() { y })`): nothing says where that code went, so
     /// their types are pinned.
@@ -180,6 +282,9 @@ pub struct Saved {
     globals: BTreeMap<Rc<str>, Global>,
     types: BTreeMap<Rc<str>, TypeInfo>,
     cases: BTreeMap<Rc<str>, Rc<str>>,
+    traits: BTreeMap<Rc<str>, TraitInfo>,
+    impls: BTreeMap<(Rc<str>, Rc<str>), Rc<ImplInfo>>,
+    owners: BTreeMap<Rc<str>, Rc<str>>,
     pinned: BTreeSet<Rc<str>>,
 }
 
@@ -195,6 +300,9 @@ impl Checker {
             globals: self.globals.clone(),
             types: self.types.clone(),
             cases: self.cases.clone(),
+            traits: self.traits.clone(),
+            impls: self.impls.clone(),
+            owners: self.owners.clone(),
             pinned: self.pinned.clone(),
         }
     }
@@ -203,7 +311,20 @@ impl Checker {
         self.globals = saved.globals;
         self.types = saved.types;
         self.cases = saved.cases;
+        self.traits = saved.traits;
+        self.impls = saved.impls;
+        self.owners = saved.owners;
         self.pinned = saved.pinned;
+    }
+
+    /// The traits defined so far.
+    pub fn traits(&self) -> &BTreeMap<Rc<str>, TraitInfo> {
+        &self.traits
+    }
+
+    /// The impls defined so far.
+    pub fn impls(&self) -> impl Iterator<Item = &ImplInfo> {
+        self.impls.values().map(|i| &**i)
     }
 
     /// The records and enums defined so far.
@@ -231,7 +352,10 @@ impl Checker {
         self.scopes.clear();
         self.fns.clear();
         self.top_loops = 0;
-        self.generics = Rc::new([]);
+        self.clear_generics();
+        self.obligations.clear();
+        self.removed.clear();
+        self.user = User::Now;
         self.line = program.stmts.first().map_or(1, |s| s.line);
         let result = match self.top(program) {
             Ok((shown, used_at)) => self.commit(program, &saved, &used_at).map(|()| shown),
@@ -263,43 +387,71 @@ impl Checker {
         for (i, stmt) in program.stmts.iter().enumerate() {
             self.line = stmt.line;
             self.uses.clear();
+            // The globals this statement defines whose code reads what
+            // it uses again later; none if code it stores could be
+            // anywhere (an expression or an assignment).
+            let mut users: Option<Vec<Rc<str>>> = Some(Vec::new());
+            self.user = match &stmt.kind {
+                StmtKind::Let(..) | StmtKind::Fn(_) => {
+                    User::Global(defined_name(&stmt.kind).expect("named").clone())
+                }
+                StmtKind::Trait(def) => User::Trait(def.name.clone()),
+                _ => User::Stored,
+            };
             let show = match &stmt.kind {
                 StmtKind::Expr(expr) => {
                     let ty = self.expr(expr)?;
+                    users = None;
                     (Shown::Nothing, Some(ty))
                 }
-                StmtKind::Let(name, ..) => {
+                StmtKind::Let(..) | StmtKind::Fn(_) => {
+                    let name = defined_name(&stmt.kind).expect("named");
                     self.stmt(&stmt.kind)?;
                     let uses = std::mem::take(&mut self.uses);
-                    let global = self.globals.get_mut(name).expect("defined");
-                    global.uses = uses;
-                    (Shown::Defined(name.clone(), String::new()), None)
-                }
-                StmtKind::Fn(def) => {
-                    let name = def.name.as_ref().expect("named");
-                    self.stmt(&stmt.kind)?;
-                    let uses = std::mem::take(&mut self.uses);
-                    let global = self.globals.get_mut(name).expect("defined");
-                    global.uses = uses;
+                    self.globals.get_mut(name).expect("defined").uses = uses;
+                    users = Some(vec![name.clone()]);
                     (Shown::Defined(name.clone(), String::new()), None)
                 }
                 StmtKind::Type(def) => {
                     let kind = match def.body {
                         TypeBody::Record(_) => "record",
+                        TypeBody::Class(_) => "class",
                         TypeBody::Enum(_) => "enum",
                     };
                     (Shown::Note(format!("{kind} {}", def.name)), None)
                 }
+                StmtKind::Trait(def) => {
+                    self.trait_defaults(def)?;
+                    let uses = std::mem::take(&mut self.uses);
+                    for name in &uses {
+                        used_at
+                            .entry(name.clone())
+                            .or_insert((i, format!("trait {}", def.name)));
+                    }
+                    self.traits.get_mut(&def.name).expect("defined").uses = uses;
+                    (Shown::Note(format!("trait {}", def.name)), None)
+                }
+                StmtKind::Impl(def) => {
+                    users = Some(self.impl_bodies(def)?);
+                    (Shown::Note(format!("impl {}", def.title())), None)
+                }
                 kind => {
                     self.stmt(kind)?;
+                    users = None;
                     (Shown::Nothing, None)
                 }
             };
-            // Expression and assignment statements can store functions
-            // anywhere: what those use is pinned.
-            let user = match &show {
-                (Shown::Defined(name, _), _) => name.to_string(),
-                _ => {
+            match users {
+                Some(users) => {
+                    for user in users {
+                        for name in &self.globals[&user].uses {
+                            used_at.entry(name.clone()).or_insert((i, user.to_string()));
+                        }
+                    }
+                }
+                // Expression and assignment statements can store
+                // functions anywhere: what those use is pinned.
+                None => {
                     let uses = std::mem::take(&mut self.uses);
                     self.pinned.extend(uses.iter().cloned());
                     for name in uses {
@@ -307,16 +459,12 @@ impl Checker {
                             .entry(name)
                             .or_insert((i, format!("code stored on line {}", stmt.line)));
                     }
-                    String::new()
-                }
-            };
-            if !user.is_empty() {
-                for name in &self.globals[&*user].uses {
-                    used_at.entry(name.clone()).or_insert((i, user.clone()));
                 }
             }
             shown.push(show);
         }
+        self.user = User::Now;
+        self.check_obligations()?;
         Ok((shown, used_at))
     }
 
@@ -329,15 +477,65 @@ impl Checker {
         saved: &Saved,
         used_at: &BTreeMap<Rc<str>, (usize, String)>,
     ) -> Checked<()> {
-        let defined: BTreeSet<Rc<str>> = program
+        let mut defined: BTreeSet<Rc<str>> = BTreeSet::new();
+        for stmt in &program.stmts {
+            match &stmt.kind {
+                StmtKind::Impl(def) => defined.extend(self.impl_globals(def)),
+                kind => defined.extend(defined_name(kind).cloned()),
+            }
+        }
+        // Traits and impls this input defines.
+        let traits_now: BTreeSet<&Rc<str>> = program
             .stmts
             .iter()
             .filter_map(|s| match &s.kind {
-                StmtKind::Let(name, ..) => Some(name.clone()),
-                StmtKind::Fn(def) => def.name.clone(),
+                StmtKind::Trait(def) => Some(&def.name),
                 _ => None,
             })
             .collect();
+        let impls_now: BTreeSet<(Rc<str>, Rc<str>)> = program
+            .stmts
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StmtKind::Impl(def) => Some((def.trait_name.clone(), def.target.clone())),
+                _ => None,
+            })
+            .collect();
+        // A user, as the person wrote it: an impl's method is its impl.
+        let user_name = |user: &Rc<str>| -> String {
+            match saved.owners.get(user) {
+                Some(owner) => {
+                    let key = user.split_once('.').map_or(&**user, |(k, _)| k);
+                    saved
+                        .impls
+                        .get(&(owner.clone(), Rc::from(key)))
+                        .map_or_else(|| user.to_string(), |info| format!("impl {}", info.title))
+                }
+                None => user.to_string(),
+            }
+        };
+        let dedup = |users: Vec<String>| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for user in users {
+                if !out.contains(&user) {
+                    out.push(user);
+                }
+            }
+            out
+        };
+        // Earlier traits whose default methods use `name`, or whose
+        // methods' types mention it.
+        let trait_users = |name: &str| -> Vec<String> {
+            saved
+                .traits
+                .iter()
+                .filter(|(t, info)| {
+                    !traits_now.contains(t)
+                        && (info.uses.contains(name) || info.methods.iter().any(|m| m.scheme.mentions(name)))
+                })
+                .map(|(t, _)| format!("trait {t}"))
+                .collect()
+        };
         for name in &defined {
             let global = &self.globals[name];
             let ty = self.zonk(&global.scheme.ty);
@@ -345,7 +543,7 @@ impl Checker {
                 let line = program
                     .stmts
                     .iter()
-                    .find(|s| defines(&s.kind, name))
+                    .find(|s| self.defines(&s.kind, name))
                     .map_or(1, |s| s.line);
                 self.line = line;
                 return Err(format!(
@@ -355,6 +553,7 @@ impl Checker {
             }
             let scheme = Scheme {
                 params: global.scheme.params.clone(),
+                bounds: global.scheme.bounds.clone(),
                 ty,
             };
             if let Some(old) = saved.globals.get(name)
@@ -363,15 +562,17 @@ impl Checker {
                 let def = program
                     .stmts
                     .iter()
-                    .position(|s| defines(&s.kind, name))
+                    .position(|s| self.defines(&s.kind, name))
                     .unwrap_or(0);
                 // Earlier inputs' globals that use it, unless redefined now.
                 let mut users: Vec<String> = saved
                     .globals
                     .iter()
                     .filter(|(user, g)| g.uses.contains(name) && !defined.contains(*user) && *user != name)
-                    .map(|(user, _)| user.to_string())
+                    .map(|(user, _)| user_name(user))
                     .collect();
+                users.extend(trait_users(name));
+                let mut users = dedup(users);
                 // This input's code that used it before a `let` changed it
                 // (a `fn`'s new type holds from the input's start).
                 let by_let = matches!(program.stmts[def].kind, StmtKind::Let(..));
@@ -409,7 +610,8 @@ impl Checker {
             let Some(old) = saved.types.get(name) else {
                 continue;
             };
-            if old.body == self.types[name].body {
+            let new = &self.types[name];
+            if old.body == new.body && old.class == new.class && old.vars == new.vars {
                 continue;
             }
             // The types that hold it, as they were, change with it: a
@@ -425,17 +627,25 @@ impl Checker {
                 }
                 i += 1;
             }
-            let mut users: Vec<String> = saved
+            let users: Vec<String> = saved
                 .globals
                 .iter()
                 .filter(|(user, g)| {
                     !defined.contains(*user)
                         && changed
                             .iter()
-                            .any(|name| g.uses.contains(name) || g.scheme.ty.mentions(name))
+                            .any(|name| g.uses.contains(name) || g.scheme.mentions(name))
                 })
-                .map(|(user, _)| user.to_string())
+                .map(|(user, _)| user_name(user))
                 .collect();
+            let mut users = dedup(users);
+            for name in &changed {
+                for user in trait_users(name) {
+                    if !users.contains(&user) {
+                        users.push(user);
+                    }
+                }
+            }
             if changed.iter().any(|name| saved.pinned.contains(name)) {
                 users.push("code stored by an earlier input".into());
             }
@@ -443,6 +653,109 @@ impl Checker {
                 self.line = stmt.line;
                 return Err(format!(
                     "{name} would change, but {} {} it: redefine {} too, in the same input",
+                    users.join(", "),
+                    if users.len() == 1 { "uses" } else { "use" },
+                    if users.len() == 1 { "it" } else { "them" },
+                ));
+            }
+        }
+        // A method an impl lost goes only if nothing uses it.
+        for name in self.removed.clone() {
+            if defined.contains(&name) {
+                continue;
+            }
+            let mut users: Vec<String> = saved
+                .globals
+                .iter()
+                .filter(|(user, g)| g.uses.contains(&name) && !defined.contains(*user))
+                .map(|(user, _)| user_name(user))
+                .collect();
+            users.extend(trait_users(&name));
+            if saved.pinned.contains(&name) {
+                users.push("code stored by an earlier input".into());
+            }
+            let users = dedup(users);
+            if !users.is_empty() {
+                let line = program
+                    .stmts
+                    .iter()
+                    .find(|s| matches!(&s.kind, StmtKind::Impl(def) if name.starts_with(&format!("{}.", def.target))))
+                    .map_or(self.line, |s| s.line);
+                self.line = line;
+                return Err(format!(
+                    "{name} would go, its trait no longer having it, but {} {} it: redefine {} too, in the same input",
+                    users.join(", "),
+                    if users.len() == 1 { "uses" } else { "use" },
+                    if users.len() == 1 { "it" } else { "them" },
+                ));
+            }
+        }
+        // A trait that changes takes along its impls and the code that
+        // uses it. So does an impl whose type's arguments need more
+        // traits now: code that relied on it, noted in its uses.
+        for stmt in &program.stmts {
+            let (name, what, impls) = match &stmt.kind {
+                StmtKind::Trait(def) => {
+                    let Some(old) = saved.traits.get(&def.name) else {
+                        continue;
+                    };
+                    if old.methods == self.traits[&def.name].methods {
+                        continue;
+                    }
+                    (&def.name, def.name.to_string(), true)
+                }
+                StmtKind::Impl(def) => {
+                    let key = (def.trait_name.clone(), def.target.clone());
+                    let Some(old) = saved.impls.get(&key) else {
+                        continue;
+                    };
+                    let new = &self.impls[&key].arg_bounds;
+                    let tighter = new
+                        .iter()
+                        .zip(&old.arg_bounds)
+                        .any(|(new, old)| new.iter().any(|b| !old.contains(b)));
+                    if !tighter {
+                        continue;
+                    }
+                    (&def.trait_name, format!("impl {}", def.title()), false)
+                }
+                _ => continue,
+            };
+            let mut users: Vec<String> = Vec::new();
+            if impls {
+                users.extend(
+                    saved
+                        .impls
+                        .iter()
+                        .filter(|(key, _)| key.0 == *name && !impls_now.contains(*key))
+                        .map(|(_, info)| format!("impl {}", info.title)),
+                );
+            }
+            // What code notes in its uses: the trait, or this impl.
+            let used: Rc<str> = match &stmt.kind {
+                StmtKind::Impl(def) => impl_tag(&def.trait_name, &def.target),
+                _ => name.clone(),
+            };
+            users.extend(
+                saved
+                    .globals
+                    .iter()
+                    .filter(|(user, g)| {
+                        !defined.contains(*user)
+                            && (saved.owners.get(*user) != Some(name) || !impls)
+                            && (g.uses.contains(&used) || (impls && g.scheme.mentions(name)))
+                    })
+                    .map(|(user, _)| user_name(user)),
+            );
+            users.extend(trait_users(&used));
+            let mut users = dedup(users);
+            if saved.pinned.contains(&used) {
+                users.push("code stored by an earlier input".into());
+            }
+            if !users.is_empty() {
+                self.line = stmt.line;
+                return Err(format!(
+                    "{what} would change, but {} {} it: redefine {} too, in the same input",
                     users.join(", "),
                     if users.len() == 1 { "uses" } else { "use" },
                     if users.len() == 1 { "it" } else { "them" },
@@ -590,13 +903,114 @@ impl Checker {
         Some(scheme)
     }
 
+    /// The static functions of the type `name` (`new` for `Counter.new`).
+    fn statics_of(&self, name: &str) -> Vec<&str> {
+        self.globals
+            .iter()
+            .filter(|(_, g)| g.static_fn)
+            .filter_map(|(n, _)| n.strip_prefix(name)?.strip_prefix('.'))
+            .collect()
+    }
+
     /// A fresh copy of `scheme`'s type for one use.
     fn instantiate(&mut self, scheme: &Scheme) -> Ty {
         if scheme.params.is_empty() {
             return scheme.ty.clone();
         }
         let vars: Vec<Ty> = scheme.params.iter().map(|_| self.fresh()).collect();
+        for (var, bounds) in vars.iter().zip(scheme.bounds.iter()) {
+            for bound in bounds.iter() {
+                self.obligations.push(Obligation {
+                    ty: var.clone(),
+                    trait_name: bound.clone(),
+                    line: self.line,
+                    // Only code in functions runs again later.
+                    user: if self.fns.is_empty() {
+                        User::Now
+                    } else {
+                        self.user.clone()
+                    },
+                    generics: self.generics.clone(),
+                    bounds: self.bounds.clone(),
+                });
+            }
+        }
         replace_params(&scheme.ty, &vars)
+    }
+
+    /// Check that the types the input's generic calls chose have the
+    /// traits those functions need.
+    /// The code each was for notes the impls it relies on.
+    fn check_obligations(&mut self) -> Checked<()> {
+        for o in std::mem::take(&mut self.obligations) {
+            self.line = o.line;
+            let mut impls = Vec::new();
+            self.satisfies(&o.ty, &o.trait_name, &o, &mut impls)?;
+            let uses = match &o.user {
+                User::Now => continue,
+                User::Global(name) => match self.globals.get_mut(name) {
+                    Some(global) => &mut global.uses,
+                    None => continue,
+                },
+                User::Trait(name) => match self.traits.get_mut(name) {
+                    Some(info) => &mut info.uses,
+                    None => continue,
+                },
+                User::Stored => &mut self.pinned,
+            };
+            uses.extend(impls);
+        }
+        Ok(())
+    }
+
+    /// Whether `ty` implements `trait_name`, inside the function `o` is in,
+    /// adding the impls that says so to `impls`.
+    fn satisfies(
+        &self,
+        ty: &Ty,
+        trait_name: &Rc<str>,
+        o: &Obligation,
+        impls: &mut Vec<Rc<str>>,
+    ) -> Checked<()> {
+        let ty = self.zonk(ty);
+        match &ty {
+            Ty::Var(_) => Err(format!(
+                "cannot tell which type should implement {trait_name} here: add a type"
+            )),
+            Ty::Param(i) => {
+                if o.bounds.get(*i as usize).is_some_and(|b| b.contains(trait_name)) {
+                    return Ok(());
+                }
+                let name = ty.show(&o.generics);
+                Err(format!(
+                    "{name} does not implement {trait_name}: require it, like <{name}: {trait_name}>"
+                ))
+            }
+            _ => {
+                let shown = ty.show(&o.generics);
+                let Some(key) = type_key(&ty) else {
+                    return Err(format!("a {shown} cannot implement {trait_name}"));
+                };
+                let Some(info) = self.impls.get(&(trait_name.clone(), Rc::from(key))) else {
+                    return Err(format!(
+                        "{shown} does not implement {trait_name}: impl {trait_name} for {key} {{ ... }} adds it"
+                    ));
+                };
+                impls.push(impl_tag(trait_name, key));
+                let args: Vec<Ty> = match &ty {
+                    Ty::List(item) => vec![(**item).clone()],
+                    Ty::Named(_, args) => args.to_vec(),
+                    _ => Vec::new(),
+                };
+                for (arg, needs) in args.iter().zip(&info.arg_bounds) {
+                    for need in needs.iter() {
+                        self.satisfies(arg, need, o, impls)
+                            .map_err(|e| format!("{e} (impl {} needs it, for {shown})", info.title))?;
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     fn var(&mut self, name: &str) -> Checked<Ty> {
@@ -617,6 +1031,11 @@ impl Checker {
             ));
         }
         if let Some(info) = self.type_info(name) {
+            if let Some(f) = self.statics_of(name).first() {
+                return Err(format!(
+                    "{name} is a type: call {name}.{f}(...), or make one with {name} {{ ... }}"
+                ));
+            }
             return Err(match info.body {
                 Body::Record(_) => format!("{name} is a type: make one with {name} {{ ... }}"),
                 Body::Enum(_) => format!("{name} is a type: make one with one of its cases"),
@@ -657,17 +1076,18 @@ impl Checker {
                 scope.insert(name.clone(), Local { ty, kind });
             }
             None => {
-                let params = if self.generics.is_empty() {
-                    Rc::new([])
+                let (params, bounds) = if self.generics.is_empty() {
+                    (Rc::new([]) as Rc<[Rc<str>]>, Rc::new([]) as Bounds)
                 } else {
-                    self.generics.clone()
+                    (self.generics.clone(), self.bounds.clone())
                 };
                 self.globals.insert(
                     name.clone(),
                     Global {
-                        scheme: Scheme { params, ty },
+                        scheme: Scheme { params, bounds, ty },
                         kind,
                         uses: BTreeSet::new(),
+                        static_fn: false,
                     },
                 );
             }
@@ -710,6 +1130,18 @@ impl Checker {
                     arity(0)?;
                     return Ok(Ty::Param(i as u32));
                 }
+                if &**name == "Self" {
+                    arity(0)?;
+                    return self
+                        .self_ty
+                        .clone()
+                        .ok_or_else(|| "Self is the type a trait or impl is for: use it only in one".into());
+                }
+                if self.traits.contains_key(name) {
+                    return Err(format!(
+                        "{name} is a trait, not a type: take a type parameter that has it, like fn f<T: {name}>(x: T)"
+                    ));
+                }
                 let ty = match &**name {
                     "Nil" => Ty::Nil,
                     "Bool" => Ty::Bool,
@@ -748,19 +1180,51 @@ impl Checker {
     /// they can call each other in any order.
     fn hoist(&mut self, block: &Block) -> Checked<()> {
         self.define_types(block)?;
+        self.define_traits(block)?;
         let mut names = BTreeSet::new();
+        let mut impls = BTreeSet::new();
         for stmt in &block.stmts {
-            let name = match &stmt.kind {
-                StmtKind::Let(name, ..) => name,
-                StmtKind::Fn(def) => def.name.as_ref().expect("named"),
-                StmtKind::Type(def) => &def.name,
+            let defined: Vec<&Rc<str>> = match &stmt.kind {
+                StmtKind::Let(name, ..) => vec![name],
+                StmtKind::Fn(def) => vec![def.name.as_ref().expect("named")],
+                StmtKind::Type(def) => vec![&def.name],
+                StmtKind::Trait(def) => vec![&def.name],
+                StmtKind::Impl(def) => {
+                    self.line = stmt.line;
+                    if !impls.insert((&def.trait_name, &def.target)) {
+                        return Err(format!("impl {} is here twice", def.title()));
+                    }
+                    def.methods
+                        .iter()
+                        .map(|m| m.name.as_ref().expect("named"))
+                        .collect()
+                }
                 _ => continue,
             };
-            if !names.insert(name.clone()) {
+            for name in defined {
+                if !names.insert(name.clone()) {
+                    self.line = stmt.line;
+                    if let StmtKind::Impl(def) = &stmt.kind {
+                        return Err(format!(
+                            "{name} is defined twice here: impl {} defines it too",
+                            def.title()
+                        ));
+                    }
+                    return Err(format!(
+                        "{name} is defined twice here: assign it with {name} = ..., or pick another name"
+                    ));
+                }
+            }
+        }
+        for stmt in &block.stmts {
+            if let StmtKind::Impl(def) = &stmt.kind {
                 self.line = stmt.line;
-                return Err(format!(
-                    "{name} is defined twice here: assign it with {name} = ..., or pick another name"
-                ));
+                if !self.scopes.is_empty() {
+                    return Err("impls are defined at the top level, not inside a block".into());
+                }
+                let result = self.define_impl(def, &names);
+                self.clear_generics();
+                result?;
             }
         }
         for stmt in &block.stmts {
@@ -774,18 +1238,403 @@ impl Checker {
                 if def.receiver.is_some() && !top {
                     return Err("methods are defined at the top level, not inside a block".into());
                 }
-                if top {
-                    self.generics = self.generics_of(def);
+                if let Some(owner) = self.owners.get(name).filter(|_| top) {
+                    let (key, _) = name.split_once('.').expect("a method");
+                    return Err(format!(
+                        "{name} is {owner}'s method for {key}: change it in impl {owner} for {key} {{ ... }}"
+                    ));
                 }
-                let ty = self.signature(def);
+                let ty = if top {
+                    self.set_generics(def).and_then(|()| self.signature(def))
+                } else {
+                    self.signature(def)
+                };
                 let ty = ty.and_then(|ty| self.define(name, ty, Kind::Fn));
                 if top {
-                    self.generics = Rc::new([]);
+                    self.clear_generics();
                 }
                 ty?;
+                if top {
+                    self.globals.get_mut(name).expect("defined").static_fn = def.is_static();
+                }
             }
         }
         Ok(())
+    }
+
+    /// Define the block's traits, after its types and before its impls
+    /// and functions, which can name them.
+    fn define_traits(&mut self, block: &Block) -> Checked<()> {
+        let defs: Vec<(&Stmt, &Rc<TraitDef>)> = block
+            .stmts
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StmtKind::Trait(def) => Some((s, def)),
+                _ => None,
+            })
+            .collect();
+        for (stmt, def) in &defs {
+            self.line = stmt.line;
+            if !self.scopes.is_empty() {
+                return Err("traits are defined at the top level, not inside a block".into());
+            }
+            let name = &def.name;
+            if BUILT_IN_TYPES.contains(&&**name) || &**name == "Self" {
+                return Err(format!("{name} is built in: pick another name"));
+            }
+            if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                return Err(format!(
+                    "trait names start with a capital letter, like {}",
+                    capitalize(name)
+                ));
+            }
+            if self.types.contains_key(name) {
+                return Err(format!("{name} is a type: pick another name for the trait"));
+            }
+            if let Some(owner) = self.case_type(name) {
+                return Err(format!("{name} is a case of {owner}: pick another name"));
+            }
+            // Every name first, so methods can name any of them.
+            self.traits.insert(
+                name.clone(),
+                TraitInfo {
+                    methods: Vec::new(),
+                    source: def.source.clone(),
+                    uses: BTreeSet::new(),
+                },
+            );
+        }
+        for (stmt, def) in &defs {
+            self.line = stmt.line;
+            let mut methods = Vec::new();
+            for method in &def.methods {
+                self.line = method.def.line;
+                let scheme = self.set_generics(&method.def).and_then(|()| {
+                    let ty = self.signature(&method.def)?;
+                    Ok(Scheme {
+                        params: self.generics.clone(),
+                        bounds: self.bounds.clone(),
+                        ty,
+                    })
+                });
+                self.clear_generics();
+                methods.push(TraitMethodInfo {
+                    name: method.def.method_name().into(),
+                    scheme: scheme?,
+                    default: method.default,
+                });
+            }
+            self.traits.get_mut(&def.name).expect("defined").methods = methods;
+        }
+        Ok(())
+    }
+
+    /// Check a trait's default methods: as generic functions of `Self`,
+    /// a type that has the trait.
+    fn trait_defaults(&mut self, def: &TraitDef) -> Checked<()> {
+        let info = self.traits[&def.name].clone();
+        for (method, m) in def.methods.iter().zip(&info.methods) {
+            if !method.default {
+                continue;
+            }
+            self.line = method.def.line;
+            let result = self
+                .set_generics(&method.def)
+                .and_then(|()| self.function(&method.def, &m.scheme.ty));
+            self.clear_generics();
+            result?;
+        }
+        Ok(())
+    }
+
+    /// The type an impl is for, with its type parameters: `List<T>`.
+    fn impl_target(&self, def: &ImplDef) -> Checked<Ty> {
+        let args: Vec<Ty> = def
+            .args
+            .iter()
+            .map(|a| {
+                Ty::Param(
+                    def.generics
+                        .iter()
+                        .position(|g| g == a)
+                        .expect("a type parameter") as u32,
+                )
+            })
+            .collect();
+        let arity = |n: usize| {
+            if args.len() == n {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{} takes {n} type argument{}",
+                    def.target,
+                    if n == 1 { "" } else { "s" }
+                ))
+            }
+        };
+        let ty = match &*def.target {
+            "Nil" => Ty::Nil,
+            "Bool" => Ty::Bool,
+            "Int" => Ty::Int,
+            "Float" => Ty::Float,
+            "Str" => Ty::Str,
+            "Range" => Ty::Range,
+            "List" => {
+                arity(1)?;
+                return Ok(Ty::list(args[0].clone()));
+            }
+            name => {
+                let Some(info) = self.type_info(name) else {
+                    if self.traits.contains_key(name) {
+                        return Err(format!(
+                            "{name} is a trait: an impl is for a type, like impl Show for Point"
+                        ));
+                    }
+                    return Err(format!("unknown type {name}"));
+                };
+                arity(info.params)?;
+                return Ok(Ty::Named(def.target.clone(), args.into()));
+            }
+        };
+        arity(0)?;
+        Ok(ty)
+    }
+
+    /// The globals an impl defines: a method of its type for each of its
+    /// trait's methods, its own or the trait's default.
+    fn impl_globals(&self, def: &ImplDef) -> Vec<Rc<str>> {
+        self.traits.get(&def.trait_name).map_or_else(Vec::new, |info| {
+            info.methods
+                .iter()
+                .map(|m| format!("{}.{}", def.target, m.name).into())
+                .collect()
+        })
+    }
+
+    /// Whether the statement defines the global `name`.
+    fn defines(&self, stmt: &StmtKind, name: &str) -> bool {
+        match stmt {
+            StmtKind::Impl(def) => self.impl_globals(def).iter().any(|g| **g == *name),
+            kind => defined_name(kind).is_some_and(|n| **n == *name),
+        }
+    }
+
+    /// Define an impl's methods, from their signatures, and the methods
+    /// its type gets from the trait's defaults. `names` are the block's
+    /// other definitions.
+    fn define_impl(&mut self, def: &ImplDef, names: &BTreeSet<Rc<str>>) -> Checked<()> {
+        let trait_name = &def.trait_name;
+        let Some(info) = self.traits.get(trait_name).cloned() else {
+            if self.type_info(trait_name).is_some() {
+                return Err(format!("{trait_name} is a type, not a trait"));
+            }
+            return Err(format!("unknown trait {trait_name}"));
+        };
+        let target = self.impl_target(def)?;
+        let key = &def.target;
+        let title = def.title();
+        let mut provided = BTreeSet::new();
+        for method in &def.methods {
+            let name = method.method_name();
+            if !info.methods.iter().any(|m| *m.name == *name) {
+                self.line = method.line;
+                let all: Vec<&str> = info.methods.iter().map(|m| &*m.name).collect();
+                return Err(format!(
+                    "{trait_name} has no method {name} (its methods: {})",
+                    if all.is_empty() {
+                        "none".into()
+                    } else {
+                        all.join(", ")
+                    }
+                ));
+            }
+            provided.insert(name);
+        }
+        let missing: Vec<&str> = info
+            .methods
+            .iter()
+            .filter(|m| !m.default && !provided.contains(&*m.name))
+            .map(|m| &*m.name)
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!("impl {title} needs {}", missing.join(", ")));
+        }
+        for m in &info.methods {
+            let global = format!("{key}.{}", m.name);
+            if let Some(owner) = self.owners.get(&*global)
+                && owner != trait_name
+            {
+                return Err(format!(
+                    "{key} already has a method {} from impl {owner} for {key}: two traits cannot give a type the same method",
+                    m.name
+                ));
+            }
+            if !provided.contains(&*m.name) && names.contains(&*global) {
+                return Err(format!(
+                    "{global} is defined twice here: it comes from {trait_name}'s default"
+                ));
+            }
+            if !provided.contains(&*m.name)
+                && self.globals.contains_key(&*global)
+                && self.owners.get(&*global) != Some(trait_name)
+            {
+                return Err(format!(
+                    "{key} has a method {} of its own, which {trait_name}'s default would replace: give impl {title} its own {}",
+                    m.name, m.name
+                ));
+            }
+        }
+        // The impl's type parameters come first in each method's.
+        let n = def.generics.len();
+        let fill = |own: usize| -> Vec<Ty> {
+            std::iter::once(target.clone())
+                .chain((0..own).map(|k| Ty::Param((n + k) as u32)))
+                .collect()
+        };
+        for method in &def.methods {
+            self.line = method.line;
+            let name = method.name.as_ref().expect("named");
+            let m = info
+                .methods
+                .iter()
+                .find(|m| *m.name == *method.method_name())
+                .expect("a method of the trait");
+            self.set_generics(method)?;
+            self.self_ty = Some(target.clone());
+            let ty = self.signature(method);
+            self.self_ty = None;
+            let ty = ty?;
+            let own = m.scheme.params.len() - 1;
+            let expected = replace_params(&m.scheme.ty, &fill(own));
+            let as_sets = |bounds: &[Rc<[Rc<str>]>]| -> Vec<BTreeSet<Rc<str>>> {
+                bounds.iter().map(|b| b.iter().cloned().collect()).collect()
+            };
+            let bounds_fit = self
+                .bounds
+                .get(n..)
+                .is_some_and(|b| as_sets(b) == as_sets(&m.scheme.bounds[1..]));
+            if self.generics.len() != n + own || !bounds_fit || !self.unify(&ty, &expected) {
+                let expected = Scheme {
+                    params: def
+                        .generics
+                        .iter()
+                        .cloned()
+                        .chain(m.scheme.params[1..].iter().cloned())
+                        .collect(),
+                    bounds: def
+                        .bounds
+                        .iter()
+                        .map(|b| b.iter().cloned().collect())
+                        .chain(m.scheme.bounds[1..].iter().cloned())
+                        .collect(),
+                    ty: expected,
+                };
+                let found = Scheme {
+                    params: self.generics.clone(),
+                    bounds: self.bounds.clone(),
+                    ty,
+                };
+                return Err(format!(
+                    "{name} should be {expected}, as trait {trait_name} says, not {found}"
+                ));
+            }
+            self.define(name, ty, Kind::Fn)?;
+            self.clear_generics();
+        }
+        // The defaults it leaves to the trait.
+        let impl_bounds: Vec<Rc<[Rc<str>]>> =
+            def.bounds.iter().map(|b| b.iter().cloned().collect()).collect();
+        for m in info.methods.iter().filter(|m| !provided.contains(&*m.name)) {
+            let own = m.scheme.params.len() - 1;
+            let mut uses = info.uses.clone();
+            uses.insert(trait_name.clone());
+            let scheme = Scheme {
+                params: def
+                    .generics
+                    .iter()
+                    .cloned()
+                    .chain(m.scheme.params[1..].iter().cloned())
+                    .collect(),
+                bounds: impl_bounds
+                    .iter()
+                    .cloned()
+                    .chain(m.scheme.bounds[1..].iter().cloned())
+                    .collect(),
+                ty: replace_params(&m.scheme.ty, &fill(own)),
+            };
+            self.globals.insert(
+                format!("{key}.{}", m.name).into(),
+                Global {
+                    scheme,
+                    kind: Kind::Fn,
+                    uses,
+                    static_fn: false,
+                },
+            );
+        }
+        // Methods the trait no longer has go: from an earlier impl of it.
+        let prefix = format!("{key}.");
+        let stale: Vec<Rc<str>> = self
+            .owners
+            .iter()
+            .filter(|(global, owner)| {
+                *owner == trait_name
+                    && global.starts_with(&prefix)
+                    && !info.methods.iter().any(|m| *m.name == global[prefix.len()..])
+            })
+            .map(|(global, _)| global.clone())
+            .collect();
+        for global in stale {
+            self.globals.remove(&global);
+            self.removed.insert(global);
+        }
+        self.owners
+            .retain(|global, owner| owner != trait_name || !global.starts_with(&prefix));
+        for m in &info.methods {
+            self.owners
+                .insert(format!("{key}.{}", m.name).into(), trait_name.clone());
+        }
+        let arg_bounds = def
+            .args
+            .iter()
+            .map(|a| {
+                let i = def
+                    .generics
+                    .iter()
+                    .position(|g| g == a)
+                    .expect("a type parameter");
+                impl_bounds[i].clone()
+            })
+            .collect();
+        self.impls.insert(
+            (trait_name.clone(), key.clone()),
+            Rc::new(ImplInfo { arg_bounds, title }),
+        );
+        Ok(())
+    }
+
+    /// Check an impl's methods' bodies, for their global names.
+    fn impl_bodies(&mut self, def: &ImplDef) -> Checked<Vec<Rc<str>>> {
+        let target = self.impl_target(def)?;
+        let mut names = Vec::new();
+        for method in &def.methods {
+            self.line = method.line;
+            let name = method.name.clone().expect("named");
+            let ty = self.globals[&name].scheme.ty.clone();
+            self.user = User::Global(name.clone());
+            let result = self.set_generics(method).and_then(|()| {
+                self.self_ty = Some(target.clone());
+                self.function(method, &ty)
+            });
+            self.self_ty = None;
+            self.clear_generics();
+            result?;
+            let mut uses = std::mem::take(&mut self.uses);
+            uses.insert(def.trait_name.clone());
+            self.globals.get_mut(&name).expect("defined").uses = uses;
+            names.push(name);
+        }
+        Ok(names)
     }
 
     /// Define the block's records and enums, before anything else, so
@@ -803,7 +1652,9 @@ impl Checker {
         for (stmt, def) in &defs {
             self.line = stmt.line;
             if !self.scopes.is_empty() {
-                return Err("records and enums are defined at the top level, not inside a block".into());
+                return Err(
+                    "records, classes and enums are defined at the top level, not inside a block".into(),
+                );
             }
             let name = &def.name;
             if BUILT_IN_TYPES.contains(&&**name) {
@@ -818,12 +1669,27 @@ impl Checker {
             if let Some(owner) = self.case_type(name) {
                 return Err(format!("{name} is a case of {owner}: pick another name"));
             }
+            if &**name == "Self" {
+                return Err(format!("{name} is built in: pick another name"));
+            }
+            if self.traits.contains_key(name) {
+                return Err(format!("{name} is a trait: pick another name"));
+            }
             // Every name first, so field types can name any of them.
             self.types.insert(
                 name.clone(),
                 TypeInfo {
                     params: 0,
                     body: Body::Record(Vec::new()),
+                    class: matches!(def.body, TypeBody::Class(_)),
+                    vars: match &def.body {
+                        TypeBody::Class(fields) => fields
+                            .iter()
+                            .filter(|(_, _, mutable)| mutable.0)
+                            .map(|(f, ..)| f.clone())
+                            .collect(),
+                        _ => Rc::new([]),
+                    },
                     source: Some(def.source.clone()),
                 },
             );
@@ -838,6 +1704,12 @@ impl Checker {
                     fields
                         .iter()
                         .map(|(field, te)| Ok((field.clone(), self.type_expr(te)?)))
+                        .collect::<Checked<_>>()?,
+                ),
+                TypeBody::Class(fields) => Body::Record(
+                    fields
+                        .iter()
+                        .map(|(field, te, _)| Ok((field.clone(), self.type_expr(te)?)))
                         .collect::<Checked<_>>()?,
                 ),
                 TypeBody::Enum(cases) => {
@@ -874,24 +1746,69 @@ impl Checker {
     /// types out.
     /// A function's type parameters: a method's receiver can name some
     /// (`List<T>`) or be one instance of its type (`List<Int>`).
-    fn generics_of(&self, def: &FnDef) -> Rc<[Rc<str>]> {
-        let Some(TypeExpr::Named(_, args)) = &def.receiver else {
-            return def.generics.clone().into();
+    /// And the traits each must have.
+    fn generics_of(&self, def: &FnDef) -> (Rc<[Rc<str>]>, Bounds) {
+        let known = |name: &Rc<str>| match &def.receiver {
+            Some(TypeExpr::Named(_, args)) => {
+                args.iter()
+                    .any(|a| matches!(a, TypeExpr::Named(n, _) if n == name))
+                    && (BUILT_IN_TYPES.contains(&&**name) || self.types.contains_key(name))
+            }
+            _ => false,
         };
-        let known = |name: &Rc<str>| {
-            args.iter()
-                .any(|a| matches!(a, TypeExpr::Named(n, _) if n == name))
-                && (BUILT_IN_TYPES.contains(&&**name) || self.types.contains_key(name))
-        };
-        def.generics.iter().filter(|g| !known(g)).cloned().collect()
+        let kept: Vec<usize> = (0..def.generics.len())
+            .filter(|&i| !known(&def.generics[i]))
+            .collect();
+        let generics = kept.iter().map(|&i| def.generics[i].clone()).collect();
+        let bounds = kept
+            .iter()
+            .map(|&i| {
+                def.bounds
+                    .get(i)
+                    .map_or_else(|| Rc::from([]), |b| b.iter().cloned().collect())
+            })
+            .collect();
+        (generics, bounds)
+    }
+
+    /// Make `def`'s type parameters the ones in force, checking that the
+    /// traits they need are defined.
+    fn set_generics(&mut self, def: &FnDef) -> Checked<()> {
+        let (generics, bounds) = self.generics_of(def);
+        for (name, bounds) in generics.iter().zip(bounds.iter()) {
+            for bound in bounds.iter() {
+                if !self.traits.contains_key(bound) {
+                    return Err(if self.type_info(bound).is_some() {
+                        format!("{bound} is a type, not a trait: {name} must be a trait's, like {name}: Show")
+                    } else {
+                        format!("unknown trait {bound}")
+                    });
+                }
+            }
+        }
+        self.generics = generics;
+        self.bounds = bounds;
+        Ok(())
+    }
+
+    fn clear_generics(&mut self) {
+        self.generics = Rc::new([]);
+        self.bounds = Rc::new([]);
     }
 
     fn signature(&mut self, def: &FnDef) -> Checked<Ty> {
         let mut params = Vec::new();
         for (i, param) in def.params.iter().enumerate() {
             params.push(match (&param.ty, &def.receiver) {
-                (None, Some(receiver)) if i == 0 => self.type_expr(receiver)?,
+                (None, Some(receiver)) if i == 0 && &*param.name == "self" => self.type_expr(receiver)?,
                 (Some(te), _) => self.type_expr(te)?,
+                (None, Some(_)) if i == 0 => {
+                    let name = def.name.as_deref().unwrap_or("fn");
+                    return Err(format!(
+                        "{name}: give the parameter {} a type, or name it self to make {name} a method",
+                        param.name
+                    ));
+                }
                 (None, _) if def.name.is_some() => {
                     return Err(format!(
                         "{}: give the parameter {} a type, like {}: Int",
@@ -903,9 +1820,16 @@ impl Checker {
                 (None, _) => self.fresh(),
             });
         }
+        // A static function's type is checked here, as a method's is as
+        // the type of self.
+        if def.is_static()
+            && let Some(receiver) = &def.receiver
+        {
+            self.type_expr(receiver)?;
+        }
         let ret = match &def.ret {
             Some(te) => self.type_expr(te)?,
-            None if def.name.is_some() && !self.generics_of(def).is_empty() => {
+            None if def.name.is_some() && !self.generics_of(def).0.is_empty() => {
                 return Err("generic functions need a result type: fn f<T>(x: T) -> T".into());
             }
             None => self.fresh(),
@@ -946,21 +1870,22 @@ impl Checker {
                 self.define(name, ty, if mutable.0 { Kind::Var } else { Kind::Let })?;
                 Ok(Ty::Nil)
             }
-            // Defined before the program's statements.
-            StmtKind::Type(_) => Ok(Ty::Nil),
+            // Defined before the program's statements; checked by `top`.
+            StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Ty::Nil),
             StmtKind::Fn(def) => {
                 let name = def.name.as_ref().expect("named");
                 let top = self.scopes.is_empty();
-                if top {
-                    self.generics = self.generics_of(def);
-                }
                 let ty = match self.scopes.iter().rev().find_map(|s| s.get(name)) {
                     Some(local) => local.ty.clone(),
                     None => self.globals[name].scheme.ty.clone(),
                 };
-                let result = self.function(def, &ty);
+                let result = if top {
+                    self.set_generics(def).and_then(|()| self.function(def, &ty))
+                } else {
+                    self.function(def, &ty)
+                };
                 if top {
-                    self.generics = Rc::new([]);
+                    self.clear_generics();
                 }
                 result?;
                 Ok(Ty::Nil)
@@ -995,6 +1920,29 @@ impl Checker {
                         };
                         self.expect(index, &Ty::Int, "the index")?;
                         self.assign(&item, *op, value, "the element")?;
+                    }
+                    Target::Field(base, field) => {
+                        let base_ty = self.expr(base)?;
+                        let field_ty = self.field_of(&base_ty, field)?;
+                        let Ty::Named(name, _) = self.resolve(&base_ty) else {
+                            return Err(format!("only a class's var fields can change, not .{field}"));
+                        };
+                        let info = self.type_info(&name).expect("a known type");
+                        if !info.class {
+                            let from = match base {
+                                Expr::Var(v) => &**v,
+                                _ => "x",
+                            };
+                            return Err(format!(
+                                "a record's fields do not change: make a new one, like {name} {{ {field}: ..., ..{from} }}"
+                            ));
+                        }
+                        if !info.vars.contains(field) {
+                            return Err(format!(
+                                "the field {field} of {name} does not change: declare it var {field} to make it change"
+                            ));
+                        }
+                        self.assign(&field_ty, *op, value, &format!("the field {field}"))?;
                     }
                 }
                 Ok(Ty::Nil)
@@ -1181,7 +2129,29 @@ impl Checker {
                 self.expect(end, &Ty::Int, "the end of the range")?;
                 Ty::Range
             }
-            Expr::Call(callee, args) => {
+            Expr::Call(callee, args, new) => {
+                // `Counter(args)`: `Counter.new(args)`.
+                if let Expr::Var(ty_name) = &**callee
+                    && !self.is_value_name(ty_name)
+                    && self.case_type(ty_name).is_none()
+                    && (self.types.contains_key(ty_name) || BUILT_IN_TYPES.contains(&&**ty_name))
+                {
+                    if !self.globals.contains_key(&*format!("{ty_name}.new")) {
+                        let other = match self.type_info(ty_name).map(|info| info.body) {
+                            Some(Body::Record(_)) => format!("or make one with {ty_name} {{ ... }}"),
+                            _ => "or use one of its cases".into(),
+                        };
+                        return Err(format!(
+                            "{ty_name}(...) calls {ty_name}.new, which is not defined: fn {ty_name}.new(...) defines it, {other}"
+                        ));
+                    }
+                    let chosen = RefCell::new(Callee::Builtin);
+                    let ty = self.static_call(ty_name, &"new".into(), args, &chosen)?;
+                    if let Callee::Static(f) = chosen.into_inner() {
+                        *new.borrow_mut() = Some(f);
+                    }
+                    return Ok(ty);
+                }
                 let args: Vec<&Expr> = args.iter().collect();
                 match &**callee {
                     Expr::Var(name) => self.call_named(name, &args)?,
@@ -1378,6 +2348,12 @@ impl Checker {
     /// `base.field`.
     fn field(&mut self, base: &Expr, field: &Rc<str>) -> Checked<Ty> {
         let ty = self.expr(base)?;
+        self.field_of(&ty, field)
+    }
+
+    /// The type of `.field` of a `ty`.
+    fn field_of(&mut self, ty: &Ty, field: &Rc<str>) -> Checked<Ty> {
+        let ty = ty.clone();
         match self.resolve(&ty) {
             Ty::Named(name, args) => {
                 let info = self.type_info(&name).expect("a known type");
@@ -1544,47 +2520,74 @@ impl Checker {
     }
 
     /// `receiver.name(args)`: the method `name` of the receiver's type, or
-    /// else the built-in `name` with the receiver first.
+    /// else the built-in `name` with the receiver first. On a value whose
+    /// type is a type parameter, the method of a trait it must have.
     fn method_call(
         &mut self,
         receiver: &Expr,
         name: &Rc<str>,
         args: &[Expr],
-        chosen: &RefCell<Option<Rc<str>>>,
+        chosen: &RefCell<Callee>,
     ) -> Checked<Ty> {
+        // `Counter.new(...)`: a type's name, not a value's.
+        if let Expr::Var(ty_name) = receiver
+            && !self.is_value_name(ty_name)
+            && self.case_type(ty_name).is_none()
+            && (self.types.contains_key(ty_name) || BUILT_IN_TYPES.contains(&&**ty_name))
+        {
+            return self.static_call(ty_name, name, args, chosen);
+        }
         let receiver_ty = self.expr(receiver)?;
         let resolved = self.resolve(&receiver_ty);
         if let Some(key) = type_key(&resolved) {
             let method: Rc<str> = format!("{key}.{name}").into();
-            if let Some(scheme) = self.scheme_of(&method) {
+            // A static function is not a method: a built-in of its name
+            // still is.
+            let static_fn = self.globals.get(&method).is_some_and(|g| g.static_fn);
+            if static_fn && builtins::find(name).is_none() {
+                return Err(format!(
+                    "{method} is a static function: call it on the type, like {key}.{name}(...)"
+                ));
+            }
+            if !static_fn && let Some(scheme) = self.scheme_of(&method) {
                 let ty = self.instantiate(&scheme);
-                let Ty::Fn(params, ret) = ty else {
-                    return Err(format!("{method} is not a function"));
-                };
-                if params.len() != args.len() + 1 {
-                    let n = params.len() - 1;
+                let ret = self.apply_method(&method, &ty, &receiver_ty, args)?;
+                *chosen.borrow_mut() = Callee::Method(method);
+                return Ok(ret);
+            }
+        }
+        if let Ty::Param(i) = resolved {
+            let traits = self
+                .bounds
+                .get(i as usize)
+                .cloned()
+                .unwrap_or_else(|| Rc::from([]));
+            let found: Vec<(Rc<str>, Scheme)> = traits
+                .iter()
+                .filter_map(|t| {
+                    let m = self.traits.get(t)?.methods.iter().find(|m| m.name == *name)?;
+                    Some((t.clone(), m.scheme.clone()))
+                })
+                .collect();
+            match &found[..] {
+                [] => {}
+                [(trait_name, scheme)] => {
+                    self.use_type(trait_name);
+                    let ty = self.instantiate(scheme);
+                    let ret = self.apply_method(&format!("{trait_name}.{name}"), &ty, &receiver_ty, args)?;
+                    *chosen.borrow_mut() = Callee::Trait(name.clone());
+                    return Ok(ret);
+                }
+                [(a, _), (b, _), ..] => {
                     return Err(format!(
-                        "{method} takes {n} argument{}, not {}",
-                        if n == 1 { "" } else { "s" },
-                        args.len()
+                        "{name} is a method of both {a} and {b}: which one {} means is unclear",
+                        self.display(&resolved)
                     ));
                 }
-                if !self.unify(&receiver_ty, &params[0]) {
-                    return Err(format!(
-                        "{method} works on {}, not {}",
-                        self.display(&params[0]),
-                        self.display(&receiver_ty)
-                    ));
-                }
-                for (i, (arg, param)) in args.iter().zip(params[1..].iter()).enumerate() {
-                    self.expect(arg, param, &format!("argument {} of {method}", i + 1))?;
-                }
-                *chosen.borrow_mut() = Some(method);
-                return Ok((*ret).clone());
             }
         }
         if let Some(builtin) = builtins::find(name) {
-            *chosen.borrow_mut() = None;
+            *chosen.borrow_mut() = Callee::Builtin;
             let mut tys = vec![receiver_ty];
             for arg in args {
                 tys.push(self.expr(arg)?);
@@ -1594,6 +2597,12 @@ impl Checker {
         if let Ty::Var(_) = resolved {
             return Err(format!(
                 "cannot tell the type of this, for its .{name}(): add a type"
+            ));
+        }
+        if let Ty::Param(_) = resolved {
+            let param = self.display(&resolved);
+            return Err(format!(
+                "{param} has no method {name}: require a trait that has it, like <{param}: Show>"
             ));
         }
         match type_key(&resolved) {
@@ -1610,6 +2619,68 @@ impl Checker {
                 ))
             }
         }
+    }
+
+    /// Check a call of the method `method`, of type `ty`, on a
+    /// `receiver_ty`, for its result.
+    fn apply_method(&mut self, method: &str, ty: &Ty, receiver_ty: &Ty, args: &[Expr]) -> Checked<Ty> {
+        let Ty::Fn(params, ret) = ty else {
+            return Err(format!("{method} is not a function"));
+        };
+        if params.len() != args.len() + 1 {
+            let n = params.len() - 1;
+            return Err(format!(
+                "{method} takes {n} argument{}, not {}",
+                if n == 1 { "" } else { "s" },
+                args.len()
+            ));
+        }
+        if !self.unify(receiver_ty, &params[0]) {
+            return Err(format!(
+                "{method} works on {}, not {}",
+                self.display(&params[0]),
+                self.display(receiver_ty)
+            ));
+        }
+        for (i, (arg, param)) in args.iter().zip(params[1..].iter()).enumerate() {
+            self.expect(arg, param, &format!("argument {} of {method}", i + 1))?;
+        }
+        Ok((**ret).clone())
+    }
+
+    /// `ty_name.name(args)`: the static function `fn Type.name(...)`.
+    fn static_call(
+        &mut self,
+        ty_name: &Rc<str>,
+        name: &Rc<str>,
+        args: &[Expr],
+        chosen: &RefCell<Callee>,
+    ) -> Checked<Ty> {
+        let f: Rc<str> = format!("{ty_name}.{name}").into();
+        match self.globals.get(&f) {
+            Some(global) if global.static_fn => {}
+            Some(_) => {
+                return Err(format!(
+                    "{f} is a method: call it on a {ty_name}, like x.{name}()"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "{ty_name} has no static function {name}: fn {ty_name}.{name}(...) defines one"
+                ));
+            }
+        }
+        let scheme = self.scheme_of(&f).expect("defined");
+        let ty = self.instantiate(&scheme);
+        let args: Vec<&Expr> = args.iter().collect();
+        let ret = self.call(Some(&f), &ty, &args)?;
+        *chosen.borrow_mut() = Callee::Static(f);
+        Ok(ret)
+    }
+
+    /// Whether `name` is a local or a global: a value, not a type.
+    fn is_value_name(&self, name: &str) -> bool {
+        self.scopes.iter().any(|s| s.contains_key(name)) || self.globals.contains_key(name)
     }
 
     /// A call of the function named `name`: a variable, a global or a
@@ -1719,10 +2790,11 @@ fn capitalize(name: &str) -> String {
     }
 }
 
-fn defines(stmt: &StmtKind, name: &str) -> bool {
+/// The global a `let` or `fn` statement defines.
+fn defined_name(stmt: &StmtKind) -> Option<&Rc<str>> {
     match stmt {
-        StmtKind::Let(n, ..) => **n == *name,
-        StmtKind::Fn(def) => def.name.as_deref() == Some(name),
-        _ => false,
+        StmtKind::Let(name, ..) => Some(name),
+        StmtKind::Fn(def) => def.name.as_ref(),
+        _ => None,
     }
 }

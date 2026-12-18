@@ -50,6 +50,8 @@ pub mod cache;
 pub mod compiler;
 pub mod devices;
 mod init;
+mod instances;
+mod launch;
 mod table;
 pub mod virtio;
 
@@ -86,6 +88,7 @@ mod capabilities {
             "../../wit/clock.wit",
             "../../wit/hw.wit",
             "../../wit/virtio.wit",
+            "../../wit/launch.wit",
             "../../wit/init.wit",
         ],
         world: "squire:init/capabilities",
@@ -94,6 +97,7 @@ mod capabilities {
             "squire:hw/irq.[method]line.wait": async | trappable,
             "squire:virtio/virtqueue.[method]queue.wait": async | trappable,
             "squire:virtio/virtqueue.[method]queue.wait-up-to": async | trappable,
+            "squire:launch/launcher": async | trappable,
             default: trappable,
         },
         with: {
@@ -102,6 +106,8 @@ mod capabilities {
             "squire:hw/irq.line": crate::devices::Line,
             "squire:virtio/dma.buffer": squire_virtio::Buffer,
             "squire:virtio/virtqueue.queue": crate::virtio::QueueHandle,
+            "squire:launch/launcher.component": crate::launch::Component,
+            "squire:launch/launcher.instance": crate::launch::Instance,
         },
     });
 }
@@ -143,6 +149,11 @@ pub const NATIVE_COMPILER: &str = "compiler/aarch64.cwasm";
 /// Where the boot image has the compiler component as Pulley bytecode.
 pub const PULLEY_COMPILER: &str = "compiler/pulley.cwasm";
 
+/// Where the boot image has the key that signs compiled components kept
+/// on disk (see [`cache::seal`]): 32 random bytes, new with every boot
+/// image. Like everything under `compiler/`, no component can read it.
+pub const CACHE_KEY: &str = "compiler/cache.key";
+
 /// The compiler component, compiled, and the engine to run it in.
 pub struct CompilerCode<'a> {
     /// What the code is, for the log: "native aarch64", say.
@@ -181,6 +192,8 @@ const TIMER: &str = "squire:clock/timer@0.1.0";
 
 /// The wall clock interface, which the kernel provides.
 const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
+/// The launcher interface, which the kernel provides.
+const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
 
 /// The device interface, which the kernel provides with a device.
 const DEVICE: &str = "squire:hw/device@0.1.0";
@@ -284,12 +297,17 @@ pub unsafe fn boot(
         (platform.now_ns() - start) / 1_000_000
     );
 
+    let all_files = files;
     // Init can read every other file, so keep them (they are small).
-    let files: Vec<(String, Arc<[u8]>)> = files
+    let files: Vec<(String, Arc<[u8]>)> = all_files
         .iter()
         .filter(|f| !f.name.starts_with("compiler/"))
         .map(|f| (f.name.to_string(), Arc::from(f.data)))
         .collect();
+    let cache_key = all_files
+        .iter()
+        .find(|f| f.name == CACHE_KEY)
+        .and_then(|f| <[u8; 32]>::try_from(f.data).ok());
     let args: Vec<String> = options.args.iter().map(ToString::to_string).collect();
     let code = options.code;
     let compiler_engine = compiler.engine.clone();
@@ -301,6 +319,7 @@ pub unsafe fn boot(
             compiler_component,
             platform,
             scheduler.clone(),
+            cache_key,
         )
         .await?;
         init::run(platform, scheduler, compiler, files, &args).await
@@ -326,6 +345,11 @@ struct Guest {
     scheduler: Handle,
     /// Its `wait-for` calls in progress (see [`MAX_TIMERS`]).
     timers: Arc<AtomicUsize>,
+    /// Set when someone stops it: the next timer tick while it runs traps
+    /// it.
+    stop: Arc<core::sync::atomic::AtomicBool>,
+    /// Its launcher, if it is linked to one.
+    launcher: Option<launch::Launcher>,
 }
 
 /// The most `wait-for` calls one instance can have in progress at once.
@@ -344,14 +368,24 @@ impl Guest {
             platform,
             scheduler: scheduler.clone(),
             timers: Arc::default(),
+            stop: Arc::default(),
+            launcher: None,
         }
     }
 
-    /// A store for `guest`, with its limits, preempted by the timer.
+    /// A store for `guest`, with its limits, preempted by the timer, and
+    /// trapped by it once someone stops the guest.
     fn store(engine: &Engine, guest: Guest) -> Store<Guest> {
         let mut store = Store::new(engine, guest);
         store.limiter(|guest| &mut guest.limits);
-        preempt_on_tick(&mut store);
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_callback(|store| {
+            if store.data().stop.load(Ordering::Relaxed) {
+                bail!("stopped");
+            }
+            PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
+            Ok(UpdateDeadline::Yield(1))
+        });
         store
     }
 }
@@ -409,6 +443,7 @@ fn link_to_kernel(linker: &mut Linker<Guest>, interface: &str) -> Result<()> {
         CLOCK => capabilities::squire::clock::clock::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         TIMER => capabilities::squire::clock::timer::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         WALL_CLOCK => capabilities::squire::clock::wall_clock::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
+        LAUNCHER => capabilities::squire::launch::launcher::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         DEVICE | VIRTIO_DEVICE => bail!("the kernel provides {interface} only with a device"),
         _ if DEVICE_TYPES.contains(&interface) || VIRTIO_TYPES.contains(&interface) => {
             bail!("the kernel provides {interface} with a device")

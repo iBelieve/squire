@@ -14,8 +14,14 @@
 //!   `system/demos.graph`), and the components they name, such as
 //!   `drivers/pl011.wasm` and `apps/hello.wasm`.
 //!
+//! - `compiler/cache.key`: 32 random bytes, new with every image, which the
+//!   kernel seals compiled code with before it keeps it on disk, and checks
+//!   when it loads it back (`crates/runtime/src/cache.rs`). Init cannot
+//!   read anything under `compiler/`.
+//!
 //! ```text
 //! squire-mkimage build <compiler.wasm> <boot.img> [PATH=FILE...]
+//! squire-mkimage disk [--size MIB] <disk.img> [PLACE=FILE...]
 //! squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
 //! ```
 //!
@@ -30,6 +36,12 @@
 //! packaging only. Other files go in as they are. It
 //! does nothing if `boot.img` was built from the same arguments (kept in
 //! `boot.img.inputs`) and is newer than all of the files and this tool.
+//! `disk` makes a fresh disk image (256 MiB unless `--size` says, sparse)
+//! for the virtio-blk driver: ext4, made by `mke2fs` from e2fsprogs, with
+//! Squire's store on it (`crates/store`) holding each `FILE` at `PLACE`:
+//! `user/PATH`, `system/PATH` or `apps/NAME/PATH`, turning `.wasm` files
+//! into components as `build` does. Like `build`, it does nothing if the
+//! image is up to date.
 //! `run` does on the host what the kernel does at boot, with the same code
 //! (`squire-runtime`, on the `squire-sched` scheduler): have the compiler
 //! compile init and start it with `arg...`. The compiler runs as native
@@ -56,11 +68,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
+
+mod disk;
 use wasmtime::Engine;
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
 const USAGE: &str = "usage: squire-mkimage build <compiler.wasm> <boot.img> [PATH=FILE...]
+       squire-mkimage disk [--size MIB] <disk.img> [PLACE=FILE...]
        squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]";
 
 fn main() -> Result<()> {
@@ -69,6 +84,20 @@ fn main() -> Result<()> {
         Some((cmd, [compiler, out, files @ ..])) if cmd == "build" => {
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
             build(compiler, out, &files)
+        }
+        Some((cmd, mut args)) if cmd == "disk" => {
+            let mut mib = disk::DEFAULT_MIB;
+            if let [flag, value, rest @ ..] = args
+                && flag == "--size"
+            {
+                mib = value.to_str().and_then(|v| v.parse().ok()).context(USAGE)?;
+                args = rest;
+            }
+            let [out, files @ ..] = args else {
+                bail!("{USAGE}");
+            };
+            let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
+            make_disk(out, mib, &files)
         }
         Some((cmd, mut args)) if cmd == "run" => {
             let mut kind = Kind::Native;
@@ -118,26 +147,52 @@ fn parse_file(arg: &Path) -> Result<(String, PathBuf)> {
     Ok((path.to_string(), PathBuf::from(file)))
 }
 
-fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()> {
-    // The argument list, so adding or removing a file forces a rebuild.
-    let manifest_path = out.with_extension("img.inputs");
-    // The compiler's full path: `run` finds it here, from any directory.
-    let compiler = &fs::canonicalize(compiler).with_context(|| format!("reading {}", compiler.display()))?;
-    let mut manifest = format!("{}\n", compiler.display());
+/// The manifest of `out`: what it is made from, one line per input after
+/// `first`. `None` if `out` was made from the same and is newer than every
+/// file of `inputs`, `extra` and this tool: then there is nothing to do.
+fn manifest(
+    out: &Path,
+    first: &str,
+    inputs: &[(String, PathBuf)],
+    extra: &[PathBuf],
+) -> Result<Option<String>> {
+    let mut manifest = format!("{first}\n");
     for (path, file) in inputs {
         manifest += &format!("{path}={}\n", file.display());
     }
-    let same_inputs = fs::read_to_string(&manifest_path).is_ok_and(|m| m == manifest);
-    let mut timestamps: Vec<PathBuf> = vec![compiler.to_path_buf()];
+    // The argument list, so adding or removing a file forces a rebuild.
+    let same_inputs = fs::read_to_string(manifest_path(out)).is_ok_and(|m| m == manifest);
+    let mut timestamps: Vec<PathBuf> = extra.to_vec();
     timestamps.extend(inputs.iter().map(|(_, file)| file.clone()));
     timestamps.push(std::env::current_exe()?);
     if same_inputs && is_up_to_date(out, &timestamps)? {
         eprintln!("{} is up to date", out.display());
-        return Ok(());
+        return Ok(None);
     }
+    Ok(Some(manifest))
+}
+
+/// Where `out`'s manifest is kept.
+fn manifest_path(out: &Path) -> PathBuf {
+    out.with_extension("img.inputs")
+}
+
+fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()> {
+    // The compiler's full path: `run` finds it here, from any directory.
+    let compiler = &fs::canonicalize(compiler).with_context(|| format!("reading {}", compiler.display()))?;
+    let Some(manifest) = manifest(
+        out,
+        &compiler.display().to_string(),
+        inputs,
+        std::slice::from_ref(compiler),
+    )?
+    else {
+        return Ok(());
+    };
 
     let cache_dir = out.parent().unwrap_or(Path::new("."));
     let mut files = precompile_compiler(compiler, cache_dir)?;
+    files.push((squire_runtime::CACHE_KEY.to_string(), cache_key()?));
 
     for (path, file) in inputs {
         if files.iter().any(|(p, _)| p == path) {
@@ -164,8 +219,39 @@ fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()
     }
     tar.into_inner()?.sync_all()?;
     fs::rename(&tmp, out)?;
-    fs::write(&manifest_path, manifest)?;
+    fs::write(manifest_path(out), manifest)?;
     eprintln!("wrote {} ({} files)", out.display(), files.len());
+    Ok(())
+}
+
+/// A new key for sealing compiled code: 32 bytes from the host's random
+/// number generator.
+fn cache_key() -> Result<Vec<u8>> {
+    let mut key = vec![0; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut key))
+        .context("reading /dev/urandom")?;
+    Ok(key)
+}
+
+/// `disk`: make the disk image `out`, `mib` MiB, with `inputs` in its
+/// zones.
+fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)]) -> Result<()> {
+    let Some(manifest) = manifest(out, &format!("disk {mib} MiB"), inputs, &[])? else {
+        return Ok(());
+    };
+    let mut files = Vec::new();
+    for (place, file) in inputs {
+        disk::parse_place(place)?;
+        let data = match file.extension().is_some_and(|e| e == "wasm") {
+            true => componentize(file)?,
+            false => fs::read(file).with_context(|| format!("reading {}", file.display()))?,
+        };
+        files.push((place.clone(), data));
+    }
+    disk::build(out, mib, &files)?;
+    fs::write(manifest_path(out), manifest)?;
+    eprintln!("wrote {} ({mib} MiB, {} files)", out.display(), files.len());
     Ok(())
 }
 

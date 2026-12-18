@@ -615,7 +615,7 @@ fn records() {
     );
     assert_eq!(
         eval(&[point, "let p = Point { x: 1, y: 2 }", "p.x = 3"]),
-        ["syntax error: a record's fields do not change: make a new one, like Point { x: ..., ..p }"]
+        ["type error: a record's fields do not change: make a new one, like Point { x: ..., ..p }"]
     );
     // After if, while, for and match, a brace starts the block.
     assert_eq!(
@@ -645,7 +645,7 @@ fn records() {
     );
     assert_eq!(
         one("fn f() { record P { x: Int } }"),
-        "type error: records and enums are defined at the top level, not inside a block"
+        "type error: records, classes and enums are defined at the top level, not inside a block"
     );
 }
 
@@ -952,7 +952,7 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         one("fn Cat.x(c) -> Int { 1 }"),
-        "syntax error: a method's first parameter is self: fn Point.norm(self) -> Int"
+        "type error: Cat.x: give the parameter c a type, or name it self to make Cat.x a method"
     );
     assert_eq!(
         one("fn f(self) -> Int { 1 }"),
@@ -985,4 +985,681 @@ fn transcript(inputs: &[&str]) -> Vec<String> {
         }
     }
     out
+}
+
+const SHOW: &str = "trait Show {
+  fn show(self) -> Str
+  fn loud(self) -> Str { self.show() + \"!\" }
+}
+record Point { x: Int, y: Int }
+impl Show for Point {
+  fn show(self) -> Str { \"({self.x}, {self.y})\" }
+}
+impl Show for Int { fn show(self) -> Str { str(self) } }
+impl<T: Show> Show for List<T> {
+  fn show(self) -> Str { \"[\" + self.map(fn(x) { x.show() }).join(\", \") + \"]\" }
+}";
+
+#[test]
+fn traits_give_types_methods() {
+    assert_eq!(
+        eval(&[SHOW]),
+        [
+            "trait Show",
+            "record Point",
+            "impl Show for Point",
+            "impl Show for Int",
+            "impl Show for List<T>"
+        ]
+    );
+    // Methods from an impl, and from the trait's default, which calls
+    // the type's own.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "[Point { x: 1, y: 2 }.show(), Point { x: 1, y: 2 }.loud(), 3.loud()]"
+        ]),
+        [r#"["(1, 2)", "(1, 2)!", "3!"] : List<Str>"#]
+    );
+    // An impl for every List whose items have Show.
+    assert_eq!(
+        eval(&[SHOW, "[[1, 2], [3]].loud()"]),
+        ["\"[[1, 2], [3]]!\" : Str"]
+    );
+    assert_eq!(
+        eval(&[SHOW, "[\"a\"].show()"]),
+        ["type error: Str does not implement Show: impl Show for Str { ... } adds it"]
+    );
+    assert_eq!(
+        eval(&[SHOW, "fn f<T: Show>(x: T) -> Str { x.show() }", "f([\"a\"])"]),
+        [
+            "type error: Str does not implement Show: impl Show for Str { ... } adds it (impl Show for List<T> needs it, for List<Str>)"
+        ]
+    );
+    // Self is the type the impl is for; in the trait, whichever type has it.
+    assert_eq!(
+        eval(&[
+            "trait Eq {\n  fn eq(self, other: Self) -> Bool\n  fn ne(self, other: Self) -> Bool { !self.eq(other) }\n}",
+            "enum Color { Red, Green }",
+            "impl Eq for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }",
+            "[Red.eq(Red), Red.ne(Red), Red.ne(Green)]"
+        ]),
+        ["[true, false, true] : List<Bool>"]
+    );
+    // A trait's method can be generic itself.
+    assert_eq!(
+        eval(&[
+            "trait Each { fn each<U>(self, f: fn(Int) -> U) -> List<U> }",
+            "impl Each for Range {\n  fn each<U>(self, f: fn(Int) -> U) -> List<U> {\n    let out = []\n    for i in self { out.push(f(i)) }\n    out\n  }\n}",
+            "fn strs<T: Each>(x: T) -> List<Str> { x.each(fn(i) { str(i) }) }",
+            "[(0..3).each(fn(i) { i * 2 }).len(), strs(1..3).len()]"
+        ]),
+        ["[3, 2] : List<Int>"]
+    );
+    // Classes implement traits too, and their objects dispatch.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "class Counter { var n: Int }",
+            "impl Show for Counter { fn show(self) -> Str { \"#{self.n}\" } }",
+            "fn all<T: Show>(xs: List<T>) -> Str { xs.map(fn(x) { x.loud() }).join(\" \") }",
+            "let c = Counter { n: 1 }; c.n += 1; all([c, Counter { n: 5 }])"
+        ]),
+        ["c : Counter", "\"#2! #5!\" : Str"]
+    );
+    // A trait with no methods marks types.
+    assert_eq!(
+        eval(&[
+            "trait Small {}",
+            "impl Small for Bool {}",
+            "fn keep<T: Small>(x: T) -> T { x }",
+            "keep(true)"
+        ]),
+        ["true : Bool"]
+    );
+    assert_eq!(
+        eval(&["trait Small {}", "fn keep<T: Small>(x: T) -> T { x }", "keep(1)"]),
+        ["type error: Int does not implement Small: impl Small for Int { ... } adds it"]
+    );
+}
+
+#[test]
+fn bounds_let_generic_code_call_trait_methods() {
+    let all = "fn all<T: Show>(xs: List<T>) -> Str { xs.map(fn(x) { x.loud() }).join(\" \") }";
+    assert_eq!(eval(&[SHOW, all]), ["all : fn<T: Show>(List<T>) -> Str"]);
+    // Each value runs its own type's method.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            all,
+            "[all([1, 2]), all([Point { x: 0, y: 0 }]), all([[3]])]"
+        ]),
+        [r#"["1! 2!", "(0, 0)!", "[3]!"] : List<Str>"#]
+    );
+    assert_eq!(
+        eval(&[SHOW, all, "all([\"a\"])"]),
+        ["type error: Str does not implement Show: impl Show for Str { ... } adds it"]
+    );
+    assert_eq!(
+        eval(&[SHOW, all, "all([])"]),
+        ["type error: cannot tell which type should implement Show here: add a type"]
+    );
+    // Through enums too, and impls for generic enums.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            all,
+            "enum Shape { Dot, Line(Int) }",
+            "impl Show for Shape { fn show(self) -> Str { match self { Dot => \".\", Line(n) => str(n) } } }",
+            "impl<T: Show> Show for Option<T> { fn show(self) -> Str { match self { Some(x) => x.show(), None => \"none\" } } }",
+            "all([Some(Dot), Some(Line(2)), None])"
+        ]),
+        ["\".! 2! none!\" : Str"]
+    );
+    // Without a bound, the method is unknown, and a bound must be passed on.
+    assert_eq!(
+        eval(&[SHOW, "fn f<T>(x: T) -> Str { x.show() }"]),
+        ["type error: T has no method show: require a trait that has it, like <T: Show>"]
+    );
+    assert_eq!(
+        eval(&[SHOW, all, "fn f<T>(x: T) -> Str { all([x]) }"]),
+        ["type error: T does not implement Show: require it, like <T: Show>"]
+    );
+    assert_eq!(
+        eval(&[SHOW, all, "fn f<T: Show>(x: T) -> Str { all([x, x]) }", "f(7)"]),
+        ["\"7! 7!\" : Str"]
+    );
+    // Several bounds, and a name two of them share.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "trait Size { fn size(self) -> Int }",
+            "impl Size for Int { fn size(self) -> Int { self } }",
+            "fn both<T: Show + Size>(x: T) -> Str { \"{x.show()} is {x.size()}\" }",
+            "both(4)"
+        ]),
+        ["\"4 is 4\" : Str"]
+    );
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "trait Other { fn show(self) -> Int }",
+            "fn f<T: Show + Other>(x: T) -> Str { x.show() }"
+        ]),
+        ["type error: show is a method of both Show and Other: which one T means is unclear"]
+    );
+    // Without a matching trait method, built-ins still work on T.
+    assert_eq!(
+        eval(&[SHOW, "fn f<T: Show>(x: T) -> Str { x.str() }", "f(1)"]),
+        ["\"1\" : Str"]
+    );
+}
+
+#[test]
+fn impls_must_match_their_trait() {
+    assert_eq!(
+        eval(&[SHOW, "impl Show for Point { fn show(self) -> Int { 1 } }"]),
+        ["type error: Point.show should be fn(Point) -> Str, as trait Show says, not fn(Point) -> Int"]
+    );
+    assert_eq!(
+        eval(&[SHOW, "impl Show for Bool {}"]),
+        ["type error: impl Show for Bool needs show"]
+    );
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "impl Show for Bool {\n  fn show(self) -> Str { \"b\" }\n  fn other(self) {}\n}"
+        ]),
+        ["type error: line 3: Show has no method other (its methods: show, loud)"]
+    );
+    assert_eq!(
+        eval(&[SHOW, "impl Show for Nope { fn show(self) -> Str { \"\" } }"]),
+        ["type error: unknown type Nope"]
+    );
+    assert_eq!(
+        eval(&["record Point { x: Int }", "impl Point for Int {}"]),
+        ["type error: Point is a type, not a trait"]
+    );
+    assert_eq!(one("impl Nope for Int {}"), "type error: unknown trait Nope");
+    assert_eq!(
+        one("impl Show for List<Int> {}"),
+        "syntax error: an impl is for every List: write impl<T> Show for List<T> (one for List<Int> alone is not supported)"
+    );
+    assert_eq!(
+        one("impl<T> Show for Int {}"),
+        "syntax error: the type parameter T is not in Int's type: give it as Int<T>"
+    );
+    assert_eq!(
+        eval(&[SHOW, "impl Show for List { fn show(self) -> Str { \"\" } }"]),
+        ["type error: List takes 1 type argument"]
+    );
+    assert_eq!(
+        one("trait T { fn f(x: Int) -> Int }"),
+        "syntax error: a method's first parameter is self: fn Point.norm(self) -> Int"
+    );
+    assert_eq!(
+        one("trait T { fn f(self) -> Int\n  fn f(self) -> Int }"),
+        "syntax error: line 2: T has two methods named f"
+    );
+    // Bounds are sets: their order does not matter.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "trait Eq {}",
+            "trait Each { fn each<U: Show + Eq>(self, u: U) }",
+            "impl Each for Point { fn each<U: Eq + Show>(self, u: U) {} }"
+        ]),
+        ["impl Each for Point"]
+    );
+    // Two traits cannot give a type one method name.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "trait Other { fn show(self) -> Int }",
+            "impl Other for Point { fn show(self) -> Int { 1 } }"
+        ]),
+        [
+            "type error: Point already has a method show from impl Show for Point: two traits cannot give a type the same method"
+        ]
+    );
+    // A trait's method is changed in its impl, not by fn.
+    assert_eq!(
+        eval(&[SHOW, "fn Point.show(self) -> Str { \"p\" }"]),
+        ["type error: Point.show is Show's method for Point: change it in impl Show for Point { ... }"]
+    );
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "fn f() { impl Show for Bool { fn show(self) -> Str { \"\" } } }"
+        ]),
+        ["type error: impls are defined at the top level, not inside a block"]
+    );
+    assert_eq!(
+        one("fn f() { trait T {} }"),
+        "type error: traits are defined at the top level, not inside a block"
+    );
+    // Traits and types are apart.
+    assert_eq!(
+        eval(&[SHOW, "fn f(x: Show) {}"]),
+        [
+            "type error: Show is a trait, not a type: take a type parameter that has it, like fn f<T: Show>(x: T)"
+        ]
+    );
+    assert_eq!(
+        eval(&[SHOW, "fn f<T: Point>(x: T) {}"]),
+        ["type error: Point is a type, not a trait: T must be a trait's, like T: Show"]
+    );
+    assert_eq!(
+        eval(&[SHOW, "record Show { x: Int }"]),
+        ["type error: Show is a trait: pick another name"]
+    );
+    assert_eq!(
+        eval(&[SHOW, "trait Point {}"]),
+        ["type error: Point is a type: pick another name for the trait"]
+    );
+    assert_eq!(
+        one("fn f(x: Int) -> Self { x }"),
+        "type error: Self is the type a trait or impl is for: use it only in one"
+    );
+}
+
+#[test]
+fn traits_and_impls_change_live() {
+    // An impl defined again changes what its callers run, generic or not.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "fn f<T: Show>(x: T) -> Str { x.show() }",
+            "fn g(p: Point) -> Str { p.show() }",
+            "impl Show for Point { fn show(self) -> Str { \"P\" } }",
+            "[f(Point { x: 1, y: 2 }), g(Point { x: 1, y: 2 }), Point { x: 1, y: 2 }.loud()]"
+        ]),
+        [r#"["P", "P", "P!"] : List<Str>"#]
+    );
+    // A trait defined again, the same but for a default's body, gives
+    // the new default to the types that use it.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "trait Show {\n  fn show(self) -> Str\n  fn loud(self) -> Str { self.show() + \"!!\" }\n}",
+            "3.loud()"
+        ]),
+        ["\"3!!\" : Str"]
+    );
+    // An impl can take the default back, or give its own.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "impl Show for Int {\n  fn show(self) -> Str { str(self) }\n  fn loud(self) -> Str { \"LOUD\" }\n}",
+            "fn f<T: Show>(x: T) -> Str { x.loud() }",
+            "f(1)"
+        ]),
+        ["\"LOUD\" : Str"]
+    );
+    // A trait that changes takes its impls and users along.
+    assert_eq!(
+        eval(&[SHOW, "trait Show { fn show(self) -> Int }"]),
+        [
+            "type error: Show would change, but impl Show for Int, impl Show for List<T>, impl Show for Point use it: redefine them too, in the same input"
+        ]
+    );
+    assert_eq!(
+        eval(&[
+            "trait Show { fn show(self) -> Str }",
+            "fn f<T: Show>(x: T) -> Str { x.show() }",
+            "trait Show { fn show(self) -> Int }"
+        ]),
+        ["type error: Show would change, but f uses it: redefine it too, in the same input"]
+    );
+    assert_eq!(
+        eval(&[
+            "trait Show { fn show(self) -> Str }",
+            "impl Show for Int { fn show(self) -> Str { \"\" } }",
+            "trait Show { fn show(self) -> Int }\nimpl Show for Int { fn show(self) -> Int { self } }",
+            "5.show() + 1"
+        ]),
+        ["6 : Int"]
+    );
+    // So does a type, with its impls.
+    assert_eq!(
+        eval(&[SHOW, "record Point { x: Int }"]),
+        [
+            "type error: Point would change, but impl Show for Point uses it: redefine it too, in the same input"
+        ]
+    );
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "record Point { x: Int }\nimpl Show for Point { fn show(self) -> Str { str(self.x) } }",
+            "Point { x: 4 }.loud()"
+        ]),
+        ["\"4!\" : Str"]
+    );
+    // An impl whose type's arguments need more takes its users along.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "trait Small {}",
+            "fn f() -> Str { [1].show() }",
+            "impl<T: Show + Small> Show for List<T> { fn show(self) -> Str { \"\" } }"
+        ]),
+        [
+            "type error: List.show would change type from fn<T: Show>(List<T>) -> Str to fn<T: Show + Small>(List<T>) -> Str, but f uses it: redefine it too, in the same input"
+        ]
+    );
+    assert_eq!(
+        eval(&[
+            "trait Small {}\ntrait Big {}",
+            "impl<T> Small for List<T> {}",
+            "fn f<T: Small>(x: T) -> Int { 1 }",
+            "fn g() -> Int { f([1]) }",
+            "let k = fn() { f([2]) }",
+            "let fs = [fn() { f([3]) }]",
+            "fs.push(fn() { f([4]) })",
+            "impl<T: Big> Small for List<T> {}"
+        ]),
+        [
+            "type error: impl Small for List<T> would change, but fs, g, k, code stored by an earlier input use it: redefine them too, in the same input"
+        ]
+    );
+    // Code that relies on an impl through a generic call is noted, so
+    // an impl that asks more of its type's arguments takes it along.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "trait Small {}",
+            "fn f<T: Show>(x: T) -> Str { x.show() }",
+            "fn g() -> Str { f([Point { x: 1, y: 2 }]) }",
+            "impl<T: Show + Small> Show for List<T> { fn show(self) -> Str { \"\" } }\nfn f<T: Show>(x: T) -> Str { \"\" }"
+        ]),
+        [
+            "type error: line 1: impl Show for List<T> would change, but g uses it: redefine it too, in the same input"
+        ]
+    );
+    // An impl may ask less.
+    assert_eq!(
+        eval(&[
+            "trait Small {}\ntrait Big {}",
+            "impl<T: Big> Small for List<T> {}",
+            "fn f<T: Small>(x: T) -> Int { 1 }",
+            "impl<T> Small for List<T> {}",
+            "f([1])"
+        ]),
+        ["1 : Int"]
+    );
+    // A method a trait drops leaves its types, if nothing uses it.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "trait Show { fn show(self) -> Str }\nimpl Show for Point { fn show(self) -> Str { \"p\" } }\nimpl Show for Int { fn show(self) -> Str { \"i\" } }\nimpl<T: Show> Show for List<T> { fn show(self) -> Str { \"l\" } }",
+            "Point { x: 1, y: 2 }.loud()"
+        ]),
+        ["type error: Point has no method loud: fn Point.loud(self) defines one"]
+    );
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "fn h(p: Point) -> Str { p.loud() }",
+            "trait Show { fn show(self) -> Str }\nimpl Show for Point { fn show(self) -> Str { \"p\" } }\nimpl Show for Int { fn show(self) -> Str { \"i\" } }\nimpl<T: Show> Show for List<T> { fn show(self) -> Str { \"l\" } }"
+        ]),
+        [
+            "type error: line 2: Point.loud would go, its trait no longer having it, but h uses it: redefine it too, in the same input"
+        ]
+    );
+    // A default does not replace a method the type has of its own.
+    assert_eq!(
+        eval(&[
+            "record Point { x: Int }",
+            "fn Point.loud(self) -> Str { \"mine\" }",
+            "trait Show {\n  fn show(self) -> Str\n  fn loud(self) -> Str { self.show() + \"!\" }\n}",
+            "impl Show for Point { fn show(self) -> Str { \"p\" } }"
+        ]),
+        [
+            "type error: Point has a method loud of its own, which Show's default would replace: give impl Show for Point its own loud"
+        ]
+    );
+    assert_eq!(
+        eval(&[
+            "record Point { x: Int }",
+            "fn Point.loud(self) -> Str { \"mine\" }",
+            "trait Show {\n  fn show(self) -> Str\n  fn loud(self) -> Str { self.show() + \"!\" }\n}",
+            "impl Show for Point {\n  fn show(self) -> Str { \"p\" }\n  fn loud(self) -> Str { \"mine\" }\n}",
+            "Point { x: 1 }.loud()"
+        ]),
+        ["\"mine\" : Str"]
+    );
+    // A default method's code is checked once, and its uses kept.
+    assert_eq!(
+        eval(&[
+            "fn n() -> Int { 1 }",
+            "trait T { fn t(self) -> Int { n() } }",
+            "fn n() -> Str { \"\" }"
+        ]),
+        [
+            "type error: n would change type from fn() -> Int to fn() -> Str, but trait T uses it: redefine it too, in the same input"
+        ]
+    );
+    // An input that fails defines none of it.
+    assert_eq!(
+        eval(&[
+            "trait T { fn t(self) -> Int }",
+            "impl T for Int { fn t(self) -> Int { 1 / 0 } }\n5.t()",
+            ":defs"
+        ])[..2],
+        [
+            "trait T",
+            "and the prelude's: List.contains, List.filter, List.find, List.get, List.map, List.reduce, List.reverse, List.sum, Option.unwrap_or"
+        ]
+    );
+}
+
+#[test]
+fn classes() {
+    let counter = "class Counter {\n  let name: Str\n  var count: Int\n}";
+    let new = "fn Counter.new(name: Str) -> Counter { Counter { name, count: 0 } }";
+    let bump = "fn Counter.bump(self) { self.count += 1 }";
+    assert_eq!(one(counter), "class Counter");
+    assert_eq!(eval(&[counter, new]), ["Counter.new : fn(Str) -> Counter"]);
+    // Two names for one object: a change through one shows through both.
+    assert_eq!(
+        eval(&[
+            counter,
+            new,
+            bump,
+            "let c = Counter.new(\"clicks\")",
+            "let d = c",
+            "d.bump()",
+            "d.count += 10",
+            "c"
+        ]),
+        ["Counter { name: \"clicks\", count: 11 } : Counter"]
+    );
+    // Calling the type calls its new.
+    assert_eq!(
+        eval(&[counter, new, bump, "let c = Counter(\"b\")", "c.bump()", "c"]),
+        ["Counter { name: \"b\", count: 1 } : Counter"]
+    );
+    // Objects are equal only to themselves.
+    assert_eq!(
+        eval(&[
+            counter,
+            new,
+            "let c = Counter.new(\"a\")",
+            "[c == c, c == Counter.new(\"a\")]"
+        ]),
+        ["[true, false] : List<Bool>"]
+    );
+    // A closure, a list and a copy.
+    assert_eq!(
+        eval(&[
+            counter,
+            new,
+            "let c = Counter.new(\"a\")",
+            "let inc = fn() { c.count += 1 }",
+            "inc()",
+            "let cs = [c, Counter { count: 5, ..c }]",
+            "cs[1].count *= 2",
+            "[c.count, cs[0].count, cs[1].count]"
+        ]),
+        ["[1, 1, 10] : List<Int>"]
+    );
+    // An object can hold itself.
+    assert_eq!(
+        eval(&[
+            "class Node { value: Int, var next: Option<Node> }",
+            "let n = Node { value: 1, next: None }",
+            "n.next = Some(n)",
+            "n.next.unwrap_or(n).value"
+        ]),
+        ["1 : Int"]
+    );
+    assert_eq!(
+        eval(&[counter, ":show Counter"]),
+        counter.lines().collect::<Vec<_>>()
+    );
+    assert!(eval(&[counter, ":defs"]).contains(&"class Counter".to_string()));
+}
+
+#[test]
+fn class_errors() {
+    let counter = "class Counter { name: Str, var count: Int }";
+    let new = "fn Counter.new(name: Str) -> Counter { Counter { name, count: 0 } }";
+    let bump = "fn Counter.bump(self) { self.count += 1 }";
+    let c = "let c = Counter.new(\"a\")";
+    assert_eq!(
+        eval(&[counter, new, c, "c.name = \"b\""]),
+        ["type error: the field name of Counter does not change: declare it var name to make it change"]
+    );
+    assert_eq!(
+        eval(&[counter, new, c, "c.count = \"b\""]),
+        ["type error: the field count should be Int, not Str"]
+    );
+    assert_eq!(
+        eval(&[counter, new, c, "c.new(\"b\")"]),
+        ["type error: Counter.new is a static function: call it on the type, like Counter.new(...)"]
+    );
+    assert_eq!(
+        eval(&[counter, bump, "Counter.bump()"]),
+        ["type error: Counter.bump is a method: call it on a Counter, like x.bump()"]
+    );
+    assert_eq!(
+        eval(&[counter, "Counter.make()"]),
+        ["type error: Counter has no static function make: fn Counter.make(...) defines one"]
+    );
+    assert_eq!(
+        eval(&[counter, new, "Counter.new(1)"]),
+        ["type error: argument 1 of Counter.new should be Str, not Int"]
+    );
+    assert_eq!(
+        eval(&[counter, new, "let f = Counter"]),
+        ["type error: Counter is a type: call Counter.new(...), or make one with Counter { ... }"]
+    );
+    assert_eq!(
+        eval(&[counter, "Counter(\"a\")"]),
+        [
+            "type error: Counter(...) calls Counter.new, which is not defined: fn Counter.new(...) defines it, or make one with Counter { ... }"
+        ]
+    );
+    assert_eq!(
+        eval(&[counter, new, "Counter(1)"]),
+        ["type error: argument 1 of Counter.new should be Str, not Int"]
+    );
+    // A static function is for a type that exists.
+    assert_eq!(
+        one("fn Nope.make() -> Int { 1 }"),
+        "type error: unknown type Nope (the types: Nil, Bool, Int, Float, Str, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+    );
+    // A static function does not hide a built-in method of its name.
+    assert_eq!(
+        eval(&["fn List<T>.len() -> Int { 0 }", "[1, 2].len()"]),
+        ["2 : Int"]
+    );
+    // A case named like a type is the case.
+    assert_eq!(
+        eval(&[
+            "record Empty { x: Int }",
+            "enum E { Empty, Full }",
+            "fn E.d(self) -> Int { 1 }",
+            "Empty.d()"
+        ]),
+        ["1 : Int"]
+    );
+    // A type that becomes a class, or loses a var, takes its users along.
+    assert_eq!(
+        eval(&[
+            "record P { x: Int }",
+            "let p = P { x: 1 }",
+            "class P { var x: Int }"
+        ]),
+        ["type error: P would change, but p uses it: redefine it too, in the same input"]
+    );
+    assert_eq!(
+        eval(&[
+            "class C { var n: Int }",
+            "fn C.up(self) { self.n += 1 }",
+            "class C { n: Int }"
+        ]),
+        ["type error: C would change, but C.up uses it: redefine it too, in the same input"]
+    );
+    assert_eq!(
+        one("record Point { x: Int, var y: Int }"),
+        "syntax error: a record's fields do not change: make Point a class to give it var fields"
+    );
+    assert_eq!(
+        one("fn Point.norm(x: Int, self) -> Int { x }"),
+        "syntax error: self is a method's first parameter: fn Point.norm(self) -> Int"
+    );
+}
+
+#[test]
+fn traits_in_commands() {
+    assert_eq!(
+        eval(&[SHOW, ":show Show"]),
+        [
+            "trait Show {",
+            "  fn show(self) -> Str",
+            "  fn loud(self) -> Str { self.show() + \"!\" }",
+            "}"
+        ]
+    );
+    let defs = eval(&[SHOW, ":defs"]);
+    for line in [
+        "Point.loud : fn(Point) -> Str",
+        "List.show : fn<T: Show>(List<T>) -> Str",
+        "trait Show",
+        "impl Show for List<T>",
+    ] {
+        assert!(defs.iter().any(|l| l == line), "{line:?} not in {defs:?}");
+    }
+    assert_eq!(
+        eval(&[SHOW, ":show Point.loud"]),
+        ["fn loud(self) -> Str { self.show() + \"!\" }"]
+    );
+}
+
+#[test]
+fn static_functions() {
+    // On records and built-in types too.
+    assert_eq!(
+        eval(&[
+            "record Point { x: Int, y: Int }",
+            "fn Point.origin() -> Point { Point { x: 0, y: 0 } }",
+            "Point.origin()"
+        ]),
+        ["Point { x: 0, y: 0 } : Point"]
+    );
+    assert_eq!(
+        eval(&["fn List<T>.of(x: T) -> List<T> { [x, x] }", "List.of(\"a\")"]),
+        ["[\"a\", \"a\"] : List<Str>"]
+    );
+    // A variable named like a type is a value, not the type.
+    assert_eq!(
+        eval(&[
+            "record Point { x: Int, y: Int }",
+            "fn Point.origin() -> Point { Point { x: 0, y: 0 } }",
+            "fn Point.sum(self) -> Int { self.x + self.y }",
+            "let Point = 3",
+        ]),
+        ["Point : Int"]
+    );
 }
