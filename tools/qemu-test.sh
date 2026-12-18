@@ -32,7 +32,8 @@
 # commands for the shell, one of which reads entropy through the virtio-rng
 # driver, one fetches from a host the shell was not granted, and a session
 # with the Squire language's REPL component (a function over several
-# lines, a type error, endless recursion stopped), then Ctrl-\, which
+# lines, a type error, endless recursion stopped, a record and a match),
+# then Ctrl-\, which
 # makes the serial driver trap. It traps in
 # Winch's code (it started before its optimized code was ready), which
 # raises traps by faulting, so the kernel hands the fault to Wasmtime. The
@@ -55,9 +56,8 @@ profile=release
 if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
-# The typing takes about 20 seconds after init (the shell shares the CPU
-# with the spinners and the background compiler), and CI runners can be
-# 2.5 times slower.
+# The typing takes about 35 seconds after init (the shell shares the CPU
+# with the spinners and the background compiler; on CI too).
 seconds="${SQUIRE_TEST_SECONDS:-60}"
 # Compiling sixteen components on the device takes about 30 seconds with
 # Winch (30 to Pulley, several minutes with the compiler on Pulley too), and
@@ -221,6 +221,7 @@ typist() {
     # The Squire language's REPL: a function typed over three lines, then
     # called through the prelude's map; a type error caught before
     # anything runs; endless recursion stopped before the stack runs out.
+    # Then data types.
     printf 'squire\r'
     wait_for_line "Squire language. :help for help, :quit to go back to the shell." || return 0
     printf 'fn fib(n: Int) -> Int {\r'
@@ -235,6 +236,13 @@ typist() {
     wait_for_line "deep : fn(Int) -> Int" || return 0
     printf 'deep(0)\r'
     wait_for_match "^error: nested too deeply: is there endless recursion\\? \\(in deep line 1" || return 0
+    # A small address book: a record, an Option instead of nil, a match.
+    printf 'record P { name: Str, mail: Option<Str> }\r'
+    wait_for_line "record P" || return 0
+    printf 'let ps = [P { name: "Ada", mail: Some("a@x") }, P { name: "Al", mail: None }]\r'
+    wait_for_line "ps : List<P>" || return 0
+    printf 'ps.map(fn(p) { match p.mail { Some(m) => m, None => "{p.name}: none" } })\r'
+    wait_for_line '["a@x", "Al: none"] : List<Str>' || return 0
     printf ':quit\r'
     printf 'echo back in the shell\r'
     wait_for_line "back in the shell" || return 0
@@ -420,6 +428,9 @@ expected=(
     "type error: argument 1 of fib should be Int, not Str"
     "deep : fn(Int) -> Int"
     "error: nested too deeply: is there endless recursion? (in deep line 1"
+    "record P"
+    "ps : List<P>"
+    '["a@x", "Al: none"] : List<Str>'
     "back in the shell"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
     "[serial] Ctrl-\\ typed: trapping on purpose"

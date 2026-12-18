@@ -16,6 +16,9 @@ pub enum Ty {
     List(Rc<Ty>),
     /// Parameters and result.
     Fn(Rc<[Ty]>, Rc<Ty>),
+    /// A record or variant, by name, with its type arguments:
+    /// `Option<Int>`, `Contact`.
+    Named(Rc<str>, Rc<[Ty]>),
     /// An unknown the checker is solving for.
     Var(u32),
     /// A generic function's type parameter, by its index: inside the
@@ -32,12 +35,35 @@ impl Ty {
         Ty::Fn(params.into(), Rc::new(ret))
     }
 
+    pub fn named(name: &str, args: Vec<Ty>) -> Ty {
+        Ty::Named(name.into(), args.into())
+    }
+
+    pub fn option(item: Ty) -> Ty {
+        Ty::named("Option", vec![item])
+    }
+
+    pub fn result(ok: Ty, err: Ty) -> Ty {
+        Ty::named("Result", vec![ok, err])
+    }
+
     /// Whether the type holds an unknown.
     pub fn has_vars(&self) -> bool {
         match self {
             Ty::Var(_) => true,
             Ty::List(item) => item.has_vars(),
             Ty::Fn(params, ret) => ret.has_vars() || params.iter().any(Ty::has_vars),
+            Ty::Named(_, args) => args.iter().any(Ty::has_vars),
+            _ => false,
+        }
+    }
+
+    /// Whether the type mentions the record or variant `name`.
+    pub fn mentions(&self, name: &str) -> bool {
+        match self {
+            Ty::List(item) => item.mentions(name),
+            Ty::Fn(params, ret) => ret.mentions(name) || params.iter().any(|p| p.mentions(name)),
+            Ty::Named(n, args) => **n == *name || args.iter().any(|a| a.mentions(name)),
             _ => false,
         }
     }
@@ -79,6 +105,20 @@ impl fmt::Display for Show<'_> {
                 f.write_str(")")?;
                 if **ret != Ty::Nil {
                     write!(f, " -> {}", show(ret))?;
+                }
+                Ok(())
+            }
+            Ty::Named(name, args) => {
+                f.write_str(name)?;
+                if !args.is_empty() {
+                    f.write_str("<")?;
+                    for (i, arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            f.write_str(", ")?;
+                        }
+                        write!(f, "{}", show(arg))?;
+                    }
+                    f.write_str(">")?;
                 }
                 Ok(())
             }
@@ -142,5 +182,9 @@ mod tests {
             ty: Ty::func(vec![Ty::list(Ty::Param(0))], Ty::Param(0)),
         };
         assert_eq!(scheme.to_string(), "fn<T>(List<T>) -> T");
+        assert_eq!(
+            Ty::result(Ty::option(Ty::Int), Ty::Str).to_string(),
+            "Result<Option<Int>, Str>"
+        );
     }
 }

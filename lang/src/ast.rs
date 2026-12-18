@@ -26,6 +26,43 @@ pub enum Expr {
     While(Box<Expr>, Block),
     For(Rc<str>, Box<Expr>, Block),
     Fn(Rc<FnDef>),
+    /// `"a {x} b"`.
+    Interp(Vec<Piece>),
+    /// `Name { field: value, ..base }`.
+    Record(Rc<str>, Vec<(Rc<str>, Expr)>, Option<Box<Expr>>),
+    /// `x.field`.
+    Field(Box<Expr>, Rc<str>),
+    Match(Box<Expr>, Vec<Arm>),
+    /// `x?`: the value in a `Some` or `Ok`, or return the `None` or `Err`.
+    Try(Box<Expr>),
+}
+
+/// A piece of an interpolated string.
+#[derive(Debug)]
+pub enum Piece {
+    Text(Rc<str>),
+    Code(Expr),
+}
+
+/// `pattern => body`, in a match.
+#[derive(Debug)]
+pub struct Arm {
+    pub pattern: Pattern,
+    pub body: Expr,
+    pub line: u32,
+}
+
+#[derive(Debug)]
+pub enum Pattern {
+    /// `_`: anything.
+    Any,
+    /// `name`: anything, named.
+    Bind(Rc<str>),
+    Int(i64),
+    Str(Rc<str>),
+    Bool(bool),
+    /// `Case` or `Case(pattern)`.
+    Case(Rc<str>, Option<Box<Pattern>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +120,11 @@ pub struct Stmt {
 
 #[derive(Debug)]
 pub enum StmtKind {
-    Let(Rc<str>, Option<TypeExpr>, Expr),
+    /// `let name = value`, or `var name = value` (`mutable`), which can
+    /// be assigned again.
+    Let(Rc<str>, Option<TypeExpr>, Expr, Mutable),
+    /// `record` or `variant`.
+    Type(Rc<TypeDef>),
     /// `fn name(...) { ... }`.
     Fn(Rc<FnDef>),
     /// `target = value`, or `target op= value`.
@@ -92,6 +133,28 @@ pub enum StmtKind {
     Break,
     Continue,
     Expr(Expr),
+}
+
+/// Whether a variable can be assigned: defined by `var`, not `let`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mutable(pub bool);
+
+/// A type definition: `record Point { x: Int, y: Int }`, or
+/// `variant Shape { Circle(Float), Empty }`.
+#[derive(Debug)]
+pub struct TypeDef {
+    pub name: Rc<str>,
+    pub body: TypeBody,
+    pub source: Rc<str>,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeBody {
+    /// Its fields and their types.
+    Record(Vec<(Rc<str>, TypeExpr)>),
+    /// Its cases, and the type of the value each holds, if any.
+    Variant(Vec<(Rc<str>, Option<TypeExpr>)>),
 }
 
 #[derive(Debug)]

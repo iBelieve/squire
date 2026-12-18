@@ -23,6 +23,17 @@ sq> fib("x")
 type error: argument 1 of fib should be Int, not Str
 ```
 
+Data is typed too: records, variants, `Option` and `Result` instead of nil and exceptions, `match` that must cover every case, `?` to pass an error up, and code in strings. `let` names a value; `var` makes a variable.
+
+```
+sq> record Contact { name: Str, email: Option<Str> }
+record Contact
+sq> let book = [Contact { name: "Ada", email: Some("ada@example.com") }, Contact { name: "Alan", email: None }]
+book : List<Contact>
+sq> book.map(fn(c) { match c.email { Some(e) => e, None => "{c.name} has none" } })
+["ada@example.com", "Alan has none"] : List<Str>
+```
+
 Redefining a function changes it for every caller at once, the malleable-system way; a global may change its *type* only while no other global uses it, so callers stay checked. Limits on steps, nesting and output stop a runaway program with an error rather than hanging the shell; if the component traps anyway, the kernel restarts it (`restart` in [`system/boot.graph`](system/boot.graph)) and the shell opens a new session. The interpreter is 335 KB of WebAssembly and compiles with Winch in about 3 s under QEMU. `:help`, `:defs`, `:show NAME`, `:type EXPR` and `:reset` are REPL commands; `:quit` goes back to the shell.
 
 The network ([`wit/net.wit`](wit/net.wit)): three untrusted components, and only the last one reaches anything outside.

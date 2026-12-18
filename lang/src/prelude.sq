@@ -20,7 +20,7 @@ fn filter<T>(xs: List<T>, keep: fn(T) -> Bool) -> List<T> {
 }
 
 fn reduce<T, A>(xs: List<T>, start: A, f: fn(A, T) -> A) -> A {
-    let acc = start
+    var acc = start
     for x in xs {
         acc = f(acc, x)
     }
@@ -42,10 +42,32 @@ fn contains<T>(xs: List<T>, item: T) -> Bool {
 
 fn reverse<T>(xs: List<T>) -> List<T> {
     let out = []
-    let i = xs.len()
+    var i = xs.len()
     while i > 0 {
         i -= 1
         out.push(xs[i])
     }
     out
+}
+
+// Option and Result.
+
+fn unwrap_or<T>(x: Option<T>, default: T) -> T {
+    match x {
+        Some(value) => value
+        None => default
+    }
+}
+
+fn find<T>(xs: List<T>, test: fn(T) -> Bool) -> Option<T> {
+    for x in xs {
+        if test(x) {
+            return Some(x)
+        }
+    }
+    None
+}
+
+fn get<T>(xs: List<T>, i: Int) -> Option<T> {
+    if i >= 0 && i < xs.len() { Some(xs[i]) } else { None }
 }

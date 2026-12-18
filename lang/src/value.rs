@@ -9,6 +9,15 @@ use std::rc::Rc;
 /// The longest text a value prints as; longer text ends in `...`.
 pub const MAX_TEXT: usize = 64 * 1024;
 
+/// How deep records and cases print and compare: a record can hold
+/// another of its type (a linked list), so they nest deeper than lists,
+/// which past 16 levels are likely to hold themselves.
+const MAX_RECORD_DEPTH: u32 = 100;
+
+/// How many values one comparison may look at: records can share parts,
+/// so a small one can stand for a very big tree.
+const MAX_COMPARE: usize = 1 << 20;
+
 #[derive(Clone)]
 pub enum Value {
     Nil,
@@ -21,6 +30,49 @@ pub enum Value {
     /// `start..end`, end excluded.
     Range(i64, i64),
     Fn(Rc<Closure>),
+    /// A record: it does not change, so it can be shared.
+    Record(Rc<Record>),
+    /// A variant's case, and the value it holds: `Some(1)`, `None`.
+    Case(Rc<str>, Option<Rc<Value>>),
+}
+
+pub struct Record {
+    pub name: Rc<str>,
+    /// Its fields, in the order its type defines them.
+    pub fields: Box<[(Rc<str>, Value)]>,
+}
+
+impl Drop for Record {
+    /// Drop what only this record holds in a loop, not by recursion: a
+    /// linked list of records can be longer than the stack is deep.
+    fn drop(&mut self) {
+        let mut stack: Vec<Value> = std::mem::take(&mut self.fields)
+            .into_vec()
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
+        while let Some(value) = stack.pop() {
+            match value {
+                Value::Record(record) => {
+                    if let Ok(mut record) = Rc::try_unwrap(record) {
+                        let fields = std::mem::take(&mut record.fields);
+                        stack.extend(fields.into_vec().into_iter().map(|(_, value)| value));
+                    }
+                }
+                Value::Case(_, Some(value)) => {
+                    if let Ok(value) = Rc::try_unwrap(value) {
+                        stack.push(value);
+                    }
+                }
+                Value::List(items) => {
+                    if let Ok(items) = Rc::try_unwrap(items) {
+                        stack.extend(items.into_inner());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// A function and the variables it closes over (none at the top level,
@@ -92,6 +144,34 @@ impl Value {
                 out.push(']');
             }
             Value::Range(start, end) => _ = write!(out, "{start}..{end}"),
+            Value::Record(record) => {
+                if depth > MAX_RECORD_DEPTH {
+                    _ = write!(out, "{} {{ ... }}", record.name);
+                    return;
+                }
+                _ = write!(out, "{} {{ ", record.name);
+                for (i, (field, value)) in record.fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    _ = write!(out, "{field}: ");
+                    value.write_repr(out, depth + 1);
+                    if out.len() > MAX_TEXT {
+                        return;
+                    }
+                }
+                out.push_str(" }");
+            }
+            Value::Case(name, None) => out.push_str(name),
+            Value::Case(name, Some(value)) => {
+                if depth > MAX_RECORD_DEPTH {
+                    _ = write!(out, "{name}(...)");
+                    return;
+                }
+                _ = write!(out, "{name}(");
+                value.write_repr(out, depth + 1);
+                out.push(')');
+            }
             Value::Fn(f) => {
                 let params: Vec<_> = f.def.params.iter().map(|p| &*p.name).collect();
                 match &f.def.name {
@@ -119,9 +199,18 @@ pub fn float_text(x: f64) -> String {
     }
 }
 
-/// Whether `a` and `b` are equal: numbers by value (`1 == 1.0`), lists
-/// element by element, functions only to themselves.
-pub fn equal(a: &Value, b: &Value, depth: u32) -> Result<bool, String> {
+/// Whether `a` and `b` are equal: numbers by value (`1 == 1.0`), lists,
+/// records and cases part by part, functions only to themselves. `work`
+/// counts the values it looked at.
+pub fn equal(a: &Value, b: &Value, work: &mut usize) -> Result<bool, String> {
+    equal_at(a, b, 0, work)
+}
+
+fn equal_at(a: &Value, b: &Value, depth: u32, work: &mut usize) -> Result<bool, String> {
+    *work += 1;
+    if *work > MAX_COMPARE {
+        return Err("these values are too big to compare".into());
+    }
     Ok(match (a, b) {
         (Value::Nil, Value::Nil) => true,
         (Value::Bool(a), Value::Bool(b)) => a == b,
@@ -142,13 +231,41 @@ pub fn equal(a: &Value, b: &Value, depth: u32) -> Result<bool, String> {
                 return Ok(false);
             }
             for (a, b) in a.iter().zip(b.iter()) {
-                if !equal(a, b, depth + 1)? {
+                if !equal_at(a, b, depth + 1, work)? {
                     return Ok(false);
                 }
             }
             true
         }
         (Value::Fn(a), Value::Fn(b)) => Rc::ptr_eq(a, b),
+        (Value::Record(a), Value::Record(b)) => {
+            if Rc::ptr_eq(a, b) {
+                return Ok(true);
+            }
+            if depth > MAX_RECORD_DEPTH {
+                return Err("records nested too deeply to compare".into());
+            }
+            for ((_, a), (_, b)) in a.fields.iter().zip(b.fields.iter()) {
+                if !equal_at(a, b, depth + 1, work)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        (Value::Case(a, x), Value::Case(b, y)) => {
+            if a != b {
+                return Ok(false);
+            }
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    if depth > MAX_RECORD_DEPTH {
+                        return Err("values nested too deeply to compare".into());
+                    }
+                    equal_at(x, y, depth + 1, work)?
+                }
+                _ => true,
+            }
+        }
         _ => false,
     })
 }
@@ -169,6 +286,16 @@ mod tests {
         assert_eq!(list.display(), list.repr());
         assert_eq!(Value::str("a\"b").display(), "a\"b");
         assert_eq!(Value::Range(0, 3).repr(), "0..3");
+        let point = Value::Record(Rc::new(Record {
+            name: "Point".into(),
+            fields: Box::new([
+                ("x".into(), Value::Int(1)),
+                ("y".into(), Value::Case("None".into(), None)),
+            ]),
+        }));
+        assert_eq!(point.repr(), "Point { x: 1, y: None }");
+        let some = Value::Case("Some".into(), Some(Rc::new(Value::str("a"))));
+        assert_eq!(some.display(), r#"Some("a")"#);
     }
 
     #[test]
@@ -177,7 +304,7 @@ mod tests {
         let Value::List(items) = &list else { unreachable!() };
         items.borrow_mut().push(list.clone());
         assert!(list.repr().contains("[...]"));
-        assert_eq!(equal(&list, &list.clone(), 0), Ok(true));
+        assert_eq!(equal(&list, &list.clone(), &mut 0), Ok(true));
         // Break the cycle so the test does not leak.
         items.borrow_mut().clear();
     }
@@ -191,10 +318,10 @@ mod tests {
 
     #[test]
     fn equality() {
-        assert_eq!(equal(&Value::Int(1), &Value::Float(1.0), 0), Ok(true));
-        assert_eq!(equal(&Value::Int(1), &Value::str("1"), 0), Ok(false));
+        assert_eq!(equal(&Value::Int(1), &Value::Float(1.0), &mut 0), Ok(true));
+        assert_eq!(equal(&Value::Int(1), &Value::str("1"), &mut 0), Ok(false));
         let a = Value::list(vec![Value::Int(1), Value::list(vec![Value::Nil])]);
         let b = Value::list(vec![Value::Int(1), Value::list(vec![Value::Nil])]);
-        assert_eq!(equal(&a, &b, 0), Ok(true));
+        assert_eq!(equal(&a, &b, &mut 0), Ok(true));
     }
 }
