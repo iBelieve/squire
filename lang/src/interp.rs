@@ -140,6 +140,10 @@ pub struct Interp {
     /// Resources that globals held before the input defined them again,
     /// dropped once it finishes (or put back if it fails).
     pub retired: Vec<Value>,
+    /// Resources replaced in fields, dropped when the function call (or
+    /// top-level statement) that replaced them ends: until then, it may
+    /// still be lending them.
+    deferred: Vec<Value>,
 }
 
 impl Default for Interp {
@@ -154,6 +158,7 @@ impl Default for Interp {
             depth: 0,
             line: 1,
             retired: Vec::new(),
+            deferred: Vec::new(),
         }
     }
 }
@@ -166,15 +171,20 @@ impl Interp {
         self.output.clear();
         self.output_bytes = 0;
         self.retired.clear();
+        self.deferred.clear();
     }
 
     /// Drop what globals held before this input replaced them.
     pub fn finish(&mut self) -> Result<(), String> {
         let retired = std::mem::take(&mut self.retired);
+        let mut first = Ok(());
         for value in retired {
-            self.finish_value(Some(value))?;
+            let dropped = self.finish_value(Some(value));
+            if first.is_ok() {
+                first = dropped;
+            }
         }
-        Ok(())
+        first
     }
 
     /// Drop `value`, made by a top-level statement and not kept.
@@ -287,7 +297,12 @@ impl Interp {
         for stmt in &program.stmts {
             if let StmtKind::Fn(def) = &stmt.kind {
                 let name = def.name.clone().expect("named");
-                self.globals.insert(name, closure(def, None));
+                // A function in place of a resource drops it.
+                if let Some(old) = self.globals.insert(name, closure(def, None))
+                    && old.holds_resource()
+                {
+                    self.retired.push(old);
+                }
             }
         }
     }
@@ -319,7 +334,14 @@ impl Interp {
 
     /// Run one top-level statement, for its value.
     pub fn run_top(&mut self, stmt: &Stmt) -> Result<Value, Box<Error>> {
-        match self.stmt(stmt, None) {
+        let mut result = self.stmt(stmt, None);
+        let replaced = std::mem::take(&mut self.deferred);
+        if !matches!(result, Err(Flow::Error(_)))
+            && let Err(e) = self.drop_all(replaced)
+        {
+            result = Err(e);
+        }
+        match result {
             Ok(value) => Ok(value),
             Err(Flow::Error(e)) => Err(e),
             Err(Flow::Return(_) | Flow::Break | Flow::Continue) => {
@@ -439,22 +461,26 @@ impl Interp {
                 .map(|(_, value)| std::mem::replace(value, Value::Nil))
                 .collect()
         };
-        for value in owned {
-            self.drop_value(value)?;
-        }
-        Ok(())
+        // Pulled out last first: drop_all drops the last of its list first.
+        self.drop_all(owned.into_iter().rev().collect())
     }
 
     /// End `value` if it holds resources: run each one's `drop` method,
     /// if it has one, then drop its fields, the last first.
+    /// One that fails does not stop the rest: the first error comes back
+    /// once all are dropped.
     pub fn drop_value(&mut self, value: Value) -> Result<(), Flow> {
+        let mut first = Ok(());
         let mut stack = vec![value];
         while let Some(value) = stack.pop() {
             match value {
                 Value::Object(object) if object.resource => {
                     let method = format!("{}.drop", object.name);
                     if let Some(f) = self.globals.get(&*method).cloned() {
-                        self.call(&f, vec![Value::Object(object.clone())])?;
+                        let dropped = self.call(&f, vec![Value::Object(object.clone())]);
+                        if first.is_ok() {
+                            first = dropped.map(drop);
+                        }
                     }
                     let fields = std::mem::take(&mut *object.fields.borrow_mut());
                     // Pushed in order, so the last field pops first.
@@ -470,7 +496,19 @@ impl Interp {
                 _ => {}
             }
         }
-        Ok(())
+        first
+    }
+
+    /// An argument (or field) returned early, with `?`: drop what the
+    /// call had already taken or made, which nothing will own now.
+    fn abandon(&mut self, flow: Flow, taken: Vec<Value>) -> Flow {
+        if matches!(flow, Flow::Error(_)) {
+            return flow;
+        }
+        match self.drop_all(taken) {
+            Ok(()) => flow,
+            Err(e) => e,
+        }
     }
 
     /// `expr`'s value, moved out of the variable that holds it if it is a
@@ -505,17 +543,25 @@ impl Interp {
     ) -> Result<(Vec<Value>, Vec<Value>), Flow> {
         let mut values = Vec::with_capacity(args.len());
         let mut temps = Vec::new();
+        // What this call owns so far: moved in, or made for it.
+        let mut taken = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             let own = params.and_then(|p| p.get(i)).is_some_and(|p| p.own);
-            if own {
-                values.push(self.take(arg, env)?);
-            } else {
-                let value = self.expr(arg, env)?;
-                if !is_place(arg) && value.holds_resource() {
+            let value = match own {
+                true => self.take(arg, env),
+                false => self.expr(arg, env),
+            };
+            let value = match value {
+                Ok(value) => value,
+                Err(flow) => return Err(self.abandon(flow, taken)),
+            };
+            if value.holds_resource() && (own || !is_place(arg)) {
+                taken.push(value.clone());
+                if !own {
                     temps.push(value.clone());
                 }
-                values.push(value);
             }
+            values.push(value);
         }
         Ok((values, temps))
     }
@@ -586,7 +632,8 @@ impl Interp {
                     value = self.binary(*op, old, value)?;
                 }
                 match object.set(field, value) {
-                    Some(old) => self.drop_value(old)?,
+                    Some(old) if old.holds_resource() => self.deferred.push(old),
+                    Some(_) => {}
                     None => return self.fail(format!("{} has no field {field}", object.name)),
                 }
                 Ok(Value::Nil)
@@ -818,7 +865,13 @@ impl Interp {
                     .unwrap_or_else(|| Rc::new([]));
                 let mut values: Vec<Option<Value>> = vec![None; order.len()];
                 for (field, expr) in fields {
-                    let value = self.take(expr, env)?;
+                    let value = match self.take(expr, env) {
+                        Ok(value) => value,
+                        Err(flow) => {
+                            let taken = values.into_iter().flatten().filter(Value::holds_resource);
+                            return Err(self.abandon(flow, taken.collect()));
+                        }
+                    };
                     if let Some(i) = order.iter().position(|f| f == field) {
                         values[i] = Some(value);
                     }
@@ -1009,10 +1062,14 @@ impl Interp {
 
     /// Drop each of `values`, the last first.
     fn drop_all(&mut self, values: Vec<Value>) -> Result<(), Flow> {
+        let mut first = Ok(());
         for value in values.into_iter().rev() {
-            self.drop_value(value)?;
+            let dropped = self.drop_value(value);
+            if first.is_ok() {
+                first = dropped;
+            }
         }
-        Ok(())
+        first
     }
 
     fn call_builtin(&mut self, name: &str, args: Vec<Value>) -> Eval {
@@ -1049,13 +1106,20 @@ impl Interp {
             scope.define(&param.name, arg);
         }
         let caller_line = self.line;
+        let deferred = self.deferred.len();
         self.depth += 1;
-        let result = if self.depth > MAX_DEPTH {
+        let mut result = if self.depth > MAX_DEPTH {
             self.fail("nested too deeply: is there endless recursion?".into())
         } else {
             self.block_in(&def.body, &Some(scope))
         };
         self.depth -= 1;
+        let replaced = self.deferred.split_off(deferred);
+        if !matches!(result, Err(Flow::Error(_)))
+            && let Err(e) = self.drop_all(replaced)
+        {
+            result = Err(e);
+        }
         self.line = caller_line;
         match result {
             Ok(value) | Err(Flow::Return(value)) => Ok(value),

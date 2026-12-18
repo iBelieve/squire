@@ -122,41 +122,53 @@ impl Session {
         self.interp.start();
         self.interp.hoist_globals(program);
         let mut out = Vec::new();
-        let count = program.stmts.len();
-        for (i, (stmt, shown)) in program.stmts.iter().zip(shown).enumerate() {
+        for (stmt, shown) in program.stmts.iter().zip(shown) {
             let result = self.interp.run_top(stmt);
             // A resource made and not kept ends after it is shown.
             let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr));
             // What a statement shows counts against the output limit too.
             let shown = match (result, shown) {
                 (Err(e), _) => Err(e.report(multiline)),
-                (Ok(value), Shown::Value(ty)) => self
-                    .interp
-                    .print(&format!("{} : {ty}", value.repr()))
-                    .and_then(|()| self.interp.finish_value(made.then_some(value))),
+                (Ok(value), Shown::Value(ty)) => {
+                    let printed = self.interp.print(&format!("{} : {ty}", value.repr()));
+                    let dropped = self.interp.finish_value(made.then_some(value));
+                    printed.and(dropped)
+                }
                 (Ok(_), Shown::Defined(name, ty)) => self.interp.print(&format!("{name} : {ty}")),
                 (Ok(_), Shown::Note(note)) => self.interp.print(&note),
                 (Ok(value), Shown::Nothing) => self.interp.finish_value(made.then_some(value)),
             };
-            // Globals defined again drop what they held once all is done.
-            let shown = shown.and_then(|()| {
-                if i + 1 == count {
-                    self.interp.finish()
-                } else {
-                    Ok(())
-                }
-            });
             out.append(&mut self.interp.output);
             if let Err(e) = shown {
-                if !e.starts_with("error: ") {
-                    out.push(format!("error: {e}"));
-                } else {
-                    out.push(e);
-                }
+                out.push(as_error(e));
+                // Resources the failed input put in globals go with it.
+                let doomed: Vec<Value> = self
+                    .interp
+                    .globals
+                    .iter()
+                    .filter(|(name, value)| {
+                        value.resource_ptr().is_some()
+                            && saved_values.0.get(*name).and_then(Value::resource_ptr) != value.resource_ptr()
+                    })
+                    .map(|(_, value)| value.clone())
+                    .collect();
                 self.checker.restore(saved_types);
                 (self.interp.globals, self.interp.types) = saved_values;
-                break;
+                self.interp.start();
+                self.interp.retired = doomed;
+                let dropped = self.interp.finish();
+                out.append(&mut self.interp.output);
+                if let Err(e) = dropped {
+                    out.push(as_error(e));
+                }
+                return out;
             }
+        }
+        // Globals defined again drop what they held, once all is done.
+        let dropped = self.interp.finish();
+        out.append(&mut self.interp.output);
+        if let Err(e) = dropped {
+            out.push(as_error(e));
         }
         out
     }
@@ -257,5 +269,14 @@ impl Session {
             }
             _ => vec![format!("unknown command :{command} (try :help)")],
         }
+    }
+}
+
+/// `e` as an error line: `error: ...`.
+fn as_error(e: String) -> String {
+    if e.starts_with("error: ") {
+        e
+    } else {
+        format!("error: {e}")
     }
 }

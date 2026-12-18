@@ -278,6 +278,9 @@ pub struct Checker {
     /// statement: none may be a resource, since a generic function can
     /// copy its values.
     instances: Vec<Ty>,
+    /// Lent variables moved while their type was still unknown, with the
+    /// line: once the statement is checked, none may be a resource.
+    lent_moves: Vec<(Ty, Rc<str>, u32)>,
     /// The traits each of them must have.
     bounds: Bounds,
     /// What `Self` is, in an impl.
@@ -381,6 +384,10 @@ impl Checker {
         self.clear_generics();
         self.obligations.clear();
         self.removed.clear();
+        self.moved.clear();
+        self.diverges = false;
+        self.instances.clear();
+        self.lent_moves.clear();
         self.user = User::Now;
         self.line = program.stmts.first().map_or(1, |s| s.line);
         let result = match self.top(program) {
@@ -585,7 +592,7 @@ impl Checker {
                 ty,
             };
             if let Some(old) = saved.globals.get(name)
-                && old.scheme != scheme
+                && (old.scheme != scheme || old.owns != global.owns)
             {
                 let def = program
                     .stmts
@@ -616,9 +623,13 @@ impl Checker {
                 }
                 if !users.is_empty() {
                     self.line = program.stmts[def].line;
+                    let change = if old.scheme == scheme {
+                        "would take its own parameters differently".to_string()
+                    } else {
+                        format!("would change type from {} to {scheme}", old.scheme)
+                    };
                     return Err(format!(
-                        "{name} would change type from {} to {scheme}, but {} {} it: redefine {} too, in the same input{}",
-                        old.scheme,
+                        "{name} {change}, but {} {} it: redefine {} too, in the same input{}",
                         users.join(", "),
                         if users.len() == 1 { "uses" } else { "use" },
                         if users.len() == 1 { "it" } else { "them" },
@@ -1544,11 +1555,19 @@ impl Checker {
         if !missing.is_empty() {
             return Err(format!("impl {title} needs {}", missing.join(", ")));
         }
-        if info.methods.iter().any(|m| &*m.name == "drop") && self.types.get(key).is_some_and(|t| t.resource)
-        {
-            return Err(format!(
-                "a resource's drop is its own: fn {key}.drop(self), not one from a trait"
-            ));
+        if self.types.get(key).is_some_and(|t| t.resource) {
+            if info.methods.iter().any(|m| &*m.name == "drop") {
+                return Err(format!(
+                    "a resource's drop is its own: fn {key}.drop(self), not one from a trait"
+                ));
+            }
+            // A default could keep or give away the self it is lent.
+            if let Some(m) = info.methods.iter().find(|m| !provided.contains(&*m.name)) {
+                return Err(format!(
+                    "{key} is a resource, so impl {title} gives it every method itself: add {}",
+                    m.name
+                ));
+            }
         }
         for m in &info.methods {
             let global = format!("{key}.{}", m.name);
@@ -1854,6 +1873,27 @@ impl Checker {
                 }
             }
         }
+        // Nor one defined earlier, whose field's type just became one.
+        if !defs.is_empty() {
+            let mut names: Vec<&Rc<str>> = self.types.keys().collect();
+            names.sort();
+            for name in names {
+                let info = &self.types[name];
+                let Body::Record(fields) = &info.body else {
+                    continue;
+                };
+                if info.resource {
+                    continue;
+                }
+                if let Some((field, ty)) = fields.iter().find(|(_, ty)| self.affine(ty)) {
+                    self.line = defs[0].0.line;
+                    return Err(format!(
+                        "{name} holds {field}: {}, which would be a resource: make {name} a resource too, in the same input",
+                        self.display(ty)
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1910,6 +1950,15 @@ impl Checker {
     /// variable, the variable is done with.
     fn consume(&mut self, expr: &Expr, ty: &Ty) -> Checked<()> {
         if !self.affine(ty) {
+            // A lent variable of a type not known yet may turn out to be
+            // a resource: check it again once the statement is done.
+            if let Expr::Var(name) = expr
+                && let Some((_, local)) = self.local_at(name)
+                && local.lent
+                && matches!(self.resolve(ty), Ty::Var(_))
+            {
+                self.lent_moves.push((ty.clone(), name.clone(), self.line));
+            }
             return Ok(());
         }
         match expr {
@@ -1924,9 +1973,7 @@ impl Checker {
                     ));
                 };
                 if local.lent {
-                    return Err(format!(
-                        "{name} is lent to this function, which cannot keep it or give it away: take it with own {name}"
-                    ));
+                    return Err(lent_error(name));
                 }
                 self.moved.insert((depth, name.clone()), self.line);
                 Ok(())
@@ -1939,30 +1986,28 @@ impl Checker {
         }
     }
 
-    /// Move the arguments of a call of the global `f` into its `own`
-    /// parameters (a method's receiver is the first of `args`).
-    fn consume_owned(&mut self, f: &str, fn_ty: &Ty, args: &[&Expr]) -> Checked<()> {
-        let Some(owns) = self.globals.get(f).map(|g| g.owns.clone()) else {
+    /// Which parameters of the global function `f` take what they are
+    /// given (`own`); none for a local function or a function value.
+    fn owns_of(&self, f: &str) -> Rc<[bool]> {
+        match (self.local_at(f), self.globals.get(f)) {
+            (None, Some(global)) => global.owns.clone(),
+            _ => Rc::new([]),
+        }
+    }
+
+    /// Argument `i` of a call of `f` goes to an own parameter: move it,
+    /// now, so later arguments cannot use it, and fail if an earlier
+    /// argument lends the same resource.
+    fn give(&mut self, f: &str, i: usize, args: &[&Expr], params: &[Ty]) -> Checked<()> {
+        self.consume(args[i], &params[i])?;
+        let Expr::Var(name) = args[i] else {
             return Ok(());
         };
-        let Ty::Fn(params, _) = self.resolve(fn_ty) else {
-            return Ok(());
-        };
-        for (i, arg) in args.iter().enumerate() {
-            if !owns.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            self.consume(arg, &params[i])?;
-            let Expr::Var(name) = arg else { continue };
-            let again = args
-                .iter()
-                .enumerate()
-                .any(|(j, other)| j != i && self.affine(&params[j]) && root_var(other) == Some(name));
-            if again {
-                return Err(format!(
-                    "{name} is given away to {f} and passed to it again: a resource is in one place at a time"
-                ));
-            }
+        let lent = (0..i).any(|j| self.affine(&params[j]) && root_var(args[j]) == Some(name));
+        if lent {
+            return Err(format!(
+                "{name} is given away to {f} and passed to it again: a resource is in one place at a time"
+            ));
         }
         Ok(())
     }
@@ -1970,6 +2015,12 @@ impl Checker {
     /// Fail if a generic function was given a resource for a type
     /// parameter in the statement just checked.
     fn check_instances(&mut self) -> Checked<()> {
+        for (ty, name, line) in std::mem::take(&mut self.lent_moves) {
+            if self.affine(&ty) {
+                self.line = line;
+                return Err(lent_error(&name));
+            }
+        }
         for ty in std::mem::take(&mut self.instances) {
             if self.affine(&ty) {
                 return Err(format!(
@@ -2147,7 +2198,6 @@ impl Checker {
             {
                 self.consume(expr, &ty)?;
             }
-            self.check_instances()?;
         }
         Ok(ty)
     }
@@ -2206,15 +2256,21 @@ impl Checker {
                                 return Err(format!("{name} is not defined: var {name} = ... defines it"));
                             }
                         }
-                        // Assigning a variable that was moved fills it again.
-                        if op.is_none()
-                            && let Some((depth, _)) = self.local_at(name)
-                        {
-                            self.moved.remove(&(depth, name.clone()));
+                        // Assigning a variable that was moved fills it again,
+                        // also with what it moved into: f = step(f).
+                        let slot = match op {
+                            None => self.local_at(name).map(|(depth, _)| (depth, name.clone())),
+                            Some(_) => None,
+                        };
+                        if let Some(slot) = &slot {
+                            self.moved.remove(slot);
                         }
                         let ty = self.var(name)?;
                         self.assign(&ty, *op, value, name)?;
                         self.consume(value, &ty)?;
+                        if let Some(slot) = &slot {
+                            self.moved.remove(slot);
+                        }
                     }
                     Target::Index(list, index) => {
                         let list_ty = self.expr(list)?;
@@ -2493,7 +2549,7 @@ impl Checker {
                     Expr::Var(name) => self.call_named(name, &args)?,
                     callee => {
                         let ty = self.expr(callee)?;
-                        self.call(None, &ty, &args)?
+                        self.call(None, &ty, &args, &[])?
                     }
                 }
             }
@@ -2534,8 +2590,11 @@ impl Checker {
                 }
             }
             Expr::While(cond, body) => {
-                self.expect(cond, &Ty::Bool, "the condition")?;
-                self.loop_body(|c| c.in_loop(|c| c.block(body)).map(drop))?;
+                // The condition runs again each time round, like the body.
+                self.loop_body(|c| {
+                    c.expect(cond, &Ty::Bool, "the condition")?;
+                    c.in_loop(|c| c.block(body)).map(drop)
+                })?;
                 Ty::Nil
             }
             Expr::For(name, iter, body) => {
@@ -2932,10 +2991,8 @@ impl Checker {
             }
             if !static_fn && let Some(scheme) = self.scheme_of(&method) {
                 let ty = self.instantiate(&scheme);
-                let ret = self.apply_method(&method, &ty, &receiver_ty, args)?;
-                let mut all = vec![receiver];
-                all.extend(args.iter());
-                self.consume_owned(&method, &ty, &all)?;
+                let owns = self.owns_of(&method);
+                let ret = self.apply_method(&method, &ty, receiver, &receiver_ty, args, &owns)?;
                 *chosen.borrow_mut() = Callee::Method(method);
                 return Ok(ret);
             }
@@ -2958,7 +3015,14 @@ impl Checker {
                 [(trait_name, scheme)] => {
                     self.use_type(trait_name);
                     let ty = self.instantiate(scheme);
-                    let ret = self.apply_method(&format!("{trait_name}.{name}"), &ty, &receiver_ty, args)?;
+                    let ret = self.apply_method(
+                        &format!("{trait_name}.{name}"),
+                        &ty,
+                        receiver,
+                        &receiver_ty,
+                        args,
+                        &[],
+                    )?;
                     *chosen.borrow_mut() = Callee::Trait(name.clone());
                     return Ok(ret);
                 }
@@ -3008,7 +3072,15 @@ impl Checker {
 
     /// Check a call of the method `method`, of type `ty`, on a
     /// `receiver_ty`, for its result.
-    fn apply_method(&mut self, method: &str, ty: &Ty, receiver_ty: &Ty, args: &[Expr]) -> Checked<Ty> {
+    fn apply_method(
+        &mut self,
+        method: &str,
+        ty: &Ty,
+        receiver: &Expr,
+        receiver_ty: &Ty,
+        args: &[Expr],
+        owns: &[bool],
+    ) -> Checked<Ty> {
         let Ty::Fn(params, ret) = ty else {
             return Err(format!("{method} is not a function"));
         };
@@ -3027,8 +3099,16 @@ impl Checker {
                 self.display(receiver_ty)
             ));
         }
+        let mut all = vec![receiver];
+        all.extend(args.iter());
+        if owns.first() == Some(&true) {
+            self.give(method, 0, &all, params)?;
+        }
         for (i, (arg, param)) in args.iter().zip(params[1..].iter()).enumerate() {
             self.expect(arg, param, &format!("argument {} of {method}", i + 1))?;
+            if owns.get(i + 1) == Some(&true) {
+                self.give(method, i + 1, &all, params)?;
+            }
         }
         Ok((**ret).clone())
     }
@@ -3058,8 +3138,8 @@ impl Checker {
         let scheme = self.scheme_of(&f).expect("defined");
         let ty = self.instantiate(&scheme);
         let args: Vec<&Expr> = args.iter().collect();
-        let ret = self.call(Some(&f), &ty, &args)?;
-        self.consume_owned(&f, &ty, &args)?;
+        let owns = self.owns_of(&f);
+        let ret = self.call(Some(&f), &ty, &args, &owns)?;
         *chosen.borrow_mut() = Callee::Static(f);
         Ok(ret)
     }
@@ -3103,11 +3183,8 @@ impl Checker {
                 e
             }
         })?;
-        let ret = self.call(Some(name), &ty, args)?;
-        if self.local_at(name).is_none() {
-            self.consume_owned(name, &ty, args)?;
-        }
-        Ok(ret)
+        let owns = self.owns_of(name);
+        self.call(Some(name), &ty, args, &owns)
     }
 
     /// Fail if a resource is passed to a built-in that would keep or copy
@@ -3122,7 +3199,7 @@ impl Checker {
         }
     }
 
-    fn call(&mut self, name: Option<&str>, ty: &Ty, args: &[&Expr]) -> Checked<Ty> {
+    fn call(&mut self, name: Option<&str>, ty: &Ty, args: &[&Expr], owns: &[bool]) -> Checked<Ty> {
         let ty = match self.resolve(ty) {
             Ty::Var(v) => {
                 let params: Vec<Ty> = args.iter().map(|_| self.fresh()).collect();
@@ -3147,6 +3224,9 @@ impl Checker {
         }
         for (i, (arg, param)) in args.iter().zip(params.iter()).enumerate() {
             self.expect(arg, param, &format!("argument {} of {name}", i + 1))?;
+            if owns.get(i) == Some(&true) {
+                self.give(name, i, args, &params)?;
+            }
         }
         Ok((*ret).clone())
     }
@@ -3220,4 +3300,8 @@ fn root_var(expr: &Expr) -> Option<&Rc<str>> {
         Expr::Field(base, _) => root_var(base),
         _ => None,
     }
+}
+
+fn lent_error(name: &str) -> String {
+    format!("{name} is lent to this function, which cannot keep it or give it away: take it with own {name}")
 }

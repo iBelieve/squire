@@ -177,6 +177,19 @@ impl Value {
         }
     }
 
+    /// The resource this value is or holds, to tell whether two values
+    /// hold the same one.
+    pub fn resource_ptr(&self) -> Option<*const Object> {
+        let mut value = self;
+        loop {
+            match value {
+                Value::Object(object) if object.resource => return Some(Rc::as_ptr(object)),
+                Value::Case(_, Some(held)) => value = &held.0,
+                _ => return None,
+            }
+        }
+    }
+
     pub fn list(items: Vec<Value>) -> Value {
         Value::List(Rc::new(RefCell::new(items)))
     }
