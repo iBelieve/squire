@@ -4,8 +4,10 @@
 //! program  = { stmt (NEWLINE | ";") }
 //! stmt     = ("let" | "var") NAME [":" type] "=" expr
 //!          | "fn" [TYPE [tparams] "."] NAME [tparams]
-//!            "(" params ")" ["->" type] block       (with TYPE: a method, self first)
+//!            "(" params ")" ["->" type] block       (with TYPE: a method if self is
+//!                                                     first, else a static function)
 //!          | "record" NAME "{" {NAME ":" type ","} "}"
+//!          | "class" NAME "{" {["let" | "var"] NAME ":" type ","} "}"
 //!          | "enum" NAME "{" {NAME ["(" type ")"] ","} "}"
 //!          | "trait" NAME "{" {method [block] ","} "}"
 //!          | "impl" [tparams] NAME "for" TYPE ["<" NAME {"," NAME} ">"] "{" {method block ","} "}"
@@ -205,7 +207,7 @@ impl Parser<'_> {
                 self.skip_newlines();
                 Ok(StmtKind::Let(name, ty, self.expr()?, mutable))
             }
-            Tok::Record | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
+            Tok::Record | Tok::Class | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
             Tok::Trait => Ok(StmtKind::Trait(self.trait_def()?)),
             Tok::Impl => Ok(StmtKind::Impl(self.impl_def()?)),
             Tok::Fn if matches!(self.tokens[self.at + 1].tok, Tok::Ident(_)) => {
@@ -243,19 +245,12 @@ impl Parser<'_> {
                 let target = match expr {
                     Expr::Var(name) => Target::Var(name),
                     Expr::Index(list, index) => Target::Index(*list, *index),
-                    Expr::Field(_, field) => {
-                        return Err(SyntaxError {
-                            line,
-                            message: format!(
-                                "a record's fields do not change: make a new one, like Point {{ {field}: ..., ..p }}"
-                            ),
-                            incomplete: false,
-                        });
-                    }
+                    Expr::Field(base, field) => Target::Field(*base, field),
                     _ => {
                         return Err(SyntaxError {
                             line,
-                            message: "can only assign to a variable or an element, like x or xs[i]".into(),
+                            message: "can only assign to a variable, an element or a field, like x, xs[i] or c.count"
+                                .into(),
                             incomplete: false,
                         });
                     }
@@ -265,17 +260,27 @@ impl Parser<'_> {
         }
     }
 
-    /// `record NAME { ... }` or `enum NAME { ... }`, at the keyword.
+    /// `record NAME { ... }`, `class NAME { ... }` or `enum NAME { ... }`,
+    /// at the keyword.
     fn type_def(&mut self) -> Parsed<Rc<TypeDef>> {
         let start = self.tokens[self.at].pos;
         let line = self.line();
-        let record = self.next() == Tok::Record;
+        let keyword = self.next();
+        let class = keyword == Tok::Class;
+        let record = keyword == Tok::Record || class;
         let name = self.name()?;
         self.expect(&Tok::LBrace)?;
         let mut names: Vec<Rc<str>> = Vec::new();
         let mut fields = Vec::new();
         let mut cases = Vec::new();
         self.items(&Tok::RBrace, |p| {
+            if record && !class && *p.peek() == Tok::Var {
+                return Err(p.error(format!(
+                    "a record's fields do not change: make {name} a class to give it var fields"
+                )));
+            }
+            // A class's fields can be `var`, or say `let` to be plain.
+            let mutable = class && matches!(p.peek(), Tok::Let | Tok::Var) && p.next() == Tok::Var;
             let item = p.name()?;
             if names.contains(&item) {
                 return Err(p.error(format!(
@@ -286,7 +291,7 @@ impl Parser<'_> {
             names.push(item.clone());
             if record {
                 p.expect(&Tok::Colon)?;
-                fields.push((item, p.ty()?));
+                fields.push((item, p.ty()?, Mutable(mutable)));
             } else if p.eat(&Tok::LParen) {
                 let ty = p.ty()?;
                 if *p.peek() == Tok::Comma {
@@ -304,8 +309,10 @@ impl Parser<'_> {
         let end = self.tokens[self.at - 1].pos + 1;
         Ok(Rc::new(TypeDef {
             name,
-            body: if record {
-                TypeBody::Record(fields)
+            body: if class {
+                TypeBody::Class(fields)
+            } else if record {
+                TypeBody::Record(fields.into_iter().map(|(f, ty, _)| (f, ty)).collect())
             } else {
                 TypeBody::Enum(cases)
             },
@@ -400,7 +407,7 @@ impl Parser<'_> {
             name = Some(format!("{ty}.{method}").into());
             self.type_params(&mut generics, &mut bounds)?;
         }
-        let params = self.params(receiver.is_some())?;
+        let params = self.params(receiver.is_some(), false)?;
         let ret = self.ret()?;
         let body = self.block()?;
         // The closing brace is one byte.
@@ -418,8 +425,9 @@ impl Parser<'_> {
         }))
     }
 
-    /// `(params)`, and for a method, check that `self` comes first.
-    fn params(&mut self, method: bool) -> Parsed<Vec<Param>> {
+    /// `(params)`. `self` may come first if `method`; it must if
+    /// `need_self` (a trait's or impl's methods).
+    fn params(&mut self, method: bool, need_self: bool) -> Parsed<Vec<Param>> {
         self.expect(&Tok::LParen)?;
         let mut params: Vec<Param> = Vec::new();
         while *self.peek() != Tok::RParen {
@@ -443,7 +451,7 @@ impl Parser<'_> {
             }
         }
         self.expect(&Tok::RParen)?;
-        if method && params.first().is_none_or(|p| &*p.name != "self") {
+        if need_self && params.first().is_none_or(|p| &*p.name != "self") {
             return Err(self.error("a method's first parameter is self: fn Point.norm(self) -> Int".into()));
         }
         Ok(params)
@@ -608,7 +616,7 @@ impl Parser<'_> {
         let mut generics = generics.to_vec();
         let mut bounds = bounds.to_vec();
         self.type_params(&mut generics, &mut bounds)?;
-        let params = self.params(true)?;
+        let params = self.params(true, true)?;
         // A trait's method can't leave its result to inference: no result
         // is Nil.
         let ret = self.ret()?.or(Some(TypeExpr::Named("Nil".into(), Vec::new())));
@@ -770,7 +778,7 @@ impl Parser<'_> {
             expr = match self.peek() {
                 Tok::LParen => {
                     self.next();
-                    Expr::Call(Box::new(expr), self.args(&Tok::RParen)?)
+                    Expr::Call(Box::new(expr), self.args(&Tok::RParen)?, Default::default())
                 }
                 Tok::LBracket => {
                     self.next();
@@ -1080,11 +1088,7 @@ mod tests {
         );
         assert_eq!(
             error("f(x) = 1"),
-            "line 1: can only assign to a variable or an element, like x or xs[i]"
-        );
-        assert_eq!(
-            error("p.x = 1"),
-            "line 1: a record's fields do not change: make a new one, like Point { x: ..., ..p }"
+            "line 1: can only assign to a variable, an element or a field, like x, xs[i] or c.count"
         );
         assert_eq!(
             error("enum V { A(Int, Int) }"),

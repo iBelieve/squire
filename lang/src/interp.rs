@@ -6,14 +6,12 @@
 //! too long and nesting too deep, which keep the REPL responsive and its
 //! stack bounded.
 
-use crate::ast::{
-    BinOp, Block, Dispatch, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp,
-};
+use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp};
 use crate::builtins;
 use crate::check::built_in_case;
-use crate::value::{Closure, Held, Record, Value, equal};
+use crate::value::{Closure, Held, Object, Record, Value, equal};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// How many steps one input may take before it is stopped.
@@ -104,6 +102,8 @@ type Eval = Result<Value, Flow>;
 #[derive(Clone, Default)]
 pub struct Types {
     records: HashMap<Rc<str>, Rc<[Rc<str>]>>,
+    /// The records above that are classes.
+    classes: HashSet<Rc<str>>,
     cases: HashMap<Rc<str>, Rc<str>>,
     traits: HashMap<Rc<str>, TraitDefaults>,
 }
@@ -165,6 +165,12 @@ impl Interp {
                 TypeBody::Record(fields) => {
                     let names = fields.iter().map(|(f, _)| f.clone()).collect();
                     self.types.records.insert(def.name.clone(), names);
+                    self.types.classes.remove(&def.name);
+                }
+                TypeBody::Class(fields) => {
+                    let names = fields.iter().map(|(f, ..)| f.clone()).collect();
+                    self.types.records.insert(def.name.clone(), names);
+                    self.types.classes.insert(def.name.clone());
                 }
                 TypeBody::Enum(cases) => {
                     for (case, _) in cases {
@@ -249,6 +255,7 @@ impl Interp {
             Value::List(_) => "List".into(),
             Value::Range(..) => "Range".into(),
             Value::Record(record) => record.name.clone(),
+            Value::Object(object) => object.name.clone(),
             Value::Case(case, _) => match built_in_case(case) {
                 Some(owner) => owner.into(),
                 None => self.types.cases.get(case)?.clone(),
@@ -391,6 +398,24 @@ impl Interp {
                 items.borrow_mut()[i] = value;
                 Ok(Value::Nil)
             }
+            StmtKind::Assign(Target::Field(base, field), op, value) => {
+                let base = self.expr(base, env)?;
+                let mut value = self.expr(value, env)?;
+                let Value::Object(object) = base else {
+                    return self.fail(format!("only an object's fields can change, not .{field}"));
+                };
+                if let Some(op) = op {
+                    let Some(old) = object.get(field) else {
+                        return self.fail(format!("{} has no field {field}", object.name));
+                    };
+                    value = self.binary(*op, old, value)?;
+                }
+                match object.set(field, value) {
+                    Some(old) => drop(old),
+                    None => return self.fail(format!("{} has no field {field}", object.name)),
+                }
+                Ok(Value::Nil)
+            }
             StmtKind::Return(value) => {
                 let value = match value {
                     Some(value) => self.expr(value, env)?,
@@ -462,8 +487,15 @@ impl Interp {
                 (Value::Int(start), Value::Int(end)) => Value::Range(start, end),
                 _ => return self.fail("ranges are of Ints".into()),
             },
-            Expr::Call(callee, args) => {
+            Expr::Call(callee, args, new) => {
                 let args: Vec<&Expr> = args.iter().collect();
+                if let Some(f) = &*new.borrow() {
+                    let values = self.args(&args, env)?;
+                    return match self.globals.get(f).cloned() {
+                        Some(f) => self.call(&f, values),
+                        None => self.fail(format!("no function {f}")),
+                    };
+                }
                 match &**callee {
                     Expr::Var(name) => self.call_named(name, &args, env)?,
                     callee => {
@@ -474,6 +506,14 @@ impl Interp {
                 }
             }
             Expr::Method(receiver, name, args, chosen) => {
+                if let Callee::Static(f) = &*chosen.borrow() {
+                    let args: Vec<&Expr> = args.iter().collect();
+                    let values = self.args(&args, env)?;
+                    return match self.globals.get(f).cloned() {
+                        Some(f) => self.call(&f, values),
+                        None => self.fail(format!("no function {f}")),
+                    };
+                }
                 let receiver = self.expr(receiver, env)?;
                 let args: Vec<&Expr> = args.iter().collect();
                 let mut values = vec![receiver];
@@ -482,11 +522,12 @@ impl Interp {
                 // does not change what this code calls.
                 let chosen = chosen.borrow().clone();
                 let method = match chosen {
-                    Dispatch::Builtin => return self.call_builtin(name, values),
-                    Dispatch::Method(method) => method,
+                    Callee::Builtin => return self.call_builtin(name, values),
+                    Callee::Method(method) => method,
+                    Callee::Static(_) => unreachable!("handled above"),
                     // A trait's method: the one of the type the receiver
                     // has, now.
-                    Dispatch::Trait(name) => match self.type_key(&values[0]) {
+                    Callee::Trait(name) => match self.type_key(&values[0]) {
                         Some(key) => format!("{key}.{name}").into(),
                         None => return self.fail(format!("a function has no method {name}")),
                     },
@@ -603,10 +644,13 @@ impl Interp {
                         values[i] = Some(value);
                     }
                 }
-                let base = match base {
+                let base: Option<Vec<Value>> = match base {
                     Some(base) => match self.expr(base, env)? {
-                        Value::Record(base) => Some(base),
-                        _ => return self.fail("only a record can follow ..".into()),
+                        Value::Record(base) => Some(base.fields.iter().map(|(_, v)| v.clone()).collect()),
+                        Value::Object(base) => {
+                            Some(base.fields.borrow().iter().map(|(_, v)| v.clone()).collect())
+                        }
+                        _ => return self.fail("only a record or an object can follow ..".into()),
                     },
                     None => None,
                 };
@@ -615,22 +659,33 @@ impl Interp {
                 for (i, (field, value)) in order.iter().zip(values).enumerate() {
                     let value = match (value, &base) {
                         (Some(value), _) => value,
-                        (None, Some(base)) if base.fields.len() == order.len() => base.fields[i].1.clone(),
+                        (None, Some(base)) if base.len() == order.len() => base[i].clone(),
                         _ => return self.fail(format!("{name} has no value for {field}")),
                     };
                     out.push((field.clone(), value));
                 }
-                Value::Record(Rc::new(Record {
-                    name: name.clone(),
-                    fields: out.into(),
-                }))
+                if self.types.classes.contains(name) {
+                    Value::Object(Rc::new(Object {
+                        name: name.clone(),
+                        fields: RefCell::new(out.into()),
+                    }))
+                } else {
+                    Value::Record(Rc::new(Record {
+                        name: name.clone(),
+                        fields: out.into(),
+                    }))
+                }
             }
             Expr::Field(base, field) => match self.expr(base, env)? {
                 Value::Record(record) => match record.fields.iter().find(|(f, _)| f == field) {
                     Some((_, value)) => value.clone(),
                     None => return self.fail(format!("{} has no field {field}", record.name)),
                 },
-                _ => return self.fail(format!("only records have fields, like .{field}")),
+                Value::Object(object) => match object.get(field) {
+                    Some(value) => value,
+                    None => return self.fail(format!("{} has no field {field}", object.name)),
+                },
+                _ => return self.fail(format!("only records and objects have fields, like .{field}")),
             },
             Expr::Match(subject, arms) => {
                 let subject = self.expr(subject, env)?;
