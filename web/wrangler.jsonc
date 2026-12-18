@@ -1,0 +1,11 @@
+// The web REPL as a Cloudflare Worker that only serves static assets: the
+// Squire language runs in the browser, so there is no server code.
+// Build first (npm run build), then `npm run dev` or `npm run deploy`.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "squire-repl",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./public"
+  }
+}

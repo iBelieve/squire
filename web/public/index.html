@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Squire REPL</title>
+  <meta name="description" content="Try the Squire language in your browser: a statically typed REPL, running as WebAssembly.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Squire</h1>
+    <p>
+      The language of <a href="https://github.com/iBelieve/squire">Squire OS</a>, statically typed, with familiar syntax.
+      This is the same REPL component the OS runs, compiled to WebAssembly and running in your browser.
+    </p>
+  </header>
+  <nav aria-label="Examples">
+    <span>Try:</span>
+    <button type="button" data-example="functions">Functions</button>
+    <button type="button" data-example="lists">Lists</button>
+    <button type="button" data-example="records">Records and enums</button>
+    <button type="button" data-example="errors">Errors as values</button>
+    <button type="button" data-example="live">Live redefinition</button>
+    <span class="spacer"></span>
+    <button type="button" id="share">Copy link</button>
+    <button type="button" id="clear">Clear</button>
+  </nav>
+  <main id="terminal">
+    <div id="output" role="log" aria-live="polite"></div>
+    <form id="line">
+      <label id="prompt" for="input">sq&gt; </label>
+      <textarea id="input" rows="1" spellcheck="false" autocomplete="off" autocapitalize="off" autofocus
+        aria-describedby="keys"></textarea>
+    </form>
+    <p id="busy" hidden>Running… <button type="button" id="stop">Stop</button></p>
+  </main>
+  <footer id="keys">
+    Enter runs, Shift+Enter adds a line, ↑ and ↓ go through history, Esc drops unfinished code.
+    <code>:help</code> lists the language and its commands.
+  </footer>
+</body>
+</html>

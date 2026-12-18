@@ -34,6 +34,8 @@ sq> book.map(fn(c) { match c.email { Some(e) => e, None => "{c.name} has none" }
 ["ada@example.com", "Alan has none"] : List<Str>
 ```
 
+You can also try it in a browser: [`web/`](web) is a web REPL, the same component transpiled to JavaScript with jco and running in a Web Worker, served by a Cloudflare Worker (`cd web && npm ci && npm run build && npm run dev`).
+
 Redefining a function changes it for every caller at once, the malleable-system way; a global may change its *type* only while no other global uses it, so callers stay checked. Limits on steps, nesting and output stop a runaway program with an error rather than hanging the shell; if the component traps anyway, the kernel restarts it (`restart` in [`system/boot.graph`](system/boot.graph)) and the shell opens a new session. The interpreter is 335 KB of WebAssembly and compiles with Winch in about 3 s under QEMU. `:help`, `:defs`, `:show NAME`, `:type EXPR` and `:reset` are REPL commands; `:quit` goes back to the shell.
 
 The network ([`wit/net.wit`](wit/net.wit)): three untrusted components, and only the last one reaches anything outside.
@@ -176,6 +178,7 @@ crates/      Rust libraries shared by the kernel, components and tools (Wasmtime
 system/      Higher-level OS: init, the composition graphs, the shell and test components (today); file browser, providers (planned)
 apps/        Built-in apps (today: hello, ping, spinner, beat and fetch, squire:console components)
 lang/        The Squire language: its REPL component (parser, type checker, interpreter)
+web/         The web REPL: the language component in a browser, served by a Cloudflare Worker
 tools/       Boot image builder (mkimage), QEMU runner, dev scripts
 docs/        Design notes (planned)
 ```
