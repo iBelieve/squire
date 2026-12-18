@@ -9,6 +9,7 @@
 use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp};
 use crate::builtins;
 use crate::check::built_in_case;
+use crate::types::Width;
 use crate::value::{Closure, Held, Object, Record, Value, equal};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -250,8 +251,10 @@ impl Interp {
             Value::Nil => "Nil".into(),
             Value::Bool(_) => "Bool".into(),
             Value::Int(_) => "Int".into(),
+            Value::Sized(width, _) => width.name().into(),
             Value::Float(_) => "Float".into(),
             Value::Str(_) => "Str".into(),
+            Value::Bytes(_) => "Bytes".into(),
             Value::List(_) => "List".into(),
             Value::Range(..) => "Range".into(),
             Value::Record(record) => record.name.clone(),
@@ -387,6 +390,18 @@ impl Interp {
                 let list = self.expr(list, env)?;
                 let index = self.expr(index, env)?;
                 let mut value = self.expr(value, env)?;
+                if let Value::Bytes(bytes) = list {
+                    let i = self.index(&index, bytes.borrow().len())?;
+                    if let Some(op) = op {
+                        let old = Value::of_bits(Width::U8, bytes.borrow()[i].into());
+                        value = self.binary(*op, old, value)?;
+                    }
+                    let Value::Sized(Width::U8, byte) = value else {
+                        return self.fail("only U8s go in Bytes".into());
+                    };
+                    bytes.borrow_mut()[i] = byte as u8;
+                    return Ok(Value::Nil);
+                }
                 let Value::List(items) = list else {
                     return self.fail("only lists can be assigned into".into());
                 };
@@ -452,7 +467,10 @@ impl Interp {
         Ok(match expr {
             Expr::Nil => Value::Nil,
             Expr::Bool(b) => Value::Bool(*b),
-            Expr::Int(n) => Value::Int(*n),
+            Expr::Int(n, width) => match Value::of_int(width.get(), *n) {
+                Some(value) => value,
+                None => return self.fail(format!("{n} does not fit in {}", width.get().name())),
+            },
             Expr::Float(x) => Value::Float(*x),
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::List(items) => {
@@ -472,6 +490,14 @@ impl Interp {
                     Some(n) => Value::Int(n),
                     None => return self.fail("Int overflow".into()),
                 },
+                (UnOp::Neg, Value::Sized(width, bits)) => match Value::of_int(width, -width.value(bits)) {
+                    Some(value) => value,
+                    None => return self.fail(format!("{} overflow in -", width.name())),
+                },
+                (UnOp::Not, value @ (Value::Int(_) | Value::Sized(..))) => {
+                    let (width, bits) = value.bits().expect("an integer");
+                    Value::of_bits(width, !bits)
+                }
                 (UnOp::Neg, Value::Float(x)) => Value::Float(-x),
                 (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
                 _ => return self.fail("bad operand".into()),
@@ -546,6 +572,11 @@ impl Interp {
                         let i = self.index(&index, items.len())?;
                         items[i].clone()
                     }
+                    Value::Bytes(bytes) => {
+                        let bytes = bytes.borrow();
+                        let i = self.index(&index, bytes.len())?;
+                        Value::of_bits(Width::U8, bytes[i].into())
+                    }
                     Value::Str(s) => {
                         self.charge(s.len())?;
                         let i = self.index(&index, s.chars().count())?;
@@ -589,6 +620,11 @@ impl Interp {
                     Value::List(items) => {
                         self.charge(items.borrow().len())?;
                         Box::new(items.borrow().clone().into_iter())
+                    }
+                    Value::Bytes(bytes) => {
+                        self.charge(bytes.borrow().len())?;
+                        let bytes = bytes.borrow().clone();
+                        Box::new(bytes.into_iter().map(|b| Value::of_bits(Width::U8, b.into())))
                     }
                     Value::Range(start, end) => Box::new((start..end).map(Value::Int)),
                     Value::Str(s) => Box::new(
@@ -718,7 +754,9 @@ impl Interp {
                 scope.define(name, value.clone());
                 true
             }
-            (Pattern::Int(n), Value::Int(m)) => n == m,
+            (Pattern::Int(n), value @ (Value::Int(_) | Value::Sized(..))) => {
+                value.int().is_some_and(|(_, m)| *n == m)
+            }
             (Pattern::Str(s), Value::Str(t)) => s == t,
             (Pattern::Bool(b), Value::Bool(c)) => b == c,
             (Pattern::Case(name, inner), Value::Case(case, holds)) => {
@@ -830,30 +868,18 @@ impl Interp {
     }
 
     pub fn binary(&mut self, op: BinOp, l: Value, r: Value) -> Result<Value, Flow> {
-        use Value::{Float, Int, Str};
-        let overflow = || format!("Int overflow in {op}");
+        use Value::{Float, Str};
+        if let (Some((width, a)), Some((_, b))) = (l.int(), r.int())
+            && !matches!(op, BinOp::Eq | BinOp::Ne)
+        {
+            return self.integers(op, width, a, b).or_else(|e| self.fail(e));
+        }
         Ok(match (op, l, r) {
             (BinOp::Eq | BinOp::Ne, l, r) => {
                 let mut work = 0;
                 let eq = equal(&l, &r, &mut work);
                 self.charge(size(&l) + work)?;
                 Value::Bool(eq.or_else(|e| self.fail(e))? == (op == BinOp::Eq))
-            }
-            (BinOp::Add, Int(a), Int(b)) => {
-                Int(a.checked_add(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
-            }
-            (BinOp::Sub, Int(a), Int(b)) => {
-                Int(a.checked_sub(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
-            }
-            (BinOp::Mul, Int(a), Int(b)) => {
-                Int(a.checked_mul(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
-            }
-            (BinOp::Div | BinOp::Rem, Int(_), Int(0)) => return self.fail("division by zero".into()),
-            (BinOp::Div, Int(a), Int(b)) => {
-                Int(a.checked_div(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
-            }
-            (BinOp::Rem, Int(a), Int(b)) => {
-                Int(a.checked_rem(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
             }
             (BinOp::Add, Float(a), Float(b)) => Float(a + b),
             (BinOp::Sub, Float(a), Float(b)) => Float(a - b),
@@ -867,6 +893,14 @@ impl Interp {
                 }
                 Value::str(&format!("{a}{b}"))
             }
+            (BinOp::Add, Value::Bytes(a), Value::Bytes(b)) => {
+                let (a, b) = (a.borrow(), b.borrow());
+                self.charge(a.len() + b.len())?;
+                if a.len() + b.len() > MAX_LEN {
+                    return self.fail(format!("Bytes can hold at most {} MiB", MAX_LEN >> 20));
+                }
+                Value::bytes([&a[..], &b[..]].concat())
+            }
             (BinOp::Add, Value::List(a), Value::List(b)) => {
                 self.charge(a.borrow().len() + b.borrow().len())?;
                 let mut items = a.borrow().clone();
@@ -878,7 +912,6 @@ impl Interp {
             }
             (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
                 let ordering = match (&l, &r) {
-                    (Int(a), Int(b)) => a.partial_cmp(b),
                     (Float(a), Float(b)) => a.partial_cmp(b),
                     (Str(a), Str(b)) => {
                         self.charge(a.len().min(b.len()))?;
@@ -897,6 +930,47 @@ impl Interp {
                 })
             }
             (op, _, _) => return self.fail(format!("bad operands for {op}")),
+        })
+    }
+
+    /// `a op b`, on integers: `a` is of the type `width`, and so is `b`,
+    /// except for how far a shift goes. Overflow is an error; shifts drop
+    /// the bits shifted out.
+    fn integers(&mut self, op: BinOp, width: Width, a: i128, b: i128) -> Result<Value, String> {
+        let overflow = || format!("{} overflow in {op}", width.name());
+        let checked = |n: Option<i128>| n.and_then(|n| Value::of_int(width, n)).ok_or_else(overflow);
+        let (x, y) = (width.bits_of(a), width.bits_of(b));
+        Ok(match op {
+            BinOp::Add => checked(a.checked_add(b))?,
+            BinOp::Sub => checked(a.checked_sub(b))?,
+            BinOp::Mul => checked(a.checked_mul(b))?,
+            BinOp::Div | BinOp::Rem if b == 0 => return Err("division by zero".into()),
+            BinOp::Div => checked(a.checked_div(b))?,
+            BinOp::Rem => checked(a.checked_rem(b))?,
+            BinOp::BitAnd => Value::of_bits(width, x & y),
+            BinOp::BitOr => Value::of_bits(width, x | y),
+            BinOp::BitXor => Value::of_bits(width, x ^ y),
+            BinOp::Shl | BinOp::Shr => {
+                if !(0..width.bits() as i128).contains(&b) {
+                    return Err(format!(
+                        "cannot shift {} by {b}: it has {} bits",
+                        width.a_name(),
+                        width.bits()
+                    ));
+                }
+                let b = b as u32;
+                match op {
+                    BinOp::Shl => Value::of_bits(width, x << b),
+                    // Signed: the sign fills in from the left.
+                    _ if width.signed() => Value::of_bits(width, width.bits_of(a >> b)),
+                    _ => Value::of_bits(width, x >> b),
+                }
+            }
+            BinOp::Lt => Value::Bool(a < b),
+            BinOp::Le => Value::Bool(a <= b),
+            BinOp::Gt => Value::Bool(a > b),
+            BinOp::Ge => Value::Bool(a >= b),
+            BinOp::Eq | BinOp::Ne => Value::Bool((a == b) == (op == BinOp::Eq)),
         })
     }
 
@@ -946,6 +1020,7 @@ fn size(value: &Value) -> usize {
     match value {
         Value::Str(s) => s.len(),
         Value::List(items) => items.borrow().len(),
+        Value::Bytes(bytes) => bytes.borrow().len(),
         _ => 1,
     }
 }

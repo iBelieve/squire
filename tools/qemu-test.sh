@@ -38,7 +38,8 @@
 # driver, one fetches from a host the shell was not granted, and a session
 # with the Squire language's REPL component (a function over several
 # lines, a type error, endless recursion stopped, a record and a match,
-# a trait, a class whose object changes),
+# a binary packet decoded into a record, a trait, a class whose object
+# changes),
 # then Ctrl-\, which
 # makes the serial driver trap. It traps in
 # Winch's code (it started before its optimized code was ready), which
@@ -275,6 +276,16 @@ typist() {
     wait_for_line "ps : List<P>" || return 0
     printf 'ps.map(fn(p) { match p.mail { Some(m) => m, None => "{p.name}: none" } })\r'
     wait_for_line '["a@x", "Al: none"] : List<Str>' || return 0
+    # Sized integers and Bytes: a UDP header decoded into a record, and
+    # a U8 that overflows.
+    printf 'record Udp { src: U16, dst: U16, len: U16 }\r'
+    wait_for_line "record Udp" || return 0
+    printf 'fn udp(b: Bytes) -> Udp { Udp { src: b.u16_be(0), dst: b.u16_be(2), len: b.u16_be(4) } }\r'
+    wait_for_line "udp : fn(Bytes) -> Udp" || return 0
+    printf 'udp(bytes([0x30, 0x39, 0x00, 0x35, 0x00, 0x08]))\r'
+    wait_for_line "Udp { src: 12345, dst: 53, len: 8 } : Udp" || return 0
+    printf 'u8(255) + 1\r'
+    wait_for_line "error: U8 overflow in +" || return 0
     # A trait, an impl of it, and generic code bounded by it.
     printf 'trait Hi { fn hi(self) -> Str }\r'
     wait_for_line "trait Hi" || return 0
@@ -567,6 +578,10 @@ expected=(
     "record P"
     "ps : List<P>"
     '["a@x", "Al: none"] : List<Str>'
+    "record Udp"
+    "udp : fn(Bytes) -> Udp"
+    "Udp { src: 12345, dst: 53, len: 8 } : Udp"
+    "error: U8 overflow in +"
     "trait Hi"
     "impl Hi for P"
     "his : fn<T: Hi>(List<T>) -> Str"
@@ -767,4 +782,4 @@ failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$s
 $failures"
 log=$first_log
 
-echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it and stopped endless recursion; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"
+echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"
