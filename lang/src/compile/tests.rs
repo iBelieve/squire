@@ -156,6 +156,8 @@ fn overflow_and_division_fail() {
         "print(5 % 0)",
         "let m = -9223372036854775807 - 1\nprint(m / -1)",
         "let m = -9223372036854775807 - 1\nprint(-m)",
+        "let m = -9223372036854775807 - 1\nprint(-1 * m)",
+        "let m = -9223372036854775807 - 1\nprint(m * -1)",
         "let m = -9223372036854775807 - 1\nprint(abs(m))",
         "print(int(100000000000000000000.0))",
         "print(int(\"x1\"))",
@@ -471,6 +473,50 @@ fn shadow() -> Int {
 print(shadow())
 "#,
     );
+}
+
+#[test]
+fn loops_walk_a_copy() {
+    agree("let xs = [1, 2, 3]\nfor x in xs { xs[2] = 99\nprint(x) }\nprint(xs)");
+    agree("let xs = [1, 2, 3]\nfor x in xs { if x == 1 { xs.pop()\nxs.push(7) }\nprint(x) }\nprint(xs)");
+}
+
+#[test]
+fn globals_before_their_definition_fail() {
+    let (lines, error) = agree("print(1)\nprint(f())\nlet y = 5\nfn f() -> Int { y }");
+    assert_eq!(lines, ["1"]);
+    assert!(error.is_some());
+    let (_, error) = agree("print(f())\nlet ys = [1]\nfn f() -> Int { len(ys) }");
+    assert!(error.is_some());
+    agree("var n = 1\nfn bump() { n += 1 }\nbump()\nprint(n)");
+}
+
+#[test]
+fn printing_has_the_interpreters_limits() {
+    // Long text is cut at 64 KiB, quickly.
+    agree("let s = str(list(0..200000))\nprint(len(s), slice(s, len(s) - 10, len(s)))");
+    agree("let s = str(list(0..30000).map(fn(i) { \"ü\" }))\nprint(len(s), slice(s, len(s) - 5, len(s)))");
+    // Deep records and cases are cut at depth 100.
+    agree(
+        "record N { v: Int, next: Option<N> }\nvar n = N { v: 0, next: None }\nfor i in 1..150 { n = N { v: i, next: Some(n) } }\nlet s = str(n)\nprint(len(s), slice(s, len(s) - 40, len(s)))",
+    );
+}
+
+#[test]
+fn a_function_is_equal_to_itself() {
+    agree(
+        "fn square(x: Int) -> Int { x * x }\nprint([square] == [square])\nlet f = square\nprint([f] == [square], [fn(x: Int) { x }] == [square])",
+    );
+}
+
+#[test]
+fn long_programs_split_main() {
+    let program: String = (0..3000)
+        .map(|i| format!("print({i}, {i} + 1, \"x\")\n"))
+        .collect();
+    let (lines, error) = agree(&program);
+    assert_eq!(lines.len(), 3000);
+    assert_eq!(error, None);
 }
 
 #[test]

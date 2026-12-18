@@ -29,40 +29,8 @@ fn helper(
     c.helpers.insert((kind, ty.clone()), index);
     let mut f = FnGen::new(std::rc::Rc::new([]), params, Ty::Nil, false);
     make(c, &mut f)?;
-    c.m.define_func(index, f.finish());
+    c.m.define_func(index, f.finish()?);
     Ok(index)
-}
-
-/// How many lists and objects deep printing may go before it shows
-/// `short` instead, as the interpreter: past that, they likely hold
-/// themselves (an object can).
-const MAX_NEST: i32 = 16;
-
-/// Start printing a list or an object: if printing is [`MAX_NEST`] deep
-/// already, return `short`; else count one more level. The global that
-/// counts them, for [`leave`].
-fn enter(c: &mut Compiler, f: &mut FnGen, short: &str) -> u32 {
-    let nest = c.nest_global();
-    f.emit(I::GlobalGet(nest));
-    f.emit(I::I32Const(MAX_NEST));
-    f.emit(I::I32GtS);
-    f.open(I::If(BlockType::Empty));
-    f.text(c, short);
-    f.emit(I::Return);
-    f.close();
-    f.emit(I::GlobalGet(nest));
-    f.emit(I::I32Const(1));
-    f.emit(I::I32Add);
-    f.emit(I::GlobalSet(nest));
-    nest
-}
-
-/// Count one level less, after [`enter`].
-fn leave(f: &mut FnGen, nest: u32) {
-    f.emit(I::GlobalGet(nest));
-    f.emit(I::I32Const(1));
-    f.emit(I::I32Sub);
-    f.emit(I::GlobalSet(nest));
 }
 
 fn list_parts(c: &mut Compiler, list_ty: &Ty) -> (u32, u32, ValType) {
@@ -495,52 +463,345 @@ pub fn show(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     }
 }
 
-/// How a value of `ty` shows as source text: strings quoted.
+/// The most text a value shows as, as in the interpreter
+/// (`value::MAX_TEXT`): past it, the text is cut and ends in `...`.
+const MAX_TEXT: i32 = 64 * 1024;
+
+/// How many records, cases and lists deep a value shows before `...`
+/// (`value::MAX_RECORD_DEPTH`).
+const MAX_DEPTH: i32 = 100;
+
+/// How many lists and objects deep a value shows before `...`: past
+/// that, they likely hold themselves (an object can).
+const MAX_NEST: i32 = 16;
+
+/// How a value of `ty` shows as source text (strings quoted): a function
+/// from the value to its text. The text is written into one growing
+/// buffer, as the interpreter writes into one `String`, and cut the same
+/// way.
 pub fn repr(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     match ty {
         Ty::Str => return Ok(rt::func::debug_str),
         Ty::Int => return Ok(rt::func::int_to_str),
         Ty::Float => return Ok(rt::func::float_to_str),
-        Ty::Fn(..) => return Err("printing a function is not compiled yet".into()),
         _ => {}
     }
+    let write = write(c, ty)?;
     let val = c.val(ty);
+    let reset = out_reset(c);
+    let take = out_take(c);
+    helper(
+        c,
+        "repr",
+        ty,
+        vec![val],
+        Some(reference(rt::ty::bytes)),
+        |_, f| {
+            f.emit(I::Call(reset));
+            f.emit(I::LocalGet(0));
+            f.emit(I::Call(write));
+            f.emit(I::Call(take));
+            Ok(())
+        },
+    )
+}
+
+/// The output buffer's globals: the bytes, how many are used, how many
+/// lists and objects deep the value being written is, and how many
+/// records, cases and lists.
+fn out_globals(c: &mut Compiler) -> [u32; 4] {
     let bytes = reference(rt::ty::bytes);
-    helper(c, "repr", ty, vec![val], Some(bytes), |c, f| {
+    let vals = [bytes, ValType::I32, ValType::I32, ValType::I32];
+    c.out_globals(vals)
+}
+
+/// Start writing a value's text.
+fn out_reset(c: &mut Compiler) -> u32 {
+    let [_, used, nest, depth] = out_globals(c);
+    helper(c, "out_reset", &Ty::Nil, vec![], None, |_, f| {
+        for g in [used, nest, depth] {
+            f.emit(I::I32Const(0));
+            f.emit(I::GlobalSet(g));
+        }
+        Ok(())
+    })
+    .expect("a small helper compiles")
+}
+
+/// Whether the text is past [`MAX_TEXT`]: nothing more shows.
+fn out_full(f: &mut FnGen, used: u32) {
+    f.emit(I::GlobalGet(used));
+    f.emit(I::I32Const(MAX_TEXT));
+    f.emit(I::I32GtS);
+}
+
+/// Add a string to the text, unless it is full.
+fn out(c: &mut Compiler) -> u32 {
+    let [buf, used, _, _] = out_globals(c);
+    let bytes = reference(rt::ty::bytes);
+    helper(c, "out", &Ty::Nil, vec![bytes], None, |_, f| {
+        let n = f.local(ValType::I32);
+        let cap = f.local(ValType::I32);
+        let grown = f.local(bytes);
+        out_full(f, used);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::Return);
+        f.close();
+        f.emit(I::LocalGet(0));
+        f.emit(I::ArrayLen);
+        f.emit(I::LocalSet(n));
+        // Room for it: twice the room, or more if it needs more.
+        let need = f.local(ValType::I32);
+        f.emit(I::GlobalGet(used));
+        f.emit(I::LocalGet(n));
+        f.emit(I::I32Add);
+        f.emit(I::LocalSet(need));
+        f.emit(I::GlobalGet(buf));
+        f.emit(I::RefIsNull);
+        f.open(I::If(BlockType::Result(ValType::I32)));
+        f.emit(I::I32Const(0));
+        f.emit(I::Else);
+        f.emit(I::GlobalGet(buf));
+        f.emit(I::ArrayLen);
+        f.close();
+        f.emit(I::LocalTee(cap));
+        f.emit(I::LocalGet(need));
+        f.emit(I::I32LtU);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::LocalGet(cap));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Shl);
+        f.emit(I::LocalGet(need));
+        f.emit(I::I32Const(256));
+        f.emit(I::I32Add);
+        f.emit(I::LocalGet(cap));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Shl);
+        f.emit(I::LocalGet(need));
+        f.emit(I::I32Const(256));
+        f.emit(I::I32Add);
+        f.emit(I::I32GtU);
+        f.emit(I::Select);
+        f.emit(I::ArrayNewDefault(rt::ty::bytes));
+        f.emit(I::LocalSet(grown));
+        f.emit(I::GlobalGet(buf));
+        f.emit(I::RefIsNull);
+        f.emit(I::I32Eqz);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::LocalGet(grown));
+        f.emit(I::I32Const(0));
+        f.emit(I::GlobalGet(buf));
+        f.emit(I::I32Const(0));
+        f.emit(I::GlobalGet(used));
+        f.emit(I::ArrayCopy {
+            array_type_index_dst: rt::ty::bytes,
+            array_type_index_src: rt::ty::bytes,
+        });
+        f.close();
+        f.emit(I::LocalGet(grown));
+        f.emit(I::GlobalSet(buf));
+        f.close();
+        f.emit(I::GlobalGet(buf));
+        f.emit(I::GlobalGet(used));
+        f.emit(I::LocalGet(0));
+        f.emit(I::I32Const(0));
+        f.emit(I::LocalGet(n));
+        f.emit(I::ArrayCopy {
+            array_type_index_dst: rt::ty::bytes,
+            array_type_index_src: rt::ty::bytes,
+        });
+        f.emit(I::GlobalGet(used));
+        f.emit(I::LocalGet(n));
+        f.emit(I::I32Add);
+        f.emit(I::GlobalSet(used));
+        Ok(())
+    })
+    .expect("a small helper compiles")
+}
+
+/// The text written, as a string: cut at [`MAX_TEXT`] bytes (on a
+/// character's start) with `...` added, if it is longer.
+fn out_take(c: &mut Compiler) -> u32 {
+    let [buf, used, _, _] = out_globals(c);
+    let bytes = reference(rt::ty::bytes);
+    helper(c, "out_take", &Ty::Nil, vec![], Some(bytes), |_, f| {
+        let end = f.local(ValType::I32);
+        let text = f.local(bytes);
+        f.emit(I::GlobalGet(used));
+        f.emit(I::LocalSet(end));
+        out_full(f, used);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::I32Const(MAX_TEXT));
+        f.emit(I::LocalSet(end));
+        // Back to a character's first byte.
+        let done = f.open(I::Block(BlockType::Empty));
+        let top = f.open(I::Loop(BlockType::Empty));
+        f.emit(I::GlobalGet(buf));
+        f.emit(I::LocalGet(end));
+        f.emit(I::ArrayGetU(rt::ty::bytes));
+        f.emit(I::I32Const(0xC0));
+        f.emit(I::I32And);
+        f.emit(I::I32Const(0x80));
+        f.emit(I::I32Ne);
+        f.br_if(done);
+        f.emit(I::LocalGet(end));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Sub);
+        f.emit(I::LocalSet(end));
+        f.br(top);
+        f.close();
+        f.close();
+        f.close();
+        f.emit(I::LocalGet(end));
+        out_full(f, used);
+        f.emit(I::I32Const(3));
+        f.emit(I::I32Mul);
+        f.emit(I::I32Add);
+        f.emit(I::ArrayNewDefault(rt::ty::bytes));
+        f.emit(I::LocalSet(text));
+        f.emit(I::GlobalGet(used));
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::LocalGet(text));
+        f.emit(I::I32Const(0));
+        f.emit(I::GlobalGet(buf));
+        f.emit(I::I32Const(0));
+        f.emit(I::LocalGet(end));
+        f.emit(I::ArrayCopy {
+            array_type_index_dst: rt::ty::bytes,
+            array_type_index_src: rt::ty::bytes,
+        });
+        f.close();
+        out_full(f, used);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::LocalGet(text));
+        f.emit(I::LocalGet(end));
+        f.emit(I::I32Const(b'.' as i32));
+        f.emit(I::I32Const(3));
+        f.emit(I::ArrayFill(rt::ty::bytes));
+        f.close();
+        f.emit(I::LocalGet(text));
+        Ok(())
+    })
+    .expect("a small helper compiles")
+}
+
+/// Write `text` to the output.
+fn put(c: &mut Compiler, f: &mut FnGen, text: &str) {
+    let out = out(c);
+    f.text(c, text);
+    f.emit(I::Call(out));
+}
+
+/// Start writing a list, record, object or case: if it is too deep
+/// (`nest` counts lists and objects, past [`MAX_NEST`]; every one counts
+/// towards [`MAX_DEPTH`]), write `short` and return. Else count it.
+fn enter(c: &mut Compiler, f: &mut FnGen, short: &str, nests: bool, checks_nest: bool, checks_depth: bool) {
+    let [_, _, nest, depth] = out_globals(c);
+    let mut checks = 0;
+    if checks_nest {
+        f.emit(I::GlobalGet(nest));
+        f.emit(I::I32Const(MAX_NEST));
+        f.emit(I::I32GtS);
+        checks += 1;
+    }
+    if checks_depth {
+        f.emit(I::GlobalGet(depth));
+        f.emit(I::I32Const(MAX_DEPTH));
+        f.emit(I::I32GtS);
+        checks += 1;
+    }
+    if checks == 2 {
+        f.emit(I::I32Or);
+    }
+    if checks > 0 {
+        f.open(I::If(BlockType::Empty));
+        put(c, f, short);
+        f.emit(I::Return);
+        f.close();
+    }
+    let mut counted = vec![depth];
+    if nests {
+        counted.push(nest);
+    }
+    for g in counted {
+        f.emit(I::GlobalGet(g));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Add);
+        f.emit(I::GlobalSet(g));
+    }
+}
+
+/// Done writing what [`enter`] started.
+fn leave(c: &mut Compiler, f: &mut FnGen, nests: bool) {
+    let [_, _, nest, depth] = out_globals(c);
+    let mut counted = vec![depth];
+    if nests {
+        counted.push(nest);
+    }
+    for g in counted {
+        f.emit(I::GlobalGet(g));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Sub);
+        f.emit(I::GlobalSet(g));
+    }
+}
+
+/// If the text is full, return: the rest would not show.
+fn stop_if_full(c: &mut Compiler, f: &mut FnGen) {
+    let [_, used, _, _] = out_globals(c);
+    out_full(f, used);
+    f.open(I::If(BlockType::Empty));
+    f.emit(I::Return);
+    f.close();
+}
+
+/// Write how a value of `ty` shows as source text to the output: a
+/// function taking the value.
+fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
+    if let Ty::Fn(..) = ty {
+        return Err("printing a function is not compiled yet".into());
+    }
+    let val = c.val(ty);
+    let out = out(c);
+    helper(c, "write", ty, vec![val], None, |c, f| {
         match ty {
-            Ty::Nil | Ty::Var(_) | Ty::Param(_) => f.text(c, "nil"),
+            Ty::Str | Ty::Int | Ty::Float => {
+                let text = repr(c, ty)?;
+                f.emit(I::LocalGet(0));
+                f.emit(I::Call(text));
+                f.emit(I::Call(out));
+            }
+            Ty::Nil | Ty::Var(_) | Ty::Param(_) => put(c, f, "nil"),
             Ty::Bool => {
+                let bytes = reference(rt::ty::bytes);
                 f.emit(I::LocalGet(0));
                 f.open(I::If(BlockType::Result(bytes)));
                 f.text(c, "true");
                 f.emit(I::Else);
                 f.text(c, "false");
                 f.close();
+                f.emit(I::Call(out));
             }
             Ty::Range => {
                 for field in 0..2 {
+                    if field == 1 {
+                        put(c, f, "..");
+                    }
                     f.emit(I::LocalGet(0));
                     f.emit(I::StructGet {
                         struct_type_index: rt::ty::range,
                         field_index: field,
                     });
                     f.emit(I::Call(rt::func::int_to_str));
-                    if field == 0 {
-                        f.text(c, "..");
-                        f.emit(I::Call(rt::func::concat));
-                    } else {
-                        f.emit(I::Call(rt::func::concat));
-                    }
+                    f.emit(I::Call(out));
                 }
             }
             Ty::List(item) => {
                 let (list, array, _) = list_parts(c, ty);
-                let item_repr = repr(c, item)?;
+                let write_item = write(c, item)?;
                 let i = f.local(ValType::I32);
-                let acc = f.local(bytes);
-                let nest = enter(c, f, "[...]");
-                f.text(c, "[");
-                f.emit(I::LocalSet(acc));
+                enter(c, f, "[...]", true, true, false);
+                put(c, f, "[");
                 let done = f.open(I::Block(BlockType::Empty));
                 let top = f.open(I::Loop(BlockType::Empty));
                 f.emit(I::LocalGet(i));
@@ -549,18 +810,13 @@ pub fn repr(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.br_if(done);
                 f.emit(I::LocalGet(i));
                 f.open(I::If(BlockType::Empty));
-                f.emit(I::LocalGet(acc));
-                f.text(c, ", ");
-                f.emit(I::Call(rt::func::concat));
-                f.emit(I::LocalSet(acc));
+                put(c, f, ", ");
                 f.close();
-                f.emit(I::LocalGet(acc));
                 items(f, list, 0);
                 f.emit(I::LocalGet(i));
                 f.emit(I::ArrayGet(array));
-                f.emit(I::Call(item_repr));
-                f.emit(I::Call(rt::func::concat));
-                f.emit(I::LocalSet(acc));
+                f.emit(I::Call(write_item));
+                stop_if_full(c, f);
                 f.emit(I::LocalGet(i));
                 f.emit(I::I32Const(1));
                 f.emit(I::I32Add);
@@ -568,44 +824,34 @@ pub fn repr(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.br(top);
                 f.close();
                 f.close();
-                f.emit(I::LocalGet(acc));
-                f.text(c, "]");
-                f.emit(I::Call(rt::func::concat));
-                leave(f, nest);
+                put(c, f, "]");
+                leave(c, f, true);
             }
             Ty::Named(name, _) => match c.lower(ty) {
                 Lowered::Record { ty: st, fields } => {
                     let class = c.checker.type_info(name).is_some_and(|info| info.class);
-                    let nest = match class {
-                        true => Some(enter(c, f, &format!("{name} {{ ... }}"))),
-                        false => None,
-                    };
-                    f.text(c, &format!("{name} {{ "));
+                    enter(c, f, &format!("{name} {{ ... }}"), class, class, true);
+                    put(c, f, &format!("{name} {{ "));
                     for (i, (field, fty)) in fields.iter().enumerate() {
-                        let text = if i > 0 {
-                            format!(", {field}: ")
-                        } else {
-                            format!("{field}: ")
+                        let text = match i {
+                            0 => format!("{field}: "),
+                            _ => format!(", {field}: "),
                         };
-                        f.text(c, &text);
-                        f.emit(I::Call(rt::func::concat));
-                        let field_repr = repr(c, fty)?;
+                        put(c, f, &text);
+                        let write_field = write(c, fty)?;
                         f.emit(I::LocalGet(0));
                         f.emit(I::StructGet {
                             struct_type_index: st,
                             field_index: i as u32,
                         });
-                        f.emit(I::Call(field_repr));
-                        f.emit(I::Call(rt::func::concat));
+                        f.emit(I::Call(write_field));
+                        stop_if_full(c, f);
                     }
-                    f.text(c, " }");
-                    f.emit(I::Call(rt::func::concat));
-                    if let Some(nest) = nest {
-                        leave(f, nest);
-                    }
+                    put(c, f, " }");
+                    leave(c, f, class);
                 }
                 Lowered::Enum { base, cases } => {
-                    let done = f.open(I::Block(BlockType::Result(bytes)));
+                    let done = f.open(I::Block(BlockType::Empty));
                     for (k, (case, holds)) in cases.iter().enumerate() {
                         f.emit(I::LocalGet(0));
                         f.emit(I::StructGet {
@@ -616,20 +862,20 @@ pub fn repr(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                         f.emit(I::I32Eq);
                         f.open(I::If(BlockType::Empty));
                         match holds {
-                            None => f.text(c, case),
+                            None => put(c, f, case),
                             Some((st, held)) => {
-                                let held_repr = repr(c, held)?;
-                                f.text(c, &format!("{case}("));
+                                let write_held = write(c, held)?;
+                                enter(c, f, &format!("{case}(...)"), false, false, true);
+                                put(c, f, &format!("{case}("));
                                 f.emit(I::LocalGet(0));
                                 f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
                                 f.emit(I::StructGet {
                                     struct_type_index: *st,
                                     field_index: 1,
                                 });
-                                f.emit(I::Call(held_repr));
-                                f.emit(I::Call(rt::func::concat));
-                                f.text(c, ")");
-                                f.emit(I::Call(rt::func::concat));
+                                f.emit(I::Call(write_held));
+                                put(c, f, ")");
+                                leave(c, f, false);
                             }
                         }
                         f.br(done);

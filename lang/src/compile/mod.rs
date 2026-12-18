@@ -123,6 +123,9 @@ pub enum Lowered {
 /// value's type.
 pub type Case = (Rc<str>, Option<(u32, Ty)>);
 
+/// How many locals one part of `main` gets before the next part starts.
+const MAIN_PART_LOCALS: usize = 1000;
+
 /// What a generated function is: a copy of a top-level function for some
 /// type arguments.
 struct Job {
@@ -145,6 +148,10 @@ pub struct Compiler<'a> {
     defaults: HashMap<Rc<str>, (Ty, usize)>,
     /// Top-level `let`s and `var`s: their global and type.
     pub globals: HashMap<Rc<str>, (u32, Ty)>,
+    /// For each of [`Self::globals`], an i32 global that is 1 once it has
+    /// a value: a function can read a global before its `let` runs, which
+    /// fails, as in the interpreter.
+    pub global_set: HashMap<Rc<str>, u32>,
     /// Binding sites whose variable lives in a box.
     pub boxed: HashSet<usize>,
     types: HashMap<Ty, Lowered>,
@@ -154,11 +161,13 @@ pub struct Compiler<'a> {
     env_fields: HashMap<u32, Vec<ValType>>,
     instances: HashMap<(Rc<str>, Vec<Ty>), u32>,
     trampolines: HashMap<(Rc<str>, Vec<Ty>), u32>,
+    /// Each top-level function's value, made once, so that it equals
+    /// itself (as in the interpreter): a global holding its closure.
+    fn_values: HashMap<(Rc<str>, Vec<Ty>), u32>,
     pub helpers: HashMap<(&'static str, Ty), u32>,
     jobs: Vec<Job>,
-    /// How many lists and objects deep printing is, once something prints
-    /// one.
-    nest: Option<u32>,
+    /// The globals printing writes text with (`helpers::repr`).
+    out: Option<[u32; 4]>,
 }
 
 impl<'a> Compiler<'a> {
@@ -208,6 +217,7 @@ impl<'a> Compiler<'a> {
             fns,
             defaults,
             globals: HashMap::new(),
+            global_set: HashMap::new(),
             boxed,
             types: HashMap::new(),
             boxes: HashMap::new(),
@@ -215,9 +225,10 @@ impl<'a> Compiler<'a> {
             env_fields: HashMap::new(),
             instances: HashMap::new(),
             trampolines: HashMap::new(),
+            fn_values: HashMap::new(),
             helpers: HashMap::new(),
             jobs: Vec::new(),
-            nest: None,
+            out: None,
         }
     }
 
@@ -238,14 +249,43 @@ impl<'a> Compiler<'a> {
                     zero(val),
                 );
                 self.globals.insert(name.clone(), (index, ty));
+                let set = self.m.add_global(
+                    GlobalType {
+                        val_type: ValType::I32,
+                        mutable: true,
+                        shared: false,
+                    },
+                    zero(ValType::I32),
+                );
+                self.global_set.insert(name.clone(), set);
             }
         }
+        // The top-level statements share nothing but globals, so a long
+        // program's go in several functions, which `main` calls in turn:
+        // each statement's temporaries are locals, and a function can
+        // have only so many.
         let main_ty = self.m.func_type(vec![], vec![]);
+        let mut parts = Vec::new();
+        let mut stmts = &program.stmts[..];
+        while !stmts.is_empty() {
+            let part = self.m.add_func(main_ty);
+            let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
+            let mut n = 0;
+            while n < stmts.len() && f.locals() < MAIN_PART_LOCALS {
+                f.top_level(self, &stmts[n..n + 1])?;
+                n += 1;
+            }
+            stmts = &stmts[n..];
+            self.m.define_func(part, f.finish()?);
+            parts.push(part);
+        }
         let main = self.m.add_func(main_ty);
-        let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
-        f.top_level(self, program)?;
-        let body = f.finish();
-        self.m.define_func(main, body);
+        let mut f = Function::new([]);
+        for part in parts {
+            f.instruction(&wasm_encoder::Instruction::Call(part));
+        }
+        f.instruction(&wasm_encoder::Instruction::End);
+        self.m.define_func(main, f);
         self.run_export(main);
         while let Some(job) = self.jobs.pop() {
             self.generate(job)?;
@@ -340,26 +380,53 @@ impl<'a> Compiler<'a> {
             false,
         );
         f.function_body(self, &def, &params, None)?;
-        let body = f.finish();
+        let body = f.finish()?;
         self.m.define_func(job.index, body);
         Ok(())
     }
 
-    /// The global counting how many lists and objects deep printing is.
-    pub fn nest_global(&mut self) -> u32 {
-        if let Some(nest) = self.nest {
-            return nest;
+    /// Globals of these types for printing (see `helpers::repr`), made
+    /// the first time they are asked for.
+    pub fn out_globals(&mut self, vals: [ValType; 4]) -> [u32; 4] {
+        if let Some(globals) = self.out {
+            return globals;
         }
-        let nest = self.m.add_global(
+        let globals = vals.map(|val| {
+            self.m.add_global(
+                GlobalType {
+                    val_type: val,
+                    mutable: true,
+                    shared: false,
+                },
+                zero(val),
+            )
+        });
+        self.out = Some(globals);
+        globals
+    }
+
+    /// The global holding the top-level function `name` (with type
+    /// arguments `args`) as a value of type `ty`.
+    pub fn fn_value(&mut self, name: &Rc<str>, args: Vec<Ty>, ty: &Ty) -> Result<u32, String> {
+        let key = (name.clone(), args);
+        if let Some(&global) = self.fn_values.get(&key) {
+            return Ok(global);
+        }
+        let func = self.trampoline(name, key.1.clone(), ty)?;
+        let (closure, _) = self.fn_types(ty);
+        let global = self.m.add_global(
             GlobalType {
-                val_type: ValType::I32,
-                mutable: true,
+                val_type: reference(closure),
+                mutable: false,
                 shared: false,
             },
-            zero(ValType::I32),
+            ConstExpr::extended([
+                wasm_encoder::Instruction::RefFunc(func),
+                wasm_encoder::Instruction::StructNew(closure),
+            ]),
         );
-        self.nest = Some(nest);
-        nest
+        self.fn_values.insert(key, global);
+        Ok(global)
     }
 
     /// A closure of the top-level function `name` (with type arguments

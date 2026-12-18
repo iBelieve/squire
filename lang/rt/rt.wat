@@ -227,13 +227,14 @@
   (func $mul (param $a i64) (param $b i64) (result i64)
     (local $product i64)
     (local.set $product (i64.mul (local.get $a) (local.get $b)))
+    ;; -1 * MIN overflows, and dividing by -1 below would trap on it.
+    (if (i32.and
+          (i64.eq (local.get $a) (i64.const -1))
+          (i64.eq (local.get $b) (i64.const 0x8000000000000000)))
+      (then (call $fail_overflow (i32.const 2))))
     (if (i64.ne (local.get $a) (i64.const 0))
       (then
-        (if (i32.or
-              (i32.and
-                (i64.eq (local.get $a) (i64.const -1))
-                (i64.eq (local.get $b) (i64.const 0x8000000000000000)))
-              (i64.ne (i64.div_s (local.get $product) (local.get $a)) (local.get $b)))
+        (if (i64.ne (i64.div_s (local.get $product) (local.get $a)) (local.get $b))
           (then (call $fail_overflow (i32.const 2))))))
     (local.get $product))
 

@@ -38,6 +38,10 @@ pub(super) enum Binding {
     },
 }
 
+/// The most locals a function may have: what engines accept
+/// (wasmparser's limit, which Wasmtime uses).
+const MAX_LOCALS: usize = 50_000;
+
 pub struct FnGen {
     /// What each type parameter stands for in this copy of the function.
     subst: Rc<[Ty]>,
@@ -72,13 +76,26 @@ impl FnGen {
         }
     }
 
-    pub fn finish(mut self) -> Function {
+    /// The function's code, or an error if it needs more locals than
+    /// WebAssembly engines accept.
+    pub fn finish(mut self) -> Result<Function, String> {
+        if self.locals.len() > MAX_LOCALS {
+            return Err(format!(
+                "a function needs {} WebAssembly locals, more than the {MAX_LOCALS} engines accept: split it into smaller functions",
+                self.locals.len()
+            ));
+        }
         let mut f = Function::new_with_locals_types(self.locals.drain(..));
         for i in &self.code {
             f.instruction(i);
         }
         f.instruction(&I::End);
-        f
+        Ok(f)
+    }
+
+    /// How many locals the function has.
+    pub fn locals(&self) -> usize {
+        self.locals.len()
     }
 
     pub(super) fn emit(&mut self, i: I<'static>) {
@@ -227,15 +244,14 @@ impl FnGen {
 
     // Functions.
 
-    /// The top-level statements, as `main`'s body.
-    pub fn top_level(&mut self, c: &mut Compiler, program: &Block) -> Gen {
-        for stmt in &program.stmts {
+    /// Top-level statements, as the body of `main` (or of one part of it).
+    pub fn top_level(&mut self, c: &mut Compiler, stmts: &[crate::ast::Stmt]) -> Gen {
+        for stmt in stmts {
             match &stmt.kind {
                 StmtKind::Fn(_) | StmtKind::Type(_) => {}
                 StmtKind::Let(name, _, value, _) => {
                     self.expr(c, value)?;
-                    let (global, _) = c.globals[name].clone();
-                    self.emit(I::GlobalSet(global));
+                    self.set_global(c, name);
                 }
                 kind => {
                     self.stmt(c, kind, stmt)?;
@@ -343,7 +359,7 @@ impl FnGen {
             ));
         }
         inner.function_body(c, def, params, Some(bindings))?;
-        let body = inner.finish();
+        let body = inner.finish()?;
         c.m.define_func(func, body);
 
         // The closure itself.
@@ -527,7 +543,10 @@ impl FnGen {
                 let tmp = self.local(val);
                 self.emit(I::LocalSet(tmp));
                 if let Some(op) = op {
-                    self.var(c, name, &ty)?;
+                    match self.lookup(name) {
+                        Some(binding) => self.get(&binding),
+                        None => self.get_global(c, name, &format!("{name} has no value yet")),
+                    }
                     self.emit(I::LocalGet(tmp));
                     self.binary_op(c, *op, &ty)?;
                     self.emit(I::LocalSet(tmp));
@@ -535,9 +554,8 @@ impl FnGen {
                 match self.lookup(name) {
                     Some(binding) => self.set(&binding, tmp),
                     None => {
-                        let (global, _) = c.globals[name].clone();
                         self.emit(I::LocalGet(tmp));
-                        self.emit(I::GlobalSet(global));
+                        self.set_global(c, name);
                     }
                 }
                 self.emit(I::I32Const(0));
@@ -867,16 +885,18 @@ impl FnGen {
             self.get(&binding);
             return Ok(());
         }
-        if let Some((global, _)) = c.globals.get(name) {
-            self.emit(I::GlobalGet(*global));
+        if c.globals.contains_key(name) {
+            self.get_global(
+                c,
+                name,
+                &format!("{name} has no value yet (its definition has not run)"),
+            );
             return Ok(());
         }
         if c.fns.contains_key(name) {
             let args = c.type_args(name, ty);
-            let func = c.trampoline(name, args, ty)?;
-            let (closure, _) = c.fn_types(ty);
-            self.emit(I::RefFunc(func));
-            self.emit(I::StructNew(closure));
+            let global = c.fn_value(name, args, ty)?;
+            self.emit(I::GlobalGet(global));
             return Ok(());
         }
         if c.checker.case_type(name).is_some() {
@@ -884,6 +904,27 @@ impl FnGen {
         }
         let _ = self.top;
         Err(format!("{name} is not defined"))
+    }
+
+    /// Read the top-level variable `name`, failing with `message` if it
+    /// has no value yet.
+    fn get_global(&mut self, c: &mut Compiler, name: &str, message: &str) {
+        let (global, _) = c.globals[name].clone();
+        self.emit(I::GlobalGet(c.global_set[name]));
+        self.emit(I::I32Eqz);
+        self.open(I::If(BlockType::Empty));
+        self.text(c, message);
+        self.emit(I::Call(rt::func::fail));
+        self.close();
+        self.emit(I::GlobalGet(global));
+    }
+
+    /// Set the top-level variable `name` to the value on the stack.
+    fn set_global(&mut self, c: &mut Compiler, name: &str) {
+        let (global, _) = c.globals[name].clone();
+        self.emit(I::GlobalSet(global));
+        self.emit(I::I32Const(1));
+        self.emit(I::GlobalSet(c.global_set[name]));
     }
 
     /// Make the case `name` of the enum `ty`, holding the value of `holds`.
@@ -1141,26 +1182,48 @@ impl FnGen {
             });
             self.emit(I::LocalSet(end));
         } else {
-            // The items and length as the loop starts, as the interpreter
-            // walks a copy.
+            // A copy of the items as the loop starts, as the interpreter
+            // walks a copy: what the body does to the list does not
+            // change what it walks. (A string's characters are a new
+            // list already.)
             let Lowered::List { list, array } = c.lower(&list_ty) else {
                 return Err("not a list".into());
             };
             let l = self.local(reference(list));
             let a = self.local(reference(array));
+            let n = self.local(ValType::I32);
             self.emit(I::LocalTee(l));
-            self.emit(I::StructGet {
-                struct_type_index: list,
-                field_index: 1,
-            });
-            self.emit(I::LocalSet(a));
-            self.emit(I::LocalGet(l));
             self.emit(I::StructGet {
                 struct_type_index: list,
                 field_index: 0,
             });
+            self.emit(I::LocalTee(n));
             self.emit(I::I64ExtendI32U);
             self.emit(I::LocalSet(end));
+            if ty == Ty::Str {
+                self.emit(I::LocalGet(l));
+                self.emit(I::StructGet {
+                    struct_type_index: list,
+                    field_index: 1,
+                });
+                self.emit(I::LocalSet(a));
+            } else {
+                self.emit(I::LocalGet(n));
+                self.emit(I::ArrayNewDefault(array));
+                self.emit(I::LocalTee(a));
+                self.emit(I::I32Const(0));
+                self.emit(I::LocalGet(l));
+                self.emit(I::StructGet {
+                    struct_type_index: list,
+                    field_index: 1,
+                });
+                self.emit(I::I32Const(0));
+                self.emit(I::LocalGet(n));
+                self.emit(I::ArrayCopy {
+                    array_type_index_dst: array,
+                    array_type_index_src: array,
+                });
+            }
             items = Some((a, array));
         }
         let done = self.open(I::Block(BlockType::Empty));
