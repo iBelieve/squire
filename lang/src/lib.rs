@@ -13,12 +13,18 @@
 //! to pass it. Limits on steps, nesting and output keep a runaway program
 //! from hanging the shell; if the component traps anyway, the kernel
 //! restarts it and the shell opens a new session.
+//!
+//! The same interpreter also runs a Squire file as a component of its own
+//! ([`module`]): `lang/runtime` builds it without the REPL (feature
+//! `repl` off), and `squire-mkimage` packs a file into it.
 
+pub mod abi;
 pub mod ast;
 pub mod builtins;
 pub mod check;
 pub mod interp;
 pub mod lexer;
+pub mod module;
 pub mod parser;
 pub mod session;
 pub mod types;
@@ -27,16 +33,21 @@ pub mod value;
 /// The component's stack, in bytes (set in `build.rs`).
 pub const STACK_SIZE: usize = 8 << 20;
 
+#[cfg(feature = "repl")]
 wit_bindgen::generate!({
     path: ["../wit/lang.wit"],
     world: "squire:lang/lang",
 });
 
+#[cfg(feature = "repl")]
 use exports::squire::lang::repl::{self, Guest, GuestSession};
+#[cfg(feature = "repl")]
 use std::cell::RefCell;
 
+#[cfg(feature = "repl")]
 struct Lang;
 
+#[cfg(feature = "repl")]
 impl Guest for Lang {
     type Session = SessionResource;
 
@@ -48,8 +59,10 @@ impl Guest for Lang {
 }
 
 /// A session, as a resource. Resource methods take `&self`.
+#[cfg(feature = "repl")]
 pub struct SessionResource(RefCell<session::Session>);
 
+#[cfg(feature = "repl")]
 impl GuestSession for SessionResource {
     fn eval(&self, source: String) -> Result<repl::Outcome, String> {
         Ok(match self.0.borrow_mut().eval(&source) {
@@ -59,6 +72,7 @@ impl GuestSession for SessionResource {
     }
 }
 
+#[cfg(feature = "repl")]
 export!(Lang);
 
 #[cfg(test)]

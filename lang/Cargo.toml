@@ -6,7 +6,13 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
+wit-bindgen = { workspace = true, features = ["macros", "realloc"], optional = true }
+
+[features]
+# The REPL component (`system/lang.wasm`). Off for `lang/runtime` and the
+# host tools, which only use the language.
+default = ["repl"]
+repl = ["dep:wit-bindgen"]

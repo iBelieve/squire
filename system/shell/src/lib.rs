@@ -19,7 +19,9 @@
 //! egress instance was granted, and nothing else.
 //!
 //! Its `squire` command starts the Squire language's REPL, a component the
-//! graph links to the shell (`squire:lang/repl`, see `repl.rs`).
+//! graph links to the shell (`squire:lang/repl`, see `repl.rs`). Its
+//! `todo` command uses the to-do service, a component written in Squire
+//! (`squire:todo/todos`, see `todo.rs`).
 //!
 //! It only knows a few commands for now; starting and stopping components
 //! is milestone 8.
@@ -27,6 +29,7 @@
 mod editor;
 mod fetch;
 mod repl;
+mod todo;
 
 wit_bindgen::generate!({
     path: [
@@ -38,6 +41,7 @@ wit_bindgen::generate!({
         "../../wit/clock.wit",
         "../../wit/net.wit",
         "../../wit/lang.wit",
+        "../../wit/todo.wit",
         "../../wit/shell.wit",
     ],
     world: "squire:shell/shell",
@@ -115,6 +119,7 @@ impl Guest for Shell {
                                 }
                                 Err(e) => vec![format!("cannot start the Squire language: {e}")],
                             },
+                            None if line.split_whitespace().next() == Some("todo") => todo::command(&line),
                             None => command(&line, &mut entropy::read, &mut fetch::get),
                         };
                         for out in lines {
@@ -167,6 +172,7 @@ fn command(
             "  random [N]   N random bytes from the entropy device (16; at most 256)",
             "  fetch URL    GET an https:// URL, if the shell was granted its host",
             "  squire       the Squire language's REPL (:quit to come back)",
+            "  todo [add TEXT | done N]   the to-do list, a service written in Squire",
             "Ctrl-\\ makes the serial driver trap, to see it restarted.",
         ]
         .map(String::from)

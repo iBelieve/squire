@@ -146,6 +146,9 @@ struct FnCtx {
 
 #[derive(Default)]
 pub struct Checker {
+    /// Whether code may call [`crate::module::HOST`]: only the code a
+    /// module generates for its imports (see [`crate::module`]).
+    pub allow_host: bool,
     /// What each type variable was solved as.
     subst: Vec<Option<Ty>>,
     /// Local scopes, innermost last; none at the top level.
@@ -1625,6 +1628,16 @@ impl Checker {
             }
             self.expect(args[0], &holds, &format!("the value in {name}"))?;
             return Ok(ty);
+        }
+        if !defined && self.allow_host && **name == *crate::module::HOST {
+            // `__host(import, args...)`: its type is the import's, which
+            // the generated function around it declares.
+            let index = args.first().ok_or("takes an import's index")?;
+            self.expect(index, &Ty::Int, "the import's index")?;
+            for arg in &args[1..] {
+                self.expr(arg)?;
+            }
+            return Ok(self.fresh());
         }
         if !defined && let Some(builtin) = builtins::find(name) {
             let mut tys = Vec::new();

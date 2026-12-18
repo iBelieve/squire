@@ -23,6 +23,7 @@ members = [
     "system/init",
     "system/shell",
     "lang",
+    "lang/runtime",
     "system/tests/rogue-driver",
     "tools/mkimage",
 ]

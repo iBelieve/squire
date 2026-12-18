@@ -15,7 +15,7 @@
 //!   `drivers/pl011.wasm` and `apps/hello.wasm`.
 //!
 //! ```text
-//! squire-mkimage build <compiler.wasm> <boot.img> [PATH=FILE...]
+//! squire-mkimage build [--squire <runtime.wasm> <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
 //! squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
 //! ```
 //!
@@ -25,7 +25,11 @@
 //! not compilation: it stays WebAssembly. A `.wat` file is a component in
 //! the WebAssembly text format, such as a hand-written test
 //! (`system/tests/gc.wat`), and goes in as binary WebAssembly, again
-//! packaging only. Other files go in as they are. It
+//! packaging only. A `.sq` file is a Squire module, which goes in as a
+//! component of the WIT world it names (see `squire.rs`), made from the
+//! Squire interpreter's core module (`--squire`: `lang/runtime` built for
+//! WebAssembly, and the directory of WIT files the world is in); it must
+//! type-check. Other files go in as they are. It
 //! does nothing if `boot.img` was built from the same arguments (kept in
 //! `boot.img.inputs`) and is newer than all of the files and this tool.
 //! `run` does on the host what the kernel does at boot, with the same code
@@ -58,15 +62,26 @@ use wasmtime::Engine;
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
-const USAGE: &str = "usage: squire-mkimage build <compiler.wasm> <boot.img> [PATH=FILE...]
+mod squire;
+
+const USAGE: &str = "usage: squire-mkimage build [--squire <runtime.wasm> <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
        squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]";
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     match args.split_first() {
-        Some((cmd, [compiler, out, files @ ..])) if cmd == "build" => {
+        Some((cmd, args)) if cmd == "build" => {
+            let (squire, args) = match args {
+                [flag, runtime, wit, rest @ ..] if flag == "--squire" => {
+                    (Some((runtime.clone(), wit.clone())), rest)
+                }
+                args => (None, args),
+            };
+            let [compiler, out, files @ ..] = args else {
+                bail!("{USAGE}");
+            };
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
-            build(compiler, out, &files)
+            build(compiler, out, &files, squire.as_ref())
         }
         Some((cmd, mut args)) if cmd == "run" => {
             let mut kind = Kind::Native;
@@ -116,7 +131,11 @@ fn parse_file(arg: &Path) -> Result<(String, PathBuf)> {
     Ok((path.to_string(), PathBuf::from(file)))
 }
 
-fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()> {
+/// The Squire interpreter's core module and the WIT directory, for `.sq`
+/// files.
+type Squire = (PathBuf, PathBuf);
+
+fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)], squire: Option<&Squire>) -> Result<()> {
     // The argument list, so adding or removing a file forces a rebuild.
     let manifest_path = out.with_extension("img.inputs");
     // The compiler's full path: `run` finds it here, from any directory.
@@ -125,9 +144,18 @@ fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()
     for (path, file) in inputs {
         manifest += &format!("{path}={}\n", file.display());
     }
+    if let Some((runtime, wit)) = squire {
+        manifest += &format!("squire {} {}\n", runtime.display(), wit.display());
+    }
     let same_inputs = fs::read_to_string(&manifest_path).is_ok_and(|m| m == manifest);
     let mut timestamps: Vec<PathBuf> = vec![compiler.to_path_buf()];
     timestamps.extend(inputs.iter().map(|(_, file)| file.clone()));
+    if let Some((runtime, wit)) = squire {
+        timestamps.push(runtime.clone());
+        for entry in fs::read_dir(wit).with_context(|| format!("reading {}", wit.display()))? {
+            timestamps.push(entry?.path());
+        }
+    }
     timestamps.push(std::env::current_exe()?);
     if same_inputs && is_up_to_date(out, &timestamps)? {
         eprintln!("{} is up to date", out.display());
@@ -144,6 +172,10 @@ fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()
         let data = match file.extension().and_then(|e| e.to_str()) {
             Some("wasm") => componentize(file)?,
             Some("wat") => wat::parse_file(file).map_err(|e| Error::msg(format!("{e:#}")))?,
+            Some("sq") => match squire {
+                Some((runtime, wit)) => squire::componentize(file, runtime, wit)?,
+                None => bail!("{}: a Squire file needs --squire\n{USAGE}", file.display()),
+            },
             _ => fs::read(file).with_context(|| format!("reading {}", file.display()))?,
         };
         files.push((path.clone(), data));
