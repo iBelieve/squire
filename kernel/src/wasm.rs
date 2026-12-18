@@ -253,6 +253,10 @@ impl Platform for Kernel {
         }
     }
 
+    fn unix_time(&self) -> u64 {
+        crate::rtc::unix_time()
+    }
+
     fn devices(&self) -> &'static [&'static squire_runtime::devices::Device] {
         crate::devices::all()
     }

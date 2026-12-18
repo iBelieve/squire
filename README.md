@@ -10,6 +10,14 @@ A small, exploratory operating system: a tiny Rust kernel hosting WebAssembly co
 
 ## Status
 
+The network ([`wit/net.wit`](wit/net.wit)): three untrusted components, and only the last one reaches anything outside.
+
+- **virtio-net** ([`drivers/virtio-net`](drivers/virtio-net)) drives the network card through kernel-owned virtqueues, like the entropy driver, and serves Ethernet frames (`squire:net/link`).
+- **netstack** ([`components/netstack`](components/netstack)) is TCP/IP ([smoltcp](https://github.com/smoltcp-rs/smoltcp)) on those frames, with an address from DHCP, and serves TCP connections and UDP sockets (`squire:net/sockets`). No call holds it for more than a 50 ms slice, so its callers take turns.
+- **egress** ([`components/egress`](components/egress)) is the one way out (`squire:net/egress`): a client asks for a TLS connection to a host by name, and egress checks the name against the client's **grants** before it even looks it up (a name that is not granted never leaves the machine, not even as a DNS query), looks it up, connects, and does TLS 1.3 with rustls and a pure-Rust crypto provider, checking the certificate against Mozilla's roots at the time the real-time clock says. Clients never see an address, a socket or a byte in the clear. Each client gets an egress instance of its own, configured by the graph: `run shell-egress allow example.com *.example.com`. The taint and grants milestone plugs into the same check.
+
+The shell's new `fetch https://example.com/` goes out that way. `tools/qemu-test.sh` tests it all without the internet: a second network card, a DNS and an HTTPS server on the host, and a root certificate made for the run (`system/tests/net.graph`).
+
 Tiered compiles: components run as **native code**, compiled on the device by **Winch** first and by **Cranelift** in the background. Winch, Wasmtime's single-pass compiler, compiles about 3 to 4 times faster than Cranelift, so components start soon; once an instance of a component starts and the compiler has been idle for half a second, a second compiler instance recompiles it with Cranelift and swaps the result into the compile cache, so everything that starts afterwards (a new instance, an instance restarting after a trap) runs the faster code. Running instances keep their code: Wasmtime cannot swap code under them. Winch's code raises traps by faulting (an undefined instruction where the trap is), so the kernel's exception handler hands faults in WebAssembly code to Wasmtime's trap handler. Loading Winch's code without a compiler built in takes a small Wasmtime patch, so Squire builds Wasmtime from its fork, [iBelieve/wasmtime](https://github.com/iBelieve/wasmtime) (branch `squire_patched`: a Wasmtime release plus Squire's patches, one commit each). `code=optimized` (Cranelift only) and `code=pulley` (the interpreter, as before) are there to compare:
 
 | QEMU, release kernel | `code=tiered` (Winch first) | `code=optimized` (Cranelift) | `code=pulley` |
@@ -111,7 +119,7 @@ See [kernel/README.md](kernel/README.md) for more.
 
 On the host, once per build:
 
-1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the drivers (`drivers/pl011`, `drivers/virtio-rng`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`) and the services (`components/pong`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
+1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the drivers (`drivers/pl011`, `drivers/virtio-rng`, `drivers/virtio-net`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`, `apps/fetch`) and the services (`components/pong`, `components/netstack`, `components/egress`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
 2. `tools/mkimage` turns them into components (packaging, not compilation), precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), and packs it with the other components and the composition graphs into `boot.img`, a tar archive.
 
 On the device, every boot:
@@ -136,11 +144,11 @@ Squire is a monorepo: the kernel, the system components, the shell, built-in app
 ```
 kernel/      Rust no_std kernel for aarch64 (boot, memory, interrupts, Wasmtime runtime, linker, scheduler)
 wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, devices, virtio, serial ports, entropy, the shell, init, the compiler, ping, demos)
-components/  Base components: on-device compiler and pong (today); console, storage, WASI adapter (planned)
-drivers/     Drivers, as components: the PL011 UART and virtio entropy (today)
+components/  Base components: on-device compiler, pong, the network stack and egress (today); console, storage, WASI adapter (planned)
+drivers/     Drivers, as components: the PL011 UART, virtio entropy and virtio network (today)
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers)
 system/      Higher-level OS: init, the composition graphs, the shell and test components (today); file browser, providers (planned)
-apps/        Built-in apps (today: hello, ping, spinner and beat, squire:console components)
+apps/        Built-in apps (today: hello, ping, spinner, beat and fetch, squire:console components)
 lang/        The Squire language (later)
 tools/       Boot image builder (mkimage), QEMU runner, dev scripts
 docs/        Design notes (planned)

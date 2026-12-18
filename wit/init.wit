@@ -109,6 +109,7 @@ world capabilities {
   import squire:console/console@0.1.0;
   import squire:clock/clock@0.1.0;
   import squire:clock/timer@0.1.0;
+  import squire:clock/wall-clock@0.1.0;
   import squire:hw/device@0.1.0;
   import squire:virtio/device@0.1.0;
 }
