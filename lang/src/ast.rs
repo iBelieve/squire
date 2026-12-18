@@ -18,7 +18,9 @@ pub enum Expr {
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
     Range(Box<Expr>, Box<Expr>),
-    Call(Box<Expr>, Vec<Expr>),
+    /// `f(args)`. Calling a type's name, `Counter(args)`, runs its static
+    /// function `new`: the checker notes its global name (`Counter.new`).
+    Call(Box<Expr>, Vec<Expr>, RefCell<Option<Rc<str>>>),
     /// `x.f(args)`: the method `f` of `x`'s type (`fn Type.f(self, ...)`),
     /// or else the built-in `f(x, args)`; or `Type.f(args)`, a static
     /// function (`fn Type.f(...)`, no self). The checker notes which, so

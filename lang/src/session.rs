@@ -60,6 +60,7 @@ const HELP: &[&str] = &[
     "  class Counter { name: Str, var count: Int }    an object that can change:",
     "                                  c.count += 1 changes it for every name it has",
     "  fn Counter.new(name: Str) -> Counter { ... }    a static function: Counter.new(\"a\")",
+    "                                  Counter(\"a\") calls Counter.new too",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
     "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",

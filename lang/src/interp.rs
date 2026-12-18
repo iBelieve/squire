@@ -393,8 +393,15 @@ impl Interp {
                 (Value::Int(start), Value::Int(end)) => Value::Range(start, end),
                 _ => return self.fail("ranges are of Ints".into()),
             },
-            Expr::Call(callee, args) => {
+            Expr::Call(callee, args, new) => {
                 let args: Vec<&Expr> = args.iter().collect();
+                if let Some(f) = &*new.borrow() {
+                    let values = self.args(&args, env)?;
+                    return match self.globals.get(f).cloned() {
+                        Some(f) => self.call(&f, values),
+                        None => self.fail(format!("no function {f}")),
+                    };
+                }
                 match &**callee {
                     Expr::Var(name) => self.call_named(name, &args, env)?,
                     callee => {

@@ -593,7 +593,7 @@ impl Parser<'_> {
             expr = match self.peek() {
                 Tok::LParen => {
                     self.next();
-                    Expr::Call(Box::new(expr), self.args(&Tok::RParen)?)
+                    Expr::Call(Box::new(expr), self.args(&Tok::RParen)?, Default::default())
                 }
                 Tok::LBracket => {
                     self.next();

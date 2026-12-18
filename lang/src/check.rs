@@ -1258,7 +1258,29 @@ impl Checker {
                 self.expect(end, &Ty::Int, "the end of the range")?;
                 Ty::Range
             }
-            Expr::Call(callee, args) => {
+            Expr::Call(callee, args, new) => {
+                // `Counter(args)`: `Counter.new(args)`.
+                if let Expr::Var(ty_name) = &**callee
+                    && !self.is_value_name(ty_name)
+                    && self.case_type(ty_name).is_none()
+                    && (self.types.contains_key(ty_name) || BUILT_IN_TYPES.contains(&&**ty_name))
+                {
+                    if !self.globals.contains_key(&*format!("{ty_name}.new")) {
+                        let other = match self.type_info(ty_name).map(|info| info.body) {
+                            Some(Body::Record(_)) => format!("or make one with {ty_name} {{ ... }}"),
+                            _ => "or use one of its cases".into(),
+                        };
+                        return Err(format!(
+                            "{ty_name}(...) calls {ty_name}.new, which is not defined: fn {ty_name}.new(...) defines it, {other}"
+                        ));
+                    }
+                    let chosen = RefCell::new(Callee::Builtin);
+                    let ty = self.static_call(ty_name, &"new".into(), args, &chosen)?;
+                    if let Callee::Static(f) = chosen.into_inner() {
+                        *new.borrow_mut() = Some(f);
+                    }
+                    return Ok(ty);
+                }
                 let args: Vec<&Expr> = args.iter().collect();
                 match &**callee {
                     Expr::Var(name) => self.call_named(name, &args)?,

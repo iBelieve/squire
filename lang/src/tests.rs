@@ -1008,6 +1008,11 @@ fn classes() {
         ]),
         ["Counter { name: \"clicks\", count: 11 } : Counter"]
     );
+    // Calling the type calls its new.
+    assert_eq!(
+        eval(&[counter, new, bump, "let c = Counter(\"b\")", "c.bump()", "c"]),
+        ["Counter { name: \"b\", count: 1 } : Counter"]
+    );
     // Objects are equal only to themselves.
     assert_eq!(
         eval(&[
@@ -1082,6 +1087,16 @@ fn class_errors() {
     assert_eq!(
         eval(&[counter, new, "let f = Counter"]),
         ["type error: Counter is a type: call Counter.new(...), or make one with Counter { ... }"]
+    );
+    assert_eq!(
+        eval(&[counter, "Counter(\"a\")"]),
+        [
+            "type error: Counter(...) calls Counter.new, which is not defined: fn Counter.new(...) defines it, or make one with Counter { ... }"
+        ]
+    );
+    assert_eq!(
+        eval(&[counter, new, "Counter(1)"]),
+        ["type error: argument 1 of Counter.new should be Str, not Int"]
     );
     assert_eq!(
         one("record Point { x: Int, var y: Int }"),
