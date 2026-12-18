@@ -209,7 +209,8 @@ pub const RESTART_WINDOW_NS: u64 = 60_000_000_000;
 /// Where init is in the boot image.
 pub const INIT: &str = "system/init.wasm";
 
-/// Each component instance's memory limit.
+/// The limit on each memory of a component instance: each linear memory,
+/// and its GC heap.
 pub const APP_MEMORY: usize = 64 << 20;
 
 /// The memory all component instances share, init's included (not the
@@ -598,7 +599,7 @@ mod tests {
     }
 
     /// A store's GC heap grows through its limiter as a linear memory does:
-    /// the store's own limit bounds it, it takes from the shared budget, and
+    /// the limit on each memory bounds it, it takes from the shared budget, and
     /// what it took goes back with the store.
     #[test]
     fn memory_limits_bound_the_gc_heap() {

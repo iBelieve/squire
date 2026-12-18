@@ -35,8 +35,9 @@
 //! `i31ref`, typed function references, and exceptions, which Wasmtime
 //! builds on its garbage collector. Every engine has the collector
 //! [`COLLECTOR`] (code compiled for one collector only runs with that one),
-//! and each store gets a GC heap of its own when it first needs one, which
-//! the store's memory limits cover like a linear memory. Winch compiles
+//! and each store gets a GC heap of its own when it first needs one. The
+//! kernel bounds it as it bounds a linear memory: by the limit on each
+//! memory of a store, and the budget that all instances share. Winch compiles
 //! none of these proposals, so a component that uses them skips the
 //! baseline tier: the compiler gives it Cranelift's code from the start.
 
@@ -48,8 +49,11 @@ use wasmtime::{Collector, Config};
 /// The garbage collector of every engine: Wasmtime's copying collector
 /// (its default). It collects cycles, which the deferred reference-counting
 /// collector cannot (they leak until the store goes), and allocates by
-/// bumping a pointer. The cost: it stops the instance to collect, and only
-/// half of a GC heap holds objects at a time. Part of
+/// bumping a pointer. The cost: only half of a GC heap holds objects at a
+/// time, and a collection copies every live object at once, in Wasmtime's
+/// code, which nothing preempts: on Squire's one CPU, nothing else runs
+/// until it is done (a GC heap at its 64 MiB limit holds at most 32 MiB of
+/// live objects to copy). Part of
 /// [`Tier::fingerprint`], since Wasmtime's `Debug` for [`Config`] leaves the
 /// collector out.
 pub const COLLECTOR: Collector = Collector::Copying;
@@ -192,8 +196,8 @@ fn shared() -> Config {
     // A store's GC heap, the same way: a heap allocation that moves when it
     // grows, with explicit bounds checks. (Wasmtime would copy the settings
     // above if none of these were set, but only then.) Like a linear memory,
-    // it grows through the store's resource limiter, so the store's memory
-    // limits bound it.
+    // it grows through the store's resource limiter: the limit on each
+    // memory and the shared budget apply to it too.
     config.collector(COLLECTOR);
     config.gc_heap_reservation(0);
     config.gc_heap_guard_size(0);

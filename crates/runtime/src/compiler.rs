@@ -257,17 +257,20 @@ impl Compiler {
         let mut tier = self.code.first_tier();
         let preempted_before = preemptions();
         let code = match self.compile_to(name, wasm, tier).await? {
-            Ok(code) => code,
+            Attempt::Compiled(code) => code,
             // Winch compiles less of WebAssembly than Cranelift: not the GC
             // proposal, typed function references or exceptions, among
             // others (Wasmtime's docs/stability-tiers.md). What it cannot
             // compile gets Cranelift's code from the start. Winch says so
             // when it validates the component, before compiling anything,
-            // so trying it first costs little.
-            Err(winch) if tier == Tier::Baseline => {
+            // so trying it first costs little. (An invalid component is
+            // validated twice, and fails both times: Cranelift's error is
+            // the one reported.) A trap is not Winch refusing: running out
+            // of memory, say, which Cranelift would only do sooner.
+            Attempt::Refused(winch) if tier == Tier::Baseline => {
                 tier = Tier::Optimized;
                 match self.compile_to(name, wasm, tier).await? {
-                    Ok(code) => {
+                    Attempt::Compiled(code) => {
                         log!(
                             platform,
                             "wasm: Winch cannot compile {name} ({}), so Cranelift does",
@@ -275,10 +278,10 @@ impl Compiler {
                         );
                         code
                     }
-                    Err(e) => return Ok(Err(e)),
+                    Attempt::Refused(e) | Attempt::Trapped(e) => return Ok(Err(e)),
                 }
             }
-            Err(e) => return Ok(Err(e)),
+            Attempt::Refused(e) | Attempt::Trapped(e) => return Ok(Err(e)),
         };
         log!(
             platform,
@@ -301,7 +304,7 @@ impl Compiler {
 
     /// Have the foreground compiler compile `wasm` (a component called
     /// `name`) to code of `tier`.
-    async fn compile_to(&mut self, name: &str, wasm: &[u8], tier: Tier) -> Result<Result<Vec<u8>, String>> {
+    async fn compile_to(&mut self, name: &str, wasm: &[u8], tier: Tier) -> Result<Attempt> {
         self.shared.background.lock().foreground = true;
         let result = self
             .instance
@@ -312,7 +315,12 @@ impl Compiler {
             background.foreground = false;
             background.foreground_done_ns = self.shared.platform.now_ns();
         }
-        self.result(&format!("compile {name}"), result).await
+        let trapped = result.is_err();
+        Ok(match self.result(&format!("compile {name}"), result).await? {
+            Ok(code) => Attempt::Compiled(code),
+            Err(e) if trapped => Attempt::Trapped(e),
+            Err(e) => Attempt::Refused(e),
+        })
     }
 
     /// An instance of `compiled` (called `name`, compiled from `wasm`) is
@@ -381,6 +389,14 @@ impl Compiler {
             }
         }
     }
+}
+
+/// How a compile went: the code, the compiler's error message, or its trap
+/// (as a message; the compiler instance was replaced).
+enum Attempt {
+    Compiled(Vec<u8>),
+    Refused(String),
+    Trapped(String),
 }
 
 /// The root cause in an error message from the compiler component, which
