@@ -66,7 +66,7 @@
 #   tools/qemu-test.sh [--debug]
 #
 # Environment:
-#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 120)
+#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 240)
 #   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600;
 #                        1200 with --debug)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file);
@@ -79,15 +79,17 @@ profile=release
 if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
-# The typing takes about 50 seconds after init (the shell shares the CPU
-# with the spinners and the background compiler, and every disk request
-# waits its turn behind them), and CI runners can be 2.5 times slower:
-# one reached the storage commands only after 45 seconds. Compiling
+# The typing takes 60 to 180 seconds after init (the shell shares the
+# CPU with the spinners and the background compiler, and every disk
+# request waits its turn behind them; one run reached squire build after
+# 113 seconds, and compiling fib.sq's component with Cranelift took 36
+# more), and CI runners can be 2.5 times slower: one reached the storage
+# commands only after 45 seconds. Compiling
 # nineteen components on the device takes about 30 seconds with Winch (30
 # to Pulley, several minutes with the compiler on Pulley too), and CI
 # runners can be 2.5 times slower than that; a debug kernel took 8 minutes
 # to finish init on CI.
-seconds="${SQUIRE_TEST_SECONDS:-120}"
+seconds="${SQUIRE_TEST_SECONDS:-240}"
 if [[ "$profile" == debug ]]; then
     timeout_s="${SQUIRE_TEST_TIMEOUT:-1200}"
 else
