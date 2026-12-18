@@ -16,7 +16,7 @@ pub enum Ty {
     List(Rc<Ty>),
     /// Parameters and result.
     Fn(Rc<[Ty]>, Rc<Ty>),
-    /// A record or variant, by name, with its type arguments:
+    /// A record or enum, by name, with its type arguments:
     /// `Option<Int>`, `Contact`.
     Named(Rc<str>, Rc<[Ty]>),
     /// An unknown the checker is solving for.
@@ -58,7 +58,7 @@ impl Ty {
         }
     }
 
-    /// Whether the type mentions the record or variant `name`.
+    /// Whether the type mentions the record or enum `name`.
     pub fn mentions(&self, name: &str) -> bool {
         match self {
             Ty::List(item) => item.mentions(name),

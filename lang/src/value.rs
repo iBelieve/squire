@@ -32,7 +32,7 @@ pub enum Value {
     Fn(Rc<Closure>),
     /// A record: it does not change, so it can be shared.
     Record(Rc<Record>),
-    /// A variant's case, and the value it holds: `Some(1)`, `None`.
+    /// An enum's case, and the value it holds: `Some(1)`, `None`.
     Case(Rc<str>, Option<Rc<Value>>),
 }
 

@@ -56,7 +56,7 @@ const HELP: &[&str] = &[
     "  if c { ... } else { ... }   while c { ... }   for x in xs { ... }   0..10",
     "  \"Hello, {name}!\"                 code in a string (write {{ for a brace)",
     "  record Point { x: Int, y: Int }  Point { x: 1, y: 2 }  p.x  Point { x: 3, ..p }",
-    "  variant Shape { Circle(Float), Empty }    a value that is one of its cases",
+    "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
     "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",
     "  f()?                            in a function: the value in a Some or Ok,",
@@ -161,7 +161,7 @@ impl Session {
                 lines.extend(self.checker.types().iter().map(|(name, info)| {
                     let kind = match info.body {
                         Body::Record(_) => "record",
-                        Body::Variant(_) => "variant",
+                        Body::Enum(_) => "enum",
                     };
                     format!("{kind} {name}")
                 }));
@@ -180,9 +180,9 @@ impl Session {
                     return match info.source {
                         Some(source) => source.lines().map(String::from).collect(),
                         None if arg == "Option" => {
-                            vec!["variant Option<T> { Some(T), None } (built in)".into()]
+                            vec!["enum Option<T> { Some(T), None } (built in)".into()]
                         }
-                        None => vec!["variant Result<T, E> { Ok(T), Err(E) } (built in)".into()],
+                        None => vec!["enum Result<T, E> { Ok(T), Err(E) } (built in)".into()],
                     };
                 }
                 match (self.checker.globals().get(arg), self.interp.globals.get(arg)) {

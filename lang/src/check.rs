@@ -6,9 +6,14 @@
 //! functions can be generic. The checker keeps the types of globals from
 //! one input to the next, and lets a global change its type only while no
 //! other global uses it: redefining a function in place is how Squire is
-//! changed live, and its callers stay checked. Records and variants are
+//! changed live, and its callers stay checked. Records and enums are
 //! nominal, defined at the top level, and follow the same rule: a type
 //! changes only along with the code that uses it.
+//!
+//! Records and enums are shaped like WIT's types, so they can cross a
+//! component boundary as they are: a record is a WIT record, and an enum
+//! is a WIT `enum` if no case holds a value, or a WIT `variant` if some do
+//! (each case holds at most one).
 
 use crate::ast::{
     BinOp, Block, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, TypeDef, TypeExpr, UnOp,
@@ -67,15 +72,15 @@ pub enum Shown {
     Note(String),
 }
 
-/// What a record or variant holds, in [`Ty`]s: [`Ty::Param`] for its type
+/// What a record or enum holds, in [`Ty`]s: [`Ty::Param`] for its type
 /// parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Body {
     Record(Vec<(Rc<str>, Ty)>),
-    Variant(Vec<(Rc<str>, Option<Ty>)>),
+    Enum(Vec<(Rc<str>, Option<Ty>)>),
 }
 
-/// A record or variant.
+/// A record or enum.
 #[derive(Debug, Clone)]
 pub struct TypeInfo {
     /// How many type parameters it takes (only the built-in Option and
@@ -91,12 +96,12 @@ const BUILT_IN_TYPES: &[&str] = &[
     "Nil", "Bool", "Int", "Float", "Str", "Range", "List", "Option", "Result",
 ];
 
-/// The built-in variants: `Option<T>` and `Result<T, E>`.
+/// The built-in enums: `Option<T>` and `Result<T, E>`.
 fn built_in_type(name: &str) -> Option<TypeInfo> {
     let case = |name: &str, holds: Option<u32>| (Rc::from(name), holds.map(Ty::Param));
     let body = match name {
-        "Option" => Body::Variant(vec![case("Some", Some(0)), case("None", None)]),
-        "Result" => Body::Variant(vec![case("Ok", Some(0)), case("Err", Some(1))]),
+        "Option" => Body::Enum(vec![case("Some", Some(0)), case("None", None)]),
+        "Result" => Body::Enum(vec![case("Ok", Some(0)), case("Err", Some(1))]),
         _ => return None,
     };
     Some(TypeInfo {
@@ -106,7 +111,7 @@ fn built_in_type(name: &str) -> Option<TypeInfo> {
     })
 }
 
-/// The built-in variant a built-in case belongs to.
+/// The built-in enum a built-in case belongs to.
 pub fn built_in_case(name: &str) -> Option<&'static str> {
     match name {
         "Some" | "None" => Some("Option"),
@@ -133,9 +138,9 @@ pub struct Checker {
     /// Local scopes, innermost last; none at the top level.
     scopes: Vec<HashMap<Rc<str>, Local>>,
     globals: BTreeMap<Rc<str>, Global>,
-    /// Records and variants defined so far (not the built-in ones).
+    /// Records and enums defined so far (not the built-in ones).
     types: BTreeMap<Rc<str>, TypeInfo>,
-    /// Each case of a defined variant, and its variant.
+    /// Each case of a defined enum, and its enum.
     cases: BTreeMap<Rc<str>, Rc<str>>,
     fns: Vec<FnCtx>,
     /// Loops at the top level, outside any function.
@@ -188,17 +193,17 @@ impl Checker {
         self.pinned = saved.pinned;
     }
 
-    /// The records and variants defined so far.
+    /// The records and enums defined so far.
     pub fn types(&self) -> &BTreeMap<Rc<str>, TypeInfo> {
         &self.types
     }
 
-    /// The record or variant `name`, built in or defined.
+    /// The record or enum `name`, built in or defined.
     pub fn type_info(&self, name: &str) -> Option<TypeInfo> {
         built_in_type(name).or_else(|| self.types.get(name).cloned())
     }
 
-    /// The variant the case `name` belongs to.
+    /// The enum the case `name` belongs to.
     pub fn case_type(&self, name: &str) -> Option<Rc<str>> {
         built_in_case(name)
             .map(Rc::from)
@@ -268,7 +273,7 @@ impl Checker {
                 StmtKind::Type(def) => {
                     let kind = match def.body {
                         TypeBody::Record(_) => "record",
-                        TypeBody::Variant(_) => "variant",
+                        TypeBody::Enum(_) => "enum",
                     };
                     (Shown::Note(format!("{kind} {}", def.name)), None)
                 }
@@ -585,33 +590,33 @@ impl Checker {
         if let Some(info) = self.type_info(name) {
             return Err(match info.body {
                 Body::Record(_) => format!("{name} is a type: make one with {name} {{ ... }}"),
-                Body::Variant(_) => format!("{name} is a type: make one with one of its cases"),
+                Body::Enum(_) => format!("{name} is a type: make one with one of its cases"),
             });
         }
         Err(format!("{name} is not defined"))
     }
 
     /// The case `name`: the type it makes (with fresh unknowns for its
-    /// variant's type parameters) and the type of the value it holds.
+    /// enum's type parameters) and the type of the value it holds.
     fn case(&mut self, name: &str) -> Option<(Ty, Option<Ty>)> {
-        let variant = self.case_type(name)?;
-        let info = self.type_info(&variant)?;
-        let Body::Variant(cases) = &info.body else {
+        let owner = self.case_type(name)?;
+        let info = self.type_info(&owner)?;
+        let Body::Enum(cases) = &info.body else {
             return None;
         };
         let vars: Vec<Ty> = (0..info.params).map(|_| self.fresh()).collect();
         let holds = cases.iter().find(|(c, _)| **c == *name)?.1.as_ref();
         let holds = holds.map(|ty| replace_params(ty, &vars));
-        self.use_type(&variant);
-        Some((Ty::Named(variant, vars.into()), holds))
+        self.use_type(&owner);
+        Some((Ty::Named(owner, vars.into()), holds))
     }
 
     fn define(&mut self, name: &Rc<str>, ty: Ty, kind: Kind) -> Checked<()> {
         if builtins::find(name).is_some() {
             return Err(format!("{name} is built in: pick another name"));
         }
-        if let Some(variant) = self.case_type(name) {
-            return Err(format!("{name} is a case of {variant}: pick another name"));
+        if let Some(owner) = self.case_type(name) {
+            return Err(format!("{name} is a case of {owner}: pick another name"));
         }
         match self.scopes.last_mut() {
             Some(scope) => {
@@ -690,7 +695,7 @@ impl Checker {
                     _ => {
                         let Some(info) = self.type_info(name) else {
                             return Err(format!(
-                                "unknown type {name} (the types: Nil, Bool, Int, Float, Str, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and variants)"
+                                "unknown type {name} (the types: Nil, Bool, Int, Float, Str, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
                             ));
                         };
                         arity(info.params)?;
@@ -751,7 +756,7 @@ impl Checker {
         Ok(())
     }
 
-    /// Define the block's records and variants, before anything else, so
+    /// Define the block's records and enums, before anything else, so
     /// they can refer to each other (and themselves) in any order.
     fn define_types(&mut self, block: &Block) -> Checked<()> {
         let defs: Vec<(&Stmt, &Rc<TypeDef>)> = block
@@ -766,7 +771,7 @@ impl Checker {
         for (stmt, def) in &defs {
             self.line = stmt.line;
             if !self.scopes.is_empty() {
-                return Err("records and variants are defined at the top level, not inside a block".into());
+                return Err("records and enums are defined at the top level, not inside a block".into());
             }
             let name = &def.name;
             if BUILT_IN_TYPES.contains(&&**name) {
@@ -778,8 +783,8 @@ impl Checker {
                     capitalize(name)
                 ));
             }
-            if let Some(variant) = self.case_type(name) {
-                return Err(format!("{name} is a case of {variant}: pick another name"));
+            if let Some(owner) = self.case_type(name) {
+                return Err(format!("{name} is a case of {owner}: pick another name"));
             }
             // Every name first, so field types can name any of them.
             self.types.insert(
@@ -791,9 +796,9 @@ impl Checker {
                 },
             );
         }
-        // A variant defined again loses its old cases.
+        // An enum defined again loses its old cases.
         self.cases
-            .retain(|_, variant| !defs.iter().any(|(_, def)| def.name == *variant));
+            .retain(|_, owner| !defs.iter().any(|(_, def)| def.name == *owner));
         for (stmt, def) in &defs {
             self.line = stmt.line;
             let body = match &def.body {
@@ -803,7 +808,7 @@ impl Checker {
                         .map(|(field, te)| Ok((field.clone(), self.type_expr(te)?)))
                         .collect::<Checked<_>>()?,
                 ),
-                TypeBody::Variant(cases) => {
+                TypeBody::Enum(cases) => {
                     let mut out = Vec::new();
                     for (case, te) in cases {
                         if !capital(case) {
@@ -812,10 +817,8 @@ impl Checker {
                                 capitalize(case)
                             ));
                         }
-                        if let Some(variant) = self.case_type(case) {
-                            return Err(format!(
-                                "{case} is already a case of {variant}: pick another name"
-                            ));
+                        if let Some(owner) = self.case_type(case) {
+                            return Err(format!("{case} is already a case of {owner}: pick another name"));
                         }
                         if self.globals.contains_key(case) || builtins::find(case).is_some() {
                             return Err(format!("{case} is already defined: pick another name"));
@@ -827,7 +830,7 @@ impl Checker {
                         };
                         out.push((case.clone(), ty));
                     }
-                    Body::Variant(out)
+                    Body::Enum(out)
                 }
             };
             self.types.get_mut(&def.name).expect("defined").body = body;
@@ -1298,7 +1301,7 @@ impl Checker {
         };
         let Body::Record(def) = &info.body else {
             return Err(format!(
-                "{name} is a variant, not a record: make one with one of its cases"
+                "{name} is an enum, not a record: make one with one of its cases"
             ));
         };
         self.use_type(name);
@@ -1342,8 +1345,8 @@ impl Checker {
                         }
                         None => Err(no_field(&name, field, fields)),
                     },
-                    Body::Variant(_) => Err(format!(
-                        "{} is a variant: match on it to see what it holds",
+                    Body::Enum(_) => Err(format!(
+                        "{} is an enum: match on it to see what it holds",
                         self.display(&ty)
                     )),
                 }
@@ -1421,7 +1424,7 @@ impl Checker {
                 .map(|b| b.to_string()),
             Ty::Named(name, args) => {
                 let info = self.type_info(&name)?;
-                let Body::Variant(cases) = &info.body else {
+                let Body::Enum(cases) = &info.body else {
                     return Some("_".into());
                 };
                 for (case, holds) in cases {

@@ -5,7 +5,7 @@
 //! stmt     = ("let" | "var") NAME [":" type] "=" expr
 //!          | "fn" NAME ["<" NAME {"," NAME} ">"] "(" params ")" ["->" type] block
 //!          | "record" NAME "{" {NAME ":" type ","} "}"
-//!          | "variant" NAME "{" {NAME ["(" type ")"] ","} "}"
+//!          | "enum" NAME "{" {NAME ["(" type ")"] ","} "}"
 //!          | "return" [expr] | "break" | "continue"
 //!          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 //! expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
@@ -200,7 +200,7 @@ impl Parser<'_> {
                 self.skip_newlines();
                 Ok(StmtKind::Let(name, ty, self.expr()?, mutable))
             }
-            Tok::Record | Tok::Variant => Ok(StmtKind::Type(self.type_def()?)),
+            Tok::Record | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
             Tok::Fn if matches!(self.tokens[self.at + 1].tok, Tok::Ident(_)) => {
                 Ok(StmtKind::Fn(self.function()?))
             }
@@ -258,7 +258,7 @@ impl Parser<'_> {
         }
     }
 
-    /// `record NAME { ... }` or `variant NAME { ... }`, at the keyword.
+    /// `record NAME { ... }` or `enum NAME { ... }`, at the keyword.
     fn type_def(&mut self) -> Parsed<Rc<TypeDef>> {
         let start = self.tokens[self.at].pos;
         let line = self.line();
@@ -300,7 +300,7 @@ impl Parser<'_> {
             body: if record {
                 TypeBody::Record(fields)
             } else {
-                TypeBody::Variant(cases)
+                TypeBody::Enum(cases)
             },
             source: self.source[start..end].into(),
             line,
@@ -813,7 +813,7 @@ mod tests {
             "var x = 1; x = 2",
             "record Point { x: Int, y: Int }\nlet p = Point { x: 1, y: 2 }\np.x",
             "record Contact {\n  name: Str\n  email: Option<Str>,\n}",
-            "variant Shape { Circle(Float), Empty }",
+            "enum Shape { Circle(Float), Empty }",
             "match s {\n  Circle(r) => r * r\n  Empty => 0.0\n}",
             "match x { Some(Ok(1)) => 1, -2 => 2, \"a\" => 3, true => 4, _ => 5 }",
             "if p == (Point { x, ..q }) { 1 }",
@@ -867,7 +867,7 @@ mod tests {
             "line 1: a record's fields do not change: make a new one, like Point { x: ..., ..p }"
         );
         assert_eq!(
-            error("variant V { A(Int, Int) }"),
+            error("enum V { A(Int, Int) }"),
             "line 1: a case holds one value: give A a record, like A(AInfo)"
         );
         assert_eq!(error("\"{1 2}\""), "line 1: expected } in the string, found 2");

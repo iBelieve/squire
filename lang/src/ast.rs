@@ -123,7 +123,7 @@ pub enum StmtKind {
     /// `let name = value`, or `var name = value` (`mutable`), which can
     /// be assigned again.
     Let(Rc<str>, Option<TypeExpr>, Expr, Mutable),
-    /// `record` or `variant`.
+    /// `record` or `enum`.
     Type(Rc<TypeDef>),
     /// `fn name(...) { ... }`.
     Fn(Rc<FnDef>),
@@ -140,7 +140,7 @@ pub enum StmtKind {
 pub struct Mutable(pub bool);
 
 /// A type definition: `record Point { x: Int, y: Int }`, or
-/// `variant Shape { Circle(Float), Empty }`.
+/// `enum Shape { Circle(Float), Empty }`.
 #[derive(Debug)]
 pub struct TypeDef {
     pub name: Rc<str>,
@@ -154,7 +154,7 @@ pub enum TypeBody {
     /// Its fields and their types.
     Record(Vec<(Rc<str>, TypeExpr)>),
     /// Its cases, and the type of the value each holds, if any.
-    Variant(Vec<(Rc<str>, Option<TypeExpr>)>),
+    Enum(Vec<(Rc<str>, Option<TypeExpr>)>),
 }
 
 #[derive(Debug)]

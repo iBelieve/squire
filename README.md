@@ -23,7 +23,7 @@ sq> fib("x")
 type error: argument 1 of fib should be Int, not Str
 ```
 
-Data is typed too: records, variants, `Option` and `Result` instead of nil and exceptions, `match` that must cover every case, `?` to pass an error up, and code in strings. `let` names a value; `var` makes a variable.
+Data is typed too: records, enums, `Option` and `Result` instead of nil and exceptions, `match` that must cover every case, `?` to pass an error up, and code in strings. `let` names a value; `var` makes a variable.
 
 ```
 sq> record Contact { name: Str, email: Option<Str> }

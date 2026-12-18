@@ -96,7 +96,7 @@ pub enum Flow {
 
 type Eval = Result<Value, Flow>;
 
-/// What the interpreter needs of records and variants: the order of each
+/// What the interpreter needs of records and enums: the order of each
 /// record's fields, and the names of cases.
 #[derive(Clone, Default)]
 pub struct Types {
@@ -153,7 +153,7 @@ impl Interp {
                         let names = fields.iter().map(|(f, _)| f.clone()).collect();
                         self.types.records.insert(def.name.clone(), names);
                     }
-                    TypeBody::Variant(cases) => {
+                    TypeBody::Enum(cases) => {
                         self.types.cases.extend(cases.iter().map(|(c, _)| c.clone()));
                     }
                 },

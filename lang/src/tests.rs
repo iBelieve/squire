@@ -636,15 +636,15 @@ fn records() {
     );
     assert_eq!(
         one("fn f() { record P { x: Int } }"),
-        "type error: records and variants are defined at the top level, not inside a block"
+        "type error: records and enums are defined at the top level, not inside a block"
     );
 }
 
 #[test]
-fn variants_and_match() {
-    let shape = "variant Shape { Circle(Float), Square(Float), Empty }";
+fn enums_and_match() {
+    let shape = "enum Shape { Circle(Float), Square(Float), Empty }";
     let area = "fn area(s: Shape) -> Float {\n  match s {\n    Circle(r) => 3.0 * r * r\n    Square(w) => w * w\n    Empty => 0.0\n  }\n}";
-    assert_eq!(one(shape), "variant Shape");
+    assert_eq!(one(shape), "enum Shape");
     assert_eq!(
         eval(&[shape, area, "[Circle(1.0), Square(2.0), Empty].map(area)"]),
         ["[3.0, 4.0, 0.0] : List<Float>"]
@@ -692,7 +692,7 @@ fn variants_and_match() {
         "type error: there is no case named One (in a pattern, a name with a capital letter is a case)"
     );
     assert_eq!(
-        eval(&[shape, "variant Other { Circle }"]),
+        eval(&[shape, "enum Other { Circle }"]),
         ["type error: Circle is already a case of Shape: pick another name"]
     );
     assert_eq!(
@@ -700,11 +700,11 @@ fn variants_and_match() {
         ["type error: Empty is a case of Shape: pick another name"]
     );
     assert_eq!(
-        one("variant V { a }"),
+        one("enum V { a }"),
         "type error: case names start with a capital letter, like A"
     );
     assert_eq!(
-        one("variant V { A(Int, Int) }"),
+        one("enum V { A(Int, Int) }"),
         "syntax error: a case holds one value: give A a record, like A(AInfo)"
     );
     assert_eq!(
