@@ -1,0 +1,17 @@
+[package]
+name = "squire-store"
+version = "0.1.0"
+description = "Squire's disk format: ext4 with a journal of our own, and an object layer of hashed blobs, versioned files and zones on top"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Reads and writes ext4. Its writes go through this crate's block cache,
+# which journals them.
+ext4plus = { version = "=0.1.0-rc.2", default-features = false, features = ["sync"] }
+# Blobs are named by their SHA-256.
+sha2 = { version = "0.11.3", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"

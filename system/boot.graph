@@ -9,12 +9,32 @@
 #       IMPORT <- INSTANCE                   or to an instance started above
 #   run INSTANCE [ARG...]                    call the instance's run export
 #   spawn INSTANCE [ARG...]                  the same, in a task of its own
+#   keep-compiled INSTANCE                   keep compiled code in INSTANCE's
+#                                            compile cache, across reboots
 #
 # An instance needs a link for each of its imports, and those links are all
 # it can use: this file is the boot configuration and the security policy
 # in one. Take out a component's console link and it cannot log (it cannot
 # even start). See system/init for the details, and system/demos.graph for
 # the demos of milestones 3 to 6.
+
+# The block driver: a virtio driver, for the disk. It sees sectors, not
+# files. It and the store come first, so that what is compiled after them
+# can come from the disk.
+component virtio-blk = drivers/virtio-blk.wasm
+instance disk = virtio-blk restart
+    console <- kernel
+    device <- kernel virtio-blk
+
+# The store: files, versions, labels and zones, in an ext4 file system on
+# the disk. Only the store reads and writes the disk. It keeps the
+# kernel's compiled code too, sealed with a key it never sees, so a reboot
+# skips compiling what it compiled before.
+component store = system/store.wasm
+instance store = store restart
+    console <- kernel
+    block-device <- disk
+keep-compiled store
 
 # The serial driver: an ordinary component, which gets the UART's input
 # registers and interrupt from the kernel, and nothing else but the
@@ -66,9 +86,10 @@ instance shell-egress = egress
 run shell-egress allow example.com *.example.com wikipedia.org *.wikipedia.org
 
 # The shell reads what is typed through the serial driver, and runs
-# commands. Its random command reads from the entropy driver, and its
-# fetch command goes out through its egress, and its squire command talks
-# to the language's REPL.
+# commands. Its random command reads from the entropy driver, its fetch
+# command goes out through its egress, and its squire command talks to the
+# language's REPL; its storage commands go to the store, and it starts
+# components from storage with the launcher.
 component shell = system/shell.wasm
 instance shell = shell
     console <- kernel
@@ -76,4 +97,8 @@ instance shell = shell
     entropy <- rng
     egress <- shell-egress
     repl <- lang
+    clock <- kernel
+    files <- store
+    zones <- store
+    launcher <- kernel
 spawn shell

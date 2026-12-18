@@ -14,8 +14,9 @@
 //! out its link to the console and it cannot log; in fact it cannot start,
 //! because a component only runs with every import linked.
 //!
-//! An instance can be restarted when it traps (milestone 8), and a driver
-//! linked to a device; see `graph`.
+//! An instance can be restarted when it traps (milestone 8), a driver
+//! linked to a device, and the kernel told to keep compiled code on disk
+//! through a store (the storage milestone); see `graph`.
 //!
 //! A step that fails is reported and the others still run (an instance that
 //! did not start fails the steps that use it). A graph that does not parse
@@ -31,6 +32,7 @@ wit_bindgen::generate!({
         "../../wit/clock.wit",
         "../../wit/hw.wit",
         "../../wit/virtio.wit",
+        "../../wit/launch.wit",
         "../../wit/init.wit",
     ],
     world: "squire:init/init",
@@ -146,6 +148,10 @@ fn follow(graph: &Graph<'_>, components: &mut Components) -> usize {
                 }),
             StepKind::Run { instance, args } => run(instance, args, &instances),
             StepKind::Spawn { instance, args } => spawn(instance, args, &instances),
+            StepKind::KeepCompiled { instance } => find(&instances, instance, "instance").and_then(|cache| {
+                kernel::keep_compiled(cache)
+                    .map_err(|e| format!("cannot keep compiled code in {instance}: {e}"))
+            }),
         };
         if let Err(message) = result {
             print(&format!("line {}: {message}", step.line));
