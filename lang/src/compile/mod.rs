@@ -20,8 +20,19 @@
 //! | a record | a GC struct |
 //! | an enum, Option, Result | a GC struct holding a tag, and a subtype for each case that holds a value |
 //!
-//! References are all nullable, so locals need no initializer; nothing
-//! the compiler makes is ever null.
+//! References are all nullable, so locals need no initializer; the only
+//! null a program sees is a local a resource was moved out of.
+//!
+//! Resources drop as in the interpreter (`func`): each block keeps a
+//! frame of the locals owning one, dropped the last first as it ends, or
+//! as `return`, `break`, `continue` or `?` leaves it. Moving a resource
+//! (`let`, `own` arguments, a block's value, a field) nulls the local it
+//! was in. A resource made just to be lent to a call, read or shown drops
+//! right after. A replaced field drops when the call replacing it ends,
+//! and a global's old value when the program ends, so each is kept in a
+//! list of what is owed until then (`helpers::Owed`). A failing drop does
+//! not stop the others: each runs in a `try_table`, and the first failure
+//! is thrown once all ran.
 //!
 //! The interpreter and the compiler stay in lock step. The interpreter is
 //! the reference: the test programs in `lang/programs` run both ways and
@@ -46,7 +57,7 @@ mod module;
 mod resolve;
 pub mod rt;
 
-use crate::ast::{Block, FnDef, StmtKind};
+use crate::ast::{Block, FnDef, StmtKind, TypeBody};
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::parse;
 use crate::session::PRELUDE;
@@ -179,9 +190,12 @@ pub struct Compiler<'a> {
     jobs: Vec<Job>,
     /// The globals printing writes text with (`helpers::repr`).
     out: Option<[u32; 4]>,
-    /// Why the program cannot compile, if a type it uses is not
-    /// compiled yet.
-    unsupported: Option<&'static str>,
+    /// The globals holding what the program owes a drop to later
+    /// (`helpers::Owed`): each list's array and length.
+    owed: Option<[u32; 4]>,
+    /// Whether the program defines a resource type: only then does code
+    /// keep track of what it owes a drop to later.
+    pub resources: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -224,6 +238,10 @@ impl<'a> Compiler<'a> {
         all.sort_by_key(|d| *d as *const FnDef);
         all.dedup_by_key(|d| *d as *const FnDef);
         let boxed = resolve::boxed(all, blocks);
+        let resources = blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(|s| matches!(&s.kind, StmtKind::Type(def) if matches!(def.body, TypeBody::Resource(_))));
         Compiler {
             checker,
             rec,
@@ -243,7 +261,8 @@ impl<'a> Compiler<'a> {
             helpers: HashMap::new(),
             jobs: Vec::new(),
             out: None,
-            unsupported: None,
+            owed: None,
+            resources,
         }
     }
 
@@ -294,6 +313,14 @@ impl<'a> Compiler<'a> {
             self.m.define_func(part, f.finish()?);
             parts.push(part);
         }
+        // Then what the globals hold drops.
+        if self.resources {
+            let part = self.m.add_func(main_ty);
+            let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
+            f.drop_globals(self)?;
+            self.m.define_func(part, f.finish()?);
+            parts.push(part);
+        }
         let main = self.m.add_func(main_ty);
         let mut f = Function::new([]);
         for part in parts {
@@ -305,10 +332,7 @@ impl<'a> Compiler<'a> {
         while let Some(job) = self.jobs.pop() {
             self.generate(job)?;
         }
-        match self.unsupported {
-            Some(why) => Err(why.into()),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// `run(args: list<string>) -> result<_, string>`, as the canonical ABI
@@ -420,6 +444,32 @@ impl<'a> Compiler<'a> {
             )
         });
         self.out = Some(globals);
+        globals
+    }
+
+    /// The globals of the lists of what is owed (see `helpers::Owed`),
+    /// made the first time they are asked for.
+    pub fn owed_globals(&mut self) -> [u32; 4] {
+        if let Some(globals) = self.owed {
+            return globals;
+        }
+        let vals = [
+            reference(rt::ty::owed_list),
+            ValType::I32,
+            reference(rt::ty::owed_list),
+            ValType::I32,
+        ];
+        let globals = vals.map(|val| {
+            self.m.add_global(
+                GlobalType {
+                    val_type: val,
+                    mutable: true,
+                    shared: false,
+                },
+                zero(val),
+            )
+        });
+        self.owed = Some(globals);
         globals
     }
 
@@ -561,11 +611,6 @@ impl<'a> Compiler<'a> {
             }
             Ty::Named(name, args) => {
                 let info = self.checker.type_info(name).expect("a known type");
-                if info.resource {
-                    // Not compiled yet: a resource's drop must run when
-                    // its owner is done with it.
-                    self.unsupported = Some(func::RESOURCES);
-                }
                 match &info.body {
                     Body::Record(fields) => {
                         let index = self.m.reserve_type();

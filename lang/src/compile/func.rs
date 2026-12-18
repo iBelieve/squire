@@ -9,12 +9,13 @@
 //! WebAssembly accepts whatever it would have left on the stack.
 
 use super::coverage::{self, kind, note};
-use super::helpers;
+use super::helpers::{self, Owed};
 use super::ints;
 use super::resolve::{self, key};
 use super::{Compiler, Lowered, concrete, reference, rt};
 use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
 use crate::check::{built_in_case, type_key};
+use crate::interp::{binds, is_place};
 use crate::types::{Ty, Width};
 use std::rc::Rc;
 use wasm_encoder::{BlockType, Function, HeapType, Instruction as I, ValType};
@@ -40,9 +41,6 @@ pub(super) enum Binding {
     },
 }
 
-/// Why a program with resources does not compile.
-pub(super) const RESOURCES: &str = "resources are not compiled yet (their drop must run when their owner is done): the interpreter (the REPL) runs them";
-
 /// The most locals a function may have: what engines accept
 /// (wasmparser's limit, which Wasmtime uses).
 const MAX_LOCALS: usize = 50_000;
@@ -59,8 +57,22 @@ pub struct FnGen {
     ret: Ty,
     /// How many blocks are open: labels are numbered by this.
     depth: u32,
-    /// The innermost loops: the labels `break` and `continue` branch to.
-    loops: Vec<(u32, u32)>,
+    /// The innermost loops: the labels `break` and `continue` branch to,
+    /// and how many frames were open outside the loop.
+    loops: Vec<(u32, u32, usize)>,
+    /// What leaving code must drop, innermost last: for each block, the
+    /// locals that own a resource (or a value holding one), and for each
+    /// call whose arguments are running, what it has taken so far. Each
+    /// is dropped the last first, as the interpreter's `drop_all`.
+    frames: Vec<Vec<(u32, Ty)>>,
+    /// Locals lent a resource (parameters not marked `own`, and what a
+    /// match that only looks binds): never moved or dropped here.
+    lent: std::collections::HashSet<u32>,
+    /// Whether the pattern being compiled binds lent names.
+    lending: bool,
+    /// The local holding how many values the function's caller owed
+    /// before the call: fields it replaced drop when it returns.
+    deferred: Option<u32>,
     /// Whether this is `main`, where names outside any block are globals.
     top: bool,
 }
@@ -77,6 +89,10 @@ impl FnGen {
             ret,
             depth: 0,
             loops: Vec::new(),
+            frames: Vec::new(),
+            lent: Default::default(),
+            lending: false,
+            deferred: None,
             top,
         }
     }
@@ -171,6 +187,11 @@ impl FnGen {
             let local = self.local(val);
             self.emit(I::LocalSet(local));
             self.bind(name, Binding::Local(local));
+            if self.lending {
+                self.lent.insert(local);
+            } else {
+                self.own(c, local, ty);
+            }
         }
     }
 
@@ -252,19 +273,85 @@ impl FnGen {
     /// Top-level statements, as the body of `main` (or of one part of it).
     pub fn top_level(&mut self, c: &mut Compiler, stmts: &[crate::ast::Stmt]) -> Gen {
         for stmt in stmts {
+            // A resource the statement makes and does not keep.
+            let mut made = None;
             match &stmt.kind {
                 StmtKind::Fn(_) | StmtKind::Type(_) => note(|| coverage::stmt(&stmt.kind).into()),
                 StmtKind::Let(name, _, value, _) => {
                     note(|| coverage::stmt(&stmt.kind).into());
-                    self.expr(c, value)?;
+                    self.take(c, value)?;
+                    let ty = self.ty(c, value);
+                    // A global defined again drops what it held once the
+                    // program is done.
+                    if c.checker.affine(&ty) {
+                        self.retire_global(c, name, &ty)?;
+                    }
                     self.set_global(c, name);
+                }
+                StmtKind::Expr(e) if !is_place(e) && c.checker.affine(&self.ty(c, e)) => {
+                    let ty = self.ty(c, e);
+                    self.stmt(c, &stmt.kind, stmt)?;
+                    let local = self.local(c.val(&ty));
+                    self.emit(I::LocalSet(local));
+                    made = Some((local, ty));
                 }
                 kind => {
                     self.stmt(c, kind, stmt)?;
                     self.emit(I::Drop);
                 }
             }
+            // As the interpreter's `run_top`: the fields it replaced
+            // drop, then what it made.
+            if c.resources {
+                self.settle(c, Owed::Deferred, None);
+            }
+            if let Some((local, ty)) = made {
+                self.emit(I::LocalGet(local));
+                let drop = helpers::drop(c, &ty)?;
+                self.emit(I::Call(drop));
+            }
         }
+        Ok(())
+    }
+
+    /// Drop the resources the program's globals hold, once it is done: the
+    /// ones globals held before they were defined again (in order), then
+    /// those globals still hold, by name. One failing does not stop the
+    /// rest: the first failure is thrown at the end.
+    pub fn drop_globals(&mut self, c: &mut Compiler) -> Gen {
+        let first = self.local(reference(rt::ty::bytes));
+        let settle = helpers::settle(c, Owed::Retired);
+        self.emit(I::I32Const(0));
+        self.emit(I::Call(settle));
+        self.emit(I::LocalSet(first));
+        let mut held: Vec<(Rc<str>, u32, Ty)> = c
+            .globals
+            .iter()
+            .filter(|(_, (_, ty))| c.checker.affine(ty))
+            .map(|(name, (global, ty))| (name.clone(), *global, ty.clone()))
+            .collect();
+        held.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, global, ty) in held {
+            let drop = helpers::drop(c, &ty)?;
+            self.guarded(c, first, |f| {
+                f.emit(I::GlobalGet(global));
+                f.emit(I::Call(drop));
+                Ok(())
+            })?;
+        }
+        self.throw_first(first);
+        Ok(())
+    }
+
+    /// The global `name` (of type `ty`, holding a resource) is defined
+    /// again: what it held drops when the program is done.
+    fn retire_global(&mut self, c: &mut Compiler, name: &str, ty: &Ty) -> Gen {
+        let (global, _) = c.globals[name].clone();
+        let drop = helpers::drop_any(c, ty)?;
+        let owe = helpers::owe(c, Owed::Retired);
+        self.emit(I::GlobalGet(global));
+        self.emit(I::RefFunc(drop));
+        self.emit(I::Call(owe));
         Ok(())
     }
 
@@ -278,6 +365,15 @@ impl FnGen {
         env: Option<Vec<(Rc<str>, Binding)>>,
     ) -> Gen {
         self.scopes.push(Vec::new());
+        self.frames.push(Vec::new());
+        // Fields the call replaces are dropped as it returns.
+        if c.resources {
+            let mark = self.local(ValType::I32);
+            let len = helpers::owed_len(c, Owed::Deferred);
+            self.emit(I::GlobalGet(len));
+            self.emit(I::LocalSet(mark));
+            self.deferred = Some(mark);
+        }
         let first = u32::from(env.is_some());
         if let Some(captures) = env {
             for (name, binding) in captures {
@@ -291,11 +387,46 @@ impl FnGen {
                 self.bind_value(c, &param.name, key(param), ty);
             } else {
                 self.bind(&param.name, Binding::Local(index));
+                // A parameter not marked own is lent: the caller drops it.
+                if param.own {
+                    self.own(c, index, ty);
+                } else {
+                    self.lent.insert(index);
+                }
             }
         }
         self.block_in_scope(c, &def.body)?;
         self.scopes.pop();
+        self.close_frame(c)?;
+        self.settle_deferred(c);
         Ok(())
+    }
+
+    /// Drop the fields this call replaced, if it replaced any (the value
+    /// on the stack stays).
+    fn settle_deferred(&mut self, c: &mut Compiler) {
+        let Some(mark) = self.deferred else { return };
+        let len = helpers::owed_len(c, Owed::Deferred);
+        self.emit(I::GlobalGet(len));
+        self.emit(I::LocalGet(mark));
+        self.emit(I::I32Ne);
+        self.open(I::If(BlockType::Empty));
+        self.settle(c, Owed::Deferred, Some(mark));
+        self.close();
+    }
+
+    /// Drop what the list `which` owes past the mark in the local `mark`
+    /// (or 0), throwing the first failure.
+    pub(super) fn settle(&mut self, c: &mut Compiler, which: Owed, mark: Option<u32>) {
+        let settle = helpers::settle(c, which);
+        match mark {
+            Some(mark) => self.emit(I::LocalGet(mark)),
+            None => self.emit(I::I32Const(0)),
+        }
+        self.emit(I::Call(settle));
+        let first = self.local(reference(rt::ty::bytes));
+        self.emit(I::LocalSet(first));
+        self.throw_first(first);
     }
 
     /// Make a closure of `def` (whose type is `ty`) from the names in scope
@@ -406,9 +537,166 @@ impl FnGen {
 
     fn block(&mut self, c: &mut Compiler, block: &Block) -> Gen {
         self.scopes.push(Vec::new());
+        self.frames.push(Vec::new());
         let result = self.block_in_scope(c, block);
         self.scopes.pop();
-        result
+        result?;
+        self.close_frame(c)
+    }
+
+    /// Close the innermost frame: drop what it owns. The value on the
+    /// stack (the block's) stays: the code dropping is in blocks of its
+    /// own, which leave what is below them alone.
+    fn close_frame(&mut self, c: &mut Compiler) -> Gen {
+        let owned = self.frames.pop().expect("a frame");
+        self.drop_all(c, &owned, true)
+    }
+
+    /// Return the value on the stack: what the function owns drops first,
+    /// then the fields its call replaced.
+    fn leave(&mut self, c: &mut Compiler) -> Gen {
+        self.unwind(c, 0)?;
+        self.settle_deferred(c);
+        self.emit(I::Return);
+        Ok(())
+    }
+
+    /// Drop what the frames from `from` up own, the innermost first, as
+    /// code leaving them does (`return`, `break`, `continue`, `?`).
+    fn unwind(&mut self, c: &mut Compiler, from: usize) -> Gen {
+        let frames: Vec<Vec<(u32, Ty)>> = self.frames[from..].iter().rev().cloned().collect();
+        for owned in frames {
+            self.drop_all(c, &owned, true)?;
+        }
+        Ok(())
+    }
+
+    /// Drop the values in the locals `owned` (`last_first`, or in order),
+    /// as the interpreter's `drop_all`: one failing does not stop the
+    /// rest, and the first failure is thrown once all are dropped.
+    pub(super) fn drop_all(&mut self, c: &mut Compiler, owned: &[(u32, Ty)], last_first: bool) -> Gen {
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let first = self.local(reference(rt::ty::bytes));
+        let order: Vec<&(u32, Ty)> = match last_first {
+            true => owned.iter().rev().collect(),
+            false => owned.iter().collect(),
+        };
+        for (local, ty) in order {
+            let drop = helpers::drop(c, ty)?;
+            let local = *local;
+            self.guarded(c, first, |f| {
+                f.emit(I::LocalGet(local));
+                f.emit(I::Call(drop));
+                Ok(())
+            })?;
+        }
+        self.throw_first(first);
+        Ok(())
+    }
+
+    /// Run `code`, catching what it throws: the first message caught goes
+    /// in the local `first`. As in the interpreter, what a call that
+    /// failed owed for its fields is forgotten, not dropped.
+    pub(super) fn guarded(
+        &mut self,
+        c: &mut Compiler,
+        first: u32,
+        code: impl FnOnce(&mut FnGen) -> Gen,
+    ) -> Gen {
+        let bytes = reference(rt::ty::bytes);
+        let owed = match c.resources {
+            true => {
+                let len = helpers::owed_len(c, Owed::Deferred);
+                let saved = self.local(ValType::I32);
+                self.emit(I::GlobalGet(len));
+                self.emit(I::LocalSet(saved));
+                Some((len, saved))
+            }
+            false => None,
+        };
+        let ok = self.open(I::Block(BlockType::Empty));
+        self.open(I::Block(BlockType::Result(bytes)));
+        self.open(I::TryTable(
+            BlockType::Empty,
+            vec![wasm_encoder::Catch::One {
+                tag: rt::tag::fail,
+                label: 0,
+            }]
+            .into(),
+        ));
+        code(self)?;
+        self.close();
+        self.br(ok);
+        self.close();
+        // Caught: keep it if it is the first.
+        let message = self.local(bytes);
+        self.emit(I::LocalSet(message));
+        if let Some((len, saved)) = owed {
+            self.emit(I::LocalGet(saved));
+            self.emit(I::GlobalSet(len));
+        }
+        self.emit(I::LocalGet(first));
+        self.emit(I::RefIsNull);
+        self.open(I::If(BlockType::Empty));
+        self.emit(I::LocalGet(message));
+        self.emit(I::LocalSet(first));
+        self.close();
+        self.close();
+        Ok(())
+    }
+
+    /// Throw the message in the local `first`, if there is one.
+    pub(super) fn throw_first(&mut self, first: u32) {
+        self.emit(I::LocalGet(first));
+        self.emit(I::RefIsNull);
+        self.emit(I::I32Eqz);
+        self.open(I::If(BlockType::Empty));
+        self.emit(I::LocalGet(first));
+        self.emit(I::Call(rt::func::fail));
+        self.close();
+    }
+
+    /// The value of type `ty` on the stack is not kept: drop it if it
+    /// holds a resource.
+    fn discard(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
+        if c.checker.affine(ty) {
+            let drop = helpers::drop(c, ty)?;
+            self.emit(I::Call(drop));
+        } else {
+            self.emit(I::Drop);
+        }
+        Ok(())
+    }
+
+    /// The value of `e`, moved out of the local that holds it if it holds
+    /// a resource: the local is not read again (the checker made sure),
+    /// and not dropped when its block ends.
+    pub(super) fn take(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
+        self.expr(c, e)?;
+        if let Expr::Var(name) = e
+            && let Some(Binding::Local(local)) = self.lookup(name)
+            && c.checker.affine(&self.ty(c, e))
+        {
+            let ValType::Ref(r) = self.local_type(local) else {
+                return Err("a resource that is not a reference".into());
+            };
+            self.emit(I::RefNull(r.heap_type));
+            self.emit(I::LocalSet(local));
+        }
+        Ok(())
+    }
+
+    /// Note that the local `local` (of type `ty`) owns its value, if it
+    /// holds a resource: it drops when the innermost frame closes.
+    fn own(&mut self, c: &Compiler, local: u32, ty: &Ty) {
+        if c.checker.affine(ty)
+            && !self.lent.contains(&local)
+            && let Some(frame) = self.frames.last_mut()
+        {
+            frame.push((local, ty.clone()));
+        }
     }
 
     /// A block's statements, leaving its value.
@@ -455,9 +743,25 @@ impl FnGen {
             self.emit(I::I32Const(0));
         }
         for (i, stmt) in block.stmts.iter().enumerate() {
-            self.stmt(c, &stmt.kind, stmt)?;
-            if i + 1 < n {
-                self.emit(I::Drop);
+            match &stmt.kind {
+                // The block's value moves out of it.
+                StmtKind::Expr(e) if i + 1 == n => {
+                    note(|| coverage::stmt(&stmt.kind).into());
+                    self.take(c, e)?;
+                }
+                // A resource made and not kept ends here.
+                StmtKind::Expr(e) if !is_place(e) => {
+                    note(|| coverage::stmt(&stmt.kind).into());
+                    let ty = self.ty(c, e);
+                    self.expr(c, e)?;
+                    self.discard(c, &ty)?;
+                }
+                kind => {
+                    self.stmt(c, kind, stmt)?;
+                    if i + 1 < n {
+                        self.emit(I::Drop);
+                    }
+                }
             }
         }
         Ok(())
@@ -487,7 +791,7 @@ impl FnGen {
         match kind {
             StmtKind::Expr(e) => self.expr(c, e)?,
             StmtKind::Let(name, _, value, _) => {
-                self.expr(c, value)?;
+                self.take(c, value)?;
                 let site = key(kind);
                 let boxed = c.boxed.contains(&site);
                 if let (true, Some(binding @ Binding::Boxed(..))) =
@@ -523,7 +827,7 @@ impl FnGen {
                 self.expr(c, object)?;
                 let o = self.local(reference(st));
                 self.emit(I::LocalSet(o));
-                self.expr(c, value)?;
+                self.take(c, value)?;
                 let v = self.local(val);
                 self.emit(I::LocalSet(v));
                 if let Some(op) = op {
@@ -536,6 +840,19 @@ impl FnGen {
                     let value_ty = self.ty(c, value);
                     self.binary_op(c, *op, &field_ty, &value_ty)?;
                     self.emit(I::LocalSet(v));
+                }
+                // What the field held drops when the call doing this
+                // ends: until then, it may still be lending it.
+                if c.checker.affine(&field_ty) {
+                    let drop = helpers::drop_any(c, &field_ty)?;
+                    let owe = helpers::owe(c, Owed::Deferred);
+                    self.emit(I::LocalGet(o));
+                    self.emit(I::StructGet {
+                        struct_type_index: st,
+                        field_index: index,
+                    });
+                    self.emit(I::RefFunc(drop));
+                    self.emit(I::Call(owe));
                 }
                 self.emit(I::LocalGet(o));
                 self.emit(I::LocalGet(v));
@@ -553,9 +870,31 @@ impl FnGen {
                     None => value_ty.clone(),
                 };
                 let val = c.val(&ty);
-                self.expr(c, value)?;
+                self.take(c, value)?;
                 let tmp = self.local(c.val(&value_ty));
                 self.emit(I::LocalSet(tmp));
+                // What the variable held drops: a local's now, a global's
+                // when the program is done.
+                if op.is_none() && c.checker.affine(&ty) {
+                    match self.lookup(name) {
+                        Some(binding) => {
+                            self.get(&binding);
+                            let old = self.local(val);
+                            self.emit(I::LocalSet(old));
+                            self.set(&binding, tmp);
+                            self.emit(I::LocalGet(old));
+                            let drop = helpers::drop(c, &ty)?;
+                            self.emit(I::Call(drop));
+                        }
+                        None => {
+                            self.retire_global(c, name, &ty)?;
+                            self.emit(I::LocalGet(tmp));
+                            self.set_global(c, name);
+                        }
+                    }
+                    self.emit(I::I32Const(0));
+                    return Ok(());
+                }
                 let tmp = match op {
                     Some(op) => {
                         match self.lookup(name) {
@@ -623,17 +962,19 @@ impl FnGen {
             }
             StmtKind::Return(value) => {
                 match value {
-                    Some(value) => self.expr(c, value)?,
+                    Some(value) => self.take(c, value)?,
                     None => self.emit(I::I32Const(0)),
                 }
-                self.emit(I::Return);
+                self.leave(c)?;
             }
             StmtKind::Break => {
-                let (label, _) = *self.loops.last().ok_or("break outside a loop")?;
+                let (label, _, frames) = *self.loops.last().ok_or("break outside a loop")?;
+                self.unwind(c, frames)?;
                 self.br(label);
             }
             StmtKind::Continue => {
-                let (_, label) = *self.loops.last().ok_or("continue outside a loop")?;
+                let (_, label, frames) = *self.loops.last().ok_or("continue outside a loop")?;
+                self.unwind(c, frames)?;
                 self.br(label);
             }
         }
@@ -801,7 +1142,7 @@ impl FnGen {
                 self.expr(c, cond)?;
                 self.emit(I::I32Eqz);
                 self.br_if(done);
-                self.loops.push((done, top));
+                self.loops.push((done, top, self.frames.len()));
                 let result = self.block(c, body);
                 self.loops.pop();
                 result?;
@@ -825,7 +1166,17 @@ impl FnGen {
                         Piece::Code(e) => {
                             let ty = self.ty(c, e);
                             self.expr(c, e)?;
-                            self.display(c, &ty)?;
+                            // A resource made just to show ends once shown.
+                            if !is_place(e) && c.checker.affine(&ty) {
+                                let v = self.local(c.val(&ty));
+                                self.emit(I::LocalTee(v));
+                                self.display(c, &ty)?;
+                                self.emit(I::LocalGet(v));
+                                let drop = helpers::drop(c, &ty)?;
+                                self.emit(I::Call(drop));
+                            } else {
+                                self.display(c, &ty)?;
+                            }
                         }
                     }
                     self.emit(I::Call(rt::func::concat));
@@ -840,16 +1191,27 @@ impl FnGen {
                 else {
                     return Err(format!("{name} is not a record"));
                 };
-                // The fields as written, in order, then the base.
+                // The fields as written, in order (moved in), then the
+                // base. What is taken drops if a later field leaves.
                 let mut values = Vec::new();
+                self.frames.push(Vec::new());
+                let mut result = Ok(());
                 for (field, value) in fields {
                     let fty = self.ty(c, value);
                     let val = c.val(&fty);
-                    self.expr(c, value)?;
+                    result = self.take(c, value);
+                    if result.is_err() {
+                        break;
+                    }
                     let local = self.local(val);
                     self.emit(I::LocalSet(local));
                     values.push((field.clone(), local));
+                    if c.checker.affine(&fty) {
+                        self.frames.last_mut().expect("pushed").push((local, fty));
+                    }
                 }
+                self.frames.pop();
+                result?;
                 let base_local = match base {
                     Some(base) => {
                         self.expr(c, base)?;
@@ -885,27 +1247,62 @@ impl FnGen {
                     .position(|(f, _)| f == field)
                     .ok_or_else(|| format!("{ty} has no field {field}"))?;
                 self.expr(c, base)?;
+                // A resource made just to read its field ends here.
+                let temp = !is_place(base) && c.checker.affine(&ty);
+                let b = self.local(reference(st));
+                if temp {
+                    self.emit(I::LocalTee(b));
+                }
                 self.emit(I::StructGet {
                     struct_type_index: st,
                     field_index: index as u32,
                 });
+                if temp {
+                    self.emit(I::LocalGet(b));
+                    let drop = helpers::drop(c, &ty)?;
+                    self.emit(I::Call(drop));
+                }
             }
             Expr::Match(subject, arms) => {
                 let subject_ty = self.ty(c, subject);
                 let sval = c.val(&subject_ty);
                 let ty = self.ty(c, e);
                 let val = c.val(&ty);
-                self.expr(c, subject)?;
+                // A match on a field, a global or a lent variable only
+                // looks: what it names is lent to the arm. Otherwise it
+                // takes the value.
+                let lends = match &**subject {
+                    Expr::Var(name) => !matches!(
+                        self.lookup(name),
+                        Some(Binding::Local(local)) if !self.lent.contains(&local)
+                    ),
+                    subject => is_place(subject),
+                };
+                match lends {
+                    true => self.expr(c, subject)?,
+                    false => self.take(c, subject)?,
+                }
                 let s = self.local(sval);
                 self.emit(I::LocalSet(s));
                 let done = self.open(I::Block(BlockType::Result(val)));
                 for arm in arms {
                     let next = self.open(I::Block(BlockType::Empty));
                     self.scopes.push(Vec::new());
-                    self.pattern(c, &arm.pattern, s, &subject_ty, next)?;
-                    let body = self.expr(c, &arm.body);
+                    self.frames.push(Vec::new());
+                    let lending = std::mem::replace(&mut self.lending, lends);
+                    let pattern = self.pattern(c, &arm.pattern, s, &subject_ty, next);
+                    self.lending = lending;
+                    pattern?;
+                    // A resource the pattern does not name ends here.
+                    if !lends && !binds(&arm.pattern) && c.checker.affine(&subject_ty) {
+                        self.emit(I::LocalGet(s));
+                        let drop = helpers::drop(c, &subject_ty)?;
+                        self.emit(I::Call(drop));
+                    }
+                    let body = self.take(c, &arm.body);
                     self.scopes.pop();
                     body?;
+                    self.close_frame(c)?;
                     self.br(done);
                     self.close();
                 }
@@ -989,7 +1386,7 @@ impl FnGen {
         self.emit(I::I32Const(tag as i32));
         match (&cases[tag].1, holds) {
             (Some((st, _)), Some(value)) => {
-                self.expr(c, value)?;
+                self.take(c, value)?;
                 self.emit(I::StructNew(*st));
             }
             (None, None) => self.emit(I::StructNew(base)),
@@ -1019,14 +1416,12 @@ impl FnGen {
         }
         let type_args = c.type_args(name, &callee_ty);
         let func = c.instance(name, type_args)?;
-        if let Some(receiver) = receiver {
-            self.expr(c, receiver)?;
-        }
-        for arg in args {
-            self.expr(c, arg)?;
-        }
+        let mut all: Vec<&Expr> = receiver.into_iter().collect();
+        all.extend(args);
+        let own = owns(&c.fns[name]);
+        let temps = self.args(c, &all, &own)?;
         self.emit(I::Call(func));
-        Ok(())
+        self.drop_all(c, &temps, true)
     }
 
     fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[Expr]) -> Gen {
@@ -1043,15 +1438,32 @@ impl FnGen {
                     );
                     let type_args = c.type_args(name, &callee_ty);
                     let func = c.instance(name, type_args)?;
-                    for arg in args {
-                        self.expr(c, arg)?;
-                    }
+                    let own = owns(&c.fns[name]);
+                    let all: Vec<&Expr> = args.iter().collect();
+                    let temps = self.args(c, &all, &own)?;
                     self.emit(I::Call(func));
-                    return Ok(());
+                    return self.drop_all(c, &temps, true);
                 }
                 if c.checker.case_type(name).is_some() || built_in_case(name).is_some() {
                     let ty = self.ty(c, e);
                     return self.case(c, name, &ty, args.first());
+                }
+                // `drop(x)`: end it now.
+                if &**name == "drop"
+                    && let [arg] = args
+                {
+                    let ty = self.ty(c, arg);
+                    note(|| "call drop/1".into());
+                    note(|| format!("call drop/1 0 {}", kind(c.checker, &ty)));
+                    self.take(c, arg)?;
+                    if c.checker.affine(&ty) {
+                        let drop = helpers::drop(c, &ty)?;
+                        self.emit(I::Call(drop));
+                    } else {
+                        self.emit(I::Drop);
+                    }
+                    self.emit(I::I32Const(0));
+                    return Ok(());
                 }
                 let args: Vec<&Expr> = args.iter().collect();
                 return self.builtin(c, e, name, &args);
@@ -1074,16 +1486,16 @@ impl FnGen {
         }
         let f = self.local(reference(closure));
         self.emit(I::LocalTee(f));
-        for arg in args {
-            self.expr(c, arg)?;
-        }
+        // A function value lends what it is given.
+        let all: Vec<&Expr> = args.iter().collect();
+        let temps = self.args(c, &all, &[])?;
         self.emit(I::LocalGet(f));
         self.emit(I::StructGet {
             struct_type_index: closure,
             field_index: 0,
         });
         self.emit(I::CallRef(func));
-        Ok(())
+        self.drop_all(c, &temps, true)
     }
 
     /// `x?`: the value in a Some or Ok, or return the None or Err.
@@ -1093,7 +1505,7 @@ impl FnGen {
             return Err("? on something that is not an Option or Result".into());
         };
         let val = c.val(&ty);
-        self.expr(c, inner)?;
+        self.take(c, inner)?;
         let v = self.local(val);
         self.emit(I::LocalSet(v));
         // Some and Ok are case 0; None and Err case 1.
@@ -1124,7 +1536,7 @@ impl FnGen {
             }
             _ => self.emit(I::StructNew(rbase)),
         }
-        self.emit(I::Return);
+        self.leave(c)?;
         self.close();
         let Some((st, _)) = &cases[0].1 else {
             return Err("? on a type whose first case holds nothing".into());
@@ -1308,7 +1720,7 @@ impl FnGen {
         let _ = item_val;
         self.bind_value(c, name, key(e), &item_ty);
         let next = self.open(I::Block(BlockType::Empty));
-        self.loops.push((done, next));
+        self.loops.push((done, next, self.frames.len()));
         let result = self.block(c, body);
         self.loops.pop();
         result?;
@@ -1421,15 +1833,55 @@ impl FnGen {
         for (i, ty) in tys.iter().enumerate() {
             note(|| format!("call {name}/{} {i} {}", tys.len(), kind(c.checker, ty)));
         }
-        self.eval_all(c, args)?;
-        (builtin.compile)(self, c, &tys, &result)
+        // Built-ins are lent what they are given.
+        let temps = self.args(c, args, &[])?;
+        (builtin.compile)(self, c, &tys, &result)?;
+        self.drop_all(c, &temps, true)
     }
 
-    fn eval_all(&mut self, c: &mut Compiler, args: &[&Expr]) -> Gen {
-        for arg in args {
-            self.expr(c, arg)?;
+    /// Push the values of `args` for a call, as the interpreter's
+    /// `args_for`: moved into the parameters `own` marks, lent to the
+    /// rest. Returns the locals holding resources made just to be lent,
+    /// for the caller to drop (with [`drop_all`](Self::drop_all)) once the
+    /// call returns. What is taken or made for the call so far drops if a
+    /// later argument leaves (with `?`, `return` or `break`).
+    fn args(&mut self, c: &mut Compiler, args: &[&Expr], own: &[bool]) -> Result<Vec<(u32, Ty)>, String> {
+        let tys: Vec<Ty> = args.iter().map(|a| self.ty(c, a)).collect();
+        if !tys.iter().any(|ty| c.checker.affine(ty)) {
+            for arg in args {
+                self.expr(c, arg)?;
+            }
+            return Ok(Vec::new());
         }
-        Ok(())
+        self.frames.push(Vec::new());
+        let mut locals = Vec::new();
+        let mut temps = Vec::new();
+        let mut result = Ok(());
+        for (i, (arg, ty)) in args.iter().zip(&tys).enumerate() {
+            let own = own.get(i).copied().unwrap_or(false);
+            result = match own {
+                true => self.take(c, arg),
+                false => self.expr(c, arg),
+            };
+            if result.is_err() {
+                break;
+            }
+            let local = self.local(c.val(ty));
+            self.emit(I::LocalSet(local));
+            locals.push(local);
+            if c.checker.affine(ty) && (own || !is_place(arg)) {
+                self.frames.last_mut().expect("pushed").push((local, ty.clone()));
+                if !own {
+                    temps.push((local, ty.clone()));
+                }
+            }
+        }
+        self.frames.pop();
+        result?;
+        for local in locals {
+            self.emit(I::LocalGet(local));
+        }
+        Ok(temps)
     }
 }
 
@@ -1450,4 +1902,9 @@ pub fn unary_text(op: UnOp) -> &'static str {
         UnOp::Neg => "-",
         UnOp::Not => "!",
     }
+}
+
+/// Which of `def`'s parameters take what they are given.
+fn owns(def: &FnDef) -> Vec<bool> {
+    def.params.iter().map(|p| p.own).collect()
 }

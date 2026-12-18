@@ -928,7 +928,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     })
 }
 
-/// `sort(xs)` for a List<U64>: as Ints with the top bit flipped, which
+/// `sort(xs)` for a `List<U64>`: as Ints with the top bit flipped, which
 /// orders them as U64s.
 pub fn sort_u64(c: &mut Compiler) -> u32 {
     let ty = Ty::list(Ty::Sized(Width::U64));
@@ -973,5 +973,317 @@ pub fn sort_u64(c: &mut Compiler) -> u32 {
         f.emit(I::Call(flip));
         Ok(())
     })
+    .expect("a small helper compiles")
+}
+
+/// Drop a value of `ty`, which holds a resource (or is null, moved
+/// out): run each resource's `drop` method, if it has one, then drop its
+/// fields, the last first, as the interpreter's `drop_value`. One that
+/// fails does not stop the rest; the first failure is thrown at the end.
+pub fn drop(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
+    let val = c.val(ty);
+    helper(c, "drop", ty, vec![val], None, |c, f| {
+        f.emit(I::LocalGet(0));
+        f.emit(I::RefIsNull);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::Return);
+        f.close();
+        let first = f.local(reference(rt::ty::bytes));
+        match c.lower(ty) {
+            Lowered::Record { ty: st, fields } => {
+                let Ty::Named(name, _) = ty else {
+                    return Err(format!("{ty} is not a resource"));
+                };
+                let method: std::rc::Rc<str> = format!("{name}.drop").into();
+                if c.fns.contains_key(&method) {
+                    let func = c.instance(&method, vec![])?;
+                    f.guarded(c, first, |f| {
+                        f.emit(I::LocalGet(0));
+                        f.emit(I::Call(func));
+                        f.emit(I::Drop);
+                        Ok(())
+                    })?;
+                }
+                for (i, (_, field)) in fields.iter().enumerate().rev() {
+                    if !c.checker.affine(field) {
+                        continue;
+                    }
+                    let drop_field = drop(c, field)?;
+                    f.guarded(c, first, |f| {
+                        f.emit(I::LocalGet(0));
+                        f.emit(I::StructGet {
+                            struct_type_index: st,
+                            field_index: i as u32,
+                        });
+                        f.emit(I::Call(drop_field));
+                        Ok(())
+                    })?;
+                }
+            }
+            Lowered::Enum { base, cases } => {
+                for (k, (_, holds)) in cases.iter().enumerate() {
+                    let Some((st, held)) = holds else { continue };
+                    if !c.checker.affine(held) {
+                        continue;
+                    }
+                    let drop_held = drop(c, held)?;
+                    f.emit(I::LocalGet(0));
+                    f.emit(I::StructGet {
+                        struct_type_index: base,
+                        field_index: 0,
+                    });
+                    f.emit(I::I32Const(k as i32));
+                    f.emit(I::I32Eq);
+                    f.open(I::If(BlockType::Empty));
+                    let st = *st;
+                    f.guarded(c, first, |f| {
+                        f.emit(I::LocalGet(0));
+                        f.emit(I::RefCastNullable(HeapType::Concrete(st)));
+                        f.emit(I::StructGet {
+                            struct_type_index: st,
+                            field_index: 1,
+                        });
+                        f.emit(I::Call(drop_held));
+                        Ok(())
+                    })?;
+                    f.close();
+                }
+            }
+            _ => return Err(format!("a {ty} holds no resource")),
+        }
+        f.throw_first(first);
+        Ok(())
+    })
+}
+
+/// [`drop`] for a value of `ty` passed as an `anyref`, to keep in a list
+/// of what is owed (see [`owe`]).
+pub fn drop_any(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
+    let drop = drop(c, ty)?;
+    let val = c.val(ty);
+    let ValType::Ref(r) = val else {
+        return Err(format!("a {ty} is not a reference"));
+    };
+    let index = helper_typed(c, "drop_any", ty, rt::ty::drop_fn, |_, f| {
+        f.emit(I::LocalGet(0));
+        f.emit(I::RefCastNullable(r.heap_type));
+        f.emit(I::Call(drop));
+        Ok(())
+    })?;
+    c.m.declare(index);
+    Ok(index)
+}
+
+/// [`helper`], of the function type `func_ty` (with one `anyref`
+/// parameter).
+fn helper_typed(
+    c: &mut Compiler,
+    kind: &'static str,
+    ty: &Ty,
+    func_ty: u32,
+    make: impl FnOnce(&mut Compiler, &mut FnGen) -> Result<(), String>,
+) -> Result<u32, String> {
+    if let Some(&index) = c.helpers.get(&(kind, ty.clone())) {
+        return Ok(index);
+    }
+    let index = c.m.add_func(func_ty);
+    c.helpers.insert((kind, ty.clone()), index);
+    let anyref = ValType::Ref(wasm_encoder::RefType::ANYREF);
+    let mut f = FnGen::new(std::rc::Rc::new([]), vec![anyref], Ty::Nil, false);
+    make(c, &mut f)?;
+    c.m.define_func(index, f.finish()?);
+    Ok(index)
+}
+
+/// The two lists of what a program owes a drop to later: fields a call
+/// replaced (dropped when it returns), and globals replaced (dropped when
+/// the program ends). Each is an array and a length, in globals.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Owed {
+    Deferred,
+    Retired,
+}
+
+fn owed_globals(c: &mut Compiler, which: Owed) -> (u32, u32) {
+    let globals = c.owed_globals();
+    match which {
+        Owed::Deferred => (globals[0], globals[1]),
+        Owed::Retired => (globals[2], globals[3]),
+    }
+}
+
+/// The length of a list of what is owed.
+pub fn owed_len(c: &mut Compiler, which: Owed) -> u32 {
+    owed_globals(c, which).1
+}
+
+/// Add a value (an `anyref`) and the function dropping it to a list of
+/// what is owed.
+pub fn owe(c: &mut Compiler, which: Owed) -> u32 {
+    let (arr, len) = owed_globals(c, which);
+    let anyref = ValType::Ref(wasm_encoder::RefType::ANYREF);
+    let drop_fn = ValType::Ref(wasm_encoder::RefType {
+        nullable: false,
+        heap_type: HeapType::Concrete(rt::ty::drop_fn),
+    });
+    let kind = match which {
+        Owed::Deferred => "owe deferred",
+        Owed::Retired => "owe retired",
+    };
+    helper(c, kind, &Ty::Nil, vec![anyref, drop_fn], None, |_, f| {
+        let grown = f.local(reference(rt::ty::owed_list));
+        // Full (or not made yet): twice as big, and room for a few more.
+        f.emit(I::GlobalGet(arr));
+        f.emit(I::RefIsNull);
+        f.open(I::If(BlockType::Result(ValType::I32)));
+        f.emit(I::I32Const(1));
+        f.emit(I::Else);
+        f.emit(I::GlobalGet(len));
+        f.emit(I::GlobalGet(arr));
+        f.emit(I::ArrayLen);
+        f.emit(I::I32GeU);
+        f.close();
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::GlobalGet(len));
+        f.emit(I::I32Const(2));
+        f.emit(I::I32Mul);
+        f.emit(I::I32Const(4));
+        f.emit(I::I32Add);
+        f.emit(I::ArrayNewDefault(rt::ty::owed_list));
+        f.emit(I::LocalSet(grown));
+        f.emit(I::GlobalGet(arr));
+        f.emit(I::RefIsNull);
+        f.emit(I::I32Eqz);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::LocalGet(grown));
+        f.emit(I::I32Const(0));
+        f.emit(I::GlobalGet(arr));
+        f.emit(I::I32Const(0));
+        f.emit(I::GlobalGet(len));
+        f.emit(I::ArrayCopy {
+            array_type_index_dst: rt::ty::owed_list,
+            array_type_index_src: rt::ty::owed_list,
+        });
+        f.close();
+        f.emit(I::LocalGet(grown));
+        f.emit(I::GlobalSet(arr));
+        f.close();
+        f.emit(I::GlobalGet(arr));
+        f.emit(I::GlobalGet(len));
+        f.emit(I::LocalGet(0));
+        f.emit(I::LocalGet(1));
+        f.emit(I::StructNew(rt::ty::owed));
+        f.emit(I::ArraySet(rt::ty::owed_list));
+        f.emit(I::GlobalGet(len));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Add);
+        f.emit(I::GlobalSet(len));
+        Ok(())
+    })
+    .expect("a small helper compiles")
+}
+
+/// Drop what a list of what is owed holds past `mark` (an i32 parameter),
+/// cutting it back to `mark`: deferred ones the last first, retired ones
+/// in order, as the interpreter does. Returns the first failure's message
+/// (or null), for the caller to throw.
+pub fn settle(c: &mut Compiler, which: Owed) -> u32 {
+    let (arr, len) = owed_globals(c, which);
+    let kind = match which {
+        Owed::Deferred => "settle deferred",
+        Owed::Retired => "settle retired",
+    };
+    helper(
+        c,
+        kind,
+        &Ty::Nil,
+        vec![ValType::I32],
+        Some(reference(rt::ty::bytes)),
+        |c, f| {
+            let first = f.local(reference(rt::ty::bytes));
+            let i = f.local(ValType::I32);
+            let end = f.local(ValType::I32);
+            let owed = f.local(reference(rt::ty::owed));
+            let items = f.local(reference(rt::ty::owed_list));
+            // Taken off the list first: a drop may owe more.
+            f.emit(I::GlobalGet(len));
+            f.emit(I::LocalSet(end));
+            f.emit(I::GlobalGet(arr));
+            f.emit(I::LocalSet(items));
+            f.emit(I::LocalGet(0));
+            f.emit(I::GlobalSet(len));
+            // A new array for what the drops owe, holding what stays.
+            f.emit(I::LocalGet(items));
+            f.emit(I::RefIsNull);
+            f.emit(I::I32Eqz);
+            f.open(I::If(BlockType::Empty));
+            f.emit(I::LocalGet(items));
+            f.emit(I::ArrayLen);
+            f.emit(I::ArrayNewDefault(rt::ty::owed_list));
+            f.emit(I::GlobalSet(arr));
+            f.emit(I::GlobalGet(arr));
+            f.emit(I::I32Const(0));
+            f.emit(I::LocalGet(items));
+            f.emit(I::I32Const(0));
+            f.emit(I::LocalGet(0));
+            f.emit(I::ArrayCopy {
+                array_type_index_dst: rt::ty::owed_list,
+                array_type_index_src: rt::ty::owed_list,
+            });
+            f.close();
+            let done = f.open(I::Block(BlockType::Empty));
+            let top = f.open(I::Loop(BlockType::Empty));
+            match which {
+                Owed::Deferred => {
+                    // From the end down to the mark.
+                    f.emit(I::LocalGet(end));
+                    f.emit(I::LocalGet(0));
+                    f.emit(I::I32LeS);
+                    f.br_if(done);
+                    f.emit(I::LocalGet(end));
+                    f.emit(I::I32Const(1));
+                    f.emit(I::I32Sub);
+                    f.emit(I::LocalTee(end));
+                    f.emit(I::LocalSet(i));
+                }
+                Owed::Retired => {
+                    // From the mark up.
+                    f.emit(I::LocalGet(0));
+                    f.emit(I::LocalGet(end));
+                    f.emit(I::I32GeS);
+                    f.br_if(done);
+                    f.emit(I::LocalGet(0));
+                    f.emit(I::LocalSet(i));
+                    f.emit(I::LocalGet(0));
+                    f.emit(I::I32Const(1));
+                    f.emit(I::I32Add);
+                    f.emit(I::LocalSet(0));
+                }
+            }
+            f.emit(I::LocalGet(items));
+            f.emit(I::LocalGet(i));
+            f.emit(I::ArrayGet(rt::ty::owed_list));
+            f.emit(I::LocalSet(owed));
+            f.guarded(c, first, |f| {
+                f.emit(I::LocalGet(owed));
+                f.emit(I::StructGet {
+                    struct_type_index: rt::ty::owed,
+                    field_index: 0,
+                });
+                f.emit(I::LocalGet(owed));
+                f.emit(I::StructGet {
+                    struct_type_index: rt::ty::owed,
+                    field_index: 1,
+                });
+                f.emit(I::CallRef(rt::ty::drop_fn));
+                Ok(())
+            })?;
+            f.br(top);
+            f.close();
+            f.close();
+            f.emit(I::LocalGet(first));
+            Ok(())
+        },
+    )
     .expect("a small helper compiles")
 }

@@ -197,6 +197,42 @@ impl Interp {
         }
     }
 
+    /// Run a whole program as compiled code runs it: each top-level
+    /// statement in turn, then what one makes and does not keep drops;
+    /// once all ran, what globals held before they were defined again
+    /// drops, then what they hold, by name. Stops at the first error,
+    /// which it returns (its message, without where it happened).
+    pub fn run_program(&mut self, program: &Block) -> Result<(), String> {
+        self.start();
+        self.hoist_globals(program);
+        let message = |flow: Flow| match flow {
+            Flow::Error(e) => e.message,
+            _ => "return, break or continue outside where it belongs".into(),
+        };
+        for stmt in &program.stmts {
+            let value = self.run_top(stmt).map_err(|e| e.message)?;
+            if matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr)) {
+                self.drop_value(value).map_err(message)?;
+            }
+        }
+        let mut held: Vec<(&Rc<str>, &Value)> = self
+            .globals
+            .iter()
+            .filter(|(_, value)| value.holds_resource())
+            .collect();
+        held.sort_by_key(|(name, _)| *name);
+        let mut values = std::mem::take(&mut self.retired);
+        values.extend(held.into_iter().map(|(_, value)| value.clone()));
+        let mut first = Ok(());
+        for value in values {
+            let dropped = self.drop_value(value).map_err(message);
+            if first.is_ok() {
+                first = dropped;
+            }
+        }
+        first
+    }
+
     /// Drop every global's resources, as the session forgets them.
     pub fn drop_globals(&mut self) -> Result<(), String> {
         let mut held: Vec<(&Rc<str>, &Value)> = self
@@ -1396,7 +1432,7 @@ pub fn is_place(expr: &Expr) -> bool {
 }
 
 /// Whether `pattern` names what it matches, or some part of it.
-fn binds(pattern: &Pattern) -> bool {
+pub(crate) fn binds(pattern: &Pattern) -> bool {
     match pattern {
         Pattern::Bind(_) => true,
         Pattern::Case(_, Some(inner)) => binds(inner),
