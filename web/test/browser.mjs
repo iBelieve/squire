@@ -111,7 +111,11 @@ try {
 
   // The Compile tab compiles its first example and shows the program's
   // part of the module.
+  // Switching programs while the first one compiles compiles the new one.
   await page.click("#tab-compile");
+  await page.selectOption("#program-example", "shapes");
+  await page.waitForFunction(() => document.getElementById("wat").innerText.includes("(func $Shape.area"));
+  await page.selectOption("#program-example", "fib");
   assert.ok(page.url().endsWith("#compile"));
   const wat = page.locator("#wat");
   await page.waitForFunction(() => document.getElementById("wat").innerText.includes("(func $fib"));

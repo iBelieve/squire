@@ -21,6 +21,8 @@ export class CompileTab {
     /** The last compile: `{ bytes, wat }`, or null. */
     this.result = null;
     this.compiling = false;
+    /** Whether to compile again when the compile running now is done. */
+    this.again = false;
 
     const shared = new URLSearchParams(location.hash.slice(1)).get("program");
     const [source] = shared === null ? [] : decodeInputs(shared);
@@ -64,6 +66,8 @@ export class CompileTab {
 
   async compile() {
     if (this.compiling) {
+      // Compile again once this one is done, with what the editor has then.
+      this.again = true;
       return;
     }
     this.compiling = true;
@@ -85,6 +89,11 @@ export class CompileTab {
       this.compiling = false;
       this.button.disabled = false;
       this.button.textContent = "Compile";
+    }
+    if (this.again) {
+      this.again = false;
+      this.compile();
+      return;
     }
     this.show();
   }
