@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run the same checks as CI: formatting, lints, unit tests (also under Miri
 # if a nightly toolchain with Miri is installed), cargo-deny and ShellCheck
-# when installed, and the QEMU end-to-end test.
+# when installed, the web REPL's tests when npm is installed, and the QEMU
+# end-to-end test.
 #
 #   tools/check.sh [--fix]    --fix applies rustfmt instead of checking it
 set -euo pipefail
@@ -61,6 +62,22 @@ if command -v shellcheck >/dev/null; then
     shellcheck "$root"/tools/*.sh
 else
     step "skipping shellcheck (not installed)"
+fi
+
+if command -v npm >/dev/null; then
+    step "web REPL"
+    (cd web && npm ci --silent)
+    "$root/tools/build-web.sh"
+    (cd web && npm test)
+    # The browser test needs Chromium: Playwright's own, or CHROMIUM_PATH.
+    if [[ -n "${CHROMIUM_PATH:-}" ]] ||
+        (cd web && node -e 'process.exit(require("fs").existsSync(require("playwright").chromium.executablePath()) ? 0 : 1)'); then
+        (cd web && npm run test:browser)
+    else
+        step "skipping the web REPL's browser test (cd web && npx playwright install chromium)"
+    fi
+else
+    step "skipping the web REPL (npm not installed)"
 fi
 
 step "QEMU end-to-end test"
