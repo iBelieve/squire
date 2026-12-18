@@ -6,11 +6,21 @@
 //! functions can be generic. The checker keeps the types of globals from
 //! one input to the next, and lets a global change its type only while no
 //! other global uses it: redefining a function in place is how Squire is
-//! changed live, and its callers stay checked.
+//! changed live, and its callers stay checked. Records and enums are
+//! nominal, defined at the top level, and follow the same rule: a type
+//! changes only along with the code that uses it.
+//!
+//! Records and enums are shaped like WIT's types, so they can cross a
+//! component boundary as they are: a record is a WIT record, and an enum
+//! is a WIT `enum` if no case holds a value, or a WIT `variant` if some do
+//! (each case holds at most one).
 
-use crate::ast::{BinOp, Block, Expr, FnDef, StmtKind, Target, TypeExpr, UnOp};
+use crate::ast::{
+    BinOp, Block, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, TypeDef, TypeExpr, UnOp,
+};
 use crate::builtins;
 use crate::types::{Scheme, Ty};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
@@ -33,8 +43,11 @@ type Checked<T> = Result<T, String>;
 /// How a name was defined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// By `let`: a variable, which can be assigned.
+    /// By `let` (or a parameter, a loop's variable, a pattern): a name for
+    /// a value, which cannot be assigned.
     Let,
+    /// By `var`: a variable, which can be assigned.
+    Var,
     /// By `fn`: redefined only by another `fn`.
     Fn,
 }
@@ -56,6 +69,68 @@ pub enum Shown {
     Value(String),
     /// A global was defined with this type.
     Defined(Rc<str>, String),
+    /// Something else to say: `record Point`.
+    Note(String),
+}
+
+/// What a record or enum holds, in [`Ty`]s: [`Ty::Param`] for its type
+/// parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Body {
+    Record(Vec<(Rc<str>, Ty)>),
+    Enum(Vec<(Rc<str>, Option<Ty>)>),
+}
+
+impl Body {
+    /// Whether a field or case holds the type `name`, anywhere in its type.
+    fn mentions(&self, name: &str) -> bool {
+        match self {
+            Body::Record(fields) => fields.iter().any(|(_, ty)| ty.mentions(name)),
+            Body::Enum(cases) => cases
+                .iter()
+                .any(|(_, ty)| ty.as_ref().is_some_and(|ty| ty.mentions(name))),
+        }
+    }
+}
+
+/// A record or enum.
+#[derive(Debug, Clone)]
+pub struct TypeInfo {
+    /// How many type parameters it takes (only the built-in Option and
+    /// Result take any, for now).
+    pub params: usize,
+    pub body: Body,
+    /// Its definition, for `:show`; none for built-in types.
+    pub source: Option<Rc<str>>,
+}
+
+/// Names of built-in types, which cannot be defined again.
+const BUILT_IN_TYPES: &[&str] = &[
+    "Nil", "Bool", "Int", "Float", "Str", "Range", "List", "Option", "Result",
+];
+
+/// The built-in enums: `Option<T>` and `Result<T, E>`.
+fn built_in_type(name: &str) -> Option<TypeInfo> {
+    let case = |name: &str, holds: Option<u32>| (Rc::from(name), holds.map(Ty::Param));
+    let body = match name {
+        "Option" => Body::Enum(vec![case("Some", Some(0)), case("None", None)]),
+        "Result" => Body::Enum(vec![case("Ok", Some(0)), case("Err", Some(1))]),
+        _ => return None,
+    };
+    Some(TypeInfo {
+        params: if name == "Option" { 1 } else { 2 },
+        body,
+        source: None,
+    })
+}
+
+/// The built-in enum a built-in case belongs to.
+pub fn built_in_case(name: &str) -> Option<&'static str> {
+    match name {
+        "Some" | "None" => Some("Option"),
+        "Ok" | "Err" => Some("Result"),
+        _ => None,
+    }
 }
 
 struct Local {
@@ -76,6 +151,10 @@ pub struct Checker {
     /// Local scopes, innermost last; none at the top level.
     scopes: Vec<HashMap<Rc<str>, Local>>,
     globals: BTreeMap<Rc<str>, Global>,
+    /// Records and enums defined so far (not the built-in ones).
+    types: BTreeMap<Rc<str>, TypeInfo>,
+    /// Each case of a defined enum, and its enum.
+    cases: BTreeMap<Rc<str>, Rc<str>>,
     fns: Vec<FnCtx>,
     /// Loops at the top level, outside any function.
     top_loops: u32,
@@ -85,8 +164,8 @@ pub struct Checker {
     /// uses (`fs.push(fn() { y })`): nothing says where that code went, so
     /// their types are pinned.
     pinned: BTreeSet<Rc<str>>,
-    /// The globals the code of the current top-level statement uses inside
-    /// functions: code that reads them again later.
+    /// The globals and types the code of the current top-level statement
+    /// uses inside functions: code that reads them again later.
     uses: BTreeSet<Rc<str>>,
     line: u32,
 }
@@ -99,6 +178,8 @@ pub const MAX_TYPE_SIZE: usize = 200;
 #[derive(Clone)]
 pub struct Saved {
     globals: BTreeMap<Rc<str>, Global>,
+    types: BTreeMap<Rc<str>, TypeInfo>,
+    cases: BTreeMap<Rc<str>, Rc<str>>,
     pinned: BTreeSet<Rc<str>>,
 }
 
@@ -112,13 +193,34 @@ impl Checker {
     pub fn save(&self) -> Saved {
         Saved {
             globals: self.globals.clone(),
+            types: self.types.clone(),
+            cases: self.cases.clone(),
             pinned: self.pinned.clone(),
         }
     }
 
     pub fn restore(&mut self, saved: Saved) {
         self.globals = saved.globals;
+        self.types = saved.types;
+        self.cases = saved.cases;
         self.pinned = saved.pinned;
+    }
+
+    /// The records and enums defined so far.
+    pub fn types(&self) -> &BTreeMap<Rc<str>, TypeInfo> {
+        &self.types
+    }
+
+    /// The record or enum `name`, built in or defined.
+    pub fn type_info(&self, name: &str) -> Option<TypeInfo> {
+        built_in_type(name).or_else(|| self.types.get(name).cloned())
+    }
+
+    /// The enum the case `name` belongs to.
+    pub fn case_type(&self, name: &str) -> Option<Rc<str>> {
+        built_in_case(name)
+            .map(Rc::from)
+            .or_else(|| self.cases.get(name).cloned())
     }
 
     /// Check a top-level `program`. On success its globals are defined;
@@ -166,7 +268,7 @@ impl Checker {
                     let ty = self.expr(expr)?;
                     (Shown::Nothing, Some(ty))
                 }
-                StmtKind::Let(name, _, _) => {
+                StmtKind::Let(name, ..) => {
                     self.stmt(&stmt.kind)?;
                     let uses = std::mem::take(&mut self.uses);
                     let global = self.globals.get_mut(name).expect("defined");
@@ -180,6 +282,13 @@ impl Checker {
                     let global = self.globals.get_mut(name).expect("defined");
                     global.uses = uses;
                     (Shown::Defined(name.clone(), String::new()), None)
+                }
+                StmtKind::Type(def) => {
+                    let kind = match def.body {
+                        TypeBody::Record(_) => "record",
+                        TypeBody::Enum(_) => "enum",
+                    };
+                    (Shown::Note(format!("{kind} {}", def.name)), None)
                 }
                 kind => {
                     self.stmt(kind)?;
@@ -279,15 +388,66 @@ impl Checker {
                 if !users.is_empty() {
                     self.line = program.stmts[def].line;
                     return Err(format!(
-                        "{name} would change type from {} to {scheme}, but {} uses it: redefine {} too, in the same input{}",
+                        "{name} would change type from {} to {scheme}, but {} {} it: redefine {} too, in the same input{}",
                         old.scheme,
                         users.join(", "),
+                        if users.len() == 1 { "uses" } else { "use" },
                         if users.len() == 1 { "it" } else { "them" },
                         if by_let { ", after it" } else { "" },
                     ));
                 }
             }
             self.globals.get_mut(name).expect("defined").scheme = scheme;
+        }
+        // A type that changes takes the code that uses it along: its values
+        // and the functions that make or look into them.
+        for stmt in &program.stmts {
+            let StmtKind::Type(def) = &stmt.kind else {
+                continue;
+            };
+            let name = &def.name;
+            let Some(old) = saved.types.get(name) else {
+                continue;
+            };
+            if old.body == self.types[name].body {
+                continue;
+            }
+            // The types that hold it, as they were, change with it: a
+            // value of one may hold a value of the old shape.
+            let mut changed = vec![name.clone()];
+            let mut i = 0;
+            while i < changed.len() {
+                let inner = changed[i].clone();
+                for (outer, info) in &saved.types {
+                    if !changed.contains(outer) && info.body.mentions(&inner) {
+                        changed.push(outer.clone());
+                    }
+                }
+                i += 1;
+            }
+            let mut users: Vec<String> = saved
+                .globals
+                .iter()
+                .filter(|(user, g)| {
+                    !defined.contains(*user)
+                        && changed
+                            .iter()
+                            .any(|name| g.uses.contains(name) || g.scheme.ty.mentions(name))
+                })
+                .map(|(user, _)| user.to_string())
+                .collect();
+            if changed.iter().any(|name| saved.pinned.contains(name)) {
+                users.push("code stored by an earlier input".into());
+            }
+            if !users.is_empty() {
+                self.line = stmt.line;
+                return Err(format!(
+                    "{name} would change, but {} {} it: redefine {} too, in the same input",
+                    users.join(", "),
+                    if users.len() == 1 { "uses" } else { "use" },
+                    if users.len() == 1 { "it" } else { "them" },
+                ));
+            }
         }
         Ok(())
     }
@@ -306,6 +466,14 @@ impl Checker {
                 }
             }
             (shown, None) => shown.clone(),
+        }
+    }
+
+    /// Note that the code being checked uses the type `name`, if it is in a
+    /// function: if the type changes, that code must change with it.
+    fn use_type(&mut self, name: &Rc<str>) {
+        if !self.fns.is_empty() && built_in_type(name).is_none() {
+            self.uses.insert(name.clone());
         }
     }
 
@@ -347,6 +515,7 @@ impl Checker {
         match self.resolve(ty) {
             Ty::List(item) => Ty::list(self.zonk(&item)),
             Ty::Fn(params, ret) => Ty::func(params.iter().map(|p| self.zonk(p)).collect(), self.zonk(&ret)),
+            Ty::Named(name, args) => Ty::Named(name, args.iter().map(|a| self.zonk(a)).collect()),
             ty => ty,
         }
     }
@@ -356,6 +525,7 @@ impl Checker {
             Ty::Var(w) => v == w,
             Ty::List(item) => self.occurs(v, &item),
             Ty::Fn(params, ret) => self.occurs(v, &ret) || params.iter().any(|p| self.occurs(v, p)),
+            Ty::Named(_, args) => args.iter().any(|a| self.occurs(v, a)),
             _ => false,
         }
     }
@@ -377,6 +547,9 @@ impl Checker {
                 ap.len() == bp.len()
                     && ap.iter().zip(bp.iter()).all(|(a, b)| self.unify(a, b))
                     && self.unify(ar, br)
+            }
+            (Ty::Named(a, aa), Ty::Named(b, ba)) => {
+                a == b && aa.len() == ba.len() && aa.iter().zip(ba.iter()).all(|(a, b)| self.unify(a, b))
             }
             (a, b) => a == b,
         }
@@ -427,18 +600,52 @@ impl Checker {
     }
 
     fn var(&mut self, name: &str) -> Checked<Ty> {
-        match self.scheme_of(name) {
-            Some(scheme) => Ok(self.instantiate(&scheme)),
-            None if builtins::find(name).is_some() => Err(format!(
-                "{name} is built in: call it, or pass fn(x) {{ {name}(x) }} instead"
-            )),
-            None => Err(format!("{name} is not defined")),
+        if let Some(scheme) = self.scheme_of(name) {
+            return Ok(self.instantiate(&scheme));
         }
+        if let Some((ty, holds)) = self.case(name) {
+            if holds.is_some() {
+                return Err(format!(
+                    "{name} holds a value: write {name}(x), or pass fn(x) {{ {name}(x) }}"
+                ));
+            }
+            return Ok(ty);
+        }
+        if builtins::find(name).is_some() {
+            return Err(format!(
+                "{name} is built in: call it, or pass fn(x) {{ {name}(x) }} instead"
+            ));
+        }
+        if let Some(info) = self.type_info(name) {
+            return Err(match info.body {
+                Body::Record(_) => format!("{name} is a type: make one with {name} {{ ... }}"),
+                Body::Enum(_) => format!("{name} is a type: make one with one of its cases"),
+            });
+        }
+        Err(format!("{name} is not defined"))
+    }
+
+    /// The case `name`: the type it makes (with fresh unknowns for its
+    /// enum's type parameters) and the type of the value it holds.
+    fn case(&mut self, name: &str) -> Option<(Ty, Option<Ty>)> {
+        let owner = self.case_type(name)?;
+        let info = self.type_info(&owner)?;
+        let Body::Enum(cases) = &info.body else {
+            return None;
+        };
+        let vars: Vec<Ty> = (0..info.params).map(|_| self.fresh()).collect();
+        let holds = cases.iter().find(|(c, _)| **c == *name)?.1.as_ref();
+        let holds = holds.map(|ty| replace_params(ty, &vars));
+        self.use_type(&owner);
+        Some((Ty::Named(owner, vars.into()), holds))
     }
 
     fn define(&mut self, name: &Rc<str>, ty: Ty, kind: Kind) -> Checked<()> {
         if builtins::find(name).is_some() {
             return Err(format!("{name} is built in: pick another name"));
+        }
+        if let Some(owner) = self.case_type(name) {
+            return Err(format!("{name} is a case of {owner}: pick another name"));
         }
         match self.scopes.last_mut() {
             Some(scope) => {
@@ -479,7 +686,7 @@ impl Checker {
 
     // Types as written.
 
-    fn type_expr(&self, te: &TypeExpr) -> Checked<Ty> {
+    fn type_expr(&mut self, te: &TypeExpr) -> Checked<Ty> {
         Ok(match te {
             TypeExpr::Fn(params, ret) => Ty::func(
                 params.iter().map(|p| self.type_expr(p)).collect::<Checked<_>>()?,
@@ -515,9 +722,18 @@ impl Checker {
                         return Ok(Ty::list(self.type_expr(&args[0])?));
                     }
                     _ => {
-                        return Err(format!(
-                            "unknown type {name} (the types: Nil, Bool, Int, Float, Str, Range, List<T>, fn(T) -> U)"
-                        ));
+                        let Some(info) = self.type_info(name) else {
+                            return Err(format!(
+                                "unknown type {name} (the types: Nil, Bool, Int, Float, Str, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+                            ));
+                        };
+                        arity(info.params)?;
+                        let args = args
+                            .iter()
+                            .map(|a| self.type_expr(a))
+                            .collect::<Checked<Vec<_>>>()?;
+                        self.use_type(name);
+                        return Ok(Ty::Named(name.clone(), args.into()));
                     }
                 };
                 arity(0)?;
@@ -531,11 +747,13 @@ impl Checker {
     /// Define the block's named functions before its statements run, so
     /// they can call each other in any order.
     fn hoist(&mut self, block: &Block) -> Checked<()> {
+        self.define_types(block)?;
         let mut names = BTreeSet::new();
         for stmt in &block.stmts {
             let name = match &stmt.kind {
                 StmtKind::Let(name, ..) => name,
                 StmtKind::Fn(def) => def.name.as_ref().expect("named"),
+                StmtKind::Type(def) => &def.name,
                 _ => continue,
             };
             if !names.insert(name.clone()) {
@@ -553,8 +771,11 @@ impl Checker {
                     return Err("only top-level functions can be generic".into());
                 }
                 let name = def.name.as_ref().expect("named");
+                if def.receiver.is_some() && !top {
+                    return Err("methods are defined at the top level, not inside a block".into());
+                }
                 if top {
-                    self.generics = def.generics.clone().into();
+                    self.generics = self.generics_of(def);
                 }
                 let ty = self.signature(def);
                 let ty = ty.and_then(|ty| self.define(name, ty, Kind::Fn));
@@ -567,14 +788,111 @@ impl Checker {
         Ok(())
     }
 
+    /// Define the block's records and enums, before anything else, so
+    /// they can refer to each other (and themselves) in any order.
+    fn define_types(&mut self, block: &Block) -> Checked<()> {
+        let defs: Vec<(&Stmt, &Rc<TypeDef>)> = block
+            .stmts
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StmtKind::Type(def) => Some((s, def)),
+                _ => None,
+            })
+            .collect();
+        let capital = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase());
+        for (stmt, def) in &defs {
+            self.line = stmt.line;
+            if !self.scopes.is_empty() {
+                return Err("records and enums are defined at the top level, not inside a block".into());
+            }
+            let name = &def.name;
+            if BUILT_IN_TYPES.contains(&&**name) {
+                return Err(format!("{name} is built in: pick another name"));
+            }
+            if !capital(name) {
+                return Err(format!(
+                    "type names start with a capital letter, like {}",
+                    capitalize(name)
+                ));
+            }
+            if let Some(owner) = self.case_type(name) {
+                return Err(format!("{name} is a case of {owner}: pick another name"));
+            }
+            // Every name first, so field types can name any of them.
+            self.types.insert(
+                name.clone(),
+                TypeInfo {
+                    params: 0,
+                    body: Body::Record(Vec::new()),
+                    source: Some(def.source.clone()),
+                },
+            );
+        }
+        // An enum defined again loses its old cases.
+        self.cases
+            .retain(|_, owner| !defs.iter().any(|(_, def)| def.name == *owner));
+        for (stmt, def) in &defs {
+            self.line = stmt.line;
+            let body = match &def.body {
+                TypeBody::Record(fields) => Body::Record(
+                    fields
+                        .iter()
+                        .map(|(field, te)| Ok((field.clone(), self.type_expr(te)?)))
+                        .collect::<Checked<_>>()?,
+                ),
+                TypeBody::Enum(cases) => {
+                    let mut out = Vec::new();
+                    for (case, te) in cases {
+                        if !capital(case) {
+                            return Err(format!(
+                                "case names start with a capital letter, like {}",
+                                capitalize(case)
+                            ));
+                        }
+                        if let Some(owner) = self.case_type(case) {
+                            return Err(format!("{case} is already a case of {owner}: pick another name"));
+                        }
+                        if self.globals.contains_key(case) || builtins::find(case).is_some() {
+                            return Err(format!("{case} is already defined: pick another name"));
+                        }
+                        self.cases.insert(case.clone(), def.name.clone());
+                        let ty = match te {
+                            Some(te) => Some(self.type_expr(te)?),
+                            None => None,
+                        };
+                        out.push((case.clone(), ty));
+                    }
+                    Body::Enum(out)
+                }
+            };
+            self.types.get_mut(&def.name).expect("defined").body = body;
+        }
+        Ok(())
+    }
+
     /// A function's type from its signature: unknowns where it leaves
     /// types out.
+    /// A function's type parameters: a method's receiver can name some
+    /// (`List<T>`) or be one instance of its type (`List<Int>`).
+    fn generics_of(&self, def: &FnDef) -> Rc<[Rc<str>]> {
+        let Some(TypeExpr::Named(_, args)) = &def.receiver else {
+            return def.generics.clone().into();
+        };
+        let known = |name: &Rc<str>| {
+            args.iter()
+                .any(|a| matches!(a, TypeExpr::Named(n, _) if n == name))
+                && (BUILT_IN_TYPES.contains(&&**name) || self.types.contains_key(name))
+        };
+        def.generics.iter().filter(|g| !known(g)).cloned().collect()
+    }
+
     fn signature(&mut self, def: &FnDef) -> Checked<Ty> {
         let mut params = Vec::new();
-        for param in &def.params {
-            params.push(match &param.ty {
-                Some(te) => self.type_expr(te)?,
-                None if def.name.is_some() => {
+        for (i, param) in def.params.iter().enumerate() {
+            params.push(match (&param.ty, &def.receiver) {
+                (None, Some(receiver)) if i == 0 => self.type_expr(receiver)?,
+                (Some(te), _) => self.type_expr(te)?,
+                (None, _) if def.name.is_some() => {
                     return Err(format!(
                         "{}: give the parameter {} a type, like {}: Int",
                         def.name.as_deref().unwrap_or("fn"),
@@ -582,12 +900,12 @@ impl Checker {
                         param.name
                     ));
                 }
-                None => self.fresh(),
+                (None, _) => self.fresh(),
             });
         }
         let ret = match &def.ret {
             Some(te) => self.type_expr(te)?,
-            None if !def.generics.is_empty() => {
+            None if def.name.is_some() && !self.generics_of(def).is_empty() => {
                 return Err("generic functions need a result type: fn f<T>(x: T) -> T".into());
             }
             None => self.fresh(),
@@ -616,7 +934,7 @@ impl Checker {
     fn stmt(&mut self, stmt: &StmtKind) -> Checked<Ty> {
         match stmt {
             StmtKind::Expr(expr) => self.expr(expr),
-            StmtKind::Let(name, te, value) => {
+            StmtKind::Let(name, te, value, mutable) => {
                 let ty = match te {
                     Some(te) => {
                         let ty = self.type_expr(te)?;
@@ -625,14 +943,16 @@ impl Checker {
                     }
                     None => self.expr(value)?,
                 };
-                self.define(name, ty, Kind::Let)?;
+                self.define(name, ty, if mutable.0 { Kind::Var } else { Kind::Let })?;
                 Ok(Ty::Nil)
             }
+            // Defined before the program's statements.
+            StmtKind::Type(_) => Ok(Ty::Nil),
             StmtKind::Fn(def) => {
                 let name = def.name.as_ref().expect("named");
                 let top = self.scopes.is_empty();
                 if top {
-                    self.generics = def.generics.clone().into();
+                    self.generics = self.generics_of(def);
                 }
                 let ty = match self.scopes.iter().rev().find_map(|s| s.get(name)) {
                     Some(local) => local.ty.clone(),
@@ -649,12 +969,17 @@ impl Checker {
                 match target {
                     Target::Var(name) => {
                         match self.kind_of(name) {
-                            Some(Kind::Let) => {}
+                            Some(Kind::Var) => {}
+                            Some(Kind::Let) => {
+                                return Err(format!(
+                                    "{name} cannot change: define it with var {name} = ... to make it a variable"
+                                ));
+                            }
                             Some(Kind::Fn) => {
                                 return Err(format!("{name} is a function: redefine it with fn"));
                             }
                             None => {
-                                return Err(format!("{name} is not defined: let {name} = ... defines it"));
+                                return Err(format!("{name} is not defined: var {name} = ... defines it"));
                             }
                         }
                         let ty = self.var(name)?;
@@ -788,6 +1113,7 @@ impl Checker {
             match c.resolve(ty) {
                 Ty::List(item) => count(c, &item, budget),
                 Ty::Fn(params, ret) => params.iter().all(|p| count(c, p, budget)) && count(c, &ret, budget),
+                Ty::Named(_, args) => args.iter().all(|a| count(c, a, budget)),
                 _ => true,
             }
         }
@@ -865,10 +1191,7 @@ impl Checker {
                     }
                 }
             }
-            Expr::Method(receiver, name, args) => {
-                let args: Vec<&Expr> = std::iter::once(&**receiver).chain(args.iter()).collect();
-                self.call_named(name, &args)?
-            }
+            Expr::Method(receiver, name, args, chosen) => self.method_call(receiver, name, args, chosen)?,
             Expr::Index(base, index) => {
                 let base_ty = self.expr(base)?;
                 self.expect(index, &Ty::Int, "the index")?;
@@ -932,7 +1255,249 @@ impl Checker {
                 self.function(def, &ty)?;
                 ty
             }
+            Expr::Interp(pieces) => {
+                for piece in pieces {
+                    if let Piece::Code(expr) = piece {
+                        self.expr(expr)?;
+                    }
+                }
+                Ty::Str
+            }
+            Expr::Record(name, fields, base) => self.record(name, fields, base.as_deref())?,
+            Expr::Field(base, field) => self.field(base, field)?,
+            Expr::Match(subject, arms) => {
+                let subject_ty = self.expr(subject)?;
+                let result = self.fresh();
+                for arm in arms {
+                    self.line = arm.line;
+                    self.scopes.push(HashMap::new());
+                    let ty = self
+                        .pattern(&arm.pattern, &subject_ty)
+                        .and_then(|()| self.expr(&arm.body));
+                    self.scopes.pop();
+                    let ty = ty?;
+                    if !self.unify(&ty, &result) {
+                        return Err(format!(
+                            "the arms of this match give different types, {} and {}: end them all with the same type",
+                            self.display(&result),
+                            self.display(&ty)
+                        ));
+                    }
+                }
+                let patterns: Vec<&Pattern> = arms.iter().map(|a| &a.pattern).collect();
+                match self.missing(&patterns, &subject_ty).as_deref() {
+                    None => {}
+                    Some("_") => {
+                        return Err(format!(
+                            "this match does not cover every {}: add an arm _ => ...",
+                            self.display(&subject_ty)
+                        ));
+                    }
+                    Some(missing) => {
+                        return Err(format!("this match does not cover {missing}: add an arm for it"));
+                    }
+                }
+                result
+            }
+            Expr::Try(inner) => {
+                let ty = self.expr(inner)?;
+                let Some(ret) = self.fns.last().map(|f| f.ret.clone()) else {
+                    return Err("? returns early, so it works only inside a function".into());
+                };
+                match self.resolve(&ty) {
+                    Ty::Named(name, args) if &*name == "Option" => {
+                        let returns = Ty::option(self.fresh());
+                        if !self.unify(&ret, &returns) {
+                            return Err(format!(
+                                "? on an Option returns None, but this function returns {}",
+                                self.display(&ret)
+                            ));
+                        }
+                        args[0].clone()
+                    }
+                    Ty::Named(name, args) if &*name == "Result" => {
+                        let returns = Ty::result(self.fresh(), args[1].clone());
+                        if !self.unify(&ret, &returns) {
+                            return Err(format!(
+                                "? on a {} returns its Err, but this function returns {}",
+                                self.display(&ty),
+                                self.display(&ret)
+                            ));
+                        }
+                        args[0].clone()
+                    }
+                    Ty::Var(_) => return Err("cannot tell the type of this, for its ?: add a type".into()),
+                    ty => {
+                        return Err(format!(
+                            "? works on an Option or a Result, not a {}",
+                            self.display(&ty)
+                        ));
+                    }
+                }
+            }
         })
+    }
+
+    /// `name { fields, ..base }`.
+    fn record(&mut self, name: &Rc<str>, fields: &[(Rc<str>, Expr)], base: Option<&Expr>) -> Checked<Ty> {
+        let Some(info) = self.type_info(name) else {
+            return Err(format!("unknown type {name}"));
+        };
+        let Body::Record(def) = &info.body else {
+            return Err(format!(
+                "{name} is an enum, not a record: make one with one of its cases"
+            ));
+        };
+        self.use_type(name);
+        let ty = Ty::Named(name.clone(), Rc::new([]));
+        for (field, value) in fields {
+            let Some((_, field_ty)) = def.iter().find(|(f, _)| f == field) else {
+                return Err(no_field(name, field, def));
+            };
+            self.expect(value, field_ty, &format!("the field {field}"))?;
+        }
+        match base {
+            Some(base) => self.expect(base, &ty, "the record after ..")?,
+            None => {
+                let missing: Vec<&str> = def
+                    .iter()
+                    .filter(|(f, _)| !fields.iter().any(|(g, _)| f == g))
+                    .map(|(f, _)| &**f)
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(format!(
+                        "{name} needs {} too (or ..other to copy the rest from another {name})",
+                        missing.join(", ")
+                    ));
+                }
+            }
+        }
+        Ok(ty)
+    }
+
+    /// `base.field`.
+    fn field(&mut self, base: &Expr, field: &Rc<str>) -> Checked<Ty> {
+        let ty = self.expr(base)?;
+        match self.resolve(&ty) {
+            Ty::Named(name, args) => {
+                let info = self.type_info(&name).expect("a known type");
+                match &info.body {
+                    Body::Record(fields) => match fields.iter().find(|(f, _)| f == field) {
+                        Some((_, field_ty)) => {
+                            self.use_type(&name);
+                            Ok(replace_params(field_ty, &args))
+                        }
+                        None => Err(no_field(&name, field, fields)),
+                    },
+                    Body::Enum(_) => Err(format!(
+                        "{} is an enum: match on it to see what it holds",
+                        self.display(&ty)
+                    )),
+                }
+            }
+            Ty::Var(_) => Err(format!(
+                "cannot tell the type of this, for its .{field}: add a type"
+            )),
+            ty => {
+                let method =
+                    type_key(&ty).is_some_and(|key| self.globals.contains_key(&*format!("{key}.{field}")));
+                let hint = if method || builtins::find(field).is_some() {
+                    format!(": call the method, like x.{field}()")
+                } else {
+                    String::new()
+                };
+                Err(format!("a {} has no field {field}{hint}", self.display(&ty)))
+            }
+        }
+    }
+
+    /// Check that `pattern` can match a `ty`, and define the names it binds.
+    fn pattern(&mut self, pattern: &Pattern, ty: &Ty) -> Checked<()> {
+        let literal = |c: &mut Self, lit: Ty, text: String| {
+            if c.unify(ty, &lit) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "the pattern {text} is a {lit}, but this matches a {}",
+                    c.display(ty)
+                ))
+            }
+        };
+        match pattern {
+            Pattern::Any => Ok(()),
+            Pattern::Bind(name) => self.define(name, ty.clone(), Kind::Let),
+            Pattern::Int(n) => literal(self, Ty::Int, n.to_string()),
+            Pattern::Str(s) => literal(self, Ty::Str, format!("{s:?}")),
+            Pattern::Bool(b) => literal(self, Ty::Bool, b.to_string()),
+            Pattern::Case(name, inner) => {
+                let Some((case_ty, holds)) = self.case(name) else {
+                    return Err(format!(
+                        "there is no case named {name} (in a pattern, a name with a capital letter is a case)"
+                    ));
+                };
+                if !self.unify(ty, &case_ty) {
+                    return Err(format!(
+                        "{name} is a case of {}, but this matches a {}",
+                        self.display(&case_ty),
+                        self.display(ty)
+                    ));
+                }
+                match (holds, inner) {
+                    (Some(holds), Some(inner)) => self.pattern(inner, &holds),
+                    (Some(_), None) => Err(format!(
+                        "{name} holds a value: match it with {name}(x), or {name}(_) to ignore it"
+                    )),
+                    (None, Some(_)) => Err(format!("{name} holds no value: write just {name}")),
+                    (None, None) => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// A value of type `ty` that none of `patterns` matches, as a pattern
+    /// (`_` for any), if there is one.
+    fn missing(&self, patterns: &[&Pattern], ty: &Ty) -> Option<String> {
+        if patterns
+            .iter()
+            .any(|p| matches!(p, Pattern::Any | Pattern::Bind(_)))
+        {
+            return None;
+        }
+        match self.resolve(ty) {
+            Ty::Bool => [true, false]
+                .into_iter()
+                .find(|b| !patterns.iter().any(|p| matches!(p, Pattern::Bool(c) if c == b)))
+                .map(|b| b.to_string()),
+            Ty::Named(name, args) => {
+                let info = self.type_info(&name)?;
+                let Body::Enum(cases) = &info.body else {
+                    return Some("_".into());
+                };
+                for (case, holds) in cases {
+                    let inner: Vec<Option<&Pattern>> = patterns
+                        .iter()
+                        .filter_map(|p| match p {
+                            Pattern::Case(c, inner) if c == case => Some(inner.as_deref()),
+                            _ => None,
+                        })
+                        .collect();
+                    if inner.is_empty() {
+                        return Some(match holds {
+                            Some(_) => format!("{case}(_)"),
+                            None => case.to_string(),
+                        });
+                    }
+                    if let Some(holds) = holds {
+                        let inner: Vec<&Pattern> = inner.into_iter().flatten().collect();
+                        if let Some(missing) = self.missing(&inner, &replace_params(holds, &args)) {
+                            return Some(format!("{case}({missing})"));
+                        }
+                    }
+                }
+                None
+            }
+            _ => Some("_".into()),
+        }
     }
 
     fn in_loop(&mut self, f: impl FnOnce(&mut Self) -> Checked<Ty>) -> Checked<Ty> {
@@ -978,12 +1543,90 @@ impl Checker {
         }
     }
 
+    /// `receiver.name(args)`: the method `name` of the receiver's type, or
+    /// else the built-in `name` with the receiver first.
+    fn method_call(
+        &mut self,
+        receiver: &Expr,
+        name: &Rc<str>,
+        args: &[Expr],
+        chosen: &RefCell<Option<Rc<str>>>,
+    ) -> Checked<Ty> {
+        let receiver_ty = self.expr(receiver)?;
+        let resolved = self.resolve(&receiver_ty);
+        if let Some(key) = type_key(&resolved) {
+            let method: Rc<str> = format!("{key}.{name}").into();
+            if let Some(scheme) = self.scheme_of(&method) {
+                let ty = self.instantiate(&scheme);
+                let Ty::Fn(params, ret) = ty else {
+                    return Err(format!("{method} is not a function"));
+                };
+                if params.len() != args.len() + 1 {
+                    let n = params.len() - 1;
+                    return Err(format!(
+                        "{method} takes {n} argument{}, not {}",
+                        if n == 1 { "" } else { "s" },
+                        args.len()
+                    ));
+                }
+                if !self.unify(&receiver_ty, &params[0]) {
+                    return Err(format!(
+                        "{method} works on {}, not {}",
+                        self.display(&params[0]),
+                        self.display(&receiver_ty)
+                    ));
+                }
+                for (i, (arg, param)) in args.iter().zip(params[1..].iter()).enumerate() {
+                    self.expect(arg, param, &format!("argument {} of {method}", i + 1))?;
+                }
+                *chosen.borrow_mut() = Some(method);
+                return Ok((*ret).clone());
+            }
+        }
+        if let Some(builtin) = builtins::find(name) {
+            *chosen.borrow_mut() = None;
+            let mut tys = vec![receiver_ty];
+            for arg in args {
+                tys.push(self.expr(arg)?);
+            }
+            return (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"));
+        }
+        if let Ty::Var(_) = resolved {
+            return Err(format!(
+                "cannot tell the type of this, for its .{name}(): add a type"
+            ));
+        }
+        match type_key(&resolved) {
+            None => Err(format!("a {} has no methods", self.display(&receiver_ty))),
+            Some(key) => {
+                let hint = if self.kind_of(name) == Some(Kind::Fn) {
+                    format!(": {name}(x) calls the function {name}")
+                } else {
+                    format!(": fn {key}.{name}(self) defines one")
+                };
+                Err(format!(
+                    "{} has no method {name}{hint}",
+                    self.display(&receiver_ty)
+                ))
+            }
+        }
+    }
+
     /// A call of the function named `name`: a variable, a global or a
     /// built-in.
     fn call_named(&mut self, name: &Rc<str>, args: &[&Expr]) -> Checked<Ty> {
-        if self.scheme_of(name).is_none()
-            && let Some(builtin) = builtins::find(name)
-        {
+        let defined = self.scheme_of(name).is_some();
+        if !defined && let Some((ty, holds)) = self.case(name) {
+            let Some(holds) = holds else {
+                return Err(format!("{name} holds no value: write just {name}"));
+            };
+            if args.len() != 1 {
+                return Err(format!("{name} holds one value, not {}", args.len()));
+            }
+            self.expect(args[0], &holds, &format!("the value in {name}"))?;
+            return Ok(ty);
+        }
+        if !defined && let Some(builtin) = builtins::find(name) {
             let mut tys = Vec::new();
             for arg in args {
                 tys.push(self.expr(arg)?);
@@ -1039,7 +1682,40 @@ fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
             params.iter().map(|p| replace_params(p, with)).collect(),
             replace_params(ret, with),
         ),
+        Ty::Named(name, args) => Ty::Named(
+            name.clone(),
+            args.iter().map(|a| replace_params(a, with)).collect(),
+        ),
         ty => ty.clone(),
+    }
+}
+
+/// The name methods of `ty` go under: `List` for `List<Int>`. Functions,
+/// unknowns and type parameters have none.
+pub fn type_key(ty: &Ty) -> Option<&str> {
+    Some(match ty {
+        Ty::Nil => "Nil",
+        Ty::Bool => "Bool",
+        Ty::Int => "Int",
+        Ty::Float => "Float",
+        Ty::Str => "Str",
+        Ty::Range => "Range",
+        Ty::List(_) => "List",
+        Ty::Named(name, _) => name,
+        Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return None,
+    })
+}
+
+fn no_field(name: &str, field: &str, fields: &[(Rc<str>, Ty)]) -> String {
+    let names: Vec<&str> = fields.iter().map(|(f, _)| &**f).collect();
+    format!("{name} has no field {field} (its fields: {})", names.join(", "))
+}
+
+fn capitalize(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 

@@ -40,7 +40,7 @@ fn expressions_show_their_value_and_type() {
 #[test]
 fn definitions_last_and_show_their_types() {
     assert_eq!(one("let x = 41"), "x : Int");
-    assert_eq!(eval(&["let x = 41", "x += 1", "x"]), ["42 : Int"]);
+    assert_eq!(eval(&["var x = 41", "x += 1", "x"]), ["42 : Int"]);
     assert_eq!(
         eval(&[
             "fn fib(n: Int) -> Int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }",
@@ -82,12 +82,12 @@ fn the_prelude_works() {
 #[test]
 fn loops_and_closures() {
     let program = "
-        let total = 0
+        var total = 0
         for i in 0..5 {
             if i == 3 { continue }
             total += i
         }
-        let n = 0
+        var n = 0
         while true {
             n += 1
             if n > 10 { break }
@@ -111,7 +111,7 @@ fn loops_and_closures() {
 fn closures_count() {
     let program = "
         fn counter() -> fn() -> Int {
-            let n = 0
+            var n = 0
             fn() { n += 1; n }
         }
         let c = counter()
@@ -184,7 +184,10 @@ fn type_errors_stop_a_program_before_it_runs() {
         one("fn f<T>(x: T) -> Int { x }"),
         "type error: f should return Int, but its last line is T"
     );
-    assert_eq!(one("1.x()"), "type error: no function named x");
+    assert_eq!(
+        one("1.x()"),
+        "type error: Int has no method x: fn Int.x(self) defines one"
+    );
     assert_eq!(
         one("let a = 1\nlet b: Str = a"),
         "type error: line 2: b should be Str, not Int"
@@ -266,11 +269,11 @@ fn runaway_programs_are_stopped() {
         "error: stopped after 10000000 steps: is there an endless loop?"
     );
     assert_eq!(
-        eval(&["let s = \"x\"; while true { s = s + s }"]),
+        eval(&["var s = \"x\"; while true { s = s + s }"]),
         ["s : Str", "error: strings can be at most 1 MiB"]
     );
     assert_eq!(
-        eval(&["let xs = [0]; while true { xs = xs + xs }"]),
+        eval(&["var xs = [0]; while true { xs = xs + xs }"]),
         ["xs : List<Int>", "error: lists can hold at most 1048576 items"]
     );
     let lines = eval(&["for i in 0..100000 { print(\"spam\") }"]);
@@ -350,7 +353,7 @@ fn commands() {
         ["fn sq(x: Int) -> Int {", "  x * x", "}"]
     );
     assert_eq!(lines(&mut session, ":show n"), ["let n: Int = 3"]);
-    assert!(lines(&mut session, ":show map")[0].starts_with("fn map<T, U>"));
+    assert!(lines(&mut session, ":show List.map")[0].starts_with("fn List<T>.map<U>"));
     assert_eq!(lines(&mut session, ":type sq(n) > 2"), ["Bool"]);
     assert_eq!(lines(&mut session, ":type [].len()"), ["Int"]);
     assert_eq!(lines(&mut session, ":reset"), ["forgot your definitions"]);
@@ -510,7 +513,7 @@ fn functions_defined_inside_calls_do_not_leak() {
     // A function that escapes keeps its scope.
     assert_eq!(
         eval(&[
-            "fn counter() -> fn() -> Int { let n = 0; fn up() -> Int { n += 1; n }; up }",
+            "fn counter() -> fn() -> Int { var n = 0; fn up() -> Int { n += 1; n }; up }",
             "let c = counter()",
             "c()",
             "c()"
@@ -527,4 +530,459 @@ fn ranges_are_not_limited_to_usize() {
         one("len(-9223372036854775807..9223372036854775807)"),
         "9223372036854775807 : Int"
     );
+}
+
+#[test]
+fn let_names_a_value_and_var_a_variable() {
+    assert_eq!(
+        eval(&["let x = 1", "x = 2"]),
+        ["type error: x cannot change: define it with var x = ... to make it a variable"]
+    );
+    assert_eq!(eval(&["var x = 1", "x += 2; x"]), ["3 : Int"]);
+    assert_eq!(
+        one("fn f(n: Int) -> Int { n += 1; n }"),
+        "type error: n cannot change: define it with var n = ... to make it a variable"
+    );
+    assert_eq!(
+        one("for i in 0..3 { i = 0 }"),
+        "type error: i cannot change: define it with var i = ... to make it a variable"
+    );
+    // A list named by let can still change inside.
+    assert_eq!(eval(&["let xs = [1]", "xs.push(2); xs"]), ["[1, 2] : List<Int>"]);
+    assert_eq!(eval(&["var n = 1", ":show n"]), ["var n: Int = 1"]);
+}
+
+#[test]
+fn strings_can_hold_code() {
+    assert_eq!(
+        eval(&["let name = \"Ada\"", "\"Hi, {name}! {1 + 1} {[1, 2]} {{ok}}\""]),
+        ["\"Hi, Ada! 2 [1, 2] {ok}\" : Str"]
+    );
+    assert_eq!(one(r#""{join(["a", "b"], ", ")}""#), r#""a, b" : Str"#);
+    assert_eq!(one(r#""{nope}""#), "type error: nope is not defined");
+    assert_eq!(
+        one(r#""{1 +}""#),
+        "syntax error: expected an expression, found the end of the input"
+    );
+    assert_eq!(
+        one(r#""a } b""#),
+        "syntax error: a } on its own in a string: write }} for one"
+    );
+    // A string in the code follows the same rule for braces.
+    assert_eq!(one(r#""{["a", "b"].join("}}")}""#), r#""a}b" : Str"#);
+    assert_eq!(
+        one(r#""{["a", "b"].join("}")}""#),
+        "syntax error: a } on its own in a string: write }} for one"
+    );
+}
+
+#[test]
+fn records() {
+    let point = "record Point { x: Int, y: Int }";
+    assert_eq!(one(point), "record Point");
+    assert_eq!(
+        eval(&[point, "let p = Point { x: 1, y: 2 }", "p"]),
+        ["Point { x: 1, y: 2 } : Point"]
+    );
+    // Fields in any order, the short form, and copying the rest.
+    assert_eq!(
+        eval(&[point, "let y = 5", "Point { y, x: 3 }"]),
+        ["Point { x: 3, y: 5 } : Point"]
+    );
+    assert_eq!(
+        eval(&[
+            point,
+            "let p = Point { x: 1, y: 2 }",
+            "[p.x + p.y, Point { y: 9, ..p }.y]"
+        ]),
+        ["[3, 9] : List<Int>"]
+    );
+    assert_eq!(
+        eval(&[point, "Point { x: 1, y: 2 } == Point { y: 2, x: 1 }"]),
+        ["true : Bool"]
+    );
+    assert_eq!(
+        eval(&[point, "Point { x: 1 }"]),
+        ["type error: Point needs y too (or ..other to copy the rest from another Point)"]
+    );
+    assert_eq!(
+        eval(&[point, "Point { x: 1, y: 2, z: 3 }"]),
+        ["type error: Point has no field z (its fields: x, y)"]
+    );
+    assert_eq!(
+        eval(&[point, "Point { x: 1, y: \"2\" }"]),
+        ["type error: the field y should be Int, not Str"]
+    );
+    assert_eq!(
+        eval(&[point, "let p = Point { x: 1, y: 2 }", "p.x = 3"]),
+        ["syntax error: a record's fields do not change: make a new one, like Point { x: ..., ..p }"]
+    );
+    // After if, while, for and match, a brace starts the block.
+    assert_eq!(
+        eval(&[
+            point,
+            "let p = Point { x: 1, y: 2 }",
+            "if p == (Point { x: 1, y: 2 }) { \"same\" } else { \"not\" }"
+        ]),
+        ["\"same\" : Str"]
+    );
+    // A record can hold itself, through an Option or a List.
+    assert_eq!(
+        eval(&[
+            "record Node { value: Int, next: Option<Node> }",
+            "Node { value: 1, next: Some(Node { value: 2, next: None }) }.next"
+        ]),
+        ["Some(Node { value: 2, next: None }) : Option<Node>"]
+    );
+    assert_eq!(eval(&[point, ":show Point"]), [point]);
+    assert_eq!(
+        one("record point { x: Int }"),
+        "type error: type names start with a capital letter, like Point"
+    );
+    assert_eq!(
+        one("record Int { x: Int }"),
+        "type error: Int is built in: pick another name"
+    );
+    assert_eq!(
+        one("fn f() { record P { x: Int } }"),
+        "type error: records and enums are defined at the top level, not inside a block"
+    );
+}
+
+#[test]
+fn enums_and_match() {
+    let shape = "enum Shape { Circle(Float), Square(Float), Empty }";
+    let area = "fn area(s: Shape) -> Float {\n  match s {\n    Circle(r) => 3.0 * r * r\n    Square(w) => w * w\n    Empty => 0.0\n  }\n}";
+    assert_eq!(one(shape), "enum Shape");
+    assert_eq!(
+        eval(&[shape, area, "[Circle(1.0), Square(2.0), Empty].map(area)"]),
+        ["[3.0, 4.0, 0.0] : List<Float>"]
+    );
+    assert_eq!(
+        eval(&[
+            shape,
+            "fn f(s: Shape) -> Int { match s { Circle(_) => 1, Empty => 0 } }"
+        ]),
+        ["type error: this match does not cover Square(_): add an arm for it"]
+    );
+    assert_eq!(
+        one("match Some(Some(1)) { Some(Some(x)) => x, None => 0 }"),
+        "type error: this match does not cover Some(None): add an arm for it"
+    );
+    assert_eq!(
+        one("match Some(Some(1)) { Some(Some(x)) => x, _ => 0 }"),
+        "1 : Int"
+    );
+    assert_eq!(
+        one("match 1 > 2 { true => \"yes\" }"),
+        "type error: this match does not cover false: add an arm for it"
+    );
+    assert_eq!(
+        one("match 3 { 1 => \"one\", 2 => \"two\" }"),
+        "type error: this match does not cover every Int: add an arm _ => ..."
+    );
+    assert_eq!(one("match 3 { 1 => \"one\", n => \"{n}\" }"), "\"3\" : Str");
+    assert_eq!(one("match \"b\" { \"a\" => 1, \"b\" => 2, _ => 3 }"), "2 : Int");
+    assert_eq!(one("match -2 { -2 => true, _ => false }"), "true : Bool");
+    assert_eq!(
+        one("match Some(1) { Some(x) => x, None => \"none\" }"),
+        "type error: the arms of this match give different types, Int and Str: end them all with the same type"
+    );
+    assert_eq!(
+        eval(&[shape, "match Circle(1.0) { Circle => 1, _ => 0 }"]),
+        ["type error: Circle holds a value: match it with Circle(x), or Circle(_) to ignore it"]
+    );
+    assert_eq!(
+        eval(&[shape, "match Some(1) { Circle(_) => 1, _ => 0 }"]),
+        ["type error: Circle is a case of Shape, but this matches a Option<Int>"]
+    );
+    assert_eq!(
+        one("match 1 { One => 1 }"),
+        "type error: there is no case named One (in a pattern, a name with a capital letter is a case)"
+    );
+    assert_eq!(
+        eval(&[shape, "enum Other { Circle }"]),
+        ["type error: Circle is already a case of Shape: pick another name"]
+    );
+    assert_eq!(
+        eval(&[shape, "let Empty = 1"]),
+        ["type error: Empty is a case of Shape: pick another name"]
+    );
+    assert_eq!(
+        one("enum V { a }"),
+        "type error: case names start with a capital letter, like A"
+    );
+    assert_eq!(
+        one("enum V { A(Int, Int) }"),
+        "syntax error: a case holds one value: give A a record, like A(AInfo)"
+    );
+    assert_eq!(
+        eval(&[shape, "Circle"]),
+        ["type error: Circle holds a value: write Circle(x), or pass fn(x) { Circle(x) }"]
+    );
+    assert_eq!(
+        eval(&[shape, "Empty(1)"]),
+        ["type error: Empty holds no value: write just Empty"]
+    );
+}
+
+#[test]
+fn option_result_and_the_question_mark() {
+    assert_eq!(one("[1, 2, 3].find(fn(x) { x > 1 })"), "Some(2) : Option<Int>");
+    assert_eq!(one("[1, 2, 3].get(5).unwrap_or(0)"), "0 : Int");
+    let parse = "fn digit(s: Str) -> Result<Int, Str> {\n  match s { \"0\" => Ok(0), \"1\" => Ok(1), _ => Err(\"not a digit: {s}\") }\n}";
+    let sum = "fn add(a: Str, b: Str) -> Result<Int, Str> { Ok(digit(a)? + digit(b)?) }";
+    assert_eq!(
+        eval(&[parse, sum, "add(\"1\", \"1\")"]),
+        ["Ok(2) : Result<Int, Str>"]
+    );
+    assert_eq!(
+        eval(&[parse, sum, "add(\"1\", \"x\")"]),
+        ["Err(\"not a digit: x\") : Result<Int, Str>"]
+    );
+    // ? returns before the rest runs.
+    assert_eq!(
+        eval(&[
+            "fn f(x: Option<Int>) -> Option<Int> { let v = x?; print(\"got {v}\"); Some(v) }",
+            "f(None); f(Some(1))"
+        ]),
+        ["None : Option<Int>", "got 1", "Some(1) : Option<Int>"]
+    );
+    assert_eq!(
+        one("Some(1)?"),
+        "type error: ? returns early, so it works only inside a function"
+    );
+    assert_eq!(
+        one("fn f() -> Int { Some(1)? }"),
+        "type error: ? on an Option returns None, but this function returns Int"
+    );
+    assert_eq!(
+        one("fn f(r: Result<Int, Int>) -> Result<Int, Str> { Ok(r?) }"),
+        "type error: ? on a Result<Int, Int> returns its Err, but this function returns Result<Int, Str>"
+    );
+    assert_eq!(
+        one("fn f() -> Int { 1? }"),
+        "type error: ? works on an Option or a Result, not a Int"
+    );
+    assert_eq!(one("Some(1) == Some(1)"), "true : Bool");
+    assert_eq!(one("Ok(1) == Err(\"x\")"), "false : Bool");
+}
+
+#[test]
+fn a_type_changes_along_with_its_users() {
+    let v1 = "record Contact { name: Str }";
+    let v2 = "record Contact { name: Str, email: Option<Str> }";
+    let user = "fn name(c: Contact) -> Str { c.name }";
+    // Nothing uses it: fine.
+    assert_eq!(
+        eval(&[v1, v2, "Contact { name: \"a\", email: None }.email"]),
+        ["None : Option<Str>"]
+    );
+    // The same definition again changes nothing.
+    assert_eq!(
+        eval(&[v1, user, v1, "name(Contact { name: \"a\" })"]),
+        ["\"a\" : Str"]
+    );
+    assert_eq!(
+        eval(&[v1, user, v2]),
+        ["type error: Contact would change, but name uses it: redefine it too, in the same input"]
+    );
+    // Code that only makes or reads one inside counts too, and so do values.
+    assert_eq!(
+        eval(&[
+            v1,
+            "fn make() -> Str { Contact { name: \"a\" }.name }",
+            "let c = Contact { name: \"b\" }",
+            v2
+        ]),
+        ["type error: Contact would change, but c, make use it: redefine them too, in the same input"]
+    );
+    // So do values of the types that hold it.
+    assert_eq!(
+        eval(&[
+            "record Point { x: Int }",
+            "record Line { a: Point }",
+            "let l = Line { a: Point { x: 1 } }",
+            "record Point { y: Str }"
+        ]),
+        ["type error: Point would change, but l uses it: redefine it too, in the same input"]
+    );
+    assert_eq!(
+        eval(&[
+            "enum E { A, B }",
+            "enum F { G(E) }",
+            "record R { f: Option<F> }",
+            "let r = R { f: None }",
+            "enum E { A }"
+        ]),
+        ["type error: E would change, but r uses it: redefine it too, in the same input"]
+    );
+    assert_eq!(
+        eval(&[
+            v1,
+            user,
+            &format!("{v2}\n{user}"),
+            "name(Contact { name: \"a\", email: None })"
+        ]),
+        ["\"a\" : Str"]
+    );
+}
+
+#[test]
+fn an_address_book_without_nil() {
+    let lines = eval(&[
+        "record Contact { name: Str, email: Option<Str> }",
+        "let book = [Contact { name: \"Ada\", email: Some(\"ada@example.com\") }]",
+        "book.push(Contact { name: \"Alan\", email: None })",
+        "fn lookup(name: Str) -> Result<Contact, Str> {\n  match book.find(fn(c) { c.name == name }) {\n    Some(c) => Ok(c)\n    None => Err(\"no one named {name}\")\n  }\n}",
+        "fn email(name: Str) -> Result<Str, Str> {\n  let c = lookup(name)?\n  match c.email {\n    Some(e) => Ok(e)\n    None => Err(\"{name} has no email\")\n  }\n}",
+        "[\"Ada\", \"Alan\", \"Bob\"].map(email)",
+    ]);
+    assert_eq!(
+        lines,
+        [
+            r#"[Ok("ada@example.com"), Err("Alan has no email"), Err("no one named Bob")] : List<Result<Str, Str>>"#
+        ]
+    );
+}
+
+#[test]
+fn long_chains_of_records_print_compare_and_go() {
+    let node = "record Node { value: Int, next: Option<Node> }";
+    let chain = |n: u32| {
+        format!(
+            "fn chain(n: Int) -> Option<Node> {{ var head = None; for i in 0..n {{ head = Some(Node {{ value: i, next: head }}) }}; head }}\nlet a = chain({n})"
+        )
+    };
+    // Equal chains compare equal, and deep ones are refused, not crashed on.
+    assert_eq!(eval(&[node, &chain(50), "a == chain(50)"]), ["true : Bool"]);
+    assert_eq!(
+        eval(&[node, &chain(500), "a == chain(500)"]),
+        ["error: records nested too deeply to compare"]
+    );
+    let lines = eval(&[node, &chain(200), "a"]);
+    assert!(lines[0].contains("Node { ... }"), "{lines:?}");
+    // A long chain goes without running out of stack, of records or of
+    // cases.
+    let mut session = Session::default();
+    session.eval(node);
+    session.eval(&chain(200_000));
+    session.eval("enum Nat { S(Nat), Z }");
+    session.eval("fn nat(n: Int) -> Nat { var x = Z; for i in 0..n { x = S(x) }; x }\nlet b = nat(200000)");
+    session.eval("fn wrapped(n: Int) -> List<Option<List<Int>>> { var x = [None]; for i in 0..n { x = [Some(x)] }; x }");
+    assert_eq!(
+        session.eval(":reset"),
+        Outcome::Done(vec!["forgot your definitions".into()])
+    );
+    // Lists in deep records are not mistaken for lists that hold
+    // themselves.
+    let node = "record N { items: List<Int>, next: Option<N> }";
+    let chain = "fn chain(n: Int) -> Option<N> { var head = None; for i in 0..n { head = Some(N { items: [i], next: head }) }; head }";
+    assert_eq!(eval(&[node, chain, "chain(30) == chain(30)"]), ["true : Bool"]);
+    let lines = eval(&[node, chain, "chain(20)"]);
+    assert!(!lines[0].contains("[...]"), "{lines:?}");
+}
+
+#[test]
+fn methods_belong_to_their_type() {
+    let types = "record Cat { name: Str }\nrecord Car { name: Str, year: Int }";
+    let methods = "fn Cat.describe(self) -> Str { \"{self.name} the cat\" }\nfn Car.describe(self) -> Str { \"a {self.year} {self.name}\" }";
+    // The same name on two types, and as a global function too.
+    assert_eq!(
+        eval(&[
+            types,
+            methods,
+            "fn describe() -> Str { \"neither\" }",
+            "[Cat { name: \"Tom\" }.describe(), Car { name: \"Mini\", year: 1965 }.describe(), describe()]"
+        ]),
+        [r#"["Tom the cat", "a 1965 Mini", "neither"] : List<Str>"#]
+    );
+    // Built-in types take methods too, generic or for one instance.
+    assert_eq!(
+        eval(&[
+            "fn List<T>.second(self) -> Option<T> { self.get(1) }",
+            "[[1, 2].second(), [3].second()]"
+        ]),
+        ["[Some(2), None] : List<Option<Int>>"]
+    );
+    assert_eq!(
+        eval(&["fn Str.shout(self) -> Str { \"{self}!\" }", "\"hi\".shout()"]),
+        ["\"hi!\" : Str"]
+    );
+    assert_eq!(
+        one("[\"a\"].sum()"),
+        "type error: List.sum works on List<Int>, not List<Str>"
+    );
+    assert_eq!(
+        eval(&[types, "Cat { name: \"Tom\" }.year()"]),
+        ["type error: Cat has no method year: fn Cat.year(self) defines one"]
+    );
+    assert_eq!(
+        eval(&[types, "fn f(c: Cat) -> Int { 1 }", "Cat { name: \"Tom\" }.f()"]),
+        ["type error: Cat has no method f: f(x) calls the function f"]
+    );
+    // Code calls what it was checked against: a later method does not
+    // take a built-in's place under it.
+    assert_eq!(
+        eval(&[
+            "fn f(xs: List<Int>) -> Int { xs.len() }",
+            "fn List<T>.len(self) -> Str { \"x\" }",
+            "[f([1]) + 1, [1].len().len()]"
+        ]),
+        ["[2, 1] : List<Int>"]
+    );
+    assert_eq!(
+        eval(&[
+            "fn show<T>(x: T) -> Str { x.str() }",
+            "fn Int.str(self) -> Int { 5 }",
+            "[show(1), str(1.str())]"
+        ]),
+        [r#"["1", "5"] : List<Str>"#]
+    );
+    // A method can be redefined live, and its callers follow.
+    assert_eq!(
+        eval(&[
+            types,
+            methods,
+            "fn hello(c: Cat) -> Str { c.describe() }",
+            "fn Cat.describe(self) -> Str { \"{self.name}, a cat\" }",
+            "hello(Cat { name: \"Tom\" })"
+        ]),
+        ["\"Tom, a cat\" : Str"]
+    );
+    assert_eq!(
+        one("fn Cat.x(c) -> Int { 1 }"),
+        "syntax error: a method's first parameter is self: fn Point.norm(self) -> Int"
+    );
+    assert_eq!(
+        one("fn f(self) -> Int { 1 }"),
+        "syntax error: self is a method's first parameter: fn Point.norm(self) -> Int"
+    );
+    assert_eq!(
+        eval(&[types, "fn f() { fn Cat.x(self) {} }"]),
+        ["type error: methods are defined at the top level, not inside a block"]
+    );
+    assert_eq!(
+        one("[1].len"),
+        "type error: a List<Int> has no field len: call the method, like x.len()"
+    );
+    assert_eq!(
+        one("fn Nope.x(self) {}"),
+        "type error: unknown type Nope (the types: Nil, Bool, Int, Float, Str, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+    );
+}
+
+/// Every line of every input, for exploring.
+#[allow(dead_code)]
+fn transcript(inputs: &[&str]) -> Vec<String> {
+    let mut session = Session::default();
+    let mut out = Vec::new();
+    for input in inputs {
+        out.push(format!("sq> {input}"));
+        match session.eval(input) {
+            Outcome::Done(lines) => out.extend(lines),
+            Outcome::Incomplete => out.push("(incomplete)".into()),
+        }
+    }
+    out
 }

@@ -34,7 +34,9 @@ pub const BUILTINS: &[Builtin] = &[
         check: |_, _| Ok(Ty::Nil),
         run: |interp, args| {
             let text: Vec<String> = args.iter().map(Value::display).collect();
-            interp.print(&text.join(" "))?;
+            let text = text.join(" ");
+            interp.charge_builtin(text.len())?;
+            interp.print(&text)?;
             Ok(Value::Nil)
         },
     },
@@ -46,7 +48,11 @@ pub const BUILTINS: &[Builtin] = &[
             arity(args, 1)?;
             Ok(Ty::Str)
         },
-        run: |_, args| Ok(Value::str(&args[0].display())),
+        run: |interp, args| {
+            let text = args[0].display();
+            interp.charge_builtin(text.len())?;
+            Ok(Value::str(&text))
+        },
     },
     Builtin {
         name: "len",

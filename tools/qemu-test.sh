@@ -22,9 +22,14 @@
 # server this script runs on the host (tools/net-test-server.py), with a
 # certificate from a root made for the test; a host with the wrong
 # certificate and one that was never granted are refused, the latter before
-# it is even looked up (the network milestone). Everything is compiled to
-# native code with Winch first; components that start are compiled again
-# with Cranelift in the background.
+# it is even looked up (the network milestone). Then system/tests/gc.graph
+# runs a component that uses the WebAssembly GC proposal
+# (system/tests/gc.wat): its objects outlive garbage collections, and a
+# second instance that keeps everything alive traps when its GC heap
+# reaches its store's memory limit. Everything is compiled to native code
+# with Winch first; components that start are compiled again with
+# Cranelift in the background. Winch cannot compile GC code, so the GC
+# component gets Cranelift's code from the start.
 #
 # With init done, the kernel counts seconds while the spinners keep running:
 # both must keep making progress, which only the timer preempting them
@@ -32,7 +37,8 @@
 # commands for the shell, one of which reads entropy through the virtio-rng
 # driver, one fetches from a host the shell was not granted, and a session
 # with the Squire language's REPL component (a function over several
-# lines, a type error, endless recursion stopped), then Ctrl-\, which
+# lines, a type error, endless recursion stopped, a record and a match),
+# then Ctrl-\, which
 # makes the serial driver trap. It traps in
 # Winch's code (it started before its optimized code was ready), which
 # raises traps by faulting, so the kernel hands the fault to Wasmtime. The
@@ -74,7 +80,7 @@ fi
 # with the spinners and the background compiler, and every disk request
 # waits its turn behind them), and CI runners can be 2.5 times slower:
 # one reached the storage commands only after 45 seconds. Compiling
-# eighteen components on the device takes about 30 seconds with Winch (30
+# nineteen components on the device takes about 30 seconds with Winch (30
 # to Pulley, several minutes with the compiler on Pulley too), and CI
 # runners can be 2.5 times slower than that; a debug kernel took 8 minutes
 # to finish init on CI.
@@ -159,7 +165,7 @@ test_root=$(openssl x509 -in "$net/root.pem" -outform DER | base64 | tr -d '\n')
 sed -e "s/@HTTPS_PORT@/$https_port/g" -e "s/@DNS_PORT@/$dns_port/g" -e "s|@TEST_ROOT@|$test_root|g" \
     "$root/system/tests/net.graph" >"$net/net.graph"
 
-test_graphs=(system/tests/no-console.graph system/tests/cache.graph system/tests/virtio.graph system/tests/net.graph)
+test_graphs=(system/tests/no-console.graph system/tests/cache.graph system/tests/virtio.graph system/tests/net.graph system/tests/gc.graph)
 # The driver and the shell first: compiling them is quicker before the
 # demos' spinners share the CPU.
 graphs="system/boot.graph system/demos.graph ${test_graphs[*]}"
@@ -170,6 +176,7 @@ for graph in "${test_graphs[@]}"; do
     *) image_files+=("$graph=$root/$graph") ;;
     esac
 done
+image_files+=("system/tests/gc.wasm=$root/system/tests/gc.wat")
 boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "${image_files[@]}")
 # A fresh disk for every test.
 disk="$target_dir/squire/test-disk.img"
@@ -231,7 +238,7 @@ wait_for_match() {
 # the driver. Each step waits for the one before to show. Writes
 # $typing/done when it is through.
 typist() {
-    wait_for_line "wasm: init failed: 9 steps failed" || return 0
+    wait_for_line "wasm: init failed: 10 steps failed" || return 0
     printf 'help\r'
     wait_for_line "  echo TEXT         print TEXT" || return 0
     printf 'ech\x7fho hello,  squire\r'
@@ -245,6 +252,7 @@ typist() {
     # The Squire language's REPL: a function typed over three lines, then
     # called through the prelude's map; a type error caught before
     # anything runs; endless recursion stopped before the stack runs out.
+    # Then data types.
     printf 'squire\r'
     wait_for_line "Squire language. :help for help, :quit to go back to the shell." || return 0
     printf 'fn fib(n: Int) -> Int {\r'
@@ -259,6 +267,13 @@ typist() {
     wait_for_line "deep : fn(Int) -> Int" || return 0
     printf 'deep(0)\r'
     wait_for_match "^error: nested too deeply: is there endless recursion\\? \\(in deep line 1" || return 0
+    # A small address book: a record, an Option instead of nil, a match.
+    printf 'record P { name: Str, mail: Option<Str> }\r'
+    wait_for_line "record P" || return 0
+    printf 'let ps = [P { name: "Ada", mail: Some("a@x") }, P { name: "Al", mail: None }]\r'
+    wait_for_line "ps : List<P>" || return 0
+    printf 'ps.map(fn(p) { match p.mail { Some(m) => m, None => "{p.name}: none" } })\r'
+    wait_for_line '["a@x", "Al: none"] : List<Str>' || return 0
     printf ':quit\r'
     printf 'echo back in the shell\r'
     wait_for_line "back in the shell" || return 0
@@ -484,8 +499,25 @@ expected=(
     # A certificate for another name, and a name never granted.
     "[init] line 43: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
     "[init] line 47: fetch failed: elsewhere.test is not granted"
-    "wasm: init failed: 9 steps failed"
-    "wasm: compiled 18 components, found 1 in the compile cache and 0 on disk"
+    # A component that uses the GC proposal: Winch cannot compile it, so
+    # Cranelift does. Its objects outlive collections and moves, and a
+    # second instance that keeps everything alive traps when its GC heap
+    # reaches the store's memory limit.
+    "[init] following system/tests/gc.graph"
+    "wasm: Winch cannot compile gc ("
+    "wasm: compiled gc ("
+    "[init] started gc: console <- kernel"
+    "[gc] kept the list 1..1000 through a million cells of garbage: it sums to 500500"
+    "[gc] and 256 lists of up to 255 cells, in an array: they sum to 2796160"
+    "[gc] shapes: 3, areas by call_ref: 54, circles: 1; i31ref: -42; nulls: 1; others: 1"
+    "[gc] exceptions: check(5) returned 5, check(-7) threw -7"
+    "[init] gc finished"
+    "[init] started gc-hog: console <- kernel"
+    "[gc-hog] keeping 64 KiB arrays alive until the GC heap is full"
+    "wasm: gc-hog trapped: GC heap out of memory: "
+    "[init] line 15: gc-hog failed: trapped: GC heap out of memory: "
+    "wasm: init failed: 10 steps failed"
+    "wasm: compiled 19 components, found 1 in the compile cache and 0 on disk"
     # help
     "commands:"
     "  echo TEXT         print TEXT"
@@ -504,6 +536,9 @@ expected=(
     "type error: argument 1 of fib should be Int, not Str"
     "deep : fn(Int) -> Int"
     "error: nested too deeply: is there endless recursion? (in deep line 1"
+    "record P"
+    "ps : List<P>"
+    '["a@x", "Al: none"] : List<Str>'
     "back in the shell"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
     "[serial] Ctrl-\\ typed: trapping on purpose"
@@ -559,11 +594,16 @@ done
 # compiled once: the second time came from the compile cache.
 grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 code\)" <<<"$serial" ||
     fail "expected the native compiler"
-# Everything was compiled with Winch first, and the driver again with
-# Cranelift in the background (the shell too, if there was time).
+# Everything was compiled with Winch first but the GC component, which
+# Winch cannot compile, and the driver again with Cranelift in the
+# background (the shell too, if there was time).
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 18 && baseline == 18)) || fail "expected 18 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 19 && baseline == 18)) || fail "expected 18 of 19 components compiled to baseline code, got $baseline of $compiled"
+grep -qE "^wasm: compiled gc \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
+    fail "expected the GC component compiled with Cranelift"
+grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
+    fail "expected Winch to refuse the GC component for its GC"
 grep -qE "^wasm: optimized pl011 in the background in [0-9]+ ms" <<<"$serial" ||
     fail "expected the driver to be optimized in the background"
 [[ $(grep -cF "wasm: compiled ping+pong (" <<<"$serial") -eq 1 ]] ||
@@ -573,7 +613,7 @@ grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{
 # The milestone 6 check: with init done, both spinners kept counting, each
 # printing a line about once a second, though neither ever waits. Their
 # counts only go up.
-after_init=$(sed -n '/^wasm: init failed: 9 steps failed$/,$p' <<<"$serial")
+after_init=$(sed -n '/^wasm: init failed: 10 steps failed$/,$p' <<<"$serial")
 # The shell printed 40 random bytes, 32 to a line. Other tasks (the
 # spinners, the background compiler) may log between the two lines.
 sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
@@ -614,8 +654,10 @@ done
 # And the kernel counted preemptions while it ran.
 grep -qE "^tick ${seconds}s \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
     fail "expected preemptions in the last tick line"
-# Nothing failed but what the test graph makes fail.
-failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" || true)
+# Nothing failed but what the test graph makes fail. (That Winch cannot
+# compile the GC component was checked above.)
+failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" |
+    grep -vF "wasm: Winch cannot compile gc (" || true)
 expected_failures="[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0
 [init] line 7: the instance hello did not start
 wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
@@ -628,7 +670,9 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
 [init] line 43: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
 [init] line 47: fetch failed: elsewhere.test is not granted
-wasm: init failed: 9 steps failed
+wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131112 bytes
+[init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131112 bytes
+wasm: init failed: 10 steps failed
 wasm: serial trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
@@ -686,4 +730,4 @@ failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$s
 $failures"
 log=$first_log
 
-echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it and stopped endless recursion; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"
+echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it and stopped endless recursion; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"

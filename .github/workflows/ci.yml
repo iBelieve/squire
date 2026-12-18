@@ -32,6 +32,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: clippy (kernel, aarch64)
         working-directory: kernel
         run: cargo clippy --all-features -- -D warnings
@@ -52,6 +54,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: kernel library
         working-directory: kernel
         run: cargo test --lib --target x86_64-unknown-linux-gnu
@@ -108,6 +112,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-arm
           qemu-system-aarch64 --version
       - uses: Swatinem/rust-cache@v2
+        with:
+          # A cache of its own for each kernel profile: with one key, the
+          # two jobs raced to save it and one always failed. Only master
+          # saves caches (in every job), so pull requests' caches do not
+          # push master's out of the repository's 10 GB.
+          key: ${{ matrix.profile }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Boot test
         env:
           SQUIRE_TEST_LOG: ${{ runner.temp }}/serial.log

@@ -1,5 +1,6 @@
 //! The syntax tree the parser builds and the interpreter walks.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
@@ -18,14 +19,54 @@ pub enum Expr {
     Or(Box<Expr>, Box<Expr>),
     Range(Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
-    /// `x.f(args)`: calls `f(x, args)`.
-    Method(Box<Expr>, Rc<str>, Vec<Expr>),
+    /// `x.f(args)`: the method `f` of `x`'s type (`fn Type.f(self, ...)`),
+    /// or else the built-in `f(x, args)`. The checker notes which, so that
+    /// the code runs what it was checked against: the method's global
+    /// name, or none for the built-in.
+    Method(Box<Expr>, Rc<str>, Vec<Expr>, RefCell<Option<Rc<str>>>),
     Index(Box<Expr>, Box<Expr>),
     Block(Block),
     If(Box<Expr>, Block, Option<Box<Expr>>),
     While(Box<Expr>, Block),
     For(Rc<str>, Box<Expr>, Block),
     Fn(Rc<FnDef>),
+    /// `"a {x} b"`.
+    Interp(Vec<Piece>),
+    /// `Name { field: value, ..base }`.
+    Record(Rc<str>, Vec<(Rc<str>, Expr)>, Option<Box<Expr>>),
+    /// `x.field`.
+    Field(Box<Expr>, Rc<str>),
+    Match(Box<Expr>, Vec<Arm>),
+    /// `x?`: the value in a `Some` or `Ok`, or return the `None` or `Err`.
+    Try(Box<Expr>),
+}
+
+/// A piece of an interpolated string.
+#[derive(Debug)]
+pub enum Piece {
+    Text(Rc<str>),
+    Code(Expr),
+}
+
+/// `pattern => body`, in a match.
+#[derive(Debug)]
+pub struct Arm {
+    pub pattern: Pattern,
+    pub body: Expr,
+    pub line: u32,
+}
+
+#[derive(Debug)]
+pub enum Pattern {
+    /// `_`: anything.
+    Any,
+    /// `name`: anything, named.
+    Bind(Rc<str>),
+    Int(i64),
+    Str(Rc<str>),
+    Bool(bool),
+    /// `Case` or `Case(pattern)`.
+    Case(Rc<str>, Option<Box<Pattern>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +124,11 @@ pub struct Stmt {
 
 #[derive(Debug)]
 pub enum StmtKind {
-    Let(Rc<str>, Option<TypeExpr>, Expr),
+    /// `let name = value`, or `var name = value` (`mutable`), which can
+    /// be assigned again.
+    Let(Rc<str>, Option<TypeExpr>, Expr, Mutable),
+    /// `record` or `enum`.
+    Type(Rc<TypeDef>),
     /// `fn name(...) { ... }`.
     Fn(Rc<FnDef>),
     /// `target = value`, or `target op= value`.
@@ -92,6 +137,28 @@ pub enum StmtKind {
     Break,
     Continue,
     Expr(Expr),
+}
+
+/// Whether a variable can be assigned: defined by `var`, not `let`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mutable(pub bool);
+
+/// A type definition: `record Point { x: Int, y: Int }`, or
+/// `enum Shape { Circle(Float), Empty }`.
+#[derive(Debug)]
+pub struct TypeDef {
+    pub name: Rc<str>,
+    pub body: TypeBody,
+    pub source: Rc<str>,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeBody {
+    /// Its fields and their types.
+    Record(Vec<(Rc<str>, TypeExpr)>),
+    /// Its cases, and the type of the value each holds, if any.
+    Enum(Vec<(Rc<str>, Option<TypeExpr>)>),
 }
 
 #[derive(Debug)]
@@ -103,7 +170,11 @@ pub enum Target {
 /// A function: named by a `fn` statement, or a value (`fn(x) { ... }`).
 #[derive(Debug)]
 pub struct FnDef {
+    /// Its name; a method's is `Type.name`.
     pub name: Option<Rc<str>>,
+    /// A method's receiver, the type of `self`: `List<T>` in
+    /// `fn List<T>.first(self) -> T`.
+    pub receiver: Option<TypeExpr>,
     /// Type parameters: `fn first<T>(xs: List<T>) -> T`.
     pub generics: Vec<Rc<str>>,
     pub params: Vec<Param>,

@@ -28,7 +28,10 @@
 //! `build` puts each `FILE` in the image at `PATH`. A `.wasm` file is a core
 //! module as `cargo build` produces it, with its WIT world embedded by
 //! `wit-bindgen`, and is turned into a component first. That is packaging,
-//! not compilation: it stays WebAssembly. Other files go in as they are. It
+//! not compilation: it stays WebAssembly. A `.wat` file is a component in
+//! the WebAssembly text format, such as a hand-written test
+//! (`system/tests/gc.wat`), and goes in as binary WebAssembly, again
+//! packaging only. Other files go in as they are. It
 //! does nothing if `boot.img` was built from the same arguments (kept in
 //! `boot.img.inputs`) and is newer than all of the files and this tool.
 //! `disk` makes a fresh disk image (256 MiB unless `--size` says, sparse)
@@ -54,12 +57,14 @@
 //! cannot start its serial driver or the shell there; `run boot.img
 //! system/demos.graph` runs the demos.
 
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 mod disk;
@@ -183,17 +188,18 @@ fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()
         return Ok(());
     };
 
-    let component = componentize(compiler)?;
-    let mut files = precompile_compiler(&component)?;
+    let cache_dir = out.parent().unwrap_or(Path::new("."));
+    let mut files = precompile_compiler(compiler, cache_dir)?;
     files.push((squire_runtime::CACHE_KEY.to_string(), cache_key()?));
 
     for (path, file) in inputs {
         if files.iter().any(|(p, _)| p == path) {
             bail!("{path} is in the image twice");
         }
-        let data = match file.extension().is_some_and(|e| e == "wasm") {
-            true => componentize(file)?,
-            false => fs::read(file).with_context(|| format!("reading {}", file.display()))?,
+        let data = match file.extension().and_then(|e| e.to_str()) {
+            Some("wasm") => componentize(file)?,
+            Some("wat") => wat::parse_file(file).map_err(|e| Error::msg(format!("{e:#}")))?,
+            _ => fs::read(file).with_context(|| format!("reading {}", file.display()))?,
         };
         files.push((path.clone(), data));
     }
@@ -250,7 +256,15 @@ fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)]) -> Result<()> {
 /// The compiler component, precompiled for the boot image: native code for
 /// the kernel and Pulley bytecode, at their paths in the image. The two
 /// compile at once, each on a thread of its own.
-fn precompile_compiler(component: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+///
+/// Each is kept in `cache_dir` (as `compiler-aarch64.cwasm` and
+/// `compiler-pulley.cwasm`), with a key beside it (`.key`): a SHA-256 of
+/// the compiler file and the engine's compatibility hash (Wasmtime's
+/// version and configuration). A build whose compiler and engine match the
+/// key reuses the file, so a boot image whose other files changed
+/// (tools/qemu-test.sh writes a new network test graph every run) is packed
+/// again without compiling the compiler again.
+fn precompile_compiler(compiler: &Path, cache_dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let native = squire_engine::compiler_config(Some(squire_engine::DEVICE_TARGET))?;
     let targets = [
         (
@@ -264,15 +278,35 @@ fn precompile_compiler(component: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
             squire_engine::config(),
         ),
     ];
+    let wasm = fs::read(compiler).with_context(|| format!("reading {}", compiler.display()))?;
+    let wasm_hash: String = Sha256::digest(&wasm).iter().map(|b| format!("{b:02x}")).collect();
+    // Turned into a component only if a target needs compiling, once for
+    // both.
+    let mut component: Option<Arc<Vec<u8>>> = None;
     std::thread::scope(|scope| {
         let threads: Vec<_> = targets
             .into_iter()
-            .map(|(path, target, config)| {
-                scope.spawn(move || -> Result<(String, Vec<u8>)> {
-                    let engine = Engine::new(&config)?;
+            .map(|(path, target, config)| -> Result<_> {
+                let engine = Engine::new(&config)?;
+                let mut engine_hash = DefaultHasher::new();
+                engine.precompile_compatibility_hash().hash(&mut engine_hash);
+                let key = format!("{wasm_hash} {:016x}\n", engine_hash.finish());
+                let cached = cache_dir.join(path.replace('/', "-"));
+                let key_path = cached.with_extension("cwasm.key");
+                if fs::read_to_string(&key_path).is_ok_and(|k| k == key)
+                    && let Ok(cwasm) = fs::read(&cached)
+                {
+                    eprintln!("the compiler for {target} is up to date ({})", cached.display());
+                    return Ok(scope.spawn(move || Ok((path.to_string(), cwasm))));
+                }
+                let component = match &component {
+                    Some(component) => Arc::clone(component),
+                    None => Arc::clone(component.insert(Arc::new(componentize(compiler)?))),
+                };
+                Ok(scope.spawn(move || -> Result<(String, Vec<u8>)> {
                     let start = Instant::now();
                     let cwasm = engine
-                        .precompile_component(component)
+                        .precompile_component(&component)
                         .with_context(|| format!("precompiling the compiler to {target}"))?;
                     eprintln!(
                         "precompiled the compiler ({} KiB) to {target} ({} KiB) in {:.1?}",
@@ -280,10 +314,22 @@ fn precompile_compiler(component: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
                         cwasm.len() >> 10,
                         start.elapsed()
                     );
+                    // The key goes first and comes back last, so an
+                    // interrupted build never leaves a key for other code.
+                    // Each is written next to its place and renamed, so
+                    // neither is ever left truncated.
+                    let _ = fs::remove_file(&key_path);
+                    let id = std::process::id();
+                    let tmp = cached.with_extension(format!("cwasm.{id}.tmp"));
+                    fs::write(&tmp, &cwasm)?;
+                    fs::rename(&tmp, &cached)?;
+                    let tmp = cached.with_extension(format!("cwasm.key.{id}.tmp"));
+                    fs::write(&tmp, &key)?;
+                    fs::rename(&tmp, &key_path)?;
                     Ok((path.to_string(), cwasm))
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         threads
             .into_iter()
             .map(|thread| thread.join().expect("precompiling panicked"))

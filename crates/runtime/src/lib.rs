@@ -222,7 +222,8 @@ pub const RESTART_WINDOW_NS: u64 = 60_000_000_000;
 /// Where init is in the boot image.
 pub const INIT: &str = "system/init.wasm";
 
-/// Each component instance's memory limit.
+/// The limit on each memory of a component instance: each linear memory,
+/// and its GC heap.
 pub const APP_MEMORY: usize = 64 << 20;
 
 /// The memory all component instances share, init's included (not the
@@ -629,6 +630,50 @@ mod tests {
         let budget = Budget::new(1 << 30);
         let mut limits = Limits::new(&budget);
         assert!(!limits.memory_growing(0, APP_MEMORY + 1, None).unwrap());
+        assert_eq!(left(&budget), 1 << 30);
+    }
+
+    /// A store's GC heap grows through its limiter as a linear memory does:
+    /// the limit on each memory bounds it, it takes from the shared budget, and
+    /// what it took goes back with the store.
+    #[test]
+    fn memory_limits_bound_the_gc_heap() {
+        use wasmtime::{Engine, Instance, Module, Store};
+
+        let budget = Budget::new(1 << 30);
+        let engine = Engine::new(&squire_engine::config()).unwrap();
+        // Keeps 64 KiB arrays alive until allocating traps.
+        let module = Module::new(
+            &engine,
+            r#"(module
+                (type $bytes (array (mut i8)))
+                (type $chunk (struct (field (ref $bytes)) (field (ref null $chunk))))
+                (func (export "hog")
+                    (local $kept (ref null $chunk))
+                    (loop $more
+                        (local.set $kept
+                            (struct.new $chunk
+                                (array.new_default $bytes (i32.const 65536))
+                                (local.get $kept)))
+                        (br $more))))"#,
+        )
+        .unwrap();
+        let mut store = Store::new(&engine, Limits::new(&budget));
+        store.limiter(|limits| limits);
+        store.set_epoch_deadline(1);
+        let instance = Instance::new(&mut store, &module, &[]).unwrap();
+        let hog = instance.get_typed_func::<(), ()>(&mut store, "hog").unwrap();
+        let err = hog.call(&mut store, ()).unwrap_err();
+        assert!(
+            alloc::format!("{err:?}").contains("GC heap out of memory"),
+            "{err:?}"
+        );
+        let taken = (1 << 30) - left(&budget);
+        assert!(
+            taken > APP_MEMORY / 2 && taken <= APP_MEMORY,
+            "the GC heap took {taken} bytes"
+        );
+        drop(store);
         assert_eq!(left(&budget), 1 << 30);
     }
 

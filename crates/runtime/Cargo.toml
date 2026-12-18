@@ -21,8 +21,9 @@ sha2 = { version = "0.11.3", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 
 [dev-dependencies]
-# Host tests run on Wasmtime's std platform (the kernel brings its own).
-wasmtime = { workspace = true, features = ["std"] }
+# Host tests run on Wasmtime's std platform (the kernel brings its own), and
+# compile their WebAssembly to Pulley, which runs on any host.
+wasmtime = { workspace = true, features = ["std", "cranelift", "pulley", "wat"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

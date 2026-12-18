@@ -2,7 +2,7 @@
 
 use crate::ast::{Block, StmtKind};
 use crate::builtins::BUILTINS;
-use crate::check::{Checker, Kind, Shown};
+use crate::check::{Body, Checker, Kind, Shown};
 use crate::interp::Interp;
 use crate::parser::parse;
 use crate::value::Value;
@@ -48,13 +48,21 @@ impl Default for Session {
 
 const HELP: &[&str] = &[
     "Squire: statically typed, with types inferred where they can be.",
-    "  let x = 1                       a variable (let x: Float = 1.0 gives its type)",
-    "  x = 2; x += 1                   assignment",
+    "  let x = 1                       a name for a value (let x: Float = 1.0 gives its type)",
+    "  var n = 0; n = 2; n += 1        a variable, which can change",
     "  fn add(a: Int, b: Int) -> Int { a + b }    a function; its last line is its result",
     "  fn first<T>(xs: List<T>) -> T { xs[0] }    a generic function",
-    "  fn(x) { x * 2 }                 a function value; x.f(a) calls f(x, a)",
+    "  fn(x) { x * 2 }                 a function value",
+    "  fn Point.norm(self) -> Int { self.x + self.y }    a method: p.norm()",
     "  if c { ... } else { ... }   while c { ... }   for x in xs { ... }   0..10",
-    "  types: Nil Bool Int Float Str Range List<T> fn(T) -> U",
+    "  \"Hello, {name}!\"                 code in a string (write {{ for a brace)",
+    "  record Point { x: Int, y: Int }  Point { x: 1, y: 2 }  p.x  Point { x: 3, ..p }",
+    "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
+    "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
+    "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",
+    "  f()?                            in a function: the value in a Some or Ok,",
+    "                                  or return the None or Err",
+    "  types: Nil Bool Int Float Str Range List<T> Option<T> Result<T, E> fn(T) -> U",
     "Redefine a function and every caller uses the new one; a global may change",
     "its type only while nothing else uses it.",
     "Built in:",
@@ -93,7 +101,7 @@ impl Session {
     /// inside lists, stay).
     fn run(&mut self, program: &Block, multiline: bool) -> Vec<String> {
         let saved_types = self.checker.save();
-        let saved_values = self.interp.globals.clone();
+        let saved_values = (self.interp.globals.clone(), self.interp.types.clone());
         let shown = match self.checker.check_program(program) {
             Ok(shown) => shown,
             Err(e) if multiline => return vec![format!("type error: {e}")],
@@ -109,6 +117,7 @@ impl Session {
                 (Err(e), _) => Err(e.report(multiline)),
                 (Ok(value), Shown::Value(ty)) => self.interp.print(&format!("{} : {ty}", value.repr())),
                 (Ok(_), Shown::Defined(name, ty)) => self.interp.print(&format!("{name} : {ty}")),
+                (Ok(_), Shown::Note(note)) => self.interp.print(&note),
                 (Ok(_), Shown::Nothing) => Ok(()),
             };
             out.append(&mut self.interp.output);
@@ -119,7 +128,7 @@ impl Session {
                     out.push(e);
                 }
                 self.checker.restore(saved_types);
-                self.interp.globals = saved_values;
+                (self.interp.globals, self.interp.types) = saved_values;
                 break;
             }
         }
@@ -150,6 +159,13 @@ impl Session {
                     .filter(|(name, _)| !self.prelude.contains(*name))
                     .map(|(name, global)| format!("{name} : {}", global.scheme))
                     .collect();
+                lines.extend(self.checker.types().iter().map(|(name, info)| {
+                    let kind = match info.body {
+                        Body::Record(_) => "record",
+                        Body::Enum(_) => "enum",
+                    };
+                    format!("{kind} {name}")
+                }));
                 if lines.is_empty() {
                     lines.push("nothing defined yet".into());
                 }
@@ -161,12 +177,22 @@ impl Session {
                 if let Some(b) = BUILTINS.iter().find(|b| b.name == arg) {
                     return vec![format!("{} (built in)", b.doc)];
                 }
+                if let Some(info) = self.checker.type_info(arg) {
+                    return match info.source {
+                        Some(source) => source.lines().map(String::from).collect(),
+                        None if arg == "Option" => {
+                            vec!["enum Option<T> { Some(T), None } (built in)".into()]
+                        }
+                        None => vec!["enum Result<T, E> { Ok(T), Err(E) } (built in)".into()],
+                    };
+                }
                 match (self.checker.globals().get(arg), self.interp.globals.get(arg)) {
                     (Some(global), Some(Value::Fn(f))) if global.kind == Kind::Fn => {
                         f.def.source.lines().map(String::from).collect()
                     }
                     (Some(global), Some(value)) => {
-                        vec![format!("let {arg}: {} = {}", global.scheme, value.repr())]
+                        let keyword = if global.kind == Kind::Var { "var" } else { "let" };
+                        vec![format!("{keyword} {arg}: {} = {}", global.scheme, value.repr())]
                     }
                     (Some(global), None) => vec![format!("{arg} : {} has no value", global.scheme)],
                     (None, _) => vec![format!("{arg} is not defined")],

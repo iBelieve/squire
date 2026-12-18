@@ -2,24 +2,42 @@
 //!
 //! ```text
 //! program  = { stmt (NEWLINE | ";") }
-//! stmt     = "let" NAME [":" type] "=" expr
-//!          | "fn" NAME ["<" NAME {"," NAME} ">"] "(" params ")" ["->" type] block
+//! stmt     = ("let" | "var") NAME [":" type] "=" expr
+//!          | "fn" [TYPE ["<" NAME {"," NAME} ">"] "."] NAME ["<" NAME {"," NAME} ">"]
+//!            "(" params ")" ["->" type] block       (with TYPE: a method, self first)
+//!          | "record" NAME "{" {NAME ":" type ","} "}"
+//!          | "enum" NAME "{" {NAME ["(" type ")"] ","} "}"
 //!          | "return" [expr] | "break" | "continue"
 //!          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 //! expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
 //! cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range]
 //! range    = sum [".." sum];  sum = product {("+" | "-") product}
 //! product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | postfix
-//! postfix  = primary {"(" args ")" | "[" expr "]" | "." NAME "(" args ")"}
+//! postfix  = primary {"(" args ")" | "[" expr "]" | "." NAME ["(" args ")"] | "?"}
 //! primary  = INT | FLOAT | STRING | "true" | "false" | "nil" | NAME
 //!          | "(" expr ")" | "[" args "]" | block | "fn" "(" params ")" ["->" type] block
 //!          | "if" expr block ["else" (block | if)] | "while" expr block
 //!          | "for" NAME "in" expr block
+//!          | NAME "{" {NAME [":" expr] ","} [".." expr] "}"
+//!          | "match" expr "{" {pattern "=>" expr ","} "}"
+//! pattern  = "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
+//! ```
+//!
+//! Commas between fields, cases and arms can be newlines instead. A
+//! `Name {` after `if`, `while`, `for ... in` or `match` starts the block,
+//! not a record (put the record in parentheses), as in Rust. Names of
+//! types and cases start with a capital letter, so in a pattern `Some` is
+//! a case and `x` a new variable.
+//!
+//! ```text
 //! type     = NAME ["<" type {"," type} ">"] | "fn" "(" [type {"," type}] ")" ["->" type]
 //! ```
 
-use crate::ast::{BinOp, Block, Expr, FnDef, Param, Stmt, StmtKind, Target, TypeExpr, UnOp};
-use crate::lexer::{SyntaxError, Tok, Token, lex};
+use crate::ast::{
+    Arm, BinOp, Block, Expr, FnDef, Mutable, Param, Pattern, Piece, Stmt, StmtKind, Target, TypeBody,
+    TypeDef, TypeExpr, UnOp,
+};
+use crate::lexer::{self, SyntaxError, Tok, Token, lex};
 use std::rc::Rc;
 
 /// How deeply expressions and blocks may nest, so that parsing (and
@@ -34,6 +52,7 @@ pub fn parse(source: &str) -> Result<Block, SyntaxError> {
         tokens,
         at: 0,
         nesting: 0,
+        no_record: false,
     };
     let block = parser.stmts(&Tok::Eof)?;
     parser.expect(&Tok::Eof)?;
@@ -45,6 +64,9 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     at: usize,
     nesting: u32,
+    /// Whether `Name {` starts a block, not a record: in the condition of
+    /// an `if` or `while`, what a `for` loops over, what a `match` matches.
+    no_record: bool,
 }
 
 type Parsed<T> = Result<T, SyntaxError>;
@@ -151,7 +173,9 @@ impl Parser<'_> {
     fn block(&mut self) -> Parsed<Block> {
         self.nest()?;
         self.expect(&Tok::LBrace)?;
+        let no_record = std::mem::replace(&mut self.no_record, false);
         let block = self.stmts(&Tok::RBrace)?;
+        self.no_record = no_record;
         self.expect(&Tok::RBrace)?;
         self.nesting -= 1;
         Ok(block)
@@ -165,8 +189,8 @@ impl Parser<'_> {
 
     fn stmt_kind(&mut self) -> Parsed<StmtKind> {
         match self.peek() {
-            Tok::Let => {
-                self.next();
+            Tok::Let | Tok::Var => {
+                let mutable = Mutable(self.next() == Tok::Var);
                 let name = self.name()?;
                 let ty = if self.eat(&Tok::Colon) {
                     Some(self.ty()?)
@@ -175,8 +199,9 @@ impl Parser<'_> {
                 };
                 self.expect(&Tok::Assign)?;
                 self.skip_newlines();
-                Ok(StmtKind::Let(name, ty, self.expr()?))
+                Ok(StmtKind::Let(name, ty, self.expr()?, mutable))
             }
+            Tok::Record | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
             Tok::Fn if matches!(self.tokens[self.at + 1].tok, Tok::Ident(_)) => {
                 Ok(StmtKind::Fn(self.function()?))
             }
@@ -212,6 +237,15 @@ impl Parser<'_> {
                 let target = match expr {
                     Expr::Var(name) => Target::Var(name),
                     Expr::Index(list, index) => Target::Index(*list, *index),
+                    Expr::Field(_, field) => {
+                        return Err(SyntaxError {
+                            line,
+                            message: format!(
+                                "a record's fields do not change: make a new one, like Point {{ {field}: ..., ..p }}"
+                            ),
+                            incomplete: false,
+                        });
+                    }
                     _ => {
                         return Err(SyntaxError {
                             line,
@@ -223,6 +257,76 @@ impl Parser<'_> {
                 Ok(StmtKind::Assign(target, op, self.expr()?))
             }
         }
+    }
+
+    /// `record NAME { ... }` or `enum NAME { ... }`, at the keyword.
+    fn type_def(&mut self) -> Parsed<Rc<TypeDef>> {
+        let start = self.tokens[self.at].pos;
+        let line = self.line();
+        let record = self.next() == Tok::Record;
+        let name = self.name()?;
+        self.expect(&Tok::LBrace)?;
+        let mut names: Vec<Rc<str>> = Vec::new();
+        let mut fields = Vec::new();
+        let mut cases = Vec::new();
+        self.items(&Tok::RBrace, |p| {
+            let item = p.name()?;
+            if names.contains(&item) {
+                return Err(p.error(format!(
+                    "{name} has two {}s named {item}",
+                    if record { "field" } else { "case" }
+                )));
+            }
+            names.push(item.clone());
+            if record {
+                p.expect(&Tok::Colon)?;
+                fields.push((item, p.ty()?));
+            } else if p.eat(&Tok::LParen) {
+                let ty = p.ty()?;
+                if *p.peek() == Tok::Comma {
+                    return Err(p.error(format!(
+                        "a case holds one value: give {item} a record, like {item}({item}Info)"
+                    )));
+                }
+                p.expect(&Tok::RParen)?;
+                cases.push((item, Some(ty)));
+            } else {
+                cases.push((item, None));
+            }
+            Ok(())
+        })?;
+        let end = self.tokens[self.at - 1].pos + 1;
+        Ok(Rc::new(TypeDef {
+            name,
+            body: if record {
+                TypeBody::Record(fields)
+            } else {
+                TypeBody::Enum(cases)
+            },
+            source: self.source[start..end].into(),
+            line,
+        }))
+    }
+
+    /// Items up to `end`, which this eats, each parsed by `item`, separated
+    /// by commas or newlines.
+    fn items(&mut self, end: &Tok, mut item: impl FnMut(&mut Self) -> Parsed<()>) -> Parsed<()> {
+        self.nest()?;
+        let no_record = std::mem::replace(&mut self.no_record, false);
+        loop {
+            self.skip_newlines();
+            if self.eat(end) {
+                break;
+            }
+            item(self)?;
+            if !matches!(self.peek(), Tok::Comma | Tok::Newline) && self.peek() != end {
+                return Err(self.unexpected(&format!(", or {end}")));
+            }
+            self.eat(&Tok::Comma);
+        }
+        self.no_record = no_record;
+        self.nesting -= 1;
+        Ok(())
     }
 
     fn ty(&mut self) -> Parsed<TypeExpr> {
@@ -266,23 +370,28 @@ impl Parser<'_> {
         let start = self.tokens[self.at].pos;
         let line = self.line();
         self.expect(&Tok::Fn)?;
-        let name = match self.peek() {
+        let mut name = match self.peek() {
             Tok::Ident(_) => Some(self.name()?),
             _ => None,
         };
         let mut generics: Vec<Rc<str>> = Vec::new();
-        if name.is_some() && self.eat(&Tok::Lt) {
-            loop {
-                let name = self.name()?;
-                if generics.contains(&name) {
-                    return Err(self.error(format!("two type parameters named {name}")));
-                }
-                generics.push(name);
-                if !self.eat(&Tok::Comma) {
-                    break;
-                }
-            }
-            self.expect(&Tok::Gt)?;
+        if name.is_some() {
+            self.type_params(&mut generics)?;
+        }
+        // A method: `fn Type.name(self, ...)`, or `fn List<T>.name(self)`,
+        // where the type's parameters are the function's first ones.
+        let mut receiver = None;
+        if let Some(ty) = &name
+            && self.eat(&Tok::Dot)
+        {
+            let args = generics
+                .iter()
+                .map(|g| TypeExpr::Named(g.clone(), Vec::new()))
+                .collect();
+            receiver = Some(TypeExpr::Named(ty.clone(), args));
+            let method = self.name()?;
+            name = Some(format!("{ty}.{method}").into());
+            self.type_params(&mut generics)?;
         }
         self.expect(&Tok::LParen)?;
         let mut params: Vec<Param> = Vec::new();
@@ -290,6 +399,11 @@ impl Parser<'_> {
             let name = self.name()?;
             if params.iter().any(|p| p.name == name) {
                 return Err(self.error(format!("two parameters named {name}")));
+            }
+            if &*name == "self" && (receiver.is_none() || !params.is_empty()) {
+                return Err(
+                    self.error("self is a method's first parameter: fn Point.norm(self) -> Int".into())
+                );
             }
             let ty = if self.eat(&Tok::Colon) {
                 Some(self.ty()?)
@@ -302,6 +416,9 @@ impl Parser<'_> {
             }
         }
         self.expect(&Tok::RParen)?;
+        if receiver.is_some() && params.first().is_none_or(|p| &*p.name != "self") {
+            return Err(self.error("a method's first parameter is self: fn Point.norm(self) -> Int".into()));
+        }
         let ret = if self.eat(&Tok::Arrow) {
             Some(self.ty()?)
         } else {
@@ -312,6 +429,7 @@ impl Parser<'_> {
         let end = self.tokens[self.at - 1].pos + 1;
         Ok(Rc::new(FnDef {
             name,
+            receiver,
             generics,
             params,
             ret,
@@ -319,6 +437,24 @@ impl Parser<'_> {
             source: self.source[start..end].into(),
             line,
         }))
+    }
+
+    /// `<T, U>`, if there, added to `generics`.
+    fn type_params(&mut self, generics: &mut Vec<Rc<str>>) -> Parsed<()> {
+        if !self.eat(&Tok::Lt) {
+            return Ok(());
+        }
+        loop {
+            let name = self.name()?;
+            if generics.contains(&name) {
+                return Err(self.error(format!("two type parameters named {name}")));
+            }
+            generics.push(name);
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::Gt)
     }
 
     fn expr(&mut self) -> Parsed<Expr> {
@@ -421,6 +557,7 @@ impl Parser<'_> {
     }
 
     fn args(&mut self, end: &Tok) -> Parsed<Vec<Expr>> {
+        let no_record = std::mem::replace(&mut self.no_record, false);
         let mut args = Vec::new();
         while self.peek() != end {
             args.push(self.expr()?);
@@ -429,7 +566,16 @@ impl Parser<'_> {
             }
         }
         self.expect(end)?;
+        self.no_record = no_record;
         Ok(args)
+    }
+
+    /// An expression where `Name {` starts a block, not a record.
+    fn head(&mut self) -> Parsed<Expr> {
+        let no_record = std::mem::replace(&mut self.no_record, true);
+        let expr = self.expr();
+        self.no_record = no_record;
+        expr
     }
 
     fn postfix(&mut self) -> Parsed<Expr> {
@@ -454,15 +600,15 @@ impl Parser<'_> {
                 Tok::Dot => {
                     self.next();
                     let name = self.name()?;
-                    if *self.peek() != Tok::LParen {
-                        return Err(SyntaxError {
-                            line: self.line(),
-                            message: format!("expected ( after .{name}: x.f(a) calls f(x, a)"),
-                            incomplete: false,
-                        });
+                    if self.eat(&Tok::LParen) {
+                        Expr::Method(Box::new(expr), name, self.args(&Tok::RParen)?, Default::default())
+                    } else {
+                        Expr::Field(Box::new(expr), name)
                     }
+                }
+                Tok::Question => {
                     self.next();
-                    Expr::Method(Box::new(expr), name, self.args(&Tok::RParen)?)
+                    Expr::Try(Box::new(expr))
                 }
                 _ => break,
             };
@@ -482,10 +628,25 @@ impl Parser<'_> {
             Tok::True => Expr::Bool(true),
             Tok::False => Expr::Bool(false),
             Tok::Nil => Expr::Nil,
+            Tok::Interp(pieces) => {
+                self.next();
+                return self.interpolation(&pieces);
+            }
+            Tok::Ident(name)
+                if !self.no_record
+                    && name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && self.tokens[self.at + 1].tok == Tok::LBrace =>
+            {
+                self.next();
+                self.next();
+                return self.record(name);
+            }
             Tok::Ident(name) => Expr::Var(name),
             Tok::LParen => {
                 self.next();
+                let no_record = std::mem::replace(&mut self.no_record, false);
                 let expr = self.expr()?;
+                self.no_record = no_record;
                 self.expect(&Tok::RParen)?;
                 return Ok(expr);
             }
@@ -496,16 +657,17 @@ impl Parser<'_> {
             Tok::LBrace => return Ok(Expr::Block(self.block()?)),
             Tok::Fn => return Ok(Expr::Fn(self.function()?)),
             Tok::If => return self.if_expr(),
+            Tok::Match => return self.match_expr(),
             Tok::While => {
                 self.next();
-                let cond = self.expr()?;
+                let cond = self.head()?;
                 return Ok(Expr::While(Box::new(cond), self.block()?));
             }
             Tok::For => {
                 self.next();
                 let name = self.name()?;
                 self.expect(&Tok::In)?;
-                let iter = self.expr()?;
+                let iter = self.head()?;
                 return Ok(Expr::For(name, Box::new(iter), self.block()?));
             }
             _ => return Err(self.unexpected("an expression")),
@@ -514,10 +676,135 @@ impl Parser<'_> {
         Ok(expr)
     }
 
+    /// A record's fields, after `Name {`.
+    fn record(&mut self, name: Rc<str>) -> Parsed<Expr> {
+        let mut fields: Vec<(Rc<str>, Expr)> = Vec::new();
+        let mut base = None;
+        self.items(&Tok::RBrace, |p| {
+            if base.is_some() {
+                return Err(p.error("..base comes last in a record".into()));
+            }
+            if p.eat(&Tok::DotDot) {
+                base = Some(Box::new(p.expr()?));
+                return Ok(());
+            }
+            let field = p.name()?;
+            if fields.iter().any(|(f, _)| *f == field) {
+                return Err(p.error(format!("{field} is given twice")));
+            }
+            // `Point { x, y }` is `Point { x: x, y: y }`.
+            let value = if p.eat(&Tok::Colon) {
+                p.skip_newlines();
+                p.expr()?
+            } else {
+                Expr::Var(field.clone())
+            };
+            fields.push((field, value));
+            Ok(())
+        })?;
+        Ok(Expr::Record(name, fields, base))
+    }
+
+    /// `match x { pattern => value, ... }`, at `match`.
+    fn match_expr(&mut self) -> Parsed<Expr> {
+        self.expect(&Tok::Match)?;
+        let subject = self.head()?;
+        self.expect(&Tok::LBrace)?;
+        let mut arms = Vec::new();
+        self.items(&Tok::RBrace, |p| {
+            let line = p.line();
+            let pattern = p.pattern()?;
+            p.expect(&Tok::FatArrow)?;
+            p.skip_newlines();
+            let body = p.expr()?;
+            arms.push(Arm { pattern, body, line });
+            Ok(())
+        })?;
+        if arms.is_empty() {
+            return Err(self.error("a match needs at least one arm: pattern => value".into()));
+        }
+        Ok(Expr::Match(Box::new(subject), arms))
+    }
+
+    fn pattern(&mut self) -> Parsed<Pattern> {
+        self.nest()?;
+        let pattern = match self.next() {
+            Tok::Ident(name) if &*name == "_" => Pattern::Any,
+            Tok::Ident(name) if name.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                if *self.peek() == Tok::LBrace {
+                    return Err(self.error(
+                        "patterns cannot look into records yet: name it instead, like Some(c), and use c.field".into(),
+                    ));
+                }
+                let inner = if self.eat(&Tok::LParen) {
+                    let inner = self.pattern()?;
+                    self.expect(&Tok::RParen)?;
+                    Some(Box::new(inner))
+                } else {
+                    None
+                };
+                Pattern::Case(name, inner)
+            }
+            Tok::Ident(name) => Pattern::Bind(name),
+            Tok::Int(n) => Pattern::Int(n),
+            Tok::Minus => match self.next() {
+                Tok::Int(n) => Pattern::Int(-n),
+                _ => return Err(self.unexpected("a number after -")),
+            },
+            Tok::Str(s) => Pattern::Str(s),
+            Tok::True => Pattern::Bool(true),
+            Tok::False => Pattern::Bool(false),
+            tok => {
+                if tok != Tok::Eof {
+                    self.at -= 1;
+                }
+                return Err(self.unexpected("a pattern (a case like Some(x), a value, a name or _)"));
+            }
+        };
+        self.nesting -= 1;
+        Ok(pattern)
+    }
+
+    /// The pieces of an interpolated string: its code parsed.
+    fn interpolation(&mut self, pieces: &[lexer::Piece]) -> Parsed<Expr> {
+        let mut out = Vec::new();
+        for piece in pieces {
+            out.push(match piece {
+                lexer::Piece::Text(text) => Piece::Text(text.clone()),
+                lexer::Piece::Code(code, line) => {
+                    let mut tokens = lex(code).map_err(|e| SyntaxError { line: *line, ..e })?;
+                    for token in &mut tokens {
+                        token.line = *line;
+                    }
+                    let mut parser = Parser {
+                        source: code,
+                        tokens,
+                        at: 0,
+                        nesting: self.nesting,
+                        no_record: false,
+                    };
+                    // The string is closed: more lines cannot finish its code.
+                    let complete = |e: SyntaxError| SyntaxError {
+                        incomplete: false,
+                        ..e
+                    };
+                    let expr = parser.expr().map_err(complete)?;
+                    if *parser.peek() != Tok::Eof {
+                        return Err(
+                            parser.error(format!("expected }} in the string, found {}", parser.peek()))
+                        );
+                    }
+                    Piece::Code(expr)
+                }
+            });
+        }
+        Ok(Expr::Interp(out))
+    }
+
     /// `if cond { ... } [else ...]`, at `if`.
     fn if_expr(&mut self) -> Parsed<Expr> {
         self.expect(&Tok::If)?;
-        let cond = self.expr()?;
+        let cond = self.head()?;
         let then = self.block()?;
         if *self.peek_past_newlines() != Tok::Else {
             return Ok(Expr::If(Box::new(cond), then, None));
@@ -556,6 +843,16 @@ mod tests {
             "[1, 2]\n  .map(fn(x) { x * 2 })\n  .sum()",
             "while true { break }",
             "fn() {}",
+            "var x = 1; x = 2",
+            "record Point { x: Int, y: Int }\nlet p = Point { x: 1, y: 2 }\np.x",
+            "record Contact {\n  name: Str\n  email: Option<Str>,\n}",
+            "enum Shape { Circle(Float), Empty }",
+            "match s {\n  Circle(r) => r * r\n  Empty => 0.0\n}",
+            "match x { Some(Ok(1)) => 1, -2 => 2, \"a\" => 3, true => 4, _ => 5 }",
+            "if p == (Point { x, ..q }) { 1 }",
+            "for p in points { p.x }",
+            "f()?.name",
+            "\"a {x + 1} b\"",
             "",
         ] {
             if let Err(e) = parse(source) {
@@ -578,7 +875,7 @@ mod tests {
         for source in ["fn f(x) {", "1 +", "[1, 2", "if x { 1 } else", "f(1,\n2", "f("] {
             assert!(incomplete(source), "{source:?}");
         }
-        for source in ["1 + }", "1 2", "\"x", "x.len"] {
+        for source in ["1 + }", "1 2", "\"x", "x.len)"] {
             assert!(!incomplete(source), "{source:?}");
         }
     }
@@ -599,9 +896,14 @@ mod tests {
             "line 1: can only assign to a variable or an element, like x or xs[i]"
         );
         assert_eq!(
-            error("x.len"),
-            "line 1: expected ( after .len: x.f(a) calls f(x, a)"
+            error("p.x = 1"),
+            "line 1: a record's fields do not change: make a new one, like Point { x: ..., ..p }"
         );
+        assert_eq!(
+            error("enum V { A(Int, Int) }"),
+            "line 1: a case holds one value: give A a record, like A(AInfo)"
+        );
+        assert_eq!(error("\"{1 2}\""), "line 1: expected } in the string, found 2");
     }
 
     #[test]
