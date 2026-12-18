@@ -22,6 +22,7 @@ members = [
     "apps/fetch",
     "system/init",
     "system/shell",
+    "lang",
     "system/tests/rogue-driver",
     "tools/mkimage",
 ]

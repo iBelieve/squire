@@ -39,6 +39,7 @@ components=(
     netstack=services/netstack.wasm
     egress=services/egress.wasm
     fetch=apps/fetch.wasm
+    lang=system/lang.wasm
     shell=system/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
 )
