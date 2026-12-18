@@ -18,10 +18,11 @@ jobs:
   probe:
     name: ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v6
       - name: Machine
@@ -72,13 +73,18 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           start=$(date +%s.%N)
           tools/qemu-test.sh 2>&1 | while IFS= read -r l; do printf '%6.1f %s\n' "$(echo "$(date +%s.%N) - $start" | bc)" "$l"; done | grep -E 'booting|PASS|FAIL|^ *[0-9.]+ +\| wasm: (compiled|optimized|init failed)|tick 1s|test run complete' | cut -c1-170
-      - name: Same workload natively on the host (mkimage run)
+      - name: Boot test under KVM (phases timed)
+        env:
+          SQUIRE_TEST_LOG: ${{ runner.temp }}/serial-kvm.log
+          SQUIRE_TEST_TIMEOUT: "120"
         run: |
-          img=$(ls target/squire/*.img | head -1)
-          for code in tiered optimized; do
-            echo "== --code $code"
-            /usr/bin/time -v target/release/squire-mkimage run --code $code "$img" system/demos.graph 2>&1 | grep -E 'compiled|optimized|Elapsed|failed' | cut -c1-170 || true
-          done
+          [ -e /dev/kvm ] || { echo "no /dev/kvm on this runner"; exit 0; }
+          export PATH="$HOME/.cargo/bin:$PATH"
+          printf '#!/bin/sh\nexec qemu-system-aarch64 "$@" -accel kvm -cpu host\n' > "$RUNNER_TEMP/qemu-kvm"
+          chmod +x "$RUNNER_TEMP/qemu-kvm"
+          export QEMU="$RUNNER_TEMP/qemu-kvm"
+          start=$(date +%s.%N)
+          tools/qemu-test.sh 2>&1 | while IFS= read -r l; do printf '%6.1f %s\n' "$(echo "$(date +%s.%N) - $start" | bc)" "$l"; done | grep -E 'booting|PASS|FAIL|QEMU|  !|^ *[0-9.]+ +\| (hello from squire|wasm: (compiled|optimized|init failed|loaded))|tick 1s|test run complete' | cut -c1-170 || true
       - uses: actions/upload-artifact@v6
         if: always()
         with:
