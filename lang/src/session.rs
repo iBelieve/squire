@@ -65,6 +65,7 @@ const HELP: &[&str] = &[
     "  fn File.drop(self) { ... }        at the end of the owner's block, or drop(f)",
     "  fn close(own f: File) { ... }   own takes a resource (f cannot be used after);",
     "                                  other parameters only lend it for the call",
+    "  take(x.f)   replace(x.f, v)     x.f's value, leaving None there (or putting v)",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
     "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",

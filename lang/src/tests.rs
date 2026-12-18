@@ -2299,14 +2299,14 @@ fn ownership_holes_stay_closed() {
         ]),
         ["type error: File is a resource, so impl Me for File gives it every method itself: add me"]
     );
-    // A field replaced while it is lent drops after the call.
+    // A call is not lent a resource and a field of it at once.
     assert_eq!(
         with_file(&[
             "resource Pair { var b: File }",
             "fn Pair.reset(self, x: File) { self.b = File { name: \"c\" }; print(x.name) }",
             "{ let p = Pair { b: File { name: \"b\" } }; p.reset(p.b); 1 }"
         ]),
-        ["b", "closing b", "closing c", "1 : Int"]
+        ["type error: p is passed to Pair.reset twice: a resource is lent to one parameter at a time"]
     );
     // ? in a later argument drops what the call already took.
     assert_eq!(

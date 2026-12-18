@@ -53,21 +53,6 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, _| Ok(Value::Nil),
     },
     Builtin {
-        name: "take",
-        walks: false,
-        doc: "take(x.f) -> Option<T>   x.f's value, leaving None there",
-        // The checker and the interpreter handle it: it changes a place.
-        check: |_, _| Err("takes a variable or a field, like take(x.file)".into()),
-        run: |_, _| Ok(Value::Nil),
-    },
-    Builtin {
-        name: "replace",
-        walks: false,
-        doc: "replace(x.f, v) -> T  x.f's value, putting v there",
-        check: |_, _| Err("takes a variable or a field, and its new value".into()),
-        run: |_, _| Ok(Value::Nil),
-    },
-    Builtin {
         name: "str",
         walks: true,
         doc: "str(x) -> Str       x as text",
