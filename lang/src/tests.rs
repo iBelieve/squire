@@ -1190,6 +1190,16 @@ fn impls_must_match_their_trait() {
         one("trait T { fn f(self) -> Int\n  fn f(self) -> Int }"),
         "syntax error: line 2: T has two methods named f"
     );
+    // Bounds are sets: their order does not matter.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "trait Eq {}",
+            "trait Each { fn each<U: Show + Eq>(self, u: U) }",
+            "impl Each for Point { fn each<U: Eq + Show>(self, u: U) {} }"
+        ]),
+        ["impl Each for Point"]
+    );
     // Two traits cannot give a type one method name.
     assert_eq!(
         eval(&[
@@ -1331,11 +1341,81 @@ fn traits_and_impls_change_live() {
             "trait Small {}\ntrait Big {}",
             "impl<T> Small for List<T> {}",
             "fn f<T: Small>(x: T) -> Int { 1 }",
+            "fn g() -> Int { f([1]) }",
+            "let k = fn() { f([2]) }",
+            "let fs = [fn() { f([3]) }]",
+            "fs.push(fn() { f([4]) })",
             "impl<T: Big> Small for List<T> {}"
         ]),
         [
-            "type error: impl Small for List<T> would change, but f uses it: redefine it too, in the same input"
+            "type error: impl Small for List<T> would change, but fs, g, k, code stored by an earlier input use it: redefine them too, in the same input"
         ]
+    );
+    // Code that relies on an impl through a generic call is noted, so
+    // an impl that asks more of its type's arguments takes it along.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "trait Small {}",
+            "fn f<T: Show>(x: T) -> Str { x.show() }",
+            "fn g() -> Str { f([Point { x: 1, y: 2 }]) }",
+            "impl<T: Show + Small> Show for List<T> { fn show(self) -> Str { \"\" } }\nfn f<T: Show>(x: T) -> Str { \"\" }"
+        ]),
+        [
+            "type error: line 1: impl Show for List<T> would change, but g uses it: redefine it too, in the same input"
+        ]
+    );
+    // An impl may ask less.
+    assert_eq!(
+        eval(&[
+            "trait Small {}\ntrait Big {}",
+            "impl<T: Big> Small for List<T> {}",
+            "fn f<T: Small>(x: T) -> Int { 1 }",
+            "impl<T> Small for List<T> {}",
+            "f([1])"
+        ]),
+        ["1 : Int"]
+    );
+    // A method a trait drops leaves its types, if nothing uses it.
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "trait Show { fn show(self) -> Str }\nimpl Show for Point { fn show(self) -> Str { \"p\" } }\nimpl Show for Int { fn show(self) -> Str { \"i\" } }\nimpl<T: Show> Show for List<T> { fn show(self) -> Str { \"l\" } }",
+            "Point { x: 1, y: 2 }.loud()"
+        ]),
+        ["type error: Point has no method loud: fn Point.loud(self) defines one"]
+    );
+    assert_eq!(
+        eval(&[
+            SHOW,
+            "fn h(p: Point) -> Str { p.loud() }",
+            "trait Show { fn show(self) -> Str }\nimpl Show for Point { fn show(self) -> Str { \"p\" } }\nimpl Show for Int { fn show(self) -> Str { \"i\" } }\nimpl<T: Show> Show for List<T> { fn show(self) -> Str { \"l\" } }"
+        ]),
+        [
+            "type error: line 2: Point.loud would go, its trait no longer having it, but h uses it: redefine it too, in the same input"
+        ]
+    );
+    // A default does not replace a method the type has of its own.
+    assert_eq!(
+        eval(&[
+            "record Point { x: Int }",
+            "fn Point.loud(self) -> Str { \"mine\" }",
+            "trait Show {\n  fn show(self) -> Str\n  fn loud(self) -> Str { self.show() + \"!\" }\n}",
+            "impl Show for Point { fn show(self) -> Str { \"p\" } }"
+        ]),
+        [
+            "type error: Point has a method loud of its own, which Show's default would replace: give impl Show for Point its own loud"
+        ]
+    );
+    assert_eq!(
+        eval(&[
+            "record Point { x: Int }",
+            "fn Point.loud(self) -> Str { \"mine\" }",
+            "trait Show {\n  fn show(self) -> Str\n  fn loud(self) -> Str { self.show() + \"!\" }\n}",
+            "impl Show for Point {\n  fn show(self) -> Str { \"p\" }\n  fn loud(self) -> Str { \"mine\" }\n}",
+            "Point { x: 1 }.loud()"
+        ]),
+        ["\"mine\" : Str"]
     );
     // A default method's code is checked once, and its uses kept.
     assert_eq!(

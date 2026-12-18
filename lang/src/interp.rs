@@ -115,6 +115,8 @@ struct TraitDefaults {
     methods: HashMap<Rc<str>, Rc<FnDef>>,
     /// For each type with the trait, the defaults it uses.
     users: HashMap<Rc<str>, Vec<Rc<str>>>,
+    /// For each type with the trait, every method its impl gave it.
+    impls: HashMap<Rc<str>, Vec<Rc<str>>>,
 }
 
 pub struct Interp {
@@ -156,23 +158,19 @@ impl Interp {
     /// Define a top-level program's functions, before any of it runs.
     pub fn hoist_globals(&mut self, program: &Block) {
         for stmt in &program.stmts {
-            match &stmt.kind {
-                StmtKind::Fn(def) => {
-                    let name = def.name.clone().expect("named");
-                    self.globals.insert(name, closure(def, None));
+            let StmtKind::Type(def) = &stmt.kind else {
+                continue;
+            };
+            match &def.body {
+                TypeBody::Record(fields) => {
+                    let names = fields.iter().map(|(f, _)| f.clone()).collect();
+                    self.types.records.insert(def.name.clone(), names);
                 }
-                StmtKind::Type(def) => match &def.body {
-                    TypeBody::Record(fields) => {
-                        let names = fields.iter().map(|(f, _)| f.clone()).collect();
-                        self.types.records.insert(def.name.clone(), names);
+                TypeBody::Enum(cases) => {
+                    for (case, _) in cases {
+                        self.types.cases.insert(case.clone(), def.name.clone());
                     }
-                    TypeBody::Enum(cases) => {
-                        for (case, _) in cases {
-                            self.types.cases.insert(case.clone(), def.name.clone());
-                        }
-                    }
-                },
-                _ => {}
+                }
             }
         }
         // Traits before impls, which take their defaults. A trait defined
@@ -196,8 +194,18 @@ impl Interp {
                 }
             }
         }
+        // An impl defined again first loses the methods it gave its type:
+        // its trait may have dropped some.
         for stmt in &program.stmts {
             if let StmtKind::Impl(def) = &stmt.kind {
+                let entry = self.types.traits.entry(def.trait_name.clone()).or_default();
+                for method in entry.impls.remove(&def.target).unwrap_or_default() {
+                    self.globals.remove(&*format!("{}.{method}", def.target));
+                }
+                entry.impls.insert(
+                    def.target.clone(),
+                    def.methods.iter().map(|m| m.method_name().into()).collect(),
+                );
                 for method in &def.methods {
                     let name = method.name.clone().expect("named");
                     self.globals.insert(name, closure(method, None));
@@ -213,7 +221,18 @@ impl Interp {
                     let name: Rc<str> = format!("{}.{method}", def.target).into();
                     self.globals.insert(name, closure(&entry.methods[method], None));
                 }
+                entry
+                    .impls
+                    .get_mut(&def.target)
+                    .expect("inserted")
+                    .extend(inherited.iter().cloned());
                 entry.users.insert(def.target.clone(), inherited);
+            }
+        }
+        for stmt in &program.stmts {
+            if let StmtKind::Fn(def) = &stmt.kind {
+                let name = def.name.clone().expect("named");
+                self.globals.insert(name, closure(def, None));
             }
         }
     }
