@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Build the boot image: compile the compiler component, init and the
 # components the composition graph names to WebAssembly, then have
-# tools/mkimage precompile the compiler to Pulley and pack everything into a
-# tar archive the kernel gets as its initrd.
+# tools/mkimage precompile the compiler (to native code and to Pulley) and
+# the components in `precompiled` (to native code), and pack everything
+# into a tar archive the kernel gets as its initrd.
 #
 #   tools/build-image.sh [out.img [PATH=FILE...]]
 #
@@ -51,6 +52,18 @@ components=(
     store=system/store.wasm
 )
 
+# The components precompiled on the host, by their path in the image: what
+# every boot starts before the store can give back what earlier boots
+# compiled (init, the block driver, the store), and the shell, which is
+# what someone waits for. Everything else the device compiles, and keeps
+# on disk for the next boot.
+precompiled=(
+    system/init.wasm
+    drivers/virtio-blk.wasm
+    system/store.wasm
+    system/shell.wasm
+)
+
 # What a fresh disk holds: crate (or file in the repository) and place.
 disk_files=(
     hello=user/apps/hello.wasm
@@ -74,7 +87,11 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
-"$target_dir/release/squire-mkimage" build "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
+precompile=()
+for path in "${precompiled[@]}"; do
+    precompile+=(--precompile "$path")
+done
+"$target_dir/release/squire-mkimage" build "${precompile[@]}" "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
 
 disk=()
 for file in "${disk_files[@]}"; do

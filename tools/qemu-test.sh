@@ -26,10 +26,12 @@
 # runs a component that uses the WebAssembly GC proposal
 # (system/tests/gc.wat): its objects outlive garbage collections, and a
 # second instance that keeps everything alive traps when its GC heap
-# reaches its store's memory limit. Everything is compiled to native code
-# with Winch first; components that start are compiled again with
-# Cranelift in the background. Winch cannot compile GC code, so the GC
-# component gets Cranelift's code from the start.
+# reaches its store's memory limit. Init, the block driver, the store and
+# the shell come precompiled in the boot image (Cranelift's code, compiled
+# on the host); everything else is compiled to native code with Winch
+# first, and components that start are compiled again with Cranelift in
+# the background. Winch cannot compile GC code, so the GC component gets
+# Cranelift's code from the start.
 #
 # With init done, the kernel counts seconds while the spinners keep running:
 # both must keep making progress, which only the timer preempting them
@@ -412,12 +414,13 @@ expected=(
     "heap: ok"
     "timer: 100 Hz"
     "wasm: loaded the compiler component"
-    "wasm: compiled init ("
+    "wasm: loaded 4 components precompiled in the boot image ("
+    "wasm: init ("
     "wasm: starting init"
     "[init] following system/boot.graph"
-    "wasm: compiled virtio-blk ("
+    "wasm: virtio-blk ("
     "[init] started disk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
-    "wasm: compiled store ("
+    "wasm: store ("
     "[init] started store (restarts if it traps): console <- kernel, block-device <- disk"
     "wasm: keeping compiled components on disk, through store"
     "[disk] virtio-blk driver ready: 256 MiB"
@@ -434,7 +437,7 @@ expected=(
     "wasm: compiled egress ("
     "[init] started shell-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng, sockets <- net"
     "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
-    "wasm: compiled shell ("
+    "wasm: shell ("
     "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, clock <- kernel, files <- store, zones <- store, launcher <- kernel"
     "[init] spawned shell"
     "[init] following system/demos.graph"
@@ -545,7 +548,7 @@ expected=(
     "wasm: gc-hog trapped: GC heap out of memory: "
     "[init] line 15: gc-hog failed: trapped: GC heap out of memory: "
     "wasm: init failed: 10 steps failed"
-    "wasm: compiled 19 components, found 1 in the compile cache and 0 on disk"
+    "wasm: compiled 15 components, found 1 in the compile cache, 0 on disk and 4 precompiled in the boot image"
     # help
     "commands:"
     "  echo TEXT         print TEXT"
@@ -626,12 +629,19 @@ done
 # compiled once: the second time came from the compile cache.
 grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 code\)" <<<"$serial" ||
     fail "expected the native compiler"
-# Everything was compiled with Winch first but the GC component, which
-# Winch cannot compile, and the driver again with Cranelift in the
-# background (the shell too, if there was time).
+# Init, the block driver, the store and the shell came precompiled in the
+# boot image, and the device compiled none of them.
+for name in init virtio-blk store shell; do
+    grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image \(optimized \(Cranelift\) code\), found in [0-9]+ us\$" <<<"$serial" ||
+        fail "expected $name precompiled in the boot image"
+    ! grep -qE "^wasm: compiled $name \(" <<<"$serial" || fail "$name was compiled on the device"
+done
+# Everything else was compiled with Winch first but the GC component,
+# which Winch cannot compile, and the driver again with Cranelift in the
+# background.
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 19 && baseline == 18)) || fail "expected 18 of 19 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 15 && baseline == 14)) || fail "expected 14 of 15 components compiled to baseline code, got $baseline of $compiled"
 grep -qE "^wasm: compiled gc \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
     fail "expected the GC component compiled with Cranelift"
 grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
@@ -734,18 +744,19 @@ if [[ "${SQUIRE_TEST_MOUNT:-0}" == 1 ]]; then
 fi
 
 # Second boot, the same disk: the components compiled after the store
-# started in the first boot come from the disk now (init, the block driver
-# and the store are compiled again: they start before the store).
+# started in the first boot come from the disk now, and init, the block
+# driver, the store and the shell from the boot image again.
 first_log=$log
 log="$log.second"
 boot "test-exit-after=5 -- system/boot.graph" second_typist
 check_disk
 expected=(
-    "wasm: compiled virtio-blk ("
-    "wasm: compiled store ("
+    "wasm: virtio-blk ("
+    "wasm: store ("
     "wasm: keeping compiled components on disk, through store"
     "wasm: pl011 ("
     "wasm: virtio-rng ("
+    "wasm: lang ("
     "wasm: shell ("
     "wasm: init finished"
     "first"
@@ -758,7 +769,11 @@ for pattern in "${expected[@]}"; do
     line=$((line + found))
 done
 second=$(tr -d '\r' <"$log")
-for name in pl011 virtio-rng shell; do
+for name in init virtio-blk store shell; do
+    grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image " <<<"$second" ||
+        fail "expected $name precompiled in the boot image in the second boot"
+done
+for name in pl011 virtio-rng lang; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) was on disk \((baseline \(Winch\)|optimized \(Cranelift\)) code, [0-9a-f]{12}\), loaded in [0-9]+ ms\$" <<<"$second" ||
         fail "expected $name from the disk in the second boot"
 done
@@ -767,4 +782,4 @@ failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$s
 $failures"
 log=$first_log
 
-echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it and stopped endless recursion; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"
+echo "PASS: kernel booted; init, the block driver, the store and the shell came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it and stopped endless recursion; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"

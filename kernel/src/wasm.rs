@@ -1,12 +1,14 @@
 //! The WebAssembly runtime: Wasmtime, running native code (and Pulley
 //! bytecode, to compare with).
 //!
-//! Nothing is compiled on a host except the compiler itself. At boot the
-//! kernel loads the compiler component, which the boot image carries already
-//! compiled to native aarch64 code (and to Pulley, to compare with:
-//! `compiler=pulley` on the command line), has it compile init on the
-//! device, and starts init, which compiles, links and runs everything else
-//! as its composition graph says. That is the `squire-runtime` crate
+//! Little is compiled on a host: the compiler itself, and the few
+//! components that every boot needs before the disk can give back what
+//! earlier boots compiled (init, the block driver, the store, and the
+//! shell: `squire_runtime::precompiled`). At boot the kernel loads the
+//! compiler component, which the boot image carries already compiled to
+//! native aarch64 code (and to Pulley, to compare with: `compiler=pulley`
+//! on the command line), and starts init, which compiles, links and runs
+//! everything else as its composition graph says, compiled on the device. That is the `squire-runtime` crate
 //! (`crates/runtime`), which `squire-mkimage run` shares; this module gives
 //! Wasmtime what it needs from the kernel, and the runtime and the
 //! scheduler (`squire-sched`) their console and clock.
@@ -314,7 +316,8 @@ pub fn boot(
         target: DEVICE_TARGET.to_string(),
     };
     // SAFETY: the boot image is as trusted as the kernel itself, and its
-    // compilers were precompiled by `tools/mkimage` with the same Wasmtime
-    // version and configurations as these engines.
+    // compilers and precompiled components were precompiled by
+    // `tools/mkimage` with the same Wasmtime version and configurations as
+    // these engines.
     unsafe { squire_runtime::boot(engines, compiler, &Kernel, scheduler, &files, &options) }
 }
