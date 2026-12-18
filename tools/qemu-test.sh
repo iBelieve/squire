@@ -72,7 +72,7 @@
 #
 # Environment:
 #   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 240;
-#                        300 with --debug)
+#                        420 with --debug)
 #   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600;
 #                        1800 with --debug)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file);
@@ -99,9 +99,10 @@ fi
 # kernel took 12 minutes to finish init on CI. The compiled code that init
 # keeps on disk is saved in the background behind the typing: with 120
 # seconds the kernel powered off before the shell's was saved, and the
-# second boot found it missing.
+# second boot found it missing. A debug run on CI typed `run fib.wasm` 300
+# seconds after init, with the compiled fib.sq still to compile.
 if [[ "$profile" == debug ]]; then
-    seconds="${SQUIRE_TEST_SECONDS:-300}"
+    seconds="${SQUIRE_TEST_SECONDS:-420}"
     timeout_s="${SQUIRE_TEST_TIMEOUT:-1800}"
 else
     seconds="${SQUIRE_TEST_SECONDS:-240}"
