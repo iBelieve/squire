@@ -301,6 +301,9 @@ pub struct Checker {
     /// Lent variables moved while their type was still unknown, with the
     /// line: once the statement is checked, none may be a resource.
     lent_moves: Vec<(Ty, Rc<str>, u32)>,
+    /// The places lent to the match arms being checked, as a variable and
+    /// its fields: `self.file`.
+    lent_places: Vec<Path>,
     /// The traits each of them must have.
     bounds: Bounds,
     /// What `Self` is, in an impl.
@@ -408,6 +411,7 @@ impl Checker {
         self.diverges = false;
         self.instances.clear();
         self.lent_moves.clear();
+        self.lent_places.clear();
         self.user = User::Now;
         self.line = program.stmts.first().map_or(1, |s| s.line);
         let result = match self.top(program) {
@@ -1466,6 +1470,75 @@ impl Checker {
         Ok(())
     }
 
+    /// The type of `base.field`, a field that can change: a class's (or
+    /// resource's) `var` field.
+    fn changeable_field(&mut self, base: &Expr, field: &Rc<str>) -> Checked<Ty> {
+        let base_ty = self.expr(base)?;
+        let field_ty = self.field_of(&base_ty, field)?;
+        let Ty::Named(name, _) = self.resolve(&base_ty) else {
+            return Err(format!("only a class's var fields can change, not .{field}"));
+        };
+        let info = self.type_info(&name).expect("a known type");
+        if !info.class {
+            let from = match base {
+                Expr::Var(v) => &**v,
+                _ => "x",
+            };
+            return Err(format!(
+                "a record's fields do not change: make a new one, like {name} {{ {field}: ..., ..{from} }}"
+            ));
+        }
+        if !info.vars.contains(field) {
+            return Err(format!(
+                "the field {field} of {name} does not change: declare it var {field} to make it change"
+            ));
+        }
+        Ok(field_ty)
+    }
+
+    /// The type of the place `expr` that `take` or `replace` changes: a
+    /// `var` or a changeable field.
+    fn changeable_place(&mut self, f: &str, expr: &Expr) -> Checked<Ty> {
+        let ty = match expr {
+            Expr::Var(name)
+                if self.local_at(name).is_none()
+                    && self
+                        .globals
+                        .get(&**name)
+                        .is_some_and(|g| self.affine(&g.scheme.ty)) =>
+            {
+                return Err(format!(
+                    "{name} is a global, which the session keeps: define it again to change what it holds"
+                ));
+            }
+            Expr::Var(name) => match self.kind_of(name) {
+                Some(Kind::Var) => self.var(name)?,
+                Some(_) => return Err(format!("{f} changes {name}, so define it with var {name} = ...")),
+                None => return Err(format!("{name} is not defined")),
+            },
+            Expr::Field(base, field) => self.changeable_field(base, field)?,
+            _ => return Err(format!("{f} changes a variable or a field, like {f}(x.file)")),
+        };
+        self.not_lent_place(place_path(expr), "changed")?;
+        Ok(ty)
+    }
+
+    /// Fail if the place `expr` (or one inside it, or around it) is lent
+    /// to the match arm being checked: what the arm names would change
+    /// under it.
+    fn not_lent_place(&self, path: Option<Path>, how: &str) -> Checked<()> {
+        let Some(path) = path else {
+            return Ok(());
+        };
+        match self.lent_places.iter().find(|lent| overlaps(lent, &path)) {
+            Some(lent) => Err(format!(
+                "{} is lent to this match's arm, so it cannot be {how} in it",
+                show_path(lent)
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// A resource's drop method runs by itself as its owner finishes, so
     /// it takes self alone, lent, and gives back nothing.
     fn drop_method(&mut self, name: &str, def: &FnDef) -> Checked<()> {
@@ -2127,6 +2200,28 @@ impl Checker {
         }
     }
 
+    /// Fail if a call of `f` is lent one resource twice (or one and a
+    /// resource inside it): through either, it could change or take
+    /// what the other still uses.
+    fn lent_once(&self, f: &str, args: &[&Expr], params: &[Ty]) -> Checked<()> {
+        let paths: Vec<Option<Path>> = args
+            .iter()
+            .zip(params)
+            .map(|(arg, param)| if self.affine(param) { place_path(arg) } else { None })
+            .collect();
+        for (i, a) in paths.iter().enumerate() {
+            let Some(a) = a else { continue };
+            if let Some(b) = paths[i + 1..].iter().flatten().find(|b| overlaps(a, b)) {
+                let shorter = if a.1.len() <= b.1.len() { a } else { b };
+                return Err(format!(
+                    "{} is passed to {f} twice: a resource is lent to one parameter at a time",
+                    show_path(shorter)
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Argument `i` of a call of `f` goes to an own parameter: move it,
     /// now, so later arguments cannot use it, and fail if an earlier
     /// argument lends the same resource.
@@ -2398,6 +2493,7 @@ impl Checker {
                             self.moved.remove(slot);
                         }
                         let ty = self.var(name)?;
+                        self.not_lent_place(Some((name.clone(), Vec::new())), "changed")?;
                         self.assign(&ty, *op, value, name)?;
                         self.consume(value, &ty)?;
                         if let Some(slot) = &slot {
@@ -2417,26 +2513,12 @@ impl Checker {
                         self.assign(&item, *op, value, "the element")?;
                     }
                     Target::Field(base, field) => {
-                        let base_ty = self.expr(base)?;
-                        let field_ty = self.field_of(&base_ty, field)?;
-                        let Ty::Named(name, _) = self.resolve(&base_ty) else {
-                            return Err(format!("only a class's var fields can change, not .{field}"));
-                        };
-                        let info = self.type_info(&name).expect("a known type");
-                        if !info.class {
-                            let from = match base {
-                                Expr::Var(v) => &**v,
-                                _ => "x",
-                            };
-                            return Err(format!(
-                                "a record's fields do not change: make a new one, like {name} {{ {field}: ..., ..{from} }}"
-                            ));
-                        }
-                        if !info.vars.contains(field) {
-                            return Err(format!(
-                                "the field {field} of {name} does not change: declare it var {field} to make it change"
-                            ));
-                        }
+                        let field_ty = self.changeable_field(base, field)?;
+                        let path = place_path(base).map(|(root, mut fields)| {
+                            fields.push(field.clone());
+                            (root, fields)
+                        });
+                        self.not_lent_place(path, "changed")?;
                         self.assign(&field_ty, *op, value, &format!("the field {field}"))?;
                         self.consume(value, &field_ty)?;
                     }
@@ -2809,6 +2891,15 @@ impl Checker {
                     let arm = &arms[i];
                     c.line = arm.line;
                     c.scopes.push(HashMap::new());
+                    // Its resource must stay put while the arm has it.
+                    let lent_place = match lends && c.affine(&subject_ty) {
+                        true => place_path(subject),
+                        false => None,
+                    };
+                    let pushed = lent_place.is_some();
+                    if let Some(path) = lent_place {
+                        c.lent_places.push(path);
+                    }
                     let ty = c.pattern(&arm.pattern, &subject_ty).and_then(|()| {
                         if lends {
                             let scope = c.scopes.last_mut().expect("the arm's");
@@ -2819,6 +2910,9 @@ impl Checker {
                         Ok(ty)
                     });
                     c.pop_scope();
+                    if pushed {
+                        c.lent_places.pop();
+                    }
                     ty
                 })?;
                 for (arm, ty) in arms.iter().zip(tys) {
@@ -3290,6 +3384,7 @@ impl Checker {
                 self.give(method, i + 1, &all, params)?;
             }
         }
+        self.lent_once(method, &all, params)?;
         Ok((**ret).clone())
     }
 
@@ -3342,6 +3437,24 @@ impl Checker {
             }
             self.expect(args[0], &holds, &format!("the value in {name}"))?;
             self.consume(args[0], &holds)?;
+            return Ok(ty);
+        }
+        // take(x.file) and replace(x.file, new): change a place, giving
+        // back what it held, which may be a resource.
+        if !defined && matches!((&**name, args.len()), ("take", 1) | ("replace", 2)) {
+            let ty = self.changeable_place(name, args[0])?;
+            if &**name == "take" {
+                let item = self.fresh();
+                if !self.unify(&ty, &Ty::option(item)) {
+                    return Err(format!(
+                        "take works on an Option, leaving None, not on a {}: replace(x, new) works on anything",
+                        self.display(&ty)
+                    ));
+                }
+            } else {
+                self.expect(args[1], &ty, "the new value")?;
+                self.consume(args[1], &ty)?;
+            }
             return Ok(ty);
         }
         if !defined && let Some(builtin) = builtins::find(name) {
@@ -3419,6 +3532,7 @@ impl Checker {
                 self.give(name, i, args, &params)?;
             }
         }
+        self.lent_once(name, args, &params)?;
         Ok((*ret).clone())
     }
 }
@@ -3497,4 +3611,33 @@ fn root_var(expr: &Expr) -> Option<&Rc<str>> {
 
 fn lent_error(name: &str) -> String {
     format!("{name} is lent to this function, which cannot keep it or give it away: take it with own {name}")
+}
+
+/// A place as a variable and the fields under it: `p.a.b`.
+type Path = (Rc<str>, Vec<Rc<str>>);
+
+/// The place `expr` names, if it is one: `p`, `p.a`, `p.a.b`.
+fn place_path(expr: &Expr) -> Option<Path> {
+    match expr {
+        Expr::Var(name) => Some((name.clone(), Vec::new())),
+        Expr::Field(base, field) => {
+            let (root, mut fields) = place_path(base)?;
+            fields.push(field.clone());
+            Some((root, fields))
+        }
+        _ => None,
+    }
+}
+
+/// Whether one place is the other or inside it.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.0 == b.0 && a.1.iter().zip(&b.1).all(|(x, y)| x == y)
+}
+
+fn show_path(path: &Path) -> String {
+    std::iter::once(&path.0)
+        .chain(&path.1)
+        .map(|s| &**s)
+        .collect::<Vec<_>>()
+        .join(".")
 }

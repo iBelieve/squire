@@ -1061,6 +1061,33 @@ impl Interp {
                 };
                 Ok(Value::Case(name.into(), value))
             }
+            // `take(x.f)`, `replace(x.f, new)`: change the place, for what
+            // it held.
+            None if matches!((name, args.len()), ("take", 1) | ("replace", 2)) => {
+                let new = match args.get(1) {
+                    Some(value) => self.take(value, env)?,
+                    None => Value::Case("None".into(), None),
+                };
+                match args[0] {
+                    Expr::Var(var) => {
+                        let Some(old) = self.lookup(var, env) else {
+                            return self.fail(format!("{var} has no value yet"));
+                        };
+                        self.set(var, new, env);
+                        Ok(old)
+                    }
+                    Expr::Field(base, field) => {
+                        let Value::Object(object) = self.expr(base, env)? else {
+                            return self.fail(format!("only an object's fields can change, not .{field}"));
+                        };
+                        match object.set(field, new) {
+                            Some(old) => Ok(old),
+                            None => self.fail(format!("{} has no field {field}", object.name)),
+                        }
+                    }
+                    _ => self.fail(format!("{name} changes a variable or a field")),
+                }
+            }
             // `drop(x)`: end the resource now.
             None if name == "drop" && args.len() == 1 => {
                 let value = self.take(args[0], env)?;
