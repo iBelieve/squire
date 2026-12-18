@@ -142,7 +142,7 @@ pub enum StmtKind {
     /// `let name = value`, or `var name = value` (`mutable`), which can
     /// be assigned again.
     Let(Rc<str>, Option<TypeExpr>, Expr, Mutable),
-    /// `record`, `class` or `enum`.
+    /// `record`, `class`, `resource` or `enum`.
     Type(Rc<TypeDef>),
     /// `fn name(...) { ... }`.
     Fn(Rc<FnDef>),
@@ -159,7 +159,8 @@ pub enum StmtKind {
 pub struct Mutable(pub bool);
 
 /// A type definition: `record Point { x: Int, y: Int }`,
-/// `class Counter { name: Str, var count: Int }`, or
+/// `class Counter { name: Str, var count: Int }`,
+/// `resource Log { conn: Conn, var lines: Int }`, or
 /// `enum Shape { Circle(Float), Empty }`.
 #[derive(Debug)]
 pub struct TypeDef {
@@ -175,6 +176,8 @@ pub enum TypeBody {
     Record(Vec<(Rc<str>, TypeExpr)>),
     /// A class's fields, their types, and whether each is a `var`.
     Class(Vec<(Rc<str>, TypeExpr, Mutable)>),
+    /// A resource's fields, as a class's.
+    Resource(Vec<(Rc<str>, TypeExpr, Mutable)>),
     /// Its cases, and the type of the value each holds, if any.
     Enum(Vec<(Rc<str>, Option<TypeExpr>)>),
 }
@@ -218,6 +221,9 @@ impl FnDef {
 pub struct Param {
     pub name: Rc<str>,
     pub ty: Option<TypeExpr>,
+    /// `own name: T`: the function takes the resource for good, rather
+    /// than borrowing it for the call.
+    pub own: bool,
 }
 
 /// A type as written: `Int`, `List<Str>`, `fn(Int) -> Bool`.

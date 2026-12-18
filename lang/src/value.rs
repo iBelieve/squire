@@ -33,7 +33,8 @@ pub enum Value {
     /// A record: it does not change, so it can be shared.
     Record(Rc<Record>),
     /// A class's object: shared, and its `var` fields change, so
-    /// `let b = a` makes `b` the same object.
+    /// `let b = a` makes `b` the same object. A resource is one too, but
+    /// the checker lets it have only one owner at a time.
     Object(Rc<Object>),
     /// An enum's case, and the value it holds: `Some(1)`, `None`.
     Case(Rc<str>, Option<Rc<Held>>),
@@ -65,6 +66,9 @@ pub struct Object {
     pub name: Rc<str>,
     /// Its fields, in the order its class defines them.
     pub fields: RefCell<Fields>,
+    /// Whether it is a resource's: one owner, and a `drop` that runs when
+    /// the owner is done with it.
+    pub resource: bool,
 }
 
 impl Object {
@@ -160,6 +164,19 @@ pub struct Closure {
 }
 
 impl Value {
+    /// Whether it is a resource, or an enum's case holding one (`Some(log)`):
+    /// something to drop, and to move rather than copy.
+    pub fn holds_resource(&self) -> bool {
+        let mut value = self;
+        loop {
+            match value {
+                Value::Object(object) => return object.resource,
+                Value::Case(_, Some(held)) => value = &held.0,
+                _ => return false,
+            }
+        }
+    }
+
     pub fn list(items: Vec<Value>) -> Value {
         Value::List(Rc::new(RefCell::new(items)))
     }

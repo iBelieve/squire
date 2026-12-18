@@ -3,7 +3,7 @@
 use crate::ast::{Block, StmtKind};
 use crate::builtins::BUILTINS;
 use crate::check::{Body, Checker, Kind, Shown};
-use crate::interp::Interp;
+use crate::interp::{Interp, is_place};
 use crate::parser::parse;
 use crate::value::Value;
 use std::collections::BTreeSet;
@@ -114,16 +114,33 @@ impl Session {
         self.interp.start();
         self.interp.hoist_globals(program);
         let mut out = Vec::new();
-        for (stmt, shown) in program.stmts.iter().zip(shown) {
+        let count = program.stmts.len();
+        for (i, (stmt, shown)) in program.stmts.iter().zip(shown).enumerate() {
             let result = self.interp.run_top(stmt);
+            // A resource made and not kept ends after it is shown.
+            let made = match &stmt.kind {
+                StmtKind::Expr(expr) if !is_place(expr) => true,
+                _ => false,
+            };
             // What a statement shows counts against the output limit too.
             let shown = match (result, shown) {
                 (Err(e), _) => Err(e.report(multiline)),
-                (Ok(value), Shown::Value(ty)) => self.interp.print(&format!("{} : {ty}", value.repr())),
+                (Ok(value), Shown::Value(ty)) => self
+                    .interp
+                    .print(&format!("{} : {ty}", value.repr()))
+                    .and_then(|()| self.interp.finish_value(made.then_some(value))),
                 (Ok(_), Shown::Defined(name, ty)) => self.interp.print(&format!("{name} : {ty}")),
                 (Ok(_), Shown::Note(note)) => self.interp.print(&note),
-                (Ok(_), Shown::Nothing) => Ok(()),
+                (Ok(value), Shown::Nothing) => self.interp.finish_value(made.then_some(value)),
             };
+            // Globals defined again drop what they held once all is done.
+            let shown = shown.and_then(|()| {
+                if i + 1 == count {
+                    self.interp.finish()
+                } else {
+                    Ok(())
+                }
+            });
             out.append(&mut self.interp.output);
             if let Err(e) = shown {
                 if !e.starts_with("error: ") {
@@ -165,6 +182,7 @@ impl Session {
                     .collect();
                 lines.extend(self.checker.types().iter().map(|(name, info)| {
                     let kind = match info.body {
+                        Body::Record(_) if info.resource => "resource",
                         Body::Record(_) if info.class => "class",
                         Body::Record(_) => "record",
                         Body::Enum(_) => "enum",
@@ -217,8 +235,15 @@ impl Session {
                 Err(e) => vec![format!("syntax error: {}", e.message)],
             },
             "reset" => {
+                self.interp.start();
+                let dropped = self.interp.drop_globals();
+                let mut out = std::mem::take(&mut self.interp.output);
+                if let Err(e) = dropped {
+                    out.push(e);
+                }
                 *self = Session::default();
-                vec!["forgot your definitions".into()]
+                out.push("forgot your definitions".into());
+                out
             }
             _ => vec![format!("unknown command :{command} (try :help)")],
         }

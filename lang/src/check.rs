@@ -20,6 +20,7 @@ use crate::ast::{
     UnOp,
 };
 use crate::builtins;
+use crate::interp::is_place;
 use crate::types::{Scheme, Ty};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -62,6 +63,9 @@ pub struct Global {
     /// Whether it is a static function, `fn Counter.new(...)`, called on
     /// the type rather than on a value.
     pub static_fn: bool,
+    /// For a function, which parameters are `own`: it takes those
+    /// resources for good.
+    pub owns: Rc<[bool]>,
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -105,8 +109,12 @@ pub struct TypeInfo {
     /// Result take any, for now).
     pub params: usize,
     pub body: Body,
-    /// Whether it is a class: an object that can change, not a value.
+    /// Whether it is a class (or a resource): an object that can change,
+    /// not a value.
     pub class: bool,
+    /// Whether it is a resource: one owner, and dropped when that owner is
+    /// done with it.
+    pub resource: bool,
     /// A class's `var` fields, which can be assigned.
     pub vars: Rc<[Rc<str>]>,
     /// Its definition, for `:show`; none for built-in types.
@@ -130,6 +138,7 @@ fn built_in_type(name: &str) -> Option<TypeInfo> {
         params: if name == "Option" { 1 } else { 2 },
         body,
         class: false,
+        resource: false,
         vars: Rc::new([]),
         source: None,
     })
@@ -147,12 +156,18 @@ pub fn built_in_case(name: &str) -> Option<&'static str> {
 struct Local {
     ty: Ty,
     kind: Kind,
+    /// A parameter that borrows a resource for the call: it can be used
+    /// and lent on, but not kept, returned or given away.
+    lent: bool,
 }
 
 /// The function being checked.
 struct FnCtx {
     ret: Ty,
     loops: u32,
+    /// How many scopes were open around it: variables in those are
+    /// captured, not its own.
+    base: usize,
 }
 
 #[derive(Default)]
@@ -171,6 +186,17 @@ pub struct Checker {
     top_loops: u32,
     /// The type parameters of the generic function being checked.
     generics: Rc<[Rc<str>]>,
+    /// Local resources moved away, by scope depth and name, with the line
+    /// they moved on: they cannot be used again.
+    moved: HashMap<(usize, Rc<str>), u32>,
+    /// Whether the code checked last never goes on to the next statement
+    /// (it returned, broke out or continued), so what it moved does not
+    /// count after it.
+    diverges: bool,
+    /// The type arguments chosen for generic functions in the current
+    /// statement: none may be a resource, since a generic function can
+    /// copy its values.
+    instances: Vec<Ty>,
     /// Globals that code stored by a top-level expression or assignment
     /// uses (`fs.push(fn() { y })`): nothing says where that code went, so
     /// their types are pinned.
@@ -298,6 +324,7 @@ impl Checker {
                     let kind = match def.body {
                         TypeBody::Record(_) => "record",
                         TypeBody::Class(_) => "class",
+                        TypeBody::Resource(_) => "resource",
                         TypeBody::Enum(_) => "enum",
                     };
                     (Shown::Note(format!("{kind} {}", def.name)), None)
@@ -327,6 +354,7 @@ impl Checker {
                     used_at.entry(name.clone()).or_insert((i, user.clone()));
                 }
             }
+            self.check_instances()?;
             shown.push(show);
         }
         Ok((shown, used_at))
@@ -422,7 +450,11 @@ impl Checker {
                 continue;
             };
             let new = &self.types[name];
-            if old.body == new.body && old.class == new.class && old.vars == new.vars {
+            if old.body == new.body
+                && old.class == new.class
+                && old.resource == new.resource
+                && old.vars == new.vars
+            {
                 continue;
             }
             // The types that hold it, as they were, change with it: a
@@ -618,10 +650,23 @@ impl Checker {
             return scheme.ty.clone();
         }
         let vars: Vec<Ty> = scheme.params.iter().map(|_| self.fresh()).collect();
+        self.instances.extend(vars.iter().cloned());
         replace_params(&scheme.ty, &vars)
     }
 
     fn var(&mut self, name: &str) -> Checked<Ty> {
+        if let Some((depth, local)) = self.local_at(name) {
+            if let Some(line) = self.moved.get(&(depth, Rc::from(name))) {
+                return Err(format!(
+                    "{name} was moved on line {line}, so it cannot be used after that"
+                ));
+            }
+            if self.fns.last().is_some_and(|f| depth < f.base) && self.affine(&local.ty) {
+                return Err(format!(
+                    "a function cannot capture the resource {name}: pass it in as a parameter"
+                ));
+            }
+        }
         if let Some(scheme) = self.scheme_of(name) {
             return Ok(self.instantiate(&scheme));
         }
@@ -681,7 +726,14 @@ impl Checker {
                         "{name} is already defined here: assign it with {name} = ..., or pick another name"
                     ));
                 }
-                scope.insert(name.clone(), Local { ty, kind });
+                scope.insert(
+                    name.clone(),
+                    Local {
+                        ty,
+                        kind,
+                        lent: false,
+                    },
+                );
             }
             None => {
                 let params = if self.generics.is_empty() {
@@ -696,6 +748,7 @@ impl Checker {
                         kind,
                         uses: BTreeSet::new(),
                         static_fn: false,
+                        owns: Rc::new([]),
                     },
                 );
             }
@@ -747,7 +800,11 @@ impl Checker {
                     "Range" => Ty::Range,
                     "List" => {
                         arity(1)?;
-                        return Ok(Ty::list(self.type_expr(&args[0])?));
+                        let item = self.type_expr(&args[0])?;
+                        if self.affine(&item) {
+                            return Err(no_resource_lists(&self.display(&item)));
+                        }
+                        return Ok(Ty::list(item));
                     }
                     _ => {
                         let Some(info) = self.type_info(name) else {
@@ -812,9 +869,37 @@ impl Checker {
                 }
                 ty?;
                 if top {
-                    self.globals.get_mut(name).expect("defined").static_fn = def.is_static();
+                    self.drop_method(name, def)?;
+                    let global = self.globals.get_mut(name).expect("defined");
+                    global.static_fn = def.is_static();
+                    global.owns = def.params.iter().map(|p| p.own).collect();
+                } else if def.params.iter().any(|p| p.own) {
+                    return Err("only top-level functions take own parameters".into());
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// A resource's drop method runs by itself as its owner finishes, so
+    /// it takes self alone, lent, and gives back nothing.
+    fn drop_method(&mut self, name: &str, def: &FnDef) -> Checked<()> {
+        let Some((ty, "drop")) = name.split_once('.') else {
+            return Ok(());
+        };
+        if !self.types.get(ty).is_some_and(|info| info.resource) {
+            return Ok(());
+        }
+        let only_self = def.params.len() == 1 && &*def.params[0].name == "self";
+        let ret_nil = match &def.ret {
+            None => true,
+            Some(TypeExpr::Named(n, args)) => &**n == "Nil" && args.is_empty(),
+            Some(_) => false,
+        };
+        if !only_self || def.params[0].own || !ret_nil {
+            return Err(format!(
+                "{ty}.drop runs by itself when a {ty} is done with, so it is fn {ty}.drop(self), taking nothing else and giving back nothing"
+            ));
         }
         Ok(())
     }
@@ -857,9 +942,10 @@ impl Checker {
                 TypeInfo {
                     params: 0,
                     body: Body::Record(Vec::new()),
-                    class: matches!(def.body, TypeBody::Class(_)),
+                    class: matches!(def.body, TypeBody::Class(_) | TypeBody::Resource(_)),
+                    resource: matches!(def.body, TypeBody::Resource(_)),
                     vars: match &def.body {
-                        TypeBody::Class(fields) => fields
+                        TypeBody::Class(fields) | TypeBody::Resource(fields) => fields
                             .iter()
                             .filter(|(_, _, mutable)| mutable.0)
                             .map(|(f, ..)| f.clone())
@@ -882,7 +968,7 @@ impl Checker {
                         .map(|(field, te)| Ok((field.clone(), self.type_expr(te)?)))
                         .collect::<Checked<_>>()?,
                 ),
-                TypeBody::Class(fields) => Body::Record(
+                TypeBody::Class(fields) | TypeBody::Resource(fields) => Body::Record(
                     fields
                         .iter()
                         .map(|(field, te, _)| Ok((field.clone(), self.type_expr(te)?)))
@@ -915,6 +1001,204 @@ impl Checker {
             };
             self.types.get_mut(&def.name).expect("defined").body = body;
         }
+        // Only a resource or an enum holds a resource: a record or a class
+        // can be shared, and a shared holder has no one moment to drop it.
+        for (stmt, def) in &defs {
+            self.line = stmt.line;
+            let kind = match def.body {
+                TypeBody::Record(_) => "record",
+                TypeBody::Class(_) => "class",
+                _ => continue,
+            };
+            let Body::Record(fields) = self.types[&def.name].body.clone() else {
+                continue;
+            };
+            for (field, ty) in &fields {
+                if self.affine(ty) {
+                    return Err(format!(
+                        "a {kind} cannot hold a resource ({field}: {}): make {} a resource too",
+                        self.display(ty),
+                        def.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether values of `ty` are resources or hold one (an Option of one,
+    /// an enum with a case that holds one): moved, never copied.
+    pub fn affine(&self, ty: &Ty) -> bool {
+        self.affine_in(ty, &mut Vec::new())
+    }
+
+    fn affine_in(&self, ty: &Ty, seen: &mut Vec<Rc<str>>) -> bool {
+        let Ty::Named(name, args) = self.resolve(ty) else {
+            return false;
+        };
+        if args.iter().any(|a| self.affine_in(a, seen)) {
+            return true;
+        }
+        if seen.contains(&name) {
+            return false;
+        }
+        let Some(info) = self.types.get(&name) else {
+            return false;
+        };
+        if info.resource {
+            return true;
+        }
+        seen.push(name);
+        match &info.body {
+            Body::Enum(cases) => cases
+                .iter()
+                .any(|(_, ty)| ty.as_ref().is_some_and(|ty| self.affine_in(ty, seen))),
+            Body::Record(_) => false,
+        }
+    }
+
+    /// The local variable `name`, innermost first, and the depth of its
+    /// scope.
+    fn local_at(&self, name: &str) -> Option<(usize, &Local)> {
+        self.scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(depth, scope)| scope.get(name).map(|local| (depth, local)))
+    }
+
+    /// Close the innermost scope: what moved in it is gone with it.
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+        let depth = self.scopes.len();
+        self.moved.retain(|(d, _), _| *d != depth);
+    }
+
+    /// `expr`, of type `ty`, is moved: into a variable, a field, an own
+    /// parameter or a case, or out of its block. If it is a resource in a
+    /// variable, the variable is done with.
+    fn consume(&mut self, expr: &Expr, ty: &Ty) -> Checked<()> {
+        if !self.affine(ty) {
+            return Ok(());
+        }
+        match expr {
+            Expr::Var(name) => {
+                let Some((depth, local)) = self.local_at(name) else {
+                    if !self.globals.contains_key(&**name) {
+                        // A case, like None.
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "{name} is a global, which the session keeps: lend it to functions, or define it again to drop it"
+                    ));
+                };
+                if local.lent {
+                    return Err(format!(
+                        "{name} is lent to this function, which cannot keep it or give it away: take it with own {name}"
+                    ));
+                }
+                self.moved.insert((depth, name.clone()), self.line);
+                Ok(())
+            }
+            Expr::Field(_, field) => Err(format!(
+                "a resource cannot be moved out of its field (.{field}): lend it, like x.{field}.f()"
+            )),
+            Expr::Index(..) => Err("a resource cannot be moved out of a list".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Move the arguments of a call of the global `f` into its `own`
+    /// parameters (a method's receiver is the first of `args`).
+    fn consume_owned(&mut self, f: &str, fn_ty: &Ty, args: &[&Expr]) -> Checked<()> {
+        let Some(owns) = self.globals.get(f).map(|g| g.owns.clone()) else {
+            return Ok(());
+        };
+        let Ty::Fn(params, _) = self.resolve(fn_ty) else {
+            return Ok(());
+        };
+        for (i, arg) in args.iter().enumerate() {
+            if !owns.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            self.consume(arg, &params[i])?;
+            let Expr::Var(name) = arg else { continue };
+            let again = args
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != i && self.affine(&params[j]) && root_var(other) == Some(name));
+            if again {
+                return Err(format!(
+                    "{name} is given away to {f} and passed to it again: a resource is in one place at a time"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail if a generic function was given a resource for a type
+    /// parameter in the statement just checked.
+    fn check_instances(&mut self) -> Checked<()> {
+        for ty in std::mem::take(&mut self.instances) {
+            if self.affine(&ty) {
+                return Err(format!(
+                    "generic functions cannot take a resource ({}) yet",
+                    self.display(&ty)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check `branches` (an if's, a match's arms) one after another, each
+    /// starting from what was moved before them; afterwards, anything that
+    /// any branch that goes on moved counts as moved.
+    fn branches<T>(
+        &mut self,
+        count: usize,
+        mut branch: impl FnMut(&mut Self, usize) -> Checked<T>,
+    ) -> Checked<Vec<T>> {
+        let before = self.moved.clone();
+        let mut after: Option<HashMap<(usize, Rc<str>), u32>> = None;
+        let mut all_diverge = count > 0;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            self.moved = before.clone();
+            self.diverges = false;
+            out.push(branch(self, i)?);
+            if self.diverges {
+                continue;
+            }
+            all_diverge = false;
+            let moved = std::mem::take(&mut self.moved);
+            match &mut after {
+                None => after = Some(moved),
+                Some(after) => after.extend(moved),
+            }
+        }
+        self.moved = after.unwrap_or(before);
+        self.diverges = all_diverge;
+        Ok(out)
+    }
+
+    /// Check a loop's body: it must not move what was defined outside it,
+    /// which it would move again the next time round.
+    fn loop_body(&mut self, body: impl FnOnce(&mut Self) -> Checked<()>) -> Checked<()> {
+        let before = self.moved.clone();
+        let outside = self.scopes.len();
+        body(self)?;
+        let again = self
+            .moved
+            .iter()
+            .find(|(key, _)| key.0 < outside && !before.contains_key(*key))
+            .map(|((_, name), line)| (name.clone(), *line));
+        if let Some((name, line)) = again {
+            self.line = line;
+            return Err(format!(
+                "{name} is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
+            ));
+        }
+        self.diverges = false;
         Ok(())
     }
 
@@ -978,16 +1262,23 @@ impl Checker {
     fn block(&mut self, block: &Block) -> Checked<Ty> {
         self.scopes.push(HashMap::new());
         let ty = self.block_in_scope(block);
-        self.scopes.pop();
+        self.pop_scope();
         ty
     }
 
     fn block_in_scope(&mut self, block: &Block) -> Checked<Ty> {
         self.hoist(block)?;
         let mut ty = Ty::Nil;
-        for stmt in &block.stmts {
+        for (i, stmt) in block.stmts.iter().enumerate() {
             self.line = stmt.line;
             ty = self.stmt(&stmt.kind)?;
+            // The block's value moves out of it.
+            if i + 1 == block.stmts.len()
+                && let StmtKind::Expr(expr) = &stmt.kind
+            {
+                self.consume(expr, &ty)?;
+            }
+            self.check_instances()?;
         }
         Ok(ty)
     }
@@ -1005,6 +1296,7 @@ impl Checker {
                     }
                     None => self.expr(value)?,
                 };
+                self.consume(value, &ty)?;
                 self.define(name, ty, if mutable.0 { Kind::Var } else { Kind::Let })?;
                 Ok(Ty::Nil)
             }
@@ -1044,8 +1336,15 @@ impl Checker {
                                 return Err(format!("{name} is not defined: var {name} = ... defines it"));
                             }
                         }
+                        // Assigning a variable that was moved fills it again.
+                        if op.is_none()
+                            && let Some((depth, _)) = self.local_at(name)
+                        {
+                            self.moved.remove(&(depth, name.clone()));
+                        }
                         let ty = self.var(name)?;
                         self.assign(&ty, *op, value, name)?;
+                        self.consume(value, &ty)?;
                     }
                     Target::Index(list, index) => {
                         let list_ty = self.expr(list)?;
@@ -1080,6 +1379,7 @@ impl Checker {
                             ));
                         }
                         self.assign(&field_ty, *op, value, &format!("the field {field}"))?;
+                        self.consume(value, &field_ty)?;
                     }
                 }
                 Ok(Ty::Nil)
@@ -1089,9 +1389,13 @@ impl Checker {
                     return Err("return outside a function".into());
                 };
                 match value {
-                    Some(value) => self.expect(value, &ret, "the returned value")?,
+                    Some(value) => {
+                        self.expect(value, &ret, "the returned value")?;
+                        self.consume(value, &ret)?;
+                    }
                     None => self.want(&Ty::Nil, &ret, "the returned value")?,
                 }
+                self.diverges = true;
                 // Nothing after it runs: it fits any type.
                 Ok(self.fresh())
             }
@@ -1107,6 +1411,9 @@ impl Checker {
                         }
                     ));
                 }
+                // Unlike return, what a branch moved before break or
+                // continue stays moved: the loop goes on, or what follows
+                // it does.
                 Ok(self.fresh())
             }
         }
@@ -1135,6 +1442,7 @@ impl Checker {
         self.fns.push(FnCtx {
             ret: (*ret).clone(),
             loops: 0,
+            base: self.scopes.len(),
         });
         let mut scope = HashMap::new();
         for (param, ty) in def.params.iter().zip(params.iter()) {
@@ -1143,12 +1451,15 @@ impl Checker {
                 Local {
                     ty: ty.clone(),
                     kind: Kind::Let,
+                    lent: !param.own,
                 },
             );
         }
         self.scopes.push(scope);
+        let diverges = std::mem::take(&mut self.diverges);
         let body = self.block_in_scope(&def.body);
-        self.scopes.pop();
+        self.diverges = diverges;
+        self.pop_scope();
         self.fns.pop();
         let body = body?;
         if !self.unify(&body, &ret) {
@@ -1218,9 +1529,24 @@ impl Checker {
                 for (i, expr) in items.iter().enumerate() {
                     self.expect(expr, &item, &format!("item {i} of the list"))?;
                 }
+                if self.affine(&item) {
+                    return Err(no_resource_lists(&self.display(&item)));
+                }
                 Ty::list(item)
             }
-            Expr::Var(name) => self.var(name)?,
+            Expr::Var(name) => {
+                if self.local_at(name).is_none()
+                    && self
+                        .globals
+                        .get(&**name)
+                        .is_some_and(|g| g.owns.iter().any(|o| *o))
+                {
+                    return Err(format!(
+                        "{name} takes own parameters, so it is only called, never passed as a value"
+                    ));
+                }
+                self.var(name)?
+            }
             Expr::Unary(op, operand) => {
                 let ty = self.expr(operand)?;
                 match (op, self.resolve(&ty)) {
@@ -1237,6 +1563,9 @@ impl Checker {
                 match op {
                     BinOp::Eq | BinOp::Ne => {
                         self.same(*op, &l, &r)?;
+                        if self.affine(&l) {
+                            return Err(format!("resources cannot be compared ({})", self.display(&l)));
+                        }
                         if let Ty::Fn(..) = self.resolve(&l) {
                             return Err("functions cannot be compared".into());
                         }
@@ -1313,11 +1642,16 @@ impl Checker {
             Expr::Block(block) => self.block(block)?,
             Expr::If(cond, then, otherwise) => {
                 self.expect(cond, &Ty::Bool, "the condition")?;
-                let then_ty = self.block(then)?;
+                let mut tys = self.branches(2, |c, i| match (i, otherwise) {
+                    (0, _) => c.block(then),
+                    (_, Some(otherwise)) => c.expr(otherwise),
+                    (_, None) => Ok(Ty::Nil),
+                })?;
+                let else_ty = tys.pop().expect("two");
+                let then_ty = tys.pop().expect("two");
                 match otherwise {
                     None => Ty::Nil,
-                    Some(otherwise) => {
-                        let else_ty = self.expr(otherwise)?;
+                    Some(_) => {
                         if !self.unify(&then_ty, &else_ty) {
                             return Err(format!(
                                 "the branches of this if give different types, {} and {}: end both with the same type",
@@ -1331,7 +1665,7 @@ impl Checker {
             }
             Expr::While(cond, body) => {
                 self.expect(cond, &Ty::Bool, "the condition")?;
-                self.in_loop(|c| c.block(body))?;
+                self.loop_body(|c| c.in_loop(|c| c.block(body)).map(drop))?;
                 Ty::Nil
             }
             Expr::For(name, iter, body) => {
@@ -1349,12 +1683,15 @@ impl Checker {
                     Local {
                         ty: item,
                         kind: Kind::Let,
+                        lent: false,
                     },
                 );
-                self.scopes.push(scope);
-                let body = self.in_loop(|c| c.block(body));
-                self.scopes.pop();
-                body?;
+                self.loop_body(|c| {
+                    c.scopes.push(scope);
+                    let body = c.in_loop(|c| c.block(body));
+                    c.pop_scope();
+                    body.map(drop)
+                })?;
                 Ty::Nil
             }
             Expr::Fn(def) => {
@@ -1374,15 +1711,35 @@ impl Checker {
             Expr::Field(base, field) => self.field(base, field)?,
             Expr::Match(subject, arms) => {
                 let subject_ty = self.expr(subject)?;
+                // A match on a field, a global or a lent variable only
+                // looks: what it names is lent to the arm. Otherwise it
+                // takes the subject.
+                let lends = match &**subject {
+                    Expr::Var(name) => self.local_at(name).is_none_or(|(_, local)| local.lent),
+                    expr => is_place(expr),
+                };
+                if !lends {
+                    self.consume(subject, &subject_ty)?;
+                }
                 let result = self.fresh();
-                for arm in arms {
+                let tys = self.branches(arms.len(), |c, i| {
+                    let arm = &arms[i];
+                    c.line = arm.line;
+                    c.scopes.push(HashMap::new());
+                    let ty = c.pattern(&arm.pattern, &subject_ty).and_then(|()| {
+                        if lends {
+                            let scope = c.scopes.last_mut().expect("the arm's");
+                            scope.values_mut().for_each(|local| local.lent = true);
+                        }
+                        let ty = c.expr(&arm.body)?;
+                        c.consume(&arm.body, &ty)?;
+                        Ok(ty)
+                    });
+                    c.pop_scope();
+                    ty
+                })?;
+                for (arm, ty) in arms.iter().zip(tys) {
                     self.line = arm.line;
-                    self.scopes.push(HashMap::new());
-                    let ty = self
-                        .pattern(&arm.pattern, &subject_ty)
-                        .and_then(|()| self.expr(&arm.body));
-                    self.scopes.pop();
-                    let ty = ty?;
                     if !self.unify(&ty, &result) {
                         return Err(format!(
                             "the arms of this match give different types, {} and {}: end them all with the same type",
@@ -1408,6 +1765,7 @@ impl Checker {
             }
             Expr::Try(inner) => {
                 let ty = self.expr(inner)?;
+                self.consume(inner, &ty)?;
                 let Some(ret) = self.fns.last().map(|f| f.ret.clone()) else {
                     return Err("? returns early, so it works only inside a function".into());
                 };
@@ -1462,8 +1820,14 @@ impl Checker {
                 return Err(no_field(name, field, def));
             };
             self.expect(value, field_ty, &format!("the field {field}"))?;
+            self.consume(value, field_ty)?;
         }
         match base {
+            Some(_) if info.resource => {
+                return Err(format!(
+                    "..x copies the rest of x's fields, and a resource is not copied: give {name} every field"
+                ));
+            }
             Some(base) => self.expect(base, &ty, "the record after ..")?,
             None => {
                 let missing: Vec<&str> = def
@@ -1485,7 +1849,14 @@ impl Checker {
     /// `base.field`.
     fn field(&mut self, base: &Expr, field: &Rc<str>) -> Checked<Ty> {
         let ty = self.expr(base)?;
-        self.field_of(&ty, field)
+        let field_ty = self.field_of(&ty, field)?;
+        // A resource made just for this ends as soon as its field is read.
+        if !is_place(base) && self.affine(&field_ty) {
+            return Err(format!(
+                "the resource in .{field} would end with the one holding it: put that in a variable first"
+            ));
+        }
+        Ok(field_ty)
     }
 
     /// The type of `.field` of a `ty`.
@@ -1675,6 +2046,9 @@ impl Checker {
         }
         let receiver_ty = self.expr(receiver)?;
         let resolved = self.resolve(&receiver_ty);
+        if &**name == "drop" && self.affine(&receiver_ty) {
+            return Err("drop runs by itself when the owner is done with it: drop(x) ends it early".into());
+        }
         if let Some(key) = type_key(&resolved) {
             let method: Rc<str> = format!("{key}.{name}").into();
             // A static function is not a method: a built-in of its name
@@ -1687,6 +2061,7 @@ impl Checker {
             }
             if !static_fn && let Some(scheme) = self.scheme_of(&method) {
                 let ty = self.instantiate(&scheme);
+                let fn_ty = ty.clone();
                 let Ty::Fn(params, ret) = ty else {
                     return Err(format!("{method} is not a function"));
                 };
@@ -1708,6 +2083,9 @@ impl Checker {
                 for (i, (arg, param)) in args.iter().zip(params[1..].iter()).enumerate() {
                     self.expect(arg, param, &format!("argument {} of {method}", i + 1))?;
                 }
+                let mut all = vec![receiver];
+                all.extend(args.iter());
+                self.consume_owned(&method, &fn_ty, &all)?;
                 *chosen.borrow_mut() = Callee::Method(method);
                 return Ok((*ret).clone());
             }
@@ -1718,6 +2096,7 @@ impl Checker {
             for arg in args {
                 tys.push(self.expr(arg)?);
             }
+            self.builtin_takes(name, &tys)?;
             return (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"));
         }
         if let Ty::Var(_) = resolved {
@@ -1767,6 +2146,7 @@ impl Checker {
         let ty = self.instantiate(&scheme);
         let args: Vec<&Expr> = args.iter().collect();
         let ret = self.call(Some(&f), &ty, &args)?;
+        self.consume_owned(&f, &ty, &args)?;
         *chosen.borrow_mut() = Callee::Static(f);
         Ok(ret)
     }
@@ -1788,6 +2168,7 @@ impl Checker {
                 return Err(format!("{name} holds one value, not {}", args.len()));
             }
             self.expect(args[0], &holds, &format!("the value in {name}"))?;
+            self.consume(args[0], &holds)?;
             return Ok(ty);
         }
         if !defined && let Some(builtin) = builtins::find(name) {
@@ -1795,7 +2176,12 @@ impl Checker {
             for arg in args {
                 tys.push(self.expr(arg)?);
             }
-            return (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"));
+            self.builtin_takes(name, &tys)?;
+            let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
+            if &**name == "drop" {
+                self.consume(args[0], &tys[0])?;
+            }
+            return Ok(ty);
         }
         let ty = self.var(name).map_err(|e| {
             if self.kind_of(name).is_none() && builtins::find(name).is_none() {
@@ -1804,7 +2190,23 @@ impl Checker {
                 e
             }
         })?;
-        self.call(Some(name), &ty, args)
+        let ret = self.call(Some(name), &ty, args)?;
+        if self.local_at(name).is_none() {
+            self.consume_owned(name, &ty, args)?;
+        }
+        Ok(ret)
+    }
+
+    /// Fail if a resource is passed to a built-in that would keep or copy
+    /// it: only print, str and drop take one.
+    fn builtin_takes(&self, name: &str, tys: &[Ty]) -> Checked<()> {
+        if matches!(name, "print" | "str" | "drop") {
+            return Ok(());
+        }
+        match tys.iter().find(|ty| self.affine(ty)) {
+            Some(ty) => Err(format!("{name} cannot take a resource ({})", self.display(ty))),
+            None => Ok(()),
+        }
     }
 
     fn call(&mut self, name: Option<&str>, ty: &Ty, args: &[&Expr]) -> Checked<Ty> {
@@ -1870,6 +2272,12 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
     })
 }
 
+fn no_resource_lists(item: &str) -> String {
+    format!(
+        "a list cannot hold resources ({item}) yet: a list is shared, so it has no one moment to drop them"
+    )
+}
+
 fn no_field(name: &str, field: &str, fields: &[(Rc<str>, Ty)]) -> String {
     let names: Vec<&str> = fields.iter().map(|(f, _)| &**f).collect();
     format!("{name} has no field {field} (its fields: {})", names.join(", "))
@@ -1888,5 +2296,14 @@ fn defines(stmt: &StmtKind, name: &str) -> bool {
         StmtKind::Let(n, ..) => **n == *name,
         StmtKind::Fn(def) => def.name.as_deref() == Some(name),
         _ => false,
+    }
+}
+
+/// The variable that `expr` reads from: `f` in `f`, `f.a` and `f.a.b`.
+fn root_var(expr: &Expr) -> Option<&Rc<str>> {
+    match expr {
+        Expr::Var(name) => Some(name),
+        Expr::Field(base, _) => root_var(base),
+        _ => None,
     }
 }

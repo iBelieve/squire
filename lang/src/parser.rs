@@ -7,7 +7,7 @@
 //!            "(" params ")" ["->" type] block       (with TYPE: a method if self is
 //!                                                     first, else a static function)
 //!          | "record" NAME "{" {NAME ":" type ","} "}"
-//!          | "class" NAME "{" {["let" | "var"] NAME ":" type ","} "}"
+//!          | ("class" | "resource") NAME "{" {["let" | "var"] NAME ":" type ","} "}"
 //!          | "enum" NAME "{" {NAME ["(" type ")"] ","} "}"
 //!          | "return" [expr] | "break" | "continue"
 //!          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
@@ -203,7 +203,7 @@ impl Parser<'_> {
                 self.skip_newlines();
                 Ok(StmtKind::Let(name, ty, self.expr()?, mutable))
             }
-            Tok::Record | Tok::Class | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
+            Tok::Record | Tok::Class | Tok::Resource | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
             Tok::Fn if matches!(self.tokens[self.at + 1].tok, Tok::Ident(_)) => {
                 Ok(StmtKind::Fn(self.function()?))
             }
@@ -260,7 +260,8 @@ impl Parser<'_> {
         let start = self.tokens[self.at].pos;
         let line = self.line();
         let keyword = self.next();
-        let class = keyword == Tok::Class;
+        let resource = keyword == Tok::Resource;
+        let class = keyword == Tok::Class || resource;
         let record = keyword == Tok::Record || class;
         let name = self.name()?;
         self.expect(&Tok::LBrace)?;
@@ -303,7 +304,9 @@ impl Parser<'_> {
         let end = self.tokens[self.at - 1].pos + 1;
         Ok(Rc::new(TypeDef {
             name,
-            body: if class {
+            body: if resource {
+                TypeBody::Resource(fields)
+            } else if class {
                 TypeBody::Class(fields)
             } else if record {
                 TypeBody::Record(fields.into_iter().map(|(f, ty, _)| (f, ty)).collect())
@@ -403,6 +406,10 @@ impl Parser<'_> {
         self.expect(&Tok::LParen)?;
         let mut params: Vec<Param> = Vec::new();
         while *self.peek() != Tok::RParen {
+            let own = self.eat(&Tok::Own);
+            if own && name.is_none() {
+                return Err(self.error("only named functions take own parameters".into()));
+            }
             let name = self.name()?;
             if params.iter().any(|p| p.name == name) {
                 return Err(self.error(format!("two parameters named {name}")));
@@ -417,7 +424,7 @@ impl Parser<'_> {
             } else {
                 None
             };
-            params.push(Param { name, ty });
+            params.push(Param { name, ty, own });
             if !self.eat(&Tok::Comma) {
                 break;
             }
