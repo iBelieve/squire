@@ -16,9 +16,15 @@
 //!   `Compiler::compile`, right after the compiler component produced them.
 //!   Init and the components it starts can ask for a compile, never put
 //!   code in the cache.
-//! - It lives in kernel memory, one per boot, and is gone at the next boot
-//!   (so a new compiler or engine starts empty). Persisting it in the system
-//!   zone, hash-checked on load, comes with storage.
+//! - It lives in kernel memory, one per boot. Once init says where
+//!   (`keep-compiled`, the storage milestone), entries are also kept on
+//!   disk, in the system zone, through the store component, and looked up
+//!   there when memory has none. The store and the block driver below it
+//!   are not trusted with native code, so entries on disk are [`seal`]ed
+//!   with an HMAC under a key in the boot image, which no component can
+//!   read: an entry that does not [`unseal`] (changed, cut short, from
+//!   another boot image, for another engine) is compiled again. A new
+//!   compiler or engine has a new fingerprint, so its keys miss.
 //! - Native code is mapped read-only and executable by the kernel, never
 //!   writable (see the kernel's `wasm.rs`); Pulley bytecode is data to the
 //!   CPU, never executable pages.
@@ -31,6 +37,10 @@
 //! memory as long as the instance does, cached or not.
 
 use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write;
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 /// The most compiled code the cache holds, in bytes.
@@ -52,6 +62,60 @@ impl Key {
         }
         Short(&self.0[..6])
     }
+
+    /// The whole hash, in hex: what the store keeps an entry under.
+    pub fn hex(&self) -> String {
+        let mut hex = String::with_capacity(64);
+        for b in self.0 {
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    }
+}
+
+/// What an entry kept on disk starts with, and the format's version.
+const SEALED_MAGIC: &[u8; 4] = b"SQC1";
+
+/// The size of a sealed entry's header: magic, tier, three bytes of
+/// padding, the HMAC.
+const SEALED_HEADER: usize = 8 + 32;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Seal compiled code for `key`, of tier `tier` (a number), to keep on
+/// disk: the code behind a header with an HMAC-SHA256, under
+/// `signing_key`, of the cache key, the tier and the code. Only whoever
+/// has the signing key can make an entry that [`unseal`] accepts.
+pub fn seal(signing_key: &[u8; 32], key: &Key, tier: u8, code: &[u8]) -> Vec<u8> {
+    let mut entry = Vec::with_capacity(SEALED_HEADER + code.len());
+    entry.extend_from_slice(SEALED_MAGIC);
+    entry.extend_from_slice(&[tier, 0, 0, 0]);
+    entry.extend_from_slice(&mac(signing_key, key, tier, code).finalize().into_bytes());
+    entry.extend_from_slice(code);
+    entry
+}
+
+/// The tier and code of an entry [`seal`] made for `key` with
+/// `signing_key`, or `None` if it is not one: made with another key, for
+/// another component or engine, cut short or changed.
+pub fn unseal<'a>(signing_key: &[u8; 32], key: &Key, entry: &'a [u8]) -> Option<(u8, &'a [u8])> {
+    if entry.len() < SEALED_HEADER || &entry[..4] != SEALED_MAGIC || entry[5..8] != [0, 0, 0] {
+        return None;
+    }
+    let tier = entry[4];
+    let code = &entry[SEALED_HEADER..];
+    mac(signing_key, key, tier, code)
+        .verify_slice(&entry[8..SEALED_HEADER])
+        .ok()?;
+    Some((tier, code))
+}
+
+fn mac(signing_key: &[u8; 32], key: &Key, tier: u8, code: &[u8]) -> HmacSha256 {
+    let mut mac = HmacSha256::new_from_slice(signing_key).expect("HMAC takes any key size");
+    mac.update(&key.0);
+    mac.update(&[tier]);
+    mac.update(code);
+    mac
 }
 
 /// Compiled components (`V`, a `Component` outside tests) by [`Key`].
@@ -206,6 +270,26 @@ mod tests {
         // Unknown keys are ignored.
         cache.resize(&a, 10);
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn sealed_entries_open_only_with_their_key() {
+        let cache = Cache::<()>::with_fingerprint("engine", 100);
+        let (a, b) = (cache.key(b"a"), cache.key(b"b"));
+        let signing = [7; 32];
+        let entry = super::seal(&signing, &a, 1, b"code");
+        assert_eq!(super::unseal(&signing, &a, &entry), Some((1, &b"code"[..])));
+        // Another key, another component, or any change: not ours.
+        assert_eq!(super::unseal(&[8; 32], &a, &entry), None);
+        assert_eq!(super::unseal(&signing, &b, &entry), None);
+        for i in 0..entry.len() {
+            let mut changed = entry.clone();
+            changed[i] ^= 1;
+            assert_eq!(super::unseal(&signing, &a, &changed), None, "byte {i}");
+        }
+        assert_eq!(super::unseal(&signing, &a, &entry[..entry.len() - 1]), None);
+        assert_eq!(super::unseal(&signing, &a, b"SQC1"), None);
+        assert_eq!(a.hex().len(), 64);
     }
 
     #[test]
