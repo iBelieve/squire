@@ -1,0 +1,47 @@
+# The network, end to end, without the internet: tools/qemu-test.sh gives
+# QEMU a second network card, whose user networking puts the host at
+# 10.0.2.2, and runs a DNS server and an HTTPS server there
+# (tools/net-test-server.py), with a certificate from a root it makes for
+# the test. It fills in the @...@ words below: the servers' ports and the
+# root, which this egress trusts besides the built-in ones.
+#
+# A stack of its own on that card (with entropy from a third entropy
+# device), an egress instance for the test, and fetch, which gets egress
+# and nothing else of the network.
+component virtio-rng = drivers/virtio-rng.wasm
+instance rng-3 = virtio-rng restart
+    console <- kernel
+    device <- kernel virtio-rng-3
+component virtio-net = drivers/virtio-net.wasm
+instance nic-2 = virtio-net restart
+    console <- kernel
+    device <- kernel virtio-net-2
+component netstack = services/netstack.wasm
+instance net-2 = netstack restart
+    console <- kernel
+    clock <- kernel
+    entropy <- rng-3
+    link <- nic-2
+component egress = services/egress.wasm
+instance test-egress = egress
+    console <- kernel
+    clock <- kernel
+    wall-clock <- kernel
+    entropy <- rng-3
+    sockets <- net-2
+run test-egress allow squire.test wrong-name.test dns 10.0.2.2:@DNS_PORT@ trust @TEST_ROOT@
+component fetch = apps/fetch.wasm
+instance fetch = fetch
+    console <- kernel
+    egress <- test-egress
+
+# A granted host: looked up, connected to, its certificate checked, and
+# the page fetched over TLS.
+run fetch https://squire.test:@HTTPS_PORT@/hello
+
+# A granted name whose server has another's certificate: refused.
+run fetch https://wrong-name.test:@HTTPS_PORT@/hello
+
+# A name that was never granted: refused before it is looked up, so the
+# DNS server never hears of it (tools/qemu-test.sh checks).
+run fetch https://elsewhere.test:@HTTPS_PORT@/hello

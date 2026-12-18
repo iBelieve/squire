@@ -35,6 +35,11 @@ components=(
     beat=apps/beat.wasm
     pl011=drivers/pl011.wasm
     virtio-rng=drivers/virtio-rng.wasm
+    virtio-net=drivers/virtio-net.wasm
+    netstack=services/netstack.wasm
+    egress=services/egress.wasm
+    fetch=apps/fetch.wasm
+    lang=system/lang.wasm
     shell=system/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
 )

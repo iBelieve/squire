@@ -74,6 +74,10 @@ interface virtqueue {
     /// Wait for the device to be done with a chain, and return it. Other
     /// tasks run meanwhile.
     wait: func() -> used;
+
+    /// Like `wait`, but for `timeout-ns` nanoseconds at most: none if the
+    /// device was not done with a chain by then.
+    wait-up-to: func(timeout-ns: u64) -> option<used>;
   }
 }
 

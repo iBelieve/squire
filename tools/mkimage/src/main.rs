@@ -387,6 +387,12 @@ impl squire_sched::Clock for Host {
 }
 
 impl squire_runtime::Platform for Host {
+    fn unix_time(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
     fn log(&self, line: fmt::Arguments<'_>) {
         println!("{line}");
     }

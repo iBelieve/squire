@@ -1,8 +1,12 @@
 package squire:shell@0.1.0;
 
 /// The shell (`system/shell`): a program on the serial terminal that can
-/// also ask for entropy, for its `random` command.
+/// also ask for entropy, for its `random` command, reach the network
+/// through egress, for its `fetch` command, and reach the Squire
+/// language's REPL, for its `squire` command.
 world shell {
   include squire:serial/terminal-app@0.1.0;
   import squire:random/entropy@0.1.0;
+  import squire:net/egress@0.1.0;
+  import squire:lang/repl@0.1.0;
 }

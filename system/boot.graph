@@ -33,11 +33,47 @@ instance rng = virtio-rng restart
     console <- kernel
     device <- kernel virtio-rng
 
+# The Squire language's REPL: an interpreter that imports nothing, so code
+# typed into it can only compute. If it traps, the kernel starts a fresh
+# one and the shell opens a new session.
+component lang = system/lang.wasm
+instance lang = lang restart
+
+# The network: the virtio-net driver, another ordinary component; the
+# TCP/IP stack (smoltcp) on the driver's frames, with an address from
+# DHCP; and egress, the one way out, which looks names up, speaks TLS, and
+# reaches only the hosts it was granted. Nothing but egress gets the
+# stack, and nothing gets the network but through egress. Each client
+# gets an egress instance of its own, which `run` configures: here, the
+# hosts the shell may fetch from.
+component virtio-net = drivers/virtio-net.wasm
+instance nic = virtio-net restart
+    console <- kernel
+    device <- kernel virtio-net
+component netstack = services/netstack.wasm
+instance net = netstack restart
+    console <- kernel
+    clock <- kernel
+    entropy <- rng
+    link <- nic
+component egress = services/egress.wasm
+instance shell-egress = egress
+    console <- kernel
+    clock <- kernel
+    wall-clock <- kernel
+    entropy <- rng
+    sockets <- net
+run shell-egress allow example.com *.example.com wikipedia.org *.wikipedia.org
+
 # The shell reads what is typed through the serial driver, and runs
-# commands. Its random command reads from the entropy driver.
+# commands. Its random command reads from the entropy driver, and its
+# fetch command goes out through its egress, and its squire command talks
+# to the language's REPL.
 component shell = system/shell.wasm
 instance shell = shell
     console <- kernel
     port <- serial
     entropy <- rng
+    egress <- shell-egress
+    repl <- lang
 spawn shell

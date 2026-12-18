@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""The far end of the network test (tools/qemu-test.sh): an HTTPS server and
+a DNS server on the host's loopback, which QEMU's user networking puts at
+10.0.2.2 for the guest. Nothing reaches the internet.
+
+    net-test-server.py CERT KEY DIR
+
+CERT and KEY (PEM) are the HTTPS server's certificate for squire.test. The
+server writes its two ports to DIR/ports ("HTTPS DNS"), each DNS question
+it gets to DIR/dns.log, and each HTTP request line and header to
+DIR/http.log. It serves until killed.
+
+DNS: squire.test and wrong-name.test are 10.0.2.2; every other name does
+not exist. HTTPS: GET /hello answers a few lines of text; anything else is
+a 404.
+"""
+
+import http.server
+import os
+import socket
+import ssl
+import struct
+import sys
+import threading
+
+ADDRESS = bytes([10, 0, 2, 2])
+NAMES = {"squire.test", "wrong-name.test"}
+BODY = b"hello from the Squire test server\nsecond line\nthird line\n"
+
+
+def main():
+    cert, key, out = sys.argv[1:4]
+
+    def log(name, line):
+        with open(os.path.join(out, name), "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            log("http.log", self.requestline)
+            for name, value in self.headers.items():
+                log("http.log", f"{name}: {value}")
+            body = BODY if self.path == "/hello" else b"not found\n"
+            self.send_response(200 if self.path == "/hello" else 404)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    https = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    https.socket = context.wrap_socket(https.socket, server_side=True)
+
+    dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    dns.bind(("127.0.0.1", 0))
+
+    def serve_dns():
+        while True:
+            query, peer = dns.recvfrom(512)
+            try:
+                reply, name = answer(query)
+            except (IndexError, struct.error, UnicodeDecodeError):
+                continue
+            log("dns.log", name)
+            dns.sendto(reply, peer)
+
+    threading.Thread(target=serve_dns, daemon=True).start()
+    ports = os.path.join(out, "ports")
+    with open(ports + ".tmp", "w", encoding="utf-8") as f:
+        f.write(f"{https.server_address[1]} {dns.getsockname()[1]}\n")
+    os.rename(ports + ".tmp", ports)
+    https.serve_forever()
+
+
+def answer(query):
+    """The reply to a DNS query, and the name it asked for."""
+    (ident, _flags, _questions) = struct.unpack(">HHH", query[:6])
+    at, labels = 12, []
+    while query[at]:
+        labels.append(query[at + 1 : at + 1 + query[at]].decode("ascii"))
+        at += 1 + query[at]
+    question = query[12 : at + 5]
+    qtype = struct.unpack(">H", query[at + 1 : at + 3])[0]
+    name = ".".join(labels).lower()
+    if name in NAMES and qtype == 1:
+        header = struct.pack(">HHHHHH", ident, 0x8180, 1, 1, 0, 0)
+        record = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + ADDRESS
+        return header + question + record, name
+    rcode = 3 if name not in NAMES else 0
+    header = struct.pack(">HHHHHH", ident, 0x8180 | rcode, 1, 0, 0, 0)
+    return header + question, name
+
+
+if __name__ == "__main__":
+    main()

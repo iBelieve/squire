@@ -93,6 +93,7 @@ mod capabilities {
             "squire:clock/timer.wait-for": trappable,
             "squire:hw/irq.[method]line.wait": async | trappable,
             "squire:virtio/virtqueue.[method]queue.wait": async | trappable,
+            "squire:virtio/virtqueue.[method]queue.wait-up-to": async | trappable,
             default: trappable,
         },
         with: {
@@ -119,6 +120,10 @@ pub trait Platform: squire_sched::Clock {
     /// message, a trap with its backtrace) and span lines: the platform has
     /// to show each line safely, the ones after the first indented.
     fn report(&self, prefix: &str, text: &str);
+
+    /// Seconds since 1970-01-01 00:00 UTC, from the real-time clock: for
+    /// `squire:clock/wall-clock`.
+    fn unix_time(&self) -> u64;
 
     /// The devices that init can link drivers to. None by default (a host
     /// has no devices to give).
@@ -173,6 +178,9 @@ const CLOCK: &str = "squire:clock/clock@0.1.0";
 
 /// The timer interface, which the kernel provides.
 const TIMER: &str = "squire:clock/timer@0.1.0";
+
+/// The wall clock interface, which the kernel provides.
+const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
 
 /// The device interface, which the kernel provides with a device.
 const DEVICE: &str = "squire:hw/device@0.1.0";
@@ -347,6 +355,12 @@ impl capabilities::squire::clock::clock::Host for Guest {
 
 impl capabilities::squire::clock::timer::Host for Guest {}
 
+impl capabilities::squire::clock::wall_clock::Host for Guest {
+    fn now(&mut self) -> Result<u64> {
+        Ok(self.platform.unix_time())
+    }
+}
+
 impl<T> capabilities::squire::clock::timer::HostWithStore<T> for HasSelf<Guest> {
     /// A trap past [`MAX_TIMERS`] waits at once: each is a timer in the
     /// kernel's heap, outside the guest's memory limit.
@@ -379,6 +393,7 @@ fn link_to_kernel(linker: &mut Linker<Guest>, interface: &str) -> Result<()> {
         CONSOLE => console::squire::console::console::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         CLOCK => capabilities::squire::clock::clock::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         TIMER => capabilities::squire::clock::timer::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
+        WALL_CLOCK => capabilities::squire::clock::wall_clock::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         DEVICE | VIRTIO_DEVICE => bail!("the kernel provides {interface} only with a device"),
         _ if DEVICE_TYPES.contains(&interface) || VIRTIO_TYPES.contains(&interface) => {
             bail!("the kernel provides {interface} with a device")
