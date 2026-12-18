@@ -16,15 +16,22 @@
 # Last, system/tests/virtio.graph runs a virtio driver that misbehaves on
 # purpose, on a second entropy device: the kernel refuses everything it
 # tries, and resets the device before freeing a buffer the device had (the
-# virtio foundation). Everything is compiled to native code with Winch
-# first; components that start are compiled again with Cranelift in the
-# background.
+# virtio foundation). Then system/tests/net.graph, the network end to end
+# without the internet: on a second network card, a stack and an egress
+# instance of their own fetch a page over TLS from a DNS and an HTTPS
+# server this script runs on the host (tools/net-test-server.py), with a
+# certificate from a root made for the test; a host with the wrong
+# certificate and one that was never granted are refused, the latter before
+# it is even looked up (the network milestone). Everything is compiled to
+# native code with Winch first; components that start are compiled again
+# with Cranelift in the background.
 #
 # With init done, the kernel counts seconds while the spinners keep running:
 # both must keep making progress, which only the timer preempting them
 # allows (milestone 6). Meanwhile the test types into the serial console:
 # commands for the shell, one of which reads entropy through the virtio-rng
-# driver, then Ctrl-\, which makes the serial driver trap. It traps in
+# driver and one fetches from a host the shell was not granted, then
+# Ctrl-\, which makes the serial driver trap. It traps in
 # Winch's code (it started before its optimized code was ready), which
 # raises traps by faulting, so the kernel hands the fault to Wasmtime. The
 # kernel restarts the driver (with Cranelift's code if that is ready by
@@ -47,7 +54,7 @@ if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
 seconds="${SQUIRE_TEST_SECONDS:-15}"
-# Compiling eleven components on the device takes about 15 seconds with
+# Compiling fifteen components on the device takes about 30 seconds with
 # Winch (30 to Pulley, several minutes with the compiler on Pulley too), and
 # CI runners can be 2.5 times slower than that.
 timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
@@ -73,13 +80,69 @@ target_dir=$(cd "$root/kernel" && cargo metadata --format-version 1 --no-deps |
 [[ -n "$target_dir" ]] || fail "could not find cargo's target directory"
 kernel="$target_dir/aarch64-unknown-none/$profile/squire-kernel"
 [[ -f "$kernel" ]] || fail "no kernel at $kernel after building"
-test_graphs=(system/tests/no-console.graph system/tests/cache.graph system/tests/virtio.graph)
+
+# The network test's far end: a root and a certificate for squire.test made
+# for this run, and the DNS and HTTPS servers, on the host's loopback.
+net="$(mktemp -d -t squire-net.XXXXXX)"
+server_pid=
+cleanup() {
+    [[ -n "$server_pid" ]] && kill "$server_pid" 2>/dev/null
+    rm -rf "$net"
+}
+trap cleanup EXIT
+cat >"$net/root.cnf" <<'CNF'
+[req]
+distinguished_name = dn
+prompt = no
+x509_extensions = ext
+[dn]
+CN = Squire network test root
+[ext]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign
+subjectKeyIdentifier = hash
+CNF
+cat >"$net/server.cnf" <<'CNF'
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = squire.test
+[ext]
+subjectAltName = DNS:squire.test
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+CNF
+{
+    openssl ecparam -name prime256v1 -genkey -noout -out "$net/root.key" &&
+        openssl req -x509 -new -key "$net/root.key" -sha256 -days 2 -config "$net/root.cnf" -out "$net/root.pem" &&
+        openssl ecparam -name prime256v1 -genkey -noout -out "$net/server.key" &&
+        openssl req -new -key "$net/server.key" -config "$net/server.cnf" -out "$net/server.csr" &&
+        openssl x509 -req -in "$net/server.csr" -CA "$net/root.pem" -CAkey "$net/root.key" -CAcreateserial \
+            -sha256 -days 1 -extfile "$net/server.cnf" -extensions ext -out "$net/server.pem"
+} >/dev/null 2>&1 || fail "openssl could not make the test certificates"
+python3 "$root/tools/net-test-server.py" "$net/server.pem" "$net/server.key" "$net" &
+server_pid=$!
+for ((i = 0; i < 100; i++)); do
+    [[ -s "$net/ports" ]] && break
+    sleep 0.1
+done
+read -r https_port dns_port <"$net/ports" || fail "the network test's servers did not start"
+test_root=$(openssl x509 -in "$net/root.pem" -outform DER | base64 | tr -d '\n')
+sed -e "s/@HTTPS_PORT@/$https_port/g" -e "s/@DNS_PORT@/$dns_port/g" -e "s|@TEST_ROOT@|$test_root|g" \
+    "$root/system/tests/net.graph" >"$net/net.graph"
+
+test_graphs=(system/tests/no-console.graph system/tests/cache.graph system/tests/virtio.graph system/tests/net.graph)
 # The driver and the shell first: compiling them is quicker before the
 # demos' spinners share the CPU.
 graphs="system/boot.graph system/demos.graph ${test_graphs[*]}"
 image_files=()
 for graph in "${test_graphs[@]}"; do
-    image_files+=("$graph=$root/$graph")
+    case "$graph" in
+    system/tests/net.graph) image_files+=("$graph=$net/net.graph") ;;
+    *) image_files+=("$graph=$root/$graph") ;;
+    esac
 done
 boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "${image_files[@]}")
 
@@ -139,7 +202,7 @@ wait_for_match() {
 # the driver. Each step waits for the one before to show. Writes
 # $typing/done when it is through.
 typist() {
-    wait_for_line "wasm: init failed: 7 steps failed" || return 0
+    wait_for_line "wasm: init failed: 9 steps failed" || return 0
     printf 'help\r'
     wait_for_line "  echo TEXT    print TEXT" || return 0
     printf 'ech\x7fho hello,  squire\r'
@@ -148,6 +211,8 @@ typist() {
     wait_for_match "^[0-9a-f]{16}\$" || return 0
     printf 'oops\x15unknown\r'
     wait_for_line "unknown command: unknown (try help)" || return 0
+    printf 'fetch https://not-granted.test/\r'
+    wait_for_line "fetch: not-granted.test is not granted" || return 0
     printf '\x1c'
     wait_for_line "[serial] PL011 driver ready" 2 || return 0
     printf 'echo still here\r'
@@ -169,7 +234,10 @@ status=0
 # The serial console is QEMU's stdin and stdout (-nographic): keys from the
 # typist, output to the log.
 SQUIRE_CMDLINE="test-exit-after=$seconds -- $graphs" SQUIRE_IMAGE="$boot_image" \
-    run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" -device virtio-rng-device <&3 >"$log" 2>"$qemu_stderr" || status=$?
+    run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" \
+    -device virtio-rng-device -device virtio-rng-device \
+    -netdev "user,id=testnet" -device "virtio-net-device,netdev=testnet" \
+    <&3 >"$log" 2>"$qemu_stderr" || status=$?
 touch "$typing/qemu-done"
 wait "$typist_pid" || true
 exec 3>&-
@@ -204,8 +272,16 @@ expected=(
     "[init] following system/boot.graph"
     "wasm: compiled pl011 ("
     "[init] started serial (restarts if it traps): console <- kernel, device <- kernel uart"
+    # The network: driver, stack, and the shell's egress, configured.
+    "wasm: compiled virtio-net ("
+    "[init] started nic (restarts if it traps): console <- kernel, device <- kernel virtio-net"
+    "wasm: compiled netstack ("
+    "[init] started net (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng, link <- nic"
+    "wasm: compiled egress ("
+    "[init] started shell-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng, sockets <- net"
+    "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: compiled shell ("
-    "[init] started shell: console <- kernel, port <- serial"
+    "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress"
     "[init] spawned shell"
     "[init] following system/demos.graph"
     "wasm: compiled hello ("
@@ -277,8 +353,28 @@ expected=(
     "[rogue] read 64 bytes of entropy through the queue"
     "[init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already"
     "[init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0"
-    "wasm: init failed: 7 steps failed"
-    "wasm: compiled 11 components, found 1 in the compile cache"
+    # The network, end to end, on the second card: a page over TLS from
+    # the test's HTTPS server, found through its DNS server.
+    "[init] following system/tests/net.graph"
+    "[init] started rng-3 (restarts if it traps): console <- kernel, device <- kernel virtio-rng-3"
+    "[init] started nic-2 (restarts if it traps): console <- kernel, device <- kernel virtio-net-2"
+    "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2"
+    "[init] started test-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2"
+    "[test-egress] configured: 2 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
+    "wasm: compiled fetch ("
+    "[init] started fetch: console <- kernel, egress <- test-egress"
+    "[nic-2] virtio-net driver ready: MAC "
+    "[net-2] address 10.0.2.15/24 from DHCP, gateway 10.0.2.2, DNS 10.0.2.3"
+    "[test-egress] connected to squire.test (10.0.2.2:$https_port) with TLS 1.3, TLS13_"
+    "[fetch] 200 OK (57 bytes)"
+    "[fetch] hello from the Squire test server"
+    "[fetch] third line"
+    "[init] fetch finished"
+    # A certificate for another name, and a name never granted.
+    "[init] line 43: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
+    "[init] line 47: fetch failed: elsewhere.test is not granted"
+    "wasm: init failed: 9 steps failed"
+    "wasm: compiled 15 components, found 1 in the compile cache"
     # help
     "commands:"
     "  echo TEXT    print TEXT"
@@ -288,6 +384,8 @@ expected=(
     "[rng] virtio-rng driver ready (a queue of 4)"
     # a line erased with Ctrl-U, then an unknown command
     "unknown command: unknown (try help)"
+    # fetch from a host the shell's egress was not granted
+    "fetch: not-granted.test is not granted"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
     "[serial] Ctrl-\\ typed: trapping on purpose"
     "wasm: serial trapped: "
@@ -326,7 +424,7 @@ grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 co
 # Cranelift in the background (the shell too, if there was time).
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 11 && baseline == 11)) || fail "expected 11 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 15 && baseline == 15)) || fail "expected 15 components compiled to baseline code, got $baseline of $compiled"
 grep -qE "^wasm: optimized pl011 in the background in [0-9]+ ms" <<<"$serial" ||
     fail "expected the driver to be optimized in the background"
 [[ $(grep -cF "wasm: compiled ping+pong (" <<<"$serial") -eq 1 ]] ||
@@ -336,7 +434,7 @@ grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{
 # The milestone 6 check: with init done, both spinners kept counting, each
 # printing a line about once a second, though neither ever waits. Their
 # counts only go up.
-after_init=$(sed -n '/^wasm: init failed: 7 steps failed$/,$p' <<<"$serial")
+after_init=$(sed -n '/^wasm: init failed: 9 steps failed$/,$p' <<<"$serial")
 # The shell printed 40 random bytes, 32 to a line. Other tasks (the
 # spinners, the background compiler) may log between the two lines.
 sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
@@ -358,6 +456,15 @@ done
 grep -B1 -F "wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed" <<<"$serial" |
     grep -qxF "wasm: reset virtio-rng-2 as its driver went (requests in flight: 1)" ||
     fail "expected the rogue driver's buffer in flight when it trapped"
+# The network test's servers saw what they should have: DNS questions for
+# the granted names only (egress never looked up the name it was not
+# granted), and fetch's request.
+dns_asked=$(sort -u "$net/dns.log" 2>/dev/null | tr '\n' ' ')
+[[ "$dns_asked" == "squire.test wrong-name.test " ]] ||
+    fail "expected DNS questions for squire.test and wrong-name.test only, got: $dns_asked"
+for request_line in "GET /hello HTTP/1.1" "Host: squire.test:$https_port" "User-Agent: Squire"; do
+    grep -qxF "$request_line" "$net/http.log" 2>/dev/null || fail "expected \"$request_line\" in the HTTPS server's log"
+done
 for spinner in spinner-1 spinner-2; do
     rounds=$(sed -n "s/^\[$spinner\] [0-9]* s: \([0-9]*\) rounds\$/\1/p" <<<"$after_init")
     lines=$(grep -c . <<<"$rounds" || true)
@@ -380,9 +487,11 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 17: rogue failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
 [init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
-wasm: init failed: 7 steps failed
+[init] line 43: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
+[init] line 47: fetch failed: elsewhere.test is not granted
+wasm: init failed: 9 steps failed
 wasm: serial trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
 
-echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"
+echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"

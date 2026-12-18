@@ -1,0 +1,276 @@
+//! The stack against a simulated network: a second smoltcp interface, with
+//! a TCP echo server and a UDP echo server, on the other end of the link,
+//! and a simulated clock that runs only while the stack waits.
+
+use crate::stack::{Link, Settings, Stack};
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
+use smoltcp::socket::{tcp, udp};
+use smoltcp::time::Instant;
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+use std::collections::VecDeque;
+
+const CLIENT: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
+const SERVER: Ipv4Address = Ipv4Address::new(10, 0, 0, 2);
+
+/// The far end's frames.
+#[derive(Default)]
+struct Wire {
+    to_server: VecDeque<Vec<u8>>,
+    to_client: Vec<Vec<u8>>,
+}
+
+struct Rx(Vec<u8>);
+struct Tx<'a>(&'a mut Vec<Vec<u8>>);
+
+impl phy::RxToken for Rx {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
+
+impl phy::TxToken for Tx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut frame = vec![0; len];
+        let result = f(&mut frame);
+        self.0.push(frame);
+        result
+    }
+}
+
+impl Device for Wire {
+    type RxToken<'a> = Rx;
+    type TxToken<'a> = Tx<'a>;
+
+    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
+        let frame = self.to_server.pop_front()?;
+        Some((Rx(frame), Tx(&mut self.to_client)))
+    }
+
+    fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
+        Some(Tx(&mut self.to_client))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ethernet;
+        caps.max_transmission_unit = 1514;
+        caps
+    }
+}
+
+/// The link: a server on the other end, and the time.
+struct Network {
+    now_ns: u64,
+    wire: Wire,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    tcp: SocketHandle,
+    udp: SocketHandle,
+    /// Whether the TCP server is listening (otherwise it refuses).
+    listening: bool,
+    /// Whether frames get through.
+    up: bool,
+}
+
+impl Network {
+    fn new() -> Self {
+        let mut wire = Wire::default();
+        let config = Config::new(HardwareAddress::Ethernet(EthernetAddress([2, 0, 0, 0, 0, 2])));
+        let mut iface = Interface::new(config, &mut wire, Instant::ZERO);
+        iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(IpAddress::Ipv4(SERVER), 24)).unwrap());
+        let mut sockets = SocketSet::new(Vec::new());
+        let tcp = sockets.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 4096]),
+            tcp::SocketBuffer::new(vec![0; 4096]),
+        ));
+        let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 4096]);
+        let mut socket = udp::Socket::new(buffer(), buffer());
+        socket.bind(53).unwrap();
+        let udp = sockets.add(socket);
+        Network {
+            now_ns: 0,
+            wire,
+            iface,
+            sockets,
+            tcp,
+            udp,
+            listening: false,
+            up: true,
+        }
+    }
+
+    fn listen(&mut self) {
+        self.sockets.get_mut::<tcp::Socket>(self.tcp).listen(7).unwrap();
+        self.listening = true;
+    }
+
+    /// Let the server handle what it got, and echo what came in.
+    fn serve(&mut self) {
+        let now = Instant::from_micros((self.now_ns / 1000) as i64);
+        for _ in 0..4 {
+            self.iface.poll(now, &mut self.wire, &mut self.sockets);
+            let socket = self.sockets.get_mut::<tcp::Socket>(self.tcp);
+            if socket.can_recv() && socket.can_send() {
+                let mut bytes = [0; 512];
+                let len = socket.recv_slice(&mut bytes).unwrap();
+                socket.send_slice(&bytes[..len]).unwrap();
+            } else if self.listening && !socket.may_recv() && socket.state() == tcp::State::CloseWait {
+                socket.close();
+            }
+            let socket = self.sockets.get_mut::<udp::Socket>(self.udp);
+            if let Ok((data, meta)) = socket.recv() {
+                let reply: Vec<u8> = data.iter().rev().copied().collect();
+                socket.send_slice(&reply, meta.endpoint).unwrap();
+            }
+        }
+    }
+}
+
+impl Link for Network {
+    fn now_ns(&self) -> u64 {
+        self.now_ns
+    }
+
+    fn send(&mut self, frame: Vec<u8>) -> Result<(), String> {
+        if !self.up {
+            return Err("the link is down".into());
+        }
+        self.wire.to_server.push_back(frame);
+        Ok(())
+    }
+
+    fn receive(&mut self, timeout_ns: u64) -> Result<Vec<Vec<u8>>, String> {
+        self.serve();
+        if self.wire.to_client.is_empty() {
+            // Nothing came: the time passes (a millisecond at least, so
+            // the stack's slice ends).
+            self.now_ns += timeout_ns.clamp(1_000_000, 100_000_000);
+            self.serve();
+        }
+        Ok(std::mem::take(&mut self.wire.to_client))
+    }
+
+    fn log(&self, _: &str) {}
+}
+
+fn stack() -> Stack<Network> {
+    let settings = Settings {
+        address: Ipv4Cidr::new(CLIENT, 24),
+        gateway: None,
+        dns_servers: Vec::new(),
+    };
+    Stack::with_settings(
+        Network::new(),
+        [2, 0, 0, 0, 0, 1],
+        0x1234_5678_9abc_def0,
+        settings,
+    )
+}
+
+/// Call `f` until it returns something, as a caller does slice after
+/// slice, at most 100 times.
+fn until<T>(mut f: impl FnMut() -> Result<Option<T>, String>) -> T {
+    for _ in 0..100 {
+        if let Some(value) = f().unwrap() {
+            return value;
+        }
+    }
+    panic!("gave up waiting");
+}
+
+#[test]
+fn a_tcp_connection_carries_bytes_both_ways_and_closes() {
+    let mut stack = stack();
+    stack.link_mut().listen();
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    until(|| Ok(stack.tcp_established(connection)?.then_some(())));
+    let mut sent = 0;
+    let message = b"hello over smoltcp";
+    while sent < message.len() {
+        sent += stack.tcp_send(connection, &message[sent..]).unwrap();
+    }
+    let mut echoed = Vec::new();
+    while echoed.len() < message.len() {
+        let bytes = stack.tcp_receive(connection, 1024).unwrap().expect("open");
+        echoed.extend(bytes);
+    }
+    assert_eq!(echoed, message);
+
+    // We close our side, the server closes its own: the end.
+    stack.tcp_close(connection).unwrap();
+    until(|| Ok(stack.tcp_receive(connection, 1024)?.is_none().then_some(())));
+    stack.tcp_drop(connection);
+}
+
+#[test]
+fn a_refused_connection_is_an_error() {
+    let mut stack = stack();
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    let error = until(|| match stack.tcp_established(connection) {
+        Ok(false) => Ok(None),
+        Ok(true) => panic!("connected to nobody"),
+        Err(e) => Ok(Some(e)),
+    });
+    assert_eq!(error, "the connection was refused, or timed out");
+}
+
+#[test]
+fn every_call_returns_within_a_slice() {
+    let mut stack = stack();
+    stack.link_mut().listen();
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    until(|| Ok(stack.tcp_established(connection)?.then_some(())));
+    // Nothing to receive: the call gives up after a slice, empty-handed.
+    let before = stack.link_mut().now_ns;
+    assert_eq!(stack.tcp_receive(connection, 16).unwrap(), Some(Vec::new()));
+    let waited = stack.link_mut().now_ns - before;
+    assert!(waited >= crate::stack::SLICE_NS, "waited {waited} ns");
+    assert!(
+        waited < 2 * crate::stack::SLICE_NS + 100_000_000,
+        "waited {waited} ns"
+    );
+}
+
+#[test]
+fn udp_datagrams_go_both_ways() {
+    let mut stack = stack();
+    let socket = stack.udp_bind().unwrap();
+    stack.udp_send(socket, SERVER, 53, b"abc").unwrap();
+    let (address, port, data) = until(|| stack.udp_receive(socket));
+    assert_eq!((address, port, data), (SERVER, 53, b"cba".to_vec()));
+    stack.udp_drop(socket);
+}
+
+#[test]
+fn a_failing_link_fails_the_call() {
+    let mut stack = stack();
+    stack.link_mut().up = false;
+    let socket = stack.udp_bind().unwrap();
+    assert_eq!(
+        stack.udp_send(socket, SERVER, 53, b"abc"),
+        Err("the link is down".into())
+    );
+}
+
+#[test]
+fn sockets_are_limited() {
+    let mut stack = stack();
+    let sockets: Vec<_> = (0..crate::stack::MAX_SOCKETS)
+        .map(|_| stack.udp_bind().unwrap())
+        .collect();
+    assert!(stack.udp_bind().unwrap_err().contains("sockets open already"));
+    stack.udp_drop(sockets[0]);
+    stack.udp_bind().unwrap();
+}
+
+#[test]
+fn without_an_address_nothing_connects() {
+    let mut stack = Stack::new(Network::new(), [2, 0, 0, 0, 0, 1], 1);
+    // No DHCP server on this network.
+    assert_eq!(stack.settings().unwrap(), None);
+    assert_eq!(
+        stack.tcp_connect(SERVER, 7).unwrap_err(),
+        "the network stack has no address yet"
+    );
+}

@@ -18,6 +18,8 @@ pub struct Machine {
     pub bootargs: &'static str,
     /// How to make PSCI calls, if the firmware (QEMU) supports them.
     pub psci: Option<Conduit>,
+    /// Where the PL031 real-time clock's registers are, if there is one.
+    pub rtc: Option<usize>,
     fdt: Fdt<'static>,
 }
 
@@ -59,6 +61,11 @@ impl Machine {
                 _ => None,
             });
 
+        let rtc = fdt
+            .find_compatible(&["arm,pl031"])
+            .and_then(|node| node.reg()?.next())
+            .map(|reg| reg.starting_address as usize);
+
         let chosen = fdt.find_node("/chosen");
         let chosen_addr = |name| {
             chosen
@@ -76,6 +83,7 @@ impl Machine {
             initrd,
             bootargs: fdt.chosen().bootargs().unwrap_or(""),
             psci,
+            rtc,
             fdt,
         }
     }

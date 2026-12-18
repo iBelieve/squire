@@ -18,3 +18,11 @@ interface timer {
   /// second, so waits end on a tick.
   wait-for: async func(ns: u64);
 }
+
+/// The date and time: a capability apart from `clock`, which only counts.
+/// Checking a certificate needs it (the network milestone).
+interface wall-clock {
+  /// Seconds since 1970-01-01 00:00 UTC, as the machine's real-time clock
+  /// says. It can be wrong, and go backwards when it is set.
+  now: func() -> u64;
+}
