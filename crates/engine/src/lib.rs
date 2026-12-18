@@ -93,7 +93,7 @@ impl Tier {
                 config.signals_based_traps(true);
                 // An engine with a compiler says it compiles with Winch; one
                 // without (the kernel's) says it loads Winch's code. The
-                // second needs Squire's Wasmtime patch (third_party/).
+                // second needs Squire's Wasmtime fork (see the root Cargo.toml).
                 #[cfg(feature = "compiler")]
                 config.strategy(wasmtime::Strategy::Winch);
                 config.winch_callable(true);
