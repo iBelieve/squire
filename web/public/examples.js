@@ -56,3 +56,93 @@ export const EXAMPLES = {
     `greet_all(["Ada", "Alan"])`,
   ],
 };
+
+// The programs the Compile tab offers. The tests compile each one.
+export const PROGRAMS = {
+  fib: `// Fibonacci numbers, the slow way and the fast way.
+
+fn fib(n: Int) -> Int {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn fibs(count: Int) -> List<Int> {
+    var xs = [0, 1]
+    while len(xs) < count {
+        xs.push(xs[len(xs) - 1] + xs[len(xs) - 2])
+    }
+    xs
+}
+
+print("fib(25) = {fib(25)}")
+print("the first 12: {fibs(12)}")
+`,
+
+  shapes: `// Records become GC structs; an enum becomes a struct with a tag,
+// and a subtype for each case that holds a value.
+
+record Point { x: Float, y: Float }
+
+enum Shape {
+    Circle(Float),
+    Rect(Point),
+    Empty,
+}
+
+fn Shape.area(self) -> Float {
+    match self {
+        Circle(r) => 3.14159 * r * r,
+        Rect(p) => p.x * p.y,
+        Empty => 0.0,
+    }
+}
+
+let shapes = [Circle(1.0), Rect(Point { x: 2.0, y: 3.0 }), Empty]
+for s in shapes {
+    print(s.area())
+}
+`,
+
+  closures: `// A closure is a GC struct holding a typed function reference;
+// what it captures goes in a subtype of it.
+
+fn adder(n: Int) -> fn(Int) -> Int {
+    fn(x) { x + n }
+}
+
+fn counter() -> fn() -> Int {
+    var count = 0
+    fn() {
+        count += 1
+        count
+    }
+}
+
+let add5 = adder(5)
+print(add5(10))
+
+let next = counter()
+next()
+next()
+print("counted to {next()}")
+`,
+
+  generics: `// Generic functions are compiled once for each set of type
+// arguments they are used with: find both copies of twice.
+
+fn twice<T>(x: T, f: fn(T) -> T) -> T {
+    f(f(x))
+}
+
+fn first_or<T>(xs: List<T>, default: T) -> T {
+    match xs.get(0) {
+        Some(x) => x,
+        None => default,
+    }
+}
+
+print(twice(3, fn(x) { x * x }))
+print(twice("ab", fn(s) { s + s }))
+print(first_or([], 42))
+print([1, 2, 3].map(fn(x) { x * 10 }))
+`,
+};

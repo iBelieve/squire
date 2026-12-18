@@ -1,9 +1,12 @@
-// The page: a terminal for the REPL (console.js) over the language
-// component in a worker (engine.js).
+// The page: a terminal for the REPL (console.js) and the Compile tab
+// (compile.js), over the language component in a worker (engine.js).
 
 import { Repl, PROMPT, MORE, classify, encodeInputs, decodeInputs } from "./console.js";
 import { WorkerEngine } from "./engine.js";
 import { EXAMPLES } from "./examples.js";
+import { squire, render } from "./highlight.js";
+import { highlighted } from "./code-input.js";
+import { CompileTab } from "./compile.js";
 
 const terminal = document.getElementById("terminal");
 const output = document.getElementById("output");
@@ -26,16 +29,35 @@ function show(text, kind) {
   return line;
 }
 
+/** A line as typed: its prompt, and its code highlighted. */
+function showEcho(promptText, code) {
+  const line = document.createElement("div");
+  line.className = "echo";
+  const promptSpan = document.createElement("span");
+  promptSpan.className = "echo-prompt";
+  promptSpan.textContent = promptText;
+  line.append(promptSpan);
+  render(squire(code), line);
+  output.append(line);
+  return line;
+}
+
 function showOutput(lines) {
   for (const raw of lines) {
     const line = classify(raw);
-    const div = show(line.text, line.kind);
-    if (line.kind === "value") {
-      const type = document.createElement("span");
-      type.className = "type";
-      type.textContent = ` : ${line.type}`;
-      div.append(type);
+    if (line.kind !== "value") {
+      show(line.text, line.kind);
+      continue;
     }
+    // A value is Squire code too: highlight it, then its type.
+    const div = document.createElement("div");
+    div.className = "value";
+    render(squire(line.text), div);
+    const type = document.createElement("span");
+    type.className = "type";
+    type.textContent = ` : ${line.type}`;
+    div.append(type);
+    output.append(div);
   }
 }
 
@@ -45,6 +67,8 @@ function scrollDown() {
   form.scrollIntoView({ block: "nearest" });
 }
 
+const refreshInput = highlighted(input, squire);
+
 function fit() {
   input.style.height = "auto";
   input.style.height = `${input.scrollHeight}px`;
@@ -52,6 +76,7 @@ function fit() {
 
 function setInput(text) {
   input.value = text;
+  refreshInput();
   fit();
   input.focus();
   input.setSelectionRange(text.length, text.length);
@@ -60,7 +85,7 @@ function setInput(text) {
 /** Run what was typed, showing it as typed. */
 async function run(text) {
   const lines = text.split("\n");
-  lines.forEach((line, i) => show(`${i === 0 ? repl.prompt : MORE}${line}`, "echo"));
+  lines.forEach((line, i) => showEcho(i === 0 ? repl.prompt : MORE, line));
   running = true;
   form.hidden = true;
   const slow = setTimeout(() => {
@@ -99,7 +124,7 @@ input.addEventListener("keydown", async (event) => {
   } else if (event.key === "Escape" || (event.key === "c" && event.ctrlKey && input.selectionStart === input.selectionEnd)) {
     event.preventDefault();
     if (repl.pending !== "" || input.value !== "") {
-      show(`${repl.prompt}${input.value}^C`, "echo");
+      showEcho(repl.prompt, input.value).append("^C");
       repl.cancel();
       prompt.textContent = PROMPT;
       setInput("");
@@ -172,13 +197,56 @@ terminal.addEventListener("click", () => {
   }
 });
 
+// Tabs: the REPL and Compile. The URL's fragment remembers the second.
+const tabs = [...document.querySelectorAll('[role="tab"]')];
+let compileTab = null;
+
+function selectTab(tab, focus = true) {
+  for (const t of tabs) {
+    const selected = t === tab;
+    t.setAttribute("aria-selected", String(selected));
+    t.tabIndex = selected ? 0 : -1;
+    document.getElementById(t.getAttribute("aria-controls")).hidden = !selected;
+  }
+  if (tab.id === "tab-compile") {
+    compileTab ??= new CompileTab(engine);
+    compileTab.shown(focus);
+  } else if (focus) {
+    input.focus();
+  }
+}
+
+for (const tab of tabs) {
+  tab.addEventListener("click", () => {
+    selectTab(tab);
+    const url = new URL(location.href);
+    url.hash = tab.id === "tab-compile" ? "compile" : "";
+    history.replaceState(null, "", url);
+  });
+  tab.addEventListener("keydown", (event) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    if (step !== undefined) {
+      const next = tabs[(tabs.indexOf(tab) + step + tabs.length) % tabs.length];
+      next.focus();
+      next.click();
+    }
+  });
+}
+
 show("Squire language. :help for help.", "note");
 
+const fragment = new URLSearchParams(location.hash.slice(1));
+if (location.hash === "#compile" || fragment.has("program")) {
+  selectTab(document.getElementById("tab-compile"));
+}
+
 // A shared link's inputs run first.
-const shared = new URLSearchParams(location.hash.slice(1)).get("code");
+const shared = fragment.get("code");
 if (shared !== null) {
   for (const text of decodeInputs(shared)) {
     await run(text);
   }
 }
-input.focus();
+if (compileTab === null) {
+  input.focus();
+}

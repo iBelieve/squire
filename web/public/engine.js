@@ -28,7 +28,7 @@ export class WorkerEngine {
     // Keep an unhandled rejection quiet: evaluate() reports it.
     this.ready.catch(() => {});
     this.worker.addEventListener("message", (event) => {
-      const { id, outcome, failed } = event.data;
+      const { id, outcome, compiled, failed } = event.data;
       const waiter = this.waiting.get(id);
       if (waiter === undefined) {
         return;
@@ -38,7 +38,7 @@ export class WorkerEngine {
         this.restart();
         waiter.reject(new Failed(failed));
       } else {
-        waiter.resolve(outcome);
+        waiter.resolve(compiled ?? outcome);
       }
     });
   }
@@ -54,6 +54,18 @@ export class WorkerEngine {
   }
 
   async evaluate(source) {
+    return this.send({ source });
+  }
+
+  /**
+   * Compile a program: `{ bytes, wat }`, or `{ error }` if it does not
+   * compile. Rejects with `Failed` like `evaluate`.
+   */
+  async compile(source) {
+    return this.send({ compile: source });
+  }
+
+  async send(message) {
     try {
       await this.ready;
     } catch (e) {
@@ -63,7 +75,7 @@ export class WorkerEngine {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.waiting.set(id, { resolve, reject });
-      this.worker.postMessage({ id, source });
+      this.worker.postMessage({ id, ...message });
     });
   }
 

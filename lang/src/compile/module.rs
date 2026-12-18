@@ -7,13 +7,19 @@
 //!
 //! The program's types are one recursive group, so they can refer to each
 //! other in any order (a record can hold an option of itself).
+//!
+//! The module ends with a name section: the runtime's names, each starting
+//! with `rt.`, and the program's (its functions, `fib` or
+//! `List.map<Int, Str>`, their parameters and locals, its globals, and its
+//! types and their fields). Engines show them in backtraces, and printing
+//! the module as text shows them instead of indices.
 
 use super::rt;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use wasm_encoder::{
     CodeSection, CompositeInnerType, CompositeType, ConstExpr, DataSection, ElementSection, Elements, Encode,
     ExportKind, ExportSection, FieldType, FuncType, Function, FunctionSection, GlobalSection, GlobalType,
-    StructType, SubType, TypeSection, ValType,
+    IndirectNameMap, NameMap, NameSection, StructType, SubType, TypeSection, ValType,
 };
 
 #[derive(Default)]
@@ -30,6 +36,29 @@ pub struct ModuleBuilder {
     /// Functions that `ref.func` names: they must be declared.
     declared: BTreeSet<u32>,
     exports: Vec<(String, u32)>,
+    names: Names,
+}
+
+/// The program's names, by index.
+#[derive(Default)]
+struct Names {
+    funcs: BTreeMap<u32, String>,
+    locals: BTreeMap<u32, BTreeMap<u32, String>>,
+    types: BTreeMap<u32, String>,
+    fields: BTreeMap<u32, BTreeMap<u32, String>>,
+    globals: BTreeMap<u32, String>,
+}
+
+impl Names {
+    /// The runtime's field names, then the program's.
+    fn all_fields(&self) -> BTreeMap<u32, BTreeMap<u32, String>> {
+        let mut out: BTreeMap<u32, BTreeMap<u32, String>> = BTreeMap::new();
+        for &(ty, field, name) in rt::names::FIELDS {
+            out.entry(ty).or_default().insert(field, name.to_string());
+        }
+        out.extend(self.fields.clone());
+        out
+    }
 }
 
 impl ModuleBuilder {
@@ -110,8 +139,72 @@ impl ModuleBuilder {
         self.exports.push((name.into(), func));
     }
 
+    /// Name the function `index`.
+    pub fn name_func(&mut self, index: u32, name: impl Into<String>) {
+        self.names.funcs.insert(index, name.into());
+    }
+
+    /// Name the function `index`'s parameters and locals.
+    pub fn name_locals(&mut self, index: u32, names: BTreeMap<u32, String>) {
+        if !names.is_empty() {
+            self.names.locals.insert(index, names);
+        }
+    }
+
+    /// Name the type `index`, and its fields (a struct's, in order).
+    pub fn name_type(&mut self, index: u32, name: impl Into<String>, fields: &[&str]) {
+        self.names.types.insert(index, name.into());
+        if !fields.is_empty() {
+            let fields = (0..).zip(fields.iter().map(|f| f.to_string())).collect();
+            self.names.fields.insert(index, fields);
+        }
+    }
+
+    pub fn name_global(&mut self, index: u32, name: impl Into<String>) {
+        self.names.globals.insert(index, name.into());
+    }
+
+    /// The name section: the runtime's names and the program's.
+    fn name_section(&self) -> NameSection {
+        fn map<'a>(names: impl IntoIterator<Item = (u32, &'a str)>) -> NameMap {
+            let mut map = NameMap::new();
+            for (index, name) in names {
+                map.append(index, name);
+            }
+            map
+        }
+        fn indirect(names: &BTreeMap<u32, BTreeMap<u32, String>>) -> IndirectNameMap {
+            let mut out = IndirectNameMap::new();
+            for (index, names) in names {
+                out.append(*index, &map(names.iter().map(|(i, n)| (*i, n.as_str()))));
+            }
+            out
+        }
+        let rt_names = |names: &'static [(u32, &'static str)]| names.iter().map(|&(i, n)| (i, n));
+        fn own(names: &BTreeMap<u32, String>) -> impl Iterator<Item = (u32, &str)> {
+            names.iter().map(|(i, n)| (*i, n.as_str()))
+        }
+        let texts: Vec<(u32, String)> = (0..self.datas.len() as u32)
+            .map(|i| (rt::count::datas + i, format!("text.{}", i + 1)))
+            .collect();
+        // The subsections in the order the spec gives them.
+        let mut section = NameSection::new();
+        section.functions(&map(rt_names(rt::names::FUNCS).chain(own(&self.names.funcs))));
+        section.locals(&indirect(&self.names.locals));
+        section.types(&map(rt_names(rt::names::TYPES).chain(own(&self.names.types))));
+        section.globals(&map(own(&self.names.globals)));
+        // The program's texts are named by number: `text.1`.
+        section.data(&map(
+            rt_names(rt::names::DATAS).chain(texts.iter().map(|(i, n)| (*i, n.as_str())))
+        ));
+        section.fields(&indirect(&self.names.all_fields()));
+        section.tags(&map(rt_names(rt::names::TAGS)));
+        section
+    }
+
     /// The finished module.
     pub fn finish(self) -> Result<Vec<u8>, String> {
+        let names = self.name_section();
         let mut types = TypeSection::new();
         let group: Vec<SubType> = self
             .types
@@ -180,6 +273,7 @@ impl ModuleBuilder {
                 return Err(format!("the runtime has no section {id} to add to"));
             }
         }
+        wasm_encoder::Section::append_to(&names, &mut out);
         Ok(out)
     }
 }

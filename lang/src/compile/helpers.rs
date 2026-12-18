@@ -28,8 +28,12 @@ fn helper(
     let index = c.m.add_func(func_ty);
     c.helpers.insert((kind, ty.clone()), index);
     let mut f = FnGen::new(std::rc::Rc::new([]), params, Ty::Nil, false);
+    f.name = match ty {
+        Ty::Nil => kind.to_string(),
+        ty => format!("{kind}<{ty}>"),
+    };
     make(c, &mut f)?;
-    c.m.define_func(index, f.finish()?);
+    f.define(c, index)?;
     Ok(index)
 }
 

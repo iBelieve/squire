@@ -8,6 +8,13 @@
   --error: #ff7a7a;
   --type: #7fb7e6;
   --border: #2c313a;
+  --keyword: #c792ea;
+  --string: #a5d6a7;
+  --number: #f7a072;
+  --function: #82aaff;
+  --comment: #6b7380;
+  --name: #e0b354;
+  --operator: #89ddff;
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
 }
 
@@ -21,6 +28,13 @@
     --error: #c62828;
     --type: #1f6fb2;
     --border: #dcdad3;
+    --keyword: #8a3fb8;
+    --string: #2e7d32;
+    --number: #b4501a;
+    --function: #2457c5;
+    --comment: #8b8f96;
+    --name: #8a5a00;
+    --operator: #0b7285;
   }
 }
 
@@ -84,7 +98,6 @@ button:hover {
 }
 
 #terminal {
-  flex: 1;
   display: flex;
   flex-direction: column;
   min-height: 20rem;
@@ -103,7 +116,7 @@ button:hover {
   overflow-wrap: anywhere;
 }
 
-#output .echo {
+#output .echo-prompt {
   color: var(--dim);
 }
 
@@ -129,16 +142,49 @@ button:hover {
   color: var(--accent);
 }
 
-#input {
+/* A textarea over a highlighted copy of its text (code-input.js). */
+.code-input {
+  position: relative;
   flex: 1;
+  min-width: 0;
+}
+
+.code-input textarea,
+.code-input .code-view {
+  margin: 0;
   padding: 0;
   border: 0;
+  font: inherit;
+  line-height: inherit;
+  letter-spacing: normal;
+  tab-size: 4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.code-input .code-view {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  color: var(--text);
+}
+
+.code-input textarea {
+  position: relative;
+  display: block;
+  width: 100%;
   outline: 0;
   resize: none;
   overflow: hidden;
   background: transparent;
-  color: inherit;
-  font: inherit;
+  color: transparent;
+  caret-color: var(--text);
+}
+
+.code-input textarea::selection {
+  color: transparent;
+  background: color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 #busy {
@@ -149,4 +195,193 @@ button:hover {
 footer {
   color: var(--dim);
   font-size: 0.85rem;
+}
+
+/* Tabs. */
+.tabs {
+  display: flex;
+  gap: 0.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.tabs [role="tab"] {
+  margin-bottom: -1px;
+  border-radius: 6px 6px 0 0;
+  border-bottom-color: var(--border);
+  color: var(--dim);
+}
+
+.tabs [role="tab"][aria-selected="true"] {
+  border-color: var(--border);
+  border-bottom-color: var(--panel);
+  color: var(--text);
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  flex: 1;
+}
+
+.panel[hidden] {
+  display: none;
+}
+
+#panel-repl #terminal {
+  flex: 1;
+}
+
+button.primary {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+nav label {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+select {
+  font: inherit;
+  font-size: 0.875rem;
+  padding: 0.15rem 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+}
+
+/* The Compile tab: program and text side by side, or stacked. */
+body:has(#panel-compile:not([hidden])) {
+  max-width: 90rem;
+}
+
+.split {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 0.75rem;
+  height: 70vh;
+  min-height: 24rem;
+}
+
+@media (max-width: 50rem) {
+  .split {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 60vh;
+    height: auto;
+  }
+}
+
+.pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.pane-title {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.35rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  color: var(--dim);
+  font-size: 0.8rem;
+}
+
+.editor {
+  overflow: hidden;
+  font: 14px/1.45 var(--mono);
+}
+
+.editor textarea,
+.editor .code-view {
+  padding: 0.75rem 1rem;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.editor textarea {
+  height: 100%;
+  min-height: 20rem;
+  overflow: auto;
+}
+
+.wat {
+  flex: 1;
+  margin: 0;
+  padding: 0.75rem 1rem;
+  overflow: auto;
+  font: 13px/1.45 var(--mono);
+  white-space: pre;
+  outline: 0;
+}
+
+.wat .error {
+  color: var(--error);
+  white-space: pre-wrap;
+}
+
+.wat .runtime {
+  color: var(--dim);
+}
+
+.wat .folded {
+  font-style: italic;
+}
+
+/* Tokens (highlight.js). */
+.t-keyword {
+  color: var(--keyword);
+}
+
+.t-string {
+  color: var(--string);
+}
+
+.t-interpolation {
+  color: var(--accent);
+}
+
+.t-number,
+.t-constant {
+  color: var(--number);
+}
+
+.t-type {
+  color: var(--type);
+}
+
+.t-function {
+  color: var(--function);
+}
+
+.t-comment {
+  color: var(--comment);
+}
+
+.t-operator {
+  color: var(--operator);
+}
+
+.t-name {
+  color: var(--name);
+}
+
+.t-instruction {
+  color: var(--function);
+}
+
+.t-paren {
+  color: var(--dim);
 }

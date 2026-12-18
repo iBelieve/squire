@@ -1,6 +1,7 @@
 // End to end: the page served by `wrangler dev`, in headless Chromium.
-// Types at the REPL, runs an example, follows a shared link and checks the
-// browser reported no errors (a Content-Security-Policy violation, say).
+// Types at the REPL, runs an example, follows a shared link, compiles in
+// the Compile tab and checks the browser reported no errors (a
+// Content-Security-Policy violation, say).
 //
 //   npm run build && npm run test:browser
 //
@@ -101,6 +102,46 @@ try {
   const replayed = await again.locator("#output").innerText();
   assert.ok(replayed.includes('["Hello, Ada!", "Hello, Alan!"]'));
   assert.ok(!replayed.includes("double"));
+
+  // Code is highlighted as it is typed, and as it is shown.
+  await input.fill("let n = 1");
+  assert.equal(await page.locator("#line .code-view .t-keyword").first().innerText(), "let");
+  await input.fill("");
+  assert.ok((await page.locator("#output .echo .t-function").count()) > 0);
+
+  // The Compile tab compiles its first example and shows the program's
+  // part of the module.
+  await page.click("#tab-compile");
+  assert.ok(page.url().endsWith("#compile"));
+  const wat = page.locator("#wat");
+  await page.waitForFunction(() => document.getElementById("wat").innerText.includes("(func $fib"));
+  assert.match(await page.textContent("#compile-stats"), /KB component, \d+ functions and \d+ types/);
+  assert.ok(!(await wat.innerText()).includes("(func $rt."));
+  assert.ok((await page.locator("#wat .t-instruction").count()) > 50);
+  assert.equal(await page.isDisabled("#download"), false);
+
+  await page.check("#show-runtime");
+  assert.ok((await wat.innerText()).includes("(func $rt.concat"));
+  await page.uncheck("#show-runtime");
+
+  await page.selectOption("#program-example", "closures");
+  await page.waitForFunction(() => document.getElementById("wat").innerText.includes("$counter.fn#"));
+
+  // A type error shows instead, and Ctrl+Enter compiles.
+  const editor = page.locator("#program");
+  await editor.fill('let x: Int = "a"');
+  await editor.press("Control+Enter");
+  await page.waitForFunction(() => document.querySelector("#wat .error")?.innerText.startsWith("type error"));
+  assert.equal(await page.isDisabled("#download"), true);
+
+  // A program link opens the tab with the program.
+  await editor.fill('fn shout(s: Str) -> Str { s + "!" }\nprint(shout("hi"))');
+  await page.click("#share-program");
+  const linked = await browser.newPage();
+  linked.on("pageerror", (error) => problems.push(error.message));
+  await linked.goto(page.url());
+  await linked.waitForFunction(() => document.getElementById("wat").innerText.includes("(func $shout"));
+  assert.equal(await linked.getAttribute("#tab-compile", "aria-selected"), "true");
 
   assert.deepEqual(problems, []);
   console.log("browser test passed");
