@@ -1,5 +1,6 @@
 //! The syntax tree the parser builds and the interpreter walks.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
@@ -19,8 +20,10 @@ pub enum Expr {
     Range(Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     /// `x.f(args)`: the method `f` of `x`'s type (`fn Type.f(self, ...)`),
-    /// or else the built-in `f(x, args)`.
-    Method(Box<Expr>, Rc<str>, Vec<Expr>),
+    /// or else the built-in `f(x, args)`. The checker notes which, so that
+    /// the code runs what it was checked against: the method's global
+    /// name, or none for the built-in.
+    Method(Box<Expr>, Rc<str>, Vec<Expr>, RefCell<Option<Rc<str>>>),
     Index(Box<Expr>, Box<Expr>),
     Block(Block),
     If(Box<Expr>, Block, Option<Box<Expr>>),

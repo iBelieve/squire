@@ -33,7 +33,7 @@ pub enum Value {
     /// A record: it does not change, so it can be shared.
     Record(Rc<Record>),
     /// An enum's case, and the value it holds: `Some(1)`, `None`.
-    Case(Rc<str>, Option<Rc<Value>>),
+    Case(Rc<str>, Option<Rc<Held>>),
 }
 
 pub struct Record {
@@ -46,31 +46,57 @@ impl Drop for Record {
     /// Drop what only this record holds in a loop, not by recursion: a
     /// linked list of records can be longer than the stack is deep.
     fn drop(&mut self) {
-        let mut stack: Vec<Value> = std::mem::take(&mut self.fields)
-            .into_vec()
-            .into_iter()
-            .map(|(_, value)| value)
-            .collect();
-        while let Some(value) = stack.pop() {
-            match value {
-                Value::Record(record) => {
-                    if let Ok(mut record) = Rc::try_unwrap(record) {
-                        let fields = std::mem::take(&mut record.fields);
-                        stack.extend(fields.into_vec().into_iter().map(|(_, value)| value));
-                    }
+        let fields = std::mem::take(&mut self.fields);
+        drop_in_a_loop(fields.into_vec().into_iter().map(|(_, value)| value).collect());
+    }
+}
+
+/// The value a case holds: `1` in `Some(1)`.
+pub struct Held(pub Value);
+
+impl Held {
+    pub fn new(value: Value) -> Rc<Held> {
+        Rc::new(Held(value))
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl Drop for Held {
+    /// Like a record, a case can hold another of its type
+    /// (`S(S(S(Z)))`), so it drops in a loop too.
+    fn drop(&mut self) {
+        drop_in_a_loop(vec![std::mem::replace(&mut self.0, Value::Nil)]);
+    }
+}
+
+/// Drop `stack`, and what only it holds, in a loop: each record, case
+/// and list it alone holds is emptied onto the stack before it drops.
+fn drop_in_a_loop(mut stack: Vec<Value>) {
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Record(record) => {
+                if let Ok(mut record) = Rc::try_unwrap(record) {
+                    let fields = std::mem::take(&mut record.fields);
+                    stack.extend(fields.into_vec().into_iter().map(|(_, value)| value));
                 }
-                Value::Case(_, Some(value)) => {
-                    if let Ok(value) = Rc::try_unwrap(value) {
-                        stack.push(value);
-                    }
-                }
-                Value::List(items) => {
-                    if let Ok(items) = Rc::try_unwrap(items) {
-                        stack.extend(items.into_inner());
-                    }
-                }
-                _ => {}
             }
+            Value::Case(_, Some(held)) => {
+                if let Ok(mut held) = Rc::try_unwrap(held) {
+                    stack.push(std::mem::replace(&mut held.0, Value::Nil));
+                }
+            }
+            Value::List(items) => {
+                if let Ok(items) = Rc::try_unwrap(items) {
+                    stack.extend(items.into_inner());
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -103,7 +129,7 @@ impl Value {
     /// How the REPL shows the value: strings quoted, as source text.
     pub fn repr(&self) -> String {
         let mut out = String::new();
-        self.write_repr(&mut out, 0);
+        self.write_repr(&mut out, 0, 0);
         if out.len() > MAX_TEXT {
             let mut end = MAX_TEXT;
             while !out.is_char_boundary(end) {
@@ -115,7 +141,9 @@ impl Value {
         out
     }
 
-    fn write_repr(&self, out: &mut String, depth: u32) {
+    /// `depth` counts every level, `lists` only lists in lists, which
+    /// past 16 levels likely hold themselves.
+    fn write_repr(&self, out: &mut String, depth: u32, lists: u32) {
         if out.len() > MAX_TEXT {
             return;
         }
@@ -127,7 +155,7 @@ impl Value {
             Value::Str(s) => _ = write!(out, "{:?}", &**s),
             Value::List(items) => {
                 // A list may hold itself.
-                if depth > 16 {
+                if lists > 16 {
                     out.push_str("[...]");
                     return;
                 }
@@ -136,7 +164,7 @@ impl Value {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    item.write_repr(out, depth + 1);
+                    item.write_repr(out, depth + 1, lists + 1);
                     if out.len() > MAX_TEXT {
                         return;
                     }
@@ -155,7 +183,7 @@ impl Value {
                         out.push_str(", ");
                     }
                     _ = write!(out, "{field}: ");
-                    value.write_repr(out, depth + 1);
+                    value.write_repr(out, depth + 1, lists);
                     if out.len() > MAX_TEXT {
                         return;
                     }
@@ -169,7 +197,7 @@ impl Value {
                     return;
                 }
                 _ = write!(out, "{name}(");
-                value.write_repr(out, depth + 1);
+                value.write_repr(out, depth + 1, lists);
                 out.push(')');
             }
             Value::Fn(f) => {
@@ -203,10 +231,10 @@ pub fn float_text(x: f64) -> String {
 /// records and cases part by part, functions only to themselves. `work`
 /// counts the values it looked at.
 pub fn equal(a: &Value, b: &Value, work: &mut usize) -> Result<bool, String> {
-    equal_at(a, b, 0, work)
+    equal_at(a, b, 0, 0, work)
 }
 
-fn equal_at(a: &Value, b: &Value, depth: u32, work: &mut usize) -> Result<bool, String> {
+fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> Result<bool, String> {
     *work += 1;
     if *work > MAX_COMPARE {
         return Err("these values are too big to compare".into());
@@ -223,7 +251,7 @@ fn equal_at(a: &Value, b: &Value, depth: u32, work: &mut usize) -> Result<bool, 
             if Rc::ptr_eq(a, b) {
                 return Ok(true);
             }
-            if depth > 16 {
+            if lists > 16 {
                 return Err("lists nested too deeply to compare".into());
             }
             let (a, b) = (a.borrow(), b.borrow());
@@ -231,7 +259,7 @@ fn equal_at(a: &Value, b: &Value, depth: u32, work: &mut usize) -> Result<bool, 
                 return Ok(false);
             }
             for (a, b) in a.iter().zip(b.iter()) {
-                if !equal_at(a, b, depth + 1, work)? {
+                if !equal_at(a, b, depth + 1, lists + 1, work)? {
                     return Ok(false);
                 }
             }
@@ -246,7 +274,7 @@ fn equal_at(a: &Value, b: &Value, depth: u32, work: &mut usize) -> Result<bool, 
                 return Err("records nested too deeply to compare".into());
             }
             for ((_, a), (_, b)) in a.fields.iter().zip(b.fields.iter()) {
-                if !equal_at(a, b, depth + 1, work)? {
+                if !equal_at(a, b, depth + 1, lists, work)? {
                     return Ok(false);
                 }
             }
@@ -261,7 +289,7 @@ fn equal_at(a: &Value, b: &Value, depth: u32, work: &mut usize) -> Result<bool, 
                     if depth > MAX_RECORD_DEPTH {
                         return Err("values nested too deeply to compare".into());
                     }
-                    equal_at(x, y, depth + 1, work)?
+                    equal_at(&x.0, &y.0, depth + 1, lists, work)?
                 }
                 _ => true,
             }
@@ -294,7 +322,7 @@ mod tests {
             ]),
         }));
         assert_eq!(point.repr(), "Point { x: 1, y: None }");
-        let some = Value::Case("Some".into(), Some(Rc::new(Value::str("a"))));
+        let some = Value::Case("Some".into(), Some(Held::new(Value::str("a"))));
         assert_eq!(some.display(), r#"Some("a")"#);
     }
 

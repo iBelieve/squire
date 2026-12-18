@@ -20,6 +20,7 @@ use crate::ast::{
 };
 use crate::builtins;
 use crate::types::{Scheme, Ty};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
@@ -78,6 +79,18 @@ pub enum Shown {
 pub enum Body {
     Record(Vec<(Rc<str>, Ty)>),
     Enum(Vec<(Rc<str>, Option<Ty>)>),
+}
+
+impl Body {
+    /// Whether a field or case holds the type `name`, anywhere in its type.
+    fn mentions(&self, name: &str) -> bool {
+        match self {
+            Body::Record(fields) => fields.iter().any(|(_, ty)| ty.mentions(name)),
+            Body::Enum(cases) => cases
+                .iter()
+                .any(|(_, ty)| ty.as_ref().is_some_and(|ty| ty.mentions(name))),
+        }
+    }
 }
 
 /// A record or enum.
@@ -399,15 +412,31 @@ impl Checker {
             if old.body == self.types[name].body {
                 continue;
             }
+            // The types that hold it, as they were, change with it: a
+            // value of one may hold a value of the old shape.
+            let mut changed = vec![name.clone()];
+            let mut i = 0;
+            while i < changed.len() {
+                let inner = changed[i].clone();
+                for (outer, info) in &saved.types {
+                    if !changed.contains(outer) && info.body.mentions(&inner) {
+                        changed.push(outer.clone());
+                    }
+                }
+                i += 1;
+            }
             let mut users: Vec<String> = saved
                 .globals
                 .iter()
                 .filter(|(user, g)| {
-                    !defined.contains(*user) && (g.uses.contains(name) || g.scheme.ty.mentions(name))
+                    !defined.contains(*user)
+                        && changed
+                            .iter()
+                            .any(|name| g.uses.contains(name) || g.scheme.ty.mentions(name))
                 })
                 .map(|(user, _)| user.to_string())
                 .collect();
-            if saved.pinned.contains(name) {
+            if changed.iter().any(|name| saved.pinned.contains(name)) {
                 users.push("code stored by an earlier input".into());
             }
             if !users.is_empty() {
@@ -1162,7 +1191,7 @@ impl Checker {
                     }
                 }
             }
-            Expr::Method(receiver, name, args) => self.method_call(receiver, name, args)?,
+            Expr::Method(receiver, name, args, chosen) => self.method_call(receiver, name, args, chosen)?,
             Expr::Index(base, index) => {
                 let base_ty = self.expr(base)?;
                 self.expect(index, &Ty::Int, "the index")?;
@@ -1516,7 +1545,13 @@ impl Checker {
 
     /// `receiver.name(args)`: the method `name` of the receiver's type, or
     /// else the built-in `name` with the receiver first.
-    fn method_call(&mut self, receiver: &Expr, name: &Rc<str>, args: &[Expr]) -> Checked<Ty> {
+    fn method_call(
+        &mut self,
+        receiver: &Expr,
+        name: &Rc<str>,
+        args: &[Expr],
+        chosen: &RefCell<Option<Rc<str>>>,
+    ) -> Checked<Ty> {
         let receiver_ty = self.expr(receiver)?;
         let resolved = self.resolve(&receiver_ty);
         if let Some(key) = type_key(&resolved) {
@@ -1544,10 +1579,12 @@ impl Checker {
                 for (i, (arg, param)) in args.iter().zip(params[1..].iter()).enumerate() {
                     self.expect(arg, param, &format!("argument {} of {method}", i + 1))?;
                 }
+                *chosen.borrow_mut() = Some(method);
                 return Ok((*ret).clone());
             }
         }
         if let Some(builtin) = builtins::find(name) {
+            *chosen.borrow_mut() = None;
             let mut tys = vec![receiver_ty];
             for arg in args {
                 tys.push(self.expr(arg)?);

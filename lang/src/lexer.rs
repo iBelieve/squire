@@ -490,14 +490,14 @@ mod tests {
         let code = |s: &str| Piece::Code(s.into(), 1);
         let text = |s: &str| Piece::Text(s.into());
         assert_eq!(
-            toks(r#""a {x + 1} b {join(xs, "}")}{{}}""#),
+            toks(r#""a {x + 1} b {join(xs, "}}")}{{}}""#),
             [
                 Tok::Interp(
                     [
                         text("a "),
                         code("x + 1"),
                         text(" b "),
-                        code(r#"join(xs, "}")"#),
+                        code(r#"join(xs, "}}")"#),
                         text("{}")
                     ]
                     .into()

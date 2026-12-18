@@ -9,9 +9,9 @@
 use crate::ast::{BinOp, Block, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp};
 use crate::builtins;
 use crate::check::built_in_case;
-use crate::value::{Closure, Record, Value, equal};
+use crate::value::{Closure, Held, Record, Value, equal};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// How many steps one input may take before it is stopped.
@@ -101,8 +101,7 @@ type Eval = Result<Value, Flow>;
 #[derive(Clone, Default)]
 pub struct Types {
     records: HashMap<Rc<str>, Rc<[Rc<str>]>>,
-    /// Each case, and its enum.
-    cases: HashMap<Rc<str>, Rc<str>>,
+    cases: HashSet<Rc<str>>,
 }
 
 pub struct Interp {
@@ -155,8 +154,7 @@ impl Interp {
                         self.types.records.insert(def.name.clone(), names);
                     }
                     TypeBody::Enum(cases) => {
-                        let cases = cases.iter().map(|(c, _)| (c.clone(), def.name.clone()));
-                        self.types.cases.extend(cases);
+                        self.types.cases.extend(cases.iter().map(|(c, _)| c.clone()));
                     }
                 },
                 _ => {}
@@ -165,26 +163,7 @@ impl Interp {
     }
 
     fn is_case(&self, name: &str) -> bool {
-        built_in_case(name).is_some() || self.types.cases.contains_key(name)
-    }
-
-    /// The name `value`'s methods go under: its type's.
-    fn type_key(&self, value: &Value) -> Option<Rc<str>> {
-        Some(match value {
-            Value::Nil => "Nil".into(),
-            Value::Bool(_) => "Bool".into(),
-            Value::Int(_) => "Int".into(),
-            Value::Float(_) => "Float".into(),
-            Value::Str(_) => "Str".into(),
-            Value::Range(..) => "Range".into(),
-            Value::List(_) => "List".into(),
-            Value::Record(record) => record.name.clone(),
-            Value::Case(case, _) => match built_in_case(case) {
-                Some(owner) => owner.into(),
-                None => self.types.cases.get(case)?.clone(),
-            },
-            Value::Fn(_) => return None,
-        })
+        built_in_case(name).is_some() || self.types.cases.contains(name)
     }
 
     /// Run one top-level statement, for its value.
@@ -399,16 +378,19 @@ impl Interp {
                     }
                 }
             }
-            Expr::Method(receiver, name, args) => {
+            Expr::Method(receiver, name, args, chosen) => {
                 let receiver = self.expr(receiver, env)?;
-                let method = self
-                    .type_key(&receiver)
-                    .and_then(|key| self.globals.get(&*format!("{key}.{name}")).cloned());
                 let args: Vec<&Expr> = args.iter().collect();
                 let mut values = vec![receiver];
                 values.append(&mut self.args(&args, env)?);
-                match method {
-                    Some(f) => self.call(&f, values)?,
+                // What the checker chose: a later method of the same name
+                // does not change what this code calls.
+                let chosen = chosen.borrow().clone();
+                match chosen {
+                    Some(method) => match self.globals.get(&method).cloned() {
+                        Some(f) => self.call(&f, values)?,
+                        None => return self.fail(format!("no method {method}")),
+                    },
                     None => self.call_builtin(name, values)?,
                 }
             }
@@ -563,7 +545,7 @@ impl Interp {
                 return self.fail(format!("no arm of this match fits {}", subject.repr()));
             }
             Expr::Try(inner) => match self.expr(inner, env)? {
-                Value::Case(name, Some(value)) if matches!(&*name, "Some" | "Ok") => (*value).clone(),
+                Value::Case(name, Some(value)) if matches!(&*name, "Some" | "Ok") => value.0.clone(),
                 done @ Value::Case(..) => return Err(Flow::Return(done)),
                 _ => return self.fail("? works on an Option or a Result".into()),
             },
@@ -585,7 +567,7 @@ impl Interp {
             (Pattern::Case(name, inner), Value::Case(case, holds)) => {
                 name == case
                     && match (inner, holds) {
-                        (Some(inner), Some(holds)) => self.matches(inner, holds, scope),
+                        (Some(inner), Some(holds)) => self.matches(inner, &holds.0, scope),
                         (None, _) => true,
                         (Some(_), None) => false,
                     }
@@ -626,7 +608,7 @@ impl Interp {
             }
             None if self.is_case(name) => {
                 let mut args = self.args(args, env)?;
-                let value = args.pop().map(Rc::new);
+                let value = args.pop().map(Held::new);
                 Ok(Value::Case(name.into(), value))
             }
             None => {

@@ -601,7 +601,7 @@ impl Parser<'_> {
                     self.next();
                     let name = self.name()?;
                     if self.eat(&Tok::LParen) {
-                        Expr::Method(Box::new(expr), name, self.args(&Tok::RParen)?)
+                        Expr::Method(Box::new(expr), name, self.args(&Tok::RParen)?, Default::default())
                     } else {
                         Expr::Field(Box::new(expr), name)
                     }

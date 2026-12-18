@@ -568,6 +568,12 @@ fn strings_can_hold_code() {
         one(r#""a } b""#),
         "syntax error: a } on its own in a string: write }} for one"
     );
+    // A string in the code follows the same rule for braces.
+    assert_eq!(one(r#""{["a", "b"].join("}}")}""#), r#""a}b" : Str"#);
+    assert_eq!(
+        one(r#""{["a", "b"].join("}")}""#),
+        "syntax error: a } on its own in a string: write }} for one"
+    );
 }
 
 #[test]
@@ -791,6 +797,26 @@ fn a_type_changes_along_with_its_users() {
         ]),
         ["type error: Contact would change, but c, make use it: redefine them too, in the same input"]
     );
+    // So do values of the types that hold it.
+    assert_eq!(
+        eval(&[
+            "record Point { x: Int }",
+            "record Line { a: Point }",
+            "let l = Line { a: Point { x: 1 } }",
+            "record Point { y: Str }"
+        ]),
+        ["type error: Point would change, but l uses it: redefine it too, in the same input"]
+    );
+    assert_eq!(
+        eval(&[
+            "enum E { A, B }",
+            "enum F { G(E) }",
+            "record R { f: Option<F> }",
+            "let r = R { f: None }",
+            "enum E { A }"
+        ]),
+        ["type error: E would change, but r uses it: redefine it too, in the same input"]
+    );
     assert_eq!(
         eval(&[
             v1,
@@ -836,14 +862,25 @@ fn long_chains_of_records_print_compare_and_go() {
     );
     let lines = eval(&[node, &chain(200), "a"]);
     assert!(lines[0].contains("Node { ... }"), "{lines:?}");
-    // A long chain goes without running out of stack.
+    // A long chain goes without running out of stack, of records or of
+    // cases.
     let mut session = Session::default();
     session.eval(node);
     session.eval(&chain(200_000));
+    session.eval("enum Nat { S(Nat), Z }");
+    session.eval("fn nat(n: Int) -> Nat { var x = Z; for i in 0..n { x = S(x) }; x }\nlet b = nat(200000)");
+    session.eval("fn wrapped(n: Int) -> List<Option<List<Int>>> { var x = [None]; for i in 0..n { x = [Some(x)] }; x }");
     assert_eq!(
         session.eval(":reset"),
         Outcome::Done(vec!["forgot your definitions".into()])
     );
+    // Lists in deep records are not mistaken for lists that hold
+    // themselves.
+    let node = "record N { items: List<Int>, next: Option<N> }";
+    let chain = "fn chain(n: Int) -> Option<N> { var head = None; for i in 0..n { head = Some(N { items: [i], next: head }) }; head }";
+    assert_eq!(eval(&[node, chain, "chain(30) == chain(30)"]), ["true : Bool"]);
+    let lines = eval(&[node, chain, "chain(20)"]);
+    assert!(!lines[0].contains("[...]"), "{lines:?}");
 }
 
 #[test]
@@ -883,6 +920,24 @@ fn methods_belong_to_their_type() {
     assert_eq!(
         eval(&[types, "fn f(c: Cat) -> Int { 1 }", "Cat { name: \"Tom\" }.f()"]),
         ["type error: Cat has no method f: f(x) calls the function f"]
+    );
+    // Code calls what it was checked against: a later method does not
+    // take a built-in's place under it.
+    assert_eq!(
+        eval(&[
+            "fn f(xs: List<Int>) -> Int { xs.len() }",
+            "fn List<T>.len(self) -> Str { \"x\" }",
+            "[f([1]) + 1, [1].len().len()]"
+        ]),
+        ["[2, 1] : List<Int>"]
+    );
+    assert_eq!(
+        eval(&[
+            "fn show<T>(x: T) -> Str { x.str() }",
+            "fn Int.str(self) -> Int { 5 }",
+            "[show(1), str(1.str())]"
+        ]),
+        [r#"["1", "5"] : List<Str>"#]
     );
     // A method can be redefined live, and its callers follow.
     assert_eq!(
