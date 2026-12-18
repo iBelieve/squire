@@ -10,6 +10,11 @@
 # Extra PATH=FILE arguments put more files in the image (tools/qemu-test.sh
 # adds a test graph that way). The default image is target/squire/boot.img.
 # Prints the image's path on the last line. Does little when nothing changed.
+#
+# Next to it, it makes a fresh disk (out-fresh-disk.img, ext4 with Squire's store
+# on it; needs e2fsprogs) holding the components in disk_files, for the
+# shell to run from storage. tools/qemu-run.sh copies it to a disk of its
+# own the first time.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -43,11 +48,23 @@ components=(
     lang=system/lang.wasm
     shell=system/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
+    virtio-blk=drivers/virtio-blk.wasm
+    store=system/store.wasm
+)
+
+# What a fresh disk holds: crate (or file in the repository) and place.
+disk_files=(
+    hello=user/apps/hello.wasm
+    spinner=user/apps/spinner.wasm
+    system/disk-readme.txt=user/readme.txt
 )
 
 wasm_crates=(-p squire-compiler)
 for component in "${components[@]}"; do
     wasm_crates+=(-p "${component%%=*}")
+done
+for file in "${disk_files[@]}"; do
+    [[ "$file" == */*=* ]] || wasm_crates+=(-p "${file%%=*}")
 done
 cargo build --quiet --target wasm32-unknown-unknown --profile wasm "${wasm_crates[@]}" >&2
 # The Squire interpreter for Squire files, built on its own: in one build
@@ -71,4 +88,15 @@ for file in "${squire_files[@]}"; do
 done
 "$target_dir/release/squire-mkimage" build --squire "$wasm_dir/lang_runtime.wasm" "$root/wit" \
     "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
+
+disk=()
+for file in "${disk_files[@]}"; do
+    source="${file%%=*}"
+    if [[ "$source" == */* ]]; then
+        disk+=("${file#*=}=$root/$source")
+    else
+        disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
+    fi
+done
+"$target_dir/release/squire-mkimage" disk "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
 echo "$out"

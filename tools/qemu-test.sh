@@ -52,12 +52,27 @@
 # long enough after init for it to optimize the driver. The kernel powers
 # off by itself after that (`test-exit-after`), and on panic.
 #
+# The machine has a disk too, a fresh copy of the one tools/build-image.sh
+# makes: the virtio-blk driver and the store start first in boot.graph,
+# and the kernel keeps what it compiles after them in the store. The test
+# types storage commands: it lists and reads the disk, saves a file twice
+# and reverts it, then runs hello.wasm from the disk, and spawns
+# spinner.wasm from it and stops it (the storage milestone). After QEMU
+# powers off, e2fsck checks the disk (and, with SQUIRE_TEST_MOUNT=1 and
+# sudo, Linux mounts it and checks the saved file's blob). Then the test
+# boots the same disk again with only boot.graph: the drivers and the
+# shell come from the disk rather than the compiler, and the file saved in
+# the first boot is there.
+#
 #   tools/qemu-test.sh [--debug]
 #
 # Environment:
-#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 60)
-#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600)
-#   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file)
+#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 120)
+#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600;
+#                        1200 with --debug)
+#   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file);
+#                        the second boot's goes next to it (.second)
+#   SQUIRE_TEST_MOUNT=1  also mount the disk with Linux (needs sudo)
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -65,13 +80,20 @@ profile=release
 if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
-# The typing takes about 35 seconds after init (the shell shares the CPU
-# with the spinners and the background compiler; on CI too).
-seconds="${SQUIRE_TEST_SECONDS:-60}"
-# Compiling sixteen components on the device takes about 30 seconds with
-# Winch (30 to Pulley, several minutes with the compiler on Pulley too), and
-# CI runners can be 2.5 times slower than that.
-timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
+# The typing takes about 50 seconds after init (the shell shares the CPU
+# with the spinners and the background compiler, and every disk request
+# waits its turn behind them), and CI runners can be 2.5 times slower:
+# one reached the storage commands only after 45 seconds. Compiling
+# nineteen components on the device takes about 30 seconds with Winch (30
+# to Pulley, several minutes with the compiler on Pulley too), and CI
+# runners can be 2.5 times slower than that; a debug kernel took 8 minutes
+# to finish init on CI.
+seconds="${SQUIRE_TEST_SECONDS:-120}"
+if [[ "$profile" == debug ]]; then
+    timeout_s="${SQUIRE_TEST_TIMEOUT:-1200}"
+else
+    timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
+fi
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-qemu.XXXXXX)}"
 
 fail() {
@@ -161,6 +183,9 @@ done
 image_files+=("system/tests/gc.wasm=$root/system/tests/gc.wat")
 image_files+=("system/tests/todo-client.wasm=$root/system/tests/todo-client.sq")
 boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "${image_files[@]}")
+# A fresh disk for every test.
+disk="$target_dir/squire/test-disk.img"
+cp "${boot_image%.img}-fresh-disk.img" "$disk"
 
 # Run a command, killing it after $1 seconds. Returns 124 on timeout, like
 # GNU timeout (which stock macOS lacks).
@@ -220,7 +245,7 @@ wait_for_match() {
 typist() {
     wait_for_line "wasm: init failed: 10 steps failed" || return 0
     printf 'help\r'
-    wait_for_line "  echo TEXT    print TEXT" || return 0
+    wait_for_line "  echo TEXT         print TEXT" || return 0
     printf 'ech\x7fho hello,  squire\r'
     wait_for_line "hello, squire" || return 0
     printf 'random 40\r'
@@ -268,48 +293,113 @@ typist() {
     wait_for_line "[serial] PL011 driver ready" 2 || return 0
     printf 'echo still here\r'
     wait_for_line "still here" || return 0
+    # Storage: the shell starts in the user's zone.
+    printf 'ls\r'
+    wait_for_match "^readme\\.txt +430 bytes  v1\$" || return 0
+    printf 'cat readme.txt\r'
+    wait_for_line "This is Squire's disk: an ext4 file system with Squire's store on it." || return 0
+    printf 'write note.txt first\r'
+    wait_for_line "saved note.txt version 1" || return 0
+    printf 'write note.txt second\r'
+    wait_for_line "saved note.txt version 2" || return 0
+    printf 'cat note.txt\r'
+    wait_for_line "second" || return 0
+    printf 'revert note.txt 1\r'
+    wait_for_line "note.txt version 3 is version 1 again" || return 0
+    printf 'versions note.txt\r'
+    wait_for_line "labels: private" || return 0
+    # Components from the disk, while the system runs.
+    printf 'cd apps\r'
+    printf 'run hello.wasm disk\r'
+    wait_for_line "hello finished" || return 0
+    printf 'spawn spinner.wasm\r'
+    wait_for_line "spinner runs in the background: stop spinner stops it" || return 0
+    printf 'ps\r'
+    wait_for_match "^spinner +spinner +running, started here\$" || return 0
+    wait_for_match "^\\[spinner\\] 1 s: [0-9]+ rounds\$" || return 0
+    printf 'stop spinner\r'
+    wait_for_line "wasm: stopped spinner" || return 0
     touch "$typing/done"
 }
 
-echo "booting $kernel in QEMU (log: $log)"
-qemu_stderr="$(mktemp -t squire-qemu-stderr.XXXXXX)"
-typing="$(mktemp -d -t squire-typing.XXXXXX)"
-mkfifo "$typing/keys"
-# Held open for reading and writing, so neither end waits for the other to
-# open it, and QEMU never reads an end of file.
-exec 3<>"$typing/keys"
-: >"$log"
-typist >&3 &
-typist_pid=$!
-status=0
-# The serial console is QEMU's stdin and stdout (-nographic): keys from the
-# typist, output to the log.
-SQUIRE_CMDLINE="test-exit-after=$seconds -- $graphs" SQUIRE_IMAGE="$boot_image" \
-    run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" \
-    -device virtio-rng-device -device virtio-rng-device \
-    -netdev "user,id=testnet" -device "virtio-net-device,netdev=testnet" \
-    <&3 >"$log" 2>"$qemu_stderr" || status=$?
-touch "$typing/qemu-done"
-wait "$typist_pid" || true
-exec 3>&-
-typed=no
-[[ -e "$typing/done" ]] && typed=yes
-rm -rf "$typing"
-tr -d '\r' <"$log" 2>/dev/null | sed 's/^/  | /'
-if [[ -s "$qemu_stderr" ]]; then
-    echo "QEMU output:"
-    sed 's/^/  ! /' "$qemu_stderr"
-fi
+# The second boot's typing: the file saved in the first boot is there.
+second_typist() {
+    wait_for_line "Squire shell. Type help for the commands." || return 0
+    printf 'cat note.txt\r'
+    wait_for_line "first" || return 0
+    touch "$typing/done"
+}
 
-if [[ $status -eq 124 ]]; then
-    fail "QEMU did not power off within ${timeout_s}s"
-elif [[ $status -ne 0 ]]; then
-    fail "QEMU exited with status $status"
-fi
-if grep -q "kernel panic" "$log"; then
-    fail "the kernel panicked"
-fi
-[[ "$typed" == yes ]] || fail "the typing did not get through before the kernel powered off"
+# Boot with the kernel command line $1, typing with the function $2 (into
+# $log), and fail unless QEMU powered off with the typing done. Any more
+# arguments go to QEMU.
+boot() {
+    local cmdline=$1 typist_fn=$2 status=0 typed=no typist_pid qemu_stderr
+    shift 2
+    echo "booting $kernel in QEMU (log: $log)"
+    qemu_stderr="$(mktemp -t squire-qemu-stderr.XXXXXX)"
+    typing="$(mktemp -d -t squire-typing.XXXXXX)"
+    mkfifo "$typing/keys"
+    # Held open for reading and writing, so neither end waits for the other
+    # to open it, and QEMU never reads an end of file.
+    exec 3<>"$typing/keys"
+    : >"$log"
+    "$typist_fn" >&3 &
+    typist_pid=$!
+    # The serial console is QEMU's stdin and stdout (-nographic): keys from
+    # the typist, output to the log.
+    SQUIRE_CMDLINE="$cmdline" SQUIRE_IMAGE="$boot_image" SQUIRE_DISK="$disk" \
+        run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" "$@" <&3 >"$log" 2>"$qemu_stderr" || status=$?
+    touch "$typing/qemu-done"
+    wait "$typist_pid" || true
+    exec 3>&-
+    [[ -e "$typing/done" ]] && typed=yes
+    rm -rf "$typing"
+    tr -d '\r' <"$log" 2>/dev/null | sed 's/^/  | /'
+    if [[ -s "$qemu_stderr" ]]; then
+        echo "QEMU output:"
+        sed 's/^/  ! /' "$qemu_stderr"
+    fi
+
+    if [[ $status -eq 124 ]]; then
+        fail "QEMU did not power off within ${timeout_s}s"
+    elif [[ $status -ne 0 ]]; then
+        fail "QEMU exited with status $status"
+    fi
+    if grep -q "kernel panic" "$log"; then
+        fail "the kernel panicked"
+    fi
+    [[ "$typed" == yes ]] || fail "the typing did not get through before the kernel powered off"
+}
+
+# The disk is whole after QEMU powers off: e2fsck finds nothing to fix.
+check_disk() {
+    local e2fsck copy
+    e2fsck=$(PATH="$PATH:/sbin:/usr/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/opt/e2fsprogs/sbin" command -v e2fsck) ||
+        fail "e2fsck is needed to check the disk (install e2fsprogs)"
+    # The power can go off in the middle of a change (the compile cache
+    # saves in the background), leaving it in the journal: on a copy,
+    # e2fsck recovers the journal first, as Linux would on mount, and then
+    # checks the disk as recovered.
+    copy="$log.disk"
+    cp --sparse=always "$disk" "$copy"
+    "$e2fsck" -y -E journal_only "$copy" >"$log.e2fsck" 2>&1 || {
+        (($? <= 1)) || {
+            sed 's/^/  ! /' "$log.e2fsck"
+            fail "e2fsck could not recover the disk's journal"
+        }
+    }
+    "$e2fsck" -fn "$copy" >"$log.e2fsck" 2>&1 || {
+        sed 's/^/  ! /' "$log.e2fsck"
+        fail "e2fsck found the disk damaged"
+    }
+    rm -f "$log.e2fsck" "$copy"
+}
+
+boot "test-exit-after=$seconds -- $graphs" typist \
+    -device virtio-rng-device -device virtio-rng-device \
+    -netdev "user,id=testnet" -device "virtio-net-device,netdev=testnet"
+check_disk
 
 # Lines (or the start of them) that must appear, in this order.
 expected=(
@@ -321,6 +411,13 @@ expected=(
     "wasm: compiled init ("
     "wasm: starting init"
     "[init] following system/boot.graph"
+    "wasm: compiled virtio-blk ("
+    "[init] started disk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
+    "wasm: compiled store ("
+    "[init] started store (restarts if it traps): console <- kernel, block-device <- disk"
+    "wasm: keeping compiled components on disk, through store"
+    "[disk] virtio-blk driver ready: 256 MiB"
+    "[store] opened the disk (256 MiB)"
     "wasm: compiled pl011 ("
     "[init] started serial (restarts if it traps): console <- kernel, device <- kernel uart"
     "wasm: compiled lang ("
@@ -337,7 +434,7 @@ expected=(
     "[init] started shell-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng, sockets <- net"
     "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: compiled shell ("
-    "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, todos <- todo"
+    "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, clock <- kernel, files <- store, zones <- store, launcher <- kernel, todos <- todo"
     "[init] spawned shell"
     "[init] following system/demos.graph"
     "wasm: compiled hello ("
@@ -368,12 +465,12 @@ expected=(
     "[init] spawned spinner-1"
     "[init] spawned spinner-2"
     "[init] started beat: console <- kernel, timer <- kernel"
-    # Two loops at once inside beat: ticks every 300 ms, tocks every 500 ms.
+    # Two loops at once inside beat: ticks every 300 ms, tocks every 500 ms
+    # (tock 2 and tick 3, 100 ms apart, can swap when the CPU is busy:
+    # checked below).
     "[beat] tick 1"
     "[beat] tock 1"
     "[beat] tick 2"
-    "[beat] tick 3"
-    "[beat] tock 2"
     "[beat] tick 4"
     "[beat] 4 ticks and 2 tocks, at the same time"
     "[init] beat finished"
@@ -460,10 +557,10 @@ expected=(
     "[todo-client] [ ] 2 eggs"
     "[init] todo-client finished"
     "wasm: init failed: 10 steps failed"
-    "wasm: compiled 19 components, found 1 in the compile cache"
+    "wasm: compiled 21 components, found 1 in the compile cache and 0 on disk"
     # help
     "commands:"
-    "  echo TEXT    print TEXT"
+    "  echo TEXT         print TEXT"
     # echo, typed with a typo and a backspace
     "hello, squire"
     # random: 40 bytes from the entropy driver, through its virtqueue
@@ -495,6 +592,23 @@ expected=(
     "[shell] lost the serial port, trying again: serial trapped: "
     "[serial] PL011 driver ready"
     "still here"
+    # storage
+    "This is Squire's disk: an ext4 file system with Squire's store on it."
+    "saved note.txt version 1"
+    "saved note.txt version 2"
+    "note.txt version 3 is version 1 again"
+    "labels: private"
+    "v1            5 bytes  a7937b64b8caa58f"
+    "v2            6 bytes  16367aacb67a4a01"
+    "v3            5 bytes  a7937b64b8caa58f"
+    # hello.wasm from the disk (the same bytes as the demo's, so the
+    # compile cache has it)
+    "wasm: hello ("
+    "[hello] hello, disk!"
+    "hello finished"
+    "started spinner in "
+    "spinner runs in the background: stop spinner stops it"
+    "wasm: stopped spinner"
 )
 expected+=("tick ${seconds}s (" "test run complete")
 line=0
@@ -512,6 +626,9 @@ for app in ping ping-fused; do
             fail "expected a timing for \"$row\" from $app"
     done
 done
+for beat in "tick 3" "tock 2"; do
+    has_line "[beat] $beat" || fail "expected beat's $beat"
+done
 # Without its console link, hello printed nothing: its greeting appears
 # once, from demos.graph. Init compiled it once for both graphs.
 [[ $(grep -cF "[hello] hello, Squire!" <<<"$serial") -eq 1 ]] ||
@@ -527,7 +644,7 @@ grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 co
 # background (the shell too, if there was time).
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 19 && baseline == 18)) || fail "expected 18 of 19 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 21 && baseline == 20)) || fail "expected 20 of 21 components compiled to baseline code, got $baseline of $compiled"
 grep -qE "^wasm: compiled gc \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
     fail "expected the GC component compiled with Cranelift"
 grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
@@ -605,4 +722,62 @@ wasm: serial trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
 
-echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it and stopped endless recursion; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"
+# The shell stopped the spinner it spawned (its line and the kernel's may
+# come in either order).
+has_line "stopping spinner: it stops at the next timer tick it runs in" || fail "expected the shell to stop spinner"
+[[ $(grep -c "^\[spinner\] " <<<"$serial") -ge 1 ]] || fail "expected the spinner from the disk to run"
+mounted=""
+if [[ "${SQUIRE_TEST_MOUNT:-0}" == 1 ]]; then
+    # Linux reads the disk too: note.txt's pointer file names its newest
+    # version's blob, whose SHA-256 is its name.
+    # On a copy, mounted read-write: if the power went off in the middle
+    # of a change, Linux replays the journal Squire wrote.
+    mnt=$(mktemp -d -t squire-mnt.XXXXXX)
+    copy="$log.mount.img"
+    cp --sparse=always "$disk" "$copy"
+    sudo mount -o loop "$copy" "$mnt"
+    newest=$(sudo tail -n 1 "$mnt/squire/zones/user/note.txt" | cut -d' ' -f1)
+    blob="$mnt/squire/blobs/${newest:0:2}/$newest"
+    [[ "$(sudo cat "$blob")" == first ]] || fail "expected note.txt's newest blob to say \"first\" under Linux"
+    [[ "$(sudo sha256sum "$blob" | cut -d' ' -f1)" == "$newest" ]] || fail "note.txt's blob is not named by its SHA-256 under Linux"
+    sudo umount "$mnt"
+    rmdir "$mnt"
+    rm -f "$copy"
+    mounted="; Linux mounted it and read the saved file's blob"
+fi
+
+# Second boot, the same disk: the components compiled after the store
+# started in the first boot come from the disk now (init, the block driver
+# and the store are compiled again: they start before the store).
+first_log=$log
+log="$log.second"
+boot "test-exit-after=5 -- system/boot.graph" second_typist
+check_disk
+expected=(
+    "wasm: compiled virtio-blk ("
+    "wasm: compiled store ("
+    "wasm: keeping compiled components on disk, through store"
+    "wasm: pl011 ("
+    "wasm: virtio-rng ("
+    "wasm: shell ("
+    "wasm: init finished"
+    "first"
+    "test run complete"
+)
+line=0
+for pattern in "${expected[@]}"; do
+    found=$(tr -d '\r' <"$log" | tail -n "+$((line + 1))" | grep -n -m1 -F -- "$pattern" | cut -d: -f1 || true)
+    [[ -n "$found" ]] || fail "expected \"$pattern\" in the second boot's output (in order)"
+    line=$((line + found))
+done
+second=$(tr -d '\r' <"$log")
+for name in pl011 virtio-rng shell; do
+    grep -qE "^wasm: $name \([0-9]+ bytes\) was on disk \((baseline \(Winch\)|optimized \(Cranelift\)) code, [0-9a-f]{12}\), loaded in [0-9]+ ms\$" <<<"$second" ||
+        fail "expected $name from the disk in the second boot"
+done
+failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$second" || true)
+[[ -z "$failures" ]] || fail "unexpected failures in the second boot:
+$failures"
+log=$first_log
+
+echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it and stopped endless recursion; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"
