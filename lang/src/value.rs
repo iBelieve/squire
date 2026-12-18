@@ -39,7 +39,8 @@ pub enum Value {
     /// A record: it does not change, so it can be shared.
     Record(Rc<Record>),
     /// A class's object: shared, and its `var` fields change, so
-    /// `let b = a` makes `b` the same object.
+    /// `let b = a` makes `b` the same object. A resource is one too, but
+    /// the checker lets it have only one owner at a time.
     Object(Rc<Object>),
     /// An enum's case, and the value it holds: `Some(1)`, `None`.
     Case(Rc<str>, Option<Rc<Held>>),
@@ -71,6 +72,9 @@ pub struct Object {
     pub name: Rc<str>,
     /// Its fields, in the order its class defines them.
     pub fields: RefCell<Fields>,
+    /// Whether it is a resource's: one owner, and a `drop` that runs when
+    /// the owner is done with it.
+    pub resource: bool,
 }
 
 impl Object {
@@ -166,6 +170,32 @@ pub struct Closure {
 }
 
 impl Value {
+    /// Whether it is a resource, or an enum's case holding one (`Some(log)`):
+    /// something to drop, and to move rather than copy.
+    pub fn holds_resource(&self) -> bool {
+        let mut value = self;
+        loop {
+            match value {
+                Value::Object(object) => return object.resource,
+                Value::Case(_, Some(held)) => value = &held.0,
+                _ => return false,
+            }
+        }
+    }
+
+    /// The resource this value is or holds, to tell whether two values
+    /// hold the same one.
+    pub fn resource_ptr(&self) -> Option<*const Object> {
+        let mut value = self;
+        loop {
+            match value {
+                Value::Object(object) if object.resource => return Some(Rc::as_ptr(object)),
+                Value::Case(_, Some(held)) => value = &held.0,
+                _ => return None,
+            }
+        }
+    }
+
     /// An integer of the type `width` holding `n`, if it fits.
     pub fn of_int(width: Width, n: i128) -> Option<Value> {
         if !width.fits(n) {
