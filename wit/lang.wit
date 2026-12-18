@@ -26,8 +26,22 @@ interface repl {
   open: func() -> result<session, string>;
 }
 
+/// The Squire compiler (`lang/src/compile`): a Squire program in, a
+/// component out. The shell's `squire build` command uses it.
+interface compiler {
+  /// Compile the program `source` to a WebAssembly component (with GC) in
+  /// the `squire:console/app` world: its `run` runs the program's
+  /// top-level statements, printing through the console, and returns a
+  /// run-time error (an index out of range, an overflow) as its error.
+  /// An error result is why `source` does not compile: a syntax or type
+  /// error, or something the compiler cannot compile yet.
+  build: func(source: string) -> result<list<u8>, string>;
+}
+
 /// The language component: it computes and imports nothing, so a program
-/// typed at the REPL can reach nothing outside it yet.
+/// typed at the REPL can reach nothing outside it yet. A program it
+/// compiles gets what whoever starts it links it to.
 world lang {
   export repl;
+  export compiler;
 }

@@ -7,6 +7,7 @@ members = [
     "crates/runtime",
     "crates/sched",
     "crates/virtio",
+    "crates/store",
     "components/compiler",
     "apps/hello",
     "apps/ping",
@@ -15,6 +16,7 @@ members = [
     "components/pong",
     "drivers/pl011",
     "drivers/virtio-rng",
+    "drivers/virtio-blk",
     "drivers/virtio-net",
     "components/netstack",
     "components/egress",
@@ -22,6 +24,7 @@ members = [
     "apps/fetch",
     "system/init",
     "system/shell",
+    "system/store",
     "lang",
     "system/tests/rogue-driver",
     "tools/mkimage",
@@ -41,11 +44,16 @@ publish = false
 wasmtime = { version = "=51.0.1", default-features = false }
 wit-bindgen = { version = "0.64.1", default-features = false }
 wit-component = "0.264.0"
+wit-parser = "0.264.0"
+wasm-encoder = { version = "0.264.0", default-features = false, features = ["std"] }
+wasmparser = "0.264.0"
+wat = "1.264.0"
 squire-engine = { path = "crates/engine" }
 squire-link = { path = "crates/link" }
 squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
 squire-virtio = { path = "crates/virtio" }
+squire-store = { path = "crates/store" }
 squire-http = { path = "crates/http" }
 
 # Wasmtime from Squire's fork: a release plus Squire's patches, such as
@@ -75,3 +83,12 @@ debug = true
 inherits = "release"
 debug = false
 strip = true
+
+# The store's tests replay hundreds of crashes, hashing every file each
+# time: quick enough only optimized.
+[profile.dev.package.squire-store]
+opt-level = 2
+[profile.dev.package.ext4plus]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
