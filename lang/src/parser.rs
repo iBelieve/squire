@@ -7,7 +7,7 @@
 //!            "(" params ")" ["->" type] block       (with TYPE: a method if self is
 //!                                                     first, else a static function)
 //!          | "record" NAME "{" {NAME ":" type ","} "}"
-//!          | "class" NAME "{" {["let" | "var"] NAME ":" type ","} "}"
+//!          | ("class" | "resource") NAME "{" {["let" | "var"] NAME ":" type ","} "}"
 //!          | "enum" NAME "{" {NAME ["(" type ")"] ","} "}"
 //!          | "trait" NAME "{" {method [block] ","} "}"
 //!          | "impl" [tparams] NAME "for" TYPE ["<" NAME {"," NAME} ">"] "{" {method block ","} "}"
@@ -207,7 +207,7 @@ impl Parser<'_> {
                 self.skip_newlines();
                 Ok(StmtKind::Let(name, ty, self.expr()?, mutable))
             }
-            Tok::Record | Tok::Class | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
+            Tok::Record | Tok::Class | Tok::Resource | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
             Tok::Trait => Ok(StmtKind::Trait(self.trait_def()?)),
             Tok::Impl => Ok(StmtKind::Impl(self.impl_def()?)),
             Tok::Fn if matches!(self.tokens[self.at + 1].tok, Tok::Ident(_)) => {
@@ -271,7 +271,8 @@ impl Parser<'_> {
         let start = self.tokens[self.at].pos;
         let line = self.line();
         let keyword = self.next();
-        let class = keyword == Tok::Class;
+        let resource = keyword == Tok::Resource;
+        let class = keyword == Tok::Class || resource;
         let record = keyword == Tok::Record || class;
         let name = self.name()?;
         self.expect(&Tok::LBrace)?;
@@ -314,7 +315,9 @@ impl Parser<'_> {
         let end = self.tokens[self.at - 1].pos + 1;
         Ok(Rc::new(TypeDef {
             name,
-            body: if class {
+            body: if resource {
+                TypeBody::Resource(fields)
+            } else if class {
                 TypeBody::Class(fields)
             } else if record {
                 TypeBody::Record(fields.into_iter().map(|(f, ty, _)| (f, ty)).collect())
@@ -412,7 +415,7 @@ impl Parser<'_> {
             name = Some(format!("{ty}.{method}").into());
             self.type_params(&mut generics, &mut bounds)?;
         }
-        let params = self.params(receiver.is_some(), false)?;
+        let params = self.params(receiver.is_some(), false, name.is_some())?;
         let ret = self.ret()?;
         let body = self.block()?;
         // The closing brace is one byte.
@@ -431,11 +434,21 @@ impl Parser<'_> {
     }
 
     /// `(params)`. `self` may come first if `method`; it must if
-    /// `need_self` (a trait's or impl's methods).
-    fn params(&mut self, method: bool, need_self: bool) -> Parsed<Vec<Param>> {
+    /// `need_self` (a trait's or impl's methods). Only `named` functions
+    /// outside traits take `own` parameters.
+    fn params(&mut self, method: bool, need_self: bool, named: bool) -> Parsed<Vec<Param>> {
         self.expect(&Tok::LParen)?;
         let mut params: Vec<Param> = Vec::new();
         while *self.peek() != Tok::RParen {
+            let own = self.eat(&Tok::Own);
+            if own && need_self {
+                return Err(
+                    self.error("a trait's methods lend their parameters: own is not for them yet".into())
+                );
+            }
+            if own && !named {
+                return Err(self.error("only named functions take own parameters".into()));
+            }
             let name = self.name()?;
             if params.iter().any(|p| p.name == name) {
                 return Err(self.error(format!("two parameters named {name}")));
@@ -450,7 +463,7 @@ impl Parser<'_> {
             } else {
                 None
             };
-            params.push(Param { name, ty });
+            params.push(Param { name, ty, own });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -633,7 +646,7 @@ impl Parser<'_> {
         let mut generics = generics.to_vec();
         let mut bounds = bounds.to_vec();
         self.type_params(&mut generics, &mut bounds)?;
-        let params = self.params(true, true)?;
+        let params = self.params(true, true, false)?;
         // A trait's method can't leave its result to inference: no result
         // is Nil.
         let ret = self.ret()?.or(Some(TypeExpr::Named("Nil".into(), Vec::new())));

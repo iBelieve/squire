@@ -41,6 +41,18 @@ pub const BUILTINS: &[Builtin] = &[
         },
     },
     Builtin {
+        name: "drop",
+        walks: false,
+        doc: "drop(x)             end the resource x now (its drop method runs)",
+        check: |_, args| {
+            arity(args, 1)?;
+            Ok(Ty::Nil)
+        },
+        // The interpreter drops it before it gets here; anything else has
+        // nothing to end.
+        run: |_, _| Ok(Value::Nil),
+    },
+    Builtin {
         name: "str",
         walks: true,
         doc: "str(x) -> Str       x as text",

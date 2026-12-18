@@ -321,6 +321,14 @@ typist() {
     wait_for_line "C.up : fn(C)" || return 0
     printf 'let c = C { n: 1 }; c.up(); c.n\r'
     wait_for_line "2 : Int" || return 0
+    # A resource: its drop method runs when its owner's block ends.
+    printf 'resource R { n: Int }\r'
+    wait_for_line "resource R" || return 0
+    printf 'fn R.drop(self) { print("bye {self.n}") }\r'
+    wait_for_line "R.drop : fn(R)" || return 0
+    printf '{ let r = R { n: 7 }; r.n + 1 }\r'
+    wait_for_line "bye 7" || return 0
+    wait_for_line "8 : Int" || return 0
     printf ':quit\r'
     printf 'echo back in the shell\r'
     wait_for_line "back in the shell" || return 0

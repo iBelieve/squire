@@ -1938,3 +1938,450 @@ fn static_functions() {
         ["Point : Int"]
     );
 }
+
+const FILE: &str = "resource File { name: Str }";
+const CLOSE: &str = "fn File.drop(self) { print(\"closing {self.name}\") }";
+
+/// Evaluate `inputs` after defining File and its drop method.
+fn with_file(inputs: &[&str]) -> Vec<String> {
+    let mut all = vec![FILE, CLOSE];
+    all.extend(inputs);
+    eval(&all)
+}
+
+#[test]
+fn resources_drop_when_their_owner_is_done() {
+    assert_eq!(one(FILE), "resource File");
+    assert_eq!(eval(&[FILE, CLOSE]), ["File.drop : fn(File)"]);
+    // The last defined first.
+    assert_eq!(
+        with_file(&["{ let a = File { name: \"a\" }; let b = File { name: \"b\" }; print(\"end\") }"]),
+        ["end", "closing b", "closing a"]
+    );
+    // A value nothing keeps ends once it is shown, or once it is used.
+    assert_eq!(
+        with_file(&["File { name: \"t\" }"]),
+        ["File { name: \"t\" } : File", "closing t"]
+    );
+    let make = "fn make(n: Str) -> File { File { name: n } }";
+    assert_eq!(
+        with_file(&[make, "make(\"m\").name"]),
+        ["closing m", "\"m\" : Str"]
+    );
+    assert_eq!(
+        with_file(&[make, "print(make(\"p\"))"]),
+        ["File { name: \"p\" }", "closing p"]
+    );
+    assert_eq!(
+        with_file(&[make, "\"{make(\"i\").name}!\""]),
+        ["closing i", "\"i!\" : Str"]
+    );
+    // drop(x) ends it early; a variable assigned again drops the old one.
+    assert_eq!(
+        with_file(&["{ let f = File { name: \"x\" }; drop(f); print(\"after\") }"]),
+        ["closing x", "after"]
+    );
+    assert_eq!(
+        with_file(&["{ var f = File { name: \"1\" }; f = File { name: \"2\" }; print(\"mid\") }"]),
+        ["closing 1", "mid", "closing 2"]
+    );
+    // A resource's own drop runs first, then its fields', the last first.
+    assert_eq!(
+        with_file(&[
+            "resource Pair { a: File, var b: File }",
+            "fn Pair.drop(self) { print(\"pair\") }",
+            "{ let p = Pair { a: File { name: \"a\" }, b: File { name: \"b\" } }; p.b = File { name: \"c\" }; 1 }"
+        ]),
+        // The replaced b drops when the statement ends: it may still be lent.
+        ["pair", "closing c", "closing a", "closing b", "1 : Int"]
+    );
+    // Enums carry them, and return early drops what the function owns.
+    assert_eq!(
+        with_file(&["{ let o = Some(File { name: \"o\" }); match o { Some(_) => 1, None => 2 } }"]),
+        ["closing o", "1 : Int"]
+    );
+    assert_eq!(
+        with_file(&[
+            "fn early(own f: File) -> Int { for i in 0..3 { if i == 1 { return i } }; 0 }",
+            "early(File { name: \"r\" })"
+        ]),
+        ["closing r", "1 : Int"]
+    );
+    // Globals drop when defined again, once the input succeeds, or on :reset.
+    let global = "let f = File { name: \"g\" }";
+    assert_eq!(
+        with_file(&[global, "let f = File { name: \"h\" }"]),
+        ["f : File", "closing g"]
+    );
+    assert_eq!(
+        with_file(&[global, "var n = 1; let f = File { name: \"h\" }; 1 / 0", "f.name"]),
+        ["\"g\" : Str"]
+    );
+    assert_eq!(
+        with_file(&[global, ":reset"]),
+        ["closing g", "forgot your definitions"]
+    );
+    assert!(eval(&[FILE, ":defs"]).contains(&"resource File".to_string()));
+}
+
+#[test]
+fn own_parameters_take_resources_and_plain_ones_lend() {
+    let take = "fn take(own f: File) { print(\"took {f.name}\") }";
+    assert_eq!(
+        with_file(&[
+            take,
+            "{ let f = File { name: \"x\" }; take(f); print(\"after\") }"
+        ]),
+        ["took x", "closing x", "after"]
+    );
+    let look = "fn look(f: File) -> Str { f.name }";
+    assert_eq!(
+        with_file(&[look, "{ let f = File { name: \"x\" }; look(f) + look(f) }"]),
+        ["closing x", "\"xx\" : Str"]
+    );
+    // own self takes the receiver; Counter(...) style constructors work.
+    assert_eq!(
+        with_file(&[
+            "fn File.close(own self) { print(\"close\") }",
+            "{ let f = File { name: \"x\" }; f.close(); print(\"after\") }"
+        ]),
+        ["close", "closing x", "after"]
+    );
+    assert_eq!(
+        with_file(&[
+            "fn File.new(n: Str) -> File { File { name: n } }",
+            "{ let a = File(\"a\"); let b = File.new(\"b\"); 1 }"
+        ]),
+        ["closing b", "closing a", "1 : Int"]
+    );
+    // Matching a lent value only looks.
+    assert_eq!(
+        with_file(&[
+            "fn peek(o: Option<File>) -> Str { match o { Some(f) => f.name, None => \"\" } }",
+            "{ let o = Some(File { name: \"p\" }); peek(o) + peek(o) }"
+        ]),
+        ["closing p", "\"pp\" : Str"]
+    );
+    let lent =
+        "type error: f is lent to this function, which cannot keep it or give it away: take it with own f";
+    assert_eq!(eval(&[FILE, "fn keep(f: File) -> File { f }"]), [lent]);
+    assert_eq!(eval(&[FILE, "fn keep(f: File) { let g = f }"]), [lent]);
+    assert_eq!(eval(&[FILE, "fn keep(f: File) { drop(f) }"]), [lent]);
+    assert_eq!(
+        eval(&[FILE, "fn h(own a: File) { }", "let k = h"]),
+        ["type error: h takes own parameters, so it is only called, never passed as a value"]
+    );
+    assert_eq!(
+        eval(&[FILE, "fn h() { fn inner(own a: File) { } }"]),
+        ["type error: only top-level functions take own parameters"]
+    );
+    assert_eq!(
+        eval(&["let k = fn(own a: Int) { }"]),
+        ["syntax error: only named functions take own parameters"]
+    );
+    assert_eq!(
+        eval(&[FILE, "fn File.drop(own self) { }"]),
+        [
+            "type error: File.drop runs by itself when a File is done with, so it is fn File.drop(self), taking nothing else and giving back nothing"
+        ]
+    );
+    assert_eq!(
+        eval(&[FILE, "{ let f = File { name: \"x\" }; f.drop() }"]),
+        ["type error: drop runs by itself when the owner is done with it: drop(x) ends it early"]
+    );
+    // Traits work on resources, lending them.
+    assert_eq!(
+        with_file(&[
+            "trait Named { fn label(self) -> Str }",
+            "impl Named for File { fn label(self) -> Str { \"file {self.name}\" } }",
+            "{ let f = File { name: \"t\" }; f.label() }"
+        ]),
+        ["closing t", "\"file t\" : Str"]
+    );
+    assert_eq!(
+        eval(&["trait Close { fn close(own self) }"]),
+        ["syntax error: a trait's methods lend their parameters: own is not for them yet"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "trait Done { fn drop(self) }",
+            "impl Done for File { fn drop(self) { } }"
+        ]),
+        ["type error: a resource's drop is its own: fn File.drop(self), not one from a trait"]
+    );
+    let global = "type error: f is a global, which the session keeps: lend it to functions, or define it again to drop it";
+    assert_eq!(with_file(&["let f = File { name: \"x\" }", "drop(f)"]), [global]);
+}
+
+#[test]
+fn a_moved_resource_cannot_be_used() {
+    let moved = ["type error: f was moved on line 1, so it cannot be used after that"];
+    assert_eq!(
+        eval(&[FILE, "{ let f = File { name: \"x\" }; let g = f; f.name }"]),
+        moved
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn take(own f: File) { }",
+            "{ let f = File { name: \"x\" }; take(f); f.name }"
+        ]),
+        moved
+    );
+    // After an if, moved in any branch that goes on counts as moved.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "{ let f = File { name: \"x\" }; if true { drop(f) } else { }; f.name }"
+        ]),
+        moved
+    );
+    assert_eq!(
+        with_file(&[
+            "fn g(b: Bool) { let f = File { name: \"x\" }; if b { drop(f) } else { return }; print(\"end\") }",
+            "g(false)"
+        ]),
+        ["closing x"]
+    );
+    // Assigning a moved variable fills it again, also inside a loop.
+    assert_eq!(
+        with_file(&[
+            "{ var f = File { name: \"1\" }; for i in 0..2 { drop(f); f = File { name: \"{i}\" } }; print(\"end\") }"
+        ]),
+        ["closing 1", "closing 0", "end", "closing 1"]
+    );
+    let again = "type error: f is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after";
+    assert_eq!(
+        eval(&[
+            FILE,
+            "{ let f = File { name: \"x\" }; for i in 0..3 { drop(f) } }"
+        ]),
+        [again]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "{ let f = File { name: \"x\" }; while true { drop(f); break } }"
+        ]),
+        [again]
+    );
+    // One resource cannot be given away and lent in the same call.
+    let twice =
+        "type error: f is given away to h and passed to it again: a resource is in one place at a time";
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn h(a: File, own b: File) { }",
+            "{ let f = File { name: \"x\" }; h(f, f) }"
+        ]),
+        [twice]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "{ let f = File { name: \"x\" }; let g = fn() { f.name }; 1 }"
+        ]),
+        ["type error: a function cannot capture the resource f: pass it in as a parameter"]
+    );
+}
+
+#[test]
+fn resources_stay_in_one_place() {
+    assert_eq!(
+        eval(&[FILE, "record Box { f: File }"]),
+        ["type error: a record cannot hold a resource (f: File): make Box a resource too"]
+    );
+    assert_eq!(
+        eval(&[FILE, "class Box { f: Option<File> }"]),
+        ["type error: a class cannot hold a resource (f: Option<File>): make Box a resource too"]
+    );
+    let list = "type error: a list cannot hold resources (File) yet: a list is shared, so it has no one moment to drop them";
+    assert_eq!(eval(&[FILE, "fn f(xs: List<File>) { }"]), [list]);
+    assert_eq!(eval(&[FILE, "{ let f = File { name: \"x\" }; [f] }"]), [list]);
+    assert_eq!(
+        eval(&[FILE, "fn id<T>(x: T) -> T { x }", "id(File { name: \"x\" })"]),
+        ["type error: generic functions cannot take a resource (File) yet"]
+    );
+    assert_eq!(
+        eval(&[FILE, "{ let f = File { name: \"x\" }; len(f) }"]),
+        ["type error: len cannot take a resource (File)"]
+    );
+    assert_eq!(
+        eval(&[FILE, "{ let f = File { name: \"x\" }; f == f }"]),
+        ["type error: resources cannot be compared (File)"]
+    );
+    assert_eq!(
+        eval(&[FILE, "{ let f = File { name: \"x\" }; let g = File { ..f } }"]),
+        [
+            "type error: ..x copies the rest of x's fields, and a resource is not copied: give File every field"
+        ]
+    );
+    assert_eq!(
+        eval(&[FILE, "resource R { f: File }", "fn R.f2(self) -> File { self.f }"]),
+        ["type error: a resource cannot be moved out of its field (.f): lend it, like x.f.f()"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "resource R { f: File }",
+            "fn r() -> R { R { f: File { name: \"x\" } } }",
+            "r().f.name"
+        ]),
+        ["type error: the resource in .f would end with the one holding it: put that in a variable first"]
+    );
+}
+
+#[test]
+fn ownership_holes_stay_closed() {
+    let moved = "type error: f was moved on line 1, so it cannot be used after that";
+    // An own argument moves before the next argument is checked.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn h(own a: File, n: Str) { }",
+            "{ let f = File { name: \"x\" }; h(f, f.name) }"
+        ]),
+        [moved]
+    );
+    assert_eq!(
+        with_file(&[
+            "fn h(n: Str, own a: File) { }",
+            "{ let f = File { name: \"x\" }; h(f.name, f); 1 }"
+        ]),
+        ["closing x", "1 : Int"]
+    );
+    // f = step(f) fills f again.
+    assert_eq!(
+        with_file(&[
+            "fn step(own f: File) -> File { File { name: f.name + \"!\" } }",
+            "{ var f = File { name: \"a\" }; f = step(f); f.name }"
+        ]),
+        ["closing a", "closing a!", "\"a!\" : Str"]
+    );
+    // A while condition runs each time round.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn done(own f: File) -> Bool { false }",
+            "{ let f = File { name: \"x\" }; while !done(f) { } }"
+        ]),
+        [
+            "type error: f is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
+        ]
+    );
+    // A lent value of a type found out later still cannot escape.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "{ let f = File { name: \"x\" }; let k = fn(x) { x }; let g = k(f); 1 }"
+        ]),
+        ["type error: x is lent to this function, which cannot keep it or give it away: take it with own x"]
+    );
+    let generic = ["type error: generic functions cannot take a resource (File) yet"];
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn id<T>(x: T) -> T { x }",
+            "{ let g = id; let f = File { name: \"x\" }; let h = g(f); 1 }"
+        ]),
+        generic
+    );
+    assert_eq!(
+        eval(&[FILE, "fn id<T>(x: T) -> T { x }", "id({ File { name: \"x\" } })"]),
+        generic
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "trait Me { fn me(self) -> Self { self } }",
+            "impl Me for File { }"
+        ]),
+        ["type error: File is a resource, so impl Me for File gives it every method itself: add me"]
+    );
+    // A field replaced while it is lent drops after the call.
+    assert_eq!(
+        with_file(&[
+            "resource Pair { var b: File }",
+            "fn Pair.reset(self, x: File) { self.b = File { name: \"c\" }; print(x.name) }",
+            "{ let p = Pair { b: File { name: \"b\" } }; p.reset(p.b); 1 }"
+        ]),
+        ["b", "closing b", "closing c", "1 : Int"]
+    );
+    // ? in a later argument drops what the call already took.
+    assert_eq!(
+        with_file(&[
+            "fn h(own f: File, n: Int) { }",
+            "fn g(own f: File) -> Option<Int> { h(f, None?); Some(1) }",
+            "g(File { name: \"q\" })"
+        ]),
+        ["closing q", "None : Option<Int>"]
+    );
+    // A failed input's new globals drop; a failing drop stops nothing else.
+    assert_eq!(
+        with_file(&[
+            "let f = File { name: \"g\" }",
+            "let f = File { name: \"h\" }; 1 / 0",
+            "f.name"
+        ]),
+        ["\"g\" : Str"]
+    );
+    assert_eq!(
+        with_file(&["let f = File { name: \"h\" }; 1 / 0"]),
+        ["f : File", "error: division by zero", "closing h"]
+    );
+    let bad = "resource Bad { n: Int }";
+    let bad_drop = "fn Bad.drop(self) { print(1 / self.n) }";
+    assert_eq!(
+        with_file(&[
+            bad,
+            bad_drop,
+            "{ let a = File { name: \"a\" }; let b = Bad { n: 0 }; 1 }"
+        ]),
+        ["closing a", "error: division by zero (in Bad.drop line 1)"]
+    );
+    assert_eq!(
+        with_file(&[
+            bad,
+            bad_drop,
+            "let a = File { name: \"a\" }",
+            "let b = Bad { n: 0 }",
+            "let a = File { name: \"x\" }; let b = Bad { n: 1 }",
+            "a.name"
+        ]),
+        ["\"x\" : Str"]
+    );
+    // A global function in place of a resource drops it.
+    assert_eq!(
+        with_file(&["let f = File { name: \"g\" }", "fn f() { }"]),
+        ["f : fn()", "closing g"]
+    );
+    // A type that becomes a resource takes the types holding it along.
+    assert_eq!(
+        eval(&[
+            "class File { name: Str }",
+            "record Box { f: File }",
+            "resource File { name: Str }"
+        ]),
+        [
+            "type error: Box holds f: File, which would be a resource: make Box a resource too, in the same input"
+        ]
+    );
+    // Taking a parameter with own changes the function for its callers.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn take(f: File) { }",
+            "fn user(f: File) { take(f) }",
+            "fn take(own f: File) { }"
+        ]),
+        [
+            "type error: take would take its own parameters differently, but user uses it: redefine it too, in the same input"
+        ]
+    );
+    // A type error leaves nothing behind for the next input.
+    assert_eq!(
+        eval(&["fn id<T>(x: T) -> T { x }", "id(1) + \"a\"", "1"]),
+        ["1 : Int"]
+    );
+}
