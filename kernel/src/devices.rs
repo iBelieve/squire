@@ -188,6 +188,10 @@ impl Mmio for VirtioMmio {
         // SAFETY: as in `read32`.
         unsafe { read_volatile(self.at(offset, 1) as *const u8) }
     }
+
+    fn window(&self) -> usize {
+        self.size
+    }
 }
 
 /// DMA memory from the frame allocator: frames outside the heap, which
@@ -224,6 +228,13 @@ pub fn init(machine: &Machine) {
     let mut devices: Vec<&'static Device> = alloc::vec![&UART];
     let mut irqs = Vec::new();
     for slot in machine.virtio_slots() {
+        if slot.size < transport::MIN_WINDOW {
+            println!(
+                "virtio: {:#x}: a register window of {:#x} bytes is too small",
+                slot.base, slot.size
+            );
+            continue;
+        }
         let io: &'static VirtioMmio = Box::leak(Box::new(VirtioMmio {
             base: slot.base,
             size: slot.size,

@@ -20,7 +20,18 @@ pub trait Mmio: Sync {
 
     /// The byte at `offset` (of the configuration space).
     fn read8(&self, offset: usize) -> u8;
+
+    /// How many bytes the window has: at least [`MIN_WINDOW`], and the
+    /// configuration space ends there or at `CONFIG + CONFIG_SIZE`,
+    /// whichever comes first.
+    fn window(&self) -> usize {
+        CONFIG + CONFIG_SIZE
+    }
 }
+
+/// The smallest window the kernel drives: every register up to the
+/// configuration space.
+pub const MIN_WINDOW: usize = CONFIG;
 
 // Registers.
 pub const MAGIC_VALUE: usize = 0x000;
@@ -156,7 +167,8 @@ pub(crate) fn write64(io: &dyn Mmio, low: usize, value: u64) {
 pub fn read_config(io: &dyn Mmio, offset: u32, width: u8) -> Option<u32> {
     let offset = offset as usize;
     let width = usize::from(width);
-    if !matches!(width, 1 | 2 | 4) || !offset.is_multiple_of(width) || offset + width > CONFIG_SIZE {
+    let size = CONFIG_SIZE.min(io.window().saturating_sub(CONFIG));
+    if !matches!(width, 1 | 2 | 4) || !offset.is_multiple_of(width) || offset + width > size {
         return None;
     }
     let at = CONFIG + offset;

@@ -37,8 +37,8 @@ const MAX_READ: u32 = 4096;
 /// The device, once the driver has started it.
 struct Rng {
     queue: Queue,
-    /// The buffer the device fills, between requests. While the device
-    /// has it, it is the queue's.
+    /// The buffer the device fills, between requests: allocated on first
+    /// use, and the queue's while the device has it.
     buffer: Option<Buffer>,
 }
 
@@ -54,17 +54,21 @@ impl Rng {
             return Err(format!("not an entropy device: virtio type {device_type}"));
         }
         let mut queues = device::start(0, &[QUEUE_SIZE])?;
-        let queue = queues.pop().ok_or("the kernel set up no queue")?;
-        let buffer = dma::allocate(MAX_READ)?;
+        // A device starts once per driver: anything that fails from here
+        // on traps, so the kernel resets the device and restarts the
+        // driver, rather than leave it started with no queue.
+        let queue = queues.pop().expect("the kernel set up the queue asked for");
         print(&format!("virtio-rng driver ready (a queue of {})", queue.size()));
-        Ok(Rng {
-            queue,
-            buffer: Some(buffer),
-        })
+        Ok(Rng { queue, buffer: None })
     }
 
     /// `len` bytes from the device, in as many requests as it takes.
-    fn read(&mut self, len: u32) -> Vec<u8> {
+    fn read(&mut self, len: u32) -> Result<Vec<u8>, String> {
+        // Kept from request to request; if there is no memory for it now,
+        // the next call tries again.
+        if self.buffer.is_none() {
+            self.buffer = Some(dma::allocate(MAX_READ)?);
+        }
         let mut bytes = Vec::with_capacity(len as usize);
         while bytes.len() < len as usize {
             let want = len - bytes.len() as u32;
@@ -82,7 +86,7 @@ impl Rng {
             bytes.extend(buffer.read(0, used.written));
             self.buffer = Some(buffer);
         }
-        bytes
+        Ok(bytes)
     }
 }
 
@@ -100,7 +104,7 @@ impl Guest for Driver {
             if rng.is_none() {
                 *rng = Some(Rng::open()?);
             }
-            Ok(rng.as_mut().expect("opened above").read(len))
+            rng.as_mut().expect("opened above").read(len)
         })
     }
 }

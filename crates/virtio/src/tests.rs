@@ -562,6 +562,39 @@ fn config_reads_are_checked() {
     assert_eq!(read(0x100, 1), None, "past the window");
 }
 
+/// A device whose register window ends early: half a configuration space.
+struct SmallWindow(&'static FakeRng);
+
+impl Mmio for SmallWindow {
+    fn read32(&self, offset: usize) -> u32 {
+        assert!(offset + 4 <= self.window(), "read past the window");
+        self.0.read32(offset)
+    }
+    fn write32(&self, offset: usize, value: u32) {
+        self.0.write32(offset, value)
+    }
+    fn read16(&self, offset: usize) -> u16 {
+        assert!(offset + 2 <= self.window(), "read past the window");
+        self.0.read16(offset)
+    }
+    fn read8(&self, offset: usize) -> u8 {
+        assert!(offset < self.window(), "read past the window");
+        self.0.read8(offset)
+    }
+    fn window(&self) -> usize {
+        0x180
+    }
+}
+
+#[test]
+fn config_reads_stay_in_a_small_window() {
+    let (_, device, _) = rig!(transport::VERSION_1);
+    let small = SmallWindow(device);
+    assert_eq!(transport::read_config(&small, 0x7c, 4), Some(0x1234_5678));
+    assert_eq!(transport::read_config(&small, 0x80, 4), None);
+    assert_eq!(transport::read_config(&small, 0xfc, 4), None);
+}
+
 #[test]
 fn only_devices_without_addresses_in_requests_go_to_drivers() {
     assert!(crate::driver_may_have(device_type::ENTROPY));
