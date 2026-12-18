@@ -85,6 +85,8 @@ pub struct Loaded {
     /// Its WebAssembly, for composing.
     wasm: Arc<[u8]>,
     compiled: Compiled,
+    /// Whether it was composed: its parts call each other over fused links.
+    composed: bool,
 }
 
 /// A running instance that init holds a handle to.
@@ -197,7 +199,12 @@ impl kernel::HostComponent for Init {
             Ok(compiled) => compiled,
             Err(e) => return Ok(Err(e)),
         };
-        self.components.insert(Loaded { name, wasm, compiled })
+        self.components.insert(Loaded {
+            name,
+            wasm,
+            compiled,
+            composed: false,
+        })
     }
 
     async fn compose(
@@ -230,7 +237,12 @@ impl kernel::HostComponent for Init {
             Ok(compiled) => compiled,
             Err(e) => return Ok(Err(e)),
         };
-        self.components.insert(Loaded { name, wasm, compiled })
+        self.components.insert(Loaded {
+            name,
+            wasm,
+            compiled,
+            composed: true,
+        })
     }
 
     async fn imports(&mut self, component: Resource<Loaded>) -> Result<Vec<String>> {
@@ -257,8 +269,12 @@ impl kernel::HostInstance for Init {
         on_trap: OnTrap,
     ) -> Result<Result<Resource<Running>, String>> {
         let loaded = self.components.get(&component)?;
-        let (component_name, wasm, compiled) =
-            (loaded.name.clone(), loaded.wasm.clone(), loaded.compiled.clone());
+        let (component_name, wasm, compiled, composed) = (
+            loaded.name.clone(),
+            loaded.wasm.clone(),
+            loaded.compiled.clone(),
+            loaded.composed,
+        );
         // Let instances that are gone go first, with their memory.
         let deadline = self.scheduler.now_ns().saturating_add(CLEANUP_WAIT_NS);
         while self.cleanups.pending() > 0 && self.scheduler.now_ns() < deadline {
@@ -316,7 +332,7 @@ impl kernel::HostInstance for Init {
         match start(recipe, on_trap).await {
             Ok(callee) => {
                 // In use: worth optimizing, if it is not yet.
-                self.compiler.started(&component_name, &wasm, &compiled);
+                self.compiler.started(&component_name, &wasm, &compiled, composed);
                 self.live.push((name.clone(), Arc::downgrade(&callee)));
                 self.instances.insert(Running {
                     callee,

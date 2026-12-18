@@ -288,19 +288,26 @@ impl Compiler {
     /// An instance of `compiled` (called `name`, compiled from `wasm`) is
     /// starting: it is worth optimizing, if it is baseline code. Queue it
     /// for the background compiler, which starts working once the
-    /// foreground compiler is idle.
-    pub(crate) fn started(&self, name: &str, wasm: &Arc<[u8]>, compiled: &Compiled) {
+    /// foreground compiler is idle. A `composed` component goes first:
+    /// Winch's code is slowest at what composing is for, calls over fused
+    /// links (it has no inline fast path for the adapter's task bookkeeping,
+    /// as Cranelift has, so each call goes through the host).
+    pub(crate) fn started(&self, name: &str, wasm: &Arc<[u8]>, compiled: &Compiled, composed: bool) {
         if self.code != Code::Tiered || !compiled.queue() {
             return;
         }
         let key = self.shared.cache.lock().key(wasm);
         let mut background = self.shared.background.lock();
-        background.queue.push_back(Job {
+        let job = Job {
             name: name.to_string(),
             wasm: wasm.clone(),
             key,
             compiled: compiled.clone(),
-        });
+        };
+        match composed {
+            true => background.queue.push_front(job),
+            false => background.queue.push_back(job),
+        }
         if !background.working {
             background.working = true;
             let shared = self.shared.clone();
