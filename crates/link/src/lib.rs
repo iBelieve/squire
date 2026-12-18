@@ -230,6 +230,17 @@ impl<U: Send + 'static> Callee<U> {
         })
     }
 
+    /// Whether it exports the function `name` in the interface
+    /// `interface` (a full name).
+    pub fn exports(&self, interface: &str, name: &str) -> bool {
+        self.exports.iter().any(|(i, items)| {
+            i == interface
+                && items
+                    .iter()
+                    .any(|(n, export)| n == name && matches!(export, Export::Func(..)))
+        })
+    }
+
     /// The callee, to call it directly, once its current call (and any
     /// others waiting before this one) is done.
     pub async fn lock(&self) -> MutexGuard<'_, Live<U>> {

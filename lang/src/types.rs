@@ -288,15 +288,26 @@ impl fmt::Display for Ty {
 pub struct Scheme {
     /// The names of its type parameters: [`Ty::Param`] indexes them.
     pub params: Rc<[Rc<str>]>,
+    /// The traits each type parameter must have: `fn<T: Show>`.
+    pub bounds: Bounds,
     pub ty: Ty,
 }
+
+/// The traits each of a function's type parameters must have, by index.
+pub type Bounds = Rc<[Rc<[Rc<str>]>]>;
 
 impl Scheme {
     pub fn mono(ty: Ty) -> Scheme {
         Scheme {
             params: Rc::new([]),
+            bounds: Rc::new([]),
             ty,
         }
+    }
+
+    /// Whether its type or its bounds mention the type or trait `name`.
+    pub fn mentions(&self, name: &str) -> bool {
+        self.ty.mentions(name) || self.bounds.iter().any(|b| b.iter().any(|t| **t == *name))
     }
 }
 
@@ -305,10 +316,19 @@ impl fmt::Display for Scheme {
         if self.params.is_empty() {
             return self.ty.fmt(f);
         }
-        // `fn<T, U>(...)`
+        // `fn<T: Show, U>(...)`
         let text = self.ty.show(&self.params).to_string();
         let rest = text.strip_prefix("fn").unwrap_or(&text);
-        write!(f, "fn<{}>{rest}", self.params.join(", "))
+        let params: Vec<String> = self
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, name)| match self.bounds.get(i) {
+                Some(bounds) if !bounds.is_empty() => format!("{name}: {}", bounds.join(" + ")),
+                _ => name.to_string(),
+            })
+            .collect();
+        write!(f, "fn<{}>{rest}", params.join(", "))
     }
 }
 
@@ -325,9 +345,16 @@ mod tests {
         assert_eq!(ty.to_string(), "fn(List<Int>, fn(Int) -> Bool)");
         let scheme = Scheme {
             params: Rc::new(["T".into()]),
+            bounds: Rc::new([Rc::new([])]),
             ty: Ty::func(vec![Ty::list(Ty::Param(0))], Ty::Param(0)),
         };
         assert_eq!(scheme.to_string(), "fn<T>(List<T>) -> T");
+        let scheme = Scheme {
+            params: Rc::new(["T".into(), "U".into()]),
+            bounds: Rc::new([Rc::new(["Show".into(), "Eq".into()]), Rc::new([])]),
+            ty: Ty::func(vec![Ty::Param(0), Ty::Param(1)], Ty::Str),
+        };
+        assert_eq!(scheme.to_string(), "fn<T: Show + Eq, U>(T, U) -> Str");
         assert_eq!(
             Ty::result(Ty::option(Ty::Int), Ty::Str).to_string(),
             "Result<Option<Int>, Str>"

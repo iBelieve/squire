@@ -23,14 +23,14 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - run: cargo fmt --all --check
 
   clippy:
     name: clippy and docs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
@@ -41,9 +41,9 @@ jobs:
         working-directory: kernel
         run: cargo clippy --lib --tests --target x86_64-unknown-linux-gnu -- -D warnings
       - name: clippy (WebAssembly)
-        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -- -D warnings
+        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p squire-store -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -- -D warnings
       - name: clippy (host tools)
-        run: cargo clippy --all-targets -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-http -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -- -D warnings
+        run: cargo clippy --all-targets -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -- -D warnings
       - name: rustdoc (kernel)
         working-directory: kernel
         run: cargo doc --no-deps --document-private-items
@@ -52,7 +52,7 @@ jobs:
     name: unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
@@ -60,13 +60,16 @@ jobs:
         working-directory: kernel
         run: cargo test --lib --target x86_64-unknown-linux-gnu
       - name: host tools and apps
-        run: cargo test -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-http -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver
+        # The store's tests check its disks with e2fsprogs (on the runner).
+        env:
+          SQUIRE_REQUIRE_JUDGES: 1
+        run: cargo test -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver
 
   miri:
     name: unit tests under Miri
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - run: rustup toolchain install nightly --profile minimal --component miri
       - run: cargo +nightly miri setup
       - name: kernel library
@@ -81,7 +84,7 @@ jobs:
     name: cargo deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: Cargo.toml
@@ -91,7 +94,7 @@ jobs:
     name: shellcheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - run: shellcheck tools/*.sh
 
   qemu:
@@ -102,7 +105,7 @@ jobs:
       matrix:
         profile: [release, debug]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install QEMU
         run: |
           sudo apt-get update
@@ -119,11 +122,15 @@ jobs:
       - name: Boot test
         env:
           SQUIRE_TEST_LOG: ${{ runner.temp }}/serial.log
+          # Linux mounts the disk after the first boot too (sudo works here).
+          SQUIRE_TEST_MOUNT: 1
         run: tools/qemu-test.sh ${{ matrix.profile == 'debug' && '--debug' || '' }}
       - name: Upload serial log
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: serial-log-${{ matrix.profile }}
-          path: ${{ runner.temp }}/serial.log
+          path: |
+            ${{ runner.temp }}/serial.log
+            ${{ runner.temp }}/serial.log.second
           if-no-files-found: ignore

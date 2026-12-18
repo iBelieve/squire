@@ -57,6 +57,10 @@ const HELP: &[&str] = &[
     "  if c { ... } else { ... }   while c { ... }   for x in xs { ... }   0..10",
     "  \"Hello, {name}!\"                 code in a string (write {{ for a brace)",
     "  record Point { x: Int, y: Int }  Point { x: 1, y: 2 }  p.x  Point { x: 3, ..p }",
+    "  class Counter { name: Str, var count: Int }    an object that can change:",
+    "                                  c.count += 1 changes it for every name it has",
+    "  fn Counter.new(name: Str) -> Counter { ... }    a static function: Counter.new(\"a\")",
+    "                                  Counter(\"a\") calls Counter.new too",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
     "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",
@@ -66,6 +70,10 @@ const HELP: &[&str] = &[
     "                                  u8(x), int(x) and the like convert, overflow is an error",
     "  a & b  a | b  a ^ b  !a  a << n  a >> n    bits; wrapping_add(a, b) wraps around",
     "  let p = bytes(8)  p[0]  p.u16_be(2)  p.set_le(4, u32(x))    Bytes, for binary data",
+    "  trait Show { fn show(self) -> Str }    methods a type can have (a body is a default)",
+    "  impl Show for Point { fn show(self) -> Str { ... } }    gives Point the trait",
+    "  impl<T: Show> Show for List<T> { ... }    for every List whose items have Show",
+    "  fn show_all<T: Show>(xs: List<T>) -> Str { ... }    T must have Show: x.show()",
     "  types: Nil Bool Int U8..S32 Float Str Bytes Range List<T> Option<T> Result<T, E> fn(T) -> U",
     "Redefine a function and every caller uses the new one; a global may change",
     "its type only while nothing else uses it.",
@@ -165,11 +173,14 @@ impl Session {
                     .collect();
                 lines.extend(self.checker.types().iter().map(|(name, info)| {
                     let kind = match info.body {
+                        Body::Record(_) if info.class => "class",
                         Body::Record(_) => "record",
                         Body::Enum(_) => "enum",
                     };
                     format!("{kind} {name}")
                 }));
+                lines.extend(self.checker.traits().keys().map(|name| format!("trait {name}")));
+                lines.extend(self.checker.impls().map(|info| format!("impl {}", info.title)));
                 if lines.is_empty() {
                     lines.push("nothing defined yet".into());
                 }
@@ -180,6 +191,9 @@ impl Session {
             "show" if !arg.is_empty() => {
                 if let Some(b) = BUILTINS.iter().find(|b| b.name == arg) {
                     return vec![format!("{} (built in)", b.doc)];
+                }
+                if let Some(info) = self.checker.traits().get(arg) {
+                    return info.source.lines().map(String::from).collect();
                 }
                 if let Some(info) = self.checker.type_info(arg) {
                     return match info.source {

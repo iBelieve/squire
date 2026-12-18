@@ -38,14 +38,21 @@ pub enum Value {
     Fn(Rc<Closure>),
     /// A record: it does not change, so it can be shared.
     Record(Rc<Record>),
+    /// A class's object: shared, and its `var` fields change, so
+    /// `let b = a` makes `b` the same object.
+    Object(Rc<Object>),
     /// An enum's case, and the value it holds: `Some(1)`, `None`.
     Case(Rc<str>, Option<Rc<Held>>),
 }
 
+/// A record's or object's fields, named, in the order its type defines
+/// them.
+pub type Fields = Box<[(Rc<str>, Value)]>;
+
 pub struct Record {
     pub name: Rc<str>,
     /// Its fields, in the order its type defines them.
-    pub fields: Box<[(Rc<str>, Value)]>,
+    pub fields: Fields,
 }
 
 impl Drop for Record {
@@ -53,6 +60,43 @@ impl Drop for Record {
     /// linked list of records can be longer than the stack is deep.
     fn drop(&mut self) {
         let fields = std::mem::take(&mut self.fields);
+        drop_in_a_loop(fields.into_vec().into_iter().map(|(_, value)| value).collect());
+    }
+}
+
+/// An object of a class. Like lists, objects can hold themselves; such
+/// a cycle lasts as long as the session (the compiled form's collector
+/// will free it).
+pub struct Object {
+    pub name: Rc<str>,
+    /// Its fields, in the order its class defines them.
+    pub fields: RefCell<Fields>,
+}
+
+impl Object {
+    /// The value of the field `name`.
+    pub fn get(&self, name: &str) -> Option<Value> {
+        self.fields
+            .borrow()
+            .iter()
+            .find(|(f, _)| **f == *name)
+            .map(|(_, v)| v.clone())
+    }
+
+    /// Set the field `name`, and return its old value (to drop after the
+    /// borrow ends: dropping it may drop other objects). False if it has
+    /// no such field.
+    pub fn set(&self, name: &str, value: Value) -> Option<Value> {
+        let mut fields = self.fields.borrow_mut();
+        let slot = fields.iter_mut().find(|(f, _)| **f == *name)?;
+        Some(std::mem::replace(&mut slot.1, value))
+    }
+}
+
+impl Drop for Object {
+    /// Like a record's: a linked list of objects can be long.
+    fn drop(&mut self) {
+        let fields = std::mem::take(self.fields.get_mut());
         drop_in_a_loop(fields.into_vec().into_iter().map(|(_, value)| value).collect());
     }
 }
@@ -89,6 +133,12 @@ fn drop_in_a_loop(mut stack: Vec<Value>) {
             Value::Record(record) => {
                 if let Ok(mut record) = Rc::try_unwrap(record) {
                     let fields = std::mem::take(&mut record.fields);
+                    stack.extend(fields.into_vec().into_iter().map(|(_, value)| value));
+                }
+            }
+            Value::Object(object) => {
+                if let Ok(object) = Rc::try_unwrap(object) {
+                    let fields = std::mem::take(&mut *object.fields.borrow_mut());
                     stack.extend(fields.into_vec().into_iter().map(|(_, value)| value));
                 }
             }
@@ -185,8 +235,8 @@ impl Value {
         out
     }
 
-    /// `depth` counts every level, `lists` only lists in lists, which
-    /// past 16 levels likely hold themselves.
+    /// `depth` counts every level, `lists` only lists and objects in
+    /// them, which past 16 levels likely hold themselves.
     fn write_repr(&self, out: &mut String, depth: u32, lists: u32) {
         if out.len() > MAX_TEXT {
             return;
@@ -248,6 +298,24 @@ impl Value {
                 }
                 out.push_str(" }");
             }
+            Value::Object(object) => {
+                if lists > 16 || depth > MAX_RECORD_DEPTH {
+                    _ = write!(out, "{} {{ ... }}", object.name);
+                    return;
+                }
+                _ = write!(out, "{} {{ ", object.name);
+                for (i, (field, value)) in object.fields.borrow().iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    _ = write!(out, "{field}: ");
+                    value.write_repr(out, depth + 1, lists + 1);
+                    if out.len() > MAX_TEXT {
+                        return;
+                    }
+                }
+                out.push_str(" }");
+            }
             Value::Case(name, None) => out.push_str(name),
             Value::Case(name, Some(value)) => {
                 if depth > MAX_RECORD_DEPTH {
@@ -286,8 +354,8 @@ pub fn float_text(x: f64) -> String {
 }
 
 /// Whether `a` and `b` are equal: numbers by value (`1 == 1.0`), lists,
-/// records and cases part by part, functions only to themselves. `work`
-/// counts the values it looked at.
+/// records and cases part by part, functions and objects only to
+/// themselves. `work` counts the values it looked at.
 pub fn equal(a: &Value, b: &Value, work: &mut usize) -> Result<bool, String> {
     equal_at(a, b, 0, 0, work)
 }
@@ -333,6 +401,7 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
             true
         }
         (Value::Fn(a), Value::Fn(b)) => Rc::ptr_eq(a, b),
+        (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
         (Value::Record(a), Value::Record(b)) => {
             if Rc::ptr_eq(a, b) {
                 return Ok(true);
