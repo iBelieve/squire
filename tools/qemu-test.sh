@@ -68,9 +68,10 @@
 #   tools/qemu-test.sh [--debug]
 #
 # Environment:
-#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 120)
+#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 240;
+#                        300 with --debug)
 #   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600;
-#                        1200 with --debug)
+#                        1800 with --debug)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file);
 #                        the second boot's goes next to it (.second)
 #   SQUIRE_TEST_MOUNT=1  also mount the disk with Linux (needs sudo)
@@ -83,16 +84,19 @@ if [[ "${1:-}" == "--debug" ]]; then
 fi
 # The typing takes about 50 seconds after init (the shell shares the CPU
 # with the spinners and the background compiler, and every disk request
-# waits its turn behind them), and CI runners can be 2.5 times slower:
-# one reached the storage commands only after 45 seconds. Compiling
-# nineteen components on the device takes about 30 seconds with Winch (30
-# to Pulley, several minutes with the compiler on Pulley too), and CI
-# runners can be 2.5 times slower than that; a debug kernel took 8 minutes
-# to finish init on CI.
-seconds="${SQUIRE_TEST_SECONDS:-120}"
+# waits its turn behind the compile cache's saves), and CI runners can be
+# 2.5 times slower: a release run on CI stopped the spinner from the disk
+# 112 seconds after init, and a debug one reached `revert` only after 117
+# seconds once the two Squire components (each with its own interpreter)
+# were compiled, optimized and saved too. Compiling 21 components on the
+# device takes about 35 seconds with Winch (several minutes with the
+# compiler on Pulley), and CI runners can be 2.5 times slower than that; a
+# debug kernel took 12 minutes to finish init on CI.
 if [[ "$profile" == debug ]]; then
-    timeout_s="${SQUIRE_TEST_TIMEOUT:-1200}"
+    seconds="${SQUIRE_TEST_SECONDS:-300}"
+    timeout_s="${SQUIRE_TEST_TIMEOUT:-1800}"
 else
+    seconds="${SQUIRE_TEST_SECONDS:-240}"
     timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
 fi
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-qemu.XXXXXX)}"

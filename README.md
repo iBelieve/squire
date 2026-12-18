@@ -50,7 +50,7 @@ sq> book.map(fn(c) { match c.email { Some(e) => e, None => "{c.name} has none" }
 
 Redefining a function changes it for every caller at once, the malleable-system way; a global may change its *type* only while no other global uses it, so callers stay checked. Limits on steps, nesting and output stop a runaway program with an error rather than hanging the shell; if the component traps anyway, the kernel restarts it (`restart` in [`system/boot.graph`](system/boot.graph)) and the shell opens a new session. The interpreter is 335 KB of WebAssembly and compiles with Winch in about 3 s under QEMU. `:help`, `:defs`, `:show NAME`, `:type EXPR` and `:reset` are REPL commands; `:quit` goes back to the shell.
 
-A **Squire file can be a component** too: its first line names the WIT world it implements, it defines a function for each function the world exports, and it calls the world's imports as methods of a value per interface. The shell's `todo` command talks to a to-do service written that way ([`components/todo.sq`](components/todo.sq), world `squire:todo/service` in [`wit/todo.wit`](wit/todo.wit)), which `system/boot.graph` starts like any other component:
+A **Squire file can be a component** too: its first line names the WIT world it implements, it defines a function for each function the world exports, and it calls the world's imports as static functions of a type per interface (`Console.print(...)`); an imported interface is not a value. The shell's `todo` command talks to a to-do service written that way ([`components/todo.sq`](components/todo.sq), world `squire:todo/service` in [`wit/todo.wit`](wit/todo.wit)), which `system/boot.graph` starts like any other component:
 
 ```
 world squire:todo/service
@@ -63,7 +63,7 @@ fn add(text: Str) -> Result<Item, Str> {
     }
     let item = Item { id: len(items) + 1, text: text, done: false }
     items.push(item)
-    console.print("added item {item.id}")
+    Console.print("added item {item.id}")
     Ok(item)
 }
 ```

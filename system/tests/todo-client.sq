@@ -12,16 +12,16 @@ fn show(item: Item) -> Str {
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     for text in args.slice(1, len(args)) {
-        todos.add(text)?
+        Todos.add(text)?
     }
-    todos.finish(1)?
-    for refused in [todos.add(""), todos.finish(99)] {
+    Todos.finish(1)?
+    for refused in [Todos.add(""), Todos.finish(99)] {
         match refused {
             Ok(item) => print("not refused: {show(item)}"),
             Err(e) => print("refused: {e}"),
         }
     }
-    for item in todos.all()? {
+    for item in Todos.all()? {
         print(show(item))
     }
     Ok(nil)

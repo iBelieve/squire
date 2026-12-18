@@ -1,7 +1,8 @@
 //! A Squire file as a component (the language roadmap's "modules as
 //! components" step, first cut): the file names a WIT world, defines a
 //! function for each function the world exports, and calls the world's
-//! imports as methods of a value per interface (`console.print("hi")`).
+//! imports as static functions of a type per interface
+//! (`Console.print("hi")`): an imported interface is not a value.
 //!
 //! ```text
 //! world squire:todo/service
@@ -11,7 +12,7 @@
 //! fn add(text: Str) -> Item {
 //!     let item = Item { id: len(items) + 1, text: text, done: false }
 //!     items.push(item)
-//!     console.print("added {item.id}")
+//!     Console.print("added {item.id}")
 //!     item
 //! }
 //! ```
@@ -65,8 +66,9 @@ pub struct Descriptor {
 pub struct Func {
     /// The interface's Squire name (`console`), for a function of an
     /// interface; none for a function of the world itself. An import of
-    /// an interface is a method of the value of that name; an export is a
-    /// function of the file, whichever interface it is in.
+    /// an interface is a static function of the type of that name
+    /// (`Console.print`); an export is a function of the file, whichever
+    /// interface it is in.
     pub interface: Option<String>,
     /// The function's Squire name (`wait_for`).
     pub name: String,
@@ -162,8 +164,9 @@ impl Descriptor {
     }
 
     /// The Squire code that defines the world's types and imports: each
-    /// imported interface is a record with no fields, a value of it named
-    /// for the interface, and a method for each of its functions.
+    /// imported interface is a type (a record with no fields), and each of
+    /// its functions a static function of that type. The interface is not
+    /// a value a program could hold or pass on.
     pub fn preamble(&self) -> Result<String, String> {
         let mut out = String::new();
         let mut names = BTreeSet::new();
@@ -213,14 +216,13 @@ impl Descriptor {
                     let ty = type_name(interface);
                     if interfaces.insert(interface.clone()) {
                         taken(&ty)?;
-                        taken(interface)?;
-                        _ = writeln!(out, "record {ty} {{}}\nlet {interface} = {ty} {{}}");
+                        _ = writeln!(out, "record {ty} {{}}");
                     }
-                    let typed: String = typed.iter().map(|p| format!(", {p}")).collect();
                     _ = writeln!(
                         out,
-                        "fn {ty}.{}(self{typed}) -> {ret} {{ {HOST}({index}{args}) }}",
-                        func.name
+                        "fn {ty}.{}({}) -> {ret} {{ {HOST}({index}{args}) }}",
+                        func.name,
+                        typed.join(", ")
                     );
                 }
                 None => {
@@ -629,7 +631,7 @@ mod tests {
 world squire:todo/service
 
 var items: List<Item> = []
-console.print(\"starting\")
+Console.print(\"starting\")
 
 fn add(text: Str) -> Item {
     let item = Item { id: len(items) + 1, text: text, done: false }
@@ -693,6 +695,16 @@ fn all() -> List<Item> { items }
         );
         let err = Module::check(&todo_world(&source)).err().unwrap();
         assert!(err.contains("no function named __host"), "{err}");
+    }
+
+    #[test]
+    fn an_imported_interface_is_not_a_value() {
+        let source = TODO.replace(
+            "fn all() -> List<Item> { items }",
+            "let c = console\nfn all() -> List<Item> { items }",
+        );
+        let err = Module::check(&todo_world(&source)).err().unwrap();
+        assert!(err.contains("console"), "{err}");
     }
 
     #[test]
