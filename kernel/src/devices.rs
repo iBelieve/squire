@@ -1,4 +1,4 @@
-//! The devices that init can give drivers (milestone 7).
+//! The devices that init can give drivers (milestone 8).
 //!
 //! For now that is the PL011 UART's input: the kernel keeps the UART's
 //! output and setup for its own console (`uart.rs`), and a driver

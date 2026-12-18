@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 
 /// A flag that an interrupt handler raises and a task waits for, such as a
-/// device's interrupt line (milestone 7).
+/// device's interrupt line (milestone 8).
 ///
 /// Raising it is one atomic store, so it is safe anywhere, an interrupt
 /// handler included. Nothing is woken there: the scheduler looks at the

@@ -14,7 +14,7 @@
 //! out its link to the console and it cannot log; in fact it cannot start,
 //! because a component only runs with every import linked.
 //!
-//! An instance can be restarted when it traps (milestone 7), and a driver
+//! An instance can be restarted when it traps (milestone 8), and a driver
 //! linked to a device; see `graph`.
 //!
 //! A step that fails is reported and the others still run (an instance that

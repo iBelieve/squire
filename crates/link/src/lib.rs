@@ -10,7 +10,7 @@
 //! - A **kernel link**, this crate, keeps them apart: each has its own store,
 //!   memory limit and instance state, and the kernel forwards every call.
 //!   That costs more per call, and buys the planning doc's crash decision
-//!   (milestone 7): the two survive each other's traps.
+//!   (milestone 8): the two survive each other's traps.
 //!
 //! A [`Callee`] is an instance that serves calls through kernel links. Many
 //! callers can link to the same one (milestone 5: init's composition graph

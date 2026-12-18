@@ -1,6 +1,6 @@
 package squire:serial@0.1.0;
 
-/// A serial port: bytes in and out, as a driver serves them (milestone 7).
+/// A serial port: bytes in and out, as a driver serves them (milestone 8).
 ///
 /// Both functions return a `result` with a message as the error: a caller
 /// linked to the driver through the kernel gets an error, not a trap, if

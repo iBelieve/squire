@@ -14,6 +14,20 @@ pub fn disable_irqs() {
     unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
 }
 
+/// Mask IRQs at EL1, returning the mask as it was for [`restore_irqs`].
+pub fn mask_irqs() -> u64 {
+    let daif: u64;
+    // SAFETY: reads the interrupt masks, then masks IRQs; nothing else.
+    unsafe { asm!("mrs {}, daif", "msr daifset, #2", out(reg) daif, options(nomem, nostack)) };
+    daif
+}
+
+/// Put back the IRQ mask that [`mask_irqs`] returned.
+pub fn restore_irqs(daif: u64) {
+    // SAFETY: only changes the interrupt masks, to what they were.
+    unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
+}
+
 /// Sleep until the next interrupt.
 pub fn wait_for_interrupt() {
     // SAFETY: wfi has no effect beyond pausing the core.

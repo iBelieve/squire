@@ -1,4 +1,4 @@
-//! The shell: what typing at Squire's serial console reaches (milestone 7).
+//! The shell: what typing at Squire's serial console reaches (milestone 8).
 //!
 //! A console app in the `squire:serial/terminal-app` world
 //! (`wit/serial.wit`): besides the console, it imports a serial port, which

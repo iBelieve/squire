@@ -1,4 +1,4 @@
-//! Devices that drivers get (milestone 7): a device's registers and its
+//! Devices that drivers get (milestone 8): a device's registers and its
 //! interrupt line, as `squire:hw/device` (`wit/hw.wit`) hands them to the
 //! one component the composition graph links to the device.
 //!

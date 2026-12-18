@@ -21,7 +21,7 @@
 //! are used, so the graph has no cycles, and `kernel` is not an instance
 //! name, nor is `init`.
 //!
-//! An instance with `restart` is restarted when it traps (milestone 7): a
+//! An instance with `restart` is restarted when it traps (milestone 8): a
 //! fresh instance of the same component, linked the same way, takes its
 //! place. Without it, an instance that traps stays stopped. A link to the
 //! kernel with a device gives a driver the device's registers and
