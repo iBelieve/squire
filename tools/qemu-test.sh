@@ -65,7 +65,7 @@
 #   tools/qemu-test.sh [--debug]
 #
 # Environment:
-#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 120)
+#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 180)
 #   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600;
 #                        1200 with --debug)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file);
@@ -85,8 +85,12 @@ fi
 # nineteen components on the device takes about 30 seconds with Winch (30
 # to Pulley, several minutes with the compiler on Pulley too), and CI
 # runners can be 2.5 times slower than that; a debug kernel took 8 minutes
-# to finish init on CI.
-seconds="${SQUIRE_TEST_SECONDS:-120}"
+# to finish init on CI. With the language tests, the typing now ends
+# 110-118 seconds after init on CI, and the compiled code that init keeps
+# on disk is saved in the background behind it: with 120 seconds the kernel
+# powered off before the shell's was saved, and the second boot found it
+# missing. 180 leaves room for both.
+seconds="${SQUIRE_TEST_SECONDS:-180}"
 if [[ "$profile" == debug ]]; then
     timeout_s="${SQUIRE_TEST_TIMEOUT:-1200}"
 else
