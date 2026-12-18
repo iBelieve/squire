@@ -31,7 +31,7 @@
 # Cranelift in the background. Winch cannot compile GC code, so the GC
 # component gets Cranelift's code from the start.
 #
-# With init done, the kernel counts seconds while the spinners keep running:
+# With init done, the kernel waits some seconds while the spinners keep running:
 # both must keep making progress, which only the timer preempting them
 # allows (milestone 6). Meanwhile the test types into the serial console:
 # commands for the shell, one of which reads entropy through the virtio-rng
@@ -597,7 +597,7 @@ expected=(
     "spinner runs in the background: stop spinner stops it"
     "wasm: stopped spinner"
 )
-expected+=("tick ${seconds}s (" "test run complete")
+expected+=("ran ${seconds}s after init (" "test run complete")
 line=0
 for pattern in "${expected[@]}"; do
     found=$(tr -d '\r' <"$log" | tail -n "+$((line + 1))" | grep -n -m1 -F -- "$pattern" | cut -d: -f1 || true)
@@ -684,8 +684,8 @@ for spinner in spinner-1 spinner-2; do
     sort -n -c <<<"$rounds" 2>/dev/null || fail "$spinner's count went down"
 done
 # And the kernel counted preemptions while it ran.
-grep -qE "^tick ${seconds}s \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
-    fail "expected preemptions in the last tick line"
+grep -qE "^ran ${seconds}s after init \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
+    fail "expected preemptions in the kernel's last line"
 # Nothing failed but what the test graph makes fail. (That Winch cannot
 # compile the GC component was checked above.)
 failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" |
