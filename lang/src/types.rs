@@ -4,7 +4,7 @@ use std::fmt;
 use std::rc::Rc;
 
 /// A type.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
     Nil,
     Bool,
@@ -34,7 +34,7 @@ pub enum Ty {
 
 /// The size of an integer type, and whether it is signed. [`Width::S64`]
 /// is `Int`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Width {
     U8,
     U16,

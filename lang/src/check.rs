@@ -257,8 +257,32 @@ struct FnCtx {
     base: usize,
 }
 
+/// The types the compiler needs, which the checker notes as it checks
+/// when asked to ([`Checker::recording`]): each expression's, the type
+/// each named function or method call instantiated, and each function's.
+/// Keyed by the address of the syntax node, which the compiler holds too.
+/// Types inside a generic function hold its [`Ty::Param`]s.
+#[derive(Debug, Default)]
+pub struct Recorded {
+    pub exprs: HashMap<*const Expr, Ty>,
+    /// For `f(x)` and `x.f()` calling a function by name: the type of `f`
+    /// at this call, keyed by the call.
+    pub callees: HashMap<*const Expr, Ty>,
+    pub fns: HashMap<*const FnDef, Ty>,
+}
+
+impl Recorded {
+    /// The type of `expr`.
+    pub fn expr(&self, expr: &Expr) -> &Ty {
+        &self.exprs[&(expr as *const Expr)]
+    }
+}
+
 #[derive(Default)]
 pub struct Checker {
+    /// Types recorded for the compiler, if it asked: what this input
+    /// recorded is solved and added to `recorded` when the input checks.
+    recording: Option<(Recorded, Recorded)>,
     /// What each type variable was solved as.
     subst: Vec<Option<Ty>>,
     /// Which type variables must be integer types: an integer literal's
@@ -338,6 +362,51 @@ pub struct Saved {
 }
 
 impl Checker {
+    /// A checker that records types for the compiler.
+    pub fn recording() -> Checker {
+        Checker {
+            recording: Some(Default::default()),
+            ..Checker::default()
+        }
+    }
+
+    /// The types recorded so far, if recording.
+    pub fn recorded(&self) -> Option<&Recorded> {
+        self.recording.as_ref().map(|(done, _)| done)
+    }
+
+    fn note_expr(&mut self, expr: &Expr, ty: &Ty) {
+        if let Some((_, now)) = &mut self.recording {
+            now.exprs.insert(expr, ty.clone());
+        }
+    }
+
+    fn note_callee(&mut self, call: &Expr, ty: &Ty) {
+        if let Some((_, now)) = &mut self.recording {
+            now.callees.insert(call, ty.clone());
+        }
+    }
+
+    fn note_fn(&mut self, def: &FnDef, ty: &Ty) {
+        if let Some((_, now)) = &mut self.recording {
+            now.fns.insert(def, ty.clone());
+        }
+    }
+
+    /// Solve what this input recorded, and keep it.
+    fn keep_recorded(&mut self) {
+        let Some((mut done, now)) = self.recording.take() else {
+            return;
+        };
+        done.exprs
+            .extend(now.exprs.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+        done.callees
+            .extend(now.callees.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+        done.fns
+            .extend(now.fns.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+        self.recording = Some((done, Recorded::default()));
+    }
+
     pub fn globals(&self) -> &BTreeMap<Rc<str>, Global> {
         &self.globals
     }
@@ -397,6 +466,9 @@ impl Checker {
     /// on failure nothing changes.
     pub fn check_program(&mut self, program: &Block) -> Result<Vec<Shown>, TypeError> {
         let saved = self.save();
+        if let Some((_, now)) = &mut self.recording {
+            *now = Recorded::default();
+        }
         self.clear_vars();
         self.scopes.clear();
         self.fns.clear();
@@ -418,8 +490,14 @@ impl Checker {
             Err(e) => Err(e),
         };
         match result {
-            Ok(shown) => Ok(shown.iter().map(|s| self.shown(s)).collect()),
+            Ok(shown) => {
+                self.keep_recorded();
+                Ok(shown.iter().map(|s| self.shown(s)).collect())
+            }
             Err(message) => {
+                if let Some((_, now)) = &mut self.recording {
+                    *now = Recorded::default();
+                }
                 self.restore(saved);
                 Err(TypeError {
                     line: self.line,
@@ -1575,7 +1653,7 @@ impl Checker {
     }
 
     /// The type an impl is for, with its type parameters: `List<T>`.
-    fn impl_target(&self, def: &ImplDef) -> Checked<Ty> {
+    pub fn impl_target(&self, def: &ImplDef) -> Checked<Ty> {
         let args: Vec<Ty> = def
             .args
             .iter()
@@ -2360,6 +2438,7 @@ impl Checker {
                     Some(local) => local.ty.clone(),
                     None => self.globals[name].scheme.ty.clone(),
                 };
+                self.note_fn(def, &ty);
                 let result = if top {
                     self.set_generics(def).and_then(|()| self.function(def, &ty))
                 } else {
@@ -2541,6 +2620,8 @@ impl Checker {
         if let Expr::Fn(def) = expr {
             let ty = self.signature(def)?;
             self.want(&ty, expected, what)?;
+            self.note_expr(expr, &ty);
+            self.note_fn(def, &ty);
             return self.function(def, &ty);
         }
         let ty = self.expr(expr)?;
@@ -2549,6 +2630,7 @@ impl Checker {
 
     pub fn expr(&mut self, expr: &Expr) -> Checked<Ty> {
         let ty = self.expr_type(expr)?;
+        self.note_expr(expr, &ty);
         if self.too_big(&ty) {
             return Err(format!(
                 "this expression's type is too big (more than {MAX_TYPE_SIZE} parts)"
@@ -2690,7 +2772,7 @@ impl Checker {
                         ));
                     }
                     let chosen = RefCell::new(Callee::Builtin);
-                    let ty = self.static_call(ty_name, &"new".into(), args, &chosen)?;
+                    let ty = self.static_call(expr, ty_name, &"new".into(), args, &chosen)?;
                     if let Callee::Static(f) = chosen.into_inner() {
                         *new.borrow_mut() = Some(f);
                     }
@@ -2698,14 +2780,16 @@ impl Checker {
                 }
                 let args: Vec<&Expr> = args.iter().collect();
                 match &**callee {
-                    Expr::Var(name) => self.call_named(name, &args)?,
+                    Expr::Var(name) => self.call_named(expr, name, &args)?,
                     callee => {
                         let ty = self.expr(callee)?;
                         self.call(None, &ty, &args, &[])?
                     }
                 }
             }
-            Expr::Method(receiver, name, args, chosen) => self.method_call(receiver, name, args, chosen)?,
+            Expr::Method(receiver, name, args, chosen) => {
+                self.method_call(expr, receiver, name, args, chosen)?
+            }
             Expr::Index(base, index) => {
                 let base_ty = self.expr(base)?;
                 self.expect(index, &Ty::Int, "the index")?;
@@ -2779,6 +2863,7 @@ impl Checker {
             }
             Expr::Fn(def) => {
                 let ty = self.signature(def)?;
+                self.note_fn(def, &ty);
                 self.function(def, &ty)?;
                 ty
             }
@@ -3141,6 +3226,7 @@ impl Checker {
     /// type is a type parameter, the method of a trait it must have.
     fn method_call(
         &mut self,
+        call: &Expr,
         receiver: &Expr,
         name: &Rc<str>,
         args: &[Expr],
@@ -3152,7 +3238,7 @@ impl Checker {
             && self.case_type(ty_name).is_none()
             && (self.types.contains_key(ty_name) || BUILT_IN_TYPES.contains(&&**ty_name))
         {
-            return self.static_call(ty_name, name, args, chosen);
+            return self.static_call(call, ty_name, name, args, chosen);
         }
         let receiver_ty = self.expr(receiver)?;
         let resolved = self.concrete(&receiver_ty);
@@ -3171,6 +3257,7 @@ impl Checker {
             }
             if !static_fn && let Some(scheme) = self.scheme_of(&method) {
                 let ty = self.instantiate(&scheme);
+                self.note_callee(call, &ty);
                 let owns = self.owns_of(&method);
                 let ret = self.apply_method(&method, &ty, receiver, &receiver_ty, args, &owns)?;
                 *chosen.borrow_mut() = Callee::Method(method);
@@ -3195,6 +3282,7 @@ impl Checker {
                 [(trait_name, scheme)] => {
                     self.use_type(trait_name);
                     let ty = self.instantiate(scheme);
+                    self.note_callee(call, &ty);
                     let ret = self.apply_method(
                         &format!("{trait_name}.{name}"),
                         &ty,
@@ -3296,6 +3384,7 @@ impl Checker {
     /// `ty_name.name(args)`: the static function `fn Type.name(...)`.
     fn static_call(
         &mut self,
+        call: &Expr,
         ty_name: &Rc<str>,
         name: &Rc<str>,
         args: &[Expr],
@@ -3317,6 +3406,7 @@ impl Checker {
         }
         let scheme = self.scheme_of(&f).expect("defined");
         let ty = self.instantiate(&scheme);
+        self.note_callee(call, &ty);
         let args: Vec<&Expr> = args.iter().collect();
         let owns = self.owns_of(&f);
         let ret = self.call(Some(&f), &ty, &args, &owns)?;
@@ -3331,7 +3421,7 @@ impl Checker {
 
     /// A call of the function named `name`: a variable, a global or a
     /// built-in.
-    fn call_named(&mut self, name: &Rc<str>, args: &[&Expr]) -> Checked<Ty> {
+    fn call_named(&mut self, call: &Expr, name: &Rc<str>, args: &[&Expr]) -> Checked<Ty> {
         let defined = self.scheme_of(name).is_some();
         if !defined && let Some((ty, holds)) = self.case(name) {
             let Some(holds) = holds else {
@@ -3374,6 +3464,7 @@ impl Checker {
                 e
             }
         })?;
+        self.note_callee(call, &ty);
         let owns = self.owns_of(name);
         self.call(Some(name), &ty, args, &owns)
     }
@@ -3424,7 +3515,7 @@ impl Checker {
 }
 
 /// `ty` with each type parameter replaced by its type in `with`.
-fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
+pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
     match ty {
         Ty::Param(i) => with[*i as usize].clone(),
         Ty::List(item) => Ty::list(replace_params(item, with)),
