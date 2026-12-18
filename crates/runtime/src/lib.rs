@@ -15,10 +15,10 @@
 //!   code from Winch first, and from Cranelift once the compiler has
 //!   recompiled them in the background ([`compiler`]). What it compiles is
 //!   kept in a [`cache`] for the rest of the boot.
-//! - The components that boot needs before the disk can give back what
-//!   earlier boots compiled (init, the block driver, the store) and the
-//!   shell, precompiled on the host with Cranelift too, so that the device
-//!   need not compile them at every boot ([`precompiled`]).
+//! - Init and the services that boot starts (the block driver, the store,
+//!   the shell and others; `tools/build-image.sh` lists them),
+//!   precompiled on the host with Cranelift too, so that the device need
+//!   not compile them at every boot ([`precompiled`]).
 //! - `system/init.wasm`: init, the root component (`system/init`).
 //! - Everything else init asks for: the composition graph
 //!   (`system/boot.graph`) and the components it names, such as

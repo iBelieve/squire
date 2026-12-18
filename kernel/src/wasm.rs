@@ -1,10 +1,9 @@
 //! The WebAssembly runtime: Wasmtime, running native code (and Pulley
 //! bytecode, to compare with).
 //!
-//! Little is compiled on a host: the compiler itself, and the few
-//! components that every boot needs before the disk can give back what
-//! earlier boots compiled (init, the block driver, the store, and the
-//! shell: `squire_runtime::precompiled`). At boot the kernel loads the
+//! Little is compiled on a host: the compiler itself, and init and the
+//! services that every boot starts, such as the block driver, the store
+//! and the shell (`squire_runtime::precompiled`). At boot the kernel loads the
 //! compiler component, which the boot image carries already compiled to
 //! native aarch64 code (and to Pulley, to compare with: `compiler=pulley`
 //! on the command line), and starts init, which compiles, links and runs

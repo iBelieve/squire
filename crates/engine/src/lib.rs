@@ -178,6 +178,15 @@ fn shared() -> Config {
     // them concurrently. Wasmtime only loads code compiled with the same
     // setting, so it lives here.
     config.concurrency_support(true);
+
+    // The native stack that WebAssembly frames may take, of the 2 MiB stack
+    // each call runs on (Wasmtime's `async_stack_size` default): 1 MiB, not
+    // Wasmtime's default 512 KiB. Cranelift's frames can be bigger than
+    // Winch's: under QEMU, the Squire language's interpreter ran out of
+    // 512 KiB after about 150 nested Squire calls in Cranelift's code,
+    // before its own limit on nesting (`lang/src/interp.rs`, `MAX_DEPTH`)
+    // stopped it with an error, and trapped.
+    config.max_wasm_stack(1 << 20);
     config.wasm_component_model_async(true);
 
     // The kernel gives Wasmtime no virtual memory tricks yet, so linear

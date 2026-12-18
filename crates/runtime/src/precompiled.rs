@@ -2,7 +2,8 @@
 //!
 //! Init, the block driver and the store start before the store can give
 //! back what was compiled in an earlier boot, so they would be compiled on
-//! the device at every boot; the shell is what someone waits for. So
+//! the device at every boot, and the rest of what boot starts (the network,
+//! the language, the shell) is what someone waits for. So
 //! `tools/mkimage` compiles such components on the host, with Cranelift,
 //! and puts their code in the boot image, at [`path`]: under `compiler/`,
 //! which init cannot read, named by a SHA-256 of the component. When init

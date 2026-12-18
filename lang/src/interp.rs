@@ -21,8 +21,8 @@ pub const MAX_STEPS: u64 = 10_000_000;
 /// within calls), so the interpreter stays within its stack: a Squire call
 /// takes 3 to 5 levels. The tightest stack is not the component's own
 /// (`STACK_SIZE`) but Wasmtime's limit on the native stack that WebAssembly
-/// frames take (512 KiB by default), with Winch's big frames: under QEMU,
-/// 1,500 levels fit and 2,000 did not.
+/// frames take (1 MiB in Squire's engines, `crates/engine`). With 512 KiB,
+/// under QEMU, Winch's code fit 1,500 levels and Cranelift's not 1,000.
 pub const MAX_DEPTH: u32 = 1_000;
 
 /// The most output one input may print, in bytes.

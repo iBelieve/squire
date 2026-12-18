@@ -10,9 +10,8 @@
 //! - `compiler/precompiled/HASH.cwasm`: the components that `build`'s
 //!   `--precompile` names, precompiled to native aarch64 code with
 //!   Cranelift, each named by the SHA-256 of the component
-//!   (`squire_runtime::precompiled`). These are what every boot needs before
-//!   the store can give back what earlier boots compiled, so the device
-//!   does not compile them at every boot.
+//!   (`squire_runtime::precompiled`): init and the services every boot
+//!   starts, so the device does not compile them at every boot.
 //! - `system/init.wasm`: init, the root component (`system/init`), which
 //!   the kernel starts (precompiled, or compiled on the device).
 //! - Whatever init reads: the composition graphs (`system/boot.graph`,
