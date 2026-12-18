@@ -269,6 +269,9 @@ pub struct Recorded {
     /// at this call, keyed by the call.
     pub callees: HashMap<*const Expr, Ty>,
     pub fns: HashMap<*const FnDef, Ty>,
+    /// For `x op= value`: the type of `x`, keyed by the value (a shift's
+    /// may differ).
+    pub targets: HashMap<*const Expr, Ty>,
 }
 
 impl Recorded {
@@ -387,6 +390,12 @@ impl Checker {
         }
     }
 
+    fn note_target(&mut self, value: &Expr, ty: &Ty) {
+        if let Some((_, now)) = &mut self.recording {
+            now.targets.insert(value, ty.clone());
+        }
+    }
+
     fn note_fn(&mut self, def: &FnDef, ty: &Ty) {
         if let Some((_, now)) = &mut self.recording {
             now.fns.insert(def, ty.clone());
@@ -404,6 +413,8 @@ impl Checker {
             .extend(now.callees.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
         done.fns
             .extend(now.fns.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+        done.targets
+            .extend(now.targets.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
         self.recording = Some((done, Recorded::default()));
     }
 
@@ -2477,6 +2488,7 @@ impl Checker {
                             self.moved.remove(slot);
                         }
                         let ty = self.var(name)?;
+                        self.note_target(value, &ty);
                         self.assign(&ty, *op, value, name)?;
                         self.consume(value, &ty)?;
                         if let Some(slot) = &slot {

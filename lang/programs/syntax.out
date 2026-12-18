@@ -1,0 +1,11 @@
+3 Point { x: 10, y: 4 } Point { x: 4, y: 3 } (10, 4) 7! (3, 4)! (10, 4)!
+0.0 12.0 10.0
+negative zero small other small
+Some(4) None Ok(2) Err("3 is odd") nil
+yes greeting zero no said bye some
+55 111
+Counter { name: "clicks", count: 5 } Counter { name: "taps", count: 3 } 5 clicks
+7 13 [3, 4, 5]
+[10, 7, 3] text 10 and 4 {braces}
+---
+error: assert: one is not more than two

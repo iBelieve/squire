@@ -4,8 +4,8 @@
 //! noted first, so a type that holds itself gets a recursive function).
 
 use super::func::FnGen;
-use super::{Compiler, Lowered, reference, rt};
-use crate::types::Ty;
+use super::{Compiler, Lowered, ints, reference, rt};
+use crate::types::{Ty, Width};
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 /// The most items a list may hold, as in the interpreter (`interp::MAX_LEN`).
@@ -13,7 +13,7 @@ const MAX_LEN: i32 = 1 << 20;
 
 /// The helper `kind` for `ty`, if made already; or else reserve its index
 /// and have `make` generate it with `params` and result `ret`.
-fn helper(
+pub(super) fn helper(
     c: &mut Compiler,
     kind: &'static str,
     ty: &Ty,
@@ -483,6 +483,7 @@ pub fn repr(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     match ty {
         Ty::Str => return Ok(rt::func::debug_str),
         Ty::Int => return Ok(rt::func::int_to_str),
+        Ty::Sized(width) => return Ok(ints::to_str(*width)),
         Ty::Float => return Ok(rt::func::float_to_str),
         _ => {}
     }
@@ -758,20 +759,56 @@ fn stop_if_full(c: &mut Compiler, f: &mut FnGen) {
 /// Write how a value of `ty` shows as source text to the output: a
 /// function taking the value.
 fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
-    if let Ty::Fn(..) = ty {
-        return Err("printing a function is not compiled yet".into());
-    }
     let val = c.val(ty);
     let out = out(c);
     helper(c, "write", ty, vec![val], None, |c, f| {
         match ty {
-            Ty::Str | Ty::Int | Ty::Float => {
+            Ty::Str | Ty::Int | Ty::Sized(_) | Ty::Float => {
                 let text = repr(c, ty)?;
                 f.emit(I::LocalGet(0));
                 f.emit(I::Call(text));
                 f.emit(I::Call(out));
             }
             Ty::Nil | Ty::Var(_) | Ty::Param(_) => put(c, f, "nil"),
+            Ty::Fn(..) => {
+                // Its text is in the closure.
+                let (closure, _) = c.fn_types(ty);
+                f.emit(I::LocalGet(0));
+                f.emit(I::StructGet {
+                    struct_type_index: closure,
+                    field_index: 1,
+                });
+                f.emit(I::Call(out));
+            }
+            Ty::Bytes => {
+                // bytes([0x01, 0x02]), stopping where the text is full.
+                let i = f.local(ValType::I32);
+                put(c, f, "bytes([");
+                let done = f.open(I::Block(BlockType::Empty));
+                let top = f.open(I::Loop(BlockType::Empty));
+                f.emit(I::LocalGet(i));
+                len(f, rt::ty::buf, 0);
+                f.emit(I::I32GeU);
+                f.br_if(done);
+                f.emit(I::LocalGet(i));
+                f.open(I::If(BlockType::Empty));
+                put(c, f, ", ");
+                f.close();
+                items(f, rt::ty::buf, 0);
+                f.emit(I::LocalGet(i));
+                f.emit(I::ArrayGetU(rt::ty::bytes));
+                f.emit(I::Call(rt::func::byte_text));
+                f.emit(I::Call(out));
+                stop_if_full(c, f);
+                f.emit(I::LocalGet(i));
+                f.emit(I::I32Const(1));
+                f.emit(I::I32Add);
+                f.emit(I::LocalSet(i));
+                f.br(top);
+                f.close();
+                f.close();
+                put(c, f, "])");
+            }
             Ty::Bool => {
                 let bytes = reference(rt::ty::bytes);
                 f.emit(I::LocalGet(0));
@@ -886,8 +923,55 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 }
                 _ => return Err(format!("cannot print a {ty}")),
             },
-            ty => return Err(format!("cannot print a {ty}")),
         }
         Ok(())
     })
+}
+
+/// `sort(xs)` for a List<U64>: as Ints with the top bit flipped, which
+/// orders them as U64s.
+pub fn sort_u64(c: &mut Compiler) -> u32 {
+    let ty = Ty::list(Ty::Sized(Width::U64));
+    let list = reference(rt::ty::list_int);
+    let flip = helper(c, "flip", &ty, vec![list], Some(list), |_, f| {
+        let i = f.local(ValType::I32);
+        let done = f.open(I::Block(BlockType::Empty));
+        let top = f.open(I::Loop(BlockType::Empty));
+        f.emit(I::LocalGet(i));
+        len(f, rt::ty::list_int, 0);
+        f.emit(I::I32GeU);
+        f.br_if(done);
+        items(f, rt::ty::list_int, 0);
+        f.emit(I::LocalGet(i));
+        items(f, rt::ty::list_int, 0);
+        f.emit(I::LocalGet(i));
+        f.emit(I::ArrayGet(rt::ty::arr_int));
+        f.emit(I::I64Const(i64::MIN));
+        f.emit(I::I64Xor);
+        f.emit(I::ArraySet(rt::ty::arr_int));
+        f.emit(I::LocalGet(i));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Add);
+        f.emit(I::LocalSet(i));
+        f.br(top);
+        f.close();
+        f.close();
+        f.emit(I::LocalGet(0));
+        Ok(())
+    })
+    .expect("a small helper compiles");
+    let slice = list_slice(c, &ty);
+    helper(c, "sort", &ty, vec![list], Some(list), |_, f| {
+        // A copy, flipped; sorted (a new list); flipped back.
+        f.emit(I::LocalGet(0));
+        f.emit(I::I64Const(0));
+        len(f, rt::ty::list_int, 0);
+        f.emit(I::I64ExtendI32U);
+        f.emit(I::Call(slice));
+        f.emit(I::Call(flip));
+        f.emit(I::Call(rt::func::sort_int));
+        f.emit(I::Call(flip));
+        Ok(())
+    })
+    .expect("a small helper compiles")
 }

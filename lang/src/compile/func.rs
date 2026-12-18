@@ -8,7 +8,9 @@
 //! out of them, and a branch leaves the code after it unreachable, which
 //! WebAssembly accepts whatever it would have left on the stack.
 
+use super::coverage::{self, kind, note};
 use super::helpers;
+use super::ints;
 use super::resolve::{self, key};
 use super::{Compiler, Lowered, concrete, reference, rt};
 use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
@@ -37,10 +39,6 @@ pub(super) enum Binding {
         boxed: u32,
     },
 }
-
-/// Why a program with sized integers or byte buffers does not compile.
-pub(super) const SIZED: &str =
-    "sized integers (U8 to S32, U64) and Bytes are not compiled yet: the interpreter (the REPL) runs them";
 
 /// Why a program with resources does not compile.
 pub(super) const RESOURCES: &str = "resources are not compiled yet (their drop must run when their owner is done): the interpreter (the REPL) runs them";
@@ -255,8 +253,9 @@ impl FnGen {
     pub fn top_level(&mut self, c: &mut Compiler, stmts: &[crate::ast::Stmt]) -> Gen {
         for stmt in stmts {
             match &stmt.kind {
-                StmtKind::Fn(_) | StmtKind::Type(_) => {}
+                StmtKind::Fn(_) | StmtKind::Type(_) => note(|| coverage::stmt(&stmt.kind).into()),
                 StmtKind::Let(name, _, value, _) => {
+                    note(|| coverage::stmt(&stmt.kind).into());
                     self.expr(c, value)?;
                     self.set_global(c, name);
                 }
@@ -271,7 +270,7 @@ impl FnGen {
 
     /// A function's body: its parameters bound (`params` are their types,
     /// numbered from `first`), and its value left as its result.
-    pub fn function_body(
+    pub(super) fn function_body(
         &mut self,
         c: &mut Compiler,
         def: &FnDef,
@@ -347,7 +346,7 @@ impl FnGen {
         inner.emit(I::LocalSet(env_local));
         let mut bindings = Vec::new();
         for (i, (name, binding)) in captured.iter().enumerate() {
-            let field = i as u32 + 1;
+            let field = i as u32 + 2;
             bindings.push((
                 name.clone(),
                 match binding {
@@ -371,6 +370,7 @@ impl FnGen {
 
         // The closure itself.
         self.emit(I::RefFunc(func));
+        self.text(c, &super::fn_text(def));
         for (_, binding) in &captured {
             match *binding {
                 Binding::Local(local) => self.emit(I::LocalGet(local)),
@@ -483,6 +483,7 @@ impl FnGen {
     /// A statement, leaving its value (Nil for all but expressions).
     fn stmt(&mut self, c: &mut Compiler, kind: &StmtKind, stmt: &crate::ast::Stmt) -> Gen {
         let _ = stmt;
+        note(|| coverage::stmt(kind).into());
         match kind {
             StmtKind::Expr(e) => self.expr(c, e)?,
             StmtKind::Let(name, _, value, _) => {
@@ -532,7 +533,8 @@ impl FnGen {
                         field_index: index,
                     });
                     self.emit(I::LocalGet(v));
-                    self.binary_op(c, *op, &field_ty)?;
+                    let value_ty = self.ty(c, value);
+                    self.binary_op(c, *op, &field_ty, &value_ty)?;
                     self.emit(I::LocalSet(v));
                 }
                 self.emit(I::LocalGet(o));
@@ -544,20 +546,30 @@ impl FnGen {
                 self.emit(I::I32Const(0));
             }
             StmtKind::Assign(Target::Var(name), op, value) => {
-                let ty = self.ty(c, value);
+                let value_ty = self.ty(c, value);
+                // The variable's type (a shift's value may differ).
+                let ty = match c.rec.targets.get(&(value as *const Expr)) {
+                    Some(ty) => self.concrete(ty),
+                    None => value_ty.clone(),
+                };
                 let val = c.val(&ty);
                 self.expr(c, value)?;
-                let tmp = self.local(val);
+                let tmp = self.local(c.val(&value_ty));
                 self.emit(I::LocalSet(tmp));
-                if let Some(op) = op {
-                    match self.lookup(name) {
-                        Some(binding) => self.get(&binding),
-                        None => self.get_global(c, name, &format!("{name} has no value yet")),
+                let tmp = match op {
+                    Some(op) => {
+                        match self.lookup(name) {
+                            Some(binding) => self.get(&binding),
+                            None => self.get_global(c, name, &format!("{name} has no value yet")),
+                        }
+                        self.emit(I::LocalGet(tmp));
+                        self.binary_op(c, *op, &ty, &value_ty)?;
+                        let result = self.local(val);
+                        self.emit(I::LocalSet(result));
+                        result
                     }
-                    self.emit(I::LocalGet(tmp));
-                    self.binary_op(c, *op, &ty)?;
-                    self.emit(I::LocalSet(tmp));
-                }
+                    None => tmp,
+                };
                 match self.lookup(name) {
                     Some(binding) => self.set(&binding, tmp),
                     None => {
@@ -569,7 +581,12 @@ impl FnGen {
             }
             StmtKind::Assign(Target::Index(list, index), op, value) => {
                 let list_ty = self.ty(c, list);
-                let item_ty = self.ty(c, value);
+                note(|| format!("index= {}", coverage::kind(c.checker, &list_ty)));
+                let item_ty = match &list_ty {
+                    Ty::List(item) => (**item).clone(),
+                    _ => Ty::Sized(Width::U8),
+                };
+                let value_ty = self.ty(c, value);
                 let list_val = c.val(&list_ty);
                 let item_val = c.val(&item_ty);
                 self.expr(c, list)?;
@@ -579,18 +596,25 @@ impl FnGen {
                 let i = self.local(ValType::I64);
                 self.emit(I::LocalSet(i));
                 self.expr(c, value)?;
-                let v = self.local(item_val);
+                let v = self.local(c.val(&value_ty));
                 self.emit(I::LocalSet(v));
-                if let Some(op) = op {
-                    let get = helpers::list_get(c, &list_ty);
-                    self.emit(I::LocalGet(l));
-                    self.emit(I::LocalGet(i));
-                    self.emit(I::Call(get));
-                    self.emit(I::LocalGet(v));
-                    self.binary_op(c, *op, &item_ty)?;
-                    self.emit(I::LocalSet(v));
-                }
-                let set = helpers::list_set(c, &list_ty);
+                let (get, set) = match list_ty {
+                    Ty::Bytes => (rt::func::bytes_get, rt::func::bytes_set),
+                    _ => (helpers::list_get(c, &list_ty), helpers::list_set(c, &list_ty)),
+                };
+                let v = match op {
+                    Some(op) => {
+                        self.emit(I::LocalGet(l));
+                        self.emit(I::LocalGet(i));
+                        self.emit(I::Call(get));
+                        self.emit(I::LocalGet(v));
+                        self.binary_op(c, *op, &item_ty, &value_ty)?;
+                        let result = self.local(item_val);
+                        self.emit(I::LocalSet(result));
+                        result
+                    }
+                    None => v,
+                };
                 self.emit(I::LocalGet(l));
                 self.emit(I::LocalGet(i));
                 self.emit(I::LocalGet(v));
@@ -619,14 +643,13 @@ impl FnGen {
     // Expressions.
 
     pub fn expr(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
+        note(|| coverage::expr(e).into());
         match e {
             Expr::Nil => self.emit(I::I32Const(0)),
             Expr::Bool(b) => self.emit(I::I32Const(i32::from(*b))),
             Expr::Int(n, width) => {
-                if width.get() != Width::S64 {
-                    return Err(SIZED.into());
-                }
-                self.emit(I::I64Const(*n as i64));
+                note(|| format!("integer {}", width.get().name()));
+                self.emit(I::I64Const(ints::repr(*n)));
             }
             Expr::Float(x) => self.emit(I::F64Const((*x).into())),
             Expr::Str(s) => self.text(c, s),
@@ -656,19 +679,30 @@ impl FnGen {
             }
             Expr::Unary(op, operand) => {
                 let ty = self.ty(c, operand);
+                note(|| format!("unary {} {}", unary_text(*op), kind(c.checker, &ty)));
                 self.expr(c, operand)?;
-                match (op, ty) {
-                    (UnOp::Neg, Ty::Int) => self.emit(I::Call(rt::func::neg)),
-                    (UnOp::Neg, Ty::Float) => self.emit(I::F64Neg),
-                    (UnOp::Not, _) => self.emit(I::I32Eqz),
-                    (_, ty) => return Err(format!("cannot negate a {ty}")),
+                match op {
+                    UnOp::Neg => match ty {
+                        Ty::Float => self.emit(I::F64Neg),
+                        ty => match ty.width() {
+                            Some(width) => ints::negate(c, self, width)?,
+                            None => return Err(format!("cannot negate a {ty}")),
+                        },
+                    },
+                    UnOp::Not => match ty {
+                        Ty::Bool => self.emit(I::I32Eqz),
+                        ty => match ty.width() {
+                            Some(width) => ints::not(self, width),
+                            None => return Err(format!("! takes a Bool or an integer, not a {ty}")),
+                        },
+                    },
                 }
             }
             Expr::Binary(op, left, right) => {
-                let ty = self.ty(c, left);
+                let (lty, rty) = (self.ty(c, left), self.ty(c, right));
                 self.expr(c, left)?;
                 self.expr(c, right)?;
-                self.binary_op(c, *op, &ty)?;
+                self.binary_op(c, *op, &lty, &rty)?;
             }
             Expr::And(left, right) => {
                 self.expr(c, left)?;
@@ -698,6 +732,7 @@ impl FnGen {
             },
             Expr::Method(receiver, name, args, chosen) => {
                 let chosen = chosen.borrow().clone();
+                note(|| coverage::callee(&chosen).into());
                 match chosen {
                     Callee::Method(method) => self.call_global(c, e, &method, Some(receiver), args)?,
                     Callee::Static(f) => self.call_global(c, e, &f, None, args)?,
@@ -718,6 +753,7 @@ impl FnGen {
             }
             Expr::Index(base, index) => {
                 let ty = self.ty(c, base);
+                note(|| format!("index {}", kind(c.checker, &ty)));
                 self.expr(c, base)?;
                 self.expr(c, index)?;
                 match ty {
@@ -725,6 +761,7 @@ impl FnGen {
                         let get = helpers::list_get(c, &ty);
                         self.emit(I::Call(get));
                     }
+                    Ty::Bytes => self.emit(I::Call(rt::func::bytes_get)),
                     Ty::Str => self.emit(I::Call(rt::func::char_at)),
                     Ty::Range => self.emit(I::Call(rt::func::range_index)),
                     ty => return Err(format!("cannot index a {ty}")),
@@ -782,6 +819,7 @@ impl FnGen {
             Expr::Interp(pieces) => {
                 self.text(c, "");
                 for piece in pieces {
+                    note(|| coverage::piece(piece).into());
                     match piece {
                         Piece::Text(s) => self.text(c, s),
                         Piece::Code(e) => {
@@ -1103,18 +1141,26 @@ impl FnGen {
     /// Check that the value in local `s` (of type `ty`) fits `pattern`,
     /// branching to `fail` if not, and bind the names it binds.
     fn pattern(&mut self, c: &mut Compiler, pattern: &Pattern, s: u32, ty: &Ty, fail: u32) -> Gen {
+        note(|| coverage::pattern(pattern).into());
+        if let Pattern::Int(_) = pattern {
+            note(|| format!("pattern integer {}", kind(c.checker, ty)));
+        }
         match pattern {
             Pattern::Any => {}
             Pattern::Bind(name) => {
                 self.emit(I::LocalGet(s));
                 self.bind_value(c, name, key(pattern), ty);
             }
-            Pattern::Int(n) => {
-                self.emit(I::LocalGet(s));
-                self.emit(I::I64Const(*n as i64));
-                self.emit(I::I64Ne);
-                self.br_if(fail);
-            }
+            Pattern::Int(n) => match ty.width() {
+                // A number the type cannot hold never matches.
+                Some(width) if !width.fits(*n) => self.br(fail),
+                _ => {
+                    self.emit(I::LocalGet(s));
+                    self.emit(I::I64Const(ints::repr(*n)));
+                    self.emit(I::I64Ne);
+                    self.br_if(fail);
+                }
+            },
             Pattern::Bool(b) => {
                 self.emit(I::LocalGet(s));
                 self.emit(I::I32Const(i32::from(*b)));
@@ -1163,16 +1209,22 @@ impl FnGen {
 
     fn for_loop(&mut self, c: &mut Compiler, e: &Expr, name: &Rc<str>, iter: &Expr, body: &Block) -> Gen {
         let ty = self.ty(c, iter);
+        note(|| format!("for {}", kind(c.checker, &ty)));
         // A list to walk (a range is walked as numbers).
         let (list_ty, item_ty) = match &ty {
             Ty::List(item) => (ty.clone(), (**item).clone()),
             Ty::Str => (Ty::list(Ty::Str), Ty::Str),
+            Ty::Bytes => (Ty::list(Ty::Sized(Width::U8)), Ty::Sized(Width::U8)),
             Ty::Range => (Ty::Range, Ty::Int),
             ty => return Err(format!("cannot loop over a {ty}")),
         };
         self.expr(c, iter)?;
-        if ty == Ty::Str {
-            self.emit(I::Call(rt::func::chars));
+        // A string's characters and Bytes' U8s are a new list already.
+        let fresh = matches!(ty, Ty::Str | Ty::Bytes);
+        match ty {
+            Ty::Str => self.emit(I::Call(rt::func::chars)),
+            Ty::Bytes => self.emit(I::Call(rt::func::bytes_list)),
+            _ => {}
         }
         let item_val = c.val(&item_ty);
         // i: the index (or for a range, the number); end: where it stops.
@@ -1196,8 +1248,7 @@ impl FnGen {
         } else {
             // A copy of the items as the loop starts, as the interpreter
             // walks a copy: what the body does to the list does not
-            // change what it walks. (A string's characters are a new
-            // list already.)
+            // change what it walks.
             let Lowered::List { list, array } = c.lower(&list_ty) else {
                 return Err("not a list".into());
             };
@@ -1212,7 +1263,7 @@ impl FnGen {
             self.emit(I::LocalTee(n));
             self.emit(I::I64ExtendI32U);
             self.emit(I::LocalSet(end));
-            if ty == Ty::Str {
+            if fresh {
                 self.emit(I::LocalGet(l));
                 self.emit(I::StructGet {
                     struct_type_index: list,
@@ -1275,72 +1326,60 @@ impl FnGen {
         Ok(())
     }
 
-    /// `op` on the two values of type `ty` on the stack.
-    fn binary_op(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty) -> Gen {
+    /// `op` on the two values on the stack, of types `ty` and (the right,
+    /// which differs only for a shift) `right`.
+    pub(super) fn binary_op(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, right: &Ty) -> Gen {
         use BinOp::*;
-        match (op, ty) {
-            (Eq | Ne, ty) => {
+        note(|| format!("binary {op} {} {}", kind(c.checker, ty), kind(c.checker, right)));
+        if let (Some(width), Some(by)) = (ty.width(), right.width()) {
+            return ints::binary(c, self, op, width, by);
+        }
+        match op {
+            Eq | Ne => {
                 self.equal(c, ty)?;
                 if op == Ne {
                     self.emit(I::I32Eqz);
                 }
             }
-            (Add, Ty::Int) => self.emit(I::Call(rt::func::add)),
-            (Sub, Ty::Int) => self.emit(I::Call(rt::func::sub)),
-            (Mul, Ty::Int) => self.emit(I::Call(rt::func::mul)),
-            (Div, Ty::Int) => self.emit(I::Call(rt::func::div)),
-            (Rem, Ty::Int) => self.emit(I::Call(rt::func::rem)),
-            (BitAnd, Ty::Int) => self.emit(I::I64And),
-            (BitOr, Ty::Int) => self.emit(I::I64Or),
-            (BitXor, Ty::Int) => self.emit(I::I64Xor),
-            (Shl | Shr, Ty::Int) => {
-                // A shift by less than 0 or more than 63 bits fails.
-                let b = self.local(ValType::I64);
-                self.emit(I::LocalSet(b));
-                self.emit(I::LocalGet(b));
-                self.emit(I::I64Const(64));
-                self.emit(I::I64GeU);
-                self.open(I::If(BlockType::Empty));
-                self.text(c, "cannot shift an Int by ");
-                self.emit(I::LocalGet(b));
-                self.emit(I::Call(rt::func::int_to_str));
-                self.emit(I::Call(rt::func::concat));
-                self.text(c, ": it has 64 bits");
-                self.emit(I::Call(rt::func::concat));
-                self.emit(I::Call(rt::func::fail));
-                self.close();
-                self.emit(I::LocalGet(b));
-                self.emit(if op == Shl { I::I64Shl } else { I::I64ShrS });
-            }
-            (Add, Ty::Float) => self.emit(I::F64Add),
-            (Sub, Ty::Float) => self.emit(I::F64Sub),
-            (Mul, Ty::Float) => self.emit(I::F64Mul),
-            (Div, Ty::Float) => self.emit(I::F64Div),
-            (Rem, Ty::Float) => self.emit(I::Call(rt::func::fmod)),
-            (Add, Ty::Str) => self.emit(I::Call(rt::func::concat)),
-            (Add, Ty::List(_)) => {
-                let concat = helpers::list_concat(c, ty);
-                self.emit(I::Call(concat));
-            }
-            (Lt, Ty::Int) => self.emit(I::I64LtS),
-            (Le, Ty::Int) => self.emit(I::I64LeS),
-            (Gt, Ty::Int) => self.emit(I::I64GtS),
-            (Ge, Ty::Int) => self.emit(I::I64GeS),
-            (Lt, Ty::Float) => self.emit(I::F64Lt),
-            (Le, Ty::Float) => self.emit(I::F64Le),
-            (Gt, Ty::Float) => self.emit(I::F64Gt),
-            (Ge, Ty::Float) => self.emit(I::F64Ge),
-            (Lt | Le | Gt | Ge, Ty::Str) => {
-                self.emit(I::Call(rt::func::str_cmp));
-                self.emit(I::I32Const(0));
-                self.emit(match op {
-                    Lt => I::I32LtS,
-                    Le => I::I32LeS,
-                    Gt => I::I32GtS,
-                    _ => I::I32GeS,
-                });
-            }
-            (op, ty) => return Err(format!("cannot use {op} on {ty}")),
+            Add => match ty {
+                Ty::Float => self.emit(I::F64Add),
+                Ty::Str => self.emit(I::Call(rt::func::concat)),
+                Ty::Bytes => self.emit(I::Call(rt::func::bytes_concat)),
+                Ty::List(_) => {
+                    let concat = helpers::list_concat(c, ty);
+                    self.emit(I::Call(concat));
+                }
+                ty => return Err(format!("cannot use {op} on {ty}")),
+            },
+            Sub | Mul | Div | Rem => match ty {
+                Ty::Float => self.emit(match op {
+                    Sub => I::F64Sub,
+                    Mul => I::F64Mul,
+                    Div => I::F64Div,
+                    _ => I::Call(rt::func::fmod),
+                }),
+                ty => return Err(format!("cannot use {op} on {ty}")),
+            },
+            Lt | Le | Gt | Ge => match ty {
+                Ty::Float => self.emit(match op {
+                    Lt => I::F64Lt,
+                    Le => I::F64Le,
+                    Gt => I::F64Gt,
+                    _ => I::F64Ge,
+                }),
+                Ty::Str => {
+                    self.emit(I::Call(rt::func::str_cmp));
+                    self.emit(I::I32Const(0));
+                    self.emit(match op {
+                        Lt => I::I32LtS,
+                        Le => I::I32LeS,
+                        Gt => I::I32GtS,
+                        _ => I::I32GeS,
+                    });
+                }
+                ty => return Err(format!("cannot use {op} on {ty}")),
+            },
+            BitAnd | BitOr | BitXor | Shl | Shr => return Err(format!("{op} works on integers, not {ty}")),
         }
         Ok(())
     }
@@ -1348,8 +1387,9 @@ impl FnGen {
     /// Whether the two values of type `ty` on the stack are equal, as an i32.
     pub(super) fn equal(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
         match ty {
-            Ty::Int => self.emit(I::I64Eq),
+            Ty::Int | Ty::Sized(_) => self.emit(I::I64Eq),
             Ty::Float => self.emit(I::F64Eq),
+            Ty::Bytes => self.emit(I::Call(rt::func::bytes_eq)),
             Ty::Nil | Ty::Bool | Ty::Var(_) | Ty::Param(_) => self.emit(I::I32Eq),
             Ty::Str => self.emit(I::Call(rt::func::str_eq)),
             Ty::Fn(..) => self.emit(I::RefEq),
@@ -1372,173 +1412,17 @@ impl FnGen {
     }
 
     /// A call of the built-in `name` (the method-call form passes the
-    /// receiver first).
+    /// receiver first): its arguments, then its compiled form.
     fn builtin(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[&Expr]) -> Gen {
+        let builtin = crate::builtins::find(name).ok_or_else(|| format!("{name} is not defined"))?;
         let tys: Vec<Ty> = args.iter().map(|a| self.ty(c, a)).collect();
         let result = self.ty(c, e);
-        match name {
-            "print" | "str" => {
-                // Every argument first, then how each shows: a list an
-                // argument changes shows as it is after.
-                let mut values = Vec::new();
-                for (arg, ty) in args.iter().zip(&tys) {
-                    self.expr(c, arg)?;
-                    let val = c.val(ty);
-                    let local = self.local(val);
-                    self.emit(I::LocalSet(local));
-                    values.push(local);
-                }
-                if args.is_empty() {
-                    self.text(c, "");
-                }
-                for (i, (local, ty)) in values.into_iter().zip(&tys).enumerate() {
-                    if i > 0 {
-                        self.text(c, " ");
-                        self.emit(I::Call(rt::func::concat));
-                    }
-                    self.emit(I::LocalGet(local));
-                    self.display(c, ty)?;
-                    if i > 0 {
-                        self.emit(I::Call(rt::func::concat));
-                    }
-                }
-                if name == "print" {
-                    self.emit(I::Call(rt::func::print));
-                    self.emit(I::I32Const(0));
-                }
-                return Ok(());
-            }
-            "assert" => {
-                self.eval_all(c, args)?;
-                let why = self.local(reference(rt::ty::bytes));
-                self.emit(I::LocalSet(why));
-                self.emit(I::I32Eqz);
-                self.open(I::If(BlockType::Empty));
-                self.emit(I::LocalGet(why));
-                self.emit(I::Call(rt::func::fail_assert));
-                self.close();
-                self.emit(I::I32Const(0));
-                return Ok(());
-            }
-            _ => {}
+        note(|| format!("call {name}/{}", tys.len()));
+        for (i, ty) in tys.iter().enumerate() {
+            note(|| format!("call {name}/{} {i} {}", tys.len(), kind(c.checker, ty)));
         }
         self.eval_all(c, args)?;
-        match (name, &tys[..]) {
-            ("len", [Ty::List(_)]) => {
-                let Lowered::List { list, .. } = c.lower(&tys[0]) else {
-                    unreachable!()
-                };
-                self.emit(I::StructGet {
-                    struct_type_index: list,
-                    field_index: 0,
-                });
-                self.emit(I::I64ExtendI32U);
-            }
-            ("len", [Ty::Str]) => self.emit(I::Call(rt::func::str_len)),
-            ("len", [Ty::Range]) => {
-                let r = self.local(reference(rt::ty::range));
-                self.emit(I::LocalTee(r));
-                self.emit(I::StructGet {
-                    struct_type_index: rt::ty::range,
-                    field_index: 0,
-                });
-                self.emit(I::LocalGet(r));
-                self.emit(I::StructGet {
-                    struct_type_index: rt::ty::range,
-                    field_index: 1,
-                });
-                self.emit(I::Call(rt::func::range_len));
-            }
-            ("push", [list @ Ty::List(_), _]) => {
-                let push = helpers::list_push(c, list);
-                self.emit(I::Call(push));
-                self.emit(I::I32Const(0));
-            }
-            ("pop", [list @ Ty::List(_)]) => {
-                let pop = helpers::list_pop(c, list);
-                self.emit(I::Call(pop));
-            }
-            ("list", [Ty::Range]) => {
-                let r = self.local(reference(rt::ty::range));
-                self.emit(I::LocalTee(r));
-                self.emit(I::StructGet {
-                    struct_type_index: rt::ty::range,
-                    field_index: 0,
-                });
-                self.emit(I::LocalGet(r));
-                self.emit(I::StructGet {
-                    struct_type_index: rt::ty::range,
-                    field_index: 1,
-                });
-                self.emit(I::Call(rt::func::range_list));
-            }
-            ("list", [Ty::Str]) => self.emit(I::Call(rt::func::chars)),
-            ("list", [list @ Ty::List(_)]) => {
-                let len = self.local(ValType::I64);
-                let l = c.val(list);
-                let tmp = self.local(l);
-                self.emit(I::LocalTee(tmp));
-                let Lowered::List { list: st, .. } = c.lower(list) else {
-                    unreachable!()
-                };
-                self.emit(I::StructGet {
-                    struct_type_index: st,
-                    field_index: 0,
-                });
-                self.emit(I::I64ExtendI32U);
-                self.emit(I::LocalSet(len));
-                self.emit(I::LocalGet(tmp));
-                self.emit(I::I64Const(0));
-                self.emit(I::LocalGet(len));
-                let slice = helpers::list_slice(c, list);
-                self.emit(I::Call(slice));
-            }
-            ("int", [Ty::Int]) | ("float", [Ty::Float]) => {}
-            ("int", [Ty::Float]) => self.emit(I::Call(rt::func::float_to_int)),
-            ("int", [Ty::Str]) => self.emit(I::Call(rt::func::parse_int)),
-            ("float", [Ty::Int]) => self.emit(I::F64ConvertI64S),
-            ("float", [Ty::Str]) => self.emit(I::Call(rt::func::parse_float)),
-            ("join", _) => self.emit(I::Call(rt::func::join)),
-            ("split", _) => self.emit(I::Call(rt::func::split)),
-            ("abs", [Ty::Int]) => self.emit(I::Call(rt::func::abs)),
-            ("abs", [Ty::Float]) => self.emit(I::F64Abs),
-            ("sqrt", _) => self.emit(I::F64Sqrt),
-            ("min" | "max", [ty, _]) => {
-                let val = c.val(ty);
-                let b = self.local(val);
-                let a = self.local(val);
-                self.emit(I::LocalSet(b));
-                self.emit(I::LocalSet(a));
-                // `a <= b` picks a for min and b for max.
-                if name == "min" {
-                    self.emit(I::LocalGet(a));
-                    self.emit(I::LocalGet(b));
-                } else {
-                    self.emit(I::LocalGet(b));
-                    self.emit(I::LocalGet(a));
-                }
-                self.emit(I::LocalGet(a));
-                self.emit(I::LocalGet(b));
-                self.binary_op(c, BinOp::Le, ty)?;
-                self.emit(I::TypedSelect(val));
-            }
-            ("sort", [Ty::List(item)]) => self.emit(I::Call(match **item {
-                Ty::Int => rt::func::sort_int,
-                Ty::Float => rt::func::sort_float,
-                _ => rt::func::sort_str,
-            })),
-            ("slice", [Ty::Str, ..]) => self.emit(I::Call(rt::func::str_slice)),
-            ("slice", [list @ Ty::List(_), ..]) => {
-                let slice = helpers::list_slice(c, list);
-                self.emit(I::Call(slice));
-            }
-            _ => {
-                let tys: Vec<String> = tys.iter().map(Ty::to_string).collect();
-                return Err(format!("{name}({}) is not compiled yet", tys.join(", ")));
-            }
-        }
-        let _ = result;
-        Ok(())
+        (builtin.compile)(self, c, &tys, &result)
     }
 
     fn eval_all(&mut self, c: &mut Compiler, args: &[&Expr]) -> Gen {
@@ -1558,4 +1442,12 @@ pub fn emit_zero(f: &mut FnGen, val: ValType) {
         ValType::Ref(r) => I::RefNull(r.heap_type),
         _ => unreachable!(),
     });
+}
+
+/// How a unary operator is written.
+pub fn unary_text(op: UnOp) -> &'static str {
+    match op {
+        UnOp::Neg => "-",
+        UnOp::Not => "!",
+    }
 }

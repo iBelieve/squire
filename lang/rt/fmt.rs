@@ -144,6 +144,31 @@ pub extern "C" fn sq_fmt_int(n: i64, out: *mut u8) -> usize {
     write(out, 20, format_args!("{n}"))
 }
 
+/// A U64 in decimal. At most 20 bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn sq_fmt_u64(n: u64, out: *mut u8) -> usize {
+    write(out, 20, format_args!("{n}"))
+}
+
+/// `bits` in hex, with at least `digits` digits (`hex(x)`). At most 16
+/// bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn sq_fmt_hex(bits: u64, digits: usize, out: *mut u8) -> usize {
+    write(out, 16, format_args!("{bits:0digits$x}"))
+}
+
+/// 1 if the `len` bytes at `ptr` are UTF-8.
+///
+/// # Safety
+///
+/// `ptr` and `len` are bytes in memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sq_utf8(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: as the caller promises.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    i32::from(core::str::from_utf8(bytes).is_ok())
+}
+
 /// A string quoted as source text (Rust's `{:?}`): at most `6 * len + 2`
 /// bytes.
 ///

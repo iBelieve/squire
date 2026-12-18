@@ -1,0 +1,75 @@
+// Bytes: making them, reading and writing numbers, and what fails.
+let b = bytes("héllo")
+print(b, len(b), b[1], utf8(b), utf8(bytes([u8(255)])), hex(b), hex(bytes(0)))
+print(bytes(3), bytes([u8(1), 2, 255]), bytes(b) == b, bytes(b) != bytes("x"), list(b))
+push(b, 33)
+print(pop(b), b == bytes("héllo"), b + bytes(2), slice(b, 1, 3), list(bytes(0)))
+b[0] = 72
+b[1] += 1
+b[2] <<= 1
+for x in slice(b, 0, 3) {
+    print(x)
+}
+let n = bytes(8)
+set_be(n, 0, u16(258))
+set_le(n, 2, u32(16909060))
+set_be(n, 4, s16(-2))
+print(n, u16_be(n, 0), u16_le(n, 0), u32_le(n, 2), u32_be(n, 4), u64_be(n, 0), u64_le(n, 0))
+let all = bytes(64)
+set_be(all, 0, u8(1))
+set_le(all, 1, u8(2))
+set_be(all, 2, u16(772))
+set_le(all, 4, u16(772))
+set_be(all, 6, u32(84281096))
+set_le(all, 10, u32(84281096))
+set_be(all, 14, u64(72623859790382856))
+set_le(all, 22, u64(72623859790382856))
+set_be(all, 30, s8(-1))
+set_le(all, 31, s8(-2))
+set_be(all, 32, s16(-3))
+set_le(all, 34, s16(-3))
+set_be(all, 36, s32(-4))
+set_le(all, 40, s32(-4))
+set_be(all, 44, int(-5))
+set_le(all, 52, int(-5))
+print(all)
+print(u16_be(all, 2), u16_le(all, 4), u32_be(all, 6), u32_le(all, 10), u64_be(all, 14), u64_le(all, 22), u64_be(all, 44), u64_le(all, 52))
+print(b.len(), b.hex(), str(b), [b], "{b}")
+let header = bytes([u8(0x12), 0x34, 0x00, 0x35, 0x00, 0x1c, 0xab, 0xcd])
+print("ports", u16_be(header, 0), u16_be(header, 2), "length", u16_be(header, 4), "checksum", hex(u16_be(header, 6)))
+---
+print(u16_be(bytes(3), 2))
+---
+print(u32_le(bytes(3), -1))
+---
+print(u64_be(bytes(8), 1))
+---
+set_be(bytes(1), 0, u16(1))
+---
+set_le(bytes(3), 4, u8(1))
+---
+print(pop(bytes(0)))
+---
+print(bytes(-1))
+---
+print(bytes(2000000))
+---
+print(bytes(3)[3])
+---
+let b = bytes(3)
+b[-1] = 1
+---
+print(slice(bytes(3), 2, 5))
+---
+print(slice(bytes(3), 2, 1))
+---
+let b = bytes(3)
+b[0] = 255
+b[0] += 1
+---
+let big = bytes(1048576)
+push(big, 1)
+---
+print(bytes(600000) + bytes(600000))
+---
+print(hex(bytes(600000)))
