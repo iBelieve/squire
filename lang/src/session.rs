@@ -3,7 +3,7 @@
 use crate::ast::{Block, StmtKind};
 use crate::builtins::BUILTINS;
 use crate::check::{Body, Checker, Kind, Shown};
-use crate::interp::Interp;
+use crate::interp::{Interp, is_place};
 use crate::parser::parse;
 use crate::value::Value;
 use std::collections::BTreeSet;
@@ -61,6 +61,10 @@ const HELP: &[&str] = &[
     "                                  c.count += 1 changes it for every name it has",
     "  fn Counter.new(name: Str) -> Counter { ... }    a static function: Counter.new(\"a\")",
     "                                  Counter(\"a\") calls Counter.new too",
+    "  resource File { name: Str }     one owner; File.drop(self) runs when it is done:",
+    "  fn File.drop(self) { ... }        at the end of the owner's block, or drop(f)",
+    "  fn close(own f: File) { ... }   own takes a resource (f cannot be used after);",
+    "                                  other parameters only lend it for the call",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
     "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",
@@ -124,25 +128,51 @@ impl Session {
         let mut out = Vec::new();
         for (stmt, shown) in program.stmts.iter().zip(shown) {
             let result = self.interp.run_top(stmt);
+            // A resource made and not kept ends after it is shown.
+            let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr));
             // What a statement shows counts against the output limit too.
             let shown = match (result, shown) {
                 (Err(e), _) => Err(e.report(multiline)),
-                (Ok(value), Shown::Value(ty)) => self.interp.print(&format!("{} : {ty}", value.repr())),
+                (Ok(value), Shown::Value(ty)) => {
+                    let printed = self.interp.print(&format!("{} : {ty}", value.repr()));
+                    let dropped = self.interp.finish_value(made.then_some(value));
+                    printed.and(dropped)
+                }
                 (Ok(_), Shown::Defined(name, ty)) => self.interp.print(&format!("{name} : {ty}")),
                 (Ok(_), Shown::Note(note)) => self.interp.print(&note),
-                (Ok(_), Shown::Nothing) => Ok(()),
+                (Ok(value), Shown::Nothing) => self.interp.finish_value(made.then_some(value)),
             };
             out.append(&mut self.interp.output);
             if let Err(e) = shown {
-                if !e.starts_with("error: ") {
-                    out.push(format!("error: {e}"));
-                } else {
-                    out.push(e);
-                }
+                out.push(as_error(e));
+                // Resources the failed input put in globals go with it.
+                let doomed: Vec<Value> = self
+                    .interp
+                    .globals
+                    .iter()
+                    .filter(|(name, value)| {
+                        value.resource_ptr().is_some()
+                            && saved_values.0.get(*name).and_then(Value::resource_ptr) != value.resource_ptr()
+                    })
+                    .map(|(_, value)| value.clone())
+                    .collect();
                 self.checker.restore(saved_types);
                 (self.interp.globals, self.interp.types) = saved_values;
-                break;
+                self.interp.start();
+                self.interp.retired = doomed;
+                let dropped = self.interp.finish();
+                out.append(&mut self.interp.output);
+                if let Err(e) = dropped {
+                    out.push(as_error(e));
+                }
+                return out;
             }
+        }
+        // Globals defined again drop what they held, once all is done.
+        let dropped = self.interp.finish();
+        out.append(&mut self.interp.output);
+        if let Err(e) = dropped {
+            out.push(as_error(e));
         }
         out
     }
@@ -173,6 +203,7 @@ impl Session {
                     .collect();
                 lines.extend(self.checker.types().iter().map(|(name, info)| {
                     let kind = match info.body {
+                        Body::Record(_) if info.resource => "resource",
                         Body::Record(_) if info.class => "class",
                         Body::Record(_) => "record",
                         Body::Enum(_) => "enum",
@@ -230,10 +261,26 @@ impl Session {
                 Err(e) => vec![format!("syntax error: {}", e.message)],
             },
             "reset" => {
+                self.interp.start();
+                let dropped = self.interp.drop_globals();
+                let mut out = std::mem::take(&mut self.interp.output);
+                if let Err(e) = dropped {
+                    out.push(e);
+                }
                 *self = Session::default();
-                vec!["forgot your definitions".into()]
+                out.push("forgot your definitions".into());
+                out
             }
             _ => vec![format!("unknown command :{command} (try :help)")],
         }
+    }
+}
+
+/// `e` as an error line: `error: ...`.
+fn as_error(e: String) -> String {
+    if e.starts_with("error: ") {
+        e
+    } else {
+        format!("error: {e}")
     }
 }
