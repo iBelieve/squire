@@ -162,7 +162,7 @@ fn type_errors_stop_a_program_before_it_runs() {
     );
     assert_eq!(
         one("len(1)"),
-        "type error: len: takes a list, string or range, not Int"
+        "type error: len: takes a list, string, Bytes or range, not Int"
     );
     assert_eq!(
         one("let print = 1"),
@@ -968,7 +968,256 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         one("fn Nope.x(self) {}"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, Float, Str, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+    );
+}
+
+#[test]
+fn sized_integers() {
+    assert_eq!(one("let b: U8 = 200"), "b : U8");
+    assert_eq!(eval(&["let b: U8 = 200", "b + 55"]), ["255 : U8"]);
+    assert_eq!(eval(&["let b: U8 = 200", "b + 56"]), ["error: U8 overflow in +"]);
+    assert_eq!(
+        one("let b: U8 = 256"),
+        "type error: 256 does not fit in a U8 (0 to 255)"
+    );
+    assert_eq!(
+        one("let b: U8 = -1"),
+        "type error: -1 does not fit in a U8 (0 to 255)"
+    );
+    assert_eq!(eval(&["let s: S8 = -128", "s"]), ["-128 : S8"]);
+    assert_eq!(eval(&["let s: S8 = -128", "-s"]), ["error: S8 overflow in -"]);
+    assert_eq!(
+        one("10000000000000000000"),
+        "type error: 10000000000000000000 does not fit in an Int (-9223372036854775808 to 9223372036854775807): a U64 holds it"
+    );
+    assert_eq!(one("u64(0xFFFF_FFFF_FFFF_FFFF)"), "18446744073709551615 : U64");
+    assert_eq!(one("-9223372036854775808"), "-9223372036854775808 : Int");
+    // A literal takes the type it is used as; with nothing to say, Int.
+    assert_eq!(one("u8(1) + 1"), "2 : U8");
+    assert_eq!(one("1 + u16(2)"), "3 : U16");
+    assert_eq!(one("let xs: List<U8> = [1, 2]"), "xs : List<U8>");
+    assert_eq!(one("let xss: List<List<U8>> = [[1]]"), "xss : List<List<U8>>");
+    assert_eq!(one("fn f() -> U32 { 7 }"), "f : fn() -> U32");
+    assert_eq!(one("[u8(3), 1, 2].sort()"), "[1, 2, 3] : List<U8>");
+    assert_eq!(one("min(u8(3), 2)"), "2 : U8");
+    assert_eq!(one("u8(7) / 2 < 4"), "true : Bool");
+    // No implicit conversions.
+    assert_eq!(
+        eval(&["let a: U8 = 1", "let b: U16 = 2", "a + b"]),
+        ["type error: cannot use + on U8 and U16: int(x), u8(x), s32(x) and the like convert"]
+    );
+    assert_eq!(
+        one("u8(1) + 1.0"),
+        "type error: cannot use + on U8 and Float: float(x) converts"
+    );
+    assert_eq!(one("let s: Str = 1"), "type error: s should be Str, not Int");
+    assert_eq!(one("-u8(1)"), "type error: cannot negate a U8: it has no sign");
+    // Conversions check that the number fits.
+    assert_eq!(one("u8(300)"), "type error: 300 does not fit in a U8 (0 to 255)");
+    assert_eq!(
+        eval(&["let n = 300", "u8(n)"]),
+        ["error: u8: 300 does not fit in a U8 (0 to 255)"]
+    );
+    assert_eq!(one("int(u64(5)) + 1"), "6 : Int");
+    assert_eq!(
+        one("int(u64(0xFFFF_FFFF_FFFF_FFFF))"),
+        "error: int: 18446744073709551615 does not fit in an Int (-9223372036854775808 to 9223372036854775807)"
+    );
+    assert_eq!(one("float(s16(-3))"), "-3.0 : Float");
+    assert_eq!(one("abs(s8(-5))"), "5 : S8");
+    assert_eq!(one("signed(u8(255))"), "-1 : S8");
+    assert_eq!(one("unsigned(-1)"), "18446744073709551615 : U64");
+    assert_eq!(
+        one("signed(-1)"),
+        "type error: signed: takes an unsigned integer, not Int"
+    );
+    assert_eq!(one("wrapping_add(u8(250), 10)"), "4 : U8");
+    assert_eq!(one("u8(3).wrapping_sub(4)"), "255 : U8");
+    assert_eq!(
+        one("u64(0xFFFF_FFFF_FFFF_FFFF).wrapping_mul(0xFFFF_FFFF_FFFF_FFFF)"),
+        "1 : U64"
+    );
+    assert_eq!(one("s8(127).wrapping_add(1)"), "-128 : S8");
+    assert_eq!(one("hex(u16(0xab))"), "\"00ab\" : Str");
+    assert_eq!(one("hex(255)"), "\"ff\" : Str");
+    assert_eq!(one("hex(s8(-1))"), "\"ff\" : Str");
+    // Patterns can be of any integer type, and must fit it.
+    assert_eq!(
+        one("match u8(3) { 0 => \"zero\", 3 => \"three\", _ => \"other\" }"),
+        "\"three\" : Str"
+    );
+    assert_eq!(
+        one("match u8(3) { 300 => 1, _ => 2 }"),
+        "type error: 300 does not fit in a U8 (0 to 255)"
+    );
+    assert_eq!(
+        one("match \"a\" { 1 => 1, _ => 2 }"),
+        "type error: the pattern 1 is an Int, but this matches a Str"
+    );
+    // Methods on sized types and Bytes.
+    assert_eq!(
+        eval(&[
+            "fn U8.is_digit(self) -> Bool { self >= 0x30 && self <= 0x39 }",
+            "fn Bytes.digits(self) -> Int { var n = 0; for b in self { if b.is_digit() { n += 1 } }; n }",
+            "bytes(\"a1b22\").digits()"
+        ]),
+        ["3 : Int"]
+    );
+    assert_eq!(
+        eval(&[
+            "fn total(xs: List<U8>) -> U32 {\n  var t: U32 = 0\n  for x in xs { t += u32(x) }\n  t\n}",
+            "total([1, 2, 255])"
+        ]),
+        ["258 : U32"]
+    );
+}
+
+#[test]
+fn bit_operators() {
+    assert_eq!(one("0xf0 | 0x0f"), "255 : Int");
+    assert_eq!(one("0xff & 0b1010"), "10 : Int");
+    assert_eq!(one("0xff ^ 0x0f"), "240 : Int");
+    assert_eq!(one("1 << 4"), "16 : Int");
+    assert_eq!(one("-16 >> 2"), "-4 : Int");
+    assert_eq!(one("!0"), "-1 : Int");
+    assert_eq!(one("!u8(0x0f)"), "240 : U8");
+    // Shifts drop the bits shifted out; >> keeps a signed number's sign.
+    assert_eq!(one("u8(0x81) << 1"), "2 : U8");
+    assert_eq!(one("u8(0xf0) >> 4"), "15 : U8");
+    assert_eq!(one("s8(-16) >> 2"), "-4 : S8");
+    assert_eq!(one("u16(1) << u8(15)"), "32768 : U16");
+    assert_eq!(one("u8(1) << 8"), "error: cannot shift a U8 by 8: it has 8 bits");
+    assert_eq!(one("1 << -1"), "error: cannot shift a Int by -1: it has 64 bits");
+    // They bind tighter than comparisons, as in Rust.
+    assert_eq!(one("6 & 4 == 4"), "true : Bool");
+    assert_eq!(one("1 | 2 ^ 3 & 4 << 1"), "3 : Int");
+    assert_eq!(
+        eval(&[
+            "var f: U8 = 1",
+            "f <<= 3",
+            "f |= 1",
+            "f ^= 0xff",
+            "f &= 0x7f",
+            "f >>= 1",
+            "f"
+        ]),
+        ["59 : U8"]
+    );
+    assert_eq!(one("1.5 & 1.0"), "type error: & works on integers, not Float");
+    assert_eq!(
+        one("1 << 1.0"),
+        "type error: << shifts by an integer, not a Float"
+    );
+}
+
+#[test]
+fn bytes() {
+    assert_eq!(one("let b = bytes(4)"), "b : Bytes");
+    assert_eq!(one("bytes(2)"), "bytes([0x00, 0x00]) : Bytes");
+    assert_eq!(one("bytes(\"hi\")"), "bytes([0x68, 0x69]) : Bytes");
+    assert_eq!(one("bytes([1, 0xff])"), "bytes([0x01, 0xff]) : Bytes");
+    assert_eq!(
+        one("bytes([256])"),
+        "type error: 256 does not fit in a U8 (0 to 255)"
+    );
+    assert_eq!(one("utf8(bytes(\"hé\"))"), "Some(\"hé\") : Option<Str>");
+    assert_eq!(one("utf8(bytes([0xff]))"), "None : Option<Str>");
+    assert_eq!(
+        eval(&["var b = bytes(2)", "b[0] = 0xab", "b[1] += 1", "b"]),
+        ["bytes([0xab, 0x01]) : Bytes"]
+    );
+    assert_eq!(
+        eval(&["let b = bytes(2)", "b[1] = 256"]),
+        ["type error: 256 does not fit in a U8 (0 to 255)"]
+    );
+    assert_eq!(
+        eval(&["let b = bytes(2)", "b[2]"]),
+        ["error: index 2 is out of range (the length is 2)"]
+    );
+    assert_eq!(
+        one("bytes([1, 2]) + bytes([3])"),
+        "bytes([0x01, 0x02, 0x03]) : Bytes"
+    );
+    assert_eq!(one("bytes([1, 2, 3]).slice(1, 3)"), "bytes([0x02, 0x03]) : Bytes");
+    assert_eq!(one("list(bytes([1, 2]))"), "[1, 2] : List<U8>");
+    assert_eq!(one("bytes([1, 2]) == bytes([1, 2])"), "true : Bool");
+    assert_eq!(one("hex(bytes([0xde, 0xad, 1]))"), "\"dead01\" : Str");
+    assert_eq!(
+        eval(&[
+            "let b = bytes(0)",
+            "b.push(7)",
+            "b.push(9)",
+            "[b.len(), int(b.pop()), b.len()]"
+        ]),
+        ["[2, 9, 1] : List<Int>"]
+    );
+    assert_eq!(
+        eval(&["var t = 0", "for x in bytes([1, 2, 3]) { t += int(x) }", "t"]),
+        ["6 : Int"]
+    );
+    // Bytes are shared and can change, like lists.
+    assert_eq!(
+        eval(&["let a = bytes(1)", "let b = a", "b[0] = 1", "a"]),
+        ["bytes([0x01]) : Bytes"]
+    );
+    assert_eq!(
+        eval(&["let a = bytes(1)", "let b = bytes(a)", "b[0] = 1", "a"]),
+        ["bytes([0x00]) : Bytes"]
+    );
+    assert_eq!(one("bytes(-1)"), "error: bytes: cannot make -1 bytes");
+}
+
+#[test]
+fn numbers_in_bytes() {
+    let b = "let b = bytes([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0])";
+    assert_eq!(eval(&[b, "b.u16_be(0)"]), ["4660 : U16"]);
+    assert_eq!(eval(&[b, "hex(b.u16_le(0))"]), ["\"3412\" : Str"]);
+    assert_eq!(eval(&[b, "hex(b.u32_be(4))"]), ["\"9abcdef0\" : Str"]);
+    assert_eq!(eval(&[b, "hex(b.u32_le(4))"]), ["\"f0debc9a\" : Str"]);
+    assert_eq!(eval(&[b, "hex(b.u64_be(0))"]), ["\"123456789abcdef0\" : Str"]);
+    assert_eq!(eval(&[b, "hex(b.u64_le(0))"]), ["\"f0debc9a78563412\" : Str"]);
+    assert_eq!(eval(&[b, "signed(b.u16_be(6))"]), ["-8464 : S16"]);
+    assert_eq!(
+        eval(&[b, "b.u32_be(5)"]),
+        ["error: u32_be: 4 bytes at 5 are not within the 8 there are"]
+    );
+    assert_eq!(
+        eval(&[b, "b.u16_be(-1)"]),
+        ["error: u16_be: 2 bytes at -1 are not within the 8 there are"]
+    );
+    assert_eq!(
+        eval(&[
+            "let b = bytes(17)",
+            "b.set_be(0, u16(0x1234))",
+            "b.set_le(2, u16(0x1234))",
+            "b.set_be(4, u32(0xdeadbeef))",
+            "let n = -2",
+            "b.set_le(8, n)",
+            "b.set_be(16, s8(-1))",
+            "hex(b)"
+        ]),
+        ["\"12343412deadbeeffeffffffffffffffff\" : Str"]
+    );
+    assert_eq!(
+        eval(&["let b = bytes(4)", "b.set_be(0, 1)"]),
+        ["type error: set_be: cannot tell how many bytes to write: give the value a type, like u16(x)"]
+    );
+    assert_eq!(
+        eval(&["let b = bytes(4)", "b.set_be(2, u32(1))"]),
+        ["error: set_be: 4 bytes at 2 are not within the 4 there are"]
+    );
+}
+
+#[test]
+fn a_binary_packet_decodes_into_a_record() {
+    assert_eq!(
+        eval(&[
+            "record Udp { src: U16, dst: U16, len: U16, sum: U16 }",
+            "fn udp(b: Bytes) -> Option<Udp> {\n  if b.len() < 8 { return None }\n  Some(Udp { src: b.u16_be(0), dst: b.u16_be(2), len: b.u16_be(4), sum: b.u16_be(6) })\n}",
+            "udp(bytes([0x30, 0x39, 0x00, 0x35, 0x00, 0x08, 0x00, 0x00]))"
+        ]),
+        ["Some(Udp { src: 12345, dst: 53, len: 8, sum: 0 }) : Option<Udp>"]
     );
 }
 
