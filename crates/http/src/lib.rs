@@ -120,7 +120,12 @@ pub fn read_response(
         .collect();
     let mut response = Response {
         status,
-        reason: reason.to_string(),
+        // The server's words: printable ASCII only, so a terminal can show
+        // them safely.
+        reason: reason
+            .chars()
+            .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+            .collect(),
         headers,
         body: Vec::new(),
         truncated: false,
@@ -140,13 +145,14 @@ pub fn read_response(
     // Whether the body is all there.
     let complete = |body: &[u8]| -> Result<bool, String> {
         Ok(if chunked {
-            dechunk(body)?.is_some()
+            dechunk(body)?.1
         } else {
             length.is_some_and(|length| body.len() >= length)
         })
     };
     body.append(&mut rest);
     let mut ended = false;
+    let mut truncated = false;
     while !complete(&body)? && body.len() <= max_body + MAX_HEADERS {
         match read()? {
             Some(bytes) => body.extend_from_slice(&bytes),
@@ -158,9 +164,13 @@ pub fn read_response(
     }
     let body = if chunked {
         match dechunk(&body)? {
-            Some(body) => body,
-            None if body.len() > max_body => body,
-            None => return Err("the connection closed in the middle of the body".into()),
+            (body, true) => body,
+            // Cut short at the caller's limit: the chunks so far.
+            (decoded, false) if body.len() > max_body => {
+                truncated = true;
+                decoded
+            }
+            (_, false) => return Err("the connection closed in the middle of the body".into()),
         }
     } else {
         if let Some(length) = length
@@ -171,7 +181,7 @@ pub fn read_response(
         }
         body
     };
-    response.truncated = body.len() > max_body || !complete_or_known(chunked, length, ended);
+    response.truncated = truncated || body.len() > max_body || !complete_or_known(chunked, length, ended);
     response.body = body;
     response.body.truncate(max_body);
     Ok(response)
@@ -182,23 +192,26 @@ fn complete_or_known(chunked: bool, length: Option<usize>, ended: bool) -> bool 
     chunked || length.is_some() || ended
 }
 
-/// The body in `bytes`, chunked (RFC 9112, section 7.1), if it is all
-/// there.
-fn dechunk(mut bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+/// The body in `bytes`, chunked (RFC 9112, section 7.1): the chunks that
+/// are all there, and whether the body is complete.
+fn dechunk(mut bytes: &[u8]) -> Result<(Vec<u8>, bool), String> {
     let mut body = Vec::new();
     loop {
         let Some(line_end) = bytes.windows(2).position(|w| w == b"\r\n") else {
-            return Ok(None);
+            return Ok((body, false));
         };
         let line = std::str::from_utf8(&bytes[..line_end]).map_err(|_| "a bad chunk size")?;
         let size = line.split(';').next().unwrap_or_default().trim();
         let size = usize::from_str_radix(size, 16).map_err(|_| format!("a bad chunk size: {size:?}"))?;
         bytes = &bytes[line_end + 2..];
         if size == 0 {
-            return Ok(Some(body));
+            return Ok((body, true));
         }
-        if bytes.len() < size + 2 {
-            return Ok(None);
+        let Some(with_end) = size.checked_add(2) else {
+            return Err(format!("a chunk too big: {size}"));
+        };
+        if bytes.len() < with_end {
+            return Ok((body, false));
         }
         body.extend_from_slice(&bytes[..size]);
         bytes = &bytes[size + 2..];
@@ -325,6 +338,34 @@ mod tests {
         .unwrap();
         assert_eq!(response.body, b"0123");
         assert!(response.truncated);
+    }
+
+    #[test]
+    fn long_chunked_bodies_are_cut_after_decoding() {
+        let chunk = format!("10\r\n{}\r\n", "x".repeat(16));
+        let mut chunks = vec!["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_string()];
+        chunks.extend(std::iter::repeat_n(chunk, 1000));
+        let chunks: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        let response = read_response(reader(&chunks), 100).unwrap();
+        assert_eq!(response.body, "x".repeat(100).as_bytes());
+        assert!(response.truncated);
+    }
+
+    #[test]
+    fn huge_chunk_sizes_are_errors() {
+        let size = format!("{:x}", usize::MAX - 1);
+        let first = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nX");
+        assert!(read_response(reader(&[&first]), 100).is_err());
+    }
+
+    #[test]
+    fn reasons_are_made_safe_for_a_terminal() {
+        let response = read_response(
+            reader(&["HTTP/1.1 200 \x1b]0;hi\x07\u{e9}\r\nContent-Length: 0\r\n\r\n"]),
+            10,
+        )
+        .unwrap();
+        assert_eq!(response.reason, "?]0;hi??");
     }
 
     #[test]

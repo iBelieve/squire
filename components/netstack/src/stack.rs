@@ -218,10 +218,7 @@ impl<L: Link> Stack<L> {
     /// Let smoltcp handle what arrived and what is due, send what it made,
     /// and look after DHCP and closing connections.
     fn poll(&mut self, now: u64) -> Result<(), String> {
-        self.iface.poll(instant(now), &mut self.frames, &mut self.sockets);
-        for frame in self.frames.to_send.drain(..) {
-            self.link.send(frame)?;
-        }
+        self.exchange(now)?;
         if let Some(dhcp) = self.dhcp {
             match self.sockets.get_mut::<dhcpv4::Socket>(dhcp).poll() {
                 None => {}
@@ -254,19 +251,38 @@ impl<L: Link> Stack<L> {
                 }
             }
         }
-        let sockets = &mut self.sockets;
-        self.closing.retain(|&(handle, reset_at)| {
-            let socket = sockets.get_mut::<tcp::Socket>(handle);
-            let gone = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
-            if gone || now >= reset_at {
-                // A reset, if it was still open, goes out with the next
-                // poll; the socket is gone then either way.
+        // Reset dropped connections that are still open after their
+        // linger time. smoltcp sends the reset on its next poll, so the
+        // socket stays until then.
+        let mut reset = false;
+        for &(handle, reset_at) in &self.closing {
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+            if now >= reset_at && !closed(socket.state()) {
                 socket.abort();
-                sockets.remove(handle);
-                return false;
+                reset = true;
             }
-            true
+        }
+        if reset {
+            self.exchange(now)?;
+        }
+        let sockets = &mut self.sockets;
+        self.closing.retain(|&(handle, _)| {
+            let gone = closed(sockets.get_mut::<tcp::Socket>(handle).state());
+            if gone {
+                sockets.remove(handle);
+            }
+            !gone
         });
+        Ok(())
+    }
+
+    /// Let smoltcp handle what arrived and what is due, and send what it
+    /// made.
+    fn exchange(&mut self, now: u64) -> Result<(), String> {
+        self.iface.poll(instant(now), &mut self.frames, &mut self.sockets);
+        for frame in self.frames.to_send.drain(..) {
+            self.link.send(frame)?;
+        }
         Ok(())
     }
 
@@ -348,7 +364,9 @@ impl<L: Link> Stack<L> {
             return Err("the connection is closed".into());
         }
         let sent = socket.send_slice(bytes).map_err(|e| e.to_string())?;
-        self.flush()?;
+        // The bytes are queued, so the caller must not send them again: a
+        // link that fails now fails the next call instead.
+        let _ = self.flush();
         Ok(sent)
     }
 
@@ -369,8 +387,10 @@ impl<L: Link> Stack<L> {
         let mut bytes = vec![0; max.min(TCP_RX_BUFFER)];
         let len = socket.recv_slice(&mut bytes).map_err(|e| e.to_string())?;
         bytes.truncate(len);
-        // Tell the peer there is room again.
-        self.flush()?;
+        // Tell the peer there is room again. The bytes are out of the
+        // socket, so they go to the caller: a link that fails now fails
+        // the next call instead.
+        let _ = self.flush();
         Ok(Some(bytes))
     }
 
@@ -442,6 +462,11 @@ impl<L: Link> Stack<L> {
         self.udp(handle).close();
         self.sockets.remove(handle);
     }
+}
+
+/// Whether a connection in `state` is over, as far as its socket goes.
+fn closed(state: tcp::State) -> bool {
+    matches!(state, tcp::State::Closed | tcp::State::TimeWait)
 }
 
 /// Whether a connection in `state` is still being set up.

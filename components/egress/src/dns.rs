@@ -107,17 +107,21 @@ impl Reader<'_> {
 
 /// The answer in `reply` to the query for `name` with ID `id`. `Ok(None)`
 /// if it is no reply to that query at all (to be ignored: anyone can send
-/// a datagram).
+/// a datagram), and also if it is malformed, so that one bad datagram
+/// cannot end the lookup while the real reply is on its way.
 pub fn answer(reply: &[u8], id: u16, name: &str) -> Result<Option<Answer>, String> {
+    read(reply, id, name).unwrap_or(Ok(None))
+}
+
+/// [`answer`], with `Err` outside for a malformed reply, and `Err` inside
+/// for a reply that says the lookup failed.
+fn read(reply: &[u8], id: u16, name: &str) -> Result<Result<Option<Answer>, String>, String> {
     let mut reader = Reader {
         message: reply,
         at: 0,
     };
-    let Ok(reply_id) = reader.u16() else {
-        return Ok(None);
-    };
-    if reply_id != id {
-        return Ok(None);
+    if reader.u16()? != id {
+        return Ok(Ok(None));
     }
     let flags = reader.u16()?;
     let questions = reader.u16()?;
@@ -125,18 +129,22 @@ pub fn answer(reply: &[u8], id: u16, name: &str) -> Result<Option<Answer>, Strin
     reader.bytes(4)?;
     // Our question, back: otherwise it answers something else.
     if flags & 0x8000 == 0 || questions != 1 {
-        return Ok(None);
+        return Ok(Ok(None));
     }
     if reader.name()? != name || reader.u16()? != TYPE_A || reader.u16()? != CLASS_IN {
-        return Ok(None);
+        return Ok(Ok(None));
     }
     match flags & 0x000f {
         0 => {}
-        3 => return Err(format!("{name} does not exist (DNS)")),
-        rcode => return Err(format!("the DNS server failed to look up {name} (error {rcode})")),
+        3 => return Ok(Err(format!("{name} does not exist (DNS)"))),
+        rcode => {
+            return Ok(Err(format!(
+                "the DNS server failed to look up {name} (error {rcode})"
+            )));
+        }
     }
     if flags & 0x0200 != 0 {
-        return Err(format!("the DNS reply for {name} was cut short"));
+        return Ok(Err(format!("the DNS reply for {name} was cut short")));
     }
     let mut names = vec![name.to_string()];
     let mut addresses = Vec::new();
@@ -166,9 +174,9 @@ pub fn answer(reply: &[u8], id: u16, name: &str) -> Result<Option<Answer>, Strin
         reader.bytes(len)?;
     }
     if addresses.is_empty() {
-        return Err(format!("{name} has no IPv4 address (DNS)"));
+        return Ok(Err(format!("{name} has no IPv4 address (DNS)")));
     }
-    Ok(Some(Answer { addresses, ttl }))
+    Ok(Ok(Some(Answer { addresses, ttl })))
 }
 
 #[cfg(test)]
@@ -260,8 +268,10 @@ mod tests {
         );
         let mut cut = reply(&q, 0, &[&a([1, 2, 3, 4], 1)]);
         cut.truncate(cut.len() - 2);
+        // A malformed reply is ignored: the real one may still come.
+        assert_eq!(answer(&cut, 7, "nowhere.test"), Ok(None));
         assert_eq!(
-            answer(&cut, 7, "nowhere.test").unwrap_err(),
+            read(&cut, 7, "nowhere.test").unwrap_err(),
             "a DNS reply cut short"
         );
     }
@@ -272,8 +282,9 @@ mod tests {
         // A record whose name points at itself.
         let at = q.len() as u8;
         let r = reply(&q, 0, &[&[0xc0, at, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 1, 2, 3, 4]]);
+        assert_eq!(answer(&r, 7, "squire.test"), Ok(None));
         assert_eq!(
-            answer(&r, 7, "squire.test").unwrap_err(),
+            read(&r, 7, "squire.test").unwrap_err(),
             "a DNS reply with a bad name pointer"
         );
     }

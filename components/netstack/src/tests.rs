@@ -204,6 +204,30 @@ fn a_tcp_connection_carries_bytes_both_ways_and_closes() {
 }
 
 #[test]
+fn a_dropped_connection_that_never_closes_is_reset() {
+    let mut stack = stack();
+    stack.link_mut().listen();
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    until(|| Ok(stack.tcp_established(connection)?.then_some(())));
+    // The server never closes its side.
+    stack.link_mut().listening = false;
+    stack.tcp_drop(connection);
+    let socket = stack.udp_bind().unwrap();
+    // Time passes, a slice per call, past the linger time.
+    for _ in 0..300 {
+        stack.udp_receive(socket).unwrap();
+    }
+    let network = stack.link_mut();
+    let state = network.sockets.get_mut::<tcp::Socket>(network.tcp).state();
+    assert_eq!(state, tcp::State::Closed, "the server got no reset");
+    // And the socket is gone.
+    let sockets: Vec<_> = (1..crate::stack::MAX_SOCKETS)
+        .map(|_| stack.udp_bind().unwrap())
+        .collect();
+    assert_eq!(sockets.len(), crate::stack::MAX_SOCKETS - 1);
+}
+
+#[test]
 fn a_refused_connection_is_an_error() {
     let mut stack = stack();
     let connection = stack.tcp_connect(SERVER, 7).unwrap();
