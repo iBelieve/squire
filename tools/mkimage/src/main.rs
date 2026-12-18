@@ -47,7 +47,7 @@ use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use wasmtime::Engine;
 use wasmtime::error::Context;
@@ -129,8 +129,8 @@ fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()
         return Ok(());
     }
 
-    let component = componentize(compiler)?;
-    let mut files = precompile_compiler(&component)?;
+    let cache_dir = out.parent().unwrap_or(Path::new("."));
+    let mut files = precompile_compiler(compiler, cache_dir)?;
 
     for (path, file) in inputs {
         if files.iter().any(|(p, _)| p == path) {
@@ -164,7 +164,13 @@ fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()
 /// The compiler component, precompiled for the boot image: native code for
 /// the kernel and Pulley bytecode, at their paths in the image. The two
 /// compile at once, each on a thread of its own.
-fn precompile_compiler(component: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+///
+/// Each is kept in `cache_dir` (as `compiler-aarch64.cwasm` and
+/// `compiler-pulley.cwasm`) until the compiler or this tool changes, so a
+/// boot image whose other files changed (tools/qemu-test.sh writes a new
+/// network test graph every run) is packed again without compiling the
+/// compiler again.
+fn precompile_compiler(compiler: &Path, cache_dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let native = squire_engine::compiler_config(Some(squire_engine::DEVICE_TARGET))?;
     let targets = [
         (
@@ -178,15 +184,29 @@ fn precompile_compiler(component: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
             squire_engine::config(),
         ),
     ];
+    let inputs = [compiler.to_path_buf(), std::env::current_exe()?];
+    // Turned into a component only if a target needs compiling, once for
+    // both.
+    let mut component: Option<Arc<Vec<u8>>> = None;
     std::thread::scope(|scope| {
         let threads: Vec<_> = targets
             .into_iter()
-            .map(|(path, target, config)| {
-                scope.spawn(move || -> Result<(String, Vec<u8>)> {
+            .map(|(path, target, config)| -> Result<_> {
+                let cached = cache_dir.join(path.replace('/', "-"));
+                if is_up_to_date(&cached, &inputs)? {
+                    let cwasm = fs::read(&cached).with_context(|| format!("reading {}", cached.display()))?;
+                    eprintln!("the compiler for {target} is up to date ({})", cached.display());
+                    return Ok(scope.spawn(move || Ok((path.to_string(), cwasm))));
+                }
+                let component = match &component {
+                    Some(component) => Arc::clone(component),
+                    None => Arc::clone(component.insert(Arc::new(componentize(compiler)?))),
+                };
+                Ok(scope.spawn(move || -> Result<(String, Vec<u8>)> {
                     let engine = Engine::new(&config)?;
                     let start = Instant::now();
                     let cwasm = engine
-                        .precompile_component(component)
+                        .precompile_component(&component)
                         .with_context(|| format!("precompiling the compiler to {target}"))?;
                     eprintln!(
                         "precompiled the compiler ({} KiB) to {target} ({} KiB) in {:.1?}",
@@ -194,10 +214,15 @@ fn precompile_compiler(component: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
                         cwasm.len() >> 10,
                         start.elapsed()
                     );
+                    // Write next to it and rename, so an interrupted build
+                    // never leaves a truncated file that looks up to date.
+                    let tmp = cached.with_extension(format!("cwasm.{}.tmp", std::process::id()));
+                    fs::write(&tmp, &cwasm)?;
+                    fs::rename(&tmp, &cached)?;
                     Ok((path.to_string(), cwasm))
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         threads
             .into_iter()
             .map(|thread| thread.join().expect("precompiling panicked"))
