@@ -93,6 +93,8 @@ fn parse_file(arg: &Path) -> Result<(String, PathBuf)> {
 fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()> {
     // The argument list, so adding or removing a file forces a rebuild.
     let manifest_path = out.with_extension("img.inputs");
+    // The compiler's full path: `run` finds it here, from any directory.
+    let compiler = &fs::canonicalize(compiler).with_context(|| format!("reading {}", compiler.display()))?;
     let mut manifest = format!("{}\n", compiler.display());
     for (path, file) in inputs {
         manifest += &format!("{path}={}\n", file.display());
@@ -246,7 +248,12 @@ fn run(image: &Path, kind: Kind, args: &[PathBuf]) -> Result<()> {
         .collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let options = squire_runtime::Options { args: &args };
-    for engine in [&engine, &compiler_engine] {
+    // One ticker per engine (with the Pulley compiler, there is one engine).
+    let engines = match kind {
+        Kind::Native => vec![&engine, &compiler_engine],
+        Kind::Pulley => vec![&engine],
+    };
+    for engine in engines {
         let ticker = engine.weak();
         std::thread::spawn(move || {
             while let Some(engine) = ticker.upgrade() {
@@ -282,7 +289,7 @@ fn run(image: &Path, kind: Kind, args: &[PathBuf]) -> Result<()> {
 
 /// The compiler component as native code for the host, for `engine`. It is
 /// compiled from the `compiler.wasm` that `image` was built from (the first
-/// line of `boot.img.inputs`) and kept next to the image, as
+/// line of `boot.img.inputs`, a full path) and kept next to the image, as
 /// `boot.img.host-compiler.cwasm`, until either changes.
 fn host_compiler(image: &Path, engine: &Engine) -> Result<Vec<u8>> {
     let manifest_path = image.with_extension("img.inputs");
@@ -309,7 +316,11 @@ fn host_compiler(image: &Path, engine: &Engine) -> Result<Vec<u8>> {
         code.len() >> 10,
         start.elapsed()
     );
-    fs::write(&cached, &code)?;
+    // Write next to it and rename, so an interrupted run never leaves a
+    // truncated file that looks up to date.
+    let tmp = cached.with_extension("cwasm.tmp");
+    fs::write(&tmp, &code)?;
+    fs::rename(&tmp, &cached)?;
     Ok(code)
 }
 

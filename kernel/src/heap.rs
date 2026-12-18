@@ -8,7 +8,8 @@
 use crate::frame::{self, FRAME_SIZE};
 use linked_list_allocator::LockedHeap;
 
-/// Frames left out of the heap for other uses (translation tables).
+/// Frames left out of the heap for other uses. (Translation tables come
+/// from a pool in the kernel image, see `mmu.rs`.)
 const RESERVED_FRAMES: usize = (16 << 20) / FRAME_SIZE;
 
 #[global_allocator]

@@ -22,6 +22,7 @@ use crate::arch::read_sysreg;
 use crate::dtb::Machine;
 use crate::frame::{self, FRAME_SIZE};
 use core::arch::asm;
+use core::cell::UnsafeCell;
 use core::ops::Range;
 use spin::Mutex;
 use squire_kernel::paging::{
@@ -42,36 +43,51 @@ unsafe extern "C" {
 }
 
 /// Most translation tables the identity map can need: the root, a level 2
-/// table per GiB of RAM below 512 GiB is far more than QEMU gives us, level
-/// 3 tables for the kernel image, and a level 3 table for each 2 MiB block
-/// of the heap that executable code was loaded into (the native compiler
-/// takes about 20).
-const MAX_TABLES: usize = 256;
+/// table per GiB of RAM (QEMU gives us one), level 3 tables for the kernel
+/// image, and a level 3 table for each 2 MiB block of the heap that
+/// executable code was loaded into (the native compiler takes about 25).
+const MAX_TABLES: usize = 128;
 
 /// The identity map, once the MMU is on.
-static SPACE: Mutex<Option<AddressSpace<FrameTables>>> = Mutex::new(None);
+static SPACE: Mutex<Option<AddressSpace<PoolTables>>> = Mutex::new(None);
 
-/// Translation tables come from the frame allocator and are reached through
-/// the identity map (or directly, while the MMU is still off). The tables
-/// handed out are remembered for cache maintenance.
-struct FrameTables {
-    tables: [usize; MAX_TABLES],
+/// Where translation tables come from: a pool in the kernel image (512
+/// KiB of `.bss`), which is mapped with its own blocks and pages, apart
+/// from the heap's. Splitting a heap block unmaps it for a moment while
+/// its parent table is written, so no table may live in the heap's blocks
+/// (frames from the frame allocator could sit at the heap's edges, in the
+/// same 2 MiB block).
+struct TablePool(UnsafeCell<[Table; MAX_TABLES]>);
+
+// SAFETY: tables are handed out once each, by `PoolTables` under the
+// `SPACE` lock (or before there is a second core or an interrupt).
+unsafe impl Sync for TablePool {}
+
+static POOL: TablePool = TablePool(UnsafeCell::new([const { Table::empty() }; MAX_TABLES]));
+
+/// The pool's address range, for cache maintenance.
+fn pool_range() -> Range<usize> {
+    let start = POOL.0.get().addr();
+    start..start + size_of::<[Table; MAX_TABLES]>()
+}
+
+/// Hands out the tables of [`POOL`], in order. They are reached through the
+/// identity map (or directly, while the MMU is still off).
+struct PoolTables {
     count: usize,
 }
 
-// SAFETY: frames from the allocator are used by nothing else, and they are
-// zeroed before being handed out.
-unsafe impl TableAllocator for FrameTables {
+// SAFETY: each table is handed out once and used by nothing else; `.bss`
+// starts zeroed, and nothing writes a table before it is handed out.
+unsafe impl TableAllocator for PoolTables {
     fn alloc_table(&mut self) -> Option<usize> {
         if self.count == MAX_TABLES {
             return None;
         }
-        let pa = frame::alloc()?;
-        // SAFETY: a fresh frame, identity mapped (or the MMU is off).
-        unsafe { (pa as *mut Table).write(Table::empty()) };
-        self.tables[self.count] = pa;
+        // SAFETY: in bounds; only the address is taken.
+        let table = unsafe { (&raw mut (*POOL.0.get())[self.count]).addr() };
         self.count += 1;
-        Some(pa)
+        Some(table)
     }
 
     fn table_at(&mut self, pa: usize) -> *mut Table {
@@ -151,11 +167,7 @@ pub fn init(machine: &Machine) {
     let ram = machine.ram.start..machine.ram.end & !(FRAME_SIZE - 1);
     assert!(ram.start.is_multiple_of(FRAME_SIZE) && kernel_start >= ram.start && kernel_end <= ram.end);
 
-    let mut space = AddressSpace::new(FrameTables {
-        tables: [0; MAX_TABLES],
-        count: 0,
-    })
-    .expect("no memory for translation tables");
+    let mut space = AddressSpace::new(PoolTables { count: 0 }).expect("no memory for translation tables");
     let regions = [
         // QEMU's `virt` machine has all its devices below RAM.
         (0, ram.start, Permissions::DEVICE),
@@ -189,10 +201,7 @@ pub fn init(machine: &Machine) {
     // (the boot loader's, say) can shadow it once the table walker and the
     // CPU read through the caches: the tables, the kernel's data and stacks
     // and the frame bitmap. This is what Linux does for its early tables.
-    let tables = space.allocator();
-    for &table in &tables.tables[..tables.count] {
-        invalidate_dcache(table..table + FRAME_SIZE);
-    }
+    invalidate_dcache(pool_range());
     invalidate_dcache(data_start..kernel_end);
     invalidate_dcache(frame::bitmap_range());
     // SAFETY: the tables identity map all of RAM, including this code, its
@@ -248,6 +257,16 @@ impl Tlb for CpuTlb {
                 options(nostack),
             )
         };
+    }
+
+    fn in_use(&mut self, range: Range<usize>) -> bool {
+        // The code runs from the kernel image and touches only the tables
+        // (in the image too) and its stack, which may be a fiber's stack
+        // on the heap.
+        let sp: usize;
+        // SAFETY: reads the stack pointer only.
+        unsafe { asm!("mov {}, sp", out(reg) sp, options(nomem, nostack)) };
+        range.contains(&sp)
     }
 
     fn table_written(&mut self, _pa: usize) {
