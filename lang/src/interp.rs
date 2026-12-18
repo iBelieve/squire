@@ -794,8 +794,8 @@ impl Interp {
             BinOp::Shl | BinOp::Shr => {
                 if !(0..width.bits() as i128).contains(&b) {
                     return Err(format!(
-                        "cannot shift a {} by {b}: it has {} bits",
-                        width.name(),
+                        "cannot shift {} by {b}: it has {} bits",
+                        width.a_name(),
                         width.bits()
                     ));
                 }

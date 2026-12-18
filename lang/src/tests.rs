@@ -1020,6 +1020,21 @@ fn sized_integers() {
         ["error: u8: 300 does not fit in a U8 (0 to 255)"]
     );
     assert_eq!(one("int(u64(5)) + 1"), "6 : Int");
+    // A conversion leaves the type of what it converts alone.
+    assert_eq!(
+        eval(&["fn z() -> S8 { let a = 100; let b = a + a; s8(b) }", "z()"]),
+        ["error: s8: 200 does not fit in an S8 (-128 to 127) (in z line 1)"]
+    );
+    assert_eq!(
+        eval(&["fn g() -> Int { var n = 7; let b = u8(n); n + int(b) }", "g()"]),
+        ["14 : Int"]
+    );
+    // Negating an integer whose type is inferred later still needs a sign.
+    assert_eq!(
+        one("fn h() -> U8 { var a = 1; -a }"),
+        "type error: cannot negate a U8: it has no sign"
+    );
+    assert_eq!(one("fn k() -> S8 { var a = 1; -a }"), "k : fn() -> S8");
     assert_eq!(
         one("int(u64(0xFFFF_FFFF_FFFF_FFFF))"),
         "error: int: 18446744073709551615 does not fit in an Int (-9223372036854775808 to 9223372036854775807)"
@@ -1088,7 +1103,7 @@ fn bit_operators() {
     assert_eq!(one("s8(-16) >> 2"), "-4 : S8");
     assert_eq!(one("u16(1) << u8(15)"), "32768 : U16");
     assert_eq!(one("u8(1) << 8"), "error: cannot shift a U8 by 8: it has 8 bits");
-    assert_eq!(one("1 << -1"), "error: cannot shift a Int by -1: it has 64 bits");
+    assert_eq!(one("1 << -1"), "error: cannot shift an Int by -1: it has 64 bits");
     // They bind tighter than comparisons, as in Rust.
     assert_eq!(one("6 & 4 == 4"), "true : Bool");
     assert_eq!(one("1 | 2 ^ 3 & 4 << 1"), "3 : Int");

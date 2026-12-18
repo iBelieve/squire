@@ -165,6 +165,9 @@ pub struct Checker {
     ints: Vec<bool>,
     /// The integer literals checked so far, to settle once all is checked.
     literals: Vec<Literal>,
+    /// Integers negated before their type was known, and the line: each
+    /// must turn out signed.
+    negated: Vec<(Ty, u32)>,
     /// Local scopes, innermost last; none at the top level.
     scopes: Vec<HashMap<Rc<str>, Local>>,
     globals: BTreeMap<Rc<str>, Global>,
@@ -519,6 +522,7 @@ impl Checker {
         self.subst.clear();
         self.ints.clear();
         self.literals.clear();
+        self.negated.clear();
     }
 
     pub fn fresh(&mut self) -> Ty {
@@ -592,16 +596,23 @@ impl Checker {
                     _ => String::new(),
                 };
                 return Err(format!(
-                    "{} does not fit in {} {} ({} to {}){hint}",
+                    "{} does not fit in {} ({} to {}){hint}",
                     literal.value,
-                    if width == Width::S64 { "an" } else { "a" },
-                    width.name(),
+                    width.a_name(),
                     width.min(),
                     width.max()
                 ));
             }
             if let Some(slot) = &literal.slot {
                 slot.set(width);
+            }
+        }
+        for (ty, line) in &self.negated {
+            if let Some(width) = self.resolve(ty).width()
+                && !width.signed()
+            {
+                self.line = *line;
+                return Err(format!("cannot negate a {}: it has no sign", width.name()));
             }
         }
         Ok(())
@@ -1260,6 +1271,10 @@ impl Checker {
             Expr::Unary(op, operand) => {
                 let ty = self.expr(operand)?;
                 if self.is_int_var(&ty) {
+                    // Its type is not known yet: it must turn out signed.
+                    if *op == UnOp::Neg {
+                        self.negated.push((ty.clone(), self.line));
+                    }
                     return Ok(ty);
                 }
                 match (op, self.resolve(&ty)) {
@@ -1791,9 +1806,20 @@ impl Checker {
             return Ok(ty);
         }
         if !defined && let Some(builtin) = builtins::find(name) {
+            // A literal converted is of the type it is converted to:
+            // `u64(0xffff_ffff_ffff_ffff)`.
+            let converts_to = Width::ALL
+                .into_iter()
+                .find(|w| w.name().eq_ignore_ascii_case(name));
             let mut tys = Vec::new();
             for arg in args {
-                tys.push(self.expr(arg)?);
+                tys.push(match (converts_to, arg) {
+                    (Some(width), Expr::Int(..)) => {
+                        self.expect(arg, &width.ty(), "the argument")?;
+                        width.ty()
+                    }
+                    _ => self.expr(arg)?,
+                });
             }
             return (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"));
         }

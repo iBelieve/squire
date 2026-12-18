@@ -684,10 +684,7 @@ fn integer(c: &mut Checker, ty: &Ty, what: &str) -> Result<Ty, String> {
 /// The type rule of a conversion to `width`: from any integer.
 fn to_width(c: &mut Checker, args: &[Ty], width: Width) -> Result<Ty, String> {
     arity(args, 1)?;
-    // A literal is of the type it is converted to: `u64(0xffff_ffff_ffff_ffff)`.
-    if c.is_int_var(&args[0]) {
-        c.unify(&args[0], &width.ty());
-    }
+    // (A literal argument was checked as a `width` already.)
     integer(c, &args[0], "the argument")?;
     Ok(width.ty())
 }
@@ -699,9 +696,8 @@ fn convert(value: &Value, width: Width) -> Result<Value, String> {
     };
     Value::of_int(width, n).ok_or_else(|| {
         format!(
-            "{n} does not fit in {} {} ({} to {})",
-            if width == Width::S64 { "an" } else { "a" },
-            width.name(),
+            "{n} does not fit in {} ({} to {})",
+            width.a_name(),
             width.min(),
             width.max()
         )

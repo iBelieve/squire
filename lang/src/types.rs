@@ -73,6 +73,13 @@ impl Width {
         }
     }
 
+    /// Its type's name with "a" or "an" before it: "a U8", "an S8".
+    pub fn a_name(self) -> String {
+        let name = self.name();
+        let article = if name.starts_with(['I', 'S']) { "an" } else { "a" };
+        format!("{article} {name}")
+    }
+
     /// The width a type's name names: `U8`, or `Int`.
     pub fn named(name: &str) -> Option<Width> {
         Width::ALL.into_iter().find(|w| w.name() == name)
