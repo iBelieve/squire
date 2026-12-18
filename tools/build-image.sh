@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the boot image: compile the compiler component, init and the
-# components the composition graph names to WebAssembly, then have
+# components the composition graph names to WebAssembly, build the
+# TypeScript apps into components (tools/js/build.mjs), then have
 # tools/mkimage precompile the compiler to Pulley and pack everything into a
 # tar archive the kernel gets as its initrd.
 #
@@ -42,6 +43,13 @@ components=(
     lang=system/lang.wasm
     shell=system/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
+    wasi-adapter=system/wasi.wasm
+)
+
+# The TypeScript apps (tools/js/build.mjs): path in the image, world, main
+# module, and the WIT files of the world and the packages it uses.
+js_apps=(
+    "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
 )
 
 wasm_crates=(-p squire-compiler)
@@ -57,5 +65,16 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
+if [[ ! -d tools/js/node_modules ]]; then
+    npm ci --prefix tools/js --ignore-scripts --no-audit --no-fund >&2
+fi
+for app in "${js_apps[@]}"; do
+    read -r path world main wit <<<"$app"
+    js_out="$target_dir/js/${path#apps/}"
+    # shellcheck disable=SC2086 # the WIT files are words of their own
+    node tools/js/build.mjs --world "$world" --out "$js_out" "$main" $wit >&2
+    files+=("$path=$js_out")
+done
+
 "$target_dir/release/squire-mkimage" build "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
 echo "$out"

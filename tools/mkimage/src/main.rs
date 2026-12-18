@@ -22,7 +22,9 @@
 //! `build` puts each `FILE` in the image at `PATH`. A `.wasm` file is a core
 //! module as `cargo build` produces it, with its WIT world embedded by
 //! `wit-bindgen`, and is turned into a component first. That is packaging,
-//! not compilation: it stays WebAssembly. A `.wat` file is a component in
+//! not compilation: it stays WebAssembly. A `.wasm` file that is a
+//! component already, such as a TypeScript app `tools/js/build.mjs`
+//! built, goes in as it is. A `.wat` file is a component in
 //! the WebAssembly text format, such as a hand-written test
 //! (`system/tests/gc.wat`), and goes in as binary WebAssembly, again
 //! packaging only. Other files go in as they are. It
@@ -255,10 +257,20 @@ fn precompile_compiler(compiler: &Path, cache_dir: &Path) -> Result<Vec<(String,
 /// section (as `wit-bindgen` puts it there), into a component.
 fn componentize(path: &Path) -> Result<Vec<u8>> {
     let core = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if is_component(&core) {
+        return Ok(core);
+    }
     wit_component::ComponentEncoder::default()
         .module(&core)
         .and_then(|encoder| encoder.validate(true).encode())
         .map_err(|e| Error::msg(format!("turning {} into a component: {e:#}", path.display())))
+}
+
+/// Whether `wasm` is a component already (a TypeScript app, which
+/// `tools/js/build.mjs` builds), not a core module: its preamble's layer
+/// field (the last two of its eight bytes) is 1.
+fn is_component(wasm: &[u8]) -> bool {
+    wasm.starts_with(b"\0asm") && wasm.get(6..8) == Some(&[1, 0])
 }
 
 /// Whether `out` exists and is newer than every input.

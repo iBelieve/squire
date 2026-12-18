@@ -11,8 +11,11 @@ interface kernel {
 
   /// A component, compiled on the device.
   resource component {
-    /// Compile the component in the boot image's file `path`, such as
-    /// `apps/hello.wasm`.
+    /// The component in the boot image's file `path`, such as
+    /// `apps/hello.wasm`. It is compiled on the device when first needed:
+    /// when an instance of it starts, or when asked for its imports. A
+    /// component that is only composed into others is never compiled by
+    /// itself.
     load: static func(path: string) -> result<component, string>;
 
     /// Fuse `plugs` into `socket`: one new component holding an instance
@@ -23,8 +26,9 @@ interface kernel {
     compose: static func(socket: borrow<component>, plugs: list<borrow<component>>) -> result<component, string>;
 
     /// The interfaces it imports, by full name, such as
-    /// `squire:console/console@0.1.0`.
-    imports: func() -> list<string>;
+    /// `squire:console/console@0.1.0`. This compiles it, if it was not
+    /// yet: an error is the compiler's.
+    imports: func() -> result<list<string>, string>;
   }
 
   /// Who provides an import.

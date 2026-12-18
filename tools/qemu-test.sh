@@ -3,7 +3,11 @@
 # type into it and check the serial output. The compiler component, running
 # as native code, compiles init on the device, and init follows four
 # composition graphs. First system/boot.graph: the PL011 driver component,
-# linked to the UART, and the shell reading through it (milestone 8). Then system/demos.graph: hello
+# linked to the UART, and the shell reading through it (milestone 8). Then
+# system/tests/ts.graph: a TypeScript app (apps/ts-hello), componentized
+# with StarlingMonkey and composed with the WASI adapter, holds a resource
+# of the pong service with `using` and awaits the timer (the TypeScript
+# milestone, step 1). Then system/demos.graph: hello
 # greets the argument the graph gives it through its console link; ping
 # calls a shared pong instance over kernel links, then a copy of itself
 # composed with pong on the device (fused links), timing its calls both
@@ -52,7 +56,7 @@
 #
 # Environment:
 #   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 60)
-#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600)
+#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 1500)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file)
 set -euo pipefail
 
@@ -64,10 +68,11 @@ fi
 # The typing takes about 35 seconds after init (the shell shares the CPU
 # with the spinners and the background compiler; on CI too).
 seconds="${SQUIRE_TEST_SECONDS:-60}"
-# Compiling sixteen components on the device takes about 30 seconds with
-# Winch (30 to Pulley, several minutes with the compiler on Pulley too), and
-# CI runners can be 2.5 times slower than that.
-timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
+# Compiling eighteen components on the device takes about 30 seconds with
+# Winch (30 to Pulley, several minutes with the compiler on Pulley too),
+# plus about 4 minutes for the TypeScript app (SpiderMonkey), and CI runners
+# can be 2.5 times slower than that.
+timeout_s="${SQUIRE_TEST_TIMEOUT:-1500}"
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-qemu.XXXXXX)}"
 
 fail() {
@@ -143,10 +148,10 @@ test_root=$(openssl x509 -in "$net/root.pem" -outform DER | base64 | tr -d '\n')
 sed -e "s/@HTTPS_PORT@/$https_port/g" -e "s/@DNS_PORT@/$dns_port/g" -e "s|@TEST_ROOT@|$test_root|g" \
     "$root/system/tests/net.graph" >"$net/net.graph"
 
-test_graphs=(system/tests/no-console.graph system/tests/cache.graph system/tests/virtio.graph system/tests/net.graph system/tests/gc.graph)
-# The driver and the shell first: compiling them is quicker before the
-# demos' spinners share the CPU.
-graphs="system/boot.graph system/demos.graph ${test_graphs[*]}"
+test_graphs=(system/tests/ts.graph system/tests/no-console.graph system/tests/cache.graph system/tests/virtio.graph system/tests/net.graph system/tests/gc.graph)
+# The driver and the shell first, then the TypeScript app: compiling them
+# is quicker before the demos' spinners share the CPU.
+graphs="system/boot.graph system/tests/ts.graph system/demos.graph ${test_graphs[*]:1}"
 image_files=()
 for graph in "${test_graphs[@]}"; do
     case "$graph" in
@@ -274,7 +279,7 @@ status=0
 # typist, output to the log.
 SQUIRE_CMDLINE="test-exit-after=$seconds -- $graphs" SQUIRE_IMAGE="$boot_image" \
     run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" \
-    -device virtio-rng-device -device virtio-rng-device \
+    -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device \
     -netdev "user,id=testnet" -device "virtio-net-device,netdev=testnet" \
     <&3 >"$log" 2>"$qemu_stderr" || status=$?
 touch "$typing/qemu-done"
@@ -324,6 +329,20 @@ expected=(
     "wasm: compiled shell ("
     "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang"
     "[init] spawned shell"
+    # TypeScript (system/tests/ts.graph): the app composed with the WASI
+    # adapter, and only that composition compiled, SpiderMonkey and all.
+    "[init] following system/tests/ts.graph"
+    "[init] started rng-4 (restarts if it traps): console <- kernel, device <- kernel virtio-rng-4"
+    "wasm: compiled pong ("
+    "[init] started ts-pong, with no links"
+    "wasm: composing ts-hello+wasi on the device (fused links)"
+    "wasm: compiled ts-hello+wasi ("
+    "wasm: instantiated ts-hello in "
+    "wasm: ts-hello+wasi ("
+    "[init] started ts-hello: console <- kernel, clock <- kernel, timer <- kernel, wall-clock <- kernel, entropy <- rng-4, pong <- ts-pong"
+    "[ts-hello] hello, TypeScript, from TypeScript: waited "
+    "[ts-hello] the counter was dropped at the end of its block (using)"
+    "[init] ts-hello finished"
     "[init] following system/demos.graph"
     "wasm: compiled hello ("
     "[init] started hello: console <- kernel"
@@ -331,7 +350,6 @@ expected=(
     "[hello] hello, Squire!"
     "[hello] fib(90) = 2880067194370816120"
     "[init] hello finished"
-    "wasm: compiled pong ("
     "wasm: compiled ping ("
     "[init] started pong, with no links"
     "[init] started ping: console <- kernel, clock <- kernel, pong <- pong"
@@ -369,6 +387,7 @@ expected=(
     "[init] following system/tests/cache.graph"
     "wasm: composing ping+pong on the device (fused links)"
     "wasm: ping+pong ("
+    "[init] started ping-cached: console <- kernel, clock <- kernel"
     # A virtio driver that misbehaves on purpose, on the second entropy
     # device: every attempt is refused, and the device is reset before a
     # buffer it had is freed.
@@ -432,7 +451,7 @@ expected=(
     "wasm: gc-hog trapped: GC heap out of memory: "
     "[init] line 15: gc-hog failed: trapped: GC heap out of memory: "
     "wasm: init failed: 10 steps failed"
-    "wasm: compiled 17 components, found 1 in the compile cache"
+    "wasm: compiled 18 components, found 1 in the compile cache"
     # help
     "commands:"
     "  echo TEXT    print TEXT"
@@ -494,13 +513,22 @@ grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 co
 # background (the shell too, if there was time).
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 17 && baseline == 16)) || fail "expected 16 of 17 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 18 && baseline == 17)) || fail "expected 17 of 18 components compiled to baseline code, got $baseline of $compiled"
 grep -qE "^wasm: compiled gc \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
     fail "expected the GC component compiled with Cranelift"
 grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
     fail "expected Winch to refuse the GC component for its GC"
 grep -qE "^wasm: optimized pl011 in the background in [0-9]+ ms" <<<"$serial" ||
     fail "expected the driver to be optimized in the background"
+# The TypeScript app was only composed, so only the composition was
+# compiled; it is too big to optimize in the background. Its wait took at
+# least the 50 ms it asked for.
+! grep -qF "wasm: compiled ts-hello (" <<<"$serial" ||
+    fail "the TypeScript app was compiled by itself, not only composed"
+grep -qE "^wasm: ts-hello\+wasi \([0-9]+ bytes\) is too big to optimize in the background" <<<"$serial" ||
+    fail "expected the TypeScript app to keep its baseline code"
+waited=$(sed -nE 's/^\[ts-hello\] hello, TypeScript, from TypeScript: waited ([0-9]+) ms.*/\1/p' <<<"$serial")
+[[ -n "$waited" && "$waited" -ge 50 ]] || fail "expected the TypeScript app to wait at least 50 ms, not ${waited:-?}"
 [[ $(grep -cF "wasm: compiled ping+pong (" <<<"$serial") -eq 1 ]] ||
     fail "ping+pong was compiled more than once"
 grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{12}\)" <<<"$serial" ||

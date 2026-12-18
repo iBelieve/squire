@@ -25,7 +25,8 @@
 
 use crate::cache::{self, Cache};
 use crate::{
-    BACKGROUND_COMPILER_MEMORY, COMPILER_MEMORY, Platform, limits, log, preempt_on_tick, preemptions,
+    BACKGROUND_COMPILER_MEMORY, COMPILER_MEMORY, COMPILER_MEMORY_KEPT, OPTIMIZE_MAX_BYTES, Platform, limits,
+    log, preempt_on_tick, preemptions,
 };
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -35,7 +36,7 @@ use alloc::vec::Vec;
 use squire_engine::Tier;
 use squire_sched::Handle;
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Engine, Result, Store, StoreLimits};
+use wasmtime::{Engine, ResourceLimiter, Result, Store, StoreLimits};
 
 /// Bindings for the compiler component (`wit/compiler.wit`).
 mod bindings {
@@ -192,7 +193,7 @@ pub(crate) struct Compiler {
     code: Code,
     shared: Arc<Shared>,
     instance: Instance,
-    store: Store<StoreLimits>,
+    store: Store<CompilerLimits>,
 }
 
 impl Compiler {
@@ -310,12 +311,11 @@ impl Compiler {
             .instance
             .call_compile_component(&mut self.store, wasm, tier.into(), &self.shared.engines.target)
             .await;
-        {
-            let mut background = self.shared.background.lock();
-            background.foreground = false;
-            background.foreground_done_ns = self.shared.platform.now_ns();
-        }
+        self.foreground_done();
         let trapped = result.is_err();
+        if !trapped {
+            self.free_memory(&format!("compiling {name}")).await?;
+        }
         Ok(match self.result(&format!("compile {name}"), result).await? {
             Ok(code) => Attempt::Compiled(code),
             Err(e) if trapped => Attempt::Trapped(e),
@@ -329,6 +329,14 @@ impl Compiler {
     /// foreground compiler is idle.
     pub(crate) fn started(&self, name: &str, wasm: &Arc<[u8]>, compiled: &Compiled) {
         if self.code != Code::Tiered || !compiled.queue() {
+            return;
+        }
+        if wasm.len() > OPTIMIZE_MAX_BYTES {
+            log!(
+                self.shared.platform,
+                "wasm: {name} ({} bytes) is too big to optimize in the background, so it keeps its baseline code",
+                wasm.len(),
+            );
             return;
         }
         let key = self.shared.cache.lock().key(wasm);
@@ -346,6 +354,36 @@ impl Compiler {
         }
     }
 
+    /// A compiler's memory only grows, so after a big job (a JavaScript
+    /// engine needs about 1 GiB) a fresh compiler takes the place of one
+    /// that holds more than [`COMPILER_MEMORY_KEPT`], and the memory goes
+    /// back to the heap. `what` is the job, for the log ("compiling x").
+    async fn free_memory(&mut self, what: &str) -> Result<()> {
+        let memory = self.store.data().memory;
+        if memory > COMPILER_MEMORY_KEPT {
+            log!(
+                self.shared.platform,
+                "wasm: {what} took {} MiB of compiler memory; starting a fresh compiler to free it",
+                memory >> 20,
+            );
+            (self.store, self.instance) = instantiate(
+                &self.shared.compiler_engine,
+                &self.shared.compiler,
+                COMPILER_MEMORY,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// The foreground compiler is done for now: the background compiler
+    /// may start once it has been idle for [`OPTIMIZE_WHEN_IDLE_NS`].
+    fn foreground_done(&self) {
+        let mut background = self.shared.background.lock();
+        background.foreground = false;
+        background.foreground_done_ns = self.shared.platform.now_ns();
+    }
+
     /// Compose `socket` with `plugs` (see `wit/compiler.wit`).
     pub(crate) async fn compose(
         &mut self,
@@ -353,7 +391,13 @@ impl Compiler {
         socket: &[u8],
         plugs: &[Vec<u8>],
     ) -> Result<Result<Vec<u8>, String>> {
+        // Foreground work, like compiling: the background compiler waits.
+        self.shared.background.lock().foreground = true;
         let result = self.instance.call_compose(&mut self.store, socket, plugs).await;
+        self.foreground_done();
+        if result.is_ok() {
+            self.free_memory(&format!("composing {name}")).await?;
+        }
         self.result(&format!("compose {name}"), result).await
     }
 
@@ -432,12 +476,51 @@ async fn instantiate(
     compiler_engine: &Engine,
     compiler: &Component,
     memory: usize,
-) -> Result<(Store<StoreLimits>, Instance)> {
-    let mut store = Store::new(compiler_engine, limits(memory));
+) -> Result<(Store<CompilerLimits>, Instance)> {
+    let mut store = Store::new(
+        compiler_engine,
+        CompilerLimits {
+            limits: limits(memory),
+            memory: 0,
+        },
+    );
     store.limiter(|limits| limits);
     preempt_on_tick(&mut store);
     let instance = Instance::instantiate_async(&mut store, compiler, &Linker::new(compiler_engine)).await?;
     Ok((store, instance))
+}
+
+/// A compiler instance's limits, and how much memory it has: a memory
+/// only grows, so this is the most it needed so far.
+pub(crate) struct CompilerLimits {
+    limits: StoreLimits,
+    memory: usize,
+}
+
+impl ResourceLimiter for CompilerLimits {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool> {
+        let allowed = self.limits.memory_growing(current, desired, maximum)?;
+        if allowed {
+            self.memory = self.memory.max(desired);
+        }
+        Ok(allowed)
+    }
+
+    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool> {
+        self.limits.table_growing(current, desired, maximum)
+    }
+
+    fn instances(&self) -> usize {
+        self.limits.instances()
+    }
+
+    fn tables(&self) -> usize {
+        self.limits.tables()
+    }
+
+    fn memories(&self) -> usize {
+        self.limits.memories()
+    }
 }
 
 /// The background compiler: a task with an instance of the compiler

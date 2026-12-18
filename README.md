@@ -10,6 +10,32 @@ A small, exploratory operating system: a tiny Rust kernel hosting WebAssembly co
 
 ## Status
 
+**TypeScript** runs on Squire, on SpiderMonkey. An app is a TypeScript module that implements a WIT world and imports Squire's interfaces as ES modules, typed from the WIT; [`apps/ts-hello`](apps/ts-hello/main.ts) holds a resource of the pong service with `using` and awaits the timer, an async function of the component model:
+
+```ts
+import { print } from "squire:console/console@0.1";
+import { Counter } from "squire:ping/pong@0.1";
+import { waitFor } from "squire:clock/timer@0.1";
+
+export async function run(args: string[]): Promise<void> {
+    using counter = new Counter(40n);
+    await waitFor(50_000_000n);
+    print(`pong's counter is ${counter.add(2n)}`);
+}
+```
+
+[`tools/js/build.mjs`](tools/js/build.mjs) builds it into a component for the boot image: TypeScript declarations generated from the app's world, a strict `tsc` check against them (only erasable TypeScript syntax, and the app's exports must match the world's), type stripping, then componentizing with **StarlingMonkey** ([starlingmonkey-ng](https://github.com/bytecodealliance/starlingmonkey-ng), its next version, which speaks WASI 0.3 and the component model's async ABI), which runs the module's top level and snapshots the engine. StarlingMonkey has no releases yet, so [`tools/js/install-starling.sh`](tools/js/install-starling.sh) builds it from a pinned commit. Its runtime imports a little of WASI 0.3 (clocks, random, the environment, exit); the **WASI adapter** ([`components/wasi-adapter`](components/wasi-adapter), [`wit/wasi-adapter.wit`](wit/wasi-adapter.wit)) serves those from Squire's own capabilities, and the graph composes each app with an adapter of its own (`component ts-hello = compose ts-hello-app wasi`, [`system/tests/ts.graph`](system/tests/ts.graph)). Apps print with `squire:console` for now: WASI's standard streams hand the callee a stream to drain after the call, which a component can only do in an async function.
+
+A JavaScript engine is a big thing to compile on the device:
+
+| `ts-hello` composed with its adapter (22 MB of WebAssembly), QEMU release kernel | |
+| --- | --- |
+| compile with Winch | 224 s, 1.1 GiB of compiler memory |
+| compile with Cranelift (measured on the 11 MB StarlingMonkey 0.x engine) | 12.7 min |
+| instantiate (from the snapshot) | 0.4 s, 17.5 MiB of memory |
+
+So the kernel now compiles a component only when something starts it (one that is only composed into others never is), gives the compiler up to 1.5 GiB and a fresh instance after a job that needed more than 256 MiB, keeps components over 4 MiB on Winch's code, and QEMU gets 4 GiB of RAM: linear memories are still plain heap allocations that double and are copied as they grow.
+
 The **Squire language** has begun, as a REPL: type `squire` at the shell. Squire is statically typed with familiar syntax (braces, `let`, `fn`, closures, methods on any type with `fn Point.norm(self)`), and is meant to compile to WebAssembly GC; the design principles are in the planning doc's language section. This first step interprets it inside a component of its own ([`lang`](lang), [`wit/lang.wit`](wit/lang.wit)) that imports nothing, so code typed there can only compute. Every input is **type-checked before any of it runs**: named functions give their parameter types, everything else is inferred, and top-level functions can be generic. The standard library (`xs.map(f)`, `xs.filter(f)`, `xs.reduce(start, f)`, ...) is written in Squire ([`lang/src/prelude.sq`](lang/src/prelude.sq)).
 
 ```
@@ -125,7 +151,7 @@ This is a hobby project, built for fun and curiosity.
 
 ## Getting started
 
-You need [rustup](https://rustup.rs) and QEMU (`qemu-system-aarch64`: `brew install qemu` or `apt install qemu-system-arm`). `rust-toolchain.toml` pulls in the targets and components (aarch64, wasm32, `llvm-tools`).
+You need [rustup](https://rustup.rs) and QEMU (`qemu-system-aarch64`: `brew install qemu` or `apt install qemu-system-arm`). `rust-toolchain.toml` pulls in the targets and components (aarch64, wasm32, `llvm-tools`). The TypeScript apps need [Node.js](https://nodejs.org) and StarlingMonkey's componentizer: run `tools/js/install-starling.sh` once (it builds it from source, about 6 minutes).
 
 ```sh
 cd kernel
@@ -169,13 +195,13 @@ Squire is a monorepo: the kernel, the system components, the shell, built-in app
 
 ```
 kernel/      Rust no_std kernel for aarch64 (boot, memory, interrupts, Wasmtime runtime, linker, scheduler)
-wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, devices, virtio, serial ports, entropy, the language's REPL, the shell, init, the compiler, ping, demos)
-components/  Base components: on-device compiler, pong, the network stack and egress (today); console, storage, WASI adapter (planned)
+wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, devices, virtio, serial ports, entropy, the language's REPL, the shell, init, the compiler, ping, demos, the WASI adapter), and WASI 0.3's (wit/wasi)
+components/  Base components: on-device compiler, pong, the network stack and egress, the WASI adapter (today); console, storage (planned)
 drivers/     Drivers, as components: the PL011 UART, virtio entropy and virtio network (today)
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers)
 system/      Higher-level OS: init, the composition graphs, the shell and test components (today); file browser, providers (planned)
-apps/        Built-in apps (today: hello, ping, spinner, beat and fetch, squire:console components)
+apps/        Built-in apps (today: hello, ping, spinner, beat and fetch, squire:console components, and ts-hello, in TypeScript)
 lang/        The Squire language: its REPL component (parser, type checker, interpreter)
-tools/       Boot image builder (mkimage), QEMU runner, dev scripts
+tools/       Boot image builder (mkimage), TypeScript app builder (tools/js), QEMU runner, dev scripts
 docs/        Design notes (planned)
 ```

@@ -41,6 +41,16 @@ pub struct Graph<'a> {
     pub steps: Vec<Step<'a>>,
 }
 
+impl Graph<'_> {
+    /// Whether the graph starts an instance of the component it calls
+    /// `component`.
+    pub fn starts(&self, component: &str) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step.kind, StepKind::Instance { component: c, .. } if c == component))
+    }
+}
+
 /// One step, and the line it is on (from 1).
 #[derive(Debug, PartialEq)]
 pub struct Step<'a> {
@@ -476,6 +486,20 @@ mod tests {
             error("component a = a.wasm\ninstance x = a\n  d <- kernel uart extra"),
             "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE"
         );
+    }
+
+    #[test]
+    fn graphs_know_which_components_they_start() {
+        let graph = parse(
+            "component app = app.wasm\n\
+             component wasi = wasi.wasm\n\
+             component both = compose app wasi\n\
+             instance both = both",
+        )
+        .unwrap();
+        assert!(graph.starts("both"));
+        assert!(!graph.starts("app"));
+        assert!(!graph.starts("wasi"));
     }
 
     #[test]

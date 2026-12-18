@@ -86,7 +86,12 @@ pub struct Loaded {
     name: String,
     /// Its WebAssembly, for composing.
     wasm: Arc<[u8]>,
-    compiled: Compiled,
+    /// Its code, once something needed it: compiling waits until the
+    /// component is started or asked for its imports, so a component that
+    /// is only composed into others (a JavaScript app, whose engine alone
+    /// takes minutes to compile, composed with its WASI adapter) is never
+    /// compiled by itself.
+    compiled: Option<Compiled>,
 }
 
 /// A running instance that init holds a handle to.
@@ -185,6 +190,24 @@ impl kernel::Host for Init {
     }
 }
 
+impl Init {
+    /// `component`'s code, compiled now if it was not before. An error is
+    /// the compiler's message.
+    async fn compiled(&mut self, component: &Resource<Loaded>) -> Result<Result<Compiled, String>> {
+        let loaded = self.components.get(component)?;
+        if let Some(compiled) = &loaded.compiled {
+            return Ok(Ok(compiled.clone()));
+        }
+        let (name, wasm) = (loaded.name.clone(), loaded.wasm.clone());
+        let compiled = match self.compiler.compile(&name, &wasm).await? {
+            Ok(compiled) => compiled,
+            Err(e) => return Ok(Err(e)),
+        };
+        self.components.get_mut(component)?.compiled = Some(compiled.clone());
+        Ok(Ok(compiled))
+    }
+}
+
 impl kernel::HostComponent for Init {
     async fn load(&mut self, path: String) -> Result<Result<Resource<Loaded>, String>> {
         let Some((_, wasm)) = self.files.iter().find(|(name, _)| *name == path) else {
@@ -195,11 +218,11 @@ impl kernel::HostComponent for Init {
             return Ok(Err(format!("too many components (at most {MAX_COMPONENTS})")));
         }
         let name = short_name(&path).to_string();
-        let compiled = match self.compiler.compile(&name, &wasm).await? {
-            Ok(compiled) => compiled,
-            Err(e) => return Ok(Err(e)),
-        };
-        self.components.insert(Loaded { name, wasm, compiled })
+        self.components.insert(Loaded {
+            name,
+            wasm,
+            compiled: None,
+        })
     }
 
     async fn compose(
@@ -228,20 +251,24 @@ impl kernel::HostComponent for Init {
             Ok(wasm) => wasm.into(),
             Err(e) => return Ok(Err(e)),
         };
-        let compiled = match self.compiler.compile(&name, &wasm).await? {
+        self.components.insert(Loaded {
+            name,
+            wasm,
+            compiled: None,
+        })
+    }
+
+    async fn imports(&mut self, component: Resource<Loaded>) -> Result<Result<Vec<String>, String>> {
+        let compiled = match self.compiled(&component).await? {
             Ok(compiled) => compiled,
             Err(e) => return Ok(Err(e)),
         };
-        self.components.insert(Loaded { name, wasm, compiled })
-    }
-
-    async fn imports(&mut self, component: Resource<Loaded>) -> Result<Vec<String>> {
-        let (component, _) = self.components.get(&component)?.compiled.current();
-        Ok(component
+        let (component, _) = compiled.current();
+        Ok(Ok(component
             .component_type()
             .imports(component.engine())
             .map(|(name, _)| name.to_string())
-            .collect())
+            .collect()))
     }
 
     async fn drop(&mut self, component: Resource<Loaded>) -> Result<()> {
@@ -258,9 +285,12 @@ impl kernel::HostInstance for Init {
         links: Vec<Link>,
         on_trap: OnTrap,
     ) -> Result<Result<Resource<Running>, String>> {
+        let compiled = match self.compiled(&component).await? {
+            Ok(compiled) => compiled,
+            Err(e) => return Ok(Err(e)),
+        };
         let loaded = self.components.get(&component)?;
-        let (component_name, wasm, compiled) =
-            (loaded.name.clone(), loaded.wasm.clone(), loaded.compiled.clone());
+        let (component_name, wasm) = (loaded.name.clone(), loaded.wasm.clone());
         // Let instances that are gone go first, with their memory.
         let deadline = self.scheduler.now_ns().saturating_add(CLEANUP_WAIT_NS);
         while self.cleanups.pending() > 0 && self.scheduler.now_ns() < deadline {
@@ -486,7 +516,14 @@ async fn start(recipe: Recipe, on_trap: OnTrap) -> Result<Arc<Callee<Guest>>, St
     if let Some(open) = imports.iter().find(|i| !linked(i)) {
         return Err(format!("nothing is linked to its import {open}"));
     }
+    let began = recipe.platform.now_ns();
     let (store, instance, component) = instantiate(&recipe, component).await?;
+    crate::log!(
+        recipe.platform,
+        "wasm: instantiated {name} in {} ms, with {} KiB of memory",
+        (recipe.platform.now_ns() - began) / 1_000_000,
+        store.data().limits.taken >> 10,
+    );
     let supervisor = Supervise {
         recipe,
         restart: matches!(on_trap, OnTrap::Restart),
