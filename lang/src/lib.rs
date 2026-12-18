@@ -9,6 +9,10 @@
 //! `squire:lang/repl` (`wit/lang.wit`) and imports nothing. The shell's
 //! `squire` command opens a [`session::Session`] through it.
 //!
+//! The component also exports `squire:lang/compiler`: [`compile`] turns a
+//! Squire program into a WebAssembly GC component, which the shell's
+//! `squire build` command saves for `run` to start.
+//!
 //! A program can only compute for now: the component holds no capability
 //! to pass it. Limits on steps, nesting and output keep a runaway program
 //! from hanging the shell; if the component traps anyway, the kernel
@@ -17,6 +21,7 @@
 pub mod ast;
 pub mod builtins;
 pub mod check;
+pub mod compile;
 pub mod interp;
 pub mod lexer;
 pub mod parser;
@@ -32,10 +37,17 @@ wit_bindgen::generate!({
     world: "squire:lang/lang",
 });
 
+use exports::squire::lang::compiler;
 use exports::squire::lang::repl::{self, Guest, GuestSession};
 use std::cell::RefCell;
 
 struct Lang;
+
+impl compiler::Guest for Lang {
+    fn build(source: String) -> Result<Vec<u8>, String> {
+        compile::component(&source)
+    }
+}
 
 impl Guest for Lang {
     type Session = SessionResource;

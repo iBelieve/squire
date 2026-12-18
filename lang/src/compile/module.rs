@@ -1,0 +1,222 @@
+//! The module a program compiles to: the runtime ([`rt`]) first, then what
+//! the program adds. The runtime's sections are copied as they are, and
+//! the program's items go after its items in each section, so nothing of
+//! the runtime is renumbered: the compiler refers to it by the indices in
+//! [`rt`], and its own types, functions, globals and data segments are
+//! numbered after the runtime's.
+//!
+//! The program's types are one recursive group, so they can refer to each
+//! other in any order (a record can hold an option of itself).
+
+use super::rt;
+use std::collections::{BTreeSet, HashMap};
+use wasm_encoder::{
+    CodeSection, CompositeInnerType, CompositeType, ConstExpr, DataSection, ElementSection, Elements, Encode,
+    ExportKind, ExportSection, FieldType, FuncType, Function, FunctionSection, GlobalSection, GlobalType,
+    StructType, SubType, TypeSection, ValType,
+};
+
+#[derive(Default)]
+pub struct ModuleBuilder {
+    /// The program's types, by index from the runtime's last: reserved
+    /// (`None`) until defined, so a type can refer to itself.
+    types: Vec<Option<SubType>>,
+    func_types: HashMap<(Vec<ValType>, Vec<ValType>), u32>,
+    /// Functions: type, and body once generated.
+    funcs: Vec<(u32, Option<Function>)>,
+    globals: Vec<(GlobalType, ConstExpr)>,
+    datas: Vec<Vec<u8>>,
+    data_index: HashMap<Vec<u8>, u32>,
+    /// Functions that `ref.func` names: they must be declared.
+    declared: BTreeSet<u32>,
+    exports: Vec<(String, u32)>,
+}
+
+impl ModuleBuilder {
+    /// Reserve a type's index, to [`define`](Self::define) later.
+    pub fn reserve_type(&mut self) -> u32 {
+        self.types.push(None);
+        rt::count::types + self.types.len() as u32 - 1
+    }
+
+    pub fn define_type(&mut self, index: u32, ty: SubType) {
+        self.types[(index - rt::count::types) as usize] = Some(ty);
+    }
+
+    pub fn add_type(&mut self, ty: SubType) -> u32 {
+        let index = self.reserve_type();
+        self.define_type(index, ty);
+        index
+    }
+
+    /// A struct type: final, or open to subtypes, and its supertype.
+    pub fn struct_type(&mut self, fields: Vec<FieldType>, is_final: bool, supertype: Option<u32>) -> u32 {
+        self.add_type(sub(
+            CompositeInnerType::Struct(StructType {
+                fields: fields.into(),
+            }),
+            is_final,
+            supertype,
+        ))
+    }
+
+    /// A function type, made once for each signature.
+    pub fn func_type(&mut self, params: Vec<ValType>, results: Vec<ValType>) -> u32 {
+        let key = (params, results);
+        if let Some(&index) = self.func_types.get(&key) {
+            return index;
+        }
+        let index = self.add_type(sub(
+            CompositeInnerType::Func(FuncType::new(key.0.iter().copied(), key.1.iter().copied())),
+            true,
+            None,
+        ));
+        self.func_types.insert(key, index);
+        index
+    }
+
+    /// Add a function of type `ty`, for its index; its body comes later.
+    pub fn add_func(&mut self, ty: u32) -> u32 {
+        self.funcs.push((ty, None));
+        rt::count::funcs + self.funcs.len() as u32 - 1
+    }
+
+    pub fn define_func(&mut self, index: u32, body: Function) {
+        self.funcs[(index - rt::count::funcs) as usize].1 = Some(body);
+    }
+
+    pub fn add_global(&mut self, ty: GlobalType, init: ConstExpr) -> u32 {
+        self.globals.push((ty, init));
+        rt::count::globals + self.globals.len() as u32 - 1
+    }
+
+    /// A passive data segment holding `bytes` (one for each distinct text).
+    pub fn data(&mut self, bytes: &[u8]) -> u32 {
+        if let Some(&index) = self.data_index.get(bytes) {
+            return index;
+        }
+        self.datas.push(bytes.to_vec());
+        let index = rt::count::datas + self.datas.len() as u32 - 1;
+        self.data_index.insert(bytes.to_vec(), index);
+        index
+    }
+
+    /// Note that `ref.func` names `func`.
+    pub fn declare(&mut self, func: u32) {
+        self.declared.insert(func);
+    }
+
+    pub fn export_func(&mut self, name: &str, func: u32) {
+        self.exports.push((name.into(), func));
+    }
+
+    /// The finished module.
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        let mut types = TypeSection::new();
+        let group: Vec<SubType> = self
+            .types
+            .into_iter()
+            .map(|ty| ty.ok_or_else(|| "a type was never defined".to_string()))
+            .collect::<Result<_, _>>()?;
+        if !group.is_empty() {
+            types.ty().rec(group);
+        }
+        let mut functions = FunctionSection::new();
+        let mut code = CodeSection::new();
+        for (ty, body) in &self.funcs {
+            functions.function(*ty);
+            let Some(body) = body else {
+                return Err("a function was never generated".into());
+            };
+            code.function(body);
+        }
+        let mut globals = GlobalSection::new();
+        for (ty, init) in &self.globals {
+            globals.global(*ty, init);
+        }
+        let mut exports = ExportSection::new();
+        for (name, func) in &self.exports {
+            exports.export(name, ExportKind::Func, *func);
+        }
+        let mut elements = ElementSection::new();
+        if !self.declared.is_empty() {
+            let funcs: Vec<u32> = self.declared.iter().copied().collect();
+            elements.declared(Elements::Functions(funcs.into()));
+        }
+        let mut data = DataSection::new();
+        for bytes in &self.datas {
+            data.passive(bytes.iter().copied());
+        }
+        let mine: HashMap<u8, (u32, Vec<u8>)> = [
+            (1, items(&types)),
+            (3, items(&functions)),
+            (6, items(&globals)),
+            (7, items(&exports)),
+            (9, items(&elements)),
+            (10, items(&code)),
+            (11, items(&data)),
+            (12, (self.datas.len() as u32, Vec::new())),
+        ]
+        .into_iter()
+        .collect();
+
+        let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let mut written = BTreeSet::new();
+        // The runtime's sections, in its order, each with ours after.
+        for &(id, count, rt_items) in rt::SECTIONS {
+            written.insert(id);
+            let (n, ours) = mine.get(&id).map_or((0, &[][..]), |(n, b)| (*n, &b[..]));
+            let mut content = Vec::new();
+            (count + n).encode(&mut content);
+            content.extend_from_slice(rt_items);
+            content.extend_from_slice(ours);
+            out.push(id);
+            content.len().encode(&mut out);
+            out.extend_from_slice(&content);
+        }
+        // The runtime has every section the program adds to.
+        for id in mine.keys() {
+            if !written.contains(id) && mine[id].0 > 0 {
+                return Err(format!("the runtime has no section {id} to add to"));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A section's items, without its id, size or count, and their count.
+fn items(section: &impl Encode) -> (u32, Vec<u8>) {
+    let mut bytes = Vec::new();
+    section.encode(&mut bytes);
+    let mut at = 0;
+    let _size = leb(&bytes, &mut at);
+    let count = leb(&bytes, &mut at);
+    (count, bytes[at..].to_vec())
+}
+
+fn leb(bytes: &[u8], at: &mut usize) -> u32 {
+    let mut value = 0u32;
+    let mut shift = 0;
+    loop {
+        let byte = bytes[*at];
+        *at += 1;
+        value |= u32::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return value;
+        }
+        shift += 7;
+    }
+}
+
+pub fn sub(inner: CompositeInnerType, is_final: bool, supertype: Option<u32>) -> SubType {
+    SubType {
+        is_final,
+        supertype_idxs: supertype.into_iter().collect(),
+        composite_type: CompositeType {
+            inner,
+            shared: false,
+            descriptor: None,
+            describes: None,
+        },
+    }
+}

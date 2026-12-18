@@ -4,7 +4,7 @@ use std::fmt;
 use std::rc::Rc;
 
 /// A type.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
     Nil,
     Bool,
