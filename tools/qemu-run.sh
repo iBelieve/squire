@@ -7,11 +7,13 @@
 # This is also the `cargo run` runner for the kernel (kernel/.cargo/config.toml),
 # so `cd kernel && cargo run` builds and boots it.
 #
-# The machine has a virtio entropy device and a virtio disk (virtio-mmio
-# version 2: QEMU's default for `virt` is the legacy version 1, which the
-# kernel does not drive). The disk is target/squire/disk.img, next to the
-# boot image, which keeps what is written to it from one boot to the next;
-# the first boot gets a copy of the fresh disk tools/build-image.sh makes.
+# The machine has a virtio entropy device, a virtio network card on
+# QEMU's user networking, which reaches the internet through the host, and
+# a virtio disk (virtio-mmio version 2: QEMU's default for `virt` is the
+# legacy version 1, which the kernel does not drive). The disk is
+# target/squire/disk.img, next to the boot image, which keeps what is
+# written to it from one boot to the next; the first boot gets a copy of
+# the fresh disk tools/build-image.sh makes.
 #
 # The kernel boots as a Linux arm64 Image, made from the ELF with llvm-objcopy
 # (rustup component llvm-tools), so QEMU loads the boot image as its initrd.
@@ -59,9 +61,11 @@ args=(
     -machine "virt,gic-version=2"
     -cpu cortex-a72
     -m 1G
-    -nic none
     -global virtio-mmio.force-legacy=false
     -device virtio-rng-device
+    -nic none
+    -netdev "user,id=net0"
+    -device "virtio-net-device,netdev=net0"
     -drive "file=$disk,if=none,format=raw,id=disk"
     -device "virtio-blk-device,drive=disk"
     -kernel "$image"

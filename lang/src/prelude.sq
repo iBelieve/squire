@@ -1,0 +1,51 @@
+// The prelude: Squire's standard library, written in Squire and loaded
+// into every session. Redefine any of it to change it live.
+
+fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U> {
+    let out = []
+    for x in xs {
+        out.push(f(x))
+    }
+    out
+}
+
+fn filter<T>(xs: List<T>, keep: fn(T) -> Bool) -> List<T> {
+    let out = []
+    for x in xs {
+        if keep(x) {
+            out.push(x)
+        }
+    }
+    out
+}
+
+fn reduce<T, A>(xs: List<T>, start: A, f: fn(A, T) -> A) -> A {
+    let acc = start
+    for x in xs {
+        acc = f(acc, x)
+    }
+    acc
+}
+
+fn sum(xs: List<Int>) -> Int {
+    xs.reduce(0, fn(a, b) { a + b })
+}
+
+fn contains<T>(xs: List<T>, item: T) -> Bool {
+    for x in xs {
+        if x == item {
+            return true
+        }
+    }
+    false
+}
+
+fn reverse<T>(xs: List<T>) -> List<T> {
+    let out = []
+    let i = xs.len()
+    while i > 0 {
+        i -= 1
+        out.push(xs[i])
+    }
+    out
+}

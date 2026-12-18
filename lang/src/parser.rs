@@ -1,0 +1,616 @@
+//! Tokens to a syntax tree.
+//!
+//! ```text
+//! program  = { stmt (NEWLINE | ";") }
+//! stmt     = "let" NAME [":" type] "=" expr
+//!          | "fn" NAME ["<" NAME {"," NAME} ">"] "(" params ")" ["->" type] block
+//!          | "return" [expr] | "break" | "continue"
+//!          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
+//! expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
+//! cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range]
+//! range    = sum [".." sum];  sum = product {("+" | "-") product}
+//! product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | postfix
+//! postfix  = primary {"(" args ")" | "[" expr "]" | "." NAME "(" args ")"}
+//! primary  = INT | FLOAT | STRING | "true" | "false" | "nil" | NAME
+//!          | "(" expr ")" | "[" args "]" | block | "fn" "(" params ")" ["->" type] block
+//!          | "if" expr block ["else" (block | if)] | "while" expr block
+//!          | "for" NAME "in" expr block
+//! type     = NAME ["<" type {"," type} ">"] | "fn" "(" [type {"," type}] ")" ["->" type]
+//! ```
+
+use crate::ast::{BinOp, Block, Expr, FnDef, Param, Stmt, StmtKind, Target, TypeExpr, UnOp};
+use crate::lexer::{SyntaxError, Tok, Token, lex};
+use std::rc::Rc;
+
+/// How deeply expressions and blocks may nest, so that parsing (and
+/// running) the program stays within the stack.
+pub const MAX_NESTING: u32 = 64;
+
+/// Parse `source` as a program: a block without the braces.
+pub fn parse(source: &str) -> Result<Block, SyntaxError> {
+    let tokens = lex(source)?;
+    let mut parser = Parser {
+        source,
+        tokens,
+        at: 0,
+        nesting: 0,
+    };
+    let block = parser.stmts(&Tok::Eof)?;
+    parser.expect(&Tok::Eof)?;
+    Ok(block)
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    tokens: Vec<Token>,
+    at: usize,
+    nesting: u32,
+}
+
+type Parsed<T> = Result<T, SyntaxError>;
+
+impl Parser<'_> {
+    fn peek(&self) -> &Tok {
+        &self.tokens[self.at].tok
+    }
+
+    fn line(&self) -> u32 {
+        self.tokens[self.at].line
+    }
+
+    fn next(&mut self) -> Tok {
+        let tok = self.tokens[self.at].tok.clone();
+        if tok != Tok::Eof {
+            self.at += 1;
+        }
+        tok
+    }
+
+    fn eat(&mut self, tok: &Tok) -> bool {
+        if self.peek() == tok {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The token after any newlines.
+    fn peek_past_newlines(&self) -> &Tok {
+        let mut at = self.at;
+        while self.tokens[at].tok == Tok::Newline {
+            at += 1;
+        }
+        &self.tokens[at].tok
+    }
+
+    fn skip_newlines(&mut self) {
+        while self.eat(&Tok::Newline) {}
+    }
+
+    /// An error at the current token. At the end of the input it marks the
+    /// source incomplete: more lines could make it right.
+    fn error(&self, message: String) -> SyntaxError {
+        SyntaxError {
+            line: self.line(),
+            message,
+            incomplete: *self.peek() == Tok::Eof,
+        }
+    }
+
+    fn unexpected(&self, wanted: &str) -> SyntaxError {
+        self.error(format!("expected {wanted}, found {}", self.peek()))
+    }
+
+    fn expect(&mut self, tok: &Tok) -> Parsed<()> {
+        if self.eat(tok) {
+            Ok(())
+        } else {
+            Err(self.unexpected(&tok.to_string()))
+        }
+    }
+
+    fn name(&mut self) -> Parsed<Rc<str>> {
+        match self.peek() {
+            Tok::Ident(name) => {
+                let name = name.clone();
+                self.next();
+                Ok(name)
+            }
+            _ => Err(self.unexpected("a name")),
+        }
+    }
+
+    fn nest(&mut self) -> Parsed<()> {
+        self.nesting += 1;
+        if self.nesting > MAX_NESTING {
+            return Err(SyntaxError {
+                line: self.line(),
+                message: format!("nested more than {MAX_NESTING} deep"),
+                incomplete: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Statements up to `end`, which is left for the caller.
+    fn stmts(&mut self, end: &Tok) -> Parsed<Block> {
+        let mut stmts = Vec::new();
+        loop {
+            while self.eat(&Tok::Newline) || self.eat(&Tok::Semi) {}
+            if self.peek() == end || *self.peek() == Tok::Eof {
+                return Ok(Block { stmts });
+            }
+            stmts.push(self.stmt()?);
+            if !matches!(self.peek(), Tok::Newline | Tok::Semi) && self.peek() != end {
+                return Err(self.unexpected("the end of the line or ;"));
+            }
+        }
+    }
+
+    fn block(&mut self) -> Parsed<Block> {
+        self.nest()?;
+        self.expect(&Tok::LBrace)?;
+        let block = self.stmts(&Tok::RBrace)?;
+        self.expect(&Tok::RBrace)?;
+        self.nesting -= 1;
+        Ok(block)
+    }
+
+    fn stmt(&mut self) -> Parsed<Stmt> {
+        let line = self.line();
+        let kind = self.stmt_kind()?;
+        Ok(Stmt { line, kind })
+    }
+
+    fn stmt_kind(&mut self) -> Parsed<StmtKind> {
+        match self.peek() {
+            Tok::Let => {
+                self.next();
+                let name = self.name()?;
+                let ty = if self.eat(&Tok::Colon) {
+                    Some(self.ty()?)
+                } else {
+                    None
+                };
+                self.expect(&Tok::Assign)?;
+                self.skip_newlines();
+                Ok(StmtKind::Let(name, ty, self.expr()?))
+            }
+            Tok::Fn if matches!(self.tokens[self.at + 1].tok, Tok::Ident(_)) => {
+                Ok(StmtKind::Fn(self.function()?))
+            }
+            Tok::Return => {
+                self.next();
+                if matches!(self.peek(), Tok::Newline | Tok::Semi | Tok::RBrace | Tok::Eof) {
+                    Ok(StmtKind::Return(None))
+                } else {
+                    Ok(StmtKind::Return(Some(self.expr()?)))
+                }
+            }
+            Tok::Break => {
+                self.next();
+                Ok(StmtKind::Break)
+            }
+            Tok::Continue => {
+                self.next();
+                Ok(StmtKind::Continue)
+            }
+            _ => {
+                let line = self.line();
+                let expr = self.expr()?;
+                let op = match self.peek() {
+                    Tok::Assign => None,
+                    Tok::PlusAssign => Some(BinOp::Add),
+                    Tok::MinusAssign => Some(BinOp::Sub),
+                    Tok::StarAssign => Some(BinOp::Mul),
+                    Tok::SlashAssign => Some(BinOp::Div),
+                    _ => return Ok(StmtKind::Expr(expr)),
+                };
+                self.next();
+                self.skip_newlines();
+                let target = match expr {
+                    Expr::Var(name) => Target::Var(name),
+                    Expr::Index(list, index) => Target::Index(*list, *index),
+                    _ => {
+                        return Err(SyntaxError {
+                            line,
+                            message: "can only assign to a variable or an element, like x or xs[i]".into(),
+                            incomplete: false,
+                        });
+                    }
+                };
+                Ok(StmtKind::Assign(target, op, self.expr()?))
+            }
+        }
+    }
+
+    fn ty(&mut self) -> Parsed<TypeExpr> {
+        self.nest()?;
+        let ty = if self.eat(&Tok::Fn) {
+            self.expect(&Tok::LParen)?;
+            let mut params = Vec::new();
+            while *self.peek() != Tok::RParen {
+                params.push(self.ty()?);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Tok::RParen)?;
+            let ret = if self.eat(&Tok::Arrow) {
+                Some(Box::new(self.ty()?))
+            } else {
+                None
+            };
+            TypeExpr::Fn(params, ret)
+        } else {
+            let name = self.name()?;
+            let mut args = Vec::new();
+            if self.eat(&Tok::Lt) {
+                loop {
+                    args.push(self.ty()?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Tok::Gt)?;
+            }
+            TypeExpr::Named(name, args)
+        };
+        self.nesting -= 1;
+        Ok(ty)
+    }
+
+    /// `fn [NAME] (params) [-> type] block`, at `fn`.
+    fn function(&mut self) -> Parsed<Rc<FnDef>> {
+        let start = self.tokens[self.at].pos;
+        let line = self.line();
+        self.expect(&Tok::Fn)?;
+        let name = match self.peek() {
+            Tok::Ident(_) => Some(self.name()?),
+            _ => None,
+        };
+        let mut generics: Vec<Rc<str>> = Vec::new();
+        if name.is_some() && self.eat(&Tok::Lt) {
+            loop {
+                let name = self.name()?;
+                if generics.contains(&name) {
+                    return Err(self.error(format!("two type parameters named {name}")));
+                }
+                generics.push(name);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Tok::Gt)?;
+        }
+        self.expect(&Tok::LParen)?;
+        let mut params: Vec<Param> = Vec::new();
+        while *self.peek() != Tok::RParen {
+            let name = self.name()?;
+            if params.iter().any(|p| p.name == name) {
+                return Err(self.error(format!("two parameters named {name}")));
+            }
+            let ty = if self.eat(&Tok::Colon) {
+                Some(self.ty()?)
+            } else {
+                None
+            };
+            params.push(Param { name, ty });
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RParen)?;
+        let ret = if self.eat(&Tok::Arrow) {
+            Some(self.ty()?)
+        } else {
+            None
+        };
+        let body = self.block()?;
+        // The closing brace is one byte.
+        let end = self.tokens[self.at - 1].pos + 1;
+        Ok(Rc::new(FnDef {
+            name,
+            generics,
+            params,
+            ret,
+            body,
+            source: self.source[start..end].into(),
+            line,
+        }))
+    }
+
+    fn expr(&mut self) -> Parsed<Expr> {
+        self.nest()?;
+        let expr = self.or();
+        self.nesting -= 1;
+        expr
+    }
+
+    fn or(&mut self) -> Parsed<Expr> {
+        let mut left = self.and()?;
+        while self.eat(&Tok::OrOr) {
+            self.skip_newlines();
+            left = Expr::Or(Box::new(left), Box::new(self.and()?));
+        }
+        Ok(left)
+    }
+
+    fn and(&mut self) -> Parsed<Expr> {
+        let mut left = self.comparison()?;
+        while self.eat(&Tok::AndAnd) {
+            self.skip_newlines();
+            left = Expr::And(Box::new(left), Box::new(self.comparison()?));
+        }
+        Ok(left)
+    }
+
+    fn comparison(&mut self) -> Parsed<Expr> {
+        let left = self.range()?;
+        let op = match self.peek() {
+            Tok::Eq => BinOp::Eq,
+            Tok::Ne => BinOp::Ne,
+            Tok::Lt => BinOp::Lt,
+            Tok::Le => BinOp::Le,
+            Tok::Gt => BinOp::Gt,
+            Tok::Ge => BinOp::Ge,
+            _ => return Ok(left),
+        };
+        self.next();
+        self.skip_newlines();
+        let right = self.range()?;
+        if matches!(
+            self.peek(),
+            Tok::Eq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge
+        ) {
+            return Err(self.error("comparisons do not chain: use && between them".into()));
+        }
+        Ok(Expr::Binary(op, Box::new(left), Box::new(right)))
+    }
+
+    fn range(&mut self) -> Parsed<Expr> {
+        let left = self.sum()?;
+        if self.eat(&Tok::DotDot) {
+            self.skip_newlines();
+            return Ok(Expr::Range(Box::new(left), Box::new(self.sum()?)));
+        }
+        Ok(left)
+    }
+
+    fn sum(&mut self) -> Parsed<Expr> {
+        let mut left = self.product()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Plus => BinOp::Add,
+                Tok::Minus => BinOp::Sub,
+                _ => return Ok(left),
+            };
+            self.next();
+            self.skip_newlines();
+            left = Expr::Binary(op, Box::new(left), Box::new(self.product()?));
+        }
+    }
+
+    fn product(&mut self) -> Parsed<Expr> {
+        let mut left = self.unary()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Star => BinOp::Mul,
+                Tok::Slash => BinOp::Div,
+                Tok::Percent => BinOp::Rem,
+                _ => return Ok(left),
+            };
+            self.next();
+            self.skip_newlines();
+            left = Expr::Binary(op, Box::new(left), Box::new(self.unary()?));
+        }
+    }
+
+    fn unary(&mut self) -> Parsed<Expr> {
+        let op = match self.peek() {
+            Tok::Minus => UnOp::Neg,
+            Tok::Bang => UnOp::Not,
+            _ => return self.postfix(),
+        };
+        self.next();
+        self.nest()?;
+        let operand = self.unary()?;
+        self.nesting -= 1;
+        Ok(Expr::Unary(op, Box::new(operand)))
+    }
+
+    fn args(&mut self, end: &Tok) -> Parsed<Vec<Expr>> {
+        let mut args = Vec::new();
+        while self.peek() != end {
+            args.push(self.expr()?);
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(end)?;
+        Ok(args)
+    }
+
+    fn postfix(&mut self) -> Parsed<Expr> {
+        let mut expr = self.primary()?;
+        let mut depth = 0;
+        loop {
+            // A method call may start the next line: `xs\n  .map(f)`.
+            if *self.peek() == Tok::Newline && *self.peek_past_newlines() == Tok::Dot {
+                self.skip_newlines();
+            }
+            expr = match self.peek() {
+                Tok::LParen => {
+                    self.next();
+                    Expr::Call(Box::new(expr), self.args(&Tok::RParen)?)
+                }
+                Tok::LBracket => {
+                    self.next();
+                    let index = self.expr()?;
+                    self.expect(&Tok::RBracket)?;
+                    Expr::Index(Box::new(expr), Box::new(index))
+                }
+                Tok::Dot => {
+                    self.next();
+                    let name = self.name()?;
+                    if *self.peek() != Tok::LParen {
+                        return Err(SyntaxError {
+                            line: self.line(),
+                            message: format!("expected ( after .{name}: x.f(a) calls f(x, a)"),
+                            incomplete: false,
+                        });
+                    }
+                    self.next();
+                    Expr::Method(Box::new(expr), name, self.args(&Tok::RParen)?)
+                }
+                _ => break,
+            };
+            // Each of these nests the expression before it one deeper.
+            depth += 1;
+            self.nest()?;
+        }
+        self.nesting -= depth;
+        Ok(expr)
+    }
+
+    fn primary(&mut self) -> Parsed<Expr> {
+        let expr = match self.peek().clone() {
+            Tok::Int(n) => Expr::Int(n),
+            Tok::Float(x) => Expr::Float(x),
+            Tok::Str(s) => Expr::Str(s),
+            Tok::True => Expr::Bool(true),
+            Tok::False => Expr::Bool(false),
+            Tok::Nil => Expr::Nil,
+            Tok::Ident(name) => Expr::Var(name),
+            Tok::LParen => {
+                self.next();
+                let expr = self.expr()?;
+                self.expect(&Tok::RParen)?;
+                return Ok(expr);
+            }
+            Tok::LBracket => {
+                self.next();
+                return Ok(Expr::List(self.args(&Tok::RBracket)?));
+            }
+            Tok::LBrace => return Ok(Expr::Block(self.block()?)),
+            Tok::Fn => return Ok(Expr::Fn(self.function()?)),
+            Tok::If => return self.if_expr(),
+            Tok::While => {
+                self.next();
+                let cond = self.expr()?;
+                return Ok(Expr::While(Box::new(cond), self.block()?));
+            }
+            Tok::For => {
+                self.next();
+                let name = self.name()?;
+                self.expect(&Tok::In)?;
+                let iter = self.expr()?;
+                return Ok(Expr::For(name, Box::new(iter), self.block()?));
+            }
+            _ => return Err(self.unexpected("an expression")),
+        };
+        self.next();
+        Ok(expr)
+    }
+
+    /// `if cond { ... } [else ...]`, at `if`.
+    fn if_expr(&mut self) -> Parsed<Expr> {
+        self.expect(&Tok::If)?;
+        let cond = self.expr()?;
+        let then = self.block()?;
+        if *self.peek_past_newlines() != Tok::Else {
+            return Ok(Expr::If(Box::new(cond), then, None));
+        }
+        self.skip_newlines();
+        self.next();
+        self.nest()?;
+        let otherwise = match self.peek() {
+            Tok::If => self.if_expr()?,
+            _ => Expr::Block(self.block()?),
+        };
+        self.nesting -= 1;
+        Ok(Expr::If(Box::new(cond), then, Some(Box::new(otherwise))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn incomplete(source: &str) -> bool {
+        parse(source).is_err_and(|e| e.incomplete)
+    }
+
+    #[test]
+    fn programs_parse() {
+        for source in [
+            "1 + 2 * 3",
+            "let x: Int = 1; x += 2",
+            "fn add(a: Int, b) -> Int { a + b }\nadd(1, 2)",
+            "fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<List<U>> { [] }",
+            "let f: fn() = fn() {}",
+            "if x < 1 { 1 } else if x < 2 { 2 }\nelse { 3 }",
+            "for i in 0..10 { if i % 2 == 0 { continue }; print(i) }",
+            "xs[0] = [1, 2,\n 3].len()",
+            "[1, 2]\n  .map(fn(x) { x * 2 })\n  .sum()",
+            "while true { break }",
+            "fn() {}",
+            "",
+        ] {
+            if let Err(e) = parse(source) {
+                panic!("{source:?}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn functions_keep_their_source() {
+        let block = parse("let a = 1\nfn f(x) {\n  x\n}\n").unwrap();
+        let StmtKind::Fn(f) = &block.stmts[1].kind else {
+            panic!()
+        };
+        assert_eq!(&*f.source, "fn f(x) {\n  x\n}");
+    }
+
+    #[test]
+    fn unfinished_source_is_incomplete() {
+        for source in ["fn f(x) {", "1 +", "[1, 2", "if x { 1 } else", "f(1,\n2", "f("] {
+            assert!(incomplete(source), "{source:?}");
+        }
+        for source in ["1 + }", "1 2", "\"x", "x.len"] {
+            assert!(!incomplete(source), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn mistakes_are_explained() {
+        let error = |source| parse(source).unwrap_err().to_string();
+        assert_eq!(
+            error("1 < 2 < 3"),
+            "line 1: comparisons do not chain: use && between them"
+        );
+        assert_eq!(
+            error("let x\n= 1"),
+            "line 1: expected =, found the end of the line"
+        );
+        assert_eq!(
+            error("f(x) = 1"),
+            "line 1: can only assign to a variable or an element, like x or xs[i]"
+        );
+        assert_eq!(
+            error("x.len"),
+            "line 1: expected ( after .len: x.f(a) calls f(x, a)"
+        );
+    }
+
+    #[test]
+    fn nesting_has_a_limit() {
+        let deep = |n| format!("{}1{}", "(".repeat(n), ")".repeat(n));
+        assert!(parse(&deep(MAX_NESTING as usize - 1)).is_ok());
+        assert!(parse(&deep(MAX_NESTING as usize + 1)).is_err());
+        assert!(parse(&"-".repeat(1000)).is_err());
+        assert!(parse(&format!("x{}", "[0]".repeat(1000))).is_err());
+        assert!(parse(&format!("{}1", "{".repeat(1000))).is_err());
+    }
+}

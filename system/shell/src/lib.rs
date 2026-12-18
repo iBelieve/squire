@@ -12,12 +12,19 @@
 //! carries on, and its next calls reach the driver the kernel restarted.
 //! If the port keeps failing, the shell gives up.
 //!
-//! It also imports entropy, which the graph links to the virtio-rng driver
-//! component, for its `random` command (the virtio foundation milestone);
-//! the clock, for `uptime`; storage, through the store component: the
-//! zones, and folder and file handles from them; and the kernel's
-//! launcher, to compile components it reads from storage and start, run
-//! and stop them while the system runs (the storage milestone).
+//! It also imports entropy (`squire:shell/shell` in `wit/shell.wit`),
+//! which the graph links to the virtio-rng driver component, for its
+//! `random` command (the virtio foundation milestone), and egress, for its
+//! `fetch` command (the network milestone): it reaches the hosts its
+//! egress instance was granted, and nothing else.
+//!
+//! Its `squire` command starts the Squire language's REPL, a component the
+//! graph links to the shell (`squire:lang/repl`, see `repl.rs`).
+//!
+//! For the storage milestone it imports the clock, for `uptime`; storage,
+//! through the store component: the zones, and folder and file handles
+//! from them; and the kernel's launcher, to compile components it reads
+//! from storage and start, run and stop them while the system runs.
 //!
 //! What the shell starts gets only some of the shell's own capabilities:
 //! the console, the clock and entropy, if it imports them. Nothing else:
@@ -28,6 +35,8 @@
 //! goes back to the handle below on the stack.
 
 mod editor;
+mod fetch;
+mod repl;
 
 wit_bindgen::generate!({
     path: [
@@ -37,6 +46,8 @@ wit_bindgen::generate!({
         "../../wit/virtio.wit",
         "../../wit/serial.wit",
         "../../wit/random.wit",
+        "../../wit/net.wit",
+        "../../wit/lang.wit",
         "../../wit/block.wit",
         "../../wit/storage.wit",
         "../../wit/launch.wit",
@@ -45,11 +56,13 @@ wit_bindgen::generate!({
     world: "squire:shell/shell",
     generate_all,
     // `run` is async in WIT; the shell waits only through functions that
-    // are not async, so `run` is a plain function.
+    // are not async (the port, the drivers, the language component, the
+    // store and the launcher), so `run` is a plain function.
     sync: ["export:run"],
 });
 
 use editor::{Edit, Editor};
+use repl::{Entered, Repl};
 use squire::clock::clock;
 use squire::console::console::print;
 use squire::launch::launcher::{self, Component, Instance};
@@ -60,6 +73,9 @@ use squire::storage::zones;
 
 /// The prompt, after the folder's name.
 const PROMPT: &str = "> ";
+
+/// The prompt when there is no storage.
+const NO_STORAGE_PROMPT: &str = "squire> ";
 
 /// How many reads in a row may fail before the shell gives up.
 const MAX_FAILURES: u32 = 3;
@@ -85,6 +101,8 @@ struct State {
     folders: Vec<Folder>,
     /// What it spawned, to stop.
     spawned: Vec<Instance>,
+    /// The REPL, while the `squire` command runs.
+    repl: Option<Repl>,
 }
 
 impl Guest for Shell {
@@ -122,12 +140,17 @@ impl Guest for Shell {
                 match editor.feed(byte) {
                     Edit::Nothing => {}
                     Edit::Echo(text) => out += &text,
-                    Edit::Cancel => out += &format!("^C\r\n{}", state.prompt()),
+                    Edit::Cancel => {
+                        if let Some(repl) = &mut state.repl {
+                            repl.cancel();
+                        }
+                        out += &format!("^C\r\n{}", state.prompt());
+                    }
                     Edit::Enter(line) => {
                         // The line as typed shows before the command runs.
                         out += "\r\n";
                         write(&core::mem::take(&mut out));
-                        for line in state.command(&line) {
+                        for line in state.enter(&line) {
                             out += &line;
                             out += "\r\n";
                         }
@@ -153,11 +176,13 @@ fn write(text: &str) {
 }
 
 /// The help text.
-const HELP: [&str; 23] = [
+const HELP: [&str; 25] = [
     "commands:",
     "  help              this list",
     "  echo TEXT         print TEXT",
     "  random [N]        N random bytes from the entropy device (16; at most 256)",
+    "  fetch URL         GET an https:// URL, if the shell was granted its host",
+    "  squire            the Squire language's REPL (:quit to come back)",
     "  uptime            time since boot",
     "storage (paths are relative to the folder you are in):",
     "  ls [PATH]         what is in a folder",
@@ -180,9 +205,39 @@ const HELP: [&str; 23] = [
 ];
 
 impl State {
+    /// The prompt: the REPL's while it runs, or the folder the shell is in.
     fn prompt(&self) -> String {
+        if let Some(repl) = &self.repl {
+            return repl.prompt().into();
+        }
+        if self.folders.is_empty() {
+            return NO_STORAGE_PROMPT.into();
+        }
         let path: Vec<String> = self.folders.iter().map(Folder::name).collect();
         format!("{}{PROMPT}", path.join("/"))
+    }
+
+    /// Take the line `line`: for the REPL while it runs, else a command.
+    fn enter(&mut self, line: &str) -> Vec<String> {
+        if let Some(session) = &mut self.repl {
+            return match session.enter(line) {
+                Entered::Show(lines) => lines,
+                Entered::Quit(lines) => {
+                    self.repl = None;
+                    lines
+                }
+            };
+        }
+        if line.split_whitespace().eq(["squire"]) {
+            return match Repl::open() {
+                Ok(session) => {
+                    self.repl = Some(session);
+                    vec![repl::GREETING.into()]
+                }
+                Err(e) => vec![format!("cannot start the Squire language: {e}")],
+            };
+        }
+        self.command(line)
     }
 
     /// Run the command `line`, for the lines it prints.
@@ -195,6 +250,10 @@ impl State {
             "help" => Ok(HELP.map(String::from).to_vec()),
             "echo" => Ok(vec![args.join(" ")]),
             "random" => Ok(random(args.first().copied(), &mut entropy::read)),
+            "fetch" => match args {
+                [url] => Ok(fetch::lines(url, &mut fetch::get)),
+                _ => Ok(vec!["fetch takes one URL".into()]),
+            },
             "uptime" => Ok(vec![uptime(clock::now())]),
             "ls" => self.ls(args),
             "cd" => self.cd(args).map(|()| Vec::new()),

@@ -1,0 +1,33 @@
+package squire:lang@0.1.0;
+
+/// The Squire language's REPL (`lang/`): Squire code in, the lines to show
+/// out. The shell's `squire` command talks to it.
+interface repl {
+  /// What evaluating some source gave.
+  variant outcome {
+    /// The source stops too soon (an open brace, a trailing operator):
+    /// send it again with more lines. If its last line is empty, it runs
+    /// anyway, for its error.
+    incomplete,
+    /// It ran, or failed to: the lines to show, the program's errors
+    /// among them.
+    done(list<string>),
+  }
+
+  /// A session: definitions that last from one input to the next.
+  resource session {
+    /// Evaluate `source`: Squire code, or a command starting with `:`
+    /// (`:help`). An error result means the language component failed
+    /// (it trapped): its sessions are gone, so open a new one.
+    eval: func(source: string) -> result<outcome, string>;
+  }
+
+  /// Open a session, with only the standard library defined.
+  open: func() -> result<session, string>;
+}
+
+/// The language component: it computes and imports nothing, so a program
+/// typed at the REPL can reach nothing outside it yet.
+world lang {
+  export repl;
+}

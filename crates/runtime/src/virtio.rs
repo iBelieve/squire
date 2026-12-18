@@ -26,6 +26,8 @@ use crate::devices::{Device, Kind};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::future::Future;
+use core::task::Poll;
 use squire_virtio::{Buffer, Dma, Mmio, PAGE_SIZE, Part, Session, transport};
 use wasmtime::component::Resource;
 use wasmtime::{Result, bail, format_err};
@@ -253,6 +255,43 @@ impl virtqueue::HostQueue for Guest {
             let wait = self.scheduler.wait(device.irq);
             device.interrupt.unmask();
             wait.await;
+        }
+    }
+
+    /// `wait`, with the device's interrupt and the deadline racing: the
+    /// line is masked again if the deadline wins.
+    async fn wait_up_to(
+        &mut self,
+        queue: Resource<QueueHandle>,
+        timeout_ns: u64,
+    ) -> Result<Option<virtqueue::Used>> {
+        let index = self.queue_index(&queue)?;
+        let device = self.device()?;
+        let deadline = self.scheduler.now_ns().saturating_add(timeout_ns);
+        loop {
+            self.session()?.acknowledge_interrupt();
+            if let Some(used) = self.pop_used(index)? {
+                return Ok(Some(used));
+            }
+            if self.scheduler.now_ns() >= deadline {
+                return Ok(None);
+            }
+            let mut wait = core::pin::pin!(self.scheduler.wait(device.irq));
+            let mut sleep = core::pin::pin!(self.scheduler.sleep_until(deadline));
+            device.interrupt.unmask();
+            let interrupted = core::future::poll_fn(|cx| {
+                if wait.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(true)
+                } else if sleep.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(false)
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            if !interrupted {
+                device.interrupt.mask();
+            }
         }
     }
 
