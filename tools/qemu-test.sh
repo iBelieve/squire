@@ -362,14 +362,26 @@ boot() {
 
 # The disk is whole after QEMU powers off: e2fsck finds nothing to fix.
 check_disk() {
-    local e2fsck
+    local e2fsck copy
     e2fsck=$(PATH="$PATH:/sbin:/usr/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/opt/e2fsprogs/sbin" command -v e2fsck) ||
         fail "e2fsck is needed to check the disk (install e2fsprogs)"
-    "$e2fsck" -fn "$disk" >"$log.e2fsck" 2>&1 || {
+    # The power can go off in the middle of a change (the compile cache
+    # saves in the background), leaving it in the journal: on a copy,
+    # e2fsck recovers the journal first, as Linux would on mount, and then
+    # checks the disk as recovered.
+    copy="$log.disk"
+    cp --sparse=always "$disk" "$copy"
+    "$e2fsck" -y -E journal_only "$copy" >"$log.e2fsck" 2>&1 || {
+        (($? <= 1)) || {
+            sed 's/^/  ! /' "$log.e2fsck"
+            fail "e2fsck could not recover the disk's journal"
+        }
+    }
+    "$e2fsck" -fn "$copy" >"$log.e2fsck" 2>&1 || {
         sed 's/^/  ! /' "$log.e2fsck"
         fail "e2fsck found the disk damaged"
     }
-    rm -f "$log.e2fsck"
+    rm -f "$log.e2fsck" "$copy"
 }
 
 boot "test-exit-after=$seconds -- $graphs" typist \
@@ -685,14 +697,19 @@ mounted=""
 if [[ "${SQUIRE_TEST_MOUNT:-0}" == 1 ]]; then
     # Linux reads the disk too: note.txt's pointer file names its newest
     # version's blob, whose SHA-256 is its name.
+    # On a copy, mounted read-write: if the power went off in the middle
+    # of a change, Linux replays the journal Squire wrote.
     mnt=$(mktemp -d -t squire-mnt.XXXXXX)
-    sudo mount -o ro,loop "$disk" "$mnt"
+    copy="$log.mount.img"
+    cp --sparse=always "$disk" "$copy"
+    sudo mount -o loop "$copy" "$mnt"
     newest=$(sudo tail -n 1 "$mnt/squire/zones/user/note.txt" | cut -d' ' -f1)
     blob="$mnt/squire/blobs/${newest:0:2}/$newest"
     [[ "$(sudo cat "$blob")" == first ]] || fail "expected note.txt's newest blob to say \"first\" under Linux"
     [[ "$(sudo sha256sum "$blob" | cut -d' ' -f1)" == "$newest" ]] || fail "note.txt's blob is not named by its SHA-256 under Linux"
     sudo umount "$mnt"
     rmdir "$mnt"
+    rm -f "$copy"
     mounted="; Linux mounted it and read the saved file's blob"
 fi
 
