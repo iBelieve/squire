@@ -21,9 +21,8 @@ pub enum Expr {
     Call(Box<Expr>, Vec<Expr>),
     /// `x.f(args)`: the method `f` of `x`'s type (`fn Type.f(self, ...)`),
     /// or else the built-in `f(x, args)`. The checker notes which, so that
-    /// the code runs what it was checked against: the method's global
-    /// name, or none for the built-in.
-    Method(Box<Expr>, Rc<str>, Vec<Expr>, RefCell<Option<Rc<str>>>),
+    /// the code runs what it was checked against.
+    Method(Box<Expr>, Rc<str>, Vec<Expr>, RefCell<Dispatch>),
     Index(Box<Expr>, Box<Expr>),
     Block(Block),
     If(Box<Expr>, Block, Option<Box<Expr>>),
@@ -39,6 +38,20 @@ pub enum Expr {
     Match(Box<Expr>, Vec<Arm>),
     /// `x?`: the value in a `Some` or `Ok`, or return the `None` or `Err`.
     Try(Box<Expr>),
+}
+
+/// What a method call `x.f()` calls, as the checker found it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Dispatch {
+    /// The built-in `f(x)`.
+    #[default]
+    Builtin,
+    /// The method with this global name: `Point.f`.
+    Method(Rc<str>),
+    /// A trait's method `f`, on a value whose type is a type parameter
+    /// (`x: T` where `T: Show`): the method of the type `x` turns out to
+    /// have when the code runs.
+    Trait(Rc<str>),
 }
 
 /// A piece of an interpolated string.
@@ -129,6 +142,10 @@ pub enum StmtKind {
     Let(Rc<str>, Option<TypeExpr>, Expr, Mutable),
     /// `record` or `enum`.
     Type(Rc<TypeDef>),
+    /// `trait Name { ... }`.
+    Trait(Rc<TraitDef>),
+    /// `impl Trait for Type { ... }`.
+    Impl(Rc<ImplDef>),
     /// `fn name(...) { ... }`.
     Fn(Rc<FnDef>),
     /// `target = value`, or `target op= value`.
@@ -161,6 +178,54 @@ pub enum TypeBody {
     Enum(Vec<(Rc<str>, Option<TypeExpr>)>),
 }
 
+/// A trait: `trait Show { fn show(self) -> Str }`. Its methods are
+/// [`FnDef`]s named `Show.show`, whose receiver is `Self`: the first type
+/// parameter, bounded by the trait itself.
+#[derive(Debug)]
+pub struct TraitDef {
+    pub name: Rc<str>,
+    pub methods: Vec<TraitMethod>,
+    pub source: Rc<str>,
+    pub line: u32,
+}
+
+#[derive(Debug)]
+pub struct TraitMethod {
+    pub def: Rc<FnDef>,
+    /// Whether it has a body: a default, for types whose impl leaves the
+    /// method out.
+    pub default: bool,
+}
+
+/// `impl<T: Show> Show for List<T> { fn show(self) -> Str { ... } }`.
+/// Its methods are methods of the type, like `fn List<T>.show(self)`,
+/// with the impl's type parameters first.
+#[derive(Debug)]
+pub struct ImplDef {
+    pub trait_name: Rc<str>,
+    /// The type parameters, and the traits each must have.
+    pub generics: Vec<Rc<str>>,
+    pub bounds: Vec<Vec<Rc<str>>>,
+    /// The type, by name, and its arguments (each one of the impl's
+    /// type parameters).
+    pub target: Rc<str>,
+    pub args: Vec<Rc<str>>,
+    pub methods: Vec<Rc<FnDef>>,
+    pub source: Rc<str>,
+    pub line: u32,
+}
+
+impl ImplDef {
+    /// `Show for List<T>`.
+    pub fn title(&self) -> String {
+        let mut text = format!("{} for {}", self.trait_name, self.target);
+        if !self.args.is_empty() {
+            text.push_str(&format!("<{}>", self.args.join(", ")));
+        }
+        text
+    }
+}
+
 #[derive(Debug)]
 pub enum Target {
     Var(Rc<str>),
@@ -177,6 +242,8 @@ pub struct FnDef {
     pub receiver: Option<TypeExpr>,
     /// Type parameters: `fn first<T>(xs: List<T>) -> T`.
     pub generics: Vec<Rc<str>>,
+    /// The traits each type parameter must have: `fn f<T: Show + Eq>`.
+    pub bounds: Vec<Vec<Rc<str>>>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
@@ -184,6 +251,14 @@ pub struct FnDef {
     pub source: Rc<str>,
     /// The line it starts on.
     pub line: u32,
+}
+
+impl FnDef {
+    /// A method's own name: `show` in `Point.show`.
+    pub fn method_name(&self) -> &str {
+        let name = self.name.as_deref().unwrap_or("");
+        name.rsplit_once('.').map_or(name, |(_, m)| m)
+    }
 }
 
 #[derive(Debug)]

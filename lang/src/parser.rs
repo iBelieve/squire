@@ -3,10 +3,12 @@
 //! ```text
 //! program  = { stmt (NEWLINE | ";") }
 //! stmt     = ("let" | "var") NAME [":" type] "=" expr
-//!          | "fn" [TYPE ["<" NAME {"," NAME} ">"] "."] NAME ["<" NAME {"," NAME} ">"]
+//!          | "fn" [TYPE [tparams] "."] NAME [tparams]
 //!            "(" params ")" ["->" type] block       (with TYPE: a method, self first)
 //!          | "record" NAME "{" {NAME ":" type ","} "}"
 //!          | "enum" NAME "{" {NAME ["(" type ")"] ","} "}"
+//!          | "trait" NAME "{" {method [block] ","} "}"
+//!          | "impl" [tparams] NAME "for" TYPE ["<" NAME {"," NAME} ">"] "{" {method block ","} "}"
 //!          | "return" [expr] | "break" | "continue"
 //!          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 //! expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
@@ -21,6 +23,8 @@
 //!          | NAME "{" {NAME [":" expr] ","} [".." expr] "}"
 //!          | "match" expr "{" {pattern "=>" expr ","} "}"
 //! pattern  = "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
+//! tparams  = "<" NAME [":" NAME {"+" NAME}] {"," NAME [":" NAME {"+" NAME}]} ">"
+//! method   = "fn" NAME [tparams] "(" "self" {"," NAME ":" type} ")" ["->" type]
 //! ```
 //!
 //! Commas between fields, cases and arms can be newlines instead. A
@@ -34,8 +38,8 @@
 //! ```
 
 use crate::ast::{
-    Arm, BinOp, Block, Expr, FnDef, Mutable, Param, Pattern, Piece, Stmt, StmtKind, Target, TypeBody,
-    TypeDef, TypeExpr, UnOp,
+    Arm, BinOp, Block, Expr, FnDef, ImplDef, Mutable, Param, Pattern, Piece, Stmt, StmtKind, Target,
+    TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::lexer::{self, SyntaxError, Tok, Token, lex};
 use std::rc::Rc;
@@ -202,6 +206,8 @@ impl Parser<'_> {
                 Ok(StmtKind::Let(name, ty, self.expr()?, mutable))
             }
             Tok::Record | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
+            Tok::Trait => Ok(StmtKind::Trait(self.trait_def()?)),
+            Tok::Impl => Ok(StmtKind::Impl(self.impl_def()?)),
             Tok::Fn if matches!(self.tokens[self.at + 1].tok, Tok::Ident(_)) => {
                 Ok(StmtKind::Fn(self.function()?))
             }
@@ -375,8 +381,9 @@ impl Parser<'_> {
             _ => None,
         };
         let mut generics: Vec<Rc<str>> = Vec::new();
+        let mut bounds: Vec<Vec<Rc<str>>> = Vec::new();
         if name.is_some() {
-            self.type_params(&mut generics)?;
+            self.type_params(&mut generics, &mut bounds)?;
         }
         // A method: `fn Type.name(self, ...)`, or `fn List<T>.name(self)`,
         // where the type's parameters are the function's first ones.
@@ -391,8 +398,28 @@ impl Parser<'_> {
             receiver = Some(TypeExpr::Named(ty.clone(), args));
             let method = self.name()?;
             name = Some(format!("{ty}.{method}").into());
-            self.type_params(&mut generics)?;
+            self.type_params(&mut generics, &mut bounds)?;
         }
+        let params = self.params(receiver.is_some())?;
+        let ret = self.ret()?;
+        let body = self.block()?;
+        // The closing brace is one byte.
+        let end = self.tokens[self.at - 1].pos + 1;
+        Ok(Rc::new(FnDef {
+            name,
+            receiver,
+            generics,
+            bounds,
+            params,
+            ret,
+            body,
+            source: self.source[start..end].into(),
+            line,
+        }))
+    }
+
+    /// `(params)`, and for a method, check that `self` comes first.
+    fn params(&mut self, method: bool) -> Parsed<Vec<Param>> {
         self.expect(&Tok::LParen)?;
         let mut params: Vec<Param> = Vec::new();
         while *self.peek() != Tok::RParen {
@@ -400,7 +427,7 @@ impl Parser<'_> {
             if params.iter().any(|p| p.name == name) {
                 return Err(self.error(format!("two parameters named {name}")));
             }
-            if &*name == "self" && (receiver.is_none() || !params.is_empty()) {
+            if &*name == "self" && (!method || !params.is_empty()) {
                 return Err(
                     self.error("self is a method's first parameter: fn Point.norm(self) -> Int".into())
                 );
@@ -416,31 +443,23 @@ impl Parser<'_> {
             }
         }
         self.expect(&Tok::RParen)?;
-        if receiver.is_some() && params.first().is_none_or(|p| &*p.name != "self") {
+        if method && params.first().is_none_or(|p| &*p.name != "self") {
             return Err(self.error("a method's first parameter is self: fn Point.norm(self) -> Int".into()));
         }
-        let ret = if self.eat(&Tok::Arrow) {
-            Some(self.ty()?)
-        } else {
-            None
-        };
-        let body = self.block()?;
-        // The closing brace is one byte.
-        let end = self.tokens[self.at - 1].pos + 1;
-        Ok(Rc::new(FnDef {
-            name,
-            receiver,
-            generics,
-            params,
-            ret,
-            body,
-            source: self.source[start..end].into(),
-            line,
-        }))
+        Ok(params)
     }
 
-    /// `<T, U>`, if there, added to `generics`.
-    fn type_params(&mut self, generics: &mut Vec<Rc<str>>) -> Parsed<()> {
+    /// `-> type`, if there.
+    fn ret(&mut self) -> Parsed<Option<TypeExpr>> {
+        if self.eat(&Tok::Arrow) {
+            Ok(Some(self.ty()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// `<T, U: Show + Eq>`, if there, added to `generics` and `bounds`.
+    fn type_params(&mut self, generics: &mut Vec<Rc<str>>, bounds: &mut Vec<Vec<Rc<str>>>) -> Parsed<()> {
         if !self.eat(&Tok::Lt) {
             return Ok(());
         }
@@ -449,12 +468,174 @@ impl Parser<'_> {
             if generics.contains(&name) {
                 return Err(self.error(format!("two type parameters named {name}")));
             }
+            let mut traits = Vec::new();
+            if self.eat(&Tok::Colon) {
+                loop {
+                    let bound = self.name()?;
+                    if !traits.contains(&bound) {
+                        traits.push(bound);
+                    }
+                    if !self.eat(&Tok::Plus) {
+                        break;
+                    }
+                }
+            }
             generics.push(name);
+            bounds.push(traits);
             if !self.eat(&Tok::Comma) {
                 break;
             }
         }
         self.expect(&Tok::Gt)
+    }
+
+    /// `trait NAME { fn ... }`, at `trait`.
+    fn trait_def(&mut self) -> Parsed<Rc<TraitDef>> {
+        let start = self.tokens[self.at].pos;
+        let line = self.line();
+        self.expect(&Tok::Trait)?;
+        let name = self.name()?;
+        self.expect(&Tok::LBrace)?;
+        let mut methods: Vec<TraitMethod> = Vec::new();
+        // In a trait, `Self` is the type that has it: a type parameter
+        // that has the trait.
+        let receiver = TypeExpr::Named("Self".into(), Vec::new());
+        let generics = ["Self".into()];
+        let bounds = [vec![name.clone()]];
+        self.items(&Tok::RBrace, |p| {
+            if *p.peek() != Tok::Fn {
+                return Err(p.unexpected("fn: a trait holds methods"));
+            }
+            let (def, default) = p.method(&name, &receiver, &generics, &bounds, false)?;
+            if methods.iter().any(|m| m.def.name == def.name) {
+                return Err(p.error(format!("{name} has two methods named {}", def.method_name())));
+            }
+            methods.push(TraitMethod { def, default });
+            Ok(())
+        })?;
+        let end = self.tokens[self.at - 1].pos + 1;
+        Ok(Rc::new(TraitDef {
+            name,
+            methods,
+            source: self.source[start..end].into(),
+            line,
+        }))
+    }
+
+    /// `impl [<T: Trait>] TRAIT for TYPE [<T>] { fn ... }`, at `impl`.
+    fn impl_def(&mut self) -> Parsed<Rc<ImplDef>> {
+        let start = self.tokens[self.at].pos;
+        let line = self.line();
+        self.expect(&Tok::Impl)?;
+        let mut generics = Vec::new();
+        let mut bounds = Vec::new();
+        self.type_params(&mut generics, &mut bounds)?;
+        let trait_name = self.name()?;
+        self.expect(&Tok::For)?;
+        let target = self.name()?;
+        let mut args: Vec<Rc<str>> = Vec::new();
+        if self.eat(&Tok::Lt) {
+            loop {
+                let arg = self.name()?;
+                if !generics.contains(&arg) {
+                    return Err(self.error(format!(
+                        "an impl is for every {target}: write impl<T> {trait_name} for {target}<T> (one for {target}<{arg}> alone is not supported)"
+                    )));
+                }
+                if args.contains(&arg) {
+                    return Err(self.error(format!("{arg} is given twice: an impl is for every {target}")));
+                }
+                args.push(arg);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Tok::Gt)?;
+        }
+        if let Some(unused) = generics.iter().find(|g| !args.contains(g)) {
+            return Err(self.error(format!(
+                "the type parameter {unused} is not in {target}'s type: give it as {target}<{unused}>"
+            )));
+        }
+        self.expect(&Tok::LBrace)?;
+        let receiver = TypeExpr::Named(
+            target.clone(),
+            args.iter()
+                .map(|a| TypeExpr::Named(a.clone(), Vec::new()))
+                .collect(),
+        );
+        let mut methods: Vec<Rc<FnDef>> = Vec::new();
+        self.items(&Tok::RBrace, |p| {
+            if *p.peek() != Tok::Fn {
+                return Err(p.unexpected("fn: an impl holds methods"));
+            }
+            let (def, _) = p.method(&target, &receiver, &generics, &bounds, true)?;
+            if methods.iter().any(|m| m.name == def.name) {
+                return Err(p.error(format!("two methods named {}", def.method_name())));
+            }
+            methods.push(def);
+            Ok(())
+        })?;
+        let end = self.tokens[self.at - 1].pos + 1;
+        Ok(Rc::new(ImplDef {
+            trait_name,
+            generics,
+            bounds,
+            target,
+            args,
+            methods,
+            source: self.source[start..end].into(),
+            line,
+        }))
+    }
+
+    /// `fn NAME [<generics>] (self, ...) [-> type] [block]`, at `fn`: a
+    /// method of a trait or impl, named `owner.NAME`, whose type
+    /// parameters are `generics` and then its own. Whether it has a body
+    /// (an impl's methods must).
+    fn method(
+        &mut self,
+        owner: &str,
+        receiver: &TypeExpr,
+        generics: &[Rc<str>],
+        bounds: &[Vec<Rc<str>>],
+        need_body: bool,
+    ) -> Parsed<(Rc<FnDef>, bool)> {
+        let start = self.tokens[self.at].pos;
+        let line = self.line();
+        self.expect(&Tok::Fn)?;
+        let name = self.name()?;
+        let mut generics = generics.to_vec();
+        let mut bounds = bounds.to_vec();
+        self.type_params(&mut generics, &mut bounds)?;
+        let params = self.params(true)?;
+        // A trait's method can't leave its result to inference: no result
+        // is Nil.
+        let ret = self.ret()?.or(Some(TypeExpr::Named("Nil".into(), Vec::new())));
+        let body = if need_body || *self.peek() == Tok::LBrace {
+            Some(self.block()?)
+        } else {
+            None
+        };
+        let end = match body {
+            Some(_) => self.tokens[self.at - 1].pos + 1,
+            None => self.tokens[self.at].pos,
+        };
+        let has_body = body.is_some();
+        Ok((
+            Rc::new(FnDef {
+                name: Some(format!("{owner}.{name}").into()),
+                receiver: Some(receiver.clone()),
+                generics,
+                bounds,
+                params,
+                ret,
+                body: body.unwrap_or_default(),
+                source: self.source[start..end].trim_end().into(),
+                line,
+            }),
+            has_body,
+        ))
     }
 
     fn expr(&mut self) -> Parsed<Expr> {
@@ -852,6 +1033,12 @@ mod tests {
             "if p == (Point { x, ..q }) { 1 }",
             "for p in points { p.x }",
             "f()?.name",
+            "trait Show {\n  fn show(self) -> Str\n  fn loud(self) -> Str { self.show() }\n}",
+            "trait Each { fn each<U: Show>(self, f: fn(Int) -> U), fn none(self) }",
+            "impl<T: Show + Eq> Show for List<T> {\n  fn show(self) -> Str { \"\" }\n}",
+            "impl Show for Point {}",
+            "fn all<T: Show, U>(xs: List<T>) -> Str { xs[0].show() }",
+            "fn List<T: Show>.shown(self) -> Str { \"\" }",
             "\"a {x + 1} b\"",
             "",
         ] {

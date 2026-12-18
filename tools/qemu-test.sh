@@ -37,7 +37,8 @@
 # commands for the shell, one of which reads entropy through the virtio-rng
 # driver, one fetches from a host the shell was not granted, and a session
 # with the Squire language's REPL component (a function over several
-# lines, a type error, endless recursion stopped, a record and a match),
+# lines, a type error, endless recursion stopped, a record and a match, a
+# trait),
 # then Ctrl-\, which
 # makes the serial driver trap. It traps in
 # Winch's code (it started before its optimized code was ready), which
@@ -249,6 +250,15 @@ typist() {
     wait_for_line "ps : List<P>" || return 0
     printf 'ps.map(fn(p) { match p.mail { Some(m) => m, None => "{p.name}: none" } })\r'
     wait_for_line '["a@x", "Al: none"] : List<Str>' || return 0
+    # A trait, an impl of it, and generic code bounded by it.
+    printf 'trait Hi { fn hi(self) -> Str }\r'
+    wait_for_line "trait Hi" || return 0
+    printf 'impl Hi for P { fn hi(self) -> Str { "hi {self.name}" } }\r'
+    wait_for_line "impl Hi for P" || return 0
+    printf 'fn his<T: Hi>(xs: List<T>) -> Str { xs.map(fn(x) { x.hi() }).join(", ") }\r'
+    wait_for_line "his : fn<T: Hi>(List<T>) -> Str" || return 0
+    printf 'his(ps)\r'
+    wait_for_line '"hi Ada, hi Al" : Str' || return 0
     printf ':quit\r'
     printf 'echo back in the shell\r'
     wait_for_line "back in the shell" || return 0
@@ -454,6 +464,10 @@ expected=(
     "record P"
     "ps : List<P>"
     '["a@x", "Al: none"] : List<Str>'
+    "trait Hi"
+    "impl Hi for P"
+    "his : fn<T: Hi>(List<T>) -> Str"
+    '"hi Ada, hi Al" : Str'
     "back in the shell"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
     "[serial] Ctrl-\\ typed: trapping on purpose"
