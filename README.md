@@ -10,6 +10,17 @@ A small, exploratory operating system: a tiny Rust kernel hosting WebAssembly co
 
 ## Status
 
+Tiered compiles: components run as **native code**, compiled on the device by **Winch** first and by **Cranelift** in the background. Winch, Wasmtime's single-pass compiler, compiles about 3 to 4 times faster than Cranelift, so components start soon; once an instance of a component starts and the compiler has been idle for half a second, a second compiler instance recompiles it with Cranelift and swaps the result into the compile cache, so everything that starts afterwards (a new instance, an instance restarting after a trap) runs the faster code. Running instances keep their code: Wasmtime cannot swap code under them. Winch's code raises traps by faulting (an undefined instruction where the trap is), so the kernel's exception handler hands faults in WebAssembly code to Wasmtime's trap handler. Loading Winch's code without a compiler built in takes a small Wasmtime patch, so Squire builds Wasmtime from its fork, [iBelieve/wasmtime](https://github.com/iBelieve/wasmtime) (branch `squire_patched`: a Wasmtime release plus Squire's patches, one commit each). `code=optimized` (Cranelift only) and `code=pulley` (the interpreter, as before) are there to compare:
+
+| QEMU, release kernel | `code=tiered` (Winch first) | `code=optimized` (Cranelift) | `code=pulley` |
+| --- | --- | --- | --- |
+| compile init (48 KB) | 1.5 s | 4.1 s | 2.8 s |
+| compile hello (21 KB) | 0.3 s | 1.3 s | 0.8 s |
+| call in one component | 91 ns | 59 ns | 765 ns |
+| fused call to pong.nop | 0.12 µs | 0.09 µs | 2.5 µs |
+
+Calls over fused links are nearly as fast in Winch's code as in Cranelift's because of a second patch in Squire's Wasmtime fork: Winch now handles the fused adapter's task bookkeeping inline, as Cranelift does, rather than calling the host on every call (5.7 µs before).
+
 The virtio foundation: safe DMA for driver components. Every device after the UART (disk, network, display, input, entropy) is a virtio device that reads and writes memory by physical address, and QEMU's `virt` machine has no IOMMU to fence it in. So the **kernel owns the rings**, and drivers stay untrusted ([`wit/virtio.wit`](wit/virtio.wit), [`crates/virtio`](crates/virtio)):
 
 - A **DMA buffer** is physically contiguous memory from the kernel. A driver reads and writes its bytes by handle, and never learns its address.
@@ -100,15 +111,15 @@ See [kernel/README.md](kernel/README.md) for more.
 
 On the host, once per build:
 
-1. `cargo` builds `components/compiler` (Wasmtime's Cranelift compiler), init and the shell (`system/init`, `system/shell`), the drivers (`drivers/pl011`, `drivers/virtio-rng`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`) and the services (`components/pong`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
+1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the drivers (`drivers/pl011`, `drivers/virtio-rng`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`) and the services (`components/pong`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
 2. `tools/mkimage` turns them into components (packaging, not compilation), precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), and packs it with the other components and the composition graphs into `boot.img`, a tar archive.
 
 On the device, every boot:
 
 1. QEMU loads the kernel and hands it `boot.img` as an initrd.
 2. The kernel loads the precompiled compiler component into Wasmtime, in an engine of its own for native code, with its code pages made executable.
-3. The compiler compiles init to Pulley bytecode, on the device, and the kernel starts it, as a task on its scheduler, with the console and `squire:init/kernel`. The words after `--` on the kernel command line are init's arguments: the graphs to follow, if not `system/boot.graph`.
-4. Init follows the graph: it has the kernel compile each component it names (each once: the kernel keeps what it compiled in a cache for the rest of the boot), start instances with the links it lists, and call their `run` exports. In `system/boot.graph` that is the serial driver, linked to the UART, the entropy driver, linked to a virtio entropy device, and the shell, linked to both, spawned to run forever.
+3. The compiler compiles init to native code with Winch, on the device, and the kernel starts it, as a task on its scheduler, with the console and `squire:init/kernel`. The words after `--` on the kernel command line are init's arguments: the graphs to follow, if not `system/boot.graph`.
+4. Init follows the graph: it has the kernel compile each component it names (each once: the kernel keeps what it compiled in a cache for the rest of the boot; what starts is compiled again with Cranelift in the background), start instances with the links it lists, and call their `run` exports. In `system/boot.graph` that is the serial driver, linked to the UART, the entropy driver, linked to a virtio entropy device, and the shell, linked to both, spawned to run forever.
 5. Typing raises the UART's interrupt. The kernel masks it and raises a signal that the scheduler sees on its next pass; it wakes the driver, which was waiting for it inside the shell's `read`. The driver reads the bytes and returns them to the shell, which echoes them through the driver's `write`.
 6. `random` in the shell calls the entropy driver, which hands a buffer to its device's queue and waits. The kernel writes the buffer's address into the ring and notifies the device; the device fills the buffer and raises its interrupt, and the kernel gives the buffer back to the driver, which copies the bytes out for the shell.
 

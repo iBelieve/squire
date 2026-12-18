@@ -16,21 +16,27 @@
 # Last, system/tests/virtio.graph runs a virtio driver that misbehaves on
 # purpose, on a second entropy device: the kernel refuses everything it
 # tries, and resets the device before freeing a buffer the device had (the
-# virtio foundation).
+# virtio foundation). Everything is compiled to native code with Winch
+# first; components that start are compiled again with Cranelift in the
+# background.
 #
 # With init done, the kernel counts seconds while the spinners keep running:
 # both must keep making progress, which only the timer preempting them
 # allows (milestone 6). Meanwhile the test types into the serial console:
 # commands for the shell, one of which reads entropy through the virtio-rng
-# driver, then Ctrl-\, which makes the serial driver trap. The kernel
-# restarts the driver, the shell carries on, and the next command works
-# (milestone 8). The kernel powers off by itself after a few seconds
-# (`test-exit-after`), and on panic.
+# driver, then Ctrl-\, which makes the serial driver trap. It traps in
+# Winch's code (it started before its optimized code was ready), which
+# raises traps by faulting, so the kernel hands the fault to Wasmtime. The
+# kernel restarts the driver (with Cranelift's code if that is ready by
+# then), the shell carries on, and the next command works (milestone 8).
+# The background compiler shares the CPU with the spinners, so the test runs
+# long enough after init for it to optimize the driver. The kernel powers
+# off by itself after that (`test-exit-after`), and on panic.
 #
 #   tools/qemu-test.sh [--debug]
 #
 # Environment:
-#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 5)
+#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 15)
 #   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file)
 set -euo pipefail
@@ -40,10 +46,10 @@ profile=release
 if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
-seconds="${SQUIRE_TEST_SECONDS:-5}"
-# Compiling eleven components on the device takes about 30 seconds with the
-# native compiler (it was 3 to 4 minutes on Pulley), and CI runners can be
-# 2.5 times slower than that.
+seconds="${SQUIRE_TEST_SECONDS:-15}"
+# Compiling eleven components on the device takes about 15 seconds with
+# Winch (30 to Pulley, several minutes with the compiler on Pulley too), and
+# CI runners can be 2.5 times slower than that.
 timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-qemu.XXXXXX)}"
 
@@ -285,7 +291,7 @@ expected=(
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
     "[serial] Ctrl-\\ typed: trapping on purpose"
     "wasm: serial trapped: "
-    "wasm: restarted serial (1 of at most 5 restarts a minute)"
+    "wasm: restarted serial (1 of at most 5 restarts a minute), running "
     "[shell] lost the serial port, trying again: serial trapped: "
     "[serial] PL011 driver ready"
     "still here"
@@ -316,6 +322,13 @@ done
 # compiled once: the second time came from the compile cache.
 grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 code\)" <<<"$serial" ||
     fail "expected the native compiler"
+# Everything was compiled with Winch first, and the driver again with
+# Cranelift in the background (the shell too, if there was time).
+compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
+baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
+((compiled == 11 && baseline == 11)) || fail "expected 11 components compiled to baseline code, got $baseline of $compiled"
+grep -qE "^wasm: optimized pl011 in the background in [0-9]+ ms" <<<"$serial" ||
+    fail "expected the driver to be optimized in the background"
 [[ $(grep -cF "wasm: compiled ping+pong (" <<<"$serial") -eq 1 ]] ||
     fail "ping+pong was compiled more than once"
 grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{12}\)" <<<"$serial" ||
@@ -324,8 +337,9 @@ grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{
 # printing a line about once a second, though neither ever waits. Their
 # counts only go up.
 after_init=$(sed -n '/^wasm: init failed: 7 steps failed$/,$p' <<<"$serial")
-# The shell printed 40 random bytes, 32 to a line.
-grep -A1 -xE "[0-9a-f]{64}" <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
+# The shell printed 40 random bytes, 32 to a line. Other tasks (the
+# spinners, the background compiler) may log between the two lines.
+sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
     fail "expected 40 random bytes from the shell's random command"
 # The driver started (and once more after its restart), and the shell
 # greeted.
@@ -371,4 +385,4 @@ wasm: serial trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
 
-echo "PASS: kernel booted; the native compiler compiled each component once (ping+pong the second time came from the compile cache); init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"
+echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"

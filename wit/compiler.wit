@@ -2,10 +2,23 @@ package squire:compiler@0.1.0;
 
 /// The on-device compiler (components/compiler).
 world compiler {
+  /// What to compile a component to (`squire_engine::Tier`).
+  enum tier {
+    /// Pulley bytecode, for Wasmtime's interpreter.
+    pulley,
+    /// Native code from Winch: compiles fast, runs well.
+    baseline,
+    /// Native code from Cranelift: compiles slower, runs fastest.
+    optimized,
+  }
+
   /// Compile a WebAssembly component to Wasmtime's precompiled format, as
-  /// Pulley bytecode for the kernel's engine. Errors are human-readable
-  /// messages, for instance when the component is invalid.
-  export compile-component: func(wasm: list<u8>) -> result<list<u8>, string>;
+  /// code of `tier`, for `target` (a target triple such as
+  /// `aarch64-unknown-none`; ignored for Pulley), with the engine
+  /// configuration the kernel runs that tier with. Errors are
+  /// human-readable messages, for instance when the component is invalid
+  /// or the compiler has no backend for the target.
+  export compile-component: func(wasm: list<u8>, tier: tier, target: string) -> result<list<u8>, string>;
 
   /// Link components ahead of time: make one component holding `socket` and
   /// one instance of each of `plugs`, with every import of `socket` that a

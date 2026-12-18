@@ -10,3 +10,9 @@ publish.workspace = true
 # Concurrency support (the component model's async ABI) changes how code is
 # compiled, so the compilers and the kernel must all have it.
 wasmtime = { workspace = true, features = ["component-model-async"] }
+
+[features]
+# For programs with a compiler (the compiler component, mkimage): baseline
+# code is compiled by Winch (`Config::strategy`), which needs Wasmtime's
+# compilers. Without it, an engine only loads such code (the kernel).
+compiler = ["wasmtime/cranelift", "wasmtime/winch"]

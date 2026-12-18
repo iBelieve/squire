@@ -13,6 +13,9 @@ squire-link.workspace = true
 squire-sched.workspace = true
 squire-virtio.workspace = true
 wasmtime = { workspace = true, features = ["runtime", "component-model-async"] }
+# Compiled components whose code the background compiler swaps, and the
+# state it shares with the foreground compiler: never held across an await.
+spin = { version = "0.12", default-features = false, features = ["spin_mutex"] }
 # Compile cache keys.
 sha2 = { version = "0.11.3", default-features = false }
 

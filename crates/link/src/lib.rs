@@ -92,22 +92,27 @@ pub struct Callee<U: 'static> {
 /// A function or resource that a callee exports.
 #[derive(Clone)]
 enum Export {
-    Func(ComponentExportIndex, ComponentFunc),
+    /// A function, by its number among the callee's (see [`Live::funcs`]),
+    /// and its type.
+    Func(usize, ComponentFunc),
     /// A resource type, by its number among the callee's (see
     /// [`Live::resources`]).
     Resource(usize),
 }
 
-/// What a [`Supervisor`] restarts a callee with: a fresh store and
-/// instance, or nothing.
-pub type Restarted<'a, U> = Pin<Box<dyn Future<Output = Option<(Store<U>, Instance)>> + Send + 'a>>;
+/// What a [`Supervisor`] restarts a callee with: a fresh store, and an
+/// instance in it of the component it was instantiated from, or nothing.
+pub type Restarted<'a, U> =
+    Pin<Box<dyn Future<Output = Option<(Store<U>, Instance, Component)>> + Send + 'a>>;
 
 /// Decides what happens when a callee traps (see [`Live::trapped`]).
 pub trait Supervisor<U>: Send {
     /// The instance trapped with `error`, and is gone: its store is
     /// dropped, with whatever it held. Return a fresh store and instance
-    /// of the same [`Component`] (not just the same code) to take its
-    /// place, or `None` to leave it stopped. Reporting the trap is up to
+    /// to take its place, with the [`Component`] it is an instance of, or
+    /// `None` to leave it stopped. The component has to be the same
+    /// WebAssembly component, but it may be compiled again (to faster
+    /// code, say): exports are found by name. Reporting the trap is up to
     /// the supervisor too.
     fn restart<'a>(&'a mut self, error: &'a Error) -> Restarted<'a, U>;
 }
@@ -123,9 +128,16 @@ pub struct Live<U: 'static> {
     /// of their generation.
     generation: u64,
     supervisor: Option<Box<dyn Supervisor<U>>>,
+    /// Its exported functions, by number (see [`Export::Func`]): where the
+    /// running instance's component exports them.
+    funcs: Vec<ComponentExportIndex>,
     /// Where each of its resource types is exported, by number, to find
     /// them in a fresh instance.
     resource_exports: Vec<ComponentExportIndex>,
+    /// The interface and name of each of [`Live::funcs`], then of each of
+    /// [`Live::resource_exports`], to find them in a component compiled
+    /// again.
+    paths: Vec<(String, String)>,
 }
 
 /// A running instance, in its store.
@@ -152,7 +164,10 @@ impl<U: Send + 'static> Callee<U> {
         let mut exports = Vec::new();
         let mut resources = Vec::new();
         let mut resource_exports = Vec::new();
+        let mut resource_paths = Vec::new();
         let mut resource_types = Vec::new();
+        let mut funcs = Vec::new();
+        let mut paths = Vec::new();
         for (interface, item) in component.component_type().exports(&engine) {
             let ComponentItem::ComponentInstance(ty) = item.ty else {
                 continue;
@@ -166,7 +181,11 @@ impl<U: Send + 'static> Callee<U> {
                     continue;
                 };
                 match item.ty {
-                    ComponentItem::ComponentFunc(ty) => items.push((name.into(), Export::Func(index, ty))),
+                    ComponentItem::ComponentFunc(ty) => {
+                        items.push((name.into(), Export::Func(funcs.len(), ty)));
+                        funcs.push(index);
+                        paths.push((interface.into(), name.into()));
+                    }
                     ComponentItem::Resource(component_ty) => {
                         let Some(ty) = instance.get_resource(&mut store, index) else {
                             continue;
@@ -178,6 +197,7 @@ impl<U: Send + 'static> Callee<U> {
                             None => {
                                 resources.push(ty);
                                 resource_exports.push(index);
+                                resource_paths.push((interface.into(), name.into()));
                                 resources.len() - 1
                             }
                         };
@@ -189,6 +209,7 @@ impl<U: Send + 'static> Callee<U> {
             }
             exports.push((interface.into(), items));
         }
+        paths.extend(resource_paths);
         Arc::new(Callee {
             live: Arc::new(squire_sched::Mutex::new(Live {
                 name: name.into(),
@@ -200,7 +221,9 @@ impl<U: Send + 'static> Callee<U> {
                 stopped: String::new(),
                 generation: 0,
                 supervisor,
+                funcs,
                 resource_exports,
+                paths,
             })),
             exports,
             resource_types,
@@ -264,30 +287,45 @@ impl<U: Send + 'static> Live<U> {
         let Some(supervisor) = &mut self.supervisor else {
             return message;
         };
-        if let Some((mut store, instance)) = supervisor.restart(&error).await {
-            let resources = self
-                .resource_exports
+        if let Some((mut store, instance, component)) = supervisor.restart(&error).await {
+            // The same WebAssembly, so the same exports, but maybe compiled
+            // again: find them in this component.
+            let found = self
+                .paths
                 .iter()
-                .map(|index| instance.get_resource(&mut store, index))
+                .map(|(interface, name)| {
+                    let interface = component.get_export_index(None, interface)?;
+                    component.get_export_index(Some(&interface), name)
+                })
                 .collect::<Option<Vec<_>>>();
-            // The same component, so the same exports.
-            if let Some(resources) = resources {
-                self.running = Some(Running {
-                    store,
-                    instance,
-                    resources,
-                });
+            let resources = found.as_ref().and_then(|found| {
+                found[self.funcs.len()..]
+                    .iter()
+                    .map(|index| instance.get_resource(&mut store, index))
+                    .collect::<Option<Vec<_>>>()
+            });
+            match (found, resources) {
+                (Some(mut found), Some(resources)) => {
+                    self.resource_exports = found.split_off(self.funcs.len());
+                    self.funcs = found;
+                    self.running = Some(Running {
+                        store,
+                        instance,
+                        resources,
+                    });
+                }
+                _ => self.stopped = format!("{message}, and its fresh instance lacks its exports"),
             }
         }
         message
     }
 
-    /// Call the function exported at `index` with `params`, for `results`.
-    /// If it traps, or the callee is stopped, the call fails as `error`
-    /// says.
+    /// Call the function with the number `func` (see [`Export::Func`])
+    /// with `params`, for `results`. If it traps, or the callee is stopped,
+    /// the call fails as `error` says.
     async fn call(
         &mut self,
-        index: ComponentExportIndex,
+        func: usize,
         params: &[Val],
         results: &mut [Val],
         error: Option<ErrorResult>,
@@ -295,7 +333,7 @@ impl<U: Send + 'static> Live<U> {
         let Some(running) = &mut self.running else {
             return fail(error, results, self.stopped.clone());
         };
-        let Some(func) = running.instance.get_func(&mut running.store, index) else {
+        let Some(func) = running.instance.get_func(&mut running.store, self.funcs[func]) else {
             // The supervisor broke its promise of the same component.
             let message = format!("{} has no such function", self.name);
             return fail(error, results, message);
@@ -610,7 +648,7 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
     mut store: StoreContextMut<'_, T>,
     get: fn(&mut T) -> &mut Links<U>,
     provider_id: ProviderId,
-    index: ComponentExportIndex,
+    index: usize,
     error: Option<ErrorResult>,
     params: &[Val],
     results: &mut [Val],

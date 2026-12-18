@@ -9,7 +9,8 @@
 //! Everything runs as tasks on the scheduler (`squire-sched`), and the timer
 //! preempts guests that run for longer than a tick (milestone 6). The
 //! compiler runs as native code, and compiles each component once per boot
-//! (milestone 7). Drivers are components too: init can give one a device's
+//! (milestone 7), to native code: Winch's first, Cranelift's once it is
+//! worth it. Drivers are components too: init can give one a device's
 //! registers and interrupt, such as the UART's input (milestone 8), or a
 //! virtio device, whose queues and DMA memory the kernel keeps (the virtio
 //! foundation).
@@ -21,6 +22,11 @@
 //!   Used by the end-to-end test in `tools/qemu-test.sh`.
 //! - `compiler=pulley`: run the compiler component as Pulley bytecode
 //!   instead of native code, to compare compile times (milestone 7).
+//! - `code=tiered|optimized|pulley`: what components are compiled to.
+//!   Tiered, the default: native code from Winch, which compiles fast, and
+//!   from Cranelift in the background once they start, swapped in for what
+//!   starts later. Optimized: Cranelift only. Pulley: bytecode, interpreted,
+//!   as before components ran native code.
 //!
 //! Words after a lone `--` are arguments for init: the composition graphs to
 //! follow, if not the default `system/boot.graph`.
@@ -123,7 +129,8 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
                 unsafe { core::slice::from_raw_parts(initrd.start as *const u8, initrd.end - initrd.start) };
             let args: Vec<&str> = cmdline::program_args(machine.bootargs).collect();
             let compiler = cmdline::get(machine.bootargs, "compiler");
-            match wasm::boot(BootImage::new(bytes), compiler, &args, scheduler.handle()) {
+            let code = cmdline::get(machine.bootargs, "code");
+            match wasm::boot(BootImage::new(bytes), compiler, code, &args, scheduler.handle()) {
                 Ok(boot) => Some(boot),
                 Err(e) => panic!("cannot load the boot image: {e:?}"),
             }

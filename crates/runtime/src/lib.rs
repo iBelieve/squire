@@ -11,8 +11,10 @@
 //!   [`NATIVE_COMPILER`], native aarch64 code for the kernel, and
 //!   [`PULLEY_COMPILER`], Pulley bytecode, to compare with (milestone 7).
 //!   Whichever the platform picks ([`CompilerCode`]) compiles everything
-//!   else on the device, to Pulley, and composes components. What it
-//!   compiles is kept in a [`cache`] for the rest of the boot.
+//!   else on the device and composes components. Components run as native
+//!   code from Winch first, and from Cranelift once the compiler has
+//!   recompiled them in the background ([`compiler`]). What it compiles is
+//!   kept in a [`cache`] for the rest of the boot.
 //! - `system/init.wasm`: init, the root component (`system/init`).
 //! - Everything else init asks for: the composition graph
 //!   (`system/boot.graph`) and the components it names, such as
@@ -45,12 +47,14 @@
 extern crate alloc;
 
 pub mod cache;
+pub mod compiler;
 pub mod devices;
 mod init;
 mod table;
 pub mod virtio;
 
-use alloc::format;
+pub use compiler::{Code, Engines};
+
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -63,14 +67,6 @@ use wasmtime::component::{Accessor, Component, HasSelf, Linker};
 use wasmtime::{
     Engine, ResourceLimiter, Result, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, bail,
 };
-
-/// Bindings for the compiler component (`wit/compiler.wit`).
-mod compiler {
-    wasmtime::component::bindgen!({
-        path: "../../wit/compiler.wit",
-        exports: { default: async },
-    });
-}
 
 /// Bindings for apps (`wit/console.wit`).
 mod console {
@@ -165,6 +161,8 @@ pub struct File<'a> {
 pub struct Options<'a> {
     /// Arguments for init, after its name.
     pub args: &'a [&'a str],
+    /// What components are compiled to.
+    pub code: Code,
 }
 
 /// The console interface, which the kernel provides.
@@ -207,13 +205,20 @@ pub const INIT: &str = "system/init.wasm";
 pub const APP_MEMORY: usize = 64 << 20;
 
 /// The memory all component instances share, init's included (not the
-/// compiler's). Sized for QEMU's 1 GiB: the kernel heap is about 870 MiB,
-/// and the compiler, compiled code and growing memories (which briefly need
-/// their old and new size at once) need the rest.
+/// compilers'). Sized for QEMU's 1 GiB: the kernel heap is about 870 MiB.
+/// The rest goes to the two compilers (256 + 128 MiB), the compile cache
+/// (64 MiB), the compilers' own code (about 50 MiB), and growing memories,
+/// which briefly need their old and new size at once.
 pub const INSTANCES_MEMORY: usize = 256 << 20;
 
 /// The compiler's memory limit. It is trusted code, but its input is not.
 pub const COMPILER_MEMORY: usize = 256 << 20;
+
+/// The background compiler's memory limit, which runs alongside the
+/// foreground compiler: less than [`COMPILER_MEMORY`], so that the two fit in
+/// the heap together. A component too big to optimize within it keeps its
+/// baseline code.
+pub const BACKGROUND_COMPILER_MEMORY: usize = 128 << 20;
 
 /// Times a guest was preempted: the timer advanced the epoch while it ran,
 /// and it yielded to the scheduler.
@@ -228,8 +233,8 @@ pub fn preemptions() -> u64 {
 /// and runs it with `options.args` after its name, on `scheduler`. Init
 /// failing or trapping is reported, and the instances it spawned keep
 /// running; only a broken boot image, or a compiler or init that will not
-/// start, is an error. Components run in `engine`, which is for
-/// `squire_engine::config`.
+/// start, is an error. Components are compiled to code of `options.code`
+/// and run in `engines`.
 ///
 /// # Safety
 ///
@@ -238,7 +243,7 @@ pub fn preemptions() -> u64 {
 /// `tools/mkimage` with this Wasmtime version and that engine's
 /// configuration. The boot image is as trusted as the kernel.
 pub unsafe fn boot(
-    engine: &Engine,
+    engines: Engines,
     compiler: CompilerCode<'_>,
     platform: &'static dyn Platform,
     scheduler: Handle,
@@ -263,135 +268,20 @@ pub unsafe fn boot(
         .map(|f| (f.name.to_string(), Arc::from(f.data)))
         .collect();
     let args: Vec<String> = options.args.iter().map(ToString::to_string).collect();
-    let engine = engine.clone();
+    let code = options.code;
     let compiler_engine = compiler.engine.clone();
     Ok(async move {
-        let compiler = Compiler::start(&engine, &compiler_engine, platform, compiler_component).await?;
-        init::run(&engine, platform, scheduler, compiler, files, &args).await
-    })
-}
-
-/// The compiler component, in a store of its own, and what it compiled.
-struct Compiler {
-    /// The engine for what it compiles.
-    engine: Engine,
-    /// The engine it runs in.
-    compiler_engine: Engine,
-    platform: &'static dyn Platform,
-    component: Component,
-    instance: compiler::Compiler,
-    store: Store<StoreLimits>,
-    cache: cache::Cache<Component>,
-}
-
-impl Compiler {
-    /// Instantiate the compiler component, in `compiler_engine`, to compile
-    /// for `engine`.
-    async fn start(
-        engine: &Engine,
-        compiler_engine: &Engine,
-        platform: &'static dyn Platform,
-        component: Component,
-    ) -> Result<Self> {
-        let (store, instance) = Self::instantiate(compiler_engine, &component).await?;
-        Ok(Compiler {
-            engine: engine.clone(),
-            compiler_engine: compiler_engine.clone(),
+        let compiler = compiler::Compiler::start(
+            engines,
+            code,
+            &compiler_engine,
+            compiler_component,
             platform,
-            component,
-            instance,
-            store,
-            cache: cache::Cache::default(),
-        })
-    }
-
-    /// A fresh instance of the compiler component.
-    async fn instantiate(
-        compiler_engine: &Engine,
-        component: &Component,
-    ) -> Result<(Store<StoreLimits>, compiler::Compiler)> {
-        let mut store = Store::new(compiler_engine, limits(COMPILER_MEMORY));
-        store.limiter(|limits| limits);
-        preempt_on_tick(&mut store);
-        let instance =
-            compiler::Compiler::instantiate_async(&mut store, component, &Linker::new(compiler_engine))
-                .await?;
-        Ok((store, instance))
-    }
-
-    /// Compile `wasm` (a component called `name`) on the device, unless it
-    /// was compiled before this boot (see [`cache`]). An error is a message
-    /// for whoever asked: the compiler's own error message, or its trap
-    /// (say, running out of memory on a big input).
-    async fn compile(&mut self, name: &str, wasm: &[u8]) -> Result<Result<Component, String>> {
-        let start = self.platform.now_ns();
-        let key = self.cache.key(wasm);
-        if let Some(component) = self.cache.get(&key) {
-            log!(
-                self.platform,
-                "wasm: {name} ({} bytes) is in the compile cache ({}), found in {} us",
-                wasm.len(),
-                key.short(),
-                (self.platform.now_ns() - start) / 1_000,
-            );
-            return Ok(Ok(component));
-        }
-        let preempted_before = preemptions();
-        let result = self.instance.call_compile_component(&mut self.store, wasm).await;
-        let compiled = match self.result(&format!("compile {name}"), result).await? {
-            Ok(compiled) => compiled,
-            Err(e) => return Ok(Err(e)),
-        };
-        log!(
-            self.platform,
-            "wasm: compiled {name} ({} bytes) on the device in {} ms ({} preemptions)",
-            wasm.len(),
-            (self.platform.now_ns() - start) / 1_000_000,
-            preemptions() - preempted_before,
-        );
-        // SAFETY: deserializing trusts the bytes to be Wasmtime output for
-        // this engine. They come from the compiler component, which uses
-        // the same Wasmtime and configuration. Pulley bytecode is trusted
-        // like native code, so the compiler is part of the trusted
-        // computing base (see the planning doc).
-        let component = unsafe { Component::deserialize(&self.engine, &compiled)? };
-        self.cache.insert(key, component.clone(), compiled.len());
-        Ok(Ok(component))
-    }
-
-    /// Compose `socket` with `plugs` (see `wit/compiler.wit`).
-    async fn compose(
-        &mut self,
-        name: &str,
-        socket: &[u8],
-        plugs: &[Vec<u8>],
-    ) -> Result<Result<Vec<u8>, String>> {
-        let result = self.instance.call_compose(&mut self.store, socket, plugs).await;
-        self.result(&format!("compose {name}"), result).await
-    }
-
-    /// What the compiler gave back for `what` ("compile x"). After a trap
-    /// the compiler instance cannot be used again, so it is replaced; only
-    /// failing to start it again is an error.
-    async fn result(
-        &mut self,
-        what: &str,
-        result: Result<Result<Vec<u8>, String>>,
-    ) -> Result<Result<Vec<u8>, String>> {
-        match result {
-            Ok(result) => Ok(result),
-            Err(trap) => {
-                self.platform.report(
-                    &format!("wasm: the compiler trapped trying to {what}: "),
-                    &format!("{trap:?}"),
-                );
-                // The cache stays: what is in it was compiled before.
-                (self.store, self.instance) =
-                    Self::instantiate(&self.compiler_engine, &self.component).await?;
-                Ok(Err(format!("the compiler trapped: {}", trap.root_cause())))
-            }
-        }
-    }
+            scheduler.clone(),
+        )
+        .await?;
+        init::run(platform, scheduler, compiler, files, &args).await
+    })
 }
 
 /// A component instance's store data: its name, limits, kernel links, and

@@ -2,10 +2,13 @@
 //! that the same component is compiled once (milestone 7).
 //!
 //! An entry is keyed by a SHA-256 hash of the component's WebAssembly and
-//! of [`squire_engine::fingerprint`] (the Wasmtime version and the full
-//! configuration of compiled code), so that a different Wasmtime, or a
-//! changed setting, can never be given code compiled for another. Entries
-//! are the loaded components, ready to instantiate.
+//! of the engine fingerprint of its tiers (`squire_engine::Tier::fingerprint`:
+//! the Wasmtime version, the tier, the target and the full configuration of
+//! compiled code), so that a different Wasmtime, or a changed setting, can
+//! never be given code compiled for another. Entries are the loaded
+//! components, ready to instantiate. When the background compiler has
+//! optimized a component, its entry has the optimized code
+//! ([`crate::compiler`]).
 //!
 //! The planning doc's rules for the cache, and how they hold here:
 //!
@@ -16,10 +19,9 @@
 //! - It lives in kernel memory, one per boot, and is gone at the next boot
 //!   (so a new compiler or engine starts empty). Persisting it in the system
 //!   zone, hash-checked on load, comes with storage.
-//! - Compiled code is Pulley bytecode: data to the CPU, never executable
-//!   pages. The compiler's own native code is mapped read-only and
-//!   executable by the kernel, never writable (see the kernel's
-//!   `wasm.rs`).
+//! - Native code is mapped read-only and executable by the kernel, never
+//!   writable (see the kernel's `wasm.rs`); Pulley bytecode is data to the
+//!   CPU, never executable pages.
 //! - Labels and zones do not exist yet. Once they do, the key also takes
 //!   the zone of the component's source, so a component the user or an
 //!   agent wrote never shares an entry with a system one.
@@ -29,7 +31,6 @@
 //! memory as long as the instance does, cached or not.
 
 use alloc::collections::VecDeque;
-use alloc::format;
 use sha2::{Digest, Sha256};
 
 /// The most compiled code the cache holds, in bytes.
@@ -71,14 +72,13 @@ struct Entry<V> {
     bytes: usize,
 }
 
-impl<V: Clone> Default for Cache<V> {
-    /// An empty cache for code compiled with [`squire_engine::config`].
-    fn default() -> Self {
-        Self::with_fingerprint(&format!("{}", squire_engine::fingerprint()), MAX_BYTES)
-    }
-}
-
 impl<V: Clone> Cache<V> {
+    /// An empty cache for code with the engine fingerprint `fingerprint`,
+    /// which holds up to [`MAX_BYTES`].
+    pub fn new(fingerprint: &str) -> Self {
+        Self::with_fingerprint(fingerprint, MAX_BYTES)
+    }
+
     fn with_fingerprint(fingerprint: &str, max_bytes: usize) -> Self {
         Cache {
             fingerprint: Sha256::digest(fingerprint.as_bytes()).into(),
@@ -128,6 +128,18 @@ impl<V: Clone> Cache<V> {
         self.entries.push_back(Entry { key, value, bytes });
     }
 
+    /// The entry for `key` now holds `bytes` of compiled code (its code
+    /// was swapped for another tier's). The oldest other entries make room
+    /// if it grew; if it no longer fits at all, it goes.
+    pub fn resize(&mut self, key: &Key, bytes: usize) {
+        let Some(index) = self.entries.iter().position(|e| e.key == *key) else {
+            return;
+        };
+        let entry = self.entries.remove(index).expect("the index was just found");
+        self.bytes -= entry.bytes;
+        self.insert(entry.key, entry.value, bytes);
+    }
+
     /// Lookups that found an entry, and lookups that did not.
     pub fn stats(&self) -> (u64, u64) {
         (self.hits, self.misses)
@@ -174,6 +186,26 @@ mod tests {
         cache.insert(d, 'd', 101);
         assert_eq!(cache.get(&d), None);
         assert_eq!(cache.get(&b), Some('b'));
+    }
+
+    #[test]
+    fn resized_entries_make_room_or_go() {
+        let mut cache = Cache::with_fingerprint("engine", 100);
+        let [a, b] = [b"a", b"b"].map(|wasm| cache.key(wasm));
+        cache.insert(a, 'a', 40);
+        cache.insert(b, 'b', 40);
+        // b grows: a, the oldest, makes room.
+        cache.resize(&b, 70);
+        assert_eq!(cache.get(&a), None);
+        assert_eq!(cache.get(&b), Some('b'));
+        assert_eq!(cache.bytes, 70);
+        // Bigger than the whole cache: it goes.
+        cache.resize(&b, 101);
+        assert_eq!(cache.get(&b), None);
+        assert_eq!(cache.bytes, 0);
+        // Unknown keys are ignored.
+        cache.resize(&a, 10);
+        assert_eq!(cache.bytes, 0);
     }
 
     #[test]

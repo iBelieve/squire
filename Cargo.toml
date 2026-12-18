@@ -41,6 +41,15 @@ squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
 squire-virtio = { path = "crates/virtio" }
 
+# Wasmtime from Squire's fork: a release plus Squire's patches, such as
+# `Config::winch_callable`, so that the kernel can load code that Winch
+# compiled. Every crate Squire names that the fork builds comes from it, so
+# that there is one copy of each. See SQUIRE.md on the fork's branch.
+[patch.crates-io]
+wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-51.0.1-2" }
+cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-51.0.1-2" }
+winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-51.0.1-2" }
+
 [profile.dev]
 panic = "abort"
 
