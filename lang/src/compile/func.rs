@@ -13,7 +13,7 @@ use super::resolve::{self, key};
 use super::{Compiler, Lowered, concrete, reference, rt};
 use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
 use crate::check::{built_in_case, type_key};
-use crate::types::Ty;
+use crate::types::{Ty, Width};
 use std::rc::Rc;
 use wasm_encoder::{BlockType, Function, HeapType, Instruction as I, ValType};
 
@@ -37,6 +37,10 @@ pub(super) enum Binding {
         boxed: u32,
     },
 }
+
+/// Why a program with sized integers or byte buffers does not compile.
+pub(super) const SIZED: &str =
+    "sized integers (U8 to S32, U64) and Bytes are not compiled yet: the interpreter (the REPL) runs them";
 
 /// The most locals a function may have: what engines accept
 /// (wasmparser's limit, which Wasmtime uses).
@@ -615,7 +619,12 @@ impl FnGen {
         match e {
             Expr::Nil => self.emit(I::I32Const(0)),
             Expr::Bool(b) => self.emit(I::I32Const(i32::from(*b))),
-            Expr::Int(n) => self.emit(I::I64Const(*n)),
+            Expr::Int(n, width) => {
+                if width.get() != Width::S64 {
+                    return Err(SIZED.into());
+                }
+                self.emit(I::I64Const(*n as i64));
+            }
             Expr::Float(x) => self.emit(I::F64Const((*x).into())),
             Expr::Str(s) => self.text(c, s),
             Expr::List(items) => {
@@ -1099,7 +1108,7 @@ impl FnGen {
             }
             Pattern::Int(n) => {
                 self.emit(I::LocalGet(s));
-                self.emit(I::I64Const(*n));
+                self.emit(I::I64Const(*n as i64));
                 self.emit(I::I64Ne);
                 self.br_if(fail);
             }
@@ -1278,6 +1287,28 @@ impl FnGen {
             (Mul, Ty::Int) => self.emit(I::Call(rt::func::mul)),
             (Div, Ty::Int) => self.emit(I::Call(rt::func::div)),
             (Rem, Ty::Int) => self.emit(I::Call(rt::func::rem)),
+            (BitAnd, Ty::Int) => self.emit(I::I64And),
+            (BitOr, Ty::Int) => self.emit(I::I64Or),
+            (BitXor, Ty::Int) => self.emit(I::I64Xor),
+            (Shl | Shr, Ty::Int) => {
+                // A shift by less than 0 or more than 63 bits fails.
+                let b = self.local(ValType::I64);
+                self.emit(I::LocalSet(b));
+                self.emit(I::LocalGet(b));
+                self.emit(I::I64Const(64));
+                self.emit(I::I64GeU);
+                self.open(I::If(BlockType::Empty));
+                self.text(c, "cannot shift an Int by ");
+                self.emit(I::LocalGet(b));
+                self.emit(I::Call(rt::func::int_to_str));
+                self.emit(I::Call(rt::func::concat));
+                self.text(c, ": it has 64 bits");
+                self.emit(I::Call(rt::func::concat));
+                self.emit(I::Call(rt::func::fail));
+                self.close();
+                self.emit(I::LocalGet(b));
+                self.emit(if op == Shl { I::I64Shl } else { I::I64ShrS });
+            }
             (Add, Ty::Float) => self.emit(I::F64Add),
             (Sub, Ty::Float) => self.emit(I::F64Sub),
             (Mul, Ty::Float) => self.emit(I::F64Mul),

@@ -168,6 +168,9 @@ pub struct Compiler<'a> {
     jobs: Vec<Job>,
     /// The globals printing writes text with (`helpers::repr`).
     out: Option<[u32; 4]>,
+    /// Why the program cannot compile, if a type it uses is not
+    /// compiled yet.
+    unsupported: Option<&'static str>,
 }
 
 impl<'a> Compiler<'a> {
@@ -229,6 +232,7 @@ impl<'a> Compiler<'a> {
             helpers: HashMap::new(),
             jobs: Vec::new(),
             out: None,
+            unsupported: None,
         }
     }
 
@@ -290,7 +294,10 @@ impl<'a> Compiler<'a> {
         while let Some(job) = self.jobs.pop() {
             self.generate(job)?;
         }
-        Ok(())
+        match self.unsupported {
+            Some(why) => Err(why.into()),
+            None => Ok(()),
+        }
     }
 
     /// `run(args: list<string>) -> result<_, string>`, as the canonical ABI
@@ -462,6 +469,11 @@ impl<'a> Compiler<'a> {
         match ty {
             Ty::Nil | Ty::Bool | Ty::Var(_) | Ty::Param(_) => ValType::I32,
             Ty::Int => ValType::I64,
+            // Not compiled yet: noted, so that compiling fails.
+            Ty::Sized(_) | Ty::Bytes => {
+                self.unsupported = Some(func::SIZED);
+                ValType::I64
+            }
             Ty::Float => ValType::F64,
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),

@@ -476,6 +476,22 @@ print(shadow())
 }
 
 #[test]
+fn bit_operators_on_int() {
+    agree("let x = 0xf0\nprint(x & 0x3c, x | 1, x ^ 0xff, 1 << 62, -16 >> 2, x >> 4, 7 & 3 == 3)");
+    for program in ["print(1 << 64)", "print(1 >> -1)"] {
+        let (_, error) = agree(program);
+        assert!(error.is_some(), "{program} should fail");
+    }
+}
+
+#[test]
+fn sized_integers_are_not_compiled_yet() {
+    let error = super::module("let b: U8 = 200\nprint(b)").unwrap_err();
+    assert!(error.contains("not compiled yet"), "{error}");
+    assert!(super::module("fn f(b: Bytes) -> Int { 1 }\nprint(2)").is_ok());
+}
+
+#[test]
 fn loops_walk_a_copy() {
     agree("let xs = [1, 2, 3]\nfor x in xs { xs[2] = 99\nprint(x) }\nprint(xs)");
     agree("let xs = [1, 2, 3]\nfor x in xs { if x == 1 { xs.pop()\nxs.push(7) }\nprint(x) }\nprint(xs)");
