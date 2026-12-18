@@ -758,10 +758,14 @@ fi
 
 # Second boot, the same disk: the components compiled after the store
 # started in the first boot come from the disk now (init, the block driver
-# and the store are compiled again: they start before the store).
+# and the store are compiled again: they start before the store). When
+# the first boot powered off before it saved Cranelift's code, the second
+# optimizes those components again in the background and saves them through
+# the store, and the shell's cat waits its turn at the store: on a slow CI
+# runner, that took more than 5 seconds, so the second boot gets 30.
 first_log=$log
 log="$log.second"
-boot "test-exit-after=5 -- system/boot.graph" second_typist
+boot "test-exit-after=30 -- system/boot.graph" second_typist
 check_disk
 expected=(
     "wasm: compiled virtio-blk ("
