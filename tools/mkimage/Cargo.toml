@@ -10,6 +10,8 @@ publish.workspace = true
 # With Wasmtime's compilers: `run` has engines for baseline (Winch) code.
 squire-engine = { workspace = true, features = ["compiler"] }
 squire-runtime.workspace = true
+# `disk` writes the store with the store's own code.
+squire-store.workspace = true
 squire-sched.workspace = true
 tar = { version = "0.4.47", default-features = false }
 # The host's target triple, for the compiler component to compile `run`'s

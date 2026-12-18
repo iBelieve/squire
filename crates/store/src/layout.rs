@@ -166,9 +166,16 @@ mod tests {
         pointer.versions.push(Version::of(b"hello"));
         pointer.versions.push(Version::of(b""));
         let text = pointer.to_text();
-        assert!(text.starts_with("squire-file 1\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 5\n"));
+        assert!(text.starts_with(
+            "squire-file 1\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 5\n"
+        ));
         assert_eq!(Pointer::parse(text.as_bytes()), Ok(pointer));
-        for bad in ["", "squire-file 2\n", "squire-file 1\nabc 5\n", "squire-file 1\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 x\n"] {
+        for bad in [
+            "",
+            "squire-file 2\n",
+            "squire-file 1\nabc 5\n",
+            "squire-file 1\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 x\n",
+        ] {
             assert!(Pointer::parse(bad.as_bytes()).is_err(), "{bad:?}");
         }
     }
@@ -187,6 +194,9 @@ mod tests {
     fn blobs_fan_out_by_their_first_two_digits() {
         let (fan, path) = blob_path("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
         assert_eq!(fan, "/squire/blobs/2c");
-        assert_eq!(path, "/squire/blobs/2c/2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+        assert_eq!(
+            path,
+            "/squire/blobs/2c/2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
     }
 }

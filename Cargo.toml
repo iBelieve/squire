@@ -19,6 +19,7 @@ members = [
     "drivers/virtio-blk",
     "system/init",
     "system/shell",
+    "system/store",
     "system/tests/rogue-driver",
     "tools/mkimage",
 ]

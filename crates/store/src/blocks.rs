@@ -16,15 +16,43 @@ use core::fmt;
 /// The most blocks the cache keeps that no transaction changed.
 const CACHED_BLOCKS: usize = 2048;
 
+/// How many blocks a read of a block that is not cached reads, counting
+/// it, when the ones after it are not cached either.
+const READ_AHEAD: u64 = 16;
+
+/// The most bytes [`Device`] gathers into one write: what the block driver
+/// takes in one request.
+const MAX_WRITE: usize = 64 * 1024;
+
 /// A [`Disk`], read and written in bytes and blocks.
+///
+/// Block writes to consecutive blocks are gathered into one write to the
+/// disk, up to [`MAX_WRITE`] bytes: a disk request costs far more than the
+/// bytes in it. Gathered writes go to the disk before anything else does,
+/// so the disk sees the same writes in the same order between flushes.
 pub(crate) struct Device {
     disk: Box<dyn Disk>,
     pub block_size: usize,
+    /// Blocks written but not yet sent: the first block's number and the
+    /// blocks' bytes.
+    gathered: Option<(u64, Vec<u8>)>,
 }
 
 impl Device {
     pub(crate) fn new(disk: Box<dyn Disk>) -> Self {
-        Device { disk, block_size: 1024 }
+        Device {
+            disk,
+            block_size: 1024,
+            gathered: None,
+        }
+    }
+
+    /// Send the gathered writes to the disk.
+    fn send(&mut self) -> Result<(), Error> {
+        match self.gathered.take() {
+            Some((block, data)) => self.write_bytes(block * self.block_size as u64, &data),
+            None => Ok(()),
+        }
     }
 
     /// The disk's size in bytes.
@@ -35,6 +63,7 @@ impl Device {
     /// Read `buf.len()` bytes from byte `offset`, which need not be
     /// aligned to sectors.
     pub(crate) fn read_bytes(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.send()?;
         let sector = offset / SECTOR_SIZE as u64;
         let skip = (offset % SECTOR_SIZE as u64) as usize;
         let len = (skip + buf.len()).div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
@@ -50,15 +79,14 @@ impl Device {
     /// Write `data` at byte `offset`; whole sectors only, except that the
     /// ext4 superblock (1024 bytes at 1024) may be written alone.
     pub(crate) fn write_bytes(&mut self, offset: u64, data: &[u8]) -> Result<(), Error> {
-        if offset % SECTOR_SIZE as u64 != 0 || data.len() % SECTOR_SIZE != 0 {
+        self.send()?;
+        if !offset.is_multiple_of(SECTOR_SIZE as u64) || !data.len().is_multiple_of(SECTOR_SIZE) {
             return Err(error("a write that is not whole sectors"));
         }
         if offset + data.len() as u64 > self.len() {
             return Err(error("a write past the end of the disk"));
         }
-        self.disk
-            .write(offset / SECTOR_SIZE as u64, data)
-            .map_err(Error)
+        self.disk.write(offset / SECTOR_SIZE as u64, data).map_err(Error)
     }
 
     fn read_sectors(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), Error> {
@@ -72,12 +100,24 @@ impl Device {
         self.read_bytes(block * self.block_size as u64, buf)
     }
 
+    /// Write block `block`, perhaps later: with the blocks after it, if
+    /// they are written next.
     pub(crate) fn write_block(&mut self, block: u64, data: &[u8]) -> Result<(), Error> {
         debug_assert_eq!(data.len(), self.block_size);
-        self.write_bytes(block * self.block_size as u64, data)
+        if let Some((first, gathered)) = &mut self.gathered
+            && *first + (gathered.len() / self.block_size) as u64 == block
+            && gathered.len() + data.len() <= MAX_WRITE
+        {
+            gathered.extend_from_slice(data);
+            return Ok(());
+        }
+        self.send()?;
+        self.gathered = Some((block, data.to_vec()));
+        Ok(())
     }
 
     pub(crate) fn flush(&mut self) -> Result<(), Error> {
+        self.send()?;
         self.disk.flush().map_err(Error)
     }
 }
@@ -186,10 +226,26 @@ impl Blocks {
         if block >= self.blocks {
             return Err(error("a block past the end of the file system"));
         }
-        let mut data = vec![0; self.block_size];
+        // Read ahead: the blocks after it are likely next (the rest of a
+        // file, or of a table), and one request for them all costs little
+        // more than one for the block alone.
+        let mut run = 1;
+        while run < READ_AHEAD
+            && block + run < self.blocks
+            && !self.dirty.contains_key(&(block + run))
+            && !self.clean.contains_key(&(block + run))
+        {
+            run += 1;
+        }
+        let mut data = vec![0; run as usize * self.block_size];
         self.device.read_block(block, &mut data)?;
-        self.keep(block, data.clone());
-        Ok(data)
+        let mut blocks = data.chunks_exact(self.block_size).map(<[u8]>::to_vec);
+        let first = blocks.next().expect("a block was read");
+        for (i, later) in blocks.enumerate() {
+            self.keep(block + 1 + i as u64, later);
+        }
+        self.keep(block, first.clone());
+        Ok(first)
     }
 
     /// Cache `data` as block `block`'s contents on the disk.
@@ -232,8 +288,7 @@ impl Blocks {
                     return Err(error("a read past the end of the file system"));
                 }
                 let len = run as usize * self.block_size;
-                self.device
-                    .read_block(block, &mut dst[done..done + len])?;
+                self.device.read_block(block, &mut dst[done..done + len])?;
                 done += len;
                 continue;
             }

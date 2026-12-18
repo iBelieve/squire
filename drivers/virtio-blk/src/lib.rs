@@ -94,7 +94,11 @@ impl Disk {
             "virtio-blk driver ready: {} MiB{}{}",
             sectors / 2048,
             if disk.read_only { ", read-only" } else { "" },
-            if disk.flush { "" } else { ", no flush (writes are durable at once)" },
+            if disk.flush {
+                ""
+            } else {
+                ", no flush (writes are durable at once)"
+            },
         ));
         Ok(disk)
     }
@@ -103,7 +107,13 @@ impl Disk {
     /// `data` is its data part, if it has one: how many bytes, and whether
     /// the device writes them; `fill` goes in the data buffer first. After
     /// a read, the data buffer has what the device wrote.
-    fn request(&mut self, kind: u32, sector: u64, data: Option<(u32, bool)>, fill: &[u8]) -> Result<(), String> {
+    fn request(
+        &mut self,
+        kind: u32,
+        sector: u64,
+        data: Option<(u32, bool)>,
+        fill: &[u8],
+    ) -> Result<(), String> {
         if self.buffers.is_none() {
             self.buffers = Some(Buffers {
                 header: dma::allocate(16)?,
@@ -111,7 +121,10 @@ impl Disk {
                 status: dma::allocate(1)?,
             });
         }
-        let buffers = self.buffers.take().expect("the buffers are back between requests");
+        let buffers = self
+            .buffers
+            .take()
+            .expect("the buffers are back between requests");
         let mut header = [0u8; 16];
         header[..4].copy_from_slice(&kind.to_le_bytes());
         header[8..].copy_from_slice(&sector.to_le_bytes());
@@ -160,8 +173,14 @@ impl Disk {
         if count == 0 || count > MAX_SECTORS {
             return Err(format!("1 to {MAX_SECTORS} sectors at a time, not {count}"));
         }
-        if sector.checked_add(u64::from(count)).is_none_or(|end| end > self.sectors) {
-            return Err(format!("sectors {sector} to {} are past the end of the disk", sector + u64::from(count)));
+        if sector
+            .checked_add(u64::from(count))
+            .is_none_or(|end| end > self.sectors)
+        {
+            return Err(format!(
+                "sectors {sector} to {} are past the end of the disk",
+                sector + u64::from(count)
+            ));
         }
         Ok(())
     }
@@ -175,7 +194,7 @@ impl Disk {
     }
 
     fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), String> {
-        if data.len() % SECTOR as usize != 0 {
+        if !data.len().is_multiple_of(SECTOR as usize) {
             return Err("writes are whole sectors".into());
         }
         let count = (data.len() / SECTOR as usize) as u32;

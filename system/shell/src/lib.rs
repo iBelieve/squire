@@ -1,60 +1,100 @@
-//! The shell: what typing at Squire's serial console reaches (milestone 8).
+//! The shell: what typing at Squire's serial console reaches (milestone 8,
+//! and the storage milestone).
 //!
-//! A console app in the `squire:serial/terminal-app` world
-//! (`wit/serial.wit`): besides the console, it imports a serial port, which
-//! init's composition graph links to the PL011 driver component. The shell
-//! reads what is typed through the driver, echoes it, edits the line
-//! (backspace, Ctrl-U, Ctrl-C), and runs the line as a command when Enter
-//! is pressed.
+//! A console app in the `squire:shell/shell` world (`wit/shell.wit`):
+//! besides the console, it imports a serial port, which init's composition
+//! graph links to the PL011 driver component. The shell reads what is
+//! typed through the driver, echoes it, edits the line (backspace, Ctrl-U,
+//! Ctrl-C), and runs the line as a command when Enter is pressed.
 //!
 //! When the driver traps (Ctrl-\ makes it), the read in progress fails
 //! with an error rather than a trap: the shell says so on the console and
 //! carries on, and its next calls reach the driver the kernel restarted.
 //! If the port keeps failing, the shell gives up.
 //!
-//! It also imports entropy (`squire:shell/shell` in `wit/shell.wit`),
-//! which the graph links to the virtio-rng driver component, for its
-//! `random` command (the virtio foundation milestone).
+//! It also imports entropy, which the graph links to the virtio-rng driver
+//! component, for its `random` command (the virtio foundation milestone);
+//! the clock, for `uptime`; storage, through the store component: the
+//! zones, and folder and file handles from them; and the kernel's
+//! launcher, to compile components it reads from storage and start, run
+//! and stop them while the system runs (the storage milestone).
 //!
-//! It only knows a few commands for now; starting and stopping components
-//! is milestone 8.
+//! What the shell starts gets only some of the shell's own capabilities:
+//! the console, the clock and entropy, if it imports them. Nothing else:
+//! no storage, no serial port, no launcher.
+//!
+//! The shell's place in storage is a stack of folder handles, starting at
+//! the user's zone. A folder handle cannot name its parent, so `cd ..`
+//! goes back to the handle below on the stack.
 
 mod editor;
 
 wit_bindgen::generate!({
     path: [
         "../../wit/console.wit",
+        "../../wit/clock.wit",
         "../../wit/hw.wit",
         "../../wit/virtio.wit",
         "../../wit/serial.wit",
         "../../wit/random.wit",
+        "../../wit/block.wit",
+        "../../wit/storage.wit",
+        "../../wit/launch.wit",
         "../../wit/shell.wit",
     ],
     world: "squire:shell/shell",
     generate_all,
-    // `run` is async in WIT; the shell waits only through the port and
-    // the entropy driver, whose functions are not async, so `run` is a
-    // plain function.
+    // `run` is async in WIT; the shell waits only through functions that
+    // are not async, so `run` is a plain function.
     sync: ["export:run"],
 });
 
 use editor::{Edit, Editor};
+use squire::clock::clock;
 use squire::console::console::print;
+use squire::launch::launcher::{self, Component, Instance};
 use squire::random::entropy;
 use squire::serial::port;
+use squire::storage::files::{Folder, Kind};
+use squire::storage::zones;
 
-/// The prompt.
-const PROMPT: &str = "squire> ";
+/// The prompt, after the folder's name.
+const PROMPT: &str = "> ";
 
 /// How many reads in a row may fail before the shell gives up.
 const MAX_FAILURES: u32 = 3;
 
+/// The interfaces the shell passes on to what it starts, when they import
+/// them.
+const GIVES: [&str; 3] = [
+    "squire:console/console@0.1.0",
+    "squire:clock/clock@0.1.0",
+    "squire:random/entropy@0.1.0",
+];
+
+/// The most bytes `cat` prints.
+const MAX_CAT: usize = 4096;
+
 struct Shell;
+
+/// What the shell keeps between commands.
+#[derive(Default)]
+struct State {
+    /// The folder it is in, on top of the folders it came through: the
+    /// first is a zone.
+    folders: Vec<Folder>,
+    /// What it spawned, to stop.
+    spawned: Vec<Instance>,
+}
 
 impl Guest for Shell {
     fn run(_args: Vec<String>) -> Result<(), String> {
         write("Squire shell. Type help for the commands.\r\n");
-        write(PROMPT);
+        let mut state = State::default();
+        if let Err(e) = state.go_to_zone("user", None) {
+            print(&format!("no storage: {e}"));
+        }
+        write(&state.prompt());
         let mut editor = Editor::default();
         let mut failures = 0;
         loop {
@@ -71,24 +111,32 @@ impl Guest for Shell {
                     print(&format!("lost the serial port, trying again: {e}"));
                     editor = Editor::default();
                     // The console's line put the cursor on a line of its own.
-                    write(PROMPT);
+                    write(&state.prompt());
                     continue;
                 }
             };
+            // What to send to the terminal, gathered into as few writes as
+            // can be: each call to the driver waits its turn for the CPU.
+            let mut out = String::new();
             for byte in bytes {
                 match editor.feed(byte) {
                     Edit::Nothing => {}
-                    Edit::Echo(text) => write(&text),
-                    Edit::Cancel => write(&format!("^C\r\n{PROMPT}")),
+                    Edit::Echo(text) => out += &text,
+                    Edit::Cancel => out += &format!("^C\r\n{}", state.prompt()),
                     Edit::Enter(line) => {
-                        write("\r\n");
-                        for out in command(&line, &mut entropy::read) {
-                            write(&out);
-                            write("\r\n");
+                        // The line as typed shows before the command runs.
+                        out += "\r\n";
+                        write(&core::mem::take(&mut out));
+                        for line in state.command(&line) {
+                            out += &line;
+                            out += "\r\n";
                         }
-                        write(PROMPT);
+                        out += &state.prompt();
                     }
                 }
+            }
+            if !out.is_empty() {
+                write(&out);
             }
         }
     }
@@ -104,77 +152,393 @@ fn write(text: &str) {
     }
 }
 
+/// The help text.
+const HELP: [&str; 23] = [
+    "commands:",
+    "  help              this list",
+    "  echo TEXT         print TEXT",
+    "  random [N]        N random bytes from the entropy device (16; at most 256)",
+    "  uptime            time since boot",
+    "storage (paths are relative to the folder you are in):",
+    "  ls [PATH]         what is in a folder",
+    "  cd [PATH | ..]    go into a folder, back out of one, or to the zone's top",
+    "  zone user|system|app NAME   go to a zone",
+    "  cat FILE          print a file",
+    "  write FILE TEXT   save TEXT as FILE's newest version",
+    "  mkdir PATH        make a folder",
+    "  rm PATH           remove a file or empty folder",
+    "  mv FILE NEWPATH   move a file",
+    "  versions FILE     a file's versions and labels",
+    "  revert FILE N     make version N the newest again",
+    "components:",
+    "  ps                the instances alive",
+    "  run FILE [ARGS]   compile the component FILE, run it, and wait",
+    "  spawn FILE [ARGS] the same, without waiting",
+    "  stop NAME         stop an instance you spawned",
+    "What you start gets the console, the clock and entropy, if it wants them.",
+    "Ctrl-\\ makes the serial driver trap, to see it restarted.",
+];
+
+impl State {
+    fn prompt(&self) -> String {
+        let path: Vec<String> = self.folders.iter().map(Folder::name).collect();
+        format!("{}{PROMPT}", path.join("/"))
+    }
+
+    /// Run the command `line`, for the lines it prints.
+    fn command(&mut self, line: &str) -> Vec<String> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some((&verb, args)) = words.split_first() else {
+            return Vec::new();
+        };
+        let result = match verb {
+            "help" => Ok(HELP.map(String::from).to_vec()),
+            "echo" => Ok(vec![args.join(" ")]),
+            "random" => Ok(random(args.first().copied(), &mut entropy::read)),
+            "uptime" => Ok(vec![uptime(clock::now())]),
+            "ls" => self.ls(args),
+            "cd" => self.cd(args).map(|()| Vec::new()),
+            "zone" => match args {
+                [zone] => self.go_to_zone(zone, None),
+                [zone, name] => self.go_to_zone(zone, Some(name)),
+                _ => Err("zone takes user, system, or app and a name".into()),
+            }
+            .map(|()| Vec::new()),
+            "cat" => self.cat(args),
+            "write" => self.write(args),
+            "mkdir" => one(args, "mkdir takes a path")
+                .and_then(|path| self.here()?.create_folder(path))
+                .map(|_| Vec::new()),
+            "rm" => one(args, "rm takes a path")
+                .and_then(|path| self.here()?.remove(path))
+                .map(|()| Vec::new()),
+            "mv" => match args {
+                [from, to] => self.here().and_then(|f| f.rename(from, to)).map(|()| Vec::new()),
+                _ => Err("mv takes a file and its new path".into()),
+            },
+            "versions" => self.versions(args),
+            "revert" => self.revert(args),
+            "ps" => Ok(ps(&launcher::instances())),
+            "run" => self.start(args, false),
+            "spawn" => self.start(args, true),
+            "stop" => self.stop(args),
+            other => return vec![format!("unknown command: {other} (try help)")],
+        };
+        result.unwrap_or_else(|e| vec![format!("{verb}: {e}")])
+    }
+
+    /// The folder the shell is in.
+    fn here(&self) -> Result<&Folder, String> {
+        self.folders
+            .last()
+            .ok_or_else(|| "there is no storage".to_string())
+    }
+
+    fn go_to_zone(&mut self, zone: &str, name: Option<&str>) -> Result<(), String> {
+        let folder = match (zone, name) {
+            ("user", None) => zones::user()?,
+            ("system", None) => zones::system()?,
+            ("app", Some(name)) => zones::app(name)?,
+            _ => return Err("the zones are user, system, and app NAME".into()),
+        };
+        self.folders = vec![folder];
+        Ok(())
+    }
+
+    fn ls(&self, args: &[&str]) -> Result<Vec<String>, String> {
+        let entries = match args {
+            [] => self.here()?.entries()?,
+            [path] => self.here()?.open_folder(path)?.entries()?,
+            _ => return Err("ls takes at most one path".into()),
+        };
+        Ok(entries
+            .into_iter()
+            .map(|e| match e.kind {
+                Kind::Folder => format!("{}/", e.name),
+                Kind::File(info) => format!("{:<24} {:>9} bytes  v{}", e.name, info.size, info.versions),
+            })
+            .collect())
+    }
+
+    fn cd(&mut self, args: &[&str]) -> Result<(), String> {
+        match args {
+            [] => self.folders.truncate(1),
+            [".."] if self.folders.len() > 1 => {
+                self.folders.pop();
+            }
+            [".."] => return Err("this is the top of the zone".into()),
+            [path] => {
+                let folder = self.here()?.open_folder(path)?;
+                self.folders.push(folder);
+            }
+            _ => return Err("cd takes at most one path".into()),
+        }
+        Ok(())
+    }
+
+    fn cat(&self, args: &[&str]) -> Result<Vec<String>, String> {
+        let file = self.here()?.open_file(one(args, "cat takes a file")?, false)?;
+        Ok(text_lines(&file.read()?))
+    }
+
+    fn write(&self, args: &[&str]) -> Result<Vec<String>, String> {
+        let [path, text @ ..] = args else {
+            return Err("write takes a file and its text".into());
+        };
+        let file = self.here()?.open_file(path, true)?;
+        let version = file.write(text.join(" ").as_bytes())?;
+        Ok(vec![format!("saved {} version {version}", file.name())])
+    }
+
+    fn versions(&self, args: &[&str]) -> Result<Vec<String>, String> {
+        let file = self
+            .here()?
+            .open_file(one(args, "versions takes a file")?, false)?;
+        let mut lines = vec![format!("labels: {}", file.labels()?.join(", "))];
+        for v in file.versions()? {
+            lines.push(format!("v{:<4} {:>9} bytes  {}", v.number, v.size, &v.hash[..16]));
+        }
+        Ok(lines)
+    }
+
+    fn revert(&self, args: &[&str]) -> Result<Vec<String>, String> {
+        let [path, n] = args else {
+            return Err("revert takes a file and a version number".into());
+        };
+        let n = n.parse().map_err(|_| format!("not a version number: {n}"))?;
+        let file = self.here()?.open_file(path, false)?;
+        let version = file.revert(n)?;
+        Ok(vec![format!(
+            "{} version {version} is version {n} again",
+            file.name()
+        )])
+    }
+
+    /// Compile the component in a file, start it, and run it, waiting for
+    /// it unless `spawn`.
+    fn start(&mut self, args: &[&str], spawn: bool) -> Result<Vec<String>, String> {
+        let Some((&path, rest)) = args.split_first() else {
+            return Err("give it a component's file".into());
+        };
+        let file = self.here()?.open_file(path, false)?;
+        let wasm = file.read()?;
+        let start = clock::now();
+        let component = Component::compile(&file.name(), &wasm)?;
+        let links = links_for(&component.imports())?;
+        let taken: Vec<String> = launcher::instances().into_iter().map(|i| i.name).collect();
+        let name = instance_name(&file.name(), &taken);
+        let instance = Instance::start(&name, &component, &links)?;
+        let mut lines = vec![format!(
+            "started {name} in {} ms ({})",
+            (clock::now() - start) / 1_000_000,
+            match links.is_empty() {
+                true => "no links".to_string(),
+                false => links.iter().map(|l| short(l)).collect::<Vec<_>>().join(", "),
+            }
+        )];
+        let mut argv = vec![name.clone()];
+        argv.extend(rest.iter().map(ToString::to_string));
+        if spawn {
+            instance.spawn(&argv)?;
+            lines.push(format!("{name} runs in the background: stop {name} stops it"));
+            self.spawned.push(instance);
+        } else {
+            let result = instance.run(&argv);
+            lines.push(match result {
+                Ok(()) => format!("{name} finished"),
+                Err(e) => format!("{name} failed: {e}"),
+            });
+        }
+        Ok(lines)
+    }
+
+    fn stop(&mut self, args: &[&str]) -> Result<Vec<String>, String> {
+        let name = one(args, "stop takes an instance's name")?;
+        let Some(i) = self.spawned.iter().position(|i| i.name() == name) else {
+            return Err(format!("you spawned no {name}"));
+        };
+        let instance = self.spawned.remove(i);
+        instance.stop();
+        Ok(vec![format!(
+            "stopping {name}: it stops at the next timer tick it runs in"
+        )])
+    }
+}
+
+/// The one argument in `args`, or the error `usage`.
+fn one<'a>(args: &[&'a str], usage: &str) -> Result<&'a str, String> {
+    match args {
+        [arg] => Ok(arg),
+        _ => Err(usage.into()),
+    }
+}
+
+/// The links to give a component with `imports`: those of [`GIVES`] it
+/// imports. An error names what else it wants.
+fn links_for(imports: &[String]) -> Result<Vec<String>, String> {
+    let others: Vec<&str> = imports
+        .iter()
+        .filter(|i| !GIVES.contains(&i.as_str()))
+        .map(|i| short(i))
+        .collect();
+    if !others.is_empty() {
+        return Err(format!(
+            "it wants {}, and the shell gives only the console, the clock and entropy",
+            others.join(", ")
+        ));
+    }
+    Ok(imports.to_vec())
+}
+
+/// `console` for `squire:console/console@0.1.0`.
+fn short(interface: &str) -> &str {
+    let name = interface.rsplit('/').next().unwrap_or(interface);
+    name.split('@').next().unwrap_or(name)
+}
+
+/// A name for an instance of the component in `file`, not among `taken`:
+/// `hello` for `hello.wasm`, or `hello-2` and so on.
+fn instance_name(file: &str, taken: &[String]) -> String {
+    let base: String = file
+        .strip_suffix(".wasm")
+        .unwrap_or(file)
+        .chars()
+        .map(
+            |c| match c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                true => c,
+                false => '_',
+            },
+        )
+        .take(48)
+        .collect();
+    let base = if base.is_empty() { "component".into() } else { base };
+    (1..)
+        .map(|n| match n {
+            1 => base.clone(),
+            n => format!("{base}-{n}"),
+        })
+        .find(|name| !taken.contains(name))
+        .expect("some name is free")
+}
+
+/// `ps`'s lines.
+fn ps(instances: &[launcher::InstanceInfo]) -> Vec<String> {
+    let mut lines = vec![format!("{:<24} {:<16} {}", "NAME", "COMPONENT", "")];
+    for i in instances {
+        let mut notes = Vec::new();
+        if i.spawned {
+            notes.push("running");
+        }
+        if i.mine {
+            notes.push("started here");
+        }
+        lines.push(format!("{:<24} {:<16} {}", i.name, i.component, notes.join(", ")));
+    }
+    lines
+}
+
+/// `uptime`'s line, for `now` nanoseconds.
+fn uptime(now: u64) -> String {
+    let seconds = now / 1_000_000_000;
+    format!(
+        "up {}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+/// A file's contents as lines of text: invalid UTF-8 shown as U+FFFD, at
+/// most [`MAX_CAT`] bytes.
+fn text_lines(data: &[u8]) -> Vec<String> {
+    let shown = &data[..data.len().min(MAX_CAT)];
+    let mut lines: Vec<String> = String::from_utf8_lossy(shown).lines().map(String::from).collect();
+    if data.len() > MAX_CAT {
+        lines.push(format!("({} more bytes)", data.len() - MAX_CAT));
+    }
+    lines
+}
+
 /// The most bytes `random` prints.
 const MAX_RANDOM: u32 = 256;
 
-/// Run the command `line`, for the lines it prints. `entropy` reads that
-/// many bytes of entropy.
-fn command(line: &str, entropy: &mut dyn FnMut(u32) -> Result<Vec<u8>, String>) -> Vec<String> {
-    let mut words = line.split_whitespace();
-    match words.next() {
-        None => Vec::new(),
-        Some("help") => [
-            "commands:",
-            "  help         this list",
-            "  echo TEXT    print TEXT",
-            "  random [N]   N random bytes from the entropy device (16; at most 256)",
-            "Ctrl-\\ makes the serial driver trap, to see it restarted.",
-        ]
-        .map(String::from)
-        .to_vec(),
-        Some("echo") => vec![words.collect::<Vec<_>>().join(" ")],
-        Some("random") => {
-            let len = match words.next().map(str::parse) {
-                None => 16,
-                Some(Ok(n @ 1..=MAX_RANDOM)) => n,
-                Some(_) => return vec![format!("random takes a count of 1 to {MAX_RANDOM}")],
-            };
-            match entropy(len) {
-                Ok(bytes) => bytes
-                    .chunks(32)
-                    .map(|line| line.iter().map(|b| format!("{b:02x}")).collect())
-                    .collect(),
-                Err(e) => vec![format!("no entropy: {e}")],
-            }
-        }
-        Some(other) => vec![format!("unknown command: {other} (try help)")],
+/// `random`'s lines, for the count `arg`, reading entropy with `entropy`.
+fn random(arg: Option<&str>, entropy: &mut dyn FnMut(u32) -> Result<Vec<u8>, String>) -> Vec<String> {
+    let len = match arg.map(str::parse) {
+        None => 16,
+        Some(Ok(n @ 1..=MAX_RANDOM)) => n,
+        Some(_) => return vec![format!("random takes a count of 1 to {MAX_RANDOM}")],
+    };
+    match entropy(len) {
+        Ok(bytes) => bytes
+            .chunks(32)
+            .map(|line| line.iter().map(|b| format!("{b:02x}")).collect())
+            .collect(),
+        Err(e) => vec![format!("no entropy: {e}")],
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::command;
+    use super::*;
 
     /// Bytes counting up, as many as asked for.
     fn counting(len: u32) -> Result<Vec<u8>, String> {
         Ok((0..len).map(|i| i as u8).collect())
     }
 
-    fn run(line: &str) -> Vec<String> {
-        command(line, &mut counting)
-    }
-
-    #[test]
-    fn commands_print_lines() {
-        assert_eq!(run("  echo  hello   squire "), ["hello squire"]);
-        assert_eq!(run("echo"), [""]);
-        assert!(run("help")[0].starts_with("commands"));
-        assert!(run("").is_empty());
-        assert_eq!(run("ls -l"), ["unknown command: ls (try help)"]);
-    }
-
     #[test]
     fn random_prints_hex_32_bytes_a_line() {
-        assert_eq!(run("random 3"), ["000102"]);
-        let lines = run("random 40");
+        assert_eq!(random(Some("3"), &mut counting), ["000102"]);
+        let lines = random(Some("40"), &mut counting);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].len(), 64);
         assert_eq!(lines[1], "2021222324252627");
-        assert_eq!(run("random")[0].len(), 32);
-        for bad in ["random 0", "random 257", "random x"] {
-            assert_eq!(run(bad), ["random takes a count of 1 to 256"]);
+        assert_eq!(random(None, &mut counting)[0].len(), 32);
+        for bad in ["0", "257", "x"] {
+            assert_eq!(
+                random(Some(bad), &mut counting),
+                ["random takes a count of 1 to 256"]
+            );
         }
         let failing = |_| Err("rng trapped".to_string());
-        assert_eq!(command("random", &mut { failing }), ["no entropy: rng trapped"]);
+        assert_eq!(random(None, &mut { failing }), ["no entropy: rng trapped"]);
+    }
+
+    #[test]
+    fn components_get_only_what_the_shell_gives() {
+        let imports = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let console = imports(&["squire:console/console@0.1.0"]);
+        assert_eq!(links_for(&console), Ok(console.clone()));
+        assert_eq!(links_for(&[]), Ok(vec![]));
+        let greedy = imports(&[
+            "squire:console/console@0.1.0",
+            "squire:storage/zones@0.1.0",
+            "squire:serial/port@0.1.0",
+        ]);
+        assert_eq!(
+            links_for(&greedy),
+            Err("it wants zones, port, and the shell gives only the console, the clock and entropy".into())
+        );
+    }
+
+    #[test]
+    fn instance_names_are_free_and_plain() {
+        let taken = ["hello".to_string(), "hello-2".to_string()];
+        assert_eq!(instance_name("hello.wasm", &[]), "hello");
+        assert_eq!(instance_name("hello.wasm", &taken), "hello-3");
+        assert_eq!(instance_name("my app!.wasm", &[]), "my_app_");
+        assert_eq!(instance_name(".wasm", &[]), "component");
+    }
+
+    #[test]
+    fn small_helpers() {
+        assert_eq!(uptime(3_725_000_000_000), "up 1:02:05");
+        assert_eq!(short("squire:storage/files@0.1.0"), "files");
+        assert_eq!(text_lines(b"a\nb\xff\n"), ["a", "b\u{fffd}"]);
+        let long = text_lines(&[b'x'; MAX_CAT + 10]);
+        assert_eq!(long.last().unwrap(), "(10 more bytes)");
+        assert_eq!(one(&["a"], "usage"), Ok("a"));
+        assert_eq!(one(&[], "usage"), Err("usage".into()));
     }
 }

@@ -16,8 +16,9 @@ wasmtime = { workspace = true, features = ["runtime", "component-model-async"] }
 # Compiled components whose code the background compiler swaps, and the
 # state it shares with the foreground compiler: never held across an await.
 spin = { version = "0.12", default-features = false, features = ["spin_mutex"] }
-# Compile cache keys.
+# Compile cache keys, and signing what is kept on disk.
 sha2 = { version = "0.11.3", default-features = false }
+hmac = { version = "0.13.0", default-features = false }
 
 [dev-dependencies]
 # Host tests run on Wasmtime's std platform (the kernel brings its own).

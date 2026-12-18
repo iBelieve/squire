@@ -182,7 +182,10 @@ pub struct Entry {
 pub enum Kind {
     Folder,
     /// A file, with its size and how many versions it has.
-    File { size: u64, versions: u32 },
+    File {
+        size: u64,
+        versions: u32,
+    },
 }
 
 /// The store: the file system on a disk, with the object layer on top.
@@ -305,11 +308,10 @@ impl Store {
     pub fn labels(&mut self, place: &Place) -> Result<Vec<String>, Error> {
         self.read_only(|s| {
             s.pointer(&place.path)?;
-            let labels = s
-                .fs
-                .get_xattr(place.path.as_str(), LABELS)
-                .map_err(ext4)?
-                .unwrap_or_default();
+            let labels =
+                s.fs.get_xattr(place.path.as_str(), LABELS)
+                    .map_err(ext4)?
+                    .unwrap_or_default();
             let labels = String::from_utf8(labels).map_err(|_| error("a file's labels are corrupt"))?;
             Ok(labels.lines().map(String::from).collect())
         })
@@ -517,7 +519,9 @@ impl Store {
         for entry in self.fs.read_dir(path).map_err(ext4)? {
             let entry = entry.map_err(ext4)?;
             let name = entry.file_name();
-            let name = name.as_str().map_err(|_| error("a name on the disk is not UTF-8"))?;
+            let name = name
+                .as_str()
+                .map_err(|_| error("a name on the disk is not UTF-8"))?;
             if name != "." && name != ".." {
                 names.push(name.to_string());
             }
@@ -528,14 +532,20 @@ impl Store {
     fn dir(&self, path: &str) -> Result<Dir, Error> {
         let inode = self
             .fs
-            .path_to_inode(path.try_into().map_err(|_| error("a bad path"))?, FollowSymlinks::ExcludeFinalComponent)
+            .path_to_inode(
+                path.try_into().map_err(|_| error("a bad path"))?,
+                FollowSymlinks::ExcludeFinalComponent,
+            )
             .map_err(ext4)?;
         Dir::open_inode(&self.fs, inode).map_err(ext4)
     }
 
     fn inode(&self, path: &str) -> Result<Inode, Error> {
         self.fs
-            .path_to_inode(path.try_into().map_err(|_| error("a bad path"))?, FollowSymlinks::ExcludeFinalComponent)
+            .path_to_inode(
+                path.try_into().map_err(|_| error("a bad path"))?,
+                FollowSymlinks::ExcludeFinalComponent,
+            )
             .map_err(ext4)
     }
 
@@ -543,7 +553,11 @@ impl Store {
     fn make_dirs(&mut self, path: &str) -> Result<(), Error> {
         let mut at = String::new();
         for part in path.split('/').filter(|p| !p.is_empty()) {
-            let parent = if at.is_empty() { "/".to_string() } else { at.clone() };
+            let parent = if at.is_empty() {
+                "/".to_string()
+            } else {
+                at.clone()
+            };
             at.push('/');
             at.push_str(part);
             if !self.exists(&at)? {
@@ -707,7 +721,9 @@ impl Store {
             Err(e) => return Err(ext4(e)),
         };
         if Version::of(&data) != *version {
-            return Err(error("a version of the file does not match its hash: the disk is corrupt"));
+            return Err(error(
+                "a version of the file does not match its hash: the disk is corrupt",
+            ));
         }
         Ok(data)
     }

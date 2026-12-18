@@ -45,7 +45,15 @@ impl Disk for MemDisk {
     fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), String> {
         let at = sector as usize * SECTOR_SIZE;
         self.data.borrow_mut()[at..at + data.len()].copy_from_slice(data);
-        self.log.borrow_mut().push(Op::Write(sector, data.to_vec()));
+        // One write per 4 KiB block, as a disk may tear a longer write
+        // there.
+        let mut log = self.log.borrow_mut();
+        for (i, block) in data.chunks(4096).enumerate() {
+            log.push(Op::Write(
+                sector + (i * 4096 / SECTOR_SIZE) as u64,
+                block.to_vec(),
+            ));
+        }
         Ok(())
     }
 
@@ -66,7 +74,15 @@ fn judges(test: &str) -> Option<Judges> {
     let find = |name: &str| {
         let path = std::env::var("PATH").unwrap_or_default();
         std::env::split_paths(&path)
-            .chain(["/sbin", "/usr/sbin", "/opt/homebrew/opt/e2fsprogs/sbin", "/usr/local/opt/e2fsprogs/sbin"].map(PathBuf::from))
+            .chain(
+                [
+                    "/sbin",
+                    "/usr/sbin",
+                    "/opt/homebrew/opt/e2fsprogs/sbin",
+                    "/usr/local/opt/e2fsprogs/sbin",
+                ]
+                .map(PathBuf::from),
+            )
             .map(|dir| dir.join(name))
             .find(|p| p.is_file())
     };
@@ -165,7 +181,10 @@ fn walk(store: &mut Store, dir: &Place, prefix: &str, out: &mut Vec<String>) {
                 walk(store, &place, &format!("{prefix}{}/", dir.name()), out);
             }
             Kind::File { size, versions } => {
-                let mut line = format!("{path}: {size} bytes, {versions} versions, labels {:?}", store.labels(&place).unwrap());
+                let mut line = format!(
+                    "{path}: {size} bytes, {versions} versions, labels {:?}",
+                    store.labels(&place).unwrap()
+                );
                 for v in 1..=versions {
                     let data = store.read(&place, Some(v)).unwrap();
                     line += &format!(", v{v} sum {}", sum(&data));
@@ -178,7 +197,9 @@ fn walk(store: &mut Store, dir: &Place, prefix: &str, out: &mut Vec<String>) {
 }
 
 fn sum(data: &[u8]) -> u64 {
-    data.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
+    data.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
 }
 
 const KEY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -199,7 +220,9 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     let note = docs.join("note.txt").unwrap();
     store.write(&note, b"first draft").unwrap();
     after_each(store);
-    store.write(&note, b"second draft, longer than the first").unwrap();
+    store
+        .write(&note, b"second draft, longer than the first")
+        .unwrap();
     after_each(store);
     let big = user.join("big.bin").unwrap();
     store.write(&big, &bytes(5 << 20, 1)).unwrap();
@@ -216,11 +239,18 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     store.create_folder(&photos).unwrap();
     after_each(store);
     for i in 0..8 {
-        store.write(&photos.join(&format!("photo-{i:02}.jpg")).unwrap(), &bytes(3000 + i * 1000, i as u8)).unwrap();
+        store
+            .write(
+                &photos.join(&format!("photo-{i:02}.jpg")).unwrap(),
+                &bytes(3000 + i * 1000, i as u8),
+            )
+            .unwrap();
         after_each(store);
     }
     for i in (0..8).step_by(3) {
-        store.remove(&photos.join(&format!("photo-{i:02}.jpg")).unwrap()).unwrap();
+        store
+            .remove(&photos.join(&format!("photo-{i:02}.jpg")).unwrap())
+            .unwrap();
         after_each(store);
     }
     let empty = user.join("Empty").unwrap();
@@ -229,7 +259,9 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     store.remove(&empty).unwrap();
     after_each(store);
     let app = store.zone(Zone::App("notes".into())).unwrap();
-    store.write(&app.join("settings").unwrap(), b"theme=dark").unwrap();
+    store
+        .write(&app.join("settings").unwrap(), b"theme=dark")
+        .unwrap();
     after_each(store);
     store.cache_put(KEY_A, &bytes(2 << 20, 7)).unwrap();
     after_each(store);
@@ -244,7 +276,9 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
 
 #[test]
 fn what_the_store_writes_passes_e2fsck_and_reads_back() {
-    let Some(judges) = judges("round-trip") else { return };
+    let Some(judges) = judges("round-trip") else {
+        return;
+    };
     let data = Rc::new(RefCell::new(judges.mkfs()));
     let log = Rc::default();
     let mut store = open(&data, &log);
@@ -257,7 +291,11 @@ fn what_the_store_writes_passes_e2fsck_and_reads_back() {
     let mut store = open(&data, &log);
     assert_eq!(store.replayed(), 0);
     assert_eq!(snapshot(&mut store), last);
-    let note = store.zone(Zone::User).unwrap().join("Documents/note.txt").unwrap();
+    let note = store
+        .zone(Zone::User)
+        .unwrap()
+        .join("Documents/note.txt")
+        .unwrap();
     assert_eq!(store.read(&note, None).unwrap(), b"first draft");
     assert_eq!(store.versions(&note).unwrap().len(), 3);
     assert_eq!(store.labels(&note).unwrap(), ["private"]);
@@ -313,8 +351,17 @@ fn every_crash_recovers_to_a_whole_change() {
     });
     drop(store);
     let log = log.borrow().clone();
-    let flushes: Vec<usize> = log.iter().enumerate().filter(|(_, op)| matches!(op, Op::Flush)).map(|(i, _)| i).collect();
-    eprintln!("{} writes and {} flushes to replay", log.len() - flushes.len(), flushes.len());
+    let flushes: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| matches!(op, Op::Flush))
+        .map(|(i, _)| i)
+        .collect();
+    eprintln!(
+        "{} writes and {} flushes to replay",
+        log.len() - flushes.len(),
+        flushes.len()
+    );
 
     // Every crash image to check: the writes before an epoch, and which
     // of the epoch's writes landed.
@@ -384,7 +431,11 @@ fn every_crash_recovers_to_a_whole_change() {
                         "{what}: the store recovered to a state no change left:\n{state:#?}"
                     );
                     drop(store);
-                    judges.check(&data.borrow(), false, &format!("{what}, after the store recovered it"));
+                    judges.check(
+                        &data.borrow(),
+                        false,
+                        &format!("{what}, after the store recovered it"),
+                    );
                     checked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             });

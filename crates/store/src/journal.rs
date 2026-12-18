@@ -385,8 +385,8 @@ impl Journal {
             header(&mut descriptor, DESCRIPTOR, sequence);
             let mut offset = HEADER_SIZE;
             for (i, (block, data)) in chunk.iter().enumerate() {
-                let block = u32::try_from(**block)
-                    .map_err(|_| error("the disk is too big for Squire's journal"))?;
+                let block =
+                    u32::try_from(**block).map_err(|_| error("the disk is too big for Squire's journal"))?;
                 let mut flags = 0;
                 if i > 0 {
                     flags |= FLAG_SAME_UUID;

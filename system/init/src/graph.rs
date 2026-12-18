@@ -12,6 +12,7 @@
 //!     IMPORT <- INSTANCE                     or to an instance started above
 //! run INSTANCE [ARG...]                      call the instance's run export
 //! spawn INSTANCE [ARG...]                    the same in a task of its own
+//! keep-compiled INSTANCE                     keep compiled code on disk through it
 //! ```
 //!
 //! The indented lines after an `instance` line are its links: one for each
@@ -32,6 +33,11 @@
 //! step; `spawn` does not wait, and the instance keeps running, alongside
 //! the rest of the graph and after it, for as long as it likes (milestone
 //! 6).
+//!
+//! `keep-compiled` has the kernel keep the components it compiles from
+//! then on in the instance's compile cache export (a store's), and look
+//! for them there first, so that the next boot need not compile them (the
+//! storage milestone).
 
 use std::fmt;
 
@@ -68,6 +74,9 @@ pub enum StepKind<'a> {
     Spawn {
         instance: &'a str,
         args: Vec<&'a str>,
+    },
+    KeepCompiled {
+        instance: &'a str,
     },
 }
 
@@ -222,9 +231,15 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                     _ => StepKind::Spawn { instance, args },
                 }
             }
+            ["keep-compiled", instance] => {
+                if !instances.contains(instance) {
+                    return Err(error(format!("no instance {instance} is started above")));
+                }
+                StepKind::KeepCompiled { instance }
+            }
             _ => {
                 return Err(error(
-                    "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE or spawn INSTANCE"
+                    "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE or keep-compiled INSTANCE"
                         .into(),
                 ));
             }
@@ -292,6 +307,22 @@ mod tests {
 
     fn error(text: &str) -> String {
         parse(text).expect_err("the graph should not parse").to_string()
+    }
+
+    #[test]
+    fn keep_compiled_names_an_instance() {
+        let graph =
+            parse("component store = system/store.wasm\ninstance store = store\nkeep-compiled store\n")
+                .unwrap();
+        assert_eq!(graph.steps[2].kind, StepKind::KeepCompiled { instance: "store" });
+        assert_eq!(
+            error("keep-compiled store\n"),
+            "line 1: no instance store is started above"
+        );
+        assert!(
+            error("component s = s.wasm\ninstance s = s\nkeep-compiled s extra\n")
+                .starts_with("line 3: expected")
+        );
     }
 
     #[test]
@@ -459,8 +490,7 @@ mod tests {
 
     #[test]
     fn malformed_steps_are_errors() {
-        let expected =
-            "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE or spawn INSTANCE";
+        let expected = "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE or keep-compiled INSTANCE";
         assert_eq!(error("start x"), format!("line 1: {expected}"));
         assert_eq!(error("spawn"), format!("line 1: {expected}"));
         assert_eq!(error("component a a.wasm"), format!("line 1: {expected}"));

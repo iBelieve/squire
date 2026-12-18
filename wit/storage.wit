@@ -49,7 +49,7 @@ interface files {
     name: func() -> string;
 
     /// What is in it, by name.
-    list: func() -> result<list<entry>, string>;
+    entries: func() -> result<list<entry>, string>;
 
     /// The folder `path` inside it.
     open-folder: func(path: string) -> result<folder, string>;
@@ -65,8 +65,8 @@ interface files {
     /// Remove the file, or empty folder, `path`.
     remove: func(path: string) -> result<_, string>;
 
-    /// Move the file `from` to `to`, both inside it.
-    rename: func(from: string, to: string) -> result<_, string>;
+    /// Move the file `old-path` to `new-path`, both inside it.
+    rename: func(old-path: string, new-path: string) -> result<_, string>;
   }
 
   resource file {

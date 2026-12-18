@@ -19,21 +19,30 @@
 //! - [`Code::Pulley`]: Pulley bytecode, interpreted, as before native code.
 //!
 //! What it compiles is kept in a [`cache`](crate::cache) for the rest of
-//! the boot, and a swap updates the cache too.
+//! the boot, and a swap updates the cache too. Once init names a store
+//! (`keep-compiled`), compiled code is also kept on disk, sealed, and
+//! looked up there before compiling: so a reboot skips compiling what was
+//! compiled before (the storage milestone), and gets the optimized code
+//! straight away if the background compiler got to it.
 
 use crate::cache::{self, Cache};
 use crate::{
-    BACKGROUND_COMPILER_MEMORY, COMPILER_MEMORY, Platform, limits, log, preempt_on_tick, preemptions,
+    BACKGROUND_COMPILER_MEMORY, COMPILER_MEMORY, Guest, Platform, limits, log, preempt_on_tick, preemptions,
 };
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use squire_engine::Tier;
+use squire_link::Callee;
 use squire_sched::Handle;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Engine, Result, Store, StoreLimits};
+
+/// The interface a store exports for the compile cache on disk.
+const COMPILE_CACHE: &str = "squire:storage/compile-cache@0.1.0";
 
 /// Bindings for the compiler component (`wit/compiler.wit`).
 mod bindings {
@@ -154,6 +163,8 @@ impl Compiled {
 
 /// What the foreground compiler and the background one share.
 struct Shared {
+    /// What components are compiled to.
+    code: Code,
     engines: Engines,
     /// The engine the compiler component runs in.
     compiler_engine: Engine,
@@ -162,6 +173,42 @@ struct Shared {
     scheduler: Handle,
     cache: spin::Mutex<Cache<Compiled>>,
     background: spin::Mutex<Background>,
+    /// The key that signs what is kept on disk, from the boot image.
+    signing_key: Option<[u8; 32]>,
+    /// The store that keeps compiled code on disk, once init names it.
+    disk: spin::Mutex<Option<Disk>>,
+    /// Components found on disk.
+    on_disk: AtomicU64,
+    /// Code waiting to go to disk.
+    saving: spin::Mutex<Saving>,
+}
+
+/// Code waiting to go to disk, one entry at a time, so that the store's
+/// other callers wait for one entry at most, never for a queue of them.
+#[derive(Default)]
+struct Saving {
+    /// Each entry's key, tier byte and code, oldest first.
+    queue: VecDeque<(cache::Key, u8, Vec<u8>)>,
+    /// Whether a task is saving them.
+    busy: bool,
+}
+
+/// A store that keeps compiled code on disk: an instance exporting
+/// [`COMPILE_CACHE`].
+#[derive(Clone)]
+struct Disk {
+    callee: Arc<Callee<Guest>>,
+    name: String,
+}
+
+/// What was compiled and found this boot, for the log.
+pub(crate) struct Stats {
+    /// Components the compiler compiled.
+    pub compiled: u64,
+    /// Found in the compile cache in memory.
+    pub in_memory: u64,
+    /// Found on disk.
+    pub on_disk: u64,
 }
 
 /// The background compiler's work.
@@ -203,6 +250,7 @@ impl Compiler {
         compiler: Component,
         platform: &'static dyn Platform,
         scheduler: Handle,
+        signing_key: Option<[u8; 32]>,
     ) -> Result<Self> {
         let (store, instance) = instantiate(compiler_engine, &compiler, COMPILER_MEMORY).await?;
         let fingerprint = match code {
@@ -214,6 +262,7 @@ impl Compiler {
             _ => code.first_tier().fingerprint(Some(&engines.target)).to_string(),
         };
         let shared = Arc::new(Shared {
+            code,
             engines,
             compiler_engine: compiler_engine.clone(),
             compiler,
@@ -221,6 +270,10 @@ impl Compiler {
             scheduler,
             cache: spin::Mutex::new(Cache::new(&fingerprint)),
             background: spin::Mutex::default(),
+            signing_key,
+            disk: spin::Mutex::new(None),
+            on_disk: AtomicU64::new(0),
+            saving: spin::Mutex::default(),
         });
         Ok(Compiler {
             code,
@@ -252,6 +305,18 @@ impl Compiler {
             }
             key
         };
+        if let Some((compiled, bytes)) = self.shared.load(name, &key).await {
+            self.shared.cache.lock().insert(key, compiled.clone(), bytes);
+            log!(
+                platform,
+                "wasm: {name} ({} bytes) was on disk ({} code, {}), loaded in {} ms",
+                wasm.len(),
+                compiled.current().1.name(),
+                key.short(),
+                (platform.now_ns() - start) / 1_000_000,
+            );
+            return Ok(Ok(compiled));
+        }
         let tier = self.code.first_tier();
         let preempted_before = preemptions();
         self.shared.background.lock().foreground = true;
@@ -284,9 +349,29 @@ impl Compiler {
         let component = unsafe { Component::deserialize(self.shared.engines.get(tier), &code)? };
         let compiled = Compiled::new(component, tier);
         self.shared.cache.lock().insert(key, compiled.clone(), code.len());
+        self.shared.save(key, tier, code);
         Ok(Ok(compiled))
     }
 
+    /// A handle on what the foreground compiler shares with the
+    /// background one, which needs no turn at the foreground compiler.
+    pub(crate) fn optimizer(&self) -> Optimizer {
+        Optimizer {
+            shared: self.shared.clone(),
+            code: self.code,
+        }
+    }
+}
+
+/// The background compiler and the compile cache, which anyone can tell
+/// about started instances without waiting for the foreground compiler.
+#[derive(Clone)]
+pub(crate) struct Optimizer {
+    shared: Arc<Shared>,
+    code: Code,
+}
+
+impl Optimizer {
     /// An instance of `compiled` (called `name`, compiled from `wasm`) is
     /// starting: it is worth optimizing, if it is baseline code. Queue it
     /// for the background compiler, which starts working once the
@@ -310,6 +395,38 @@ impl Compiler {
         }
     }
 
+    /// What was compiled and found so far.
+    pub(crate) fn stats(&self) -> Stats {
+        let (hits, misses) = self.shared.cache.lock().stats();
+        let on_disk = self.shared.on_disk.load(Ordering::Relaxed);
+        Stats {
+            compiled: misses - on_disk,
+            in_memory: hits,
+            on_disk,
+        }
+    }
+
+    /// Keep compiled code on disk in `callee` (called `name`) from now on.
+    pub(crate) fn keep_on(&self, callee: Arc<Callee<Guest>>, name: &str) -> Result<(), String> {
+        if self.shared.signing_key.is_none() {
+            return Err("the boot image has no key to sign compiled code with".into());
+        }
+        if !callee.exports(COMPILE_CACHE, "get") || !callee.exports(COMPILE_CACHE, "put") {
+            return Err(format!("{name} does not export {COMPILE_CACHE}"));
+        }
+        *self.shared.disk.lock() = Some(Disk {
+            callee,
+            name: name.into(),
+        });
+        log!(
+            self.shared.platform,
+            "wasm: keeping compiled components on disk, through {name}"
+        );
+        Ok(())
+    }
+}
+
+impl Compiler {
     /// Compose `socket` with `plugs` (see `wit/compiler.wit`).
     pub(crate) async fn compose(
         &mut self,
@@ -319,12 +436,6 @@ impl Compiler {
     ) -> Result<Result<Vec<u8>, String>> {
         let result = self.instance.call_compose(&mut self.store, socket, plugs).await;
         self.result(&format!("compose {name}"), result).await
-    }
-
-    /// Lookups in the compile cache that found an entry, and lookups that
-    /// did not.
-    pub(crate) fn cache_stats(&self) -> (u64, u64) {
-        self.shared.cache.lock().stats()
     }
 
     /// What the compiler gave back for `what` ("compile x"). After a trap
@@ -353,6 +464,156 @@ impl Compiler {
             }
         }
     }
+}
+
+impl Shared {
+    /// The compiled code for `key` (the component `name`), if the disk
+    /// has it, sealed with this boot image's key, for a tier this boot
+    /// uses, and its size.
+    async fn load(&self, name: &str, key: &cache::Key) -> Option<(Compiled, usize)> {
+        let disk = self.disk.lock().clone()?;
+        let signing_key = self.signing_key.as_ref()?;
+        let entry = match disk.get(&key.hex()).await {
+            Ok(entry) => entry?,
+            Err(e) => {
+                self.platform.report(
+                    &format!("wasm: cannot look for {name} on disk in {}: ", disk.name),
+                    &e,
+                );
+                return None;
+            }
+        };
+        let Some((tier, code)) = cache::unseal(signing_key, key, &entry) else {
+            log!(
+                self.platform,
+                "wasm: {name} on disk is not signed with this boot image's key: compiling it again"
+            );
+            return None;
+        };
+        let tier = match (tier, self.code) {
+            (0, Code::Pulley) => Tier::Pulley,
+            (1, Code::Tiered) => Tier::Baseline,
+            (2, Code::Tiered | Code::Optimized) => Tier::Optimized,
+            _ => return None,
+        };
+        // SAFETY: deserializing trusts the bytes to be Wasmtime output for
+        // this engine. The HMAC says that the kernel made this entry with
+        // this boot image (whose key no component can read): from the
+        // compiler component's output for this component, with the
+        // engine fingerprint in the key. So it is the same code
+        // `Compiler::compile` would have loaded.
+        let component = match unsafe { Component::deserialize(self.engines.get(tier), code) } {
+            Ok(component) => component,
+            Err(e) => {
+                self.platform.report(
+                    &format!("wasm: cannot load {name} from disk: "),
+                    &format!("{e:?}"),
+                );
+                return None;
+            }
+        };
+        self.on_disk.fetch_add(1, Ordering::Relaxed);
+        Some((Compiled::new(component, tier), code.len()))
+    }
+
+    /// Keep `code`, of `tier`, on disk for `key`, if init named a store:
+    /// in a task of its own, so that no one waits for the disk. Code for a
+    /// key that is still waiting replaces what was waiting.
+    fn save(self: &Arc<Self>, key: cache::Key, tier: Tier, code: Vec<u8>) {
+        if self.disk.lock().is_none() || self.signing_key.is_none() {
+            return;
+        }
+        let number = match tier {
+            Tier::Pulley => 0,
+            Tier::Baseline => 1,
+            Tier::Optimized => 2,
+        };
+        let mut saving = self.saving.lock();
+        match saving.queue.iter_mut().find(|(k, ..)| *k == key) {
+            Some(waiting) => *waiting = (key, number, code),
+            None => saving.queue.push_back((key, number, code)),
+        }
+        if saving.busy {
+            return;
+        }
+        saving.busy = true;
+        drop(saving);
+        let shared = self.clone();
+        self.scheduler.spawn(async move {
+            loop {
+                let (key, number, code) = {
+                    let mut saving = shared.saving.lock();
+                    match saving.queue.pop_front() {
+                        Some(next) => next,
+                        None => {
+                            saving.busy = false;
+                            return;
+                        }
+                    }
+                };
+                let (Some(disk), Some(signing_key)) = (shared.disk.lock().clone(), shared.signing_key) else {
+                    continue;
+                };
+                let entry = cache::seal(&signing_key, &key, number, &code);
+                drop(code);
+                if let Err(e) = disk.put(&key.hex(), &entry).await {
+                    shared.platform.report(
+                        &format!("wasm: cannot keep {} on disk in {}: ", key.short(), disk.name),
+                        &e,
+                    );
+                }
+            }
+        });
+    }
+}
+
+impl Disk {
+    /// Call the store's `get`.
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let mut live = self.callee.lock().await;
+        let Some((store, instance)) = live.running() else {
+            return Err(format!("it is stopped: {}", live.stopped()));
+        };
+        let func = typed_func::<(&str,), (Result<Option<Vec<u8>>, String>,)>(store, &instance, "get")?;
+        match func.call_async(&mut *store, (key,)).await {
+            Ok((result,)) => result,
+            Err(trap) => Err(live.trapped(trap).await),
+        }
+    }
+
+    /// Call the store's `put`.
+    async fn put(&self, key: &str, entry: &[u8]) -> Result<(), String> {
+        let mut live = self.callee.lock().await;
+        let Some((store, instance)) = live.running() else {
+            return Err(format!("it is stopped: {}", live.stopped()));
+        };
+        let func = typed_func::<(&str, &[u8]), (Result<(), String>,)>(store, &instance, "put")?;
+        match func.call_async(&mut *store, (key, entry)).await {
+            Ok((result,)) => result,
+            Err(trap) => Err(live.trapped(trap).await),
+        }
+    }
+}
+
+/// The function `name` of the store's [`COMPILE_CACHE`] export.
+fn typed_func<P, R>(
+    store: &mut Store<Guest>,
+    instance: &wasmtime::component::Instance,
+    name: &str,
+) -> Result<wasmtime::component::TypedFunc<P, R>, String>
+where
+    P: wasmtime::component::ComponentNamedList + wasmtime::component::Lower + Send + Sync,
+    R: wasmtime::component::ComponentNamedList + wasmtime::component::Lift + Send + Sync,
+{
+    let interface = instance
+        .get_export_index(&mut *store, None, COMPILE_CACHE)
+        .ok_or_else(|| format!("it does not export {COMPILE_CACHE}"))?;
+    let func = instance
+        .get_export_index(&mut *store, Some(&interface), name)
+        .ok_or_else(|| format!("it does not export {COMPILE_CACHE}'s {name}"))?;
+    instance
+        .get_typed_func(&mut *store, func)
+        .map_err(|e| format!("its {name} has the wrong type: {e}"))
 }
 
 impl From<Tier> for bindings::Tier {
@@ -474,6 +735,7 @@ async fn optimize(shared: Arc<Shared>) {
         };
         job.compiled.swap(component, Tier::Optimized);
         shared.cache.lock().resize(&job.key, code.len());
+        shared.save(job.key, Tier::Optimized, code);
         log!(
             platform,
             "wasm: optimized {name} in the background in {} ms: what starts from now on runs Cranelift's code",
