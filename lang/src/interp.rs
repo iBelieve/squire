@@ -6,11 +6,12 @@
 //! too long and nesting too deep, which keep the REPL responsive and its
 //! stack bounded.
 
-use crate::ast::{BinOp, Block, Expr, FnDef, Stmt, StmtKind, Target, UnOp};
+use crate::ast::{BinOp, Block, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp};
 use crate::builtins;
-use crate::value::{Closure, Value, equal};
+use crate::check::built_in_case;
+use crate::value::{Closure, Held, Record, Value, equal};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// How many steps one input may take before it is stopped.
@@ -95,8 +96,17 @@ pub enum Flow {
 
 type Eval = Result<Value, Flow>;
 
+/// What the interpreter needs of records and enums: the order of each
+/// record's fields, and the names of cases.
+#[derive(Clone, Default)]
+pub struct Types {
+    records: HashMap<Rc<str>, Rc<[Rc<str>]>>,
+    cases: HashSet<Rc<str>>,
+}
+
 pub struct Interp {
     pub globals: HashMap<Rc<str>, Value>,
+    pub types: Types,
     /// What the program printed, a line each.
     pub output: Vec<String>,
     output_bytes: usize,
@@ -110,6 +120,7 @@ impl Default for Interp {
     fn default() -> Interp {
         Interp {
             globals: HashMap::new(),
+            types: Types::default(),
             output: Vec::new(),
             output_bytes: 0,
             steps: 0,
@@ -132,11 +143,27 @@ impl Interp {
     /// Define a top-level program's functions, before any of it runs.
     pub fn hoist_globals(&mut self, program: &Block) {
         for stmt in &program.stmts {
-            if let StmtKind::Fn(def) = &stmt.kind {
-                let name = def.name.clone().expect("named");
-                self.globals.insert(name, closure(def, None));
+            match &stmt.kind {
+                StmtKind::Fn(def) => {
+                    let name = def.name.clone().expect("named");
+                    self.globals.insert(name, closure(def, None));
+                }
+                StmtKind::Type(def) => match &def.body {
+                    TypeBody::Record(fields) => {
+                        let names = fields.iter().map(|(f, _)| f.clone()).collect();
+                        self.types.records.insert(def.name.clone(), names);
+                    }
+                    TypeBody::Enum(cases) => {
+                        self.types.cases.extend(cases.iter().map(|(c, _)| c.clone()));
+                    }
+                },
+                _ => {}
             }
         }
+    }
+
+    fn is_case(&self, name: &str) -> bool {
+        built_in_case(name).is_some() || self.types.cases.contains(name)
     }
 
     /// Run one top-level statement, for its value.
@@ -236,13 +263,13 @@ impl Interp {
         let env = &env;
         match &stmt.kind {
             StmtKind::Expr(expr) => self.expr(expr, env),
-            StmtKind::Let(name, _, value) => {
+            StmtKind::Let(name, _, value, _) => {
                 let value = self.expr(value, env)?;
                 self.define(name, value, env);
                 Ok(Value::Nil)
             }
             // Defined when the block started.
-            StmtKind::Fn(_) => Ok(Value::Nil),
+            StmtKind::Fn(_) | StmtKind::Type(_) => Ok(Value::Nil),
             StmtKind::Assign(Target::Var(name), op, value) => {
                 let mut value = self.expr(value, env)?;
                 if let Some(op) = op {
@@ -317,6 +344,7 @@ impl Interp {
             }
             Expr::Var(name) => match self.lookup(name, env) {
                 Some(value) => value,
+                None if self.is_case(name) => Value::Case(name.clone(), None),
                 None => return self.fail(format!("{name} has no value yet (its definition has not run)")),
             },
             Expr::Unary(op, operand) => match (op, self.expr(operand, env)?) {
@@ -350,9 +378,21 @@ impl Interp {
                     }
                 }
             }
-            Expr::Method(receiver, name, args) => {
-                let args: Vec<&Expr> = std::iter::once(&**receiver).chain(args.iter()).collect();
-                self.call_named(name, &args, env)?
+            Expr::Method(receiver, name, args, chosen) => {
+                let receiver = self.expr(receiver, env)?;
+                let args: Vec<&Expr> = args.iter().collect();
+                let mut values = vec![receiver];
+                values.append(&mut self.args(&args, env)?);
+                // What the checker chose: a later method of the same name
+                // does not change what this code calls.
+                let chosen = chosen.borrow().clone();
+                match chosen {
+                    Some(method) => match self.globals.get(&method).cloned() {
+                        Some(f) => self.call(&f, values)?,
+                        None => return self.fail(format!("no method {method}")),
+                    },
+                    None => self.call_builtin(name, values)?,
+                }
             }
             Expr::Index(base, index) => {
                 let base = self.expr(base, env)?;
@@ -430,7 +470,110 @@ impl Interp {
                 Value::Nil
             }
             Expr::Fn(def) => closure(def, env.clone()),
+            Expr::Interp(pieces) => {
+                let mut text = String::new();
+                for piece in pieces {
+                    match piece {
+                        Piece::Text(s) => text.push_str(s),
+                        Piece::Code(expr) => {
+                            let value = self.expr(expr, env)?.display();
+                            self.charge(value.len())?;
+                            text.push_str(&value);
+                        }
+                    }
+                    if text.len() > MAX_LEN {
+                        return self.fail(format!("strings can be at most {} MiB", MAX_LEN >> 20));
+                    }
+                }
+                Value::str(&text)
+            }
+            Expr::Record(name, fields, base) => {
+                let order = self
+                    .types
+                    .records
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| Rc::new([]));
+                let mut values: Vec<Option<Value>> = vec![None; order.len()];
+                for (field, expr) in fields {
+                    let value = self.expr(expr, env)?;
+                    if let Some(i) = order.iter().position(|f| f == field) {
+                        values[i] = Some(value);
+                    }
+                }
+                let base = match base {
+                    Some(base) => match self.expr(base, env)? {
+                        Value::Record(base) => Some(base),
+                        _ => return self.fail("only a record can follow ..".into()),
+                    },
+                    None => None,
+                };
+                self.charge(order.len())?;
+                let mut out = Vec::with_capacity(order.len());
+                for (i, (field, value)) in order.iter().zip(values).enumerate() {
+                    let value = match (value, &base) {
+                        (Some(value), _) => value,
+                        (None, Some(base)) if base.fields.len() == order.len() => base.fields[i].1.clone(),
+                        _ => return self.fail(format!("{name} has no value for {field}")),
+                    };
+                    out.push((field.clone(), value));
+                }
+                Value::Record(Rc::new(Record {
+                    name: name.clone(),
+                    fields: out.into(),
+                }))
+            }
+            Expr::Field(base, field) => match self.expr(base, env)? {
+                Value::Record(record) => match record.fields.iter().find(|(f, _)| f == field) {
+                    Some((_, value)) => value.clone(),
+                    None => return self.fail(format!("{} has no field {field}", record.name)),
+                },
+                _ => return self.fail(format!("only records have fields, like .{field}")),
+            },
+            Expr::Match(subject, arms) => {
+                let subject = self.expr(subject, env)?;
+                let line = self.line;
+                for arm in arms {
+                    let scope = Scope::new(env.clone());
+                    if self.matches(&arm.pattern, &subject, &scope) {
+                        self.line = arm.line;
+                        let value = self.expr(&arm.body, &Some(scope));
+                        self.line = line;
+                        return value;
+                    }
+                }
+                return self.fail(format!("no arm of this match fits {}", subject.repr()));
+            }
+            Expr::Try(inner) => match self.expr(inner, env)? {
+                Value::Case(name, Some(value)) if matches!(&*name, "Some" | "Ok") => value.0.clone(),
+                done @ Value::Case(..) => return Err(Flow::Return(done)),
+                _ => return self.fail("? works on an Option or a Result".into()),
+            },
         })
+    }
+
+    /// Whether `value` fits `pattern`; if it does, its names are defined
+    /// in `scope`.
+    fn matches(&self, pattern: &Pattern, value: &Value, scope: &Env) -> bool {
+        match (pattern, value) {
+            (Pattern::Any, _) => true,
+            (Pattern::Bind(name), value) => {
+                scope.define(name, value.clone());
+                true
+            }
+            (Pattern::Int(n), Value::Int(m)) => n == m,
+            (Pattern::Str(s), Value::Str(t)) => s == t,
+            (Pattern::Bool(b), Value::Bool(c)) => b == c,
+            (Pattern::Case(name, inner), Value::Case(case, holds)) => {
+                name == case
+                    && match (inner, holds) {
+                        (Some(inner), Some(holds)) => self.matches(inner, &holds.0, scope),
+                        (None, _) => true,
+                        (Some(_), None) => false,
+                    }
+            }
+            _ => false,
+        }
     }
 
     fn truth(&mut self, expr: &Expr, env: &Option<Env>) -> Result<bool, Flow> {
@@ -463,19 +606,28 @@ impl Interp {
                 let args = self.args(args, env)?;
                 self.call(&f, args)
             }
-            None => {
-                let Some(builtin) = builtins::find(name) else {
-                    return self.fail(format!("{name} has no value yet (its definition has not run)"));
-                };
-                let args = self.args(args, env)?;
-                if builtin.walks {
-                    self.charge(args.iter().map(size).sum())?;
-                }
-                match (builtin.run)(self, args) {
-                    Ok(value) => Ok(value),
-                    Err(message) => self.fail(format!("{name}: {message}")),
-                }
+            None if self.is_case(name) => {
+                let mut args = self.args(args, env)?;
+                let value = args.pop().map(Held::new);
+                Ok(Value::Case(name.into(), value))
             }
+            None => {
+                let args = self.args(args, env)?;
+                self.call_builtin(name, args)
+            }
+        }
+    }
+
+    fn call_builtin(&mut self, name: &str, args: Vec<Value>) -> Eval {
+        let Some(builtin) = builtins::find(name) else {
+            return self.fail(format!("{name} has no value yet (its definition has not run)"));
+        };
+        if builtin.walks {
+            self.charge(args.iter().map(size).sum())?;
+        }
+        match (builtin.run)(self, args) {
+            Ok(value) => Ok(value),
+            Err(message) => self.fail(format!("{name}: {message}")),
         }
     }
 
@@ -525,8 +677,10 @@ impl Interp {
         let overflow = || format!("Int overflow in {op}");
         Ok(match (op, l, r) {
             (BinOp::Eq | BinOp::Ne, l, r) => {
-                self.charge(size(&l))?;
-                Value::Bool(equal(&l, &r, 0).or_else(|e| self.fail(e))? == (op == BinOp::Eq))
+                let mut work = 0;
+                let eq = equal(&l, &r, &mut work);
+                self.charge(size(&l) + work)?;
+                Value::Bool(eq.or_else(|e| self.fail(e))? == (op == BinOp::Eq))
             }
             (BinOp::Add, Int(a), Int(b)) => {
                 Int(a.checked_add(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
