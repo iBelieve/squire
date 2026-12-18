@@ -492,6 +492,12 @@ fn sized_integers_are_not_compiled_yet() {
 }
 
 #[test]
+fn resources_are_not_compiled_yet() {
+    let error = super::module("resource Log { var n: Int }\nlet l = Log { n: 1 }\nprint(l.n)").unwrap_err();
+    assert!(error.contains("resources are not compiled yet"), "{error}");
+}
+
+#[test]
 fn loops_walk_a_copy() {
     agree("let xs = [1, 2, 3]\nfor x in xs { xs[2] = 99\nprint(x) }\nprint(xs)");
     agree("let xs = [1, 2, 3]\nfor x in xs { if x == 1 { xs.pop()\nxs.push(7) }\nprint(x) }\nprint(xs)");

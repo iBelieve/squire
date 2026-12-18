@@ -42,6 +42,9 @@ pub(super) enum Binding {
 pub(super) const SIZED: &str =
     "sized integers (U8 to S32, U64) and Bytes are not compiled yet: the interpreter (the REPL) runs them";
 
+/// Why a program with resources does not compile.
+pub(super) const RESOURCES: &str = "resources are not compiled yet (their drop must run when their owner is done): the interpreter (the REPL) runs them";
+
 /// The most locals a function may have: what engines accept
 /// (wasmparser's limit, which Wasmtime uses).
 const MAX_LOCALS: usize = 50_000;

@@ -545,6 +545,11 @@ impl<'a> Compiler<'a> {
             }
             Ty::Named(name, args) => {
                 let info = self.checker.type_info(name).expect("a known type");
+                if info.resource {
+                    // Not compiled yet: a resource's drop must run when
+                    // its owner is done with it.
+                    self.unsupported = Some(func::RESOURCES);
+                }
                 match &info.body {
                     Body::Record(fields) => {
                         let index = self.m.reserve_type();
