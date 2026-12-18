@@ -16,7 +16,8 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    BinOp, Block, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, TypeDef, TypeExpr, UnOp,
+    BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, TypeDef, TypeExpr,
+    UnOp,
 };
 use crate::builtins;
 use crate::types::{Scheme, Ty};
@@ -58,6 +59,9 @@ pub struct Global {
     pub scheme: Scheme,
     pub kind: Kind,
     pub uses: BTreeSet<Rc<str>>,
+    /// Whether it is a static function, `fn Counter.new(...)`, called on
+    /// the type rather than on a value.
+    pub static_fn: bool,
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -73,10 +77,11 @@ pub enum Shown {
     Note(String),
 }
 
-/// What a record or enum holds, in [`Ty`]s: [`Ty::Param`] for its type
-/// parameters.
+/// What a record, class or enum holds, in [`Ty`]s: [`Ty::Param`] for its
+/// type parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Body {
+    /// A record's fields, or a class's.
     Record(Vec<(Rc<str>, Ty)>),
     Enum(Vec<(Rc<str>, Option<Ty>)>),
 }
@@ -93,13 +98,17 @@ impl Body {
     }
 }
 
-/// A record or enum.
+/// A record, class or enum.
 #[derive(Debug, Clone)]
 pub struct TypeInfo {
     /// How many type parameters it takes (only the built-in Option and
     /// Result take any, for now).
     pub params: usize,
     pub body: Body,
+    /// Whether it is a class: an object that can change, not a value.
+    pub class: bool,
+    /// A class's `var` fields, which can be assigned.
+    pub vars: Rc<[Rc<str>]>,
     /// Its definition, for `:show`; none for built-in types.
     pub source: Option<Rc<str>>,
 }
@@ -120,6 +129,8 @@ fn built_in_type(name: &str) -> Option<TypeInfo> {
     Some(TypeInfo {
         params: if name == "Option" { 1 } else { 2 },
         body,
+        class: false,
+        vars: Rc::new([]),
         source: None,
     })
 }
@@ -286,6 +297,7 @@ impl Checker {
                 StmtKind::Type(def) => {
                     let kind = match def.body {
                         TypeBody::Record(_) => "record",
+                        TypeBody::Class(_) => "class",
                         TypeBody::Enum(_) => "enum",
                     };
                     (Shown::Note(format!("{kind} {}", def.name)), None)
@@ -409,7 +421,8 @@ impl Checker {
             let Some(old) = saved.types.get(name) else {
                 continue;
             };
-            if old.body == self.types[name].body {
+            let new = &self.types[name];
+            if old.body == new.body && old.class == new.class && old.vars == new.vars {
                 continue;
             }
             // The types that hold it, as they were, change with it: a
@@ -590,6 +603,15 @@ impl Checker {
         Some(scheme)
     }
 
+    /// The static functions of the type `name` (`new` for `Counter.new`).
+    fn statics_of(&self, name: &str) -> Vec<&str> {
+        self.globals
+            .iter()
+            .filter(|(_, g)| g.static_fn)
+            .filter_map(|(n, _)| n.strip_prefix(name)?.strip_prefix('.'))
+            .collect()
+    }
+
     /// A fresh copy of `scheme`'s type for one use.
     fn instantiate(&mut self, scheme: &Scheme) -> Ty {
         if scheme.params.is_empty() {
@@ -617,6 +639,11 @@ impl Checker {
             ));
         }
         if let Some(info) = self.type_info(name) {
+            if let Some(f) = self.statics_of(name).first() {
+                return Err(format!(
+                    "{name} is a type: call {name}.{f}(...), or make one with {name} {{ ... }}"
+                ));
+            }
             return Err(match info.body {
                 Body::Record(_) => format!("{name} is a type: make one with {name} {{ ... }}"),
                 Body::Enum(_) => format!("{name} is a type: make one with one of its cases"),
@@ -668,6 +695,7 @@ impl Checker {
                         scheme: Scheme { params, ty },
                         kind,
                         uses: BTreeSet::new(),
+                        static_fn: false,
                     },
                 );
             }
@@ -783,6 +811,9 @@ impl Checker {
                     self.generics = Rc::new([]);
                 }
                 ty?;
+                if top {
+                    self.globals.get_mut(name).expect("defined").static_fn = def.is_static();
+                }
             }
         }
         Ok(())
@@ -803,7 +834,9 @@ impl Checker {
         for (stmt, def) in &defs {
             self.line = stmt.line;
             if !self.scopes.is_empty() {
-                return Err("records and enums are defined at the top level, not inside a block".into());
+                return Err(
+                    "records, classes and enums are defined at the top level, not inside a block".into(),
+                );
             }
             let name = &def.name;
             if BUILT_IN_TYPES.contains(&&**name) {
@@ -824,6 +857,15 @@ impl Checker {
                 TypeInfo {
                     params: 0,
                     body: Body::Record(Vec::new()),
+                    class: matches!(def.body, TypeBody::Class(_)),
+                    vars: match &def.body {
+                        TypeBody::Class(fields) => fields
+                            .iter()
+                            .filter(|(_, _, mutable)| mutable.0)
+                            .map(|(f, ..)| f.clone())
+                            .collect(),
+                        _ => Rc::new([]),
+                    },
                     source: Some(def.source.clone()),
                 },
             );
@@ -838,6 +880,12 @@ impl Checker {
                     fields
                         .iter()
                         .map(|(field, te)| Ok((field.clone(), self.type_expr(te)?)))
+                        .collect::<Checked<_>>()?,
+                ),
+                TypeBody::Class(fields) => Body::Record(
+                    fields
+                        .iter()
+                        .map(|(field, te, _)| Ok((field.clone(), self.type_expr(te)?)))
                         .collect::<Checked<_>>()?,
                 ),
                 TypeBody::Enum(cases) => {
@@ -890,8 +938,15 @@ impl Checker {
         let mut params = Vec::new();
         for (i, param) in def.params.iter().enumerate() {
             params.push(match (&param.ty, &def.receiver) {
-                (None, Some(receiver)) if i == 0 => self.type_expr(receiver)?,
+                (None, Some(receiver)) if i == 0 && &*param.name == "self" => self.type_expr(receiver)?,
                 (Some(te), _) => self.type_expr(te)?,
+                (None, Some(_)) if i == 0 => {
+                    let name = def.name.as_deref().unwrap_or("fn");
+                    return Err(format!(
+                        "{name}: give the parameter {} a type, or name it self to make {name} a method",
+                        param.name
+                    ));
+                }
                 (None, _) if def.name.is_some() => {
                     return Err(format!(
                         "{}: give the parameter {} a type, like {}: Int",
@@ -902,6 +957,13 @@ impl Checker {
                 }
                 (None, _) => self.fresh(),
             });
+        }
+        // A static function's type is checked here, as a method's is as
+        // the type of self.
+        if def.is_static()
+            && let Some(receiver) = &def.receiver
+        {
+            self.type_expr(receiver)?;
         }
         let ret = match &def.ret {
             Some(te) => self.type_expr(te)?,
@@ -995,6 +1057,29 @@ impl Checker {
                         };
                         self.expect(index, &Ty::Int, "the index")?;
                         self.assign(&item, *op, value, "the element")?;
+                    }
+                    Target::Field(base, field) => {
+                        let base_ty = self.expr(base)?;
+                        let field_ty = self.field_of(&base_ty, field)?;
+                        let Ty::Named(name, _) = self.resolve(&base_ty) else {
+                            return Err(format!("only a class's var fields can change, not .{field}"));
+                        };
+                        let info = self.type_info(&name).expect("a known type");
+                        if !info.class {
+                            let from = match base {
+                                Expr::Var(v) => &**v,
+                                _ => "x",
+                            };
+                            return Err(format!(
+                                "a record's fields do not change: make a new one, like {name} {{ {field}: ..., ..{from} }}"
+                            ));
+                        }
+                        if !info.vars.contains(field) {
+                            return Err(format!(
+                                "the field {field} of {name} does not change: declare it var {field} to make it change"
+                            ));
+                        }
+                        self.assign(&field_ty, *op, value, &format!("the field {field}"))?;
                     }
                 }
                 Ok(Ty::Nil)
@@ -1181,7 +1266,29 @@ impl Checker {
                 self.expect(end, &Ty::Int, "the end of the range")?;
                 Ty::Range
             }
-            Expr::Call(callee, args) => {
+            Expr::Call(callee, args, new) => {
+                // `Counter(args)`: `Counter.new(args)`.
+                if let Expr::Var(ty_name) = &**callee
+                    && !self.is_value_name(ty_name)
+                    && self.case_type(ty_name).is_none()
+                    && (self.types.contains_key(ty_name) || BUILT_IN_TYPES.contains(&&**ty_name))
+                {
+                    if !self.globals.contains_key(&*format!("{ty_name}.new")) {
+                        let other = match self.type_info(ty_name).map(|info| info.body) {
+                            Some(Body::Record(_)) => format!("or make one with {ty_name} {{ ... }}"),
+                            _ => "or use one of its cases".into(),
+                        };
+                        return Err(format!(
+                            "{ty_name}(...) calls {ty_name}.new, which is not defined: fn {ty_name}.new(...) defines it, {other}"
+                        ));
+                    }
+                    let chosen = RefCell::new(Callee::Builtin);
+                    let ty = self.static_call(ty_name, &"new".into(), args, &chosen)?;
+                    if let Callee::Static(f) = chosen.into_inner() {
+                        *new.borrow_mut() = Some(f);
+                    }
+                    return Ok(ty);
+                }
                 let args: Vec<&Expr> = args.iter().collect();
                 match &**callee {
                     Expr::Var(name) => self.call_named(name, &args)?,
@@ -1378,6 +1485,12 @@ impl Checker {
     /// `base.field`.
     fn field(&mut self, base: &Expr, field: &Rc<str>) -> Checked<Ty> {
         let ty = self.expr(base)?;
+        self.field_of(&ty, field)
+    }
+
+    /// The type of `.field` of a `ty`.
+    fn field_of(&mut self, ty: &Ty, field: &Rc<str>) -> Checked<Ty> {
+        let ty = ty.clone();
         match self.resolve(&ty) {
             Ty::Named(name, args) => {
                 let info = self.type_info(&name).expect("a known type");
@@ -1550,13 +1663,29 @@ impl Checker {
         receiver: &Expr,
         name: &Rc<str>,
         args: &[Expr],
-        chosen: &RefCell<Option<Rc<str>>>,
+        chosen: &RefCell<Callee>,
     ) -> Checked<Ty> {
+        // `Counter.new(...)`: a type's name, not a value's.
+        if let Expr::Var(ty_name) = receiver
+            && !self.is_value_name(ty_name)
+            && self.case_type(ty_name).is_none()
+            && (self.types.contains_key(ty_name) || BUILT_IN_TYPES.contains(&&**ty_name))
+        {
+            return self.static_call(ty_name, name, args, chosen);
+        }
         let receiver_ty = self.expr(receiver)?;
         let resolved = self.resolve(&receiver_ty);
         if let Some(key) = type_key(&resolved) {
             let method: Rc<str> = format!("{key}.{name}").into();
-            if let Some(scheme) = self.scheme_of(&method) {
+            // A static function is not a method: a built-in of its name
+            // still is.
+            let static_fn = self.globals.get(&method).is_some_and(|g| g.static_fn);
+            if static_fn && builtins::find(name).is_none() {
+                return Err(format!(
+                    "{method} is a static function: call it on the type, like {key}.{name}(...)"
+                ));
+            }
+            if !static_fn && let Some(scheme) = self.scheme_of(&method) {
                 let ty = self.instantiate(&scheme);
                 let Ty::Fn(params, ret) = ty else {
                     return Err(format!("{method} is not a function"));
@@ -1579,12 +1708,12 @@ impl Checker {
                 for (i, (arg, param)) in args.iter().zip(params[1..].iter()).enumerate() {
                     self.expect(arg, param, &format!("argument {} of {method}", i + 1))?;
                 }
-                *chosen.borrow_mut() = Some(method);
+                *chosen.borrow_mut() = Callee::Method(method);
                 return Ok((*ret).clone());
             }
         }
         if let Some(builtin) = builtins::find(name) {
-            *chosen.borrow_mut() = None;
+            *chosen.borrow_mut() = Callee::Builtin;
             let mut tys = vec![receiver_ty];
             for arg in args {
                 tys.push(self.expr(arg)?);
@@ -1610,6 +1739,41 @@ impl Checker {
                 ))
             }
         }
+    }
+
+    /// `ty_name.name(args)`: the static function `fn Type.name(...)`.
+    fn static_call(
+        &mut self,
+        ty_name: &Rc<str>,
+        name: &Rc<str>,
+        args: &[Expr],
+        chosen: &RefCell<Callee>,
+    ) -> Checked<Ty> {
+        let f: Rc<str> = format!("{ty_name}.{name}").into();
+        match self.globals.get(&f) {
+            Some(global) if global.static_fn => {}
+            Some(_) => {
+                return Err(format!(
+                    "{f} is a method: call it on a {ty_name}, like x.{name}()"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "{ty_name} has no static function {name}: fn {ty_name}.{name}(...) defines one"
+                ));
+            }
+        }
+        let scheme = self.scheme_of(&f).expect("defined");
+        let ty = self.instantiate(&scheme);
+        let args: Vec<&Expr> = args.iter().collect();
+        let ret = self.call(Some(&f), &ty, &args)?;
+        *chosen.borrow_mut() = Callee::Static(f);
+        Ok(ret)
+    }
+
+    /// Whether `name` is a local or a global: a value, not a type.
+    fn is_value_name(&self, name: &str) -> bool {
+        self.scopes.iter().any(|s| s.contains_key(name)) || self.globals.contains_key(name)
     }
 
     /// A call of the function named `name`: a variable, a global or a
