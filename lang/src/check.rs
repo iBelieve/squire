@@ -31,8 +31,8 @@ use crate::ast::{
     TypeDef, TypeExpr, UnOp,
 };
 use crate::builtins;
-use crate::types::{Bounds, Scheme, Ty};
-use std::cell::RefCell;
+use crate::types::{Bounds, Scheme, Ty, Width};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
@@ -190,7 +190,8 @@ fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
 
 /// Names of built-in types, which cannot be defined again.
 const BUILT_IN_TYPES: &[&str] = &[
-    "Nil", "Bool", "Int", "Float", "Str", "Range", "List", "Option", "Result",
+    "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Str", "Bytes", "Range",
+    "List", "Option", "Result",
 ];
 
 /// The built-in enums: `Option<T>` and `Result<T, E>`.
@@ -224,6 +225,17 @@ struct Local {
     kind: Kind,
 }
 
+/// An integer literal (or pattern), whose type is known only once the
+/// whole input is checked: then it must fit that type, and the
+/// interpreter is told which it is.
+struct Literal {
+    ty: Ty,
+    value: i128,
+    /// Where the interpreter learns its type; none for a pattern.
+    slot: Option<Rc<Cell<Width>>>,
+    line: u32,
+}
+
 /// The function being checked.
 struct FnCtx {
     ret: Ty,
@@ -234,6 +246,14 @@ struct FnCtx {
 pub struct Checker {
     /// What each type variable was solved as.
     subst: Vec<Option<Ty>>,
+    /// Which type variables must be integer types: an integer literal's
+    /// type. Left unsolved, they are `Int`.
+    ints: Vec<bool>,
+    /// The integer literals checked so far, to settle once all is checked.
+    literals: Vec<Literal>,
+    /// Integers negated before their type was known, and the line: each
+    /// must turn out signed.
+    negated: Vec<(Ty, u32)>,
     /// Local scopes, innermost last; none at the top level.
     scopes: Vec<HashMap<Rc<str>, Local>>,
     globals: BTreeMap<Rc<str>, Global>,
@@ -348,7 +368,7 @@ impl Checker {
     /// on failure nothing changes.
     pub fn check_program(&mut self, program: &Block) -> Result<Vec<Shown>, TypeError> {
         let saved = self.save();
-        self.subst.clear();
+        self.clear_vars();
         self.scopes.clear();
         self.fns.clear();
         self.top_loops = 0;
@@ -358,7 +378,10 @@ impl Checker {
         self.user = User::Now;
         self.line = program.stmts.first().map_or(1, |s| s.line);
         let result = match self.top(program) {
-            Ok((shown, used_at)) => self.commit(program, &saved, &used_at).map(|()| shown),
+            Ok((shown, used_at)) => self
+                .settle_ints()
+                .and_then(|()| self.commit(program, &saved, &used_at))
+                .map(|()| shown),
             Err(e) => Err(e),
         };
         match result {
@@ -793,10 +816,12 @@ impl Checker {
     /// The type of an expression, without running it (`:type`).
     pub fn type_of(&mut self, expr: &Expr) -> Result<String, TypeError> {
         let saved = self.save();
-        self.subst.clear();
+        self.clear_vars();
         self.scopes.clear();
         self.fns.clear();
-        let result = self.expr(expr).map(|ty| self.zonk(&ty).to_string());
+        let result = self
+            .expr(expr)
+            .and_then(|ty| self.settle_ints().map(|()| self.zonk(&ty).to_string()));
         self.restore(saved);
         result.map_err(|message| TypeError {
             line: self.line,
@@ -806,9 +831,104 @@ impl Checker {
 
     // Unification.
 
+    fn clear_vars(&mut self) {
+        self.subst.clear();
+        self.ints.clear();
+        self.literals.clear();
+        self.negated.clear();
+    }
+
     pub fn fresh(&mut self) -> Ty {
         self.subst.push(None);
+        self.ints.push(false);
         Ty::Var(self.subst.len() as u32 - 1)
+    }
+
+    /// An unknown that must be an integer type.
+    pub fn fresh_int(&mut self) -> Ty {
+        let ty = self.fresh();
+        if let Ty::Var(v) = ty {
+            self.ints[v as usize] = true;
+        }
+        ty
+    }
+
+    /// Whether `ty` is an integer type, or an unknown that must be one.
+    pub fn is_integer(&self, ty: &Ty) -> bool {
+        match self.resolve(ty) {
+            Ty::Int | Ty::Sized(_) => true,
+            Ty::Var(v) => self.ints[v as usize],
+            _ => false,
+        }
+    }
+
+    /// `ty` with its outermost variable solved, where an integer unknown
+    /// must be decided now (for its methods, say): it is `Int`.
+    pub fn concrete(&mut self, ty: &Ty) -> Ty {
+        if let Ty::Var(v) = self.resolve(ty)
+            && self.ints[v as usize]
+        {
+            self.subst[v as usize] = Some(Ty::Int);
+        }
+        self.resolve(ty)
+    }
+
+    /// Whether `ty` is an unknown that must be an integer type.
+    pub fn is_int_var(&self, ty: &Ty) -> bool {
+        matches!(self.resolve(ty), Ty::Var(v) if self.ints[v as usize])
+    }
+
+    /// An integer literal `value`, of a type to be inferred.
+    fn literal(&mut self, value: i128, slot: Option<&Rc<Cell<Width>>>) -> Ty {
+        let ty = self.fresh_int();
+        self.literals.push(Literal {
+            ty: ty.clone(),
+            value,
+            slot: slot.cloned(),
+            line: self.line,
+        });
+        ty
+    }
+
+    /// Once everything is checked: integer unknowns left unsolved are
+    /// `Int`, and each literal must fit its type.
+    fn settle_ints(&mut self) -> Checked<()> {
+        for v in 0..self.subst.len() {
+            if self.ints[v] && self.subst[v].is_none() {
+                self.subst[v] = Some(Ty::Int);
+            }
+        }
+        for literal in &self.literals {
+            let Some(width) = self.resolve(&literal.ty).width() else {
+                continue;
+            };
+            if !width.fits(literal.value) {
+                self.line = literal.line;
+                let hint = match Width::ALL.into_iter().find(|w| w.fits(literal.value)) {
+                    Some(w) if width == Width::S64 => format!(": a {} holds it", w.name()),
+                    _ => String::new(),
+                };
+                return Err(format!(
+                    "{} does not fit in {} ({} to {}){hint}",
+                    literal.value,
+                    width.a_name(),
+                    width.min(),
+                    width.max()
+                ));
+            }
+            if let Some(slot) = &literal.slot {
+                slot.set(width);
+            }
+        }
+        for (ty, line) in &self.negated {
+            if let Some(width) = self.resolve(ty).width()
+                && !width.signed()
+            {
+                self.line = *line;
+                return Err(format!("cannot negate a {}: it has no sign", width.name()));
+            }
+        }
+        Ok(())
     }
 
     /// `ty` with its outermost variable solved, if it is.
@@ -823,9 +943,11 @@ impl Checker {
         ty
     }
 
-    /// `ty` with every solved variable replaced.
+    /// `ty` with every solved variable replaced, and integer unknowns
+    /// shown as the `Int` they will be if nothing says otherwise.
     pub fn zonk(&self, ty: &Ty) -> Ty {
         match self.resolve(ty) {
+            Ty::Var(v) if self.ints[v as usize] => Ty::Int,
             Ty::List(item) => Ty::list(self.zonk(&item)),
             Ty::Fn(params, ret) => Ty::func(params.iter().map(|p| self.zonk(p)).collect(), self.zonk(&ret)),
             Ty::Named(name, args) => Ty::Named(name, args.iter().map(|a| self.zonk(a)).collect()),
@@ -851,6 +973,14 @@ impl Checker {
             (Ty::Var(v), ty) | (ty, Ty::Var(v)) => {
                 if self.occurs(*v, ty) {
                     return false;
+                }
+                if self.ints[*v as usize] {
+                    match ty {
+                        // The other unknown must be an integer too.
+                        Ty::Var(w) => self.ints[*w as usize] = true,
+                        Ty::Int | Ty::Sized(_) => {}
+                        _ => return false,
+                    }
                 }
                 self.subst[*v as usize] = Some(ty.clone());
                 true
@@ -1145,10 +1275,11 @@ impl Checker {
                 let ty = match &**name {
                     "Nil" => Ty::Nil,
                     "Bool" => Ty::Bool,
-                    "Int" => Ty::Int,
                     "Float" => Ty::Float,
                     "Str" => Ty::Str,
+                    "Bytes" => Ty::Bytes,
                     "Range" => Ty::Range,
+                    name if Width::named(name).is_some() => Width::named(name).expect("named").ty(),
                     "List" => {
                         arity(1)?;
                         return Ok(Ty::list(self.type_expr(&args[0])?));
@@ -1156,7 +1287,7 @@ impl Checker {
                     _ => {
                         let Some(info) = self.type_info(name) else {
                             return Err(format!(
-                                "unknown type {name} (the types: Nil, Bool, Int, Float, Str, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+                                "unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
                             ));
                         };
                         arity(info.params)?;
@@ -1375,10 +1506,11 @@ impl Checker {
         let ty = match &*def.target {
             "Nil" => Ty::Nil,
             "Bool" => Ty::Bool,
-            "Int" => Ty::Int,
             "Float" => Ty::Float,
             "Str" => Ty::Str,
+            "Bytes" => Ty::Bytes,
             "Range" => Ty::Range,
+            name if Width::named(name).is_some() => Width::named(name).expect("named").ty(),
             "List" => {
                 arity(1)?;
                 return Ok(Ty::list(args[0].clone()));
@@ -1914,6 +2046,7 @@ impl Checker {
                         let list_ty = self.expr(list)?;
                         let item = match self.resolve(&list_ty) {
                             Ty::List(item) => (*item).clone(),
+                            Ty::Bytes => Ty::Sized(Width::U8),
                             Ty::Str => return Err("strings cannot change: build a new one".into()),
                             Ty::Var(_) => return Err("cannot tell what this is a list of: add a type".into()),
                             ty => return Err(format!("cannot assign into a {}", self.display(&ty))),
@@ -2073,7 +2206,7 @@ impl Checker {
         Ok(match expr {
             Expr::Nil => Ty::Nil,
             Expr::Bool(_) => Ty::Bool,
-            Expr::Int(_) => Ty::Int,
+            Expr::Int(n, slot) => self.literal(*n, Some(slot)),
             Expr::Float(_) => Ty::Float,
             Expr::Str(_) => Ty::Str,
             Expr::List(items) => {
@@ -2086,12 +2219,30 @@ impl Checker {
             Expr::Var(name) => self.var(name)?,
             Expr::Unary(op, operand) => {
                 let ty = self.expr(operand)?;
+                if self.is_int_var(&ty) {
+                    // Its type is not known yet: it must turn out signed.
+                    if *op == UnOp::Neg {
+                        self.negated.push((ty.clone(), self.line));
+                    }
+                    return Ok(ty);
+                }
                 match (op, self.resolve(&ty)) {
                     (UnOp::Neg, ty @ (Ty::Int | Ty::Float)) => ty,
+                    (UnOp::Neg, ty @ Ty::Sized(w)) if w.signed() => ty,
+                    (UnOp::Neg, Ty::Sized(w)) => {
+                        return Err(format!("cannot negate a {}: it has no sign", w.name()));
+                    }
                     (UnOp::Not, Ty::Bool) => Ty::Bool,
+                    // On an integer, ! flips every bit.
+                    (UnOp::Not, ty @ (Ty::Int | Ty::Sized(_))) => ty,
                     (_, Ty::Var(_)) => return Err("cannot tell the type of this operand: add a type".into()),
                     (UnOp::Neg, ty) => return Err(format!("cannot negate a {}", self.display(&ty))),
-                    (UnOp::Not, ty) => return Err(format!("! takes a Bool, not a {}", self.display(&ty))),
+                    (UnOp::Not, ty) => {
+                        return Err(format!(
+                            "! takes a Bool or an integer, not a {}",
+                            self.display(&ty)
+                        ));
+                    }
                 }
             }
             Expr::Binary(op, left, right) => {
@@ -2108,7 +2259,8 @@ impl Checker {
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         self.same(*op, &l, &r)?;
                         match self.resolve(&l) {
-                            Ty::Int | Ty::Float | Ty::Str => Ty::Bool,
+                            _ if self.is_integer(&l) => Ty::Bool,
+                            Ty::Float | Ty::Str => Ty::Bool,
                             Ty::Var(_) => {
                                 return Err("cannot tell the type of the operands: add a type".into());
                             }
@@ -2167,6 +2319,7 @@ impl Checker {
                 self.expect(index, &Ty::Int, "the index")?;
                 match self.resolve(&base_ty) {
                     Ty::List(item) => (*item).clone(),
+                    Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Str => Ty::Str,
                     Ty::Range => Ty::Int,
                     Ty::Var(_) => return Err("cannot tell what is being indexed: add a type".into()),
@@ -2201,6 +2354,7 @@ impl Checker {
                 let iter_ty = self.expr(iter)?;
                 let item = match self.resolve(&iter_ty) {
                     Ty::List(item) => (*item).clone(),
+                    Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Range => Ty::Int,
                     Ty::Str => Ty::Str,
                     Ty::Var(_) => return Err("cannot tell what this loops over: add a type".into()),
@@ -2274,7 +2428,7 @@ impl Checker {
                 let Some(ret) = self.fns.last().map(|f| f.ret.clone()) else {
                     return Err("? returns early, so it works only inside a function".into());
                 };
-                match self.resolve(&ty) {
+                match self.concrete(&ty) {
                     Ty::Named(name, args) if &*name == "Option" => {
                         let returns = Ty::option(self.fresh());
                         if !self.unify(&ret, &returns) {
@@ -2354,7 +2508,7 @@ impl Checker {
     /// The type of `.field` of a `ty`.
     fn field_of(&mut self, ty: &Ty, field: &Rc<str>) -> Checked<Ty> {
         let ty = ty.clone();
-        match self.resolve(&ty) {
+        match self.concrete(&ty) {
             Ty::Named(name, args) => {
                 let info = self.type_info(&name).expect("a known type");
                 match &info.body {
@@ -2394,7 +2548,9 @@ impl Checker {
                 Ok(())
             } else {
                 Err(format!(
-                    "the pattern {text} is a {lit}, but this matches a {}",
+                    "the pattern {text} is a{} {}, but this matches a {}",
+                    if c.is_int_var(&lit) { "n" } else { "" },
+                    c.display(&lit),
                     c.display(ty)
                 ))
             }
@@ -2402,7 +2558,10 @@ impl Checker {
         match pattern {
             Pattern::Any => Ok(()),
             Pattern::Bind(name) => self.define(name, ty.clone(), Kind::Let),
-            Pattern::Int(n) => literal(self, Ty::Int, n.to_string()),
+            Pattern::Int(n) => {
+                let int = self.literal(*n, None);
+                literal(self, int, n.to_string())
+            }
             Pattern::Str(s) => literal(self, Ty::Str, format!("{s:?}")),
             Pattern::Bool(b) => literal(self, Ty::Bool, b.to_string()),
             Pattern::Case(name, inner) => {
@@ -2499,6 +2658,10 @@ impl Checker {
         let (l, r) = (self.zonk(l), self.zonk(r));
         let hint = match (&l, &r) {
             (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => ": float(x) and int(x) convert",
+            (Ty::Float, Ty::Sized(_)) | (Ty::Sized(_), Ty::Float) => ": float(x) converts",
+            (Ty::Int | Ty::Sized(_), Ty::Int | Ty::Sized(_)) => {
+                ": int(x), u8(x), s32(x) and the like convert"
+            }
             (Ty::Str, _) | (_, Ty::Str) if op == BinOp::Add => ": str(x) makes a string",
             _ => "",
         };
@@ -2510,11 +2673,28 @@ impl Checker {
     }
 
     fn arithmetic(&mut self, op: BinOp, l: &Ty, r: &Ty) -> Checked<Ty> {
-        self.same(op, l, r)?;
+        let bits = matches!(
+            op,
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+        );
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            // How far to shift can be any integer.
+            if !self.is_integer(r) && !matches!(self.resolve(r), Ty::Var(_)) {
+                return Err(format!("{op} shifts by an integer, not a {}", self.display(r)));
+            }
+            let int = self.fresh_int();
+            self.unify(r, &int);
+        } else {
+            self.same(op, l, r)?;
+        }
+        if self.is_integer(l) {
+            return Ok(self.resolve(l));
+        }
         match (op, self.resolve(l)) {
-            (_, ty @ (Ty::Int | Ty::Float)) => Ok(ty),
-            (BinOp::Add, ty @ (Ty::Str | Ty::List(_))) => Ok(ty),
             (_, Ty::Var(_)) => Err("cannot tell the type of the operands: add a type".into()),
+            (_, ty) if bits => Err(format!("{op} works on integers, not {}", self.display(&ty))),
+            (_, ty @ Ty::Float) => Ok(ty),
+            (BinOp::Add, ty @ (Ty::Str | Ty::List(_) | Ty::Bytes)) => Ok(ty),
             (_, ty) => Err(format!("cannot use {op} on {}", self.display(&ty))),
         }
     }
@@ -2538,7 +2718,7 @@ impl Checker {
             return self.static_call(ty_name, name, args, chosen);
         }
         let receiver_ty = self.expr(receiver)?;
-        let resolved = self.resolve(&receiver_ty);
+        let resolved = self.concrete(&receiver_ty);
         if let Some(key) = type_key(&resolved) {
             let method: Rc<str> = format!("{key}.{name}").into();
             // A static function is not a method: a built-in of its name
@@ -2698,9 +2878,20 @@ impl Checker {
             return Ok(ty);
         }
         if !defined && let Some(builtin) = builtins::find(name) {
+            // A literal converted is of the type it is converted to:
+            // `u64(0xffff_ffff_ffff_ffff)`.
+            let converts_to = Width::ALL
+                .into_iter()
+                .find(|w| w.name().eq_ignore_ascii_case(name));
             let mut tys = Vec::new();
             for arg in args {
-                tys.push(self.expr(arg)?);
+                tys.push(match (converts_to, arg) {
+                    (Some(width), Expr::Int(..)) => {
+                        self.expect(arg, &width.ty(), "the argument")?;
+                        width.ty()
+                    }
+                    _ => self.expr(arg)?,
+                });
             }
             return (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"));
         }
@@ -2768,6 +2959,8 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Nil => "Nil",
         Ty::Bool => "Bool",
         Ty::Int => "Int",
+        Ty::Sized(width) => width.name(),
+        Ty::Bytes => "Bytes",
         Ty::Float => "Float",
         Ty::Str => "Str",
         Ty::Range => "Range",

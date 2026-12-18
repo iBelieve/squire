@@ -238,6 +238,11 @@ impl Parser<'_> {
                     Tok::MinusAssign => Some(BinOp::Sub),
                     Tok::StarAssign => Some(BinOp::Mul),
                     Tok::SlashAssign => Some(BinOp::Div),
+                    Tok::AmpAssign => Some(BinOp::BitAnd),
+                    Tok::PipeAssign => Some(BinOp::BitOr),
+                    Tok::CaretAssign => Some(BinOp::BitXor),
+                    Tok::ShlAssign => Some(BinOp::Shl),
+                    Tok::ShrAssign => Some(BinOp::Shr),
                     _ => return Ok(StmtKind::Expr(expr)),
                 };
                 self.next();
@@ -370,7 +375,7 @@ impl Parser<'_> {
                         break;
                     }
                 }
-                self.expect(&Tok::Gt)?;
+                self.close_angle()?;
             }
             TypeExpr::Named(name, args)
         };
@@ -493,6 +498,18 @@ impl Parser<'_> {
             if !self.eat(&Tok::Comma) {
                 break;
             }
+        }
+        self.close_angle()
+    }
+
+    /// The `>` that closes `<...>` in a type. In `List<List<U8>>` the lexer
+    /// saw a `>>`: take its first half and leave the second.
+    fn close_angle(&mut self) -> Parsed<()> {
+        if *self.peek() == Tok::Shr {
+            let token = &mut self.tokens[self.at];
+            token.tok = Tok::Gt;
+            token.pos += 1;
+            return Ok(());
         }
         self.expect(&Tok::Gt)
     }
@@ -695,10 +712,40 @@ impl Parser<'_> {
     }
 
     fn range(&mut self) -> Parsed<Expr> {
-        let left = self.sum()?;
+        let left = self.bit_or()?;
         if self.eat(&Tok::DotDot) {
             self.skip_newlines();
-            return Ok(Expr::Range(Box::new(left), Box::new(self.sum()?)));
+            return Ok(Expr::Range(Box::new(left), Box::new(self.bit_or()?)));
+        }
+        Ok(left)
+    }
+
+    // Bit operators bind tighter than comparisons, as in Rust:
+    // `flags & MASK == 0` is `(flags & MASK) == 0`.
+
+    fn bit_or(&mut self) -> Parsed<Expr> {
+        self.binary_level(&[(Tok::Pipe, BinOp::BitOr)], Self::bit_xor)
+    }
+
+    fn bit_xor(&mut self) -> Parsed<Expr> {
+        self.binary_level(&[(Tok::Caret, BinOp::BitXor)], Self::bit_and)
+    }
+
+    fn bit_and(&mut self) -> Parsed<Expr> {
+        self.binary_level(&[(Tok::Amp, BinOp::BitAnd)], Self::shift)
+    }
+
+    fn shift(&mut self) -> Parsed<Expr> {
+        self.binary_level(&[(Tok::Shl, BinOp::Shl), (Tok::Shr, BinOp::Shr)], Self::sum)
+    }
+
+    /// Operands from `next`, joined left to right by the operators `ops`.
+    fn binary_level(&mut self, ops: &[(Tok, BinOp)], next: fn(&mut Self) -> Parsed<Expr>) -> Parsed<Expr> {
+        let mut left = next(self)?;
+        while let Some((_, op)) = ops.iter().find(|(tok, _)| tok == self.peek()) {
+            self.next();
+            self.skip_newlines();
+            left = Expr::Binary(*op, Box::new(left), Box::new(next(self)?));
         }
         Ok(left)
     }
@@ -742,6 +789,10 @@ impl Parser<'_> {
         self.nest()?;
         let operand = self.unary()?;
         self.nesting -= 1;
+        // `-128` is one number, so it can be an S8.
+        if let (UnOp::Neg, Expr::Int(n, _)) = (op, &operand) {
+            return Ok(Expr::int(-n));
+        }
         Ok(Expr::Unary(op, Box::new(operand)))
     }
 
@@ -811,7 +862,7 @@ impl Parser<'_> {
 
     fn primary(&mut self) -> Parsed<Expr> {
         let expr = match self.peek().clone() {
-            Tok::Int(n) => Expr::Int(n),
+            Tok::Int(n) => Expr::int(n.into()),
             Tok::Float(x) => Expr::Float(x),
             Tok::Str(s) => Expr::Str(s),
             Tok::True => Expr::Bool(true),
@@ -935,9 +986,9 @@ impl Parser<'_> {
                 Pattern::Case(name, inner)
             }
             Tok::Ident(name) => Pattern::Bind(name),
-            Tok::Int(n) => Pattern::Int(n),
+            Tok::Int(n) => Pattern::Int(n.into()),
             Tok::Minus => match self.next() {
-                Tok::Int(n) => Pattern::Int(-n),
+                Tok::Int(n) => Pattern::Int(-i128::from(n)),
                 _ => return Err(self.unexpected("a number after -")),
             },
             Tok::Str(s) => Pattern::Str(s),
