@@ -15,6 +15,8 @@
 //!   instance that is running, so instances keep the code they started
 //!   with; everything started after the swap (a new instance, an instance
 //!   restarting after a trap) gets the optimized code.
+//!   What Winch cannot compile (the GC proposal, for one) is compiled with
+//!   Cranelift from the start.
 //! - [`Code::Optimized`]: Cranelift only.
 //! - [`Code::Pulley`]: Pulley bytecode, interpreted, as before native code.
 //!
@@ -252,20 +254,30 @@ impl Compiler {
             }
             key
         };
-        let tier = self.code.first_tier();
+        let mut tier = self.code.first_tier();
         let preempted_before = preemptions();
-        self.shared.background.lock().foreground = true;
-        let result = self
-            .instance
-            .call_compile_component(&mut self.store, wasm, tier.into(), &self.shared.engines.target)
-            .await;
-        {
-            let mut background = self.shared.background.lock();
-            background.foreground = false;
-            background.foreground_done_ns = platform.now_ns();
-        }
-        let code = match self.result(&format!("compile {name}"), result).await? {
+        let code = match self.compile_to(name, wasm, tier).await? {
             Ok(code) => code,
+            // Winch compiles less of WebAssembly than Cranelift: not the GC
+            // proposal, typed function references or exceptions, among
+            // others (Wasmtime's docs/stability-tiers.md). What it cannot
+            // compile gets Cranelift's code from the start. Winch says so
+            // when it validates the component, before compiling anything,
+            // so trying it first costs little.
+            Err(winch) if tier == Tier::Baseline => {
+                tier = Tier::Optimized;
+                match self.compile_to(name, wasm, tier).await? {
+                    Ok(code) => {
+                        log!(
+                            platform,
+                            "wasm: Winch cannot compile {name} ({}), so Cranelift does",
+                            root_cause(&winch),
+                        );
+                        code
+                    }
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
             Err(e) => return Ok(Err(e)),
         };
         log!(
@@ -285,6 +297,22 @@ impl Compiler {
         let compiled = Compiled::new(component, tier);
         self.shared.cache.lock().insert(key, compiled.clone(), code.len());
         Ok(Ok(compiled))
+    }
+
+    /// Have the foreground compiler compile `wasm` (a component called
+    /// `name`) to code of `tier`.
+    async fn compile_to(&mut self, name: &str, wasm: &[u8], tier: Tier) -> Result<Result<Vec<u8>, String>> {
+        self.shared.background.lock().foreground = true;
+        let result = self
+            .instance
+            .call_compile_component(&mut self.store, wasm, tier.into(), &self.shared.engines.target)
+            .await;
+        {
+            let mut background = self.shared.background.lock();
+            background.foreground = false;
+            background.foreground_done_ns = self.shared.platform.now_ns();
+        }
+        self.result(&format!("compile {name}"), result).await
     }
 
     /// An instance of `compiled` (called `name`, compiled from `wasm`) is
@@ -352,6 +380,24 @@ impl Compiler {
                 Ok(Err(format!("the compiler trapped: {}", trap.root_cause())))
             }
         }
+    }
+}
+
+/// The root cause in an error message from the compiler component, which
+/// formats errors with their causes (`{:?}`), the root cause last, as in
+/// "failed to parse WebAssembly module\n\nCaused by:\n    struct indexed
+/// types not supported without the gc feature (at offset 0x15)".
+fn root_cause(message: &str) -> &str {
+    let last = message
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    // With several causes, each line starts with its number ("1: ").
+    match last.split_once(": ") {
+        Some((number, cause)) if number.parse::<u32>().is_ok() => cause,
+        _ => last,
     }
 }
 
@@ -479,5 +525,20 @@ async fn optimize(shared: Arc<Shared>) {
             "wasm: optimized {name} in the background in {} ms: what starts from now on runs Cranelift's code",
             (platform.now_ns() - start) / 1_000_000,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::root_cause;
+
+    #[test]
+    fn root_causes_are_the_last_line() {
+        let one = "failed to parse WebAssembly module\n\nCaused by:\n    no gc (at offset 0x15)\n";
+        assert_eq!(root_cause(one), "no gc (at offset 0x15)");
+        let two = "outer\n\nCaused by:\n    0: middle\n    1: inner: detail";
+        assert_eq!(root_cause(two), "inner: detail");
+        assert_eq!(root_cause("plain: message"), "plain: message");
+        assert_eq!(root_cause(""), "");
     }
 }

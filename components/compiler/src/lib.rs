@@ -149,6 +149,26 @@ mod tests {
         }
     }
 
+    /// A component whose core module uses the GC proposal: a struct.
+    const GC: &str = r#"(component
+        (core module $m
+            (type $pair (struct (field i32) (field i32)))
+            (func (export "f") (result i32)
+                (struct.get $pair 1 (struct.new $pair (i32.const 1) (i32.const 42)))))
+        (core instance $i (instantiate $m))
+        (func (export "f") (result u32) (canon lift (core func $i "f"))))"#;
+
+    #[test]
+    fn gc_code_compiles_with_cranelift_and_pulley_but_not_winch() {
+        for tier in [Tier::Pulley, Tier::Optimized] {
+            let code = compile(&wasm(GC), tier, squire_engine::DEVICE_TARGET).unwrap();
+            assert!(!code.is_empty());
+        }
+        // The runtime then compiles it with Cranelift instead.
+        let err = compile(&wasm(GC), Tier::Baseline, squire_engine::DEVICE_TARGET).unwrap_err();
+        assert!(err.contains("without the gc feature"), "{err}");
+    }
+
     #[test]
     fn invalid_components_are_an_error() {
         let err = compose(b"not wasm".to_vec(), vec![]).unwrap_err();

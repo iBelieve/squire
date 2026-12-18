@@ -22,7 +22,10 @@
 //! `build` puts each `FILE` in the image at `PATH`. A `.wasm` file is a core
 //! module as `cargo build` produces it, with its WIT world embedded by
 //! `wit-bindgen`, and is turned into a component first. That is packaging,
-//! not compilation: it stays WebAssembly. Other files go in as they are. It
+//! not compilation: it stays WebAssembly. A `.wat` file is a component in
+//! the WebAssembly text format, such as a hand-written test
+//! (`system/tests/gc.wat`), and goes in as binary WebAssembly, again
+//! packaging only. Other files go in as they are. It
 //! does nothing if `boot.img` was built from the same arguments (kept in
 //! `boot.img.inputs`) and is newer than all of the files and this tool.
 //! `run` does on the host what the kernel does at boot, with the same code
@@ -136,9 +139,10 @@ fn build(compiler: &Path, out: &Path, inputs: &[(String, PathBuf)]) -> Result<()
         if files.iter().any(|(p, _)| p == path) {
             bail!("{path} is in the image twice");
         }
-        let data = match file.extension().is_some_and(|e| e == "wasm") {
-            true => componentize(file)?,
-            false => fs::read(file).with_context(|| format!("reading {}", file.display()))?,
+        let data = match file.extension().and_then(|e| e.to_str()) {
+            Some("wasm") => componentize(file)?,
+            Some("wat") => wat::parse_file(file).map_err(|e| Error::msg(format!("{e:#}")))?,
+            _ => fs::read(file).with_context(|| format!("reading {}", file.display()))?,
         };
         files.push((path.clone(), data));
     }

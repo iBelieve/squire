@@ -1206,6 +1206,7 @@ dependencies = [
  "tar",
  "target-lexicon",
  "wasmtime",
+ "wat",
  "wit-component 0.264.0",
 ]
 

@@ -19,3 +19,5 @@ target-lexicon = "0.13.5"
 # host is.
 wasmtime = { workspace = true, features = ["cranelift", "winch", "all-arch", "runtime", "component-model-async", "pulley", "std"] }
 wit-component.workspace = true
+# Hand-written test components, in the WebAssembly text format.
+wat = "1.264.0"

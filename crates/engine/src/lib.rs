@@ -30,11 +30,29 @@
 //!
 //! Native code has no guard pages yet (the native code milestone): it checks
 //! the bounds of every memory access.
+//!
+//! Components may use the WebAssembly GC proposal: structs, arrays and
+//! `i31ref`, typed function references, and exceptions, which Wasmtime
+//! builds on its garbage collector. Every engine has the collector
+//! [`COLLECTOR`] (code compiled for one collector only runs with that one),
+//! and each store gets a GC heap of its own when it first needs one, which
+//! the store's memory limits cover like a linear memory. Winch compiles
+//! none of these proposals, so a component that uses them skips the
+//! baseline tier: the compiler gives it Cranelift's code from the start.
 
 #![no_std]
 
 use core::fmt;
-use wasmtime::Config;
+use wasmtime::{Collector, Config};
+
+/// The garbage collector of every engine: Wasmtime's copying collector
+/// (its default). It collects cycles, which the deferred reference-counting
+/// collector cannot (they leak until the store goes), and allocates by
+/// bumping a pointer. The cost: it stops the instance to collect, and only
+/// half of a GC heap holds objects at a time. Part of
+/// [`Tier::fingerprint`], since Wasmtime's `Debug` for [`Config`] leaves the
+/// collector out.
+pub const COLLECTOR: Collector = Collector::Copying;
 
 /// The target of Pulley bytecode.
 pub const PULLEY_TARGET: &str = "pulley64";
@@ -106,15 +124,20 @@ impl Tier {
     /// besides its source: the Wasmtime version, the tier, the target and
     /// the engine configuration. Compile caches key their entries by it
     /// along with the component's own hash, so that a new Wasmtime or a
-    /// changed setting never picks up old code. (Wasmtime also refuses code
-    /// from another version or configuration when loading it.) The kernel's
+    /// changed setting (the collector too) never picks up old code.
+    /// (Wasmtime also refuses code from another version or configuration
+    /// when loading it.) The kernel's
     /// differs from a host tool's: Wasmtime shows compiler settings only
     /// where it has a compiler.
     pub fn fingerprint(self, target: Option<&str>) -> impl fmt::Display {
         struct Fingerprint(Tier, Option<Config>);
         impl fmt::Display for Fingerprint {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "wasmtime {WASMTIME_VERSION} {:?} {:?}", self.0, self.1)
+                write!(
+                    f,
+                    "wasmtime {WASMTIME_VERSION} {:?} {COLLECTOR:?} {:?}",
+                    self.0, self.1
+                )
             }
         }
         Fingerprint(self, self.config(target).ok())
@@ -165,5 +188,16 @@ fn shared() -> Config {
     config.memory_reservation_for_growth(1 << 20);
     config.memory_may_move(true);
     config.memory_init_cow(false);
+
+    // A store's GC heap, the same way: a heap allocation that moves when it
+    // grows, with explicit bounds checks. (Wasmtime would copy the settings
+    // above if none of these were set, but only then.) Like a linear memory,
+    // it grows through the store's resource limiter, so the store's memory
+    // limits bound it.
+    config.collector(COLLECTOR);
+    config.gc_heap_reservation(0);
+    config.gc_heap_guard_size(0);
+    config.gc_heap_reservation_for_growth(1 << 20);
+    config.gc_heap_may_move(true);
     config
 }

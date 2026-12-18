@@ -8,8 +8,10 @@ publish.workspace = true
 
 [dependencies]
 # Concurrency support (the component model's async ABI) changes how code is
-# compiled, so the compilers and the kernel must all have it.
-wasmtime = { workspace = true, features = ["component-model-async"] }
+# compiled, so the compilers and the kernel must all have it. So does garbage
+# collection (the WebAssembly GC proposal) and the collector it uses: code
+# compiled for one collector only runs with that collector.
+wasmtime = { workspace = true, features = ["component-model-async", "gc", "gc-copying"] }
 
 [features]
 # For programs with a compiler (the compiler component, mkimage): baseline
