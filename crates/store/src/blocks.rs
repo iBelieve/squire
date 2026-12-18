@@ -47,6 +47,11 @@ impl Device {
         }
     }
 
+    /// Forget the gathered writes: what is on the disk is unknown anyway.
+    fn discard(&mut self) {
+        self.gathered = None;
+    }
+
     /// Send the gathered writes to the disk.
     fn send(&mut self) -> Result<(), Error> {
         match self.gathered.take() {
@@ -166,9 +171,46 @@ impl Blocks {
         ))
     }
 
+    /// Whether a commit failed partway, so that nothing more can be
+    /// written until [`Blocks::reopen`].
+    pub(crate) fn broken(&self) -> bool {
+        self.journal.broken()
+    }
+
+    /// Stop writing until [`Blocks::reopen`].
+    pub(crate) fn set_broken(&mut self) {
+        self.journal.set_broken();
+    }
+
+    /// Read the file system from the disk again, as [`Blocks::open`] does,
+    /// replaying the journal: after a failed commit, the way to a disk
+    /// that is all before the transaction or all after it. Returns how
+    /// many blocks were replayed. On an error, stays broken.
+    pub(crate) fn reopen(&mut self) -> Result<usize, Error> {
+        self.device.discard();
+        self.dirty.clear();
+        self.failed = None;
+        self.clean.clear();
+        self.order.clear();
+        let geometry = Geometry::read(&mut self.device)?;
+        if geometry.block_size != self.block_size || geometry.blocks != self.blocks {
+            return Err(error("the file system changed under the store"));
+        }
+        let mut journal = Journal::open(&mut self.device, &geometry)?;
+        let replayed = journal.replay(&mut self.device)?;
+        journal.skip_sequence();
+        self.journal = journal;
+        Ok(replayed)
+    }
+
     /// The most blocks one transaction may change.
     pub(crate) fn capacity(&self) -> usize {
         self.journal.capacity()
+    }
+
+    /// How many blocks the file system has.
+    pub(crate) fn blocks(&self) -> u64 {
+        self.blocks
     }
 
     pub(crate) fn block_size(&self) -> usize {
@@ -191,10 +233,12 @@ impl Blocks {
             return Ok(());
         }
         let sb_block = SUPERBLOCK_OFFSET / self.block_size as u64;
-        let sb = self.block(sb_block)?;
-        let result = self
-            .journal
-            .commit(&mut self.device, &self.dirty, (sb_block, &sb));
+        // Whatever happens, the transaction ends here: on an error its
+        // changes are gone.
+        let result = self.block(sb_block).and_then(|sb| {
+            self.journal
+                .commit(&mut self.device, &self.dirty, (sb_block, &sb))
+        });
         let dirty = core::mem::take(&mut self.dirty);
         match result {
             Ok(()) => {

@@ -404,7 +404,7 @@ impl Optimizer {
         let (hits, misses) = self.shared.cache.lock().stats();
         let on_disk = self.shared.on_disk.load(Ordering::Relaxed);
         Stats {
-            compiled: misses - on_disk,
+            compiled: misses.saturating_sub(on_disk),
             in_memory: hits,
             on_disk,
         }

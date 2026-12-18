@@ -147,6 +147,17 @@ pub fn check_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Fail unless `name` can name an app's zone: a name with no control
+/// characters or `:`, since it goes into the zone's labels (`app:NAME`,
+/// one per line).
+pub fn check_app_name(name: &str) -> Result<(), Error> {
+    check_name(name)?;
+    if name.chars().any(|c| c.is_control() || c == ':') {
+        return Err(error("an app's name cannot have control characters or : in it"));
+    }
+    Ok(())
+}
+
 /// Fail unless `key` is a compile cache key: SHA-256 in lowercase hex.
 pub fn check_cache_key(key: &str) -> Result<(), Error> {
     match is_hash(key) {

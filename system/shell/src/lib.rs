@@ -68,7 +68,7 @@ use squire::console::console::print;
 use squire::launch::launcher::{self, Component, Instance};
 use squire::random::entropy;
 use squire::serial::port;
-use squire::storage::files::{Folder, Kind};
+use squire::storage::files::{File, Folder, Kind};
 use squire::storage::zones;
 
 /// The prompt, after the folder's name.
@@ -88,6 +88,12 @@ const GIVES: [&str; 3] = [
     "squire:random/entropy@0.1.0",
 ];
 
+/// The commands that use the shell's folder: when one fails, the store may
+/// have restarted.
+const STORAGE_COMMANDS: [&str; 12] = [
+    "ls", "cd", "cat", "write", "mkdir", "rm", "mv", "versions", "revert", "run", "spawn", "zone",
+];
+
 /// The most bytes `cat` prints.
 const MAX_CAT: usize = 4096;
 
@@ -96,9 +102,10 @@ struct Shell;
 /// What the shell keeps between commands.
 #[derive(Default)]
 struct State {
-    /// The folder it is in, on top of the folders it came through: the
-    /// first is a zone.
-    folders: Vec<Folder>,
+    /// The folder it is in, on top of the folders it came through, with
+    /// their names: the first is a zone. The names are kept so that the
+    /// prompt needs no call to the store, which may have restarted.
+    folders: Vec<(Folder, String)>,
     /// What it spawned, to stop.
     spawned: Vec<Instance>,
     /// The REPL, while the `squire` command runs.
@@ -213,7 +220,7 @@ impl State {
         if self.folders.is_empty() {
             return NO_STORAGE_PROMPT.into();
         }
-        let path: Vec<String> = self.folders.iter().map(Folder::name).collect();
+        let path: Vec<&str> = self.folders.iter().map(|(_, name)| name.as_str()).collect();
         format!("{}{PROMPT}", path.join("/"))
     }
 
@@ -277,19 +284,32 @@ impl State {
             },
             "versions" => self.versions(args),
             "revert" => self.revert(args),
-            "ps" => Ok(ps(&launcher::instances())),
+            "ps" => {
+                self.forget_done();
+                Ok(ps(&launcher::instances()))
+            }
             "run" => self.start(args, false),
             "spawn" => self.start(args, true),
             "stop" => self.stop(args),
             other => return vec![format!("unknown command: {other} (try help)")],
         };
-        result.unwrap_or_else(|e| vec![format!("{verb}: {e}")])
+        match result {
+            Ok(lines) => lines,
+            Err(e) => {
+                let mut lines = vec![format!("{verb}: {e}")];
+                if STORAGE_COMMANDS.contains(&verb) {
+                    lines.extend(self.check_storage());
+                }
+                lines
+            }
+        }
     }
 
     /// The folder the shell is in.
     fn here(&self) -> Result<&Folder, String> {
         self.folders
             .last()
+            .map(|(folder, _)| folder)
             .ok_or_else(|| "there is no storage".to_string())
     }
 
@@ -300,8 +320,36 @@ impl State {
             ("app", Some(name)) => zones::app(name)?,
             _ => return Err("the zones are user, system, and app NAME".into()),
         };
-        self.folders = vec![folder];
+        let name = folder.name()?;
+        self.folders = vec![(folder, name)];
         Ok(())
+    }
+
+    /// After a storage command failed: if the store restarted, its handles
+    /// are gone, so go back to the user's zone (or try to, if there was no
+    /// storage). The line to print about it, if anything changed.
+    fn check_storage(&mut self) -> Option<String> {
+        if let Some((folder, _)) = self.folders.last()
+            && folder.entries().is_ok()
+        {
+            return None;
+        }
+        let had = !self.folders.is_empty();
+        match self.go_to_zone("user", None) {
+            Ok(()) => Some(format!(
+                "{}: back in {}",
+                match had {
+                    true => "the store restarted",
+                    false => "found the storage",
+                },
+                self.folders[0].1
+            )),
+            Err(e) if had => {
+                self.folders.clear();
+                Some(format!("lost the storage: {e}"))
+            }
+            Err(_) => None,
+        }
     }
 
     fn ls(&self, args: &[&str]) -> Result<Vec<String>, String> {
@@ -328,7 +376,8 @@ impl State {
             [".."] => return Err("this is the top of the zone".into()),
             [path] => {
                 let folder = self.here()?.open_folder(path)?;
-                self.folders.push(folder);
+                let name = folder.name()?;
+                self.folders.push((folder, name));
             }
             _ => return Err("cd takes at most one path".into()),
         }
@@ -346,7 +395,7 @@ impl State {
         };
         let file = self.here()?.open_file(path, true)?;
         let version = file.write(text.join(" ").as_bytes())?;
-        Ok(vec![format!("saved {} version {version}", file.name())])
+        Ok(vec![format!("saved {} version {version}", name_of(&file, path))])
     }
 
     fn versions(&self, args: &[&str]) -> Result<Vec<String>, String> {
@@ -369,23 +418,31 @@ impl State {
         let version = file.revert(n)?;
         Ok(vec![format!(
             "{} version {version} is version {n} again",
-            file.name()
+            name_of(&file, path)
         )])
+    }
+
+    /// Drop the handles of spawned instances whose `run` is over, which
+    /// is all that keeps them (and their memory).
+    fn forget_done(&mut self) {
+        self.spawned.retain(|i| !i.done());
     }
 
     /// Compile the component in a file, start it, and run it, waiting for
     /// it unless `spawn`.
     fn start(&mut self, args: &[&str], spawn: bool) -> Result<Vec<String>, String> {
+        self.forget_done();
         let Some((&path, rest)) = args.split_first() else {
             return Err("give it a component's file".into());
         };
         let file = self.here()?.open_file(path, false)?;
         let wasm = file.read()?;
         let start = clock::now();
-        let component = Component::compile(&file.name(), &wasm)?;
+        let file_name = name_of(&file, path);
+        let component = Component::compile(&file_name, &wasm)?;
         let links = links_for(&component.imports())?;
         let taken: Vec<String> = launcher::instances().into_iter().map(|i| i.name).collect();
-        let name = instance_name(&file.name(), &taken);
+        let name = instance_name(&file_name, &taken);
         let instance = Instance::start(&name, &component, &links)?;
         let mut lines = vec![format!(
             "started {name} in {} ms ({})",
@@ -413,8 +470,9 @@ impl State {
 
     fn stop(&mut self, args: &[&str]) -> Result<Vec<String>, String> {
         let name = one(args, "stop takes an instance's name")?;
+        self.forget_done();
         let Some(i) = self.spawned.iter().position(|i| i.name() == name) else {
-            return Err(format!("you spawned no {name}"));
+            return Err(format!("you spawned no {name} that still runs"));
         };
         let instance = self.spawned.remove(i);
         instance.stop();
@@ -422,6 +480,12 @@ impl State {
             "stopping {name}: it stops at the next timer tick it runs in"
         )])
     }
+}
+
+/// `file`'s name, or the last name in `path`, which opened it.
+fn name_of(file: &File, path: &str) -> String {
+    file.name()
+        .unwrap_or_else(|_| path.rsplit('/').next().unwrap_or(path).into())
 }
 
 /// The one argument in `args`, or the error `usage`.

@@ -240,8 +240,8 @@ impl Store {
         Ok(store)
     }
 
-    /// How many blocks the journal replayed on open: what a crash cut
-    /// short and the store finished.
+    /// How many blocks the journal replayed: on open, what a crash cut
+    /// short, and later, what a failed write did.
     pub fn replayed(&self) -> usize {
         self.replayed
     }
@@ -252,7 +252,7 @@ impl Store {
             Zone::System => "System".to_string(),
             Zone::User => "Files".to_string(),
             Zone::App(app) => {
-                layout::check_name(app)?;
+                layout::check_app_name(app)?;
                 app.clone()
             }
         };
@@ -486,7 +486,41 @@ impl Store {
                 s.unlink(layout::CACHE, key)?;
             }
             s.relink(layout::TMP, &tmp, layout::CACHE, key)
-        })
+        })?;
+        self.prune_cache(key)
+    }
+
+    /// The most bytes the compile cache keeps: a quarter of the disk.
+    fn cache_limit(&self) -> u64 {
+        let blocks = self.blocks.0.borrow();
+        blocks.blocks() * blocks.block_size() as u64 / 4
+    }
+
+    /// Remove compile cache entries other than `keep` while the cache is
+    /// over [`Store::cache_limit`]. Entries are named by hash, so which go
+    /// is as good as random; the disk keeps no times to go by. Entries no
+    /// compiler will use again (another boot image's, or an old
+    /// version's) go this way too.
+    fn prune_cache(&mut self, keep: &str) -> Result<(), Error> {
+        let limit = self.cache_limit();
+        let mut entries = Vec::new();
+        let mut total = 0;
+        for name in self.names(layout::CACHE)? {
+            let path = format!("{}/{name}", layout::CACHE);
+            let size = self.fs.symlink_metadata(path.as_str()).map_err(ext4)?.len();
+            total += size;
+            if name != keep {
+                entries.push((name, size));
+            }
+        }
+        for (name, size) in entries {
+            if total <= limit {
+                break;
+            }
+            self.change(|s| s.unlink(layout::CACHE, &name))?;
+            total -= size;
+        }
+        Ok(())
     }
 
     // The rest works on file system paths, inside a transaction or not.
@@ -494,6 +528,7 @@ impl Store {
     /// Run `f` as one transaction: commit what it changed if it succeeds,
     /// forget it if it fails.
     fn change<T>(&mut self, f: impl FnOnce(&mut Store) -> Result<T, Error>) -> Result<T, Error> {
+        self.heal()?;
         let result = f(self);
         let committed = match &result {
             Ok(_) => self.blocks.0.borrow_mut().commit(),
@@ -504,15 +539,46 @@ impl Store {
         };
         if result.is_err() || committed.is_err() {
             // ext4plus keeps the superblock and group descriptors in
-            // memory: read them again as the disk has them.
-            self.fs = load(&self.blocks)?;
+            // memory: read them again as the disk has them, replaying the
+            // journal first if the commit failed partway. If that fails
+            // too, the next call tries again: the old copies must never
+            // be written.
+            let broken = self.blocks.0.borrow().broken();
+            let reloaded = match broken {
+                true => self.heal(),
+                false => load(&self.blocks).map(|fs| self.fs = fs),
+            };
+            if reloaded.is_err() {
+                self.blocks.0.borrow_mut().set_broken();
+            }
         }
         committed?;
         result
     }
 
+    /// If a commit failed partway, open the file system again: replay
+    /// the journal and read ext4plus's copies again.
+    fn heal(&mut self) -> Result<(), Error> {
+        if !self.blocks.0.borrow().broken() {
+            return Ok(());
+        }
+        let replayed = self.blocks.0.borrow_mut().reopen()?;
+        self.replayed += replayed;
+        match load(&self.blocks) {
+            Ok(fs) => {
+                self.fs = fs;
+                Ok(())
+            }
+            Err(e) => {
+                self.blocks.0.borrow_mut().set_broken();
+                Err(e)
+            }
+        }
+    }
+
     /// Run `f`, which changes nothing.
     fn read_only<T>(&mut self, f: impl FnOnce(&mut Store) -> Result<T, Error>) -> Result<T, Error> {
+        self.heal()?;
         let result = f(self);
         let changed = self.blocks.0.borrow().changed();
         self.blocks.0.borrow_mut().abort();

@@ -165,6 +165,16 @@ impl launcher::HostInstance for Guest {
         Ok(launcher.context.spawn(running, args).await)
     }
 
+    async fn done(&mut self, instance: Resource<Instance>) -> Result<bool> {
+        Ok(self
+            .launcher()?
+            .instances
+            .get(&instance)?
+            .0
+            .done
+            .load(Ordering::Relaxed))
+    }
+
     async fn stop(&mut self, instance: Resource<Instance>) -> Result<()> {
         let running = &self.launcher()?.instances.get(&instance)?.0;
         running.stop.store(true, Ordering::Relaxed);

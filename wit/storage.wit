@@ -46,7 +46,7 @@ interface files {
 
   resource folder {
     /// Its name, for people: "Files", "Documents".
-    name: func() -> string;
+    name: func() -> result<string, string>;
 
     /// What is in it, by name.
     entries: func() -> result<list<entry>, string>;
@@ -71,7 +71,7 @@ interface files {
 
   resource file {
     /// Its name, for people: "note.txt".
-    name: func() -> string;
+    name: func() -> result<string, string>;
 
     /// Its newest version's contents.
     read: func() -> result<list<u8>, string>;

@@ -10,7 +10,7 @@
 
 use squire_store::layout::MKE2FS_ARGS;
 use squire_store::{Disk, Entry, Kind, Place, SECTOR_SIZE, Store, Zone};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -29,6 +29,21 @@ enum Op {
 struct MemDisk {
     data: Rc<RefCell<Vec<u8>>>,
     log: Rc<RefCell<Vec<Op>>>,
+    /// How many more writes and flushes succeed, if not all.
+    fail_after: Rc<Cell<Option<usize>>>,
+}
+
+impl MemDisk {
+    fn fail(&self) -> Result<(), String> {
+        match self.fail_after.get() {
+            Some(0) => Err("the disk failed".into()),
+            Some(n) => {
+                self.fail_after.set(Some(n - 1));
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
 }
 
 impl Disk for MemDisk {
@@ -43,6 +58,7 @@ impl Disk for MemDisk {
     }
 
     fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), String> {
+        self.fail()?;
         let at = sector as usize * SECTOR_SIZE;
         self.data.borrow_mut()[at..at + data.len()].copy_from_slice(data);
         // One write per 4 KiB block, as a disk may tear a longer write
@@ -58,6 +74,7 @@ impl Disk for MemDisk {
     }
 
     fn flush(&mut self) -> Result<(), String> {
+        self.fail()?;
         self.log.borrow_mut().push(Op::Flush);
         Ok(())
     }
@@ -147,9 +164,18 @@ impl Judges {
 }
 
 fn open(data: &Rc<RefCell<Vec<u8>>>, log: &Rc<RefCell<Vec<Op>>>) -> Store {
+    open_failing(data, log, &Rc::default())
+}
+
+fn open_failing(
+    data: &Rc<RefCell<Vec<u8>>>,
+    log: &Rc<RefCell<Vec<Op>>>,
+    fail_after: &Rc<Cell<Option<usize>>>,
+) -> Store {
     Store::open(Box::new(MemDisk {
         data: data.clone(),
         log: log.clone(),
+        fail_after: fail_after.clone(),
     }))
     .unwrap()
 }
@@ -315,6 +341,10 @@ fn places_never_lead_out_of_their_zone() {
     }
     assert_eq!(user.join("a/b/c.txt").unwrap().name(), "c.txt");
     assert!(store.zone(Zone::App("../user".into())).is_err());
+    // An app's name goes into its zone's labels, one per line.
+    for bad in ["notes\nsystem", "a:b", "tab\there"] {
+        assert!(store.zone(Zone::App(bad.into())).is_err(), "{bad:?}");
+    }
     // Errors leave the store as it was.
     let missing = user.join("no/such/folder/file").unwrap();
     assert!(store.write(&missing, b"x").is_err());
@@ -443,4 +473,75 @@ fn every_crash_recovers_to_a_whole_change() {
     });
     let checked = checked.into_inner();
     eprintln!("{checked} crash images recovered");
+}
+
+/// A disk that fails partway through a change, at every point it can: once
+/// the disk works again, the store goes on (replaying its journal if the
+/// failure left a commit half done) and the file system stays whole.
+#[test]
+fn a_failed_write_heals_once_the_disk_works() {
+    let Some(judges) = judges("failures") else { return };
+    let base = Rc::new(RefCell::new(judges.mkfs()));
+    let note;
+    {
+        let mut store = open(&base, &Rc::default());
+        note = store.zone(Zone::User).unwrap().join("note.txt").unwrap();
+        store.write(&note, b"before").unwrap();
+    }
+    let after = bytes(100_000, 3);
+    // How many failures left a commit for the store to finish.
+    let mut replays = 0;
+    for n in 0.. {
+        let data = Rc::new(RefCell::new(base.borrow().clone()));
+        let fail_after = Rc::new(Cell::new(None));
+        let mut store = open_failing(&data, &Rc::default(), &fail_after);
+        fail_after.set(Some(n));
+        let first = store.write(&note, &after);
+        if first.is_ok() {
+            assert!(n > 3, "the change needs more than {n} writes");
+            assert!(replays > 0, "no failure left a commit to finish");
+            eprintln!("{n} failures, {replays} replayed");
+            break;
+        }
+        fail_after.set(None);
+        // The store heals itself (replaying the journal) once the disk
+        // works again.
+        store.write(&note, b"more").unwrap();
+        replays += usize::from(store.replayed() > 0);
+        assert_eq!(store.read(&note, None).unwrap(), b"more");
+        judges.check(
+            &data.borrow(),
+            false,
+            &format!("healed after failing after {n} writes"),
+        );
+        drop(store);
+        let mut store = open(&data, &Rc::default());
+        assert_eq!(store.read(&note, None).unwrap(), b"more");
+        store.write(&note, b"again").unwrap();
+        drop(store);
+        judges.check(&data.borrow(), false, &format!("failing after {n} writes"));
+    }
+}
+
+/// The compile cache stays under a quarter of the disk, keeping the entry
+/// just put.
+#[test]
+fn the_compile_cache_stays_small() {
+    let Some(judges) = judges("cache-limit") else {
+        return;
+    };
+    let data = Rc::new(RefCell::new(judges.mkfs()));
+    let mut store = open(&data, &Rc::default());
+    let keys: Vec<String> = (0..6u8).map(|i| format!("{i:x}").repeat(64)).collect();
+    for (i, key) in keys.iter().enumerate() {
+        store.cache_put(key, &bytes(5 << 20, i as u8)).unwrap();
+        assert_eq!(store.cache_get(key).unwrap().unwrap().len(), 5 << 20);
+        let kept = keys
+            .iter()
+            .filter(|k| store.cache_get(k).unwrap().is_some())
+            .count();
+        assert!(kept * 5 <= DISK_MIB / 4, "{kept} entries of 5 MiB kept");
+    }
+    drop(store);
+    judges.check(&data.borrow(), false, "after pruning the cache");
 }

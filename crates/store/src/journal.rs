@@ -199,6 +199,11 @@ pub(crate) struct Journal {
     sequence: u32,
     /// The journal superblock as read, to write back with changes.
     superblock: Vec<u8>,
+    /// Set while a commit is under way, and left set if it fails: the disk
+    /// may then be neither before nor after the transaction (or have the
+    /// `needs_recovery` flag on an empty journal) until a replay, so
+    /// nothing more is written until the journal is opened again.
+    broken: bool,
 }
 
 impl Journal {
@@ -227,7 +232,22 @@ impl Journal {
             first,
             sequence: be32(&superblock, 0x18),
             superblock,
+            broken: false,
         })
+    }
+
+    pub(crate) fn broken(&self) -> bool {
+        self.broken
+    }
+
+    pub(crate) fn set_broken(&mut self) {
+        self.broken = true;
+    }
+
+    /// Never use the next sequence number: a failed commit may have
+    /// written blocks with it.
+    pub(crate) fn skip_sequence(&mut self) {
+        self.sequence = self.sequence.wrapping_add(1);
     }
 
     /// Whether the journal has a transaction to replay.
@@ -311,15 +331,24 @@ impl Journal {
     fn scan(&mut self, device: &mut Device) -> Result<BTreeMap<u64, Vec<u8>>, Error> {
         let mut committed = BTreeMap::new();
         let mut pending: Vec<(u64, Vec<u8>)> = Vec::new();
+        let log = self.map.len() - self.first as usize;
+        // The log is circular: Squire's transactions never wrap, but
+        // another writer's may.
+        let first = self.first as usize;
+        let wrap = |at: usize| if at >= self.map.len() { first } else { at };
         let mut at = self.start() as usize;
+        if at < first || at >= self.map.len() {
+            return Err(error("the journal's superblock is corrupt"));
+        }
+        let mut read = 0;
         let mut buf = vec![0; self.block_size];
         loop {
-            if at >= self.map.len() {
-                // Squire's transactions never wrap; a log that does is
-                // not one Squire wrote.
+            // A log longer than the journal is a corrupt one.
+            if read >= log {
                 break;
             }
             device.read_block(self.map[at], &mut buf)?;
+            read += 1;
             if be32(&buf, 0) != MAGIC || be32(&buf, 8) != self.sequence {
                 break;
             }
@@ -327,8 +356,9 @@ impl Journal {
                 DESCRIPTOR => {
                     let tags = parse_tags(&buf)?;
                     for (block, flags) in tags {
-                        at += 1;
-                        if at >= self.map.len() {
+                        at = wrap(at + 1);
+                        read += 1;
+                        if read > log {
                             return Ok(committed);
                         }
                         let mut data = vec![0; self.block_size];
@@ -338,12 +368,12 @@ impl Journal {
                         }
                         pending.push((block, data));
                     }
-                    at += 1;
+                    at = wrap(at + 1);
                 }
                 COMMIT => {
                     committed.extend(pending.drain(..));
                     self.sequence = self.sequence.wrapping_add(1);
-                    at += 1;
+                    at = wrap(at + 1);
                 }
                 _ => break,
             }
@@ -362,6 +392,11 @@ impl Journal {
         blocks: &BTreeMap<u64, Vec<u8>>,
         superblock: (u64, &[u8]),
     ) -> Result<(), Error> {
+        if self.broken {
+            return Err(error(
+                "an earlier write to the disk failed partway; the journal must be opened again",
+            ));
+        }
         if blocks.is_empty() {
             return Ok(());
         }
@@ -376,6 +411,8 @@ impl Journal {
         let uuid: [u8; 16] = self.superblock[0x30..0x40].try_into().expect("16 bytes");
         let (sb_block, sb_after) = superblock;
         let sb_offset = (SUPERBLOCK_OFFSET as usize) % self.block_size;
+        // Until the end, a failure leaves the disk to be replayed.
+        self.broken = true;
 
         // 1. The blocks, behind descriptors, and the recovery flag.
         let mut at = self.first as usize;
@@ -432,6 +469,7 @@ impl Journal {
         device.write_block(self.map[at], &commit)?;
         self.write_superblock(device, self.first)?;
         device.flush()?;
+        self.sequence = sequence.wrapping_add(1);
 
         // 3. In place. The superblock keeps the recovery flag until the
         // journal is empty.
@@ -447,12 +485,13 @@ impl Journal {
         device.flush()?;
 
         // 4. Empty again.
-        self.sequence = sequence.wrapping_add(1);
         self.write_superblock(device, 0)?;
         let mut sb = sb_after[sb_offset..sb_offset + 1024].to_vec();
         set_recover(&mut sb, false);
         device.write_bytes(SUPERBLOCK_OFFSET, &sb)?;
-        device.flush()
+        device.flush()?;
+        self.broken = false;
+        Ok(())
     }
 
     /// Write the journal's superblock with the log starting at `start` (0:

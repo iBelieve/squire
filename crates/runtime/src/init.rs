@@ -146,6 +146,15 @@ impl kernel::Host for Init {
 
     async fn keep_compiled(&mut self, cache: Resource<Running>) -> Result<Result<(), String>> {
         let running = self.instances.get(&cache)?;
+        // A spawned instance's `run` holds its store for as long as it
+        // runs, so every save (and the compiles waiting behind it) would
+        // wait forever.
+        if running.spawned.load(core::sync::atomic::Ordering::Relaxed) {
+            return Ok(Err(format!(
+                "{} was spawned, so it cannot serve the compile cache",
+                running.name
+            )));
+        }
         let (callee, name) = (running.callee.clone(), running.name.clone());
         Ok(self.context.optimizer.keep_on(callee, &name))
     }

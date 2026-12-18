@@ -55,8 +55,18 @@ struct Registered {
     component: String,
     callee: Weak<Callee<Guest>>,
     spawned: Arc<AtomicBool>,
+    /// Set when its spawned `run` is over.
+    done: Arc<AtomicBool>,
     /// Who started it: 0 for init, a launcher's number otherwise.
     owner: usize,
+}
+
+impl Registered {
+    /// Whether it still counts: someone holds it, and it is not a spawned
+    /// instance whose `run` is over.
+    fn alive(&self) -> bool {
+        self.callee.strong_count() > 0 && !self.done.load(Ordering::Relaxed)
+    }
 }
 
 /// An instance alive, as [`Context::instances`] lists it.
@@ -95,6 +105,9 @@ pub struct Running {
     /// Whether its `run` is in a task of its own, which holds its store
     /// for as long as it runs.
     pub(crate) spawned: Arc<AtomicBool>,
+    /// Set when its spawned `run` is over: then it is not listed, and its
+    /// name is free.
+    pub(crate) done: Arc<AtomicBool>,
     /// Set to make it trap at the next timer tick while it runs.
     pub(crate) stop: Arc<AtomicBool>,
 }
@@ -128,7 +141,7 @@ impl Context {
     /// Every instance alive.
     pub(crate) fn instances(&self) -> Vec<Listed> {
         let mut registry = self.registry.lock();
-        registry.retain(|r| r.callee.strong_count() > 0);
+        registry.retain(Registered::alive);
         registry
             .iter()
             .map(|r| Listed {
@@ -171,10 +184,11 @@ impl Context {
         self.optimizer
             .started(&loaded.name, &loaded.wasm, &loaded.compiled);
         let spawned = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
         {
             let mut registry = self.registry.lock();
             // Started meanwhile by someone else?
-            registry.retain(|r| r.callee.strong_count() > 0);
+            registry.retain(Registered::alive);
             if registry.iter().any(|r| r.name == name) {
                 return Err(format!("the name {name} is taken"));
             }
@@ -183,6 +197,7 @@ impl Context {
                 component: loaded.name.clone(),
                 callee: Arc::downgrade(&callee),
                 spawned: spawned.clone(),
+                done: done.clone(),
                 owner,
             });
         }
@@ -190,6 +205,7 @@ impl Context {
             callee,
             name,
             spawned,
+            done,
             stop,
         })
     }
@@ -204,7 +220,7 @@ impl Context {
             ));
         }
         let mut registry = self.registry.lock();
-        registry.retain(|r| r.callee.strong_count() > 0);
+        registry.retain(Registered::alive);
         if registry.len() >= MAX_INSTANCES {
             return Err(format!("too many instances (at most {MAX_INSTANCES})"));
         }
@@ -233,6 +249,7 @@ impl Context {
         running.spawned.store(true, Ordering::Relaxed);
         let callee = running.callee.clone();
         let stop = running.stop.clone();
+        let done = running.done.clone();
         let platform = self.platform;
         self.scheduler.spawn(async move {
             let name: String = app.live.name().into();
@@ -242,7 +259,9 @@ impl Context {
                 Err(_) if stop.load(Ordering::Relaxed) => {}
                 Err(e) => platform.report(&format!("wasm: {name} failed: "), &e),
             }
-            // Alive (and counted) until its `run` is done.
+            // Alive (and counted) until its `run` is done: then only the
+            // handle its starter holds keeps it, until dropped.
+            done.store(true, Ordering::Relaxed);
             drop(callee);
         });
         Ok(())

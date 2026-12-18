@@ -99,8 +99,8 @@ struct Folder(Place);
 struct File(Place);
 
 impl GuestFolder for Folder {
-    fn name(&self) -> String {
-        self.0.name().into()
+    fn name(&self) -> Result<String, String> {
+        Ok(self.0.name().into())
     }
 
     fn entries(&self) -> Result<Vec<Entry>, String> {
@@ -156,8 +156,8 @@ impl GuestFolder for Folder {
 }
 
 impl GuestFile for File {
-    fn name(&self) -> String {
-        self.0.name().into()
+    fn name(&self) -> Result<String, String> {
+        Ok(self.0.name().into())
     }
 
     fn read(&self) -> Result<Vec<u8>, String> {

@@ -38,6 +38,11 @@ interface launcher {
     /// waiting.
     spawn: func(args: list<string>) -> result<_, string>;
 
+    /// Whether its spawned `run` is over: it finished, failed or was
+    /// stopped. Then it is no longer listed, and its handle is all that
+    /// holds it: drop it.
+    done: func() -> bool;
+
     /// Stop it: a running `run` traps the next time the timer ticks while
     /// it runs. Dropping the handle of an instance that is not spawned
     /// stops it too.
