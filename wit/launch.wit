@@ -1,0 +1,60 @@
+package squire:launch@0.1.0;
+
+/// Starting components while the system runs (the storage milestone): what
+/// lets the shell load a component from storage and run it. A capability
+/// the kernel provides, like the clock; init's graph gives it only to the
+/// shell.
+///
+/// What its holder can start is limited by what its holder has: each
+/// import of a new instance is linked to whatever provides the same
+/// interface to the holder, and only for the interfaces the holder names.
+/// So a launcher can pass on its own capabilities, never more (devices
+/// never: a device has one driver).
+interface launcher {
+  /// A compiled component.
+  resource component {
+    /// Compile the WebAssembly component `wasm` on the device, called
+    /// `name` in the log.
+    compile: static func(name: string, wasm: list<u8>) -> result<component, string>;
+
+    /// The interfaces it imports, by full name.
+    imports: func() -> list<string>;
+  }
+
+  /// A running instance its holder started.
+  resource instance {
+    /// Start an instance of `component` called `name`, with each of
+    /// `links` (full interface names) linked to what provides it to the
+    /// caller. Every import needs a link. If it traps, it stays stopped.
+    start: static func(name: string, component: borrow<component>, links: list<string>) -> result<instance, string>;
+
+    /// Its name.
+    name: func() -> string;
+
+    /// Call its `run` export with `args`, and wait for it.
+    run: func(args: list<string>) -> result<_, string>;
+
+    /// Call its `run` export with `args` in a task of its own, without
+    /// waiting.
+    spawn: func(args: list<string>) -> result<_, string>;
+
+    /// Stop it: a running `run` traps the next time the timer ticks while
+    /// it runs. Dropping the handle of an instance that is not spawned
+    /// stops it too.
+    stop: func();
+  }
+
+  /// An instance that is alive, anywhere in the system.
+  record instance-info {
+    name: string,
+    /// Its component's name.
+    component: string,
+    /// Whether its `run` runs in a task of its own.
+    spawned: bool,
+    /// Whether this launcher started it.
+    mine: bool,
+  }
+
+  /// Every instance that is alive.
+  instances: func() -> list<instance-info>;
+}

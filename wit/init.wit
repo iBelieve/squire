@@ -93,6 +93,15 @@ interface kernel {
     /// then, if it is spawned already, or if it is not an app.
     spawn: func(args: list<string>) -> result<_, string>;
   }
+
+  /// Keep compiled components in `cache`'s `squire:storage/compile-cache`
+  /// export from now on (the storage milestone): the kernel looks there
+  /// for what its compile cache in memory does not have, and puts there
+  /// what it compiles, so that a reboot skips compiling. Entries are
+  /// signed with a key in the boot image, which no component sees: one the
+  /// kernel cannot check is ignored, and compiled again. An error if it
+  /// does not export that, or the boot image has no key.
+  keep-compiled: func(cache: borrow<instance>) -> result<_, string>;
 }
 
 /// Init: the root component. The kernel starts it at boot with the words
@@ -111,4 +120,5 @@ world capabilities {
   import squire:clock/timer@0.1.0;
   import squire:hw/device@0.1.0;
   import squire:virtio/device@0.1.0;
+  import squire:launch/launcher@0.1.0;
 }

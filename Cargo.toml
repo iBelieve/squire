@@ -7,6 +7,7 @@ members = [
     "crates/runtime",
     "crates/sched",
     "crates/virtio",
+    "crates/store",
     "components/compiler",
     "apps/hello",
     "apps/ping",
@@ -15,6 +16,7 @@ members = [
     "components/pong",
     "drivers/pl011",
     "drivers/virtio-rng",
+    "drivers/virtio-blk",
     "system/init",
     "system/shell",
     "system/tests/rogue-driver",
@@ -40,6 +42,7 @@ squire-link = { path = "crates/link" }
 squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
 squire-virtio = { path = "crates/virtio" }
+squire-store = { path = "crates/store" }
 
 # Wasmtime from Squire's fork: a release plus Squire's patches, such as
 # `Config::winch_callable`, so that the kernel can load code that Winch
@@ -68,3 +71,12 @@ debug = true
 inherits = "release"
 debug = false
 strip = true
+
+# The store's tests replay hundreds of crashes, hashing every file each
+# time: quick enough only optimized.
+[profile.dev.package.squire-store]
+opt-level = 2
+[profile.dev.package.ext4plus]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
