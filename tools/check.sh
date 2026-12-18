@@ -30,14 +30,14 @@ step "rustdoc (kernel)"
 (cd kernel && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items)
 
 step "clippy (WebAssembly: compiler component and apps)"
-cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p shell -p rogue-driver -- -D warnings
+cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p shell -p lang -p rogue-driver -- -D warnings
 
 step "clippy (host tools, $host)"
-cargo clippy --all-targets -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p shell -p rogue-driver -- -D warnings
+cargo clippy --all-targets -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p shell -p lang -p rogue-driver -- -D warnings
 
 step "unit tests ($host)"
 (cd kernel && cargo test --lib --target "$host")
-cargo test -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p shell -p rogue-driver
+cargo test -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p shell -p lang -p rogue-driver
 
 if cargo +nightly miri --version >/dev/null 2>&1; then
     step "kernel, scheduler and virtio unit tests under Miri"

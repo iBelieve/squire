@@ -16,10 +16,14 @@
 //! which the graph links to the virtio-rng driver component, for its
 //! `random` command (the virtio foundation milestone).
 //!
+//! Its `squire` command starts the Squire language's REPL, a component the
+//! graph links to the shell (`squire:lang/repl`, see `repl.rs`).
+//!
 //! It only knows a few commands for now; starting and stopping components
 //! is milestone 8.
 
 mod editor;
+mod repl;
 
 wit_bindgen::generate!({
     path: [
@@ -28,17 +32,19 @@ wit_bindgen::generate!({
         "../../wit/virtio.wit",
         "../../wit/serial.wit",
         "../../wit/random.wit",
+        "../../wit/lang.wit",
         "../../wit/shell.wit",
     ],
     world: "squire:shell/shell",
     generate_all,
-    // `run` is async in WIT; the shell waits only through the port and
-    // the entropy driver, whose functions are not async, so `run` is a
-    // plain function.
+    // `run` is async in WIT; the shell waits only through the port, the
+    // entropy driver and the language component, whose functions are not
+    // async, so `run` is a plain function.
     sync: ["export:run"],
 });
 
 use editor::{Edit, Editor};
+use repl::{Entered, Repl};
 use squire::console::console::print;
 use squire::random::entropy;
 use squire::serial::port;
@@ -56,6 +62,8 @@ impl Guest for Shell {
         write("Squire shell. Type help for the commands.\r\n");
         write(PROMPT);
         let mut editor = Editor::default();
+        // The REPL, while the `squire` command runs.
+        let mut repl: Option<Repl> = None;
         let mut failures = 0;
         loop {
             let bytes = match port::read() {
@@ -71,7 +79,7 @@ impl Guest for Shell {
                     print(&format!("lost the serial port, trying again: {e}"));
                     editor = Editor::default();
                     // The console's line put the cursor on a line of its own.
-                    write(PROMPT);
+                    write(prompt(&repl));
                     continue;
                 }
             };
@@ -79,14 +87,36 @@ impl Guest for Shell {
                 match editor.feed(byte) {
                     Edit::Nothing => {}
                     Edit::Echo(text) => write(&text),
-                    Edit::Cancel => write(&format!("^C\r\n{PROMPT}")),
+                    Edit::Cancel => {
+                        if let Some(repl) = &mut repl {
+                            repl.cancel();
+                        }
+                        write(&format!("^C\r\n{}", prompt(&repl)));
+                    }
                     Edit::Enter(line) => {
                         write("\r\n");
-                        for out in command(&line, &mut entropy::read) {
+                        let lines = match &mut repl {
+                            Some(session) => match session.enter(&line) {
+                                Entered::Show(lines) => lines,
+                                Entered::Quit(lines) => {
+                                    repl = None;
+                                    lines
+                                }
+                            },
+                            None if line.split_whitespace().eq(["squire"]) => match Repl::open() {
+                                Ok(session) => {
+                                    repl = Some(session);
+                                    vec![repl::GREETING.into()]
+                                }
+                                Err(e) => vec![format!("cannot start the Squire language: {e}")],
+                            },
+                            None => command(&line, &mut entropy::read),
+                        };
+                        for out in lines {
                             write(&out);
                             write("\r\n");
                         }
-                        write(PROMPT);
+                        write(prompt(&repl));
                     }
                 }
             }
@@ -95,6 +125,14 @@ impl Guest for Shell {
 }
 
 export!(Shell);
+
+/// The prompt: the shell's, or the REPL's while it runs.
+fn prompt(repl: &Option<Repl>) -> &'static str {
+    match repl {
+        Some(repl) => repl.prompt(),
+        None => PROMPT,
+    }
+}
 
 /// Send `text` to the terminal. If the port fails, say so on the console:
 /// the next read finds out whether it is back.
@@ -118,6 +156,7 @@ fn command(line: &str, entropy: &mut dyn FnMut(u32) -> Result<Vec<u8>, String>) 
             "  help         this list",
             "  echo TEXT    print TEXT",
             "  random [N]   N random bytes from the entropy device (16; at most 256)",
+            "  squire       the Squire language's REPL (:quit to come back)",
             "Ctrl-\\ makes the serial driver trap, to see it restarted.",
         ]
         .map(String::from)

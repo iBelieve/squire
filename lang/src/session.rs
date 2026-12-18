@@ -1,0 +1,176 @@
+//! A REPL session: definitions that last from one input to the next.
+
+use crate::ast::{Block, StmtKind};
+use crate::builtins::BUILTINS;
+use crate::check::{Checker, Kind, Shown};
+use crate::interp::Interp;
+use crate::parser::parse;
+use crate::value::Value;
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+/// The standard library, in Squire.
+pub const PRELUDE: &str = include_str!("prelude.sq");
+
+/// What an input gave.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    /// It stops too soon: more lines could finish it.
+    Incomplete,
+    /// It ran, or failed to: the lines to show.
+    Done(Vec<String>),
+}
+
+pub struct Session {
+    checker: Checker,
+    interp: Interp,
+    /// The globals the prelude defined.
+    prelude: BTreeSet<Rc<str>>,
+}
+
+impl Default for Session {
+    fn default() -> Session {
+        let mut session = Session {
+            checker: Checker::default(),
+            interp: Interp::default(),
+            prelude: BTreeSet::new(),
+        };
+        let block = parse(PRELUDE).expect("the prelude parses");
+        let out = session.run(&block, true);
+        assert!(
+            out.iter().all(|line| !line.contains("error")),
+            "the prelude failed: {out:?}"
+        );
+        session.prelude = session.checker.globals().keys().cloned().collect();
+        session
+    }
+}
+
+const HELP: &[&str] = &[
+    "Squire: statically typed, with types inferred where they can be.",
+    "  let x = 1                       a variable (let x: Float = 1.0 gives its type)",
+    "  x = 2; x += 1                   assignment",
+    "  fn add(a: Int, b: Int) -> Int { a + b }    a function; its last line is its result",
+    "  fn first<T>(xs: List<T>) -> T { xs[0] }    a generic function",
+    "  fn(x) { x * 2 }                 a function value; x.f(a) calls f(x, a)",
+    "  if c { ... } else { ... }   while c { ... }   for x in xs { ... }   0..10",
+    "  types: Nil Bool Int Float Str Range List<T> fn(T) -> U",
+    "Redefine a function and every caller uses the new one; a global may change",
+    "its type only while nothing else uses it.",
+    "Built in:",
+];
+
+const COMMANDS: &[&str] = &[
+    "Commands:",
+    "  :help        this help",
+    "  :defs        what you have defined, and their types",
+    "  :show NAME   the source of a function",
+    "  :type EXPR   the type of an expression, without running it",
+    "  :reset       forget your definitions",
+];
+
+impl Session {
+    /// Evaluate `source`: Squire code, or a command (`:help`). If the code
+    /// stops too soon, the answer is [`Outcome::Incomplete`], unless its last
+    /// line is empty: then it runs anyway, for its error.
+    pub fn eval(&mut self, source: &str) -> Outcome {
+        let trimmed = source.trim();
+        if let Some(command) = trimmed.strip_prefix(':') {
+            return Outcome::Done(self.command(command));
+        }
+        let multiline = trimmed.contains('\n');
+        match parse(source) {
+            Err(e) if e.incomplete && !source.ends_with('\n') => Outcome::Incomplete,
+            Err(e) if multiline => Outcome::Done(vec![format!("syntax error: {e}")]),
+            Err(e) => Outcome::Done(vec![format!("syntax error: {}", e.message)]),
+            Ok(block) => Outcome::Done(self.run(&block, multiline)),
+        }
+    }
+
+    /// Check and run a program, for the lines to show.
+    fn run(&mut self, program: &Block, multiline: bool) -> Vec<String> {
+        let shown = match self.checker.check_program(program) {
+            Ok(shown) => shown,
+            Err(e) if multiline => return vec![format!("type error: {e}")],
+            Err(e) => return vec![format!("type error: {}", e.message)],
+        };
+        self.interp.start();
+        self.interp.hoist_globals(program);
+        let mut out = Vec::new();
+        for (stmt, shown) in program.stmts.iter().zip(shown) {
+            let result = self.interp.run_top(stmt);
+            out.append(&mut self.interp.output);
+            match (result, shown) {
+                (Err(e), _) => {
+                    out.push(e.report(multiline));
+                    break;
+                }
+                (Ok(value), Shown::Value(ty)) => out.push(format!("{} : {ty}", value.repr())),
+                (Ok(_), Shown::Defined(name, ty)) => out.push(format!("{name} : {ty}")),
+                (Ok(_), Shown::Nothing) => {}
+            }
+        }
+        out
+    }
+
+    fn command(&mut self, command: &str) -> Vec<String> {
+        let (name, arg) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+        let arg = arg.trim();
+        match name {
+            "help" => HELP
+                .iter()
+                .map(|line| line.to_string())
+                .chain(BUILTINS.iter().map(|b| format!("  {}", b.doc)))
+                .chain(COMMANDS.iter().map(|line| line.to_string()))
+                .collect(),
+            "defs" => {
+                let mut lines: Vec<String> = self
+                    .checker
+                    .globals()
+                    .iter()
+                    .filter(|(name, _)| !self.prelude.contains(*name))
+                    .map(|(name, global)| format!("{name} : {}", global.scheme))
+                    .collect();
+                if lines.is_empty() {
+                    lines.push("nothing defined yet".into());
+                }
+                let prelude: Vec<&str> = self.prelude.iter().map(|n| &**n).collect();
+                lines.push(format!("and the prelude's: {}", prelude.join(", ")));
+                lines
+            }
+            "show" if !arg.is_empty() => {
+                if let Some(b) = BUILTINS.iter().find(|b| b.name == arg) {
+                    return vec![format!("{} (built in)", b.doc)];
+                }
+                match (self.checker.globals().get(arg), self.interp.globals.get(arg)) {
+                    (Some(global), Some(Value::Fn(f))) if global.kind == Kind::Fn => {
+                        f.def.source.lines().map(String::from).collect()
+                    }
+                    (Some(global), Some(value)) => {
+                        vec![format!("let {arg}: {} = {}", global.scheme, value.repr())]
+                    }
+                    (Some(global), None) => vec![format!("{arg} : {} has no value", global.scheme)],
+                    (None, _) => vec![format!("{arg} is not defined")],
+                }
+            }
+            "type" if !arg.is_empty() => match parse(arg) {
+                Ok(block) => match &block.stmts[..] {
+                    [stmt] => match &stmt.kind {
+                        StmtKind::Expr(expr) => match self.checker.type_of(expr) {
+                            Ok(ty) => vec![ty],
+                            Err(e) => vec![format!("type error: {}", e.message)],
+                        },
+                        _ => vec![":type takes an expression".into()],
+                    },
+                    _ => vec![":type takes one expression".into()],
+                },
+                Err(e) => vec![format!("syntax error: {}", e.message)],
+            },
+            "reset" => {
+                *self = Session::default();
+                vec!["forgot your definitions".into()]
+            }
+            _ => vec![format!("unknown command :{command} (try :help)")],
+        }
+    }
+}

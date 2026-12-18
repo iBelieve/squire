@@ -24,7 +24,8 @@
 # both must keep making progress, which only the timer preempting them
 # allows (milestone 6). Meanwhile the test types into the serial console:
 # commands for the shell, one of which reads entropy through the virtio-rng
-# driver, then Ctrl-\, which makes the serial driver trap. It traps in
+# driver, a session with the Squire language's REPL component (a function
+# over several lines, a type error, endless recursion stopped), then Ctrl-\, which makes the serial driver trap. It traps in
 # Winch's code (it started before its optimized code was ready), which
 # raises traps by faulting, so the kernel hands the fault to Wasmtime. The
 # kernel restarts the driver (with Cranelift's code if that is ready by
@@ -36,7 +37,7 @@
 #   tools/qemu-test.sh [--debug]
 #
 # Environment:
-#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 15)
+#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 60)
 #   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file)
 set -euo pipefail
@@ -46,8 +47,11 @@ profile=release
 if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
-seconds="${SQUIRE_TEST_SECONDS:-15}"
-# Compiling eleven components on the device takes about 15 seconds with
+# The typing takes about 20 seconds after init (the shell shares the CPU
+# with the spinners and the background compiler), and CI runners can be
+# 2.5 times slower.
+seconds="${SQUIRE_TEST_SECONDS:-60}"
+# Compiling twelve components on the device takes about 15 seconds with
 # Winch (30 to Pulley, several minutes with the compiler on Pulley too), and
 # CI runners can be 2.5 times slower than that.
 timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
@@ -148,6 +152,26 @@ typist() {
     wait_for_match "^[0-9a-f]{16}\$" || return 0
     printf 'oops\x15unknown\r'
     wait_for_line "unknown command: unknown (try help)" || return 0
+    # The Squire language's REPL: a function typed over three lines, then
+    # called through the prelude's map; a type error caught before
+    # anything runs; endless recursion stopped before the stack runs out.
+    printf 'squire\r'
+    wait_for_line "Squire language. :help for help, :quit to go back to the shell." || return 0
+    printf 'fn fib(n: Int) -> Int {\r'
+    printf '  if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\r'
+    printf '}\r'
+    wait_for_line "fib : fn(Int) -> Int" || return 0
+    printf '[1, 2, 3].map(fn(x) { fib(x + 10) })\r'
+    wait_for_line "[89, 144, 233] : List<Int>" || return 0
+    printf 'fib("x")\r'
+    wait_for_line "type error: argument 1 of fib should be Int, not Str" || return 0
+    printf 'fn deep(n: Int) -> Int { 1 + deep(n + 1) }\r'
+    wait_for_line "deep : fn(Int) -> Int" || return 0
+    printf 'deep(0)\r'
+    wait_for_match "^error: nested too deeply: is there endless recursion\\? \\(in deep line 1" || return 0
+    printf ':quit\r'
+    printf 'echo back in the shell\r'
+    wait_for_line "back in the shell" || return 0
     printf '\x1c'
     wait_for_line "[serial] PL011 driver ready" 2 || return 0
     printf 'echo still here\r'
@@ -204,8 +228,10 @@ expected=(
     "[init] following system/boot.graph"
     "wasm: compiled pl011 ("
     "[init] started serial (restarts if it traps): console <- kernel, device <- kernel uart"
+    "wasm: compiled lang ("
+    "[init] started lang (restarts if it traps), with no links"
     "wasm: compiled shell ("
-    "[init] started shell: console <- kernel, port <- serial"
+    "[init] started shell: console <- kernel, port <- serial, entropy <- rng, repl <- lang"
     "[init] spawned shell"
     "[init] following system/demos.graph"
     "wasm: compiled hello ("
@@ -278,7 +304,7 @@ expected=(
     "[init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already"
     "[init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0"
     "wasm: init failed: 7 steps failed"
-    "wasm: compiled 11 components, found 1 in the compile cache"
+    "wasm: compiled 12 components, found 1 in the compile cache"
     # help
     "commands:"
     "  echo TEXT    print TEXT"
@@ -288,6 +314,14 @@ expected=(
     "[rng] virtio-rng driver ready (a queue of 4)"
     # a line erased with Ctrl-U, then an unknown command
     "unknown command: unknown (try help)"
+    # the Squire language's REPL
+    "Squire language. :help for help, :quit to go back to the shell."
+    "fib : fn(Int) -> Int"
+    "[89, 144, 233] : List<Int>"
+    "type error: argument 1 of fib should be Int, not Str"
+    "deep : fn(Int) -> Int"
+    "error: nested too deeply: is there endless recursion? (in deep line 1"
+    "back in the shell"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
     "[serial] Ctrl-\\ typed: trapping on purpose"
     "wasm: serial trapped: "
@@ -326,7 +360,7 @@ grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 co
 # Cranelift in the background (the shell too, if there was time).
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 11 && baseline == 11)) || fail "expected 11 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 12 && baseline == 12)) || fail "expected 12 components compiled to baseline code, got $baseline of $compiled"
 grep -qE "^wasm: optimized pl011 in the background in [0-9]+ ms" <<<"$serial" ||
     fail "expected the driver to be optimized in the background"
 [[ $(grep -cF "wasm: compiled ping+pong (" <<<"$serial") -eq 1 ]] ||
@@ -347,7 +381,7 @@ has_line "[serial] PL011 driver ready" 2 || fail "expected the driver to start t
 has_line "Squire shell. Type help for the commands." || fail "expected the shell's greeting"
 # The shell's lines came out whole: the kernel's lines do not cut into
 # them.
-for shell_line in "hello, squire" "still here" "unknown command: unknown (try help)"; do
+for shell_line in "hello, squire" "still here" "unknown command: unknown (try help)" "[89, 144, 233] : List<Int>"; do
     has_line "$shell_line" || fail "expected the shell's line \"$shell_line\" whole"
 done
 # The driver trapped once and was restarted once.
@@ -385,4 +419,4 @@ wasm: serial trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
 
-echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"
+echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and ran Squire code in the language component, which type-checked it and stopped endless recursion; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off"
