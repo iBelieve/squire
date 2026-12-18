@@ -115,9 +115,13 @@ pub enum Lowered {
     /// if it holds a value, its subtype and the value's type.
     Enum {
         base: u32,
-        cases: Vec<(Rc<str>, Option<(u32, Ty)>)>,
+        cases: Vec<Case>,
     },
 }
+
+/// An enum's case: its name, and if it holds a value, its subtype and the
+/// value's type.
+pub type Case = (Rc<str>, Option<(u32, Ty)>);
 
 /// What a generated function is: a copy of a top-level function for some
 /// type arguments.
@@ -196,7 +200,7 @@ impl<'a> Compiler<'a> {
         let mut all: Vec<&FnDef> = fns.values().map(|d| &**d).collect();
         all.sort_by_key(|d| *d as *const FnDef);
         all.dedup_by_key(|d| *d as *const FnDef);
-        let boxed = resolve::boxed(all.into_iter(), blocks);
+        let boxed = resolve::boxed(all, blocks);
         Compiler {
             checker,
             rec,
