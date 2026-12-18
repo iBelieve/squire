@@ -6,6 +6,7 @@ members = [
     "crates/link",
     "crates/runtime",
     "crates/sched",
+    "crates/virtio",
     "components/compiler",
     "apps/hello",
     "apps/ping",
@@ -13,8 +14,10 @@ members = [
     "apps/beat",
     "components/pong",
     "drivers/pl011",
+    "drivers/virtio-rng",
     "system/init",
     "system/shell",
+    "system/tests/rogue-driver",
     "tools/mkimage",
 ]
 # The kernel and the WebAssembly crates only build for their own targets, so
@@ -36,6 +39,7 @@ squire-engine = { path = "crates/engine" }
 squire-link = { path = "crates/link" }
 squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
+squire-virtio = { path = "crates/virtio" }
 
 # Wasmtime from Squire's fork: a release plus Squire's patches, such as
 # `Config::winch_callable`, so that the kernel can load code that Winch

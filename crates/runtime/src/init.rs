@@ -26,8 +26,9 @@
 
 use crate::compiler::{Compiled, Compiler};
 use crate::devices::{Claim, Device};
+use crate::table::Table;
 use crate::{
-    Budget, DEVICE_TYPES, Guest, INIT, INSTANCES_MEMORY, MAX_RESTARTS, Platform, RESTART_WINDOW_NS, console,
+    Budget, Guest, INIT, INSTANCES_MEMORY, MAX_RESTARTS, Platform, RESTART_WINDOW_NS, console,
     link_to_device, link_to_kernel,
 };
 use alloc::boxed::Box;
@@ -38,7 +39,7 @@ use alloc::vec::Vec;
 use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor};
 use squire_sched::{Handle, OwnedMutexGuard};
 use wasmtime::component::{Component, HasSelf, Instance, Linker, Resource};
-use wasmtime::{Error, Result, Store, WasmBacktrace, bail, format_err};
+use wasmtime::{Error, Result, Store, WasmBacktrace, bail};
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -46,6 +47,7 @@ mod bindings {
             "../../wit/console.wit",
             "../../wit/clock.wit",
             "../../wit/hw.wit",
+            "../../wit/virtio.wit",
             "../../wit/init.wit",
         ],
         world: "squire:init/init",
@@ -455,18 +457,31 @@ async fn start(recipe: Recipe, on_trap: OnTrap) -> Result<Arc<Callee<Guest>>, St
         .map(|(name, _)| name.to_string())
         .collect();
     let links = &recipe.links;
-    for (i, (interface, _)) in links.iter().enumerate() {
+    for (i, (interface, provider)) in links.iter().enumerate() {
         if !imports.contains(interface) {
             return Err(format!("{name} does not import {interface}"));
         }
         if links[..i].iter().any(|(other, _)| other == interface) {
             return Err(format!("{interface} is linked twice"));
         }
+        if let Provided::Device(device) = provider
+            && *interface != device.interface()
+        {
+            return Err(format!(
+                "{} provides {}, not {interface}",
+                device.name,
+                device.interface()
+            ));
+        }
     }
     // A device provides the interfaces of its resources too.
-    let device = links.iter().any(|(_, p)| matches!(p, Provided::Device(_)));
+    let device = links.iter().find_map(|(_, p)| match p {
+        Provided::Device(device) => Some(*device),
+        _ => None,
+    });
     let linked = |import: &String| {
-        links.iter().any(|(l, _)| l == import) || (device && DEVICE_TYPES.contains(&import.as_str()))
+        links.iter().any(|(l, _)| l == import)
+            || device.is_some_and(|d| d.resource_interfaces().contains(&import.as_str()))
     };
     if let Some(open) = imports.iter().find(|i| !linked(i)) {
         return Err(format!("nothing is linked to its import {open}"));
@@ -501,8 +516,13 @@ async fn instantiate(
         let linked = match provider {
             Provided::Kernel => link_to_kernel(&mut linker, interface),
             Provided::Device(device) => {
-                guest.device = Some(Claim::new(device)?);
-                link_to_device(&mut linker, interface)
+                if guest.device.is_some() {
+                    return Err("a driver gets one device".into());
+                }
+                link_to_device(&mut linker, device, interface).and_then(|()| {
+                    guest.device = Some(Claim::new(device, recipe.platform).map_err(Error::msg)?);
+                    Ok(())
+                })
             }
             Provided::Instance(callee) => {
                 let id = kernel_links.add(callee.clone());
@@ -600,71 +620,9 @@ fn short_name(path: &str) -> &str {
     name.strip_suffix(".wasm").unwrap_or(name)
 }
 
-/// What init holds handles to, by their representation.
-struct Table<T> {
-    slots: Vec<Option<T>>,
-    free: Vec<u32>,
-    max: usize,
-}
-
-impl<T: 'static> Table<T> {
-    fn new(max: usize) -> Self {
-        Table {
-            slots: Vec::new(),
-            free: Vec::new(),
-            max,
-        }
-    }
-
-    fn is_full(&self) -> bool {
-        self.slots.len() - self.free.len() >= self.max
-    }
-
-    /// Insert `value`, for a handle to it (`Ok(Ok(handle))`, as the kernel
-    /// interface's functions return it).
-    fn insert<E>(&mut self, value: T) -> Result<Result<Resource<T>, E>> {
-        let slot = match self.free.pop() {
-            Some(slot) => {
-                self.slots[slot as usize] = Some(value);
-                slot
-            }
-            None => {
-                self.slots.push(Some(value));
-                u32::try_from(self.slots.len() - 1)?
-            }
-        };
-        Ok(Ok(Resource::new_own(slot)))
-    }
-
-    fn get(&self, handle: &Resource<T>) -> Result<&T> {
-        self.slots
-            .get(handle.rep() as usize)
-            .and_then(Option::as_ref)
-            .ok_or_else(|| format_err!("an unknown handle"))
-    }
-
-    fn get_mut(&mut self, handle: &Resource<T>) -> Result<&mut T> {
-        self.slots
-            .get_mut(handle.rep() as usize)
-            .and_then(Option::as_mut)
-            .ok_or_else(|| format_err!("an unknown handle"))
-    }
-
-    fn remove(&mut self, handle: &Resource<T>) -> Result<T> {
-        let value = self
-            .slots
-            .get_mut(handle.rep() as usize)
-            .and_then(Option::take)
-            .ok_or_else(|| format_err!("an unknown handle"))?;
-        self.free.push(handle.rep());
-        Ok(value)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Table, short_name, valid_name};
-    use wasmtime::component::Resource;
+    use super::{short_name, valid_name};
 
     #[test]
     fn short_names_drop_the_directory_and_extension() {
@@ -681,21 +639,5 @@ mod tests {
         for name in ["", "a b", "a\u{1b}[2J", "a\nb", "naïve", &"x".repeat(65)] {
             assert!(!valid_name(name), "{name:?}");
         }
-    }
-
-    #[test]
-    fn tables_reuse_slots_and_refuse_unknown_handles() {
-        let mut table = Table::new(2);
-        let a: Resource<&str> = table.insert::<()>("a").unwrap().unwrap();
-        let b = table.insert::<()>("b").unwrap().unwrap();
-        assert!(table.is_full());
-        assert_eq!(*table.get(&b).unwrap(), "b");
-        assert_eq!(table.remove(&a).unwrap(), "a");
-        assert!(table.get(&a).is_err());
-        assert!(table.remove(&a).is_err());
-        assert!(!table.is_full());
-        let c = table.insert::<()>("c").unwrap().unwrap();
-        assert_eq!(c.rep(), a.rep());
-        assert!(table.get(&Resource::new_own(7)).is_err());
     }
 }

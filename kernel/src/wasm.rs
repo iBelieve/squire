@@ -254,7 +254,7 @@ impl Platform for Kernel {
     }
 
     fn devices(&self) -> &'static [&'static squire_runtime::devices::Device] {
-        &crate::devices::DEVICES
+        crate::devices::all()
     }
 }
 

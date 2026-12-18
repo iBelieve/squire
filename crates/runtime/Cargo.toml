@@ -11,6 +11,7 @@ publish.workspace = true
 squire-engine.workspace = true
 squire-link.workspace = true
 squire-sched.workspace = true
+squire-virtio.workspace = true
 wasmtime = { workspace = true, features = ["runtime", "component-model-async"] }
 # Compiled components whose code the background compiler swaps, and the
 # state it shares with the foreground compiler: never held across an await.

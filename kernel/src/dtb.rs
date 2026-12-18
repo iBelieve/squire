@@ -18,6 +18,17 @@ pub struct Machine {
     pub bootargs: &'static str,
     /// How to make PSCI calls, if the firmware (QEMU) supports them.
     pub psci: Option<Conduit>,
+    fdt: Fdt<'static>,
+}
+
+/// A virtio-mmio transport, from the device tree: its register window and
+/// interrupt. QEMU's `virt` machine has 32, most of them with no device
+/// behind them.
+pub struct VirtioSlot {
+    pub base: usize,
+    pub size: usize,
+    /// Its interrupt's ID at the GIC.
+    pub intid: u32,
 }
 
 impl Machine {
@@ -65,7 +76,38 @@ impl Machine {
             initrd,
             bootargs: fdt.chosen().bootargs().unwrap_or(""),
             psci,
+            fdt,
         }
+    }
+
+    /// The virtio-mmio transports (`virtio,mmio` nodes), in device tree
+    /// order.
+    pub fn virtio_slots(&self) -> impl Iterator<Item = VirtioSlot> + '_ {
+        self.fdt
+            .all_nodes()
+            .filter(|node| {
+                node.compatible()
+                    .is_some_and(|c| c.all().any(|c| c == "virtio,mmio"))
+            })
+            .filter_map(|node| {
+                let reg = node.reg()?.next()?;
+                Some(VirtioSlot {
+                    base: reg.starting_address as usize,
+                    size: reg.size?,
+                    intid: gic_intid(node.property("interrupts")?.value)?,
+                })
+            })
+    }
+}
+
+/// The GIC interrupt ID in an `interrupts` property of three cells: type
+/// (0 shared, 1 per-core), number, flags.
+fn gic_intid(cells: &[u8]) -> Option<u32> {
+    let cell = |i: usize| Some(u32::from_be_bytes(cells.get(4 * i..4 * i + 4)?.try_into().ok()?));
+    match cell(0)? {
+        0 => Some(32 + cell(1)?),
+        1 => Some(16 + cell(1)?),
+        _ => None,
     }
 }
 

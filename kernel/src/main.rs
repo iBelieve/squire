@@ -11,7 +11,9 @@
 //! compiler runs as native code, and compiles each component once per boot
 //! (milestone 7), to native code: Winch's first, Cranelift's once it is
 //! worth it. Drivers are components too: init can give one a device's
-//! registers and interrupt, such as the UART's input (milestone 8).
+//! registers and interrupt, such as the UART's input (milestone 8), or a
+//! virtio device, whose queues and DMA memory the kernel keeps (the virtio
+//! foundation).
 //!
 //! Kernel command line options (QEMU `-append`):
 //!
@@ -112,6 +114,7 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     );
 
     gic::init();
+    devices::init(&machine);
     timer::init(TICK_HZ);
     arch::enable_irqs();
     println!("timer: {TICK_HZ} Hz, counter at {} Hz", timer::counter_freq());
