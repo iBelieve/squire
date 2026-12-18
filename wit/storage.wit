@@ -118,8 +118,16 @@ interface compile-cache {
   /// The entry for `key` (64 hex digits), if there is one.
   get: func(key: string) -> result<option<list<u8>>, string>;
 
-  /// Keep `entry` for `key`, in place of what it had.
-  put: func(key: string, entry: list<u8>) -> result<_, string>;
+  /// Write `part` at byte `offset` of a new entry for `key`: parts in
+  /// order, starting at 0 (which starts the entry afresh), each at most
+  /// 256 KiB. The entry is not there for `get` until `put-done`. In parts
+  /// so that a big entry never keeps the store's other callers waiting
+  /// for long.
+  put-part: func(key: string, offset: u64, part: list<u8>) -> result<_, string>;
+
+  /// Keep the entry for `key` whose parts were put, `size` bytes, in place
+  /// of what it had.
+  put-done: func(key: string, size: u64) -> result<_, string>;
 }
 
 /// The store: the one component that holds the disk. It knows the disk's

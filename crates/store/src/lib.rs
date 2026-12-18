@@ -55,6 +55,10 @@ use ext4plus::inode::{Inode, InodeCreationOptions, InodeFlags, InodeMode};
 use ext4plus::{DirEntryName, Ext4, FileType, FollowSymlinks};
 use layout::{Pointer, Version};
 
+/// The most bytes of a compile cache entry one call writes: what one
+/// transaction holds, so that callers waiting for the store wait for little.
+pub const CACHE_PART: usize = 256 * 1024;
+
 /// The size of a disk sector, which [`Disk`]s are read and written in.
 pub const SECTOR_SIZE: usize = 512;
 
@@ -427,10 +431,57 @@ impl Store {
     /// Keep `data` as the compile cache entry for `key`, in place of the
     /// one it had.
     pub fn cache_put(&mut self, key: &str, data: &[u8]) -> Result<(), Error> {
+        let mut offset = 0;
+        for part in data.chunks(CACHE_PART) {
+            self.cache_put_part(key, offset, part)?;
+            offset += part.len() as u64;
+        }
+        if data.is_empty() {
+            self.cache_put_part(key, 0, data)?;
+        }
+        self.cache_put_done(key, data.len() as u64)
+    }
+
+    /// Write `part` (at most [`CACHE_PART`] bytes) at byte `offset` of a
+    /// new compile cache entry for `key`, in one transaction. Parts come in
+    /// order; offset 0 starts the entry afresh. The entry is not there for
+    /// [`Store::cache_get`] until [`Store::cache_put_done`].
+    pub fn cache_put_part(&mut self, key: &str, offset: u64, part: &[u8]) -> Result<(), Error> {
+        layout::check_cache_key(key)?;
+        if part.len() > CACHE_PART {
+            return Err(error("a part of a compile cache entry is at most 256 KiB"));
+        }
+        let tmp = format!("{}/cache-{key}", layout::TMP);
+        self.change(|s| {
+            if offset == 0 {
+                if s.exists(&tmp)? {
+                    s.unlink(layout::TMP, &format!("cache-{key}"))?;
+                }
+                return s.make_file(&tmp, part);
+            }
+            if !s.exists(&tmp)? {
+                return Err(error("that entry was not started"));
+            }
+            if s.fs.symlink_metadata(tmp.as_str()).map_err(ext4)?.len() != offset {
+                return Err(error("the parts of an entry come in order"));
+            }
+            let inode = s.inode(&tmp)?;
+            let mut file = File::open_inode(&s.fs, inode).map_err(ext4)?;
+            file.seek_to(offset).map_err(ext4)?;
+            write_all(&mut file, part)
+        })
+    }
+
+    /// Keep the compile cache entry for `key` whose parts were put, `size`
+    /// bytes, in place of the entry it had.
+    pub fn cache_put_done(&mut self, key: &str, size: u64) -> Result<(), Error> {
         layout::check_cache_key(key)?;
         let tmp = format!("cache-{key}");
-        self.write_tmp(&tmp, data)?;
         self.change(|s| {
+            let path = format!("{}/{tmp}", layout::TMP);
+            if !s.exists(&path)? || s.fs.symlink_metadata(path.as_str()).map_err(ext4)?.len() != size {
+                return Err(error("that entry is not all there"));
+            }
             if s.exists(&format!("{}/{key}", layout::CACHE))? {
                 s.unlink(layout::CACHE, key)?;
             }

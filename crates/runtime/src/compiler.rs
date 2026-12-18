@@ -193,6 +193,10 @@ struct Saving {
     busy: bool,
 }
 
+/// The most bytes of an entry one call to the store's `put-part` carries
+/// (`wit/storage.wit`).
+const PUT_PART: usize = 256 * 1024;
+
 /// A store that keeps compiled code on disk: an instance exporting
 /// [`COMPILE_CACHE`].
 #[derive(Clone)]
@@ -411,7 +415,10 @@ impl Optimizer {
         if self.shared.signing_key.is_none() {
             return Err("the boot image has no key to sign compiled code with".into());
         }
-        if !callee.exports(COMPILE_CACHE, "get") || !callee.exports(COMPILE_CACHE, "put") {
+        if !["get", "put-part", "put-done"]
+            .iter()
+            .all(|f| callee.exports(COMPILE_CACHE, f))
+        {
             return Err(format!("{name} does not export {COMPILE_CACHE}"));
         }
         *self.shared.disk.lock() = Some(Disk {
@@ -581,14 +588,35 @@ impl Disk {
         }
     }
 
-    /// Call the store's `put`.
+    /// Keep `entry` for `key`: the store's `put-part` for each
+    /// [`PUT_PART`] bytes, then `put-done`. Each is a call of its own, so
+    /// the store's other callers take turns with a big entry.
     async fn put(&self, key: &str, entry: &[u8]) -> Result<(), String> {
+        let mut offset = 0u64;
+        for part in entry.chunks(PUT_PART) {
+            self.call::<(&str, u64, &[u8])>("put-part", (key, offset, part))
+                .await?;
+            offset += part.len() as u64;
+        }
+        if entry.is_empty() {
+            self.call::<(&str, u64, &[u8])>("put-part", (key, 0, entry))
+                .await?;
+        }
+        self.call::<(&str, u64)>("put-done", (key, offset)).await
+    }
+
+    /// Call the store's function `name`, which returns `result<_, string>`,
+    /// with `params`.
+    async fn call<P>(&self, name: &str, params: P) -> Result<(), String>
+    where
+        P: wasmtime::component::ComponentNamedList + wasmtime::component::Lower + Send + Sync,
+    {
         let mut live = self.callee.lock().await;
         let Some((store, instance)) = live.running() else {
             return Err(format!("it is stopped: {}", live.stopped()));
         };
-        let func = typed_func::<(&str, &[u8]), (Result<(), String>,)>(store, &instance, "put")?;
-        match func.call_async(&mut *store, (key, entry)).await {
+        let func = typed_func::<P, (Result<(), String>,)>(store, &instance, name)?;
+        match func.call_async(&mut *store, params).await {
             Ok((result,)) => result,
             Err(trap) => Err(live.trapped(trap).await),
         }

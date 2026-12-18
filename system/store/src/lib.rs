@@ -225,8 +225,12 @@ impl compile_cache::Guest for Component {
         with_store(|s| s.cache_get(&key))
     }
 
-    fn put(key: String, entry: Vec<u8>) -> Result<(), String> {
-        with_store(|s| s.cache_put(&key, &entry))
+    fn put_part(key: String, offset: u64, part: Vec<u8>) -> Result<(), String> {
+        with_store(|s| s.cache_put_part(&key, offset, &part))
+    }
+
+    fn put_done(key: String, size: u64) -> Result<(), String> {
+        with_store(|s| s.cache_put_done(&key, size))
     }
 }
 
