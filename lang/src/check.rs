@@ -81,9 +81,25 @@ pub struct Checker {
     top_loops: u32,
     /// The type parameters of the generic function being checked.
     generics: Rc<[Rc<str>]>,
-    /// The globals the current top-level statement uses.
+    /// Globals that code stored by a top-level expression or assignment
+    /// uses (`fs.push(fn() { y })`): nothing says where that code went, so
+    /// their types are pinned.
+    pinned: BTreeSet<Rc<str>>,
+    /// The globals the code of the current top-level statement uses inside
+    /// functions: code that reads them again later.
     uses: BTreeSet<Rc<str>>,
     line: u32,
+}
+
+/// The largest type the checker builds, in nodes: generic calls can double
+/// a type's size each time.
+pub const MAX_TYPE_SIZE: usize = 200;
+
+/// The checker's lasting state, to put back when an input is undone.
+#[derive(Clone)]
+pub struct Saved {
+    globals: BTreeMap<Rc<str>, Global>,
+    pinned: BTreeSet<Rc<str>>,
 }
 
 impl Checker {
@@ -91,10 +107,24 @@ impl Checker {
         &self.globals
     }
 
+    /// The lasting state, to [`restore`](Self::restore) if the program
+    /// that was checked then fails to run.
+    pub fn save(&self) -> Saved {
+        Saved {
+            globals: self.globals.clone(),
+            pinned: self.pinned.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, saved: Saved) {
+        self.globals = saved.globals;
+        self.pinned = saved.pinned;
+    }
+
     /// Check a top-level `program`. On success its globals are defined;
     /// on failure nothing changes.
     pub fn check_program(&mut self, program: &Block) -> Result<Vec<Shown>, TypeError> {
-        let saved = self.globals.clone();
+        let saved = self.save();
         self.subst.clear();
         self.scopes.clear();
         self.fns.clear();
@@ -102,13 +132,13 @@ impl Checker {
         self.generics = Rc::new([]);
         self.line = program.stmts.first().map_or(1, |s| s.line);
         let result = match self.top(program) {
-            Ok(shown) => self.commit(program, &saved).map(|()| shown),
+            Ok((shown, used_at)) => self.commit(program, &saved, &used_at).map(|()| shown),
             Err(e) => Err(e),
         };
         match result {
             Ok(shown) => Ok(shown.iter().map(|s| self.shown(s)).collect()),
             Err(message) => {
-                self.globals = saved;
+                self.restore(saved);
                 Err(TypeError {
                     line: self.line,
                     message,
@@ -118,11 +148,17 @@ impl Checker {
     }
 
     /// Check the top-level statements, for what each shows (with types
-    /// that may still have unknowns in them).
-    fn top(&mut self, program: &Block) -> Checked<Vec<(Shown, Option<Ty>)>> {
+    /// that may still have unknowns in them), and where each global is
+    /// first used by code that keeps it: the statement and its name.
+    #[allow(clippy::type_complexity)]
+    fn top(
+        &mut self,
+        program: &Block,
+    ) -> Checked<(Vec<(Shown, Option<Ty>)>, BTreeMap<Rc<str>, (usize, String)>)> {
         self.hoist(program)?;
         let mut shown = Vec::new();
-        for stmt in &program.stmts {
+        let mut used_at = BTreeMap::new();
+        for (i, stmt) in program.stmts.iter().enumerate() {
             self.line = stmt.line;
             self.uses.clear();
             let show = match &stmt.kind {
@@ -150,15 +186,40 @@ impl Checker {
                     (Shown::Nothing, None)
                 }
             };
+            // Expression and assignment statements can store functions
+            // anywhere: what those use is pinned.
+            let user = match &show {
+                (Shown::Defined(name, _), _) => name.to_string(),
+                _ => {
+                    let uses = std::mem::take(&mut self.uses);
+                    self.pinned.extend(uses.iter().cloned());
+                    for name in uses {
+                        used_at
+                            .entry(name)
+                            .or_insert((i, format!("code stored on line {}", stmt.line)));
+                    }
+                    String::new()
+                }
+            };
+            if !user.is_empty() {
+                for name in &self.globals[&*user].uses {
+                    used_at.entry(name.clone()).or_insert((i, user.clone()));
+                }
+            }
             shown.push(show);
         }
-        Ok(shown)
+        Ok((shown, used_at))
     }
 
     /// Solve what is left, check that every new global has a known type and
     /// that no global changed its type under a user. `saved` are the globals
     /// from before.
-    fn commit(&mut self, program: &Block, saved: &BTreeMap<Rc<str>, Global>) -> Checked<()> {
+    fn commit(
+        &mut self,
+        program: &Block,
+        saved: &Saved,
+        used_at: &BTreeMap<Rc<str>, (usize, String)>,
+    ) -> Checked<()> {
         let defined: BTreeSet<Rc<str>> = program
             .stmts
             .iter()
@@ -187,25 +248,42 @@ impl Checker {
                 params: global.scheme.params.clone(),
                 ty,
             };
-            if let Some(old) = saved.get(name)
+            if let Some(old) = saved.globals.get(name)
                 && old.scheme != scheme
             {
-                let users: Vec<_> = saved
+                let def = program
+                    .stmts
+                    .iter()
+                    .position(|s| defines(&s.kind, name))
+                    .unwrap_or(0);
+                // Earlier inputs' globals that use it, unless redefined now.
+                let mut users: Vec<String> = saved
+                    .globals
                     .iter()
                     .filter(|(user, g)| g.uses.contains(name) && !defined.contains(*user) && *user != name)
-                    .map(|(user, _)| &**user)
+                    .map(|(user, _)| user.to_string())
                     .collect();
+                // This input's code that used it before a `let` changed it
+                // (a `fn`'s new type holds from the input's start).
+                let by_let = matches!(program.stmts[def].kind, StmtKind::Let(..));
+                if let Some((at, user)) = used_at.get(name)
+                    && by_let
+                    && *at < def
+                    && **user != **name
+                {
+                    users.push(user.clone());
+                }
+                if saved.pinned.contains(name) {
+                    users.push("code stored by an earlier input".into());
+                }
                 if !users.is_empty() {
-                    self.line = program
-                        .stmts
-                        .iter()
-                        .find(|s| defines(&s.kind, name))
-                        .map_or(1, |s| s.line);
+                    self.line = program.stmts[def].line;
                     return Err(format!(
-                        "{name} would change type from {} to {scheme}, but {} uses it: redefine {} too, in the same input",
+                        "{name} would change type from {} to {scheme}, but {} uses it: redefine {} too, in the same input{}",
                         old.scheme,
                         users.join(", "),
                         if users.len() == 1 { "it" } else { "them" },
+                        if by_let { ", after it" } else { "" },
                     ));
                 }
             }
@@ -233,12 +311,12 @@ impl Checker {
 
     /// The type of an expression, without running it (`:type`).
     pub fn type_of(&mut self, expr: &Expr) -> Result<String, TypeError> {
-        let saved = self.globals.clone();
+        let saved = self.save();
         self.subst.clear();
         self.scopes.clear();
         self.fns.clear();
         let result = self.expr(expr).map(|ty| self.zonk(&ty).to_string());
-        self.globals = saved;
+        self.restore(saved);
         result.map_err(|message| TypeError {
             line: self.line,
             message,
@@ -331,7 +409,11 @@ impl Checker {
         }
         let global = self.globals.get(name)?;
         let scheme = global.scheme.clone();
-        self.uses.insert(name.into());
+        // Code outside functions runs once, now: only functions read the
+        // global again later.
+        if !self.fns.is_empty() {
+            self.uses.insert(name.into());
+        }
         Some(scheme)
     }
 
@@ -360,6 +442,11 @@ impl Checker {
         }
         match self.scopes.last_mut() {
             Some(scope) => {
+                if scope.contains_key(name) {
+                    return Err(format!(
+                        "{name} is already defined here: assign it with {name} = ..., or pick another name"
+                    ));
+                }
                 scope.insert(name.clone(), Local { ty, kind });
             }
             None => {
@@ -444,6 +531,20 @@ impl Checker {
     /// Define the block's named functions before its statements run, so
     /// they can call each other in any order.
     fn hoist(&mut self, block: &Block) -> Checked<()> {
+        let mut names = BTreeSet::new();
+        for stmt in &block.stmts {
+            let name = match &stmt.kind {
+                StmtKind::Let(name, ..) => name,
+                StmtKind::Fn(def) => def.name.as_ref().expect("named"),
+                _ => continue,
+            };
+            if !names.insert(name.clone()) {
+                self.line = stmt.line;
+                return Err(format!(
+                    "{name} is defined twice here: assign it with {name} = ..., or pick another name"
+                ));
+            }
+        }
         for stmt in &block.stmts {
             if let StmtKind::Fn(def) = &stmt.kind {
                 self.line = stmt.line;
@@ -457,7 +558,9 @@ impl Checker {
                 }
                 let ty = self.signature(def);
                 let ty = ty.and_then(|ty| self.define(name, ty, Kind::Fn));
-                self.generics = Rc::new([]);
+                if top {
+                    self.generics = Rc::new([]);
+                }
                 ty?;
             }
         }
@@ -536,7 +639,9 @@ impl Checker {
                     None => self.globals[name].scheme.ty.clone(),
                 };
                 let result = self.function(def, &ty);
-                self.generics = Rc::new([]);
+                if top {
+                    self.generics = Rc::new([]);
+                }
                 result?;
                 Ok(Ty::Nil)
             }
@@ -611,7 +716,10 @@ impl Checker {
     /// Check a function's body against its type `ty`.
     fn function(&mut self, def: &FnDef, ty: &Ty) -> Checked<()> {
         let Ty::Fn(params, ret) = self.resolve(ty) else {
-            unreachable!("functions have function types")
+            return Err(format!(
+                "{} is not a function here",
+                def.name.as_deref().unwrap_or("this")
+            ));
         };
         let line = self.line;
         self.fns.push(FnCtx {
@@ -660,6 +768,34 @@ impl Checker {
     }
 
     pub fn expr(&mut self, expr: &Expr) -> Checked<Ty> {
+        let ty = self.expr_type(expr)?;
+        if self.too_big(&ty) {
+            return Err(format!(
+                "this expression's type is too big (more than {MAX_TYPE_SIZE} parts)"
+            ));
+        }
+        Ok(ty)
+    }
+
+    /// Whether `ty` has more than [`MAX_TYPE_SIZE`] nodes, counting no
+    /// further than that.
+    fn too_big(&self, ty: &Ty) -> bool {
+        fn count(c: &Checker, ty: &Ty, budget: &mut usize) -> bool {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            match c.resolve(ty) {
+                Ty::List(item) => count(c, &item, budget),
+                Ty::Fn(params, ret) => params.iter().all(|p| count(c, p, budget)) && count(c, &ret, budget),
+                _ => true,
+            }
+        }
+        let mut budget = MAX_TYPE_SIZE;
+        !count(self, ty, &mut budget)
+    }
+
+    fn expr_type(&mut self, expr: &Expr) -> Checked<Ty> {
         Ok(match expr {
             Expr::Nil => Ty::Nil,
             Expr::Bool(_) => Ty::Bool,

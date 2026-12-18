@@ -360,3 +360,171 @@ fn commands() {
         ["unknown command :what (try :help)"]
     );
 }
+
+// Regressions from the review of the first version.
+
+#[test]
+fn a_name_is_defined_once_per_block() {
+    assert_eq!(
+        one("let f = 1\nfn f() -> Int { 1 }"),
+        "type error: line 2: f is defined twice here: assign it with f = ..., or pick another name"
+    );
+    assert_eq!(
+        one("{ let f = 1; fn f() -> Int { 1 }; f }"),
+        "type error: f is defined twice here: assign it with f = ..., or pick another name"
+    );
+    // A closure keeps the variable it captured: a second let of the same
+    // name in one scope is refused rather than overwriting it.
+    assert_eq!(
+        one("{ let x = 1; let f = fn() { x }; let x = \"s\"; f() }"),
+        "type error: x is defined twice here: assign it with x = ..., or pick another name"
+    );
+    assert_eq!(
+        one("fn f(x: Int) -> Int { let x = 2; x }"),
+        "type error: x is already defined here: assign it with x = ..., or pick another name"
+    );
+    // An inner block may shadow.
+    assert_eq!(
+        one("{ let x = 1; let f = fn() { x }; { let x = \"s\" }; f() }"),
+        "1 : Int"
+    );
+}
+
+#[test]
+fn types_cannot_grow_without_bound() {
+    let mut inputs = vec!["fn d<T>(x: T) -> fn(T, T) -> T { fn(a, b) { x } }", "let v0 = 1"];
+    let lets: Vec<String> = (1..20).map(|i| format!("let v{i} = d(v{})", i - 1)).collect();
+    inputs.extend(lets.iter().map(String::as_str));
+    let mut session = Session::default();
+    let mut all = Vec::new();
+    for input in inputs {
+        let Outcome::Done(lines) = session.eval(input) else {
+            panic!()
+        };
+        all.extend(lines);
+    }
+    let big = all
+        .iter()
+        .position(|l| l.contains("too big"))
+        .expect("a type too big");
+    assert_eq!(
+        all[big],
+        "type error: this expression's type is too big (more than 200 parts)"
+    );
+    // Up to there, every type was shown whole and small.
+    assert!(all[..big].iter().all(|l| l.len() < 2000));
+}
+
+#[test]
+fn a_global_keeps_its_type_under_its_users() {
+    // A function earlier in the same input uses the old type.
+    assert_eq!(
+        eval(&["let y = 1", "fn f() -> Int { y + 1 }\nlet y = \"s\""]),
+        [
+            "type error: line 2: y would change type from Int to Str, but f uses it: redefine it too, in the same input, after it"
+        ]
+    );
+    // A function stored by an expression uses it.
+    assert_eq!(
+        eval(&[
+            "let y = 1",
+            "let fs: List<fn() -> Int> = []",
+            "fs.push(fn() { y })",
+            "let y = \"s\""
+        ]),
+        [
+            "type error: y would change type from Int to Str, but code stored by an earlier input uses it: redefine it too, in the same input, after it"
+        ]
+    );
+    // A value computed from it once does not.
+    assert_eq!(
+        eval(&["let a = 1", "let b = a + 1", "let a = \"x\"", "b"]),
+        ["2 : Int"]
+    );
+}
+
+#[test]
+fn an_input_that_fails_defines_nothing() {
+    assert_eq!(eval(&["let y = 1", "1 / 0; let y = \"s\"", "y + 1"]), ["2 : Int"]);
+    assert_eq!(
+        eval(&["let z = 5; [0][1]", "z"]),
+        ["type error: z is not defined"]
+    );
+    assert_eq!(eval(&["let x = 1", "x = 2; 1 / 0", "x"]), ["1 : Int"]);
+}
+
+#[test]
+fn nested_functions_keep_type_parameters() {
+    assert_eq!(
+        eval(&[
+            "fn outer<T>(x: T) -> T {\n  fn inner(y: Int) -> Int { y }\n  let z: T = x\n  z\n}",
+            "outer(\"a\")"
+        ]),
+        ["\"a\" : Str"]
+    );
+}
+
+#[test]
+fn big_copies_count_as_many_steps() {
+    let lines = eval(&["let xs = list(0..1000000)", "while true { xs + [] }"]);
+    assert_eq!(
+        lines,
+        ["error: stopped after 10000000 steps: is there an endless loop?"]
+    );
+    // Constant-time built-ins stay cheap on long lists: map pushes 100000
+    // times without paying for the list's length each time.
+    let lines = eval(&["let s = join(list(0..100000).map(fn(i) { \"x\" }), \"\")"]);
+    assert_eq!(lines, ["s : Str"]);
+    let lines = eval(&[
+        "let s = join(list(0..100000).map(fn(i) { \"x\" }), \"\")",
+        "while true { len(s) }",
+    ]);
+    assert_eq!(
+        lines,
+        ["error: len: stopped after 10000000 steps: is there an endless loop?"]
+    );
+}
+
+#[test]
+fn shown_values_count_as_output() {
+    let lines = eval(&["let xs = list(0..100000)", "xs; xs; xs; xs; xs"]);
+    assert_eq!(lines.last().unwrap(), "error: printed more than 64 KiB");
+    assert!(lines.iter().map(String::len).sum::<usize>() < 4 * 64 * 1024);
+}
+
+#[test]
+fn functions_defined_inside_calls_do_not_leak() {
+    let mut session = Session::default();
+    for input in [
+        "let xs = [1]",
+        "fn f(v: List<Int>) -> Int { fn g() -> Int { 1 }; let h = fn() { 2 }; g() + h() }",
+        "f(xs)",
+    ] {
+        session.eval(input);
+    }
+    let Some(crate::value::Value::List(xs)) = session.global("xs") else {
+        panic!()
+    };
+    // The global and this test hold it; the call's scope let go.
+    assert_eq!(std::rc::Rc::strong_count(&xs), 2);
+    // A function that escapes keeps its scope.
+    assert_eq!(
+        eval(&[
+            "fn counter() -> fn() -> Int { let n = 0; fn up() -> Int { n += 1; n }; up }",
+            "let c = counter()",
+            "c()",
+            "c()"
+        ]),
+        ["2 : Int"]
+    );
+}
+
+#[test]
+fn ranges_are_not_limited_to_usize() {
+    assert_eq!(one("len(0..10000000000)"), "10000000000 : Int");
+    assert_eq!(one("(0..10000000000)[5000000000]"), "5000000000 : Int");
+    assert_eq!(
+        one("len(-9223372036854775807..9223372036854775807)"),
+        "9223372036854775807 : Int"
+    );
+}

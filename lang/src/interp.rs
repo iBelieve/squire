@@ -30,6 +30,9 @@ pub const MAX_OUTPUT: usize = 64 * 1024;
 /// The longest list or string a program may build.
 pub const MAX_LEN: usize = 1 << 20;
 
+/// How many items copied or bytes scanned count as one step.
+const WORK_PER_STEP: usize = 16;
+
 /// Local variables: a scope and the scopes around it.
 pub type Env = Rc<Scope>;
 
@@ -215,11 +218,17 @@ impl Interp {
                 self.define(def.name.as_ref().expect("named"), closure(def, env.clone()), env);
             }
         }
-        let mut value = Value::Nil;
+        let mut result = Ok(Value::Nil);
         for stmt in &block.stmts {
-            value = self.stmt(stmt, env.clone())?;
+            result = self.stmt(stmt, env.clone());
+            if result.is_err() {
+                break;
+            }
         }
-        Ok(value)
+        if let Some(scope) = env {
+            release(scope);
+        }
+        result
     }
 
     fn stmt(&mut self, stmt: &Stmt, env: Option<Env>) -> Eval {
@@ -355,13 +364,20 @@ impl Interp {
                         items[i].clone()
                     }
                     Value::Str(s) => {
+                        self.charge(s.len())?;
                         let i = self.index(&index, s.chars().count())?;
                         Value::str(&s.chars().nth(i).expect("in range").to_string())
                     }
-                    Value::Range(start, end) => {
-                        let i = self.index(&index, range_len(start, end))?;
-                        Value::Int(start + i as i64)
-                    }
+                    Value::Range(start, end) => match index {
+                        Value::Int(i) if (0..range_len(start, end)).contains(&i) => Value::Int(start + i),
+                        Value::Int(i) => {
+                            return self.fail(format!(
+                                "index {i} is out of range (the length is {})",
+                                range_len(start, end)
+                            ));
+                        }
+                        _ => return self.fail("indexes are Ints".into()),
+                    },
                     _ => return self.fail("cannot index that".into()),
                 }
             }
@@ -387,7 +403,10 @@ impl Interp {
             }
             Expr::For(name, iter, body) => {
                 let items: Box<dyn Iterator<Item = Value>> = match self.expr(iter, env)? {
-                    Value::List(items) => Box::new(items.borrow().clone().into_iter()),
+                    Value::List(items) => {
+                        self.charge(items.borrow().len())?;
+                        Box::new(items.borrow().clone().into_iter())
+                    }
                     Value::Range(start, end) => Box::new((start..end).map(Value::Int)),
                     Value::Str(s) => Box::new(
                         s.chars()
@@ -449,6 +468,9 @@ impl Interp {
                     return self.fail(format!("{name} has no value yet (its definition has not run)"));
                 };
                 let args = self.args(args, env)?;
+                if builtin.walks {
+                    self.charge(args.iter().map(size).sum())?;
+                }
                 match (builtin.run)(self, args) {
                     Ok(value) => Ok(value),
                     Err(message) => self.fail(format!("{name}: {message}")),
@@ -502,8 +524,10 @@ impl Interp {
         use Value::{Float, Int, Str};
         let overflow = || format!("Int overflow in {op}");
         Ok(match (op, l, r) {
-            (BinOp::Eq, l, r) => Value::Bool(equal(&l, &r, 0).or_else(|e| self.fail(e))?),
-            (BinOp::Ne, l, r) => Value::Bool(!equal(&l, &r, 0).or_else(|e| self.fail(e))?),
+            (BinOp::Eq | BinOp::Ne, l, r) => {
+                self.charge(size(&l))?;
+                Value::Bool(equal(&l, &r, 0).or_else(|e| self.fail(e))? == (op == BinOp::Eq))
+            }
             (BinOp::Add, Int(a), Int(b)) => {
                 Int(a.checked_add(b).ok_or_else(overflow).or_else(|e| self.fail(e))?)
             }
@@ -526,12 +550,14 @@ impl Interp {
             (BinOp::Div, Float(a), Float(b)) => Float(a / b),
             (BinOp::Rem, Float(a), Float(b)) => Float(a % b),
             (BinOp::Add, Str(a), Str(b)) => {
+                self.charge(a.len() + b.len())?;
                 if a.len() + b.len() > MAX_LEN {
                     return self.fail(format!("strings can be at most {} MiB", MAX_LEN >> 20));
                 }
                 Value::str(&format!("{a}{b}"))
             }
             (BinOp::Add, Value::List(a), Value::List(b)) => {
+                self.charge(a.borrow().len() + b.borrow().len())?;
                 let mut items = a.borrow().clone();
                 items.extend(b.borrow().iter().cloned());
                 if items.len() > MAX_LEN {
@@ -543,7 +569,10 @@ impl Interp {
                 let ordering = match (&l, &r) {
                     (Int(a), Int(b)) => a.partial_cmp(b),
                     (Float(a), Float(b)) => a.partial_cmp(b),
-                    (Str(a), Str(b)) => a.partial_cmp(b),
+                    (Str(a), Str(b)) => {
+                        self.charge(a.len().min(b.len()))?;
+                        a.partial_cmp(b)
+                    }
                     _ => return self.fail(format!("cannot order these with {op}")),
                 };
                 Value::Bool(match ordering {
@@ -560,6 +589,28 @@ impl Interp {
         })
     }
 
+    /// Count `work` (items copied, bytes scanned) against the step limit: a
+    /// step that copies a big list costs as much as many small ones.
+    pub fn charge(&mut self, work: usize) -> Result<(), Flow> {
+        self.steps += (work / WORK_PER_STEP) as u64;
+        if self.steps > self.max_steps {
+            return self.fail(format!(
+                "stopped after {} steps: is there an endless loop?",
+                self.max_steps
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`charge`](Self::charge), for built-ins.
+    pub fn charge_builtin(&mut self, work: usize) -> Result<(), String> {
+        match self.charge(work) {
+            Ok(()) => Ok(()),
+            Err(Flow::Error(e)) => Err(e.message),
+            Err(_) => Ok(()),
+        }
+    }
+
     /// Check that a list or string of `len` may be built.
     pub fn check_len(len: usize) -> Result<(), String> {
         if len > MAX_LEN {
@@ -569,12 +620,47 @@ impl Interp {
     }
 }
 
-/// How many Ints `start..end` holds.
-pub fn range_len(start: i64, end: i64) -> usize {
+/// How many Ints `start..end` holds (at most `i64::MAX`). In i64, not
+/// usize: the component's usize is 32 bits.
+pub fn range_len(start: i64, end: i64) -> i64 {
     if end <= start {
         0
     } else {
-        usize::try_from(end.abs_diff(start)).unwrap_or(usize::MAX)
+        end.checked_sub(start).unwrap_or(i64::MAX)
+    }
+}
+
+/// Roughly how much work looking at all of `value` takes.
+fn size(value: &Value) -> usize {
+    match value {
+        Value::Str(s) => s.len(),
+        Value::List(items) => items.borrow().len(),
+        _ => 1,
+    }
+}
+
+/// Break the reference cycles a finished block leaves behind: a function
+/// defined in a scope holds the scope, which holds the function. If
+/// nothing else holds the scope or those functions (they did not escape:
+/// returned, stored, captured), empty it. Cycles through escaped functions
+/// still leak until a real collector (WebAssembly GC) takes over.
+fn release(scope: &Env) {
+    let vars = scope.vars.borrow();
+    let mut cycles = 0;
+    for (_, value) in vars.iter() {
+        if let Value::Fn(f) = value
+            && f.env.as_ref().is_some_and(|env| Rc::ptr_eq(env, scope))
+        {
+            if Rc::strong_count(f) > 1 {
+                return;
+            }
+            cycles += 1;
+        }
+    }
+    if cycles > 0 && Rc::strong_count(scope) == 1 + cycles {
+        drop(vars);
+        let vars = std::mem::take(&mut *scope.vars.borrow_mut());
+        drop(vars);
     }
 }
 

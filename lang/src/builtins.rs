@@ -6,8 +6,15 @@ use crate::types::Ty;
 use crate::value::Value;
 
 /// A built-in function.
+///
+/// A call to one that `walks` its arguments is charged steps for their
+/// size (see `Interp::charge`), so walking a big list or string costs its
+/// share; one that does other work charges for it itself.
 pub struct Builtin {
     pub name: &'static str,
+    /// Whether it walks its arguments: false for constant-time ones like
+    /// `push`, which must stay cheap on a long list.
+    pub walks: bool,
     /// Its signature and what it does, for `:help`.
     pub doc: &'static str,
     /// Its type rule: the argument types to the result type.
@@ -22,6 +29,7 @@ pub fn find(name: &str) -> Option<&'static Builtin> {
 pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "print",
+        walks: true,
         doc: "print(a, b, ...)    print values, separated by spaces",
         check: |_, _| Ok(Ty::Nil),
         run: |interp, args| {
@@ -32,6 +40,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "str",
+        walks: true,
         doc: "str(x) -> Str       x as text",
         check: |_, args| {
             arity(args, 1)?;
@@ -41,6 +50,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "len",
+        walks: false,
         doc: "len(x) -> Int       the length of a list, string or range",
         check: |c, args| {
             arity(args, 1)?;
@@ -49,18 +59,22 @@ pub const BUILTINS: &[Builtin] = &[
                 ty => Err(format!("takes a list, string or range, not {}", c.display(&ty))),
             }
         },
-        run: |_, args| {
+        run: |interp, args| {
             let len = match &args[0] {
-                Value::List(items) => items.borrow().len(),
-                Value::Str(s) => s.chars().count(),
+                Value::List(items) => items.borrow().len() as i64,
+                Value::Str(s) => {
+                    interp.charge_builtin(s.len())?;
+                    s.chars().count() as i64
+                }
                 Value::Range(start, end) => range_len(*start, *end),
                 _ => return Err("bad argument".into()),
             };
-            Ok(Value::Int(len as i64))
+            Ok(Value::Int(len))
         },
     },
     Builtin {
         name: "push",
+        walks: false,
         doc: "push(xs, x)         add x to the end of the list xs",
         check: |c, args| {
             arity(args, 2)?;
@@ -80,6 +94,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "pop",
+        walks: false,
         doc: "pop(xs) -> T        take the last item off the list xs",
         check: |c, args| {
             arity(args, 1)?;
@@ -96,6 +111,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "list",
+        walks: true,
         doc: "list(x) -> List     a new list of a range's Ints, a string's characters or a list's items",
         check: |c, args| {
             arity(args, 1)?;
@@ -106,10 +122,12 @@ pub const BUILTINS: &[Builtin] = &[
                 ty => Err(format!("takes a range, string or list, not {}", c.display(&ty))),
             }
         },
-        run: |_, args| {
+        run: |interp, args| {
             Ok(Value::list(match &args[0] {
                 Value::Range(start, end) => {
-                    Interp::check_len(range_len(*start, *end))?;
+                    let len = range_len(*start, *end);
+                    Interp::check_len(usize::try_from(len).unwrap_or(usize::MAX))?;
+                    interp.charge_builtin(len as usize)?;
                     (*start..*end).map(Value::Int).collect()
                 }
                 Value::Str(s) => s.chars().map(|c| Value::str(&c.to_string())).collect(),
@@ -120,6 +138,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "int",
+        walks: true,
         doc: "int(x) -> Int       a Float (rounded toward zero) or a Str as an Int",
         check: |c, args| {
             arity(args, 1)?;
@@ -142,6 +161,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "float",
+        walks: true,
         doc: "float(x) -> Float   an Int or a Str as a Float",
         check: |c, args| {
             arity(args, 1)?;
@@ -163,6 +183,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "join",
+        walks: true,
         doc: "join(xs, sep) -> Str   the strings in xs with sep between",
         check: |c, args| {
             arity(args, 2)?;
@@ -187,6 +208,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "split",
+        walks: true,
         doc: "split(s, sep) -> List<Str>   s cut at each sep",
         check: |c, args| {
             arity(args, 2)?;
@@ -206,6 +228,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "abs",
+        walks: false,
         doc: "abs(x)              the size of an Int or Float",
         check: |c, args| {
             arity(args, 1)?;
@@ -222,18 +245,21 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "min",
+        walks: false,
         doc: "min(a, b)           the smaller of two Ints, Floats or Strs",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, true)),
     },
     Builtin {
         name: "max",
+        walks: false,
         doc: "max(a, b)           the larger of two Ints, Floats or Strs",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, false)),
     },
     Builtin {
         name: "sqrt",
+        walks: false,
         doc: "sqrt(x: Float) -> Float",
         check: |c, args| {
             arity(args, 1)?;
@@ -247,6 +273,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "sort",
+        walks: true,
         doc: "sort(xs) -> List    a sorted copy of a list of Ints, Floats or Strs",
         check: |c, args| {
             arity(args, 1)?;
@@ -274,6 +301,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "slice",
+        walks: true,
         doc: "slice(x, start, end)   items start to end (not included) of a list or string",
         check: |c, args| {
             arity(args, 3)?;
@@ -313,6 +341,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "assert",
+        walks: false,
         doc: "assert(ok: Bool, why: Str)   stop with an error unless ok",
         check: |c, args| {
             arity(args, 2)?;

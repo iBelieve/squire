@@ -87,8 +87,13 @@ impl Session {
         }
     }
 
-    /// Check and run a program, for the lines to show.
+    /// Check and run a program, for the lines to show. A program that
+    /// stops with an error defines nothing: its globals' types and values
+    /// go back to what they were (what it printed, and changes it made
+    /// inside lists, stay).
     fn run(&mut self, program: &Block, multiline: bool) -> Vec<String> {
+        let saved_types = self.checker.save();
+        let saved_values = self.interp.globals.clone();
         let shown = match self.checker.check_program(program) {
             Ok(shown) => shown,
             Err(e) if multiline => return vec![format!("type error: {e}")],
@@ -99,18 +104,32 @@ impl Session {
         let mut out = Vec::new();
         for (stmt, shown) in program.stmts.iter().zip(shown) {
             let result = self.interp.run_top(stmt);
+            // What a statement shows counts against the output limit too.
+            let shown = match (result, shown) {
+                (Err(e), _) => Err(e.report(multiline)),
+                (Ok(value), Shown::Value(ty)) => self.interp.print(&format!("{} : {ty}", value.repr())),
+                (Ok(_), Shown::Defined(name, ty)) => self.interp.print(&format!("{name} : {ty}")),
+                (Ok(_), Shown::Nothing) => Ok(()),
+            };
             out.append(&mut self.interp.output);
-            match (result, shown) {
-                (Err(e), _) => {
-                    out.push(e.report(multiline));
-                    break;
+            if let Err(e) = shown {
+                if !e.starts_with("error: ") {
+                    out.push(format!("error: {e}"));
+                } else {
+                    out.push(e);
                 }
-                (Ok(value), Shown::Value(ty)) => out.push(format!("{} : {ty}", value.repr())),
-                (Ok(_), Shown::Defined(name, ty)) => out.push(format!("{name} : {ty}")),
-                (Ok(_), Shown::Nothing) => {}
+                self.checker.restore(saved_types);
+                self.interp.globals = saved_values;
+                break;
             }
         }
         out
+    }
+
+    /// A global's value, for tests.
+    #[cfg(test)]
+    pub fn global(&self, name: &str) -> Option<Value> {
+        self.interp.globals.get(name).cloned()
     }
 
     fn command(&mut self, command: &str) -> Vec<String> {
