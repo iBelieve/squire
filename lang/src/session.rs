@@ -57,6 +57,10 @@ const HELP: &[&str] = &[
     "  if c { ... } else { ... }   while c { ... }   for x in xs { ... }   0..10",
     "  \"Hello, {name}!\"                 code in a string (write {{ for a brace)",
     "  record Point { x: Int, y: Int }  Point { x: 1, y: 2 }  p.x  Point { x: 3, ..p }",
+    "  class Counter { name: Str, var count: Int }    an object that can change:",
+    "                                  c.count += 1 changes it for every name it has",
+    "  fn Counter.new(name: Str) -> Counter { ... }    a static function: Counter.new(\"a\")",
+    "                                  Counter(\"a\") calls Counter.new too",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
     "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",
@@ -161,6 +165,7 @@ impl Session {
                     .collect();
                 lines.extend(self.checker.types().iter().map(|(name, info)| {
                     let kind = match info.body {
+                        Body::Record(_) if info.class => "class",
                         Body::Record(_) => "record",
                         Body::Enum(_) => "enum",
                     };

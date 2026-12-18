@@ -41,7 +41,8 @@
 # driver, one fetches from a host the shell was not granted, three use
 # the to-do service written in Squire (system/boot.graph), and a session
 # with the Squire language's REPL component (a function over several
-# lines, a type error, endless recursion stopped, a record and a match),
+# lines, a type error, endless recursion stopped, a record and a match,
+# a class whose object changes),
 # then Ctrl-\, which
 # makes the serial driver trap. It traps in
 # Winch's code (it started before its optimized code was ready), which
@@ -264,7 +265,7 @@ typist() {
     # The Squire language's REPL: a function typed over three lines, then
     # called through the prelude's map; a type error caught before
     # anything runs; endless recursion stopped before the stack runs out.
-    # Then data types.
+    # Then data types, and a class whose object changes.
     printf 'squire\r'
     wait_for_line "Squire language. :help for help, :quit to go back to the shell." || return 0
     printf 'fn fib(n: Int) -> Int {\r'
@@ -286,6 +287,12 @@ typist() {
     wait_for_line "ps : List<P>" || return 0
     printf 'ps.map(fn(p) { match p.mail { Some(m) => m, None => "{p.name}: none" } })\r'
     wait_for_line '["a@x", "Al: none"] : List<Str>' || return 0
+    printf 'class C { var n: Int }\r'
+    wait_for_line "class C" || return 0
+    printf 'fn C.up(self) { self.n += 1 }\r'
+    wait_for_line "C.up : fn(C)" || return 0
+    printf 'let c = C { n: 1 }; c.up(); c.n\r'
+    wait_for_line "2 : Int" || return 0
     printf ':quit\r'
     printf 'echo back in the shell\r'
     wait_for_line "back in the shell" || return 0
