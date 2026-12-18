@@ -61,11 +61,19 @@ const HELP: &[&str] = &[
     "                                  c.count += 1 changes it for every name it has",
     "  fn Counter.new(name: Str) -> Counter { ... }    a static function: Counter.new(\"a\")",
     "                                  Counter(\"a\") calls Counter.new too",
+    "  resource File { name: Str }     one owner; File.drop(self) runs when it is done:",
+    "  fn File.drop(self) { ... }        at the end of the owner's block, or drop(f)",
+    "  fn close(own f: File) { ... }   own takes a resource (f cannot be used after);",
+    "                                  other parameters only lend it for the call",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
     "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",
     "  f()?                            in a function: the value in a Some or Ok,",
     "                                  or return the None or Err",
+    "  trait Show { fn show(self) -> Str }    methods a type can have (a body is a default)",
+    "  impl Show for Point { fn show(self) -> Str { ... } }    gives Point the trait",
+    "  impl<T: Show> Show for List<T> { ... }    for every List whose items have Show",
+    "  fn show_all<T: Show>(xs: List<T>) -> Str { ... }    T must have Show: x.show()",
     "  types: Nil Bool Int Float Str Range List<T> Option<T> Result<T, E> fn(T) -> U",
     "Redefine a function and every caller uses the new one; a global may change",
     "its type only while nothing else uses it.",
@@ -118,10 +126,7 @@ impl Session {
         for (i, (stmt, shown)) in program.stmts.iter().zip(shown).enumerate() {
             let result = self.interp.run_top(stmt);
             // A resource made and not kept ends after it is shown.
-            let made = match &stmt.kind {
-                StmtKind::Expr(expr) if !is_place(expr) => true,
-                _ => false,
-            };
+            let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr));
             // What a statement shows counts against the output limit too.
             let shown = match (result, shown) {
                 (Err(e), _) => Err(e.report(multiline)),
@@ -189,6 +194,8 @@ impl Session {
                     };
                     format!("{kind} {name}")
                 }));
+                lines.extend(self.checker.traits().keys().map(|name| format!("trait {name}")));
+                lines.extend(self.checker.impls().map(|info| format!("impl {}", info.title)));
                 if lines.is_empty() {
                     lines.push("nothing defined yet".into());
                 }
@@ -199,6 +206,9 @@ impl Session {
             "show" if !arg.is_empty() => {
                 if let Some(b) = BUILTINS.iter().find(|b| b.name == arg) {
                     return vec![format!("{} (built in)", b.doc)];
+                }
+                if let Some(info) = self.checker.traits().get(arg) {
+                    return info.source.lines().map(String::from).collect();
                 }
                 if let Some(info) = self.checker.type_info(arg) {
                     return match info.source {

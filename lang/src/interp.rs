@@ -102,8 +102,9 @@ pub enum Flow {
 
 type Eval = Result<Value, Flow>;
 
-/// What the interpreter needs of records and enums: the order of each
-/// record's fields, and the names of cases.
+/// What the interpreter needs of records, enums and traits: the order of
+/// each record's fields, the enum each case belongs to, and the traits'
+/// default methods.
 #[derive(Clone, Default)]
 pub struct Types {
     records: HashMap<Rc<str>, Rc<[Rc<str>]>>,
@@ -111,7 +112,19 @@ pub struct Types {
     classes: HashSet<Rc<str>>,
     /// The classes above that are resources.
     resources: HashSet<Rc<str>>,
-    cases: HashSet<Rc<str>>,
+    cases: HashMap<Rc<str>, Rc<str>>,
+    traits: HashMap<Rc<str>, TraitDefaults>,
+}
+
+/// A trait's default methods, and the types that use them.
+#[derive(Clone, Default)]
+struct TraitDefaults {
+    /// Each default method, by its name.
+    methods: HashMap<Rc<str>, Rc<FnDef>>,
+    /// For each type with the trait, the defaults it uses.
+    users: HashMap<Rc<str>, Vec<Rc<str>>>,
+    /// For each type with the trait, every method its impl gave it.
+    impls: HashMap<Rc<str>, Vec<Rc<str>>>,
 }
 
 pub struct Interp {
@@ -188,39 +201,120 @@ impl Interp {
     /// Define a top-level program's functions, before any of it runs.
     pub fn hoist_globals(&mut self, program: &Block) {
         for stmt in &program.stmts {
-            match &stmt.kind {
-                StmtKind::Fn(def) => {
-                    let name = def.name.clone().expect("named");
-                    self.globals.insert(name, closure(def, None));
+            let StmtKind::Type(def) = &stmt.kind else {
+                continue;
+            };
+            match &def.body {
+                TypeBody::Record(fields) => {
+                    let names = fields.iter().map(|(f, _)| f.clone()).collect();
+                    self.types.records.insert(def.name.clone(), names);
+                    self.types.classes.remove(&def.name);
+                    self.types.resources.remove(&def.name);
                 }
-                StmtKind::Type(def) => match &def.body {
-                    TypeBody::Record(fields) => {
-                        let names = fields.iter().map(|(f, _)| f.clone()).collect();
-                        self.types.records.insert(def.name.clone(), names);
-                        self.types.classes.remove(&def.name);
+                TypeBody::Class(fields) | TypeBody::Resource(fields) => {
+                    let names = fields.iter().map(|(f, ..)| f.clone()).collect();
+                    self.types.records.insert(def.name.clone(), names);
+                    self.types.classes.insert(def.name.clone());
+                    if matches!(def.body, TypeBody::Resource(_)) {
+                        self.types.resources.insert(def.name.clone());
+                    } else {
                         self.types.resources.remove(&def.name);
                     }
-                    TypeBody::Class(fields) | TypeBody::Resource(fields) => {
-                        let names = fields.iter().map(|(f, ..)| f.clone()).collect();
-                        self.types.records.insert(def.name.clone(), names);
-                        self.types.classes.insert(def.name.clone());
-                        if matches!(def.body, TypeBody::Resource(_)) {
-                            self.types.resources.insert(def.name.clone());
-                        } else {
-                            self.types.resources.remove(&def.name);
+                }
+                TypeBody::Enum(cases) => {
+                    for (case, _) in cases {
+                        self.types.cases.insert(case.clone(), def.name.clone());
+                    }
+                }
+            }
+        }
+        // Traits before impls, which take their defaults. A trait defined
+        // again gives its new defaults to the types that use them.
+        for stmt in &program.stmts {
+            if let StmtKind::Trait(def) = &stmt.kind {
+                let entry = self.types.traits.entry(def.name.clone()).or_default();
+                entry.methods = def
+                    .methods
+                    .iter()
+                    .filter(|m| m.default)
+                    .map(|m| (Rc::from(m.def.method_name()), m.def.clone()))
+                    .collect();
+                for (key, methods) in &entry.users {
+                    for method in methods {
+                        if let Some(def) = entry.methods.get(method) {
+                            self.globals
+                                .insert(format!("{key}.{method}").into(), closure(def, None));
                         }
                     }
-                    TypeBody::Enum(cases) => {
-                        self.types.cases.extend(cases.iter().map(|(c, _)| c.clone()));
-                    }
-                },
-                _ => {}
+                }
+            }
+        }
+        // An impl defined again first loses the methods it gave its type:
+        // its trait may have dropped some.
+        for stmt in &program.stmts {
+            if let StmtKind::Impl(def) = &stmt.kind {
+                let entry = self.types.traits.entry(def.trait_name.clone()).or_default();
+                for method in entry.impls.remove(&def.target).unwrap_or_default() {
+                    self.globals.remove(&*format!("{}.{method}", def.target));
+                }
+                entry.impls.insert(
+                    def.target.clone(),
+                    def.methods.iter().map(|m| m.method_name().into()).collect(),
+                );
+                for method in &def.methods {
+                    let name = method.name.clone().expect("named");
+                    self.globals.insert(name, closure(method, None));
+                }
+                let entry = self.types.traits.entry(def.trait_name.clone()).or_default();
+                let inherited: Vec<Rc<str>> = entry
+                    .methods
+                    .keys()
+                    .filter(|m| !def.methods.iter().any(|d| d.method_name() == &***m))
+                    .cloned()
+                    .collect();
+                for method in &inherited {
+                    let name: Rc<str> = format!("{}.{method}", def.target).into();
+                    self.globals.insert(name, closure(&entry.methods[method], None));
+                }
+                entry
+                    .impls
+                    .get_mut(&def.target)
+                    .expect("inserted")
+                    .extend(inherited.iter().cloned());
+                entry.users.insert(def.target.clone(), inherited);
+            }
+        }
+        for stmt in &program.stmts {
+            if let StmtKind::Fn(def) = &stmt.kind {
+                let name = def.name.clone().expect("named");
+                self.globals.insert(name, closure(def, None));
             }
         }
     }
 
+    /// The name a value's type's methods go under, as the checker's
+    /// [`type_key`](crate::check::type_key): `Point`, `List`, `Option`.
+    fn type_key(&self, value: &Value) -> Option<Rc<str>> {
+        Some(match value {
+            Value::Nil => "Nil".into(),
+            Value::Bool(_) => "Bool".into(),
+            Value::Int(_) => "Int".into(),
+            Value::Float(_) => "Float".into(),
+            Value::Str(_) => "Str".into(),
+            Value::List(_) => "List".into(),
+            Value::Range(..) => "Range".into(),
+            Value::Record(record) => record.name.clone(),
+            Value::Object(object) => object.name.clone(),
+            Value::Case(case, _) => match built_in_case(case) {
+                Some(owner) => owner.into(),
+                None => self.types.cases.get(case)?.clone(),
+            },
+            Value::Fn(_) => return None,
+        })
+    }
+
     fn is_case(&self, name: &str) -> bool {
-        built_in_case(name).is_some() || self.types.cases.contains(name)
+        built_in_case(name).is_some() || self.types.cases.contains_key(name)
     }
 
     /// Run one top-level statement, for its value.
@@ -443,7 +537,7 @@ impl Interp {
                 Ok(Value::Nil)
             }
             // Defined when the block started.
-            StmtKind::Fn(_) | StmtKind::Type(_) => Ok(Value::Nil),
+            StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Value::Nil),
             StmtKind::Assign(Target::Var(name), op, value) => {
                 let mut value = self.take(value, env)?;
                 let old = self.lookup(name, env);
@@ -595,6 +689,21 @@ impl Interp {
                     Callee::Builtin => {
                         let (values, temps) = self.args_for(&all, None, env)?;
                         let value = self.call_builtin(name, values)?;
+                        self.drop_all(temps)?;
+                        value
+                    }
+                    // A trait's method: the one of the type the receiver
+                    // has, now. Trait methods lend all their parameters.
+                    Callee::Trait(name) => {
+                        let (values, temps) = self.args_for(&all, None, env)?;
+                        let method: Rc<str> = match self.type_key(&values[0]) {
+                            Some(key) => format!("{key}.{name}").into(),
+                            None => return self.fail(format!("a function has no method {name}")),
+                        };
+                        let value = match self.globals.get(&method).cloned() {
+                            Some(f) => self.call(&f, values)?,
+                            None => return self.fail(format!("no method {method}")),
+                        };
                         self.drop_all(temps)?;
                         value
                     }
