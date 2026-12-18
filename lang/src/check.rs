@@ -742,8 +742,11 @@ impl Checker {
                     return Err("only top-level functions can be generic".into());
                 }
                 let name = def.name.as_ref().expect("named");
+                if def.receiver.is_some() && !top {
+                    return Err("methods are defined at the top level, not inside a block".into());
+                }
                 if top {
-                    self.generics = def.generics.clone().into();
+                    self.generics = self.generics_of(def);
                 }
                 let ty = self.signature(def);
                 let ty = ty.and_then(|ty| self.define(name, ty, Kind::Fn));
@@ -840,12 +843,27 @@ impl Checker {
 
     /// A function's type from its signature: unknowns where it leaves
     /// types out.
+    /// A function's type parameters: a method's receiver can name some
+    /// (`List<T>`) or be one instance of its type (`List<Int>`).
+    fn generics_of(&self, def: &FnDef) -> Rc<[Rc<str>]> {
+        let Some(TypeExpr::Named(_, args)) = &def.receiver else {
+            return def.generics.clone().into();
+        };
+        let known = |name: &Rc<str>| {
+            args.iter()
+                .any(|a| matches!(a, TypeExpr::Named(n, _) if n == name))
+                && (BUILT_IN_TYPES.contains(&&**name) || self.types.contains_key(name))
+        };
+        def.generics.iter().filter(|g| !known(g)).cloned().collect()
+    }
+
     fn signature(&mut self, def: &FnDef) -> Checked<Ty> {
         let mut params = Vec::new();
-        for param in &def.params {
-            params.push(match &param.ty {
-                Some(te) => self.type_expr(te)?,
-                None if def.name.is_some() => {
+        for (i, param) in def.params.iter().enumerate() {
+            params.push(match (&param.ty, &def.receiver) {
+                (None, Some(receiver)) if i == 0 => self.type_expr(receiver)?,
+                (Some(te), _) => self.type_expr(te)?,
+                (None, _) if def.name.is_some() => {
                     return Err(format!(
                         "{}: give the parameter {} a type, like {}: Int",
                         def.name.as_deref().unwrap_or("fn"),
@@ -853,12 +871,12 @@ impl Checker {
                         param.name
                     ));
                 }
-                None => self.fresh(),
+                (None, _) => self.fresh(),
             });
         }
         let ret = match &def.ret {
             Some(te) => self.type_expr(te)?,
-            None if !def.generics.is_empty() => {
+            None if def.name.is_some() && !self.generics_of(def).is_empty() => {
                 return Err("generic functions need a result type: fn f<T>(x: T) -> T".into());
             }
             None => self.fresh(),
@@ -905,7 +923,7 @@ impl Checker {
                 let name = def.name.as_ref().expect("named");
                 let top = self.scopes.is_empty();
                 if top {
-                    self.generics = def.generics.clone().into();
+                    self.generics = self.generics_of(def);
                 }
                 let ty = match self.scopes.iter().rev().find_map(|s| s.get(name)) {
                     Some(local) => local.ty.clone(),
@@ -1144,10 +1162,7 @@ impl Checker {
                     }
                 }
             }
-            Expr::Method(receiver, name, args) => {
-                let args: Vec<&Expr> = std::iter::once(&**receiver).chain(args.iter()).collect();
-                self.call_named(name, &args)?
-            }
+            Expr::Method(receiver, name, args) => self.method_call(receiver, name, args)?,
             Expr::Index(base, index) => {
                 let base_ty = self.expr(base)?;
                 self.expect(index, &Ty::Int, "the index")?;
@@ -1355,8 +1370,10 @@ impl Checker {
                 "cannot tell the type of this, for its .{field}: add a type"
             )),
             ty => {
-                let hint = if builtins::find(field).is_some() || self.kind_of(field) == Some(Kind::Fn) {
-                    format!(": x.{field}() calls {field}(x)")
+                let method =
+                    type_key(&ty).is_some_and(|key| self.globals.contains_key(&*format!("{key}.{field}")));
+                let hint = if method || builtins::find(field).is_some() {
+                    format!(": call the method, like x.{field}()")
                 } else {
                     String::new()
                 };
@@ -1497,6 +1514,67 @@ impl Checker {
         }
     }
 
+    /// `receiver.name(args)`: the method `name` of the receiver's type, or
+    /// else the built-in `name` with the receiver first.
+    fn method_call(&mut self, receiver: &Expr, name: &Rc<str>, args: &[Expr]) -> Checked<Ty> {
+        let receiver_ty = self.expr(receiver)?;
+        let resolved = self.resolve(&receiver_ty);
+        if let Some(key) = type_key(&resolved) {
+            let method: Rc<str> = format!("{key}.{name}").into();
+            if let Some(scheme) = self.scheme_of(&method) {
+                let ty = self.instantiate(&scheme);
+                let Ty::Fn(params, ret) = ty else {
+                    return Err(format!("{method} is not a function"));
+                };
+                if params.len() != args.len() + 1 {
+                    let n = params.len() - 1;
+                    return Err(format!(
+                        "{method} takes {n} argument{}, not {}",
+                        if n == 1 { "" } else { "s" },
+                        args.len()
+                    ));
+                }
+                if !self.unify(&receiver_ty, &params[0]) {
+                    return Err(format!(
+                        "{method} works on {}, not {}",
+                        self.display(&params[0]),
+                        self.display(&receiver_ty)
+                    ));
+                }
+                for (i, (arg, param)) in args.iter().zip(params[1..].iter()).enumerate() {
+                    self.expect(arg, param, &format!("argument {} of {method}", i + 1))?;
+                }
+                return Ok((*ret).clone());
+            }
+        }
+        if let Some(builtin) = builtins::find(name) {
+            let mut tys = vec![receiver_ty];
+            for arg in args {
+                tys.push(self.expr(arg)?);
+            }
+            return (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"));
+        }
+        if let Ty::Var(_) = resolved {
+            return Err(format!(
+                "cannot tell the type of this, for its .{name}(): add a type"
+            ));
+        }
+        match type_key(&resolved) {
+            None => Err(format!("a {} has no methods", self.display(&receiver_ty))),
+            Some(key) => {
+                let hint = if self.kind_of(name) == Some(Kind::Fn) {
+                    format!(": {name}(x) calls the function {name}")
+                } else {
+                    format!(": fn {key}.{name}(self) defines one")
+                };
+                Err(format!(
+                    "{} has no method {name}{hint}",
+                    self.display(&receiver_ty)
+                ))
+            }
+        }
+    }
+
     /// A call of the function named `name`: a variable, a global or a
     /// built-in.
     fn call_named(&mut self, name: &Rc<str>, args: &[&Expr]) -> Checked<Ty> {
@@ -1573,6 +1651,22 @@ fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
         ),
         ty => ty.clone(),
     }
+}
+
+/// The name methods of `ty` go under: `List` for `List<Int>`. Functions,
+/// unknowns and type parameters have none.
+pub fn type_key(ty: &Ty) -> Option<&str> {
+    Some(match ty {
+        Ty::Nil => "Nil",
+        Ty::Bool => "Bool",
+        Ty::Int => "Int",
+        Ty::Float => "Float",
+        Ty::Str => "Str",
+        Ty::Range => "Range",
+        Ty::List(_) => "List",
+        Ty::Named(name, _) => name,
+        Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return None,
+    })
 }
 
 fn no_field(name: &str, field: &str, fields: &[(Rc<str>, Ty)]) -> String {

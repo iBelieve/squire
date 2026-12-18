@@ -1,17 +1,19 @@
 // The prelude: Squire's standard library, written in Squire and loaded
 // into every session. Redefine any of it to change it live.
 
-fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U> {
+// Lists.
+
+fn List<T>.map<U>(self, f: fn(T) -> U) -> List<U> {
     let out = []
-    for x in xs {
+    for x in self {
         out.push(f(x))
     }
     out
 }
 
-fn filter<T>(xs: List<T>, keep: fn(T) -> Bool) -> List<T> {
+fn List<T>.filter(self, keep: fn(T) -> Bool) -> List<T> {
     let out = []
-    for x in xs {
+    for x in self {
         if keep(x) {
             out.push(x)
         }
@@ -19,20 +21,20 @@ fn filter<T>(xs: List<T>, keep: fn(T) -> Bool) -> List<T> {
     out
 }
 
-fn reduce<T, A>(xs: List<T>, start: A, f: fn(A, T) -> A) -> A {
+fn List<T>.reduce<A>(self, start: A, f: fn(A, T) -> A) -> A {
     var acc = start
-    for x in xs {
+    for x in self {
         acc = f(acc, x)
     }
     acc
 }
 
-fn sum(xs: List<Int>) -> Int {
-    xs.reduce(0, fn(a, b) { a + b })
+fn List<Int>.sum(self) -> Int {
+    self.reduce(0, fn(a, b) { a + b })
 }
 
-fn contains<T>(xs: List<T>, item: T) -> Bool {
-    for x in xs {
+fn List<T>.contains(self, item: T) -> Bool {
+    for x in self {
         if x == item {
             return true
         }
@@ -40,27 +42,18 @@ fn contains<T>(xs: List<T>, item: T) -> Bool {
     false
 }
 
-fn reverse<T>(xs: List<T>) -> List<T> {
+fn List<T>.reverse(self) -> List<T> {
     let out = []
-    var i = xs.len()
+    var i = self.len()
     while i > 0 {
         i -= 1
-        out.push(xs[i])
+        out.push(self[i])
     }
     out
 }
 
-// Option and Result.
-
-fn unwrap_or<T>(x: Option<T>, default: T) -> T {
-    match x {
-        Some(value) => value
-        None => default
-    }
-}
-
-fn find<T>(xs: List<T>, test: fn(T) -> Bool) -> Option<T> {
-    for x in xs {
+fn List<T>.find(self, test: fn(T) -> Bool) -> Option<T> {
+    for x in self {
         if test(x) {
             return Some(x)
         }
@@ -68,6 +61,15 @@ fn find<T>(xs: List<T>, test: fn(T) -> Bool) -> Option<T> {
     None
 }
 
-fn get<T>(xs: List<T>, i: Int) -> Option<T> {
-    if i >= 0 && i < xs.len() { Some(xs[i]) } else { None }
+fn List<T>.get(self, i: Int) -> Option<T> {
+    if i >= 0 && i < self.len() { Some(self[i]) } else { None }
+}
+
+// Option.
+
+fn Option<T>.unwrap_or(self, default: T) -> T {
+    match self {
+        Some(value) => value
+        None => default
+    }
 }

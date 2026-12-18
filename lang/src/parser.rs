@@ -3,7 +3,8 @@
 //! ```text
 //! program  = { stmt (NEWLINE | ";") }
 //! stmt     = ("let" | "var") NAME [":" type] "=" expr
-//!          | "fn" NAME ["<" NAME {"," NAME} ">"] "(" params ")" ["->" type] block
+//!          | "fn" [TYPE ["<" NAME {"," NAME} ">"] "."] NAME ["<" NAME {"," NAME} ">"]
+//!            "(" params ")" ["->" type] block       (with TYPE: a method, self first)
 //!          | "record" NAME "{" {NAME ":" type ","} "}"
 //!          | "enum" NAME "{" {NAME ["(" type ")"] ","} "}"
 //!          | "return" [expr] | "break" | "continue"
@@ -369,23 +370,28 @@ impl Parser<'_> {
         let start = self.tokens[self.at].pos;
         let line = self.line();
         self.expect(&Tok::Fn)?;
-        let name = match self.peek() {
+        let mut name = match self.peek() {
             Tok::Ident(_) => Some(self.name()?),
             _ => None,
         };
         let mut generics: Vec<Rc<str>> = Vec::new();
-        if name.is_some() && self.eat(&Tok::Lt) {
-            loop {
-                let name = self.name()?;
-                if generics.contains(&name) {
-                    return Err(self.error(format!("two type parameters named {name}")));
-                }
-                generics.push(name);
-                if !self.eat(&Tok::Comma) {
-                    break;
-                }
-            }
-            self.expect(&Tok::Gt)?;
+        if name.is_some() {
+            self.type_params(&mut generics)?;
+        }
+        // A method: `fn Type.name(self, ...)`, or `fn List<T>.name(self)`,
+        // where the type's parameters are the function's first ones.
+        let mut receiver = None;
+        if let Some(ty) = &name
+            && self.eat(&Tok::Dot)
+        {
+            let args = generics
+                .iter()
+                .map(|g| TypeExpr::Named(g.clone(), Vec::new()))
+                .collect();
+            receiver = Some(TypeExpr::Named(ty.clone(), args));
+            let method = self.name()?;
+            name = Some(format!("{ty}.{method}").into());
+            self.type_params(&mut generics)?;
         }
         self.expect(&Tok::LParen)?;
         let mut params: Vec<Param> = Vec::new();
@@ -393,6 +399,11 @@ impl Parser<'_> {
             let name = self.name()?;
             if params.iter().any(|p| p.name == name) {
                 return Err(self.error(format!("two parameters named {name}")));
+            }
+            if &*name == "self" && (receiver.is_none() || !params.is_empty()) {
+                return Err(
+                    self.error("self is a method's first parameter: fn Point.norm(self) -> Int".into())
+                );
             }
             let ty = if self.eat(&Tok::Colon) {
                 Some(self.ty()?)
@@ -405,6 +416,9 @@ impl Parser<'_> {
             }
         }
         self.expect(&Tok::RParen)?;
+        if receiver.is_some() && params.first().is_none_or(|p| &*p.name != "self") {
+            return Err(self.error("a method's first parameter is self: fn Point.norm(self) -> Int".into()));
+        }
         let ret = if self.eat(&Tok::Arrow) {
             Some(self.ty()?)
         } else {
@@ -415,6 +429,7 @@ impl Parser<'_> {
         let end = self.tokens[self.at - 1].pos + 1;
         Ok(Rc::new(FnDef {
             name,
+            receiver,
             generics,
             params,
             ret,
@@ -422,6 +437,24 @@ impl Parser<'_> {
             source: self.source[start..end].into(),
             line,
         }))
+    }
+
+    /// `<T, U>`, if there, added to `generics`.
+    fn type_params(&mut self, generics: &mut Vec<Rc<str>>) -> Parsed<()> {
+        if !self.eat(&Tok::Lt) {
+            return Ok(());
+        }
+        loop {
+            let name = self.name()?;
+            if generics.contains(&name) {
+                return Err(self.error(format!("two type parameters named {name}")));
+            }
+            generics.push(name);
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::Gt)
     }
 
     fn expr(&mut self) -> Parsed<Expr> {

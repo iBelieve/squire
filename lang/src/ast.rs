@@ -18,7 +18,8 @@ pub enum Expr {
     Or(Box<Expr>, Box<Expr>),
     Range(Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
-    /// `x.f(args)`: calls `f(x, args)`.
+    /// `x.f(args)`: the method `f` of `x`'s type (`fn Type.f(self, ...)`),
+    /// or else the built-in `f(x, args)`.
     Method(Box<Expr>, Rc<str>, Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Block(Block),
@@ -166,7 +167,11 @@ pub enum Target {
 /// A function: named by a `fn` statement, or a value (`fn(x) { ... }`).
 #[derive(Debug)]
 pub struct FnDef {
+    /// Its name; a method's is `Type.name`.
     pub name: Option<Rc<str>>,
+    /// A method's receiver, the type of `self`: `List<T>` in
+    /// `fn List<T>.first(self) -> T`.
+    pub receiver: Option<TypeExpr>,
     /// Type parameters: `fn first<T>(xs: List<T>) -> T`.
     pub generics: Vec<Rc<str>>,
     pub params: Vec<Param>,

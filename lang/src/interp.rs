@@ -11,7 +11,7 @@ use crate::builtins;
 use crate::check::built_in_case;
 use crate::value::{Closure, Record, Value, equal};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// How many steps one input may take before it is stopped.
@@ -101,7 +101,8 @@ type Eval = Result<Value, Flow>;
 #[derive(Clone, Default)]
 pub struct Types {
     records: HashMap<Rc<str>, Rc<[Rc<str>]>>,
-    cases: HashSet<Rc<str>>,
+    /// Each case, and its enum.
+    cases: HashMap<Rc<str>, Rc<str>>,
 }
 
 pub struct Interp {
@@ -154,7 +155,8 @@ impl Interp {
                         self.types.records.insert(def.name.clone(), names);
                     }
                     TypeBody::Enum(cases) => {
-                        self.types.cases.extend(cases.iter().map(|(c, _)| c.clone()));
+                        let cases = cases.iter().map(|(c, _)| (c.clone(), def.name.clone()));
+                        self.types.cases.extend(cases);
                     }
                 },
                 _ => {}
@@ -163,7 +165,26 @@ impl Interp {
     }
 
     fn is_case(&self, name: &str) -> bool {
-        built_in_case(name).is_some() || self.types.cases.contains(name)
+        built_in_case(name).is_some() || self.types.cases.contains_key(name)
+    }
+
+    /// The name `value`'s methods go under: its type's.
+    fn type_key(&self, value: &Value) -> Option<Rc<str>> {
+        Some(match value {
+            Value::Nil => "Nil".into(),
+            Value::Bool(_) => "Bool".into(),
+            Value::Int(_) => "Int".into(),
+            Value::Float(_) => "Float".into(),
+            Value::Str(_) => "Str".into(),
+            Value::Range(..) => "Range".into(),
+            Value::List(_) => "List".into(),
+            Value::Record(record) => record.name.clone(),
+            Value::Case(case, _) => match built_in_case(case) {
+                Some(owner) => owner.into(),
+                None => self.types.cases.get(case)?.clone(),
+            },
+            Value::Fn(_) => return None,
+        })
     }
 
     /// Run one top-level statement, for its value.
@@ -379,8 +400,17 @@ impl Interp {
                 }
             }
             Expr::Method(receiver, name, args) => {
-                let args: Vec<&Expr> = std::iter::once(&**receiver).chain(args.iter()).collect();
-                self.call_named(name, &args, env)?
+                let receiver = self.expr(receiver, env)?;
+                let method = self
+                    .type_key(&receiver)
+                    .and_then(|key| self.globals.get(&*format!("{key}.{name}")).cloned());
+                let args: Vec<&Expr> = args.iter().collect();
+                let mut values = vec![receiver];
+                values.append(&mut self.args(&args, env)?);
+                match method {
+                    Some(f) => self.call(&f, values)?,
+                    None => self.call_builtin(name, values)?,
+                }
             }
             Expr::Index(base, index) => {
                 let base = self.expr(base, env)?;
@@ -600,18 +630,22 @@ impl Interp {
                 Ok(Value::Case(name.into(), value))
             }
             None => {
-                let Some(builtin) = builtins::find(name) else {
-                    return self.fail(format!("{name} has no value yet (its definition has not run)"));
-                };
                 let args = self.args(args, env)?;
-                if builtin.walks {
-                    self.charge(args.iter().map(size).sum())?;
-                }
-                match (builtin.run)(self, args) {
-                    Ok(value) => Ok(value),
-                    Err(message) => self.fail(format!("{name}: {message}")),
-                }
+                self.call_builtin(name, args)
             }
+        }
+    }
+
+    fn call_builtin(&mut self, name: &str, args: Vec<Value>) -> Eval {
+        let Some(builtin) = builtins::find(name) else {
+            return self.fail(format!("{name} has no value yet (its definition has not run)"));
+        };
+        if builtin.walks {
+            self.charge(args.iter().map(size).sum())?;
+        }
+        match (builtin.run)(self, args) {
+            Ok(value) => Ok(value),
+            Err(message) => self.fail(format!("{name}: {message}")),
         }
     }
 

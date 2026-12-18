@@ -184,7 +184,10 @@ fn type_errors_stop_a_program_before_it_runs() {
         one("fn f<T>(x: T) -> Int { x }"),
         "type error: f should return Int, but its last line is T"
     );
-    assert_eq!(one("1.x()"), "type error: no function named x");
+    assert_eq!(
+        one("1.x()"),
+        "type error: Int has no method x: fn Int.x(self) defines one"
+    );
     assert_eq!(
         one("let a = 1\nlet b: Str = a"),
         "type error: line 2: b should be Str, not Int"
@@ -350,7 +353,7 @@ fn commands() {
         ["fn sq(x: Int) -> Int {", "  x * x", "}"]
     );
     assert_eq!(lines(&mut session, ":show n"), ["let n: Int = 3"]);
-    assert!(lines(&mut session, ":show map")[0].starts_with("fn map<T, U>"));
+    assert!(lines(&mut session, ":show List.map")[0].starts_with("fn List<T>.map<U>"));
     assert_eq!(lines(&mut session, ":type sq(n) > 2"), ["Bool"]);
     assert_eq!(lines(&mut session, ":type [].len()"), ["Int"]);
     assert_eq!(lines(&mut session, ":reset"), ["forgot your definitions"]);
@@ -840,6 +843,77 @@ fn long_chains_of_records_print_compare_and_go() {
     assert_eq!(
         session.eval(":reset"),
         Outcome::Done(vec!["forgot your definitions".into()])
+    );
+}
+
+#[test]
+fn methods_belong_to_their_type() {
+    let types = "record Cat { name: Str }\nrecord Car { name: Str, year: Int }";
+    let methods = "fn Cat.describe(self) -> Str { \"{self.name} the cat\" }\nfn Car.describe(self) -> Str { \"a {self.year} {self.name}\" }";
+    // The same name on two types, and as a global function too.
+    assert_eq!(
+        eval(&[
+            types,
+            methods,
+            "fn describe() -> Str { \"neither\" }",
+            "[Cat { name: \"Tom\" }.describe(), Car { name: \"Mini\", year: 1965 }.describe(), describe()]"
+        ]),
+        [r#"["Tom the cat", "a 1965 Mini", "neither"] : List<Str>"#]
+    );
+    // Built-in types take methods too, generic or for one instance.
+    assert_eq!(
+        eval(&[
+            "fn List<T>.second(self) -> Option<T> { self.get(1) }",
+            "[[1, 2].second(), [3].second()]"
+        ]),
+        ["[Some(2), None] : List<Option<Int>>"]
+    );
+    assert_eq!(
+        eval(&["fn Str.shout(self) -> Str { \"{self}!\" }", "\"hi\".shout()"]),
+        ["\"hi!\" : Str"]
+    );
+    assert_eq!(
+        one("[\"a\"].sum()"),
+        "type error: List.sum works on List<Int>, not List<Str>"
+    );
+    assert_eq!(
+        eval(&[types, "Cat { name: \"Tom\" }.year()"]),
+        ["type error: Cat has no method year: fn Cat.year(self) defines one"]
+    );
+    assert_eq!(
+        eval(&[types, "fn f(c: Cat) -> Int { 1 }", "Cat { name: \"Tom\" }.f()"]),
+        ["type error: Cat has no method f: f(x) calls the function f"]
+    );
+    // A method can be redefined live, and its callers follow.
+    assert_eq!(
+        eval(&[
+            types,
+            methods,
+            "fn hello(c: Cat) -> Str { c.describe() }",
+            "fn Cat.describe(self) -> Str { \"{self.name}, a cat\" }",
+            "hello(Cat { name: \"Tom\" })"
+        ]),
+        ["\"Tom, a cat\" : Str"]
+    );
+    assert_eq!(
+        one("fn Cat.x(c) -> Int { 1 }"),
+        "syntax error: a method's first parameter is self: fn Point.norm(self) -> Int"
+    );
+    assert_eq!(
+        one("fn f(self) -> Int { 1 }"),
+        "syntax error: self is a method's first parameter: fn Point.norm(self) -> Int"
+    );
+    assert_eq!(
+        eval(&[types, "fn f() { fn Cat.x(self) {} }"]),
+        ["type error: methods are defined at the top level, not inside a block"]
+    );
+    assert_eq!(
+        one("[1].len"),
+        "type error: a List<Int> has no field len: call the method, like x.len()"
+    );
+    assert_eq!(
+        one("fn Nope.x(self) {}"),
+        "type error: unknown type Nope (the types: Nil, Bool, Int, Float, Str, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
     );
 }
 
