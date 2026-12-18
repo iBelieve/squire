@@ -34,7 +34,7 @@
 # Cranelift in the background. Winch cannot compile GC code, so the GC
 # component gets Cranelift's code from the start.
 #
-# With init done, the kernel counts seconds while the spinners keep running:
+# With init done, the kernel waits some seconds while the spinners keep running:
 # both must keep making progress, which only the timer preempting them
 # allows (milestone 6). Meanwhile the test types into the serial console:
 # commands for the shell, one of which reads entropy through the virtio-rng
@@ -96,7 +96,10 @@ fi
 # optimized and saved too. Compiling 22 components on the device takes
 # about 35 seconds with Winch (several minutes with the compiler on
 # Pulley), and CI runners can be 2.5 times slower than that; a debug
-# kernel took 12 minutes to finish init on CI.
+# kernel took 12 minutes to finish init on CI. The compiled code that init
+# keeps on disk is saved in the background behind the typing: with 120
+# seconds the kernel powered off before the shell's was saved, and the
+# second boot found it missing.
 if [[ "$profile" == debug ]]; then
     seconds="${SQUIRE_TEST_SECONDS:-300}"
     timeout_s="${SQUIRE_TEST_TIMEOUT:-1800}"
@@ -675,7 +678,7 @@ expected=(
     "[fib] the first 12: [0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89]"
     "fib finished"
 )
-expected+=("tick ${seconds}s (" "test run complete")
+expected+=("ran ${seconds}s after init (" "test run complete")
 line=0
 for pattern in "${expected[@]}"; do
     found=$(tr -d '\r' <"$log" | tail -n "+$((line + 1))" | grep -n -m1 -F -- "$pattern" | cut -d: -f1 || true)
@@ -762,8 +765,8 @@ for spinner in spinner-1 spinner-2; do
     sort -n -c <<<"$rounds" 2>/dev/null || fail "$spinner's count went down"
 done
 # And the kernel counted preemptions while it ran.
-grep -qE "^tick ${seconds}s \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
-    fail "expected preemptions in the last tick line"
+grep -qE "^ran ${seconds}s after init \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
+    fail "expected preemptions in the kernel's last line"
 # Nothing failed but what the test graph makes fail. (That Winch cannot
 # compile the GC components was checked above.)
 failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" |
@@ -813,10 +816,14 @@ fi
 
 # Second boot, the same disk: the components compiled after the store
 # started in the first boot come from the disk now (init, the block driver
-# and the store are compiled again: they start before the store).
+# and the store are compiled again: they start before the store). When
+# the first boot powered off before it saved Cranelift's code, the second
+# optimizes those components again in the background and saves them through
+# the store, and the shell's cat waits its turn at the store: on a slow CI
+# runner, that took more than 5 seconds, so the second boot gets 30.
 first_log=$log
 log="$log.second"
-boot "test-exit-after=5 -- system/boot.graph" second_typist
+boot "test-exit-after=30 -- system/boot.graph" second_typist
 check_disk
 expected=(
     "wasm: compiled virtio-blk ("

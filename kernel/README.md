@@ -46,7 +46,7 @@ Wasmtime needs very little from the kernel (`wasm.rs`): a heap, two thread-local
 ```sh
 cargo run              # debug build
 cargo run --release
-SQUIRE_CMDLINE="test-exit-after=3" cargo run   # power off 3 seconds after init has finished
+SQUIRE_CMDLINE="test-exit-after=3" cargo run   # power off 3 seconds after init has finished, with a count of timer interrupts and preemptions
 SQUIRE_CMDLINE="compiler=pulley" cargo run      # the compiler as Pulley bytecode, as before milestone 7 (about 17x slower)
 SQUIRE_CMDLINE="-- system/demos.graph system/boot.graph" cargo run   # words after -- are init's arguments: the graphs to follow
 SQUIRE_GDB=1 cargo run # wait for gdb: gdb ../target/aarch64-unknown-none/debug/squire-kernel -ex 'target remote :1234'
