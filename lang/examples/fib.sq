@@ -10,8 +10,8 @@ fn fib(n: Int) -> Int {
 
 fn fibs(count: Int) -> List<Int> {
     var xs = [0, 1]
-    while len(xs) < count {
-        xs.push(xs[len(xs) - 1] + xs[len(xs) - 2])
+    while xs.len() < count {
+        xs.push(xs[xs.len() - 1] + xs[xs.len() - 2])
     }
     xs
 }

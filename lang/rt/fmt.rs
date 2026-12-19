@@ -168,7 +168,7 @@ pub extern "C" fn sq_fmt_u64(n: u64, out: *mut u8) -> usize {
     write(out, 20, format_args!("{n}"))
 }
 
-/// `bits` in hex, with at least `digits` digits (`hex(x)`). At most 16
+/// `bits` in hex, with at least `digits` digits (`x.hex()`). At most 16
 /// bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn sq_fmt_hex(bits: u64, digits: usize, out: *mut u8) -> usize {
@@ -198,6 +198,18 @@ pub unsafe extern "C" fn sq_debug_str(ptr: *const u8, len: usize, out: *mut u8) 
     // SAFETY: as the caller promises.
     let s = unsafe { text(ptr, len) };
     write(out, 6 * len + 2, format_args!("{s:?}"))
+}
+
+/// A character quoted as source text (Rust's `{:?}`): at most 16 bytes.
+///
+/// # Safety
+///
+/// `out` has room for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sq_debug_char(c: u32, out: *mut u8) -> usize {
+    // Squire's Chars are scalar values.
+    let c = char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER);
+    write(out, 16, format_args!("{c:?}"))
 }
 
 /// Parse an Int as `int(s)` does (around spaces); 1 if it is one.

@@ -12,6 +12,7 @@ members = [
     "apps/ping",
     "apps/beat",
     "components/pong",
+    "components/wasi-adapter",
     "drivers/pl011",
     "drivers/virtio-rng",
     "drivers/virtio-blk",
