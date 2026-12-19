@@ -19,15 +19,7 @@ fn interpret(source: &str) -> Run {
     checker.check_program(&program).expect("the program checks");
     let mut interp = Interp::default();
     interp.hoist_globals(&prelude);
-    interp.start();
-    interp.hoist_globals(&program);
-    let mut error = None;
-    for stmt in &program.stmts {
-        if let Err(e) = interp.run_top(stmt) {
-            error = Some(e.message);
-            break;
-        }
-    }
+    let error = interp.run_program(&program).err();
     (std::mem::take(&mut interp.output), error)
 }
 
@@ -485,19 +477,6 @@ fn bit_operators_on_int() {
 }
 
 #[test]
-fn sized_integers_are_not_compiled_yet() {
-    let error = super::module("let b: U8 = 200\nprint(b)").unwrap_err();
-    assert!(error.contains("not compiled yet"), "{error}");
-    assert!(super::module("fn f(b: Bytes) -> Int { 1 }\nprint(2)").is_ok());
-}
-
-#[test]
-fn resources_are_not_compiled_yet() {
-    let error = super::module("resource Log { var n: Int }\nlet l = Log { n: 1 }\nprint(l.n)").unwrap_err();
-    assert!(error.contains("resources are not compiled yet"), "{error}");
-}
-
-#[test]
 fn loops_walk_a_copy() {
     agree("let xs = [1, 2, 3]\nfor x in xs { xs[2] = 99\nprint(x) }\nprint(xs)");
     agree("let xs = [1, 2, 3]\nfor x in xs { if x == 1 { xs.pop()\nxs.push(7) }\nprint(x) }\nprint(xs)");
@@ -755,6 +734,771 @@ fn programs_are_components_in_the_app_world() {
     assert_eq!(store.data(), &["hi 42"]);
 }
 
+// The shared test programs, `lang/programs`: each runs through the
+// interpreter and the compiler, which must agree with each other and with
+// the expected output, and together they must cover the language.
+
+/// The cases of each test program: a file holds several, between lines
+/// of `---`, each run on its own.
+fn programs() -> Vec<(std::path::PathBuf, Vec<String>)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("programs");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("lang/programs")
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "sq"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).expect("a test program");
+            (path, split_cases(&text))
+        })
+        .collect()
+}
+
+fn split_cases(text: &str) -> Vec<String> {
+    let mut cases = vec![String::new()];
+    for line in text.lines() {
+        if line == "---" {
+            cases.push(String::new());
+        } else {
+            let case = cases.last_mut().expect("a case");
+            case.push_str(line);
+            case.push('\n');
+        }
+    }
+    cases
+}
+
+/// A run as its `.out` file shows it: the lines printed, then the error
+/// it stopped with, if any.
+fn out_text(run: &Run) -> String {
+    let mut text = String::new();
+    for line in &run.0 {
+        text.push_str(line);
+        text.push('\n');
+    }
+    if let Some(error) = &run.1 {
+        text.push_str(&format!("error: {error}\n"));
+    }
+    text
+}
+
+/// Each test program's cases, run both ways, against its `.out` file
+/// (`SQUIRE_BLESS=1` writes the interpreter's output there instead).
+#[test]
+fn programs_run_the_same_both_ways() {
+    let bless = std::env::var_os("SQUIRE_BLESS").is_some();
+    let jobs: Vec<(usize, usize, String)> = programs()
+        .iter()
+        .enumerate()
+        .flat_map(|(f, (_, cases))| {
+            cases
+                .iter()
+                .enumerate()
+                .map(move |(i, case)| (f, i, case.clone()))
+        })
+        .collect();
+    let files = programs();
+    // The cases in parallel: compiling each is slow in debug builds.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = Mutex::new(vec![None; jobs.len()]);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((_, _, case)) = jobs.get(n) else { break };
+                    let owned = case.clone();
+                    let interpreted = std::thread::Builder::new()
+                        .stack_size(256 << 20)
+                        .spawn(move || interpret(&owned))
+                        .unwrap()
+                        .join()
+                        .unwrap();
+                    let got = compiled(case);
+                    results.lock().unwrap()[n] = Some((interpreted, got));
+                }
+            });
+        }
+    });
+    let results = results.into_inner().unwrap();
+    let mut failures = Vec::new();
+    for (f, (path, cases)) in files.iter().enumerate() {
+        let name = path.file_name().unwrap().to_string_lossy();
+        let mut outs = Vec::new();
+        for (i, case) in cases.iter().enumerate() {
+            let n = jobs.iter().position(|(jf, ji, _)| *jf == f && *ji == i).unwrap();
+            let (interpreted, got) = results[n].clone().expect("every case ran");
+            if got != interpreted {
+                failures.push(format!(
+                    "{name}, case {}: the compiler printed\n{}the interpreter\n{}\n{case}",
+                    i + 1,
+                    out_text(&got),
+                    out_text(&interpreted)
+                ));
+            }
+            outs.push(out_text(&interpreted));
+        }
+        let out_path = path.with_extension("out");
+        let text = outs.join("---\n");
+        if bless {
+            std::fs::write(&out_path, &text).unwrap();
+            continue;
+        }
+        let expected = std::fs::read_to_string(&out_path).unwrap_or_default();
+        if expected != text {
+            let expected = split_cases(&expected);
+            for (i, (got, case)) in outs.iter().zip(cases).enumerate() {
+                if expected.get(i) != Some(got) {
+                    failures.push(format!(
+                        "{name}, case {}: expected\n{}got\n{got}\n{case}",
+                        i + 1,
+                        expected.get(i).map_or("(nothing)\n", |s| s)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures (SQUIRE_BLESS=1 updates the .out files):\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+/// What the language has that coverage counts, but the compiler does not
+/// compile yet, so the test programs cannot cover it.
+const NOT_YET: &[&str] = &[];
+
+/// The test programs together use every form of syntax, and every
+/// operator and built-in on every kind of type the checker lets it take
+/// (see `coverage`).
+#[test]
+fn programs_cover_the_language() {
+    use super::coverage;
+    use crate::types::{Ty, Width};
+    coverage::watch();
+    for (path, cases) in programs() {
+        for (i, case) in cases.iter().enumerate() {
+            if let Err(e) = super::module(case) {
+                panic!("{}, case {}: {e}\n{case}", path.display(), i + 1);
+            }
+        }
+    }
+    let seen = coverage::seen();
+
+    // What there is to cover: syntax and literals...
+    let mut wanted: std::collections::BTreeSet<String> =
+        coverage::FORMS.iter().map(|f| f.to_string()).collect();
+    for width in Width::ALL {
+        wanted.insert(format!("integer {}", width.name()));
+    }
+    for (name, _) in crate::builtins::PLACE_FORMS {
+        wanted.insert(format!("call {name} var"));
+        wanted.insert(format!("call {name} field"));
+    }
+    // ...and each operator, indexing, loop and integer pattern on each
+    // kind of type the checker takes, trying one of each.
+    let mut checker = Checker::default();
+    checker.check_program(&parse(PRELUDE).unwrap()).unwrap();
+    let defs = "record Rec { a: Int }\nenum Shape { Dot, Box(Int) }\nclass Counter { var n: Int }\nresource Res { n: Int }";
+    checker.check_program(&parse(defs).unwrap()).unwrap();
+    let mut samples = vec![
+        Ty::Nil,
+        Ty::Bool,
+        Ty::Int,
+        Ty::Float,
+        Ty::Str,
+        Ty::Bytes,
+        Ty::Range,
+    ];
+    samples.extend(
+        Width::ALL
+            .iter()
+            .filter(|w| **w != Width::S64)
+            .map(|w| Ty::Sized(*w)),
+    );
+    for item in [
+        Ty::Int,
+        Ty::Sized(Width::U8),
+        Ty::Sized(Width::U64),
+        Ty::Float,
+        Ty::Str,
+        Ty::named("Rec", vec![]),
+    ] {
+        samples.push(Ty::list(item));
+    }
+    for name in ["Rec", "Shape", "Counter", "Res"] {
+        samples.push(Ty::named(name, vec![]));
+    }
+    samples.push(Ty::option(Ty::Int));
+    samples.push(Ty::result(Ty::Int, Ty::Str));
+    samples.push(Ty::func(vec![Ty::Int], Ty::Int));
+    samples.push(Ty::tuple(vec![Ty::Int, Ty::Str]));
+    let kind = |c: &Checker, ty: &Ty| coverage::kind(c, ty);
+    let probe = |checker: &mut Checker, source: String| match parse(&source) {
+        Ok(program) => checker.check_program(&program).is_ok(),
+        Err(e) => panic!("{source}: {e}"),
+    };
+    use crate::ast::BinOp::*;
+    for l in &samples {
+        for op in [
+            Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, BitAnd, BitOr, BitXor, Shl, Shr,
+        ] {
+            for r in &samples {
+                if (r != l && !matches!(op, Shl | Shr)) || (r.width().is_none() && matches!(op, Shl | Shr)) {
+                    continue;
+                }
+                if probe(
+                    &mut checker,
+                    format!("fn probe(a: {l}, b: {r}) {{ let x = a {op} b }}"),
+                ) {
+                    wanted.insert(format!("binary {op} {} {}", kind(&checker, l), kind(&checker, r)));
+                }
+            }
+        }
+        for op in ["-", "!"] {
+            if probe(&mut checker, format!("fn probe(a: {l}) {{ let x = {op}a }}")) {
+                wanted.insert(format!("unary {op} {}", kind(&checker, l)));
+            }
+        }
+        let k = kind(&checker, l);
+        for (key, source) in [
+            ("index", format!("fn probe(a: {l}) {{ let x = a[0] }}")),
+            ("index=", format!("fn probe(a: {l}) {{ a[0] = a[0] }}")),
+            (
+                "for",
+                format!("fn probe(a: {l}) {{ for x in a {{ let y = 1 }} }}"),
+            ),
+            (
+                "pattern integer",
+                format!("fn probe(a: {l}) {{ let x = match a {{ 1 => 0, _ => 1 }} }}"),
+            ),
+        ] {
+            if probe(&mut checker, source) {
+                wanted.insert(format!("{key} {k}"));
+            }
+        }
+    }
+    // ...and each built-in, by the kinds each argument can be (a built-in
+    // taking any number of anything, like print, for one argument).
+    for builtin in crate::builtins::BUILTINS {
+        let takes = |checker: &mut Checker, args: &[Ty]| (builtin.check)(checker, args).is_ok();
+        let variadic = takes(&mut checker, &[]) && takes(&mut checker, &[Ty::Int, Ty::Int, Ty::Int]);
+        let most = if variadic { 1 } else { 3 };
+        for n in 0..=most {
+            let mut args = vec![0; n];
+            loop {
+                let tys: Vec<Ty> = args.iter().map(|&i| samples[i].clone()).collect();
+                if takes(&mut checker, &tys) {
+                    wanted.insert(format!("call {}/{n}", builtin.name));
+                    for (i, ty) in tys.iter().enumerate() {
+                        wanted.insert(format!("call {}/{n} {i} {}", builtin.name, kind(&checker, ty)));
+                    }
+                }
+                // The next combination.
+                let mut i = 0;
+                while i < n {
+                    args[i] += 1;
+                    if args[i] < samples.len() {
+                        break;
+                    }
+                    args[i] = 0;
+                    i += 1;
+                }
+                if i == n {
+                    break;
+                }
+            }
+        }
+    }
+    let missing: Vec<&String> = wanted
+        .iter()
+        .filter(|w| !seen.contains(*w) && !NOT_YET.iter().any(|n| w.contains(n)))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the test programs in lang/programs do not cover {} things the language has:\n{}",
+        missing.len(),
+        missing
+            .iter()
+            .map(|m| format!("  {m}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+#[test]
+fn a_file_that_names_a_world_is_not_a_program() {
+    let err = super::module("// The to-do list.\nworld squire:todo/service\n\nfn all() -> Int { 1 }")
+        .err()
+        .unwrap();
+    assert!(
+        err.starts_with("this file is a component of the world squire:todo/service:"),
+        "{err}"
+    );
+}
+
+// Files of a world (`crate::module`): interpreted, as `lang/runtime` runs
+// them, and compiled to a component (`super::world_module`), they must
+// print the same and give the same results. `lang/worlds/abi.sq` passes
+// every WIT type both ways.
+
+/// An argument for an export: the same value for both.
+#[derive(Clone)]
+enum Arg {
+    Bool(bool),
+    S8(i8),
+    S32(i32),
+    U8(u8),
+    F32(f32),
+    F64(f64),
+    Char(char),
+    Str(&'static str),
+    /// `option`: none or some.
+    Opt(Option<Box<Arg>>),
+    /// A WIT `enum`'s case.
+    Enum(&'static str),
+    /// A WIT `variant`'s case.
+    Case(&'static str, Option<Box<Arg>>),
+    /// What an earlier call returned.
+    Prev(usize),
+}
+
+impl Arg {
+    fn value(&self, results: &[crate::value::Value]) -> crate::value::Value {
+        use crate::types::Width;
+        use crate::value::{Held, Value};
+        match self {
+            Arg::Bool(b) => Value::Bool(*b),
+            Arg::S8(n) => Value::of_bits(Width::S8, *n as u8 as u64),
+            Arg::S32(n) => Value::of_bits(Width::S32, *n as u32 as u64),
+            Arg::U8(n) => Value::of_bits(Width::U8, (*n).into()),
+            Arg::F32(x) => Value::Float((*x).into()),
+            Arg::F64(x) => Value::Float(*x),
+            Arg::Char(c) => Value::str(&c.to_string()),
+            Arg::Str(s) => Value::str(s),
+            Arg::Opt(None) => Value::Case("None".into(), None),
+            Arg::Opt(Some(a)) => Value::Case("Some".into(), Some(Held::new(a.value(results)))),
+            Arg::Enum(name) => Value::Case(crate::module::type_name(name).into(), None),
+            Arg::Case(name, held) => Value::Case(
+                crate::module::type_name(name).into(),
+                held.as_ref().map(|a| Held::new(a.value(results))),
+            ),
+            Arg::Prev(i) => results[*i].clone(),
+        }
+    }
+
+    fn val(&self, results: &[wasmtime::component::Val]) -> wasmtime::component::Val {
+        use wasmtime::component::Val;
+        match self {
+            Arg::Bool(b) => Val::Bool(*b),
+            Arg::S8(n) => Val::S8(*n),
+            Arg::S32(n) => Val::S32(*n),
+            Arg::U8(n) => Val::U8(*n),
+            Arg::F32(x) => Val::Float32(*x),
+            Arg::F64(x) => Val::Float64(*x),
+            Arg::Char(c) => Val::Char(*c),
+            Arg::Str(s) => Val::String(s.to_string()),
+            Arg::Opt(a) => Val::Option(a.as_ref().map(|a| Box::new(a.val(results)))),
+            Arg::Enum(name) => Val::Enum(name.to_string()),
+            Arg::Case(name, held) => {
+                Val::Variant(name.to_string(), held.as_ref().map(|a| Box::new(a.val(results))))
+            }
+            Arg::Prev(i) => results[*i].clone(),
+        }
+    }
+}
+
+/// A call of the export of this (WIT) name with these arguments.
+type Step = (&'static str, Vec<Arg>);
+
+/// Memory for lowering values in the interpreter's harness: it checks,
+/// as `lang/runtime` does, that a value fits its WIT type.
+#[derive(Default)]
+struct Scratch(Vec<u8>);
+
+impl crate::abi::Memory for Scratch {
+    fn read(&self, ptr: u32, out: &mut [u8]) -> Result<(), String> {
+        out.copy_from_slice(&self.0[ptr as usize..ptr as usize + out.len()]);
+        Ok(())
+    }
+    fn write(&mut self, ptr: u32, data: &[u8]) -> Result<(), String> {
+        self.0[ptr as usize..ptr as usize + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+    fn alloc(&mut self, size: u32, align: u32) -> Result<u32, String> {
+        let ptr = self.0.len().next_multiple_of(align.max(1) as usize);
+        self.0.resize(ptr + size as usize, 0);
+        Ok(ptr as u32)
+    }
+    fn free(&mut self, _: u32, _: u32, _: u32) {}
+}
+
+/// `value` across the component boundary as `ty`, as `lang/runtime`
+/// lowers and lifts it (an `f32` is rounded): or the error lowering it.
+fn through(
+    desc: &crate::module::Descriptor,
+    ty: &crate::abi::AbiType,
+    value: &crate::value::Value,
+) -> Result<crate::value::Value, String> {
+    let abi = crate::abi::Abi { defs: &desc.types };
+    let mut mem = Scratch::default();
+    let (size, align) = abi.layout(ty);
+    let ptr = crate::abi::Memory::alloc(&mut mem, size, align)?;
+    abi.store(&mut mem, ty, value, ptr, &mut Vec::new())?;
+    abi.load(&mut mem, ty, ptr, false)
+}
+
+/// What a host import does with its arguments: the same for both.
+fn host_result(name: &str, args: &[i128], first_is_true: bool) -> Option<i128> {
+    match name {
+        "many" => Some(args[0] + if first_is_true { 1000 } else { 0 }),
+        _ => None,
+    }
+}
+
+/// An interpreter's error report without where it happened, which a
+/// compiled file does not know.
+fn without_place(line: &str) -> String {
+    match line.rfind(" (line ").or_else(|| line.rfind(" (in ")) {
+        Some(at) if line.ends_with(')') => line[..at].to_string(),
+        _ => line.to_string(),
+    }
+}
+
+fn world_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds")
+}
+
+/// Run a world's file in the interpreter, as `lang/runtime` does: what it
+/// prints, and "trap" where the component would trap.
+fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
+    use crate::value::Value;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (_, _, desc, _) = crate::wit::world(source, &world_dir()).expect("the world");
+    let desc = Rc::new(desc);
+    let console = crate::module::console(&desc);
+    let lines = Rc::new(RefCell::new(Vec::<String>::new()));
+    let say = {
+        let lines = lines.clone();
+        move |text: &str| {
+            if console.is_some() {
+                lines.borrow_mut().extend(text.lines().map(without_place));
+            }
+        }
+    };
+    let mut module = crate::module::Module::check(&desc).expect("it checks");
+    let host: Rc<crate::interp::HostFn> = {
+        let desc = desc.clone();
+        let say = say.clone();
+        Rc::new(move |import, args: Vec<Value>| {
+            let func = &desc.imports[import as usize];
+            let args: Vec<Value> = func
+                .params
+                .iter()
+                .zip(&args)
+                .map(|(ty, arg)| through(&desc, ty, arg))
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("{}: {e}", func.name))?;
+            if Some(import as usize) == console {
+                say(&args[0].display());
+                return Ok(Value::Nil);
+            }
+            let ints: Vec<i128> = args.iter().filter_map(|a| a.int().map(|(_, n)| n)).collect();
+            let yes = matches!(args.last(), Some(Value::Bool(true)));
+            Ok(match host_result(&func.name, &ints, yes) {
+                Some(n) => Value::of_int(crate::types::Width::U32, n).expect("a u32"),
+                None => args.into_iter().next().unwrap_or(Value::Nil),
+            })
+        })
+    };
+    let print: Rc<dyn Fn(&str)> = {
+        let say = say.clone();
+        Rc::new(move |line: &str| say(line))
+    };
+    let mut results = Vec::new();
+    // The file loads on the first call.
+    let mut started = None;
+    for (name, args) in steps {
+        let started = started.get_or_insert_with(|| module.start(host.clone(), print.clone()));
+        if let Err(e) = started {
+            say(e);
+            lines.borrow_mut().push("trap".into());
+            break;
+        }
+        let index = desc
+            .exports
+            .iter()
+            .position(|f| f.name == name.replace('-', "_"))
+            .expect("an export");
+        let func = &desc.exports[index];
+        let args = func
+            .params
+            .iter()
+            .zip(args)
+            .map(|(ty, a)| through(&desc, ty, &a.value(&results)).expect("an argument of its type"))
+            .collect();
+        let outcome = module.call(index, args).and_then(|value| match &func.result {
+            Some(ty) => through(&desc, ty, &value).map_err(|e| format!("{}: its result: {e}", func.name)),
+            None => Ok(value),
+        });
+        match outcome {
+            Ok(value) => results.push(value),
+            Err(e) => {
+                say(&e);
+                lines.borrow_mut().push("trap".into());
+                break;
+            }
+        }
+    }
+    lines.borrow().clone()
+}
+
+/// Run a world's file compiled, as a component in Wasmtime.
+fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
+    use wasmtime::component::{Component, Linker as ComponentLinker, Val};
+    let wasm = crate::wit::component(source, &world_dir()).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let engine = engine();
+    let component = Component::new(&engine, &wasm).expect("the component compiles");
+    let mut linker = ComponentLinker::<Vec<String>>::new(&engine);
+    linker
+        .instance("test:abi/console@0.1.0")
+        .unwrap()
+        .func_new("print", |mut store, _, params, _| {
+            let Val::String(line) = &params[0] else {
+                panic!("a string")
+            };
+            store.data_mut().push(line.clone());
+            Ok(())
+        })
+        .unwrap();
+    let mut host = linker.instance("test:abi/host@0.1.0").unwrap();
+    for name in [
+        "echo-all",
+        "echo-shape",
+        "many",
+        "echo-color",
+        "echo-char",
+        "echo-f32",
+        "echo-s8",
+        "echo-names",
+        "maybe",
+        "nothing",
+    ] {
+        host.func_new(name, move |_, _, params, results| {
+            let ints: Vec<i128> = params
+                .iter()
+                .filter_map(|p| match p {
+                    Val::U8(n) => Some((*n).into()),
+                    _ => None,
+                })
+                .collect();
+            let yes = matches!(params.last(), Some(Val::Bool(true)));
+            if let Some(out) = results.first_mut() {
+                *out = match host_result(name, &ints, yes) {
+                    Some(n) => Val::U32(n as u32),
+                    None => params[0].clone(),
+                };
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let mut store = wasmtime::Store::new(&engine, Vec::new());
+    let instance = linker
+        .instantiate(&mut store, &component)
+        .expect("it instantiates");
+    let (world, _) = crate::module::world_of(source).unwrap();
+    let api = match world {
+        "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
+        "test:abi/drops" => "test:abi/swapper@0.1.0",
+        other => panic!("no harness for {other}"),
+    };
+    let api = instance.get_export_index(&mut store, None, api).expect("the api");
+    let mut results: Vec<Val> = Vec::new();
+    for (name, args) in steps {
+        let index = instance
+            .get_export_index(&mut store, Some(&api), name)
+            .expect("an export");
+        let func = instance.get_func(&mut store, index).expect("a function");
+        let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
+        let mut out = vec![Val::Bool(false); func.ty(&store).results().len()];
+        match func.call(&mut store, &args, &mut out) {
+            Ok(()) => results.push(out.pop().unwrap_or(Val::Bool(false))),
+            Err(_) => {
+                store.data_mut().push("trap".into());
+                break;
+            }
+        }
+    }
+    store.data().clone()
+}
+
+/// Run a world's file both ways, on a thread with room for the
+/// interpreter: what it printed.
+fn worlds_agree(source: &str, steps: &[Step]) -> Vec<String> {
+    let interpreted = {
+        let source = source.to_string();
+        let steps = steps.to_vec();
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || world_interpreted(&source, &steps))
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let compiled = world_compiled(source, steps);
+    assert_eq!(
+        interpreted, compiled,
+        "interpreted (left) and compiled (right) differ"
+    );
+    compiled
+}
+
+fn abi_source() -> String {
+    std::fs::read_to_string(world_dir().join("abi.sq")).unwrap()
+}
+
+#[test]
+fn a_world_passes_every_wit_type_both_ways() {
+    use Arg::*;
+    let steps: Vec<Step> = vec![
+        ("make-all", vec![]),
+        ("take-all", vec![Prev(0)]),
+        ("make-shape", vec![U8(0)]),
+        ("make-shape", vec![U8(1)]),
+        ("make-shape", vec![U8(2)]),
+        ("make-shape", vec![U8(3)]),
+        ("take-shape", vec![Prev(2)]),
+        ("take-shape", vec![Prev(3)]),
+        ("take-shape", vec![Prev(4)]),
+        ("take-shape", vec![Prev(5)]),
+        ("take-shape", vec![Case("circle", Some(Box::new(F32(0.1))))]),
+        (
+            "take-many",
+            vec![
+                U8(255),
+                F32(-0.0),
+                Opt(Some(Box::new(F64(2.25)))),
+                Case("named", Some(Box::new(Str("ünï")))),
+                Char('ß'),
+                Bool(true),
+            ],
+        ),
+        (
+            "take-many",
+            vec![
+                U8(7),
+                F32(1e30),
+                Opt(None),
+                Case("dot", None),
+                Char('𝄞'),
+                Bool(false),
+            ],
+        ),
+        ("take-color", vec![Enum("blue")]),
+        ("take-color", vec![Prev(13)]),
+        ("take-char", vec![Char('\u{10ffff}')]),
+        ("take-char", vec![Prev(15)]),
+        ("take-f32", vec![F32(f32::MAX)]),
+        ("take-f32", vec![Prev(17)]),
+        ("take-s8", vec![S8(-128)]),
+        ("take-s8", vec![Prev(19)]),
+        ("take-all", vec![Prev(1)]),
+        ("calls", vec![]),
+        (
+            "take-many",
+            vec![U8(1), F32(0.0), Opt(None), Prev(7), Char('x'), Bool(true)],
+        ),
+    ];
+    let printed = worlds_agree(&abi_source(), &steps);
+    assert_eq!(printed[0], "started");
+    assert!(printed.iter().all(|l| l != "trap"), "{printed:#?}");
+}
+
+#[test]
+fn a_world_s_errors_print_and_trap() {
+    use Arg::*;
+    let source = abi_source();
+    let load_fails = source.replace("Host.nothing()", "Host.nothing()\nlet boom = [1][3]");
+    let cases: [(&str, Vec<Step>, &str); 4] = [
+        (
+            &source,
+            vec![("calls", vec![]), ("fail", vec![S32(5)]), ("calls", vec![])],
+            "fail: error: index 5 is out of range (the length is 2)",
+        ),
+        (
+            &source,
+            vec![("bad-char", vec![])],
+            "bad_char: error: echo_char: expected one character, not \"ab\"",
+        ),
+        (
+            &source,
+            vec![("bad-result", vec![])],
+            "bad_result: its result: expected one character, not \"\"",
+        ),
+        (
+            &load_fails,
+            vec![("calls", vec![])],
+            "error: index 3 is out of range (the length is 1)",
+        ),
+    ];
+    for (source, steps, error) in cases {
+        let printed = worlds_agree(source, &steps);
+        let n = printed.len();
+        assert_eq!(printed[n - 2..], [error, "trap"], "{printed:#?}");
+    }
+}
+
+#[test]
+fn without_a_console_print_prints_nowhere() {
+    let source = "world test:abi/quiet
+
+print(\"nowhere\")
+
+fn calls() -> U32 {
+    print(\"still nowhere\")
+    u32(Host.many(u8(1), 0.0, None, Dot, \"x\", true))
+}
+";
+    // The world exports more: the file needs them all.
+    let rest = abi_source();
+    let rest = &rest[rest.find("fn make_all").unwrap()..];
+    let rest = rest.replace("fn calls() -> U32 {\n    count\n}", "");
+    let source = format!(
+        "{source}\nvar count: U32 = u32(0)\n{}",
+        rest.replace("Console.print", "print")
+    );
+    let printed = worlds_agree(&source, &[("calls", vec![]), ("fail", vec![Arg::S32(9)])]);
+    assert_eq!(printed, ["trap"]);
+}
+
+#[test]
+fn a_world_s_resources_drop_as_in_the_repl() {
+    let source = std::fs::read_to_string(world_dir().join("drops.sq")).unwrap();
+    let printed = worlds_agree(&source, &[("swap", vec![]), ("swap", vec![])]);
+    assert_eq!(
+        printed,
+        [
+            "closing made",
+            "started",
+            "closing first",
+            "swapped",
+            "closing second",
+            "closing third",
+            "swapped",
+            "closing fourth",
+            "closing third",
+        ]
+    );
+}
+
 /// Every name in the module's name section, as "kind index name", with
 /// locals and fields as "kind owner.index name".
 fn names(wasm: &[u8]) -> Vec<String> {
@@ -822,7 +1566,12 @@ print(norm(origin, fn(n) { \"{n}\" }))";
     let norm = func("norm<Str>");
     has(format!("local {norm}.0 p"));
     has(format!("local {norm}.1 f"));
-    has(format!("local {norm}.2 sum"));
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with(&format!("local {norm}.")) && n.ends_with(" sum")),
+        "no local sum in norm: {names:#?}"
+    );
     func("main.1.fn#1");
     func("main");
     func("run");
@@ -859,6 +1608,14 @@ print(norm(origin, fn(n) { \"{n}\" }))";
         names
             .iter()
             .any(|n| n.starts_with("field ") && n.ends_with(" len"))
+    );
+    // Every function the program adds has a name of its own, not the
+    // `func.N` stand-in.
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("func ") && n.contains(" func.")),
+        "a function went unnamed: {names:#?}"
     );
     // No index is named twice.
     let mut seen = std::collections::HashSet::new();

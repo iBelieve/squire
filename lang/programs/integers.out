@@ -1,0 +1,308 @@
+U8 207 193 49 28 4 false true false false true true 0 207 207 55
+U8 built-ins 7 200 200 c8 200.0 7 200 144 63 64 -56
+U8 to 7 7 7 7 7 7 7 7
+U8 shifts 64 64 64 64 64 64 64 64
+U8 shifts 25 25 25 25 25 25 25 25
+a seven
+[200, 7] [3, 7, 200] 200
+U16 60007 59993 49 8571 3 false true false false true true 0 60007 60007 5535
+U16 built-ins 7 60000 60000 ea60 60000.0 7 60000 54464 5543 41984 -5536
+U16 to 7 7 7 7 7 7 7 7
+U16 shifts 21248 21248 21248 21248 21248 21248 21248 21248
+U16 shifts 7500 7500 7500 7500 7500 7500 7500 7500
+a seven
+[60000, 7] [3, 7, 60000] 60000
+U32 4000000007 3999999993 49 571428571 3 false true false false true true 0 4000000007 4000000007 294967295
+U32 built-ins 7 4000000000 4000000000 ee6b2800 4000000000.0 7 4000000000 3705032704 294967303 1983905792 -294967296
+U32 to 7 7 7 7 7 7 7 7
+U32 shifts 1935228928 1935228928 1935228928 1935228928 1935228928 1935228928 1935228928 1935228928
+U32 shifts 500000000 500000000 500000000 500000000 500000000 500000000 500000000 500000000
+a seven
+[4000000000, 7] [3, 7, 4000000000] 4000000000
+U64 18000000000000000007 17999999999999999993 49 2571428571428571428 4 false true false false true true 0 18000000000000000007 18000000000000000007 446744073709551615
+U64 built-ins 7 18000000000000000000 18000000000000000000 f9ccd8a1c5080000 1.8e19 7 18000000000000000000 17553255926290448384 446744073709551623 16984569805505822720 -446744073709551616
+U64 to 7 7 7 7 7 7 7 7
+U64 shifts 14872791484033138688 14872791484033138688 14872791484033138688 14872791484033138688 14872791484033138688 14872791484033138688 14872791484033138688 14872791484033138688
+U64 shifts 2250000000000000000 2250000000000000000 2250000000000000000 2250000000000000000 2250000000000000000 2250000000000000000 2250000000000000000 2250000000000000000
+a seven
+[18000000000000000000, 7] [3, 7, 18000000000000000000] 18000000000000000000
+S8 -93 -107 49 -14 -2 false true true true false false 4 -97 -101 99 100
+S8 built-ins -100 7 100 9c -100.0 7 -100 56 107 16 156
+S8 to 7 7 7 7 7 7 7 7
+S8 shifts -32 -32 -32 -32 -32 -32 -32 -32
+S8 shifts -13 -13 -13 -13 -13 -13 -13 -13
+a seven
+[-100, 7] [-100, 3, 7] -100
+S16 -29993 -30007 49 -4285 -5 false true true true false false 0 -29993 -29993 29999 30000
+S16 built-ins -30000 7 30000 8ad0 -30000.0 7 -30000 5536 30007 -5888 35536
+S16 to 7 7 7 7 7 7 7 7
+S16 shifts 22144 22144 22144 22144 22144 22144 22144 22144
+S16 shifts -3750 -3750 -3750 -3750 -3750 -3750 -3750 -3750
+a seven
+[-30000, 7] [-30000, 3, 7] -30000
+S32 -1999999993 -2000000007 49 -285714285 -5 false true true true false false 0 -1999999993 -1999999993 1999999999 2000000000
+S32 built-ins -2000000000 7 2000000000 88ca6c00 -2000000000.0 7 -2000000000 294967296 2000000007 -1651507200 2294967296
+S32 to 7 7 7 7 7 7 7 7
+S32 shifts 1179869184 1179869184 1179869184 1179869184 1179869184 1179869184 1179869184 1179869184
+S32 shifts -250000000 -250000000 -250000000 -250000000 -250000000 -250000000 -250000000 -250000000
+a seven
+[-2000000000, 7] [-2000000000, 3, 7] -2000000000
+Int -8999999999999999993 -9000000000000000007 49 -1285714285714285714 -2 false true true true false false 0 -8999999999999999993 -8999999999999999993 8999999999999999999 9000000000000000000
+Int built-ins -9000000000000000000 7 9000000000000000000 831993af1d7c0000 -9e18 7 -9000000000000000000 446744073709551616 9000000000000000007 -4977229585478320128 9446744073709551616
+Int to 7 7 7 7 7 7 7 7
+Int shifts 1786976294838206464 1786976294838206464 1786976294838206464 1786976294838206464 1786976294838206464 1786976294838206464 1786976294838206464 1786976294838206464
+Int shifts -1125000000000000000 -1125000000000000000 -1125000000000000000 -1125000000000000000 -1125000000000000000 -1125000000000000000 -1125000000000000000 -1125000000000000000
+a seven
+[-9000000000000000000, 7] [-9000000000000000000, 3, 7] -9000000000000000000
+ff ffffffffffffffff 0a fffe 0000000000000001 256
+9223372036854775807 1.8446744073709552e19 -1 18446744073709551615
+0 0 -9223372036854775808
+4097
+---
+error: U8 overflow in +
+---
+error: U8 overflow in -
+---
+error: U8 overflow in *
+---
+error: division by zero
+---
+error: division by zero
+---
+error: cannot shift a U8 by 8: it has 8 bits
+---
+error: U8 overflow in -
+---
+255 0
+---
+255 0
+---
+255 0
+---
+error: s8: 255 does not fit in an S8 (-128 to 127)
+---
+255 0
+---
+255 0
+---
+255 0
+---
+error: U16 overflow in +
+---
+error: U16 overflow in -
+---
+error: U16 overflow in *
+---
+error: division by zero
+---
+error: division by zero
+---
+error: cannot shift a U16 by 16: it has 16 bits
+---
+error: U16 overflow in -
+---
+error: u8: 65535 does not fit in a U8 (0 to 255)
+---
+65535 0
+---
+65535 0
+---
+error: s8: 65535 does not fit in an S8 (-128 to 127)
+---
+error: s16: 65535 does not fit in an S16 (-32768 to 32767)
+---
+65535 0
+---
+65535 0
+---
+error: U32 overflow in +
+---
+error: U32 overflow in -
+---
+error: U32 overflow in *
+---
+error: division by zero
+---
+error: division by zero
+---
+error: cannot shift a U32 by 32: it has 32 bits
+---
+error: U32 overflow in -
+---
+error: u8: 4294967295 does not fit in a U8 (0 to 255)
+---
+error: u16: 4294967295 does not fit in a U16 (0 to 65535)
+---
+4294967295 0
+---
+error: s8: 4294967295 does not fit in an S8 (-128 to 127)
+---
+error: s16: 4294967295 does not fit in an S16 (-32768 to 32767)
+---
+error: s32: 4294967295 does not fit in an S32 (-2147483648 to 2147483647)
+---
+4294967295 0
+---
+error: U64 overflow in +
+---
+error: U64 overflow in -
+---
+error: U64 overflow in *
+---
+error: division by zero
+---
+error: division by zero
+---
+error: cannot shift a U64 by 64: it has 64 bits
+---
+error: U64 overflow in -
+---
+error: u8: 18446744073709551615 does not fit in a U8 (0 to 255)
+---
+error: u16: 18446744073709551615 does not fit in a U16 (0 to 65535)
+---
+error: u32: 18446744073709551615 does not fit in a U32 (0 to 4294967295)
+---
+error: s8: 18446744073709551615 does not fit in an S8 (-128 to 127)
+---
+error: s16: 18446744073709551615 does not fit in an S16 (-32768 to 32767)
+---
+error: s32: 18446744073709551615 does not fit in an S32 (-2147483648 to 2147483647)
+---
+error: int: 18446744073709551615 does not fit in an Int (-9223372036854775808 to 9223372036854775807)
+---
+error: S8 overflow in +
+---
+error: S8 overflow in -
+---
+error: S8 overflow in *
+---
+error: division by zero
+---
+error: division by zero
+---
+error: cannot shift an S8 by 8: it has 8 bits
+---
+error: S8 overflow in /
+---
+error: S8 overflow in -
+---
+error: abs: S8 overflow
+---
+error: cannot shift an S8 by -1: it has 8 bits
+---
+error: u8: -128 does not fit in a U8 (0 to 255)
+---
+error: u16: -128 does not fit in a U16 (0 to 65535)
+---
+error: u32: -128 does not fit in a U32 (0 to 4294967295)
+---
+error: u64: -128 does not fit in a U64 (0 to 18446744073709551615)
+---
+127 -128
+---
+127 -128
+---
+127 -128
+---
+error: S16 overflow in +
+---
+error: S16 overflow in -
+---
+error: S16 overflow in *
+---
+error: division by zero
+---
+error: division by zero
+---
+error: cannot shift an S16 by 16: it has 16 bits
+---
+error: S16 overflow in /
+---
+error: S16 overflow in -
+---
+error: abs: S16 overflow
+---
+error: cannot shift an S16 by -1: it has 16 bits
+---
+error: u8: 32767 does not fit in a U8 (0 to 255)
+---
+error: u16: -32768 does not fit in a U16 (0 to 65535)
+---
+error: u32: -32768 does not fit in a U32 (0 to 4294967295)
+---
+error: u64: -32768 does not fit in a U64 (0 to 18446744073709551615)
+---
+error: s8: 32767 does not fit in an S8 (-128 to 127)
+---
+32767 -32768
+---
+32767 -32768
+---
+error: S32 overflow in +
+---
+error: S32 overflow in -
+---
+error: S32 overflow in *
+---
+error: division by zero
+---
+error: division by zero
+---
+error: cannot shift an S32 by 32: it has 32 bits
+---
+error: S32 overflow in /
+---
+error: S32 overflow in -
+---
+error: abs: S32 overflow
+---
+error: cannot shift an S32 by -1: it has 32 bits
+---
+error: u8: 2147483647 does not fit in a U8 (0 to 255)
+---
+error: u16: 2147483647 does not fit in a U16 (0 to 65535)
+---
+error: u32: -2147483648 does not fit in a U32 (0 to 4294967295)
+---
+error: u64: -2147483648 does not fit in a U64 (0 to 18446744073709551615)
+---
+error: s8: 2147483647 does not fit in an S8 (-128 to 127)
+---
+error: s16: 2147483647 does not fit in an S16 (-32768 to 32767)
+---
+2147483647 -2147483648
+---
+error: Int overflow in +
+---
+error: Int overflow in -
+---
+error: Int overflow in *
+---
+error: division by zero
+---
+error: division by zero
+---
+error: cannot shift an Int by 64: it has 64 bits
+---
+error: Int overflow in /
+---
+error: Int overflow
+---
+error: abs: Int overflow
+---
+error: cannot shift an Int by -1: it has 64 bits
+---
+error: u8: 9223372036854775807 does not fit in a U8 (0 to 255)
+---
+error: u16: 9223372036854775807 does not fit in a U16 (0 to 65535)
+---
+error: u32: 9223372036854775807 does not fit in a U32 (0 to 4294967295)
+---
+error: u64: -9223372036854775808 does not fit in a U64 (0 to 18446744073709551615)
+---
+error: s8: 9223372036854775807 does not fit in an S8 (-128 to 127)
+---
+error: s16: 9223372036854775807 does not fit in an S16 (-32768 to 32767)
+---
+error: s32: 9223372036854775807 does not fit in an S32 (-2147483648 to 2147483647)

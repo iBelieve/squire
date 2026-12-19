@@ -20,6 +20,11 @@ world compiler {
   /// or the compiler has no backend for the target.
   export compile-component: func(wasm: list<u8>, tier: tier, target: string) -> result<list<u8>, string>;
 
+  /// Compile a core WebAssembly module, as `compile-component` does a
+  /// component: a module that components share, such as a JavaScript
+  /// engine, which they import by its hash (`squire_runtime::shared`).
+  export compile-module: func(wasm: list<u8>, tier: tier, target: string) -> result<list<u8>, string>;
+
   /// Link components ahead of time: make one component holding `socket` and
   /// one instance of each of `plugs`, with every import of `socket` that a
   /// plug exports wired to that export. Calls across those links then need

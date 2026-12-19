@@ -1,6 +1,11 @@
-//! Functions written in Rust: each with its type rule and its code.
+//! Functions written in Rust: each with its type rule, how the interpreter
+//! runs it, and how the compiler compiles it, in one entry, so that no
+//! built-in is in one and not the other. The test programs in
+//! `lang/programs` must call each with every kind of argument its type
+//! rule takes, and run the same both ways (`compile::tests`).
 
 use crate::check::Checker;
+use crate::compile::builtins as compiled;
 use crate::interp::{Interp, range_len};
 use crate::types::{Ty, Width};
 use crate::value::{Held, Value};
@@ -20,16 +25,39 @@ pub struct Builtin {
     /// Its type rule: the argument types to the result type.
     pub check: fn(&mut Checker, &[Ty]) -> Result<Ty, String>,
     pub run: fn(&mut Interp, Vec<Value>) -> Result<Value, String>,
+    /// How the compiler compiles a call of it (`compile::builtins`): every
+    /// built-in has all three, so the interpreter and the compiler cannot
+    /// differ in which there are.
+    pub compile: compiled::Compile,
+}
+
+/// Whether the built-in `name` takes its argument `i` for good, rather
+/// than being lent it: `push` its item.
+pub fn owns(name: &str, i: usize) -> bool {
+    name == "push" && i == 1
 }
 
 pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
 
+/// Built-in functions that change the place their first argument names
+/// (a `var`, or a `var` field), with how many arguments each takes:
+/// `take(x.f)` gives back an Option's value and leaves None, and
+/// `replace(x.f, v)` gives back the old value and puts `v` there. They
+/// are not in [`BUILTINS`], so a program may define its own.
+pub const PLACE_FORMS: &[(&str, usize)] = &[("take", 1), ("replace", 2)];
+
+/// Whether a call of `name` with `args` arguments is one of [`PLACE_FORMS`].
+pub fn is_place_form(name: &str, args: usize) -> bool {
+    PLACE_FORMS.contains(&(name, args))
+}
+
 pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "print",
         walks: true,
+        compile: compiled::print,
         doc: "print(a, b, ...)    print values, separated by spaces",
         check: |_, _| Ok(Ty::Nil),
         run: |interp, args| {
@@ -43,6 +71,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "drop",
         walks: false,
+        compile: compiled::drop,
         doc: "drop(x)             end the resource x now (its drop method runs)",
         check: |_, args| {
             arity(args, 1)?;
@@ -55,6 +84,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "str",
         walks: true,
+        compile: compiled::str,
         doc: "str(x) -> Str       x as text",
         check: |_, args| {
             arity(args, 1)?;
@@ -69,6 +99,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "len",
         walks: false,
+        compile: compiled::len,
         doc: "len(x) -> Int       the length of a list, string, Bytes or range",
         check: |c, args| {
             arity(args, 1)?;
@@ -97,6 +128,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "push",
         walks: false,
+        compile: compiled::push,
         doc: "push(xs, x)         add x to the end of the list (or Bytes) xs",
         check: |c, args| {
             arity(args, 2)?;
@@ -130,6 +162,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "pop",
         walks: false,
+        compile: compiled::pop,
         doc: "pop(xs) -> T        take the last item off the list (or Bytes) xs",
         check: |c, args| {
             arity(args, 1)?;
@@ -152,6 +185,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "list",
         walks: true,
+        compile: compiled::list,
         doc: "list(x) -> List     a new list of a range's Ints, a string's characters, a list's items or Bytes' U8s",
         check: |c, args| {
             arity(args, 1)?;
@@ -185,6 +219,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "int",
         walks: true,
+        compile: compiled::int,
         doc: "int(x) -> Int       an integer, a Float (rounded toward zero) or a Str as an Int",
         check: |c, args| {
             arity(args, 1)?;
@@ -210,6 +245,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "float",
         walks: true,
+        compile: compiled::float,
         doc: "float(x) -> Float   an integer or a Str as a Float",
         check: |c, args| {
             arity(args, 1)?;
@@ -234,6 +270,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "join",
         walks: true,
+        compile: compiled::join,
         doc: "join(xs, sep) -> Str   the strings in xs with sep between",
         check: |c, args| {
             arity(args, 2)?;
@@ -259,6 +296,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "split",
         walks: true,
+        compile: compiled::split,
         doc: "split(s, sep) -> List<Str>   s cut at each sep",
         check: |c, args| {
             arity(args, 2)?;
@@ -279,6 +317,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "abs",
         walks: false,
+        compile: compiled::abs,
         doc: "abs(x)              the size of an integer or Float",
         check: |c, args| {
             arity(args, 1)?;
@@ -296,6 +335,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "min",
         walks: false,
+        compile: compiled::min,
         doc: "min(a, b)           the smaller of two integers, Floats or Strs",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, true)),
@@ -303,6 +343,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "max",
         walks: false,
+        compile: compiled::max,
         doc: "max(a, b)           the larger of two integers, Floats or Strs",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, false)),
@@ -310,6 +351,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "sqrt",
         walks: false,
+        compile: compiled::sqrt,
         doc: "sqrt(x: Float) -> Float",
         check: |c, args| {
             arity(args, 1)?;
@@ -324,6 +366,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "sort",
         walks: true,
+        compile: compiled::sort,
         doc: "sort(xs) -> List    a sorted copy of a list of integers, Floats or Strs",
         check: |c, args| {
             arity(args, 1)?;
@@ -354,6 +397,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "slice",
         walks: true,
+        compile: compiled::slice,
         doc: "slice(x, start, end)   items start to end (not included) of a list, string or Bytes",
         check: |c, args| {
             arity(args, 3)?;
@@ -399,6 +443,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "assert",
         walks: false,
+        compile: compiled::assert,
         doc: "assert(ok: Bool, why: Str)   stop with an error unless ok",
         check: |c, args| {
             arity(args, 2)?;
@@ -414,6 +459,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u8",
         walks: false,
+        compile: compiled::u8,
         doc: "u8(x) -> U8         an integer as a U8 (0 to 255); an error if it does not fit",
         check: |c, args| to_width(c, args, Width::U8),
         run: |_, args| convert(&args[0], Width::U8),
@@ -421,6 +467,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u16",
         walks: false,
+        compile: compiled::u16,
         doc: "u16(x) -> U16       an integer as a U16; also u32, u64, s8, s16, s32 and int",
         check: |c, args| to_width(c, args, Width::U16),
         run: |_, args| convert(&args[0], Width::U16),
@@ -428,6 +475,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u32",
         walks: false,
+        compile: compiled::u32,
         doc: "u32(x) -> U32       an integer as a U32",
         check: |c, args| to_width(c, args, Width::U32),
         run: |_, args| convert(&args[0], Width::U32),
@@ -435,6 +483,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u64",
         walks: false,
+        compile: compiled::u64,
         doc: "u64(x) -> U64       an integer as a U64",
         check: |c, args| to_width(c, args, Width::U64),
         run: |_, args| convert(&args[0], Width::U64),
@@ -442,6 +491,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "s8",
         walks: false,
+        compile: compiled::s8,
         doc: "s8(x) -> S8         an integer as an S8 (-128 to 127)",
         check: |c, args| to_width(c, args, Width::S8),
         run: |_, args| convert(&args[0], Width::S8),
@@ -449,6 +499,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "s16",
         walks: false,
+        compile: compiled::s16,
         doc: "s16(x) -> S16       an integer as an S16",
         check: |c, args| to_width(c, args, Width::S16),
         run: |_, args| convert(&args[0], Width::S16),
@@ -456,6 +507,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "s32",
         walks: false,
+        compile: compiled::s32,
         doc: "s32(x) -> S32       an integer as an S32",
         check: |c, args| to_width(c, args, Width::S32),
         run: |_, args| convert(&args[0], Width::S32),
@@ -463,6 +515,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "signed",
         walks: false,
+        compile: compiled::reinterpret,
         doc: "signed(x)           the same bits as a signed integer: S8 for a U8, Int for a U64",
         check: |c, args| {
             arity(args, 1)?;
@@ -479,6 +532,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "unsigned",
         walks: false,
+        compile: compiled::reinterpret,
         doc: "unsigned(x)         the same bits as an unsigned integer: U8 for an S8, U64 for an Int",
         check: |c, args| {
             arity(args, 1)?;
@@ -495,6 +549,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "wrapping_add",
         walks: false,
+        compile: compiled::wrapping_add,
         doc: "wrapping_add(a, b)  a + b, wrapping around instead of overflowing",
         check: wrapping,
         run: |_, args| wrap(&args, i128::wrapping_add),
@@ -502,6 +557,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "wrapping_sub",
         walks: false,
+        compile: compiled::wrapping_sub,
         doc: "wrapping_sub(a, b)  a - b, wrapping around instead of overflowing",
         check: wrapping,
         run: |_, args| wrap(&args, i128::wrapping_sub),
@@ -509,6 +565,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "wrapping_mul",
         walks: false,
+        compile: compiled::wrapping_mul,
         doc: "wrapping_mul(a, b)  a * b, wrapping around instead of overflowing",
         check: wrapping,
         run: |_, args| wrap(&args, i128::wrapping_mul),
@@ -516,6 +573,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "hex",
         walks: true,
+        compile: compiled::hex,
         doc: "hex(x) -> Str       an integer's bits or Bytes in hex; a sized integer has all its digits",
         check: |c, args| {
             arity(args, 1)?;
@@ -547,6 +605,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "bytes",
         walks: true,
+        compile: compiled::bytes,
         doc: "bytes(x) -> Bytes   new Bytes: x zeros (an Int), a List<U8>'s, a Str's UTF-8, or a copy",
         check: |c, args| {
             arity(args, 1)?;
@@ -589,6 +648,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "utf8",
         walks: true,
+        compile: compiled::utf8,
         doc: "utf8(b) -> Option<Str>   Bytes as text, or None if they are not UTF-8",
         check: |c, args| {
             arity(args, 1)?;
@@ -608,6 +668,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u16_be",
         walks: false,
+        compile: compiled::u16_be,
         doc: "u16_be(b, at) -> U16   the big-endian U16 at byte at of b; also u32_be, u64_be",
         check: |c, args| read_check(c, args, Width::U16),
         run: |_, args| read(&args, Width::U16, true),
@@ -615,6 +676,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u16_le",
         walks: false,
+        compile: compiled::u16_le,
         doc: "u16_le(b, at) -> U16   the little-endian U16 at byte at of b; also u32_le, u64_le",
         check: |c, args| read_check(c, args, Width::U16),
         run: |_, args| read(&args, Width::U16, false),
@@ -622,6 +684,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u32_be",
         walks: false,
+        compile: compiled::u32_be,
         doc: "u32_be(b, at) -> U32",
         check: |c, args| read_check(c, args, Width::U32),
         run: |_, args| read(&args, Width::U32, true),
@@ -629,6 +692,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u32_le",
         walks: false,
+        compile: compiled::u32_le,
         doc: "u32_le(b, at) -> U32",
         check: |c, args| read_check(c, args, Width::U32),
         run: |_, args| read(&args, Width::U32, false),
@@ -636,6 +700,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u64_be",
         walks: false,
+        compile: compiled::u64_be,
         doc: "u64_be(b, at) -> U64",
         check: |c, args| read_check(c, args, Width::U64),
         run: |_, args| read(&args, Width::U64, true),
@@ -643,6 +708,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u64_le",
         walks: false,
+        compile: compiled::u64_le,
         doc: "u64_le(b, at) -> U64",
         check: |c, args| read_check(c, args, Width::U64),
         run: |_, args| read(&args, Width::U64, false),
@@ -650,6 +716,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "set_be",
         walks: false,
+        compile: compiled::set_be,
         doc: "set_be(b, at, x)    write the integer x into b at byte at, big-endian, in as many bytes as its type has",
         check: write_check,
         run: |_, args| write(&args, true),
@@ -657,6 +724,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "set_le",
         walks: false,
+        compile: compiled::set_le,
         doc: "set_le(b, at, x)    write x little-endian, like set_be",
         check: write_check,
         run: |_, args| write(&args, false),

@@ -88,6 +88,8 @@ pub enum Shown {
     Value(String),
     /// A global was defined with this type.
     Defined(Rc<str>, String),
+    /// Globals were defined with these types, by taking a tuple apart.
+    DefinedAll(Vec<(Rc<str>, String)>),
     /// Something else to say: `record Point`.
     Note(String),
 }
@@ -269,6 +271,9 @@ pub struct Recorded {
     /// at this call, keyed by the call.
     pub callees: HashMap<*const Expr, Ty>,
     pub fns: HashMap<*const FnDef, Ty>,
+    /// For `x op= value`: the type of `x`, keyed by the value (a shift's
+    /// may differ).
+    pub targets: HashMap<*const Expr, Ty>,
 }
 
 impl Recorded {
@@ -280,6 +285,9 @@ impl Recorded {
 
 #[derive(Default)]
 pub struct Checker {
+    /// Whether code may call [`crate::module::HOST`]: only the code a
+    /// module generates for its imports (see [`crate::module`]).
+    pub allow_host: bool,
     /// Types recorded for the compiler, if it asked: what this input
     /// recorded is solved and added to `recorded` when the input checks.
     recording: Option<(Recorded, Recorded)>,
@@ -288,6 +296,9 @@ pub struct Checker {
     /// Which type variables must be integer types: an integer literal's
     /// type. Left unsolved, they are `Int`.
     ints: Vec<bool>,
+    /// The list literals checked, and where the interpreter learns
+    /// whether each one's items are resources.
+    lists: Vec<(Ty, Rc<Cell<bool>>)>,
     /// The integer literals checked so far, to settle once all is checked.
     literals: Vec<Literal>,
     /// Integers negated before their type was known, and the line: each
@@ -325,6 +336,9 @@ pub struct Checker {
     /// Lent variables moved while their type was still unknown, with the
     /// line: once the statement is checked, none may be a resource.
     lent_moves: Vec<(Ty, Rc<str>, u32)>,
+    /// The places lent to the match arms being checked, as a variable and
+    /// its fields: `self.file`.
+    lent_places: Vec<(Path, &'static str)>,
     /// The traits each of them must have.
     bounds: Bounds,
     /// What `Self` is, in an impl.
@@ -387,6 +401,12 @@ impl Checker {
         }
     }
 
+    fn note_target(&mut self, value: &Expr, ty: &Ty) {
+        if let Some((_, now)) = &mut self.recording {
+            now.targets.insert(value, ty.clone());
+        }
+    }
+
     fn note_fn(&mut self, def: &FnDef, ty: &Ty) {
         if let Some((_, now)) = &mut self.recording {
             now.fns.insert(def, ty.clone());
@@ -404,6 +424,8 @@ impl Checker {
             .extend(now.callees.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
         done.fns
             .extend(now.fns.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+        done.targets
+            .extend(now.targets.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
         self.recording = Some((done, Recorded::default()));
     }
 
@@ -480,6 +502,7 @@ impl Checker {
         self.diverges = false;
         self.instances.clear();
         self.lent_moves.clear();
+        self.lent_places.clear();
         self.user = User::Now;
         self.line = program.stmts.first().map_or(1, |s| s.line);
         let result = match self.top(program) {
@@ -526,8 +549,8 @@ impl Checker {
             // anywhere (an expression or an assignment).
             let mut users: Option<Vec<Rc<str>>> = Some(Vec::new());
             self.user = match &stmt.kind {
-                StmtKind::Let(..) | StmtKind::Fn(_) => {
-                    User::Global(defined_name(&stmt.kind).expect("named").clone())
+                StmtKind::Let(..) | StmtKind::Fn(_) | StmtKind::Unpack(..) => {
+                    User::Global(defined_names(&stmt.kind)[0].clone())
                 }
                 StmtKind::Trait(def) => User::Trait(def.name.clone()),
                 _ => User::Stored,
@@ -539,12 +562,24 @@ impl Checker {
                     (Shown::Nothing, Some(ty))
                 }
                 StmtKind::Let(..) | StmtKind::Fn(_) => {
-                    let name = defined_name(&stmt.kind).expect("named");
+                    let name = defined_names(&stmt.kind)[0];
                     self.stmt(&stmt.kind)?;
                     let uses = std::mem::take(&mut self.uses);
                     self.globals.get_mut(name).expect("defined").uses = uses;
                     users = Some(vec![name.clone()]);
                     (Shown::Defined(name.clone(), String::new()), None)
+                }
+                // Each global it defines uses what the statement does.
+                StmtKind::Unpack(..) => {
+                    let names = defined_names(&stmt.kind);
+                    self.stmt(&stmt.kind)?;
+                    let uses = std::mem::take(&mut self.uses);
+                    for name in &names {
+                        self.globals.get_mut(*name).expect("defined").uses = uses.clone();
+                    }
+                    users = Some(names.iter().map(|n| (*n).clone()).collect());
+                    let shown = names.iter().map(|n| ((*n).clone(), String::new())).collect();
+                    (Shown::DefinedAll(shown), None)
                 }
                 StmtKind::Type(def) => {
                     let kind = match def.body {
@@ -617,7 +652,7 @@ impl Checker {
         for stmt in &program.stmts {
             match &stmt.kind {
                 StmtKind::Impl(def) => defined.extend(self.impl_globals(def)),
-                kind => defined.extend(defined_name(kind).cloned()),
+                kind => defined.extend(defined_names(kind).into_iter().cloned()),
             }
         }
         // Traits and impls this input defines.
@@ -711,7 +746,7 @@ impl Checker {
                 let mut users = dedup(users);
                 // This input's code that used it before a `let` changed it
                 // (a `fn`'s new type holds from the input's start).
-                let by_let = matches!(program.stmts[def].kind, StmtKind::Let(..));
+                let by_let = matches!(program.stmts[def].kind, StmtKind::Let(..) | StmtKind::Unpack(..));
                 if let Some((at, user)) = used_at.get(name)
                     && by_let
                     && *at < def
@@ -915,6 +950,12 @@ impl Checker {
             (Shown::Defined(name, _), _) => {
                 Shown::Defined(name.clone(), self.globals[name].scheme.to_string())
             }
+            (Shown::DefinedAll(defined), _) => Shown::DefinedAll(
+                defined
+                    .iter()
+                    .map(|(name, _)| (name.clone(), self.globals[name].scheme.to_string()))
+                    .collect(),
+            ),
             (_, Some(ty)) => {
                 let ty = self.zonk(ty);
                 match ty {
@@ -955,6 +996,7 @@ impl Checker {
     fn clear_vars(&mut self) {
         self.subst.clear();
         self.ints.clear();
+        self.lists.clear();
         self.literals.clear();
         self.negated.clear();
     }
@@ -1041,6 +1083,9 @@ impl Checker {
                 slot.set(width);
             }
         }
+        for (ty, owns) in &self.lists {
+            owns.set(self.affine(ty));
+        }
         for (ty, line) in &self.negated {
             if let Some(width) = self.resolve(ty).width()
                 && !width.signed()
@@ -1070,6 +1115,7 @@ impl Checker {
         match self.resolve(ty) {
             Ty::Var(v) if self.ints[v as usize] => Ty::Int,
             Ty::List(item) => Ty::list(self.zonk(&item)),
+            Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.zonk(p)).collect()),
             Ty::Fn(params, ret) => Ty::func(params.iter().map(|p| self.zonk(p)).collect(), self.zonk(&ret)),
             Ty::Named(name, args) => Ty::Named(name, args.iter().map(|a| self.zonk(a)).collect()),
             ty => ty,
@@ -1080,6 +1126,7 @@ impl Checker {
         match self.resolve(ty) {
             Ty::Var(w) => v == w,
             Ty::List(item) => self.occurs(v, &item),
+            Ty::Tuple(parts) => parts.iter().any(|p| self.occurs(v, p)),
             Ty::Fn(params, ret) => self.occurs(v, &ret) || params.iter().any(|p| self.occurs(v, p)),
             Ty::Named(_, args) => args.iter().any(|a| self.occurs(v, a)),
             _ => false,
@@ -1107,6 +1154,9 @@ impl Checker {
                 true
             }
             (Ty::List(a), Ty::List(b)) => self.unify(a, b),
+            (Ty::Tuple(a), Ty::Tuple(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| self.unify(a, b))
+            }
             (Ty::Fn(ap, ar), Ty::Fn(bp, br)) => {
                 ap.len() == bp.len()
                     && ap.iter().zip(bp.iter()).all(|(a, b)| self.unify(a, b))
@@ -1380,6 +1430,9 @@ impl Checker {
 
     fn type_expr(&mut self, te: &TypeExpr) -> Checked<Ty> {
         Ok(match te {
+            TypeExpr::Tuple(parts) => {
+                Ty::Tuple(parts.iter().map(|p| self.type_expr(p)).collect::<Checked<_>>()?)
+            }
             TypeExpr::Fn(params, ret) => Ty::func(
                 params.iter().map(|p| self.type_expr(p)).collect::<Checked<_>>()?,
                 match ret {
@@ -1425,15 +1478,12 @@ impl Checker {
                     "List" => {
                         arity(1)?;
                         let item = self.type_expr(&args[0])?;
-                        if self.affine(&item) {
-                            return Err(no_resource_lists(&self.display(&item)));
-                        }
                         return Ok(Ty::list(item));
                     }
                     _ => {
                         let Some(info) = self.type_info(name) else {
                             return Err(format!(
-                                "unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+                                "unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
                             ));
                         };
                         arity(info.params)?;
@@ -1463,6 +1513,7 @@ impl Checker {
         for stmt in &block.stmts {
             let defined: Vec<&Rc<str>> = match &stmt.kind {
                 StmtKind::Let(name, ..) => vec![name],
+                StmtKind::Unpack(pattern, _) => pattern.names(),
                 StmtKind::Fn(def) => vec![def.name.as_ref().expect("named")],
                 StmtKind::Type(def) => vec![&def.name],
                 StmtKind::Trait(def) => vec![&def.name],
@@ -1542,6 +1593,82 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    /// The type of `base.field`, a field that can change: a class's (or
+    /// resource's) `var` field.
+    fn changeable_field(&mut self, base: &Expr, field: &Rc<str>) -> Checked<Ty> {
+        let base_ty = self.expr(base)?;
+        let field_ty = self.field_of(&base_ty, field)?;
+        // A resource made just for this would never be dropped.
+        if !is_place(base) && self.affine(&base_ty) {
+            return Err(format!(
+                "the resource whose .{field} changes is made just for this: put it in a variable first"
+            ));
+        }
+        let Ty::Named(name, _) = self.resolve(&base_ty) else {
+            return Err(format!("only a class's var fields can change, not .{field}"));
+        };
+        let info = self.type_info(&name).expect("a known type");
+        if !info.class {
+            let from = match base {
+                Expr::Var(v) => &**v,
+                _ => "x",
+            };
+            return Err(format!(
+                "a record's fields do not change: make a new one, like {name} {{ {field}: ..., ..{from} }}"
+            ));
+        }
+        if !info.vars.contains(field) {
+            return Err(format!(
+                "the field {field} of {name} does not change: declare it var {field} to make it change"
+            ));
+        }
+        Ok(field_ty)
+    }
+
+    /// The type of the place `expr` that `take` or `replace` changes: a
+    /// `var` or a changeable field.
+    fn changeable_place(&mut self, f: &str, expr: &Expr) -> Checked<Ty> {
+        if let Some(root) = self.global_resource(expr) {
+            return Err(format!(
+                "{root} is a global, which the session keeps: define it again to change what it holds"
+            ));
+        }
+        let ty = match expr {
+            Expr::Var(name) => match self.kind_of(name) {
+                Some(Kind::Var) => self.var(name)?,
+                Some(_) => return Err(format!("{f} changes {name}, so define it with var {name} = ...")),
+                None => return Err(format!("{name} is not defined")),
+            },
+            Expr::Field(base, field) => self.changeable_field(base, field)?,
+            _ => return Err(format!("{f} changes a variable or a field, like {f}(x.file)")),
+        };
+        self.not_lent_place(place_path(expr), "changed")?;
+        Ok(ty)
+    }
+
+    /// The global resource that the place `expr` is, or is in.
+    fn global_resource(&self, expr: &Expr) -> Option<Rc<str>> {
+        let (root, _) = place_path(expr)?;
+        let global = self.globals.get(&*root)?;
+        (self.local_at(&root).is_none() && self.affine(&global.scheme.ty)).then_some(root)
+    }
+
+    /// Fail if the place `expr` (or one inside it, or around it) is lent
+    /// to the match arm being checked: what the arm names would change
+    /// under it.
+    fn not_lent_place(&self, path: Option<Path>, how: &str) -> Checked<()> {
+        let Some(path) = path else {
+            return Ok(());
+        };
+        match self.lent_places.iter().find(|(lent, _)| overlaps(lent, &path)) {
+            Some((lent, to)) => Err(format!(
+                "{} is lent to {to}, so it cannot be {how} in it",
+                show_path(lent)
+            )),
+            None => Ok(()),
+        }
     }
 
     /// A resource's drop method runs by itself as its owner finishes, so
@@ -1721,7 +1848,7 @@ impl Checker {
     fn defines(&self, stmt: &StmtKind, name: &str) -> bool {
         match stmt {
             StmtKind::Impl(def) => self.impl_globals(def).iter().any(|g| **g == *name),
-            kind => defined_name(kind).is_some_and(|n| **n == *name),
+            kind => defined_names(kind).iter().any(|n| ***n == *name),
         }
     }
 
@@ -2061,22 +2188,21 @@ impl Checker {
             };
             self.types.get_mut(&def.name).expect("defined").body = body;
         }
-        // Only a resource or an enum holds a resource: a record or a class
-        // can be shared, and a shared holder has no one moment to drop it.
+        // A class cannot hold a resource: it can be shared, and a shared
+        // holder has no one moment to drop it. (A record holding one is
+        // moved like one, so it has one owner.)
         for (stmt, def) in &defs {
             self.line = stmt.line;
-            let kind = match def.body {
-                TypeBody::Record(_) => "record",
-                TypeBody::Class(_) => "class",
-                _ => continue,
-            };
+            if !matches!(def.body, TypeBody::Class(_)) {
+                continue;
+            }
             let Body::Record(fields) = self.types[&def.name].body.clone() else {
                 continue;
             };
             for (field, ty) in &fields {
                 if self.affine(ty) {
                     return Err(format!(
-                        "a {kind} cannot hold a resource ({field}: {}): make {} a resource too",
+                        "a class cannot hold a resource ({field}: {}): make {} a resource too",
                         self.display(ty),
                         def.name
                     ));
@@ -2092,7 +2218,7 @@ impl Checker {
                 let Body::Record(fields) = &info.body else {
                     continue;
                 };
-                if info.resource {
+                if !info.class || info.resource {
                     continue;
                 }
                 if let Some((field, ty)) = fields.iter().find(|(_, ty)| self.affine(ty)) {
@@ -2108,14 +2234,20 @@ impl Checker {
     }
 
     /// Whether values of `ty` are resources or hold one (an Option of one,
-    /// an enum with a case that holds one): moved, never copied.
+    /// an enum with a case that holds one, a record with a field that
+    /// does, a list of them): moved, never copied.
     pub fn affine(&self, ty: &Ty) -> bool {
         self.affine_in(ty, &mut Vec::new())
     }
 
     fn affine_in(&self, ty: &Ty, seen: &mut Vec<Rc<str>>) -> bool {
-        let Ty::Named(name, args) = self.resolve(ty) else {
-            return false;
+        let (name, args) = match self.resolve(ty) {
+            // A list of resources owns them.
+            Ty::List(item) => return self.affine_in(&item, seen),
+            // So does a tuple, as a record.
+            Ty::Tuple(parts) => return parts.iter().any(|p| self.affine_in(p, seen)),
+            Ty::Named(name, args) => (name, args),
+            _ => return false,
         };
         if args.iter().any(|a| self.affine_in(a, seen)) {
             return true;
@@ -2134,6 +2266,11 @@ impl Checker {
             Body::Enum(cases) => cases
                 .iter()
                 .any(|(_, ty)| ty.as_ref().is_some_and(|ty| self.affine_in(ty, seen))),
+            // A record holding one owns it; a class cannot hold one.
+            Body::Record(fields) if !info.class => fields.iter().any(|(_, ty)| {
+                let ty = replace_params(ty, &args);
+                self.affine_in(&ty, seen)
+            }),
             Body::Record(_) => false,
         }
     }
@@ -2185,6 +2322,7 @@ impl Checker {
                 if local.lent {
                     return Err(lent_error(name));
                 }
+                self.not_lent_place(Some((name.clone(), Vec::new())), "moved")?;
                 self.moved.insert((depth, name.clone()), self.line);
                 Ok(())
             }
@@ -2203,6 +2341,43 @@ impl Checker {
             (None, Some(global)) => global.owns.clone(),
             _ => Rc::new([]),
         }
+    }
+
+    /// Fail if a call of `f` is lent one resource twice (or one and a
+    /// resource inside it): through either, it could change or take
+    /// what the other still uses.
+    fn lent_once(&self, f: &str, args: &[&Expr], params: &[Ty]) -> Checked<()> {
+        let paths: Vec<Option<Path>> = args
+            .iter()
+            .zip(params)
+            .map(|(arg, param)| if self.affine(param) { place_path(arg) } else { None })
+            .collect();
+        // Nor what holds a place lent to the match arm being checked: the
+        // call could change the place under the arm.
+        for path in paths.iter().flatten() {
+            if let Some((lent, to)) = self
+                .lent_places
+                .iter()
+                .find(|(lent, _)| path.0 == lent.0 && path.1.len() < lent.1.len() && overlaps(path, lent))
+            {
+                return Err(format!(
+                    "{} is lent to {to}, so {} cannot be passed to {f} in it",
+                    show_path(lent),
+                    show_path(path)
+                ));
+            }
+        }
+        for (i, a) in paths.iter().enumerate() {
+            let Some(a) = a else { continue };
+            if let Some(b) = paths[i + 1..].iter().flatten().find(|b| overlaps(a, b)) {
+                let shorter = if a.1.len() <= b.1.len() { a } else { b };
+                return Err(format!(
+                    "{} is passed to {f} twice: a resource is lent to one parameter at a time",
+                    show_path(shorter)
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Argument `i` of a call of `f` goes to an own parameter: move it,
@@ -2429,6 +2604,44 @@ impl Checker {
                 self.define(name, ty, if mutable.0 { Kind::Var } else { Kind::Let })?;
                 Ok(Ty::Nil)
             }
+            StmtKind::Unpack(pattern, value) => {
+                let ty = self.expr(value)?;
+                // Taking apart a lent variable lends its parts, as a
+                // match on it does. A global's or a field's resources
+                // would be lent for the rest of the block: match on it.
+                let lends = match value {
+                    Expr::Var(name) => match self.local_at(name) {
+                        Some((_, local)) => local.lent,
+                        None => !self.scopes.is_empty(),
+                    },
+                    value => is_place(value),
+                };
+                if lends
+                    && self.affine(&ty)
+                    && !matches!(value, Expr::Var(name) if self.local_at(name).is_some())
+                {
+                    return Err(format!(
+                        "this would lend the resources in a {} for the rest of the block: match on it to look at its parts",
+                        if matches!(value, Expr::Var(_)) {
+                            "global"
+                        } else {
+                            "field"
+                        }
+                    ));
+                }
+                if !lends {
+                    self.consume(value, &ty)?;
+                }
+                self.pattern(pattern, &ty)?;
+                if lends && let Some(scope) = self.scopes.last_mut() {
+                    for name in pattern.names() {
+                        if let Some(local) = scope.get_mut(name) {
+                            local.lent = true;
+                        }
+                    }
+                }
+                Ok(Ty::Nil)
+            }
             // Defined before the program's statements; checked by `top`.
             StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Ty::Nil),
             StmtKind::Fn(def) => {
@@ -2477,6 +2690,8 @@ impl Checker {
                             self.moved.remove(slot);
                         }
                         let ty = self.var(name)?;
+                        self.not_lent_place(Some((name.clone(), Vec::new())), "changed")?;
+                        self.note_target(value, &ty);
                         self.assign(&ty, *op, value, name)?;
                         self.consume(value, &ty)?;
                         if let Some(slot) = &slot {
@@ -2493,31 +2708,43 @@ impl Checker {
                             ty => return Err(format!("cannot assign into a {}", self.display(&ty))),
                         };
                         self.expect(index, &Ty::Int, "the index")?;
+                        if self.affine(&item) {
+                            if !is_place(list) {
+                                return Err(
+                                    "the resources in this list would end with it: put the list in a variable first".into(),
+                                );
+                            }
+                            self.not_global_list(list)?;
+                            let path = place_path(list).map(|(root, mut fields)| {
+                                fields.push("[]".into());
+                                (root, fields)
+                            });
+                            self.not_lent_place(path, "changed")?;
+                        }
                         self.assign(&item, *op, value, "the element")?;
+                        self.consume(value, &item)?;
+                        self.not_into_itself(list)?;
                     }
                     Target::Field(base, field) => {
-                        let base_ty = self.expr(base)?;
-                        let field_ty = self.field_of(&base_ty, field)?;
-                        let Ty::Named(name, _) = self.resolve(&base_ty) else {
-                            return Err(format!("only a class's var fields can change, not .{field}"));
-                        };
-                        let info = self.type_info(&name).expect("a known type");
-                        if !info.class {
-                            let from = match base {
-                                Expr::Var(v) => &**v,
-                                _ => "x",
-                            };
+                        let field_ty = self.changeable_field(base, field)?;
+                        // A function cannot tell whether code that called it
+                        // is looking at what this replaces.
+                        if !self.fns.is_empty()
+                            && self.affine(&field_ty)
+                            && let Some(root) = self.global_resource(base)
+                        {
                             return Err(format!(
-                                "a record's fields do not change: make a new one, like {name} {{ {field}: ..., ..{from} }}"
+                                "{root} is a global, which the session keeps: a function cannot swap the resources in it"
                             ));
                         }
-                        if !info.vars.contains(field) {
-                            return Err(format!(
-                                "the field {field} of {name} does not change: declare it var {field} to make it change"
-                            ));
-                        }
+                        let path = place_path(base).map(|(root, mut fields)| {
+                            fields.push(field.clone());
+                            (root, fields)
+                        });
+                        self.not_lent_place(path, "changed")?;
                         self.assign(&field_ty, *op, value, &format!("the field {field}"))?;
                         self.consume(value, &field_ty)?;
+                        self.not_into_itself(base)?;
                     }
                 }
                 Ok(Ty::Nil)
@@ -2649,6 +2876,7 @@ impl Checker {
             *budget -= 1;
             match c.resolve(ty) {
                 Ty::List(item) => count(c, &item, budget),
+                Ty::Tuple(parts) => parts.iter().all(|p| count(c, p, budget)),
                 Ty::Fn(params, ret) => params.iter().all(|p| count(c, p, budget)) && count(c, &ret, budget),
                 Ty::Named(_, args) => args.iter().all(|a| count(c, a, budget)),
                 _ => true,
@@ -2665,15 +2893,16 @@ impl Checker {
             Expr::Int(n, slot) => self.literal(*n, Some(slot)),
             Expr::Float(_) => Ty::Float,
             Expr::Str(_) => Ty::Str,
-            Expr::List(items) => {
+            Expr::List(items, owns) => {
                 let item = self.fresh();
+                // Each moved in as it comes, so a later item cannot use it.
                 for (i, expr) in items.iter().enumerate() {
                     self.expect(expr, &item, &format!("item {i} of the list"))?;
+                    self.consume(expr, &item)?;
                 }
-                if self.affine(&item) {
-                    return Err(no_resource_lists(&self.display(&item)));
-                }
-                Ty::list(item)
+                let ty = Ty::list(item);
+                self.lists.push((ty.clone(), owns.clone()));
+                ty
             }
             Expr::Var(name) => {
                 if self.local_at(name).is_none()
@@ -2794,6 +3023,14 @@ impl Checker {
                 let base_ty = self.expr(base)?;
                 self.expect(index, &Ty::Int, "the index")?;
                 match self.resolve(&base_ty) {
+                    // A list made just for this would end, with its
+                    // resources, as soon as one is read.
+                    Ty::List(item) if !is_place(base) && self.affine(&item) => {
+                        return Err(
+                            "the resources in this list would end with it: put the list in a variable first"
+                                .into(),
+                        );
+                    }
                     Ty::List(item) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Str => Ty::Str,
@@ -2844,19 +3081,36 @@ impl Checker {
                     Ty::Var(_) => return Err("cannot tell what this loops over: add a type".into()),
                     ty => return Err(format!("cannot loop over a {}", self.display(&ty))),
                 };
+                // A list of resources lends each to the body, and stays put
+                // while it does; a list made just for the loop ends after it.
+                let owns = self.affine(&item);
+                let lent_place = match owns {
+                    true => place_path(iter).map(|(root, mut fields)| {
+                        fields.push("[]".into());
+                        (root, fields)
+                    }),
+                    false => None,
+                };
                 let mut scope = HashMap::new();
                 scope.insert(
                     name.clone(),
                     Local {
                         ty: item,
                         kind: Kind::Let,
-                        lent: false,
+                        lent: owns,
                     },
                 );
                 self.loop_body(|c| {
+                    let pushed = lent_place.is_some();
+                    if let Some(path) = lent_place {
+                        c.lent_places.push((path, "this loop"));
+                    }
                     c.scopes.push(scope);
                     let body = c.in_loop(|c| c.block(body));
                     c.pop_scope();
+                    if pushed {
+                        c.lent_places.pop();
+                    }
                     body.map(drop)
                 })?;
                 Ty::Nil
@@ -2876,6 +3130,16 @@ impl Checker {
                 Ty::Str
             }
             Expr::Record(name, fields, base) => self.record(name, fields, base.as_deref())?,
+            // Each part moved in as it comes, as a record's fields.
+            Expr::Tuple(parts) => {
+                let mut tys = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let ty = self.expr(part)?;
+                    self.consume(part, &ty)?;
+                    tys.push(ty);
+                }
+                Ty::tuple(tys)
+            }
             Expr::Field(base, field) => self.field(base, field)?,
             Expr::Match(subject, arms) => {
                 let subject_ty = self.expr(subject)?;
@@ -2894,6 +3158,15 @@ impl Checker {
                     let arm = &arms[i];
                     c.line = arm.line;
                     c.scopes.push(HashMap::new());
+                    // Its resource must stay put while the arm has it.
+                    let lent_place = match lends && c.affine(&subject_ty) {
+                        true => place_path(subject),
+                        false => None,
+                    };
+                    let pushed = lent_place.is_some();
+                    if let Some(path) = lent_place {
+                        c.lent_places.push((path, "this match's arm"));
+                    }
                     let ty = c.pattern(&arm.pattern, &subject_ty).and_then(|()| {
                         if lends {
                             let scope = c.scopes.last_mut().expect("the arm's");
@@ -2904,6 +3177,9 @@ impl Checker {
                         Ok(ty)
                     });
                     c.pop_scope();
+                    if pushed {
+                        c.lent_places.pop();
+                    }
                     ty
                 })?;
                 for (arm, ty) in arms.iter().zip(tys) {
@@ -2991,7 +3267,7 @@ impl Checker {
             self.consume(value, field_ty)?;
         }
         match base {
-            Some(_) if info.resource => {
+            Some(_) if self.affine(&ty) => {
                 return Err(format!(
                     "..x copies the rest of x's fields, and a resource is not copied: give {name} every field"
                 ));
@@ -3047,6 +3323,14 @@ impl Checker {
                     )),
                 }
             }
+            Ty::Tuple(parts) => match field.parse::<usize>().ok().and_then(|i| parts.get(i)) {
+                Some(part) => Ok(part.clone()),
+                None => Err(format!(
+                    "a {} has no part {field}: its parts are .0 to .{}",
+                    self.display(&ty),
+                    parts.len() - 1
+                )),
+            },
             Ty::Var(_) => Err(format!(
                 "cannot tell the type of this, for its .{field}: add a type"
             )),
@@ -3108,52 +3392,118 @@ impl Checker {
                     (None, None) => Ok(()),
                 }
             }
+            Pattern::Tuple(parts) => {
+                let tys: Vec<Ty> = parts.iter().map(|_| self.fresh()).collect();
+                if !self.unify(ty, &Ty::tuple(tys.clone())) {
+                    return Err(format!(
+                        "a pattern of a tuple of {} parts cannot match a {}",
+                        parts.len(),
+                        self.display(ty)
+                    ));
+                }
+                for (part, ty) in parts.iter().zip(&tys) {
+                    self.pattern(part, ty)?;
+                }
+                Ok(())
+            }
         }
     }
 
     /// A value of type `ty` that none of `patterns` matches, as a pattern
     /// (`_` for any), if there is one.
     fn missing(&self, patterns: &[&Pattern], ty: &Ty) -> Option<String> {
-        if patterns
-            .iter()
-            .any(|p| matches!(p, Pattern::Any | Pattern::Bind(_)))
-        {
+        let rows: Vec<Vec<&Pattern>> = patterns.iter().map(|p| vec![*p]).collect();
+        self.missing_in(&rows, std::slice::from_ref(ty))
+            .map(|mut values| values.remove(0))
+    }
+
+    /// Values of `tys`, one of each, that no row of `rows` (a pattern for
+    /// each of `tys`) matches, as patterns, if there are some. The cases
+    /// of an enum, `true` and `false`, and a tuple's parts are tried one by
+    /// one; any other value only `_` or a name surely matches.
+    fn missing_in(&self, rows: &[Vec<&Pattern>], tys: &[Ty]) -> Option<Vec<String>> {
+        const ANY: &Pattern = &Pattern::Any;
+        let Some((ty, rest)) = tys.split_first() else {
+            return rows.is_empty().then(Vec::new);
+        };
+        if rows.is_empty() {
+            return Some(vec!["_".into(); tys.len()]);
+        }
+        let wild = |p: &Pattern| matches!(p, Pattern::Any | Pattern::Bind(_));
+        // A row of names and _ matches everything.
+        if rows.iter().any(|row| row.iter().all(|p| wild(p))) {
             return None;
         }
+        // The rows a value fits whose head `head` takes apart into `parts`
+        // patterns, each row's head replaced by those (`_`s for a wild one).
+        let specialize = |parts: usize, head: &dyn Fn(&Pattern) -> Option<Vec<&Pattern>>| {
+            rows.iter()
+                .filter_map(|row| {
+                    let inner = match wild(row[0]) {
+                        true => vec![ANY; parts],
+                        false => head(row[0])?,
+                    };
+                    Some(
+                        inner
+                            .into_iter()
+                            .chain(row[1..].iter().copied())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let with = |first: String, mut found: Vec<String>| {
+            found.insert(0, first);
+            found
+        };
+        // No row looks into this value: only the rows' other parts can
+        // leave something out, so try those, not every case of this one.
+        let looks = rows.iter().any(|row| !wild(row[0]));
         match self.resolve(ty) {
-            Ty::Bool => [true, false]
-                .into_iter()
-                .find(|b| !patterns.iter().any(|p| matches!(p, Pattern::Bool(c) if c == b)))
-                .map(|b| b.to_string()),
-            Ty::Named(name, args) => {
-                let info = self.type_info(&name)?;
-                let Body::Enum(cases) = &info.body else {
-                    return Some("_".into());
-                };
-                for (case, holds) in cases {
-                    let inner: Vec<Option<&Pattern>> = patterns
-                        .iter()
-                        .filter_map(|p| match p {
-                            Pattern::Case(c, inner) if c == case => Some(inner.as_deref()),
-                            _ => None,
-                        })
-                        .collect();
-                    if inner.is_empty() {
-                        return Some(match holds {
-                            Some(_) => format!("{case}(_)"),
-                            None => case.to_string(),
-                        });
-                    }
-                    if let Some(holds) = holds {
-                        let inner: Vec<&Pattern> = inner.into_iter().flatten().collect();
-                        if let Some(missing) = self.missing(&inner, &replace_params(holds, &args)) {
-                            return Some(format!("{case}({missing})"));
-                        }
-                    }
-                }
-                None
+            _ if !looks => {
+                let rows = specialize(0, &|_| None);
+                self.missing_in(&rows, rest).map(|found| with("_".into(), found))
             }
-            _ => Some("_".into()),
+            Ty::Bool => [true, false].into_iter().find_map(|b| {
+                let rows = specialize(0, &|p| matches!(p, Pattern::Bool(c) if *c == b).then(Vec::new));
+                self.missing_in(&rows, rest)
+                    .map(|found| with(b.to_string(), found))
+            }),
+            Ty::Tuple(parts) => {
+                let rows = specialize(parts.len(), &|p| match p {
+                    Pattern::Tuple(ps) => Some(ps.iter().collect()),
+                    _ => None,
+                });
+                let tys: Vec<Ty> = parts.iter().chain(rest).cloned().collect();
+                let mut found = self.missing_in(&rows, &tys)?;
+                let after = found.split_off(parts.len());
+                Some(with(format!("({})", found.join(", ")), after))
+            }
+            Ty::Named(name, args)
+                if let Some(info) = self.type_info(&name)
+                    && let Body::Enum(cases) = &info.body =>
+            {
+                cases.iter().find_map(|(case, holds)| {
+                    let n = usize::from(holds.is_some());
+                    let rows = specialize(n, &|p| match p {
+                        Pattern::Case(c, inner) if c == case => Some(inner.iter().map(|p| &**p).collect()),
+                        _ => None,
+                    });
+                    let held = holds.as_ref().map(|h| replace_params(h, &args));
+                    let tys: Vec<Ty> = held.into_iter().chain(rest.iter().cloned()).collect();
+                    let mut found = self.missing_in(&rows, &tys)?;
+                    let after = found.split_off(n);
+                    let value = match found.pop() {
+                        Some(inner) => format!("{case}({inner})"),
+                        None => case.to_string(),
+                    };
+                    Some(with(value, after))
+                })
+            }
+            _ => {
+                let rows = specialize(0, &|_| None);
+                self.missing_in(&rows, rest).map(|found| with("_".into(), found))
+            }
         }
     }
 
@@ -3216,6 +3566,10 @@ impl Checker {
             (_, Ty::Var(_)) => Err("cannot tell the type of the operands: add a type".into()),
             (_, ty) if bits => Err(format!("{op} works on integers, not {}", self.display(&ty))),
             (_, ty @ Ty::Float) => Ok(ty),
+            (BinOp::Add, ty @ Ty::List(_)) if self.affine(&ty) => Err(format!(
+                "cannot use + on {}, which would copy its resources: push them one by one",
+                self.display(&ty)
+            )),
             (BinOp::Add, ty @ (Ty::Str | Ty::List(_) | Ty::Bytes)) => Ok(ty),
             (_, ty) => Err(format!("cannot use {op} on {}", self.display(&ty))),
         }
@@ -3309,7 +3663,9 @@ impl Checker {
                 tys.push(self.expr(arg)?);
             }
             self.builtin_takes(name, &tys)?;
-            return (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"));
+            let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
+            self.list_changes(name, receiver, &tys[0], args.first(), tys.get(1))?;
+            return Ok(ty);
         }
         if let Ty::Var(_) = resolved {
             return Err(format!(
@@ -3378,6 +3734,7 @@ impl Checker {
                 self.give(method, i + 1, &all, params)?;
             }
         }
+        self.lent_once(method, &all, params)?;
         Ok((**ret).clone())
     }
 
@@ -3434,6 +3791,41 @@ impl Checker {
             self.consume(args[0], &holds)?;
             return Ok(ty);
         }
+        if !defined && self.allow_host && **name == *crate::module::HOST {
+            // `__host(import, args...)`: its type is the import's, which
+            // the generated function around it declares.
+            let index = args.first().ok_or("takes an import's index")?;
+            self.expect(index, &Ty::Int, "the import's index")?;
+            for arg in &args[1..] {
+                self.expr(arg)?;
+            }
+            return Ok(self.fresh());
+        }
+        // take(x.file) and replace(x.file, new): change a place, giving
+        // back what it held, which may be a resource.
+        if !defined && builtins::is_place_form(name, args.len()) {
+            let ty = self.changeable_place(name, args[0])?;
+            if &**name == "take" {
+                let item = self.fresh();
+                if !self.unify(&ty, &Ty::option(item)) {
+                    return Err(format!(
+                        "take works on an Option, leaving None, not on a {}: replace(x, new) works on anything",
+                        self.display(&ty)
+                    ));
+                }
+            } else {
+                self.expect(args[1], &ty, "the new value")?;
+                self.consume(args[1], &ty)?;
+                // The new value is worked out after the place's object, and
+                // must not move it: replace(x, eat(x)).
+                if let Some((root, _)) = place_path(args[0])
+                    && self.local_at(&root).is_some()
+                {
+                    self.var(&root)?;
+                }
+            }
+            return Ok(ty);
+        }
         if !defined && let Some(builtin) = builtins::find(name) {
             // A literal converted is of the type it is converted to:
             // `u64(0xffff_ffff_ffff_ffff)`.
@@ -3455,6 +3847,9 @@ impl Checker {
             if &**name == "drop" {
                 self.consume(args[0], &tys[0])?;
             }
+            if let Some(list) = args.first() {
+                self.list_changes(name, list, &tys[0], args.get(1).copied(), tys.get(1))?;
+            }
             return Ok(ty);
         }
         let ty = self.var(name).map_err(|e| {
@@ -3470,14 +3865,73 @@ impl Checker {
     }
 
     /// Fail if a resource is passed to a built-in that would keep or copy
-    /// it: only print, str and drop take one.
+    /// it: only print, str and drop take one, and len, push and pop a list
+    /// of them.
     fn builtin_takes(&self, name: &str, tys: &[Ty]) -> Checked<()> {
         if matches!(name, "print" | "str" | "drop") {
+            return Ok(());
+        }
+        if matches!(name, "len" | "push" | "pop")
+            && tys
+                .first()
+                .is_some_and(|ty| matches!(self.resolve(ty), Ty::List(_) | Ty::Var(_)))
+        {
             return Ok(());
         }
         match tys.iter().find(|ty| self.affine(ty)) {
             Some(ty) => Err(format!("{name} cannot take a resource ({})", self.display(ty))),
             None => Ok(()),
+        }
+    }
+
+    /// `push` and `pop` change the list of resources at `list`, which so
+    /// cannot be lent to a match arm; `push` moves its item in.
+    fn list_changes(
+        &mut self,
+        name: &str,
+        list: &Expr,
+        list_ty: &Ty,
+        item: Option<&Expr>,
+        item_ty: Option<&Ty>,
+    ) -> Checked<()> {
+        if !matches!(name, "push" | "pop") {
+            return Ok(());
+        }
+        if self.affine(list_ty) {
+            self.not_global_list(list)?;
+        }
+        self.not_lent_place(place_path(list), "changed")?;
+        if name == "push"
+            && let (Some(item), Some(ty)) = (item, item_ty)
+        {
+            self.consume(item, ty)?;
+            self.not_into_itself(list)?;
+        }
+        Ok(())
+    }
+
+    /// A function cannot change a global list of resources: code that
+    /// called it may be lent one of its items.
+    fn not_global_list(&self, list: &Expr) -> Checked<()> {
+        match self.global_resource(list) {
+            Some(root) if !self.fns.is_empty() => Err(format!(
+                "{root} is a global, which the session keeps: a function cannot change the resources in it"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fail if what was just moved into `place` was what holds it: a
+    /// resource would hold itself, and never be dropped.
+    fn not_into_itself(&self, place: &Expr) -> Checked<()> {
+        let Some((root, _)) = place_path(place) else {
+            return Ok(());
+        };
+        match self.local_at(&root) {
+            Some((depth, _)) if self.moved.contains_key(&(depth, root.clone())) => Err(format!(
+                "{root} is moved into a place inside itself: a resource cannot hold itself"
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -3510,6 +3964,7 @@ impl Checker {
                 self.give(name, i, args, &params)?;
             }
         }
+        self.lent_once(name, args, &params)?;
         Ok((*ret).clone())
     }
 }
@@ -3519,6 +3974,7 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
     match ty {
         Ty::Param(i) => with[*i as usize].clone(),
         Ty::List(item) => Ty::list(replace_params(item, with)),
+        Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| replace_params(p, with)).collect()),
         Ty::Fn(params, ret) => Ty::func(
             params.iter().map(|p| replace_params(p, with)).collect(),
             replace_params(ret, with),
@@ -3531,8 +3987,8 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
     }
 }
 
-/// The name methods of `ty` go under: `List` for `List<Int>`. Functions,
-/// unknowns and type parameters have none.
+/// The name methods of `ty` go under: `List` for `List<Int>`. Tuples,
+/// functions, unknowns and type parameters have none.
 pub fn type_key(ty: &Ty) -> Option<&str> {
     Some(match ty {
         Ty::Nil => "Nil",
@@ -3545,14 +4001,8 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Range => "Range",
         Ty::List(_) => "List",
         Ty::Named(name, _) => name,
-        Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return None,
+        Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return None,
     })
-}
-
-fn no_resource_lists(item: &str) -> String {
-    format!(
-        "a list cannot hold resources ({item}) yet: a list is shared, so it has no one moment to drop them"
-    )
 }
 
 fn no_field(name: &str, field: &str, fields: &[(Rc<str>, Ty)]) -> String {
@@ -3568,12 +4018,13 @@ fn capitalize(name: &str) -> String {
     }
 }
 
-/// The global a `let` or `fn` statement defines.
-fn defined_name(stmt: &StmtKind) -> Option<&Rc<str>> {
+/// The globals a `let` or `fn` statement defines.
+fn defined_names(stmt: &StmtKind) -> Vec<&Rc<str>> {
     match stmt {
-        StmtKind::Let(name, ..) => Some(name),
-        StmtKind::Fn(def) => def.name.as_ref(),
-        _ => None,
+        StmtKind::Let(name, ..) => vec![name],
+        StmtKind::Unpack(pattern, _) => pattern.names(),
+        StmtKind::Fn(def) => def.name.iter().collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -3588,4 +4039,45 @@ fn root_var(expr: &Expr) -> Option<&Rc<str>> {
 
 fn lent_error(name: &str) -> String {
     format!("{name} is lent to this function, which cannot keep it or give it away: take it with own {name}")
+}
+
+/// A place as a variable and the fields under it: `p.a.b`.
+type Path = (Rc<str>, Vec<Rc<str>>);
+
+/// The place `expr` names, if it is one: `p`, `p.a`, `p.a.b`.
+fn place_path(expr: &Expr) -> Option<Path> {
+    match expr {
+        Expr::Var(name) => Some((name.clone(), Vec::new())),
+        Expr::Field(base, field) => {
+            let (root, mut fields) = place_path(base)?;
+            fields.push(field.clone());
+            Some((root, fields))
+        }
+        // Any item of a list, as one place.
+        Expr::Index(base, _) => {
+            let (root, mut fields) = place_path(base)?;
+            fields.push("[]".into());
+            Some((root, fields))
+        }
+        _ => None,
+    }
+}
+
+/// Whether one place is the other or inside it.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.0 == b.0 && a.1.iter().zip(&b.1).all(|(x, y)| x == y)
+}
+
+fn show_path(path: &Path) -> String {
+    let mut out = path.0.to_string();
+    for field in &path.1 {
+        match &**field {
+            "[]" => out.push_str("[_]"),
+            field => {
+                out.push('.');
+                out.push_str(field);
+            }
+        }
+    }
+    out
 }

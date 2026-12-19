@@ -968,7 +968,7 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         one("fn Nope.x(self) {}"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
 }
 
@@ -1842,7 +1842,7 @@ fn class_errors() {
     // A static function is for a type that exists.
     assert_eq!(
         one("fn Nope.make() -> Int { 1 }"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
     // A static function does not hide a built-in method of its name.
     assert_eq!(
@@ -2189,16 +2189,17 @@ fn a_moved_resource_cannot_be_used() {
 #[test]
 fn resources_stay_in_one_place() {
     assert_eq!(
-        eval(&[FILE, "record Box { f: File }"]),
-        ["type error: a record cannot hold a resource (f: File): make Box a resource too"]
+        eval(&[FILE, "class Box { f: File }"]),
+        ["type error: a class cannot hold a resource (f: File): make Box a resource too"]
     );
     assert_eq!(
         eval(&[FILE, "class Box { f: Option<File> }"]),
         ["type error: a class cannot hold a resource (f: Option<File>): make Box a resource too"]
     );
-    let list = "type error: a list cannot hold resources (File) yet: a list is shared, so it has no one moment to drop them";
-    assert_eq!(eval(&[FILE, "fn f(xs: List<File>) { }"]), [list]);
-    assert_eq!(eval(&[FILE, "{ let f = File { name: \"x\" }; [f] }"]), [list]);
+    assert_eq!(
+        eval(&[FILE, "class Box { fs: List<File> }"]),
+        ["type error: a class cannot hold a resource (fs: List<File>): make Box a resource too"]
+    );
     assert_eq!(
         eval(&[FILE, "fn id<T>(x: T) -> T { x }", "id(File { name: \"x\" })"]),
         ["type error: generic functions cannot take a resource (File) yet"]
@@ -2299,14 +2300,14 @@ fn ownership_holes_stay_closed() {
         ]),
         ["type error: File is a resource, so impl Me for File gives it every method itself: add me"]
     );
-    // A field replaced while it is lent drops after the call.
+    // A call is not lent a resource and a field of it at once.
     assert_eq!(
         with_file(&[
             "resource Pair { var b: File }",
             "fn Pair.reset(self, x: File) { self.b = File { name: \"c\" }; print(x.name) }",
             "{ let p = Pair { b: File { name: \"b\" } }; p.reset(p.b); 1 }"
         ]),
-        ["b", "closing b", "closing c", "1 : Int"]
+        ["type error: p is passed to Pair.reset twice: a resource is lent to one parameter at a time"]
     );
     // ? in a later argument drops what the call already took.
     assert_eq!(
@@ -2360,7 +2361,7 @@ fn ownership_holes_stay_closed() {
     assert_eq!(
         eval(&[
             "class File { name: Str }",
-            "record Box { f: File }",
+            "class Box { f: File }",
             "resource File { name: Str }"
         ]),
         [
@@ -2383,5 +2384,407 @@ fn ownership_holes_stay_closed() {
     assert_eq!(
         eval(&["fn id<T>(x: T) -> T { x }", "id(1) + \"a\"", "1"]),
         ["1 : Int"]
+    );
+}
+
+#[test]
+fn take_and_replace_change_a_place() {
+    let holder = "resource Holder { var file: Option<File>, var main: File }";
+    let make = "{ let h = Holder { file: Some(File { name: \"a\" }), main: File { name: \"m\" } };";
+    // take leaves None and gives back the Option, which the caller owns.
+    assert_eq!(
+        with_file(&[
+            holder,
+            &format!(
+                "{make} let f = take(h.file); print(\"taken\"); match h.file {{ None => 1, Some(_) => 2 }} }}"
+            )
+        ]),
+        ["taken", "closing a", "closing m", "1 : Int"]
+    );
+    // replace puts a new value there and gives back the old one.
+    assert_eq!(
+        with_file(&[
+            holder,
+            &format!("{make} let old = replace(h.main, File {{ name: \"n\" }}); print(old.name); 1 }}")
+        ]),
+        ["m", "closing m", "closing n", "closing a", "1 : Int"]
+    );
+    // A method that closes what it holds.
+    assert_eq!(
+        with_file(&[
+            holder,
+            "fn Holder.close(self) { match take(self.file) { Some(f) => drop(f), None => {} } }",
+            &format!("{make} h.close(); print(\"closed\"); 1 }}")
+        ]),
+        ["closing a", "closed", "closing m", "1 : Int"]
+    );
+    // Plain values too, in a var.
+    assert_eq!(
+        eval(&["{ var n = 1; let old = replace(n, 2); old * 10 + n }"]),
+        ["12 : Int"]
+    );
+    assert_eq!(
+        eval(&[FILE, holder, "fn Holder.f(self) { let x = take(self.main) }"]),
+        [
+            "type error: take works on an Option, leaving None, not on a File: replace(x, new) works on anything"
+        ]
+    );
+    assert_eq!(
+        eval(&["{ let n = 1; replace(n, 2) }"]),
+        ["type error: replace changes n, so define it with var n = ..."]
+    );
+    assert_eq!(
+        eval(&[FILE, "var g = Some(File { name: \"g\" })", "take(g)"]),
+        ["type error: g is a global, which the session keeps: define it again to change what it holds"]
+    );
+    // What a match arm is lent stays put while the arm runs.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn Holder.f(self) -> Int { match self.file { Some(x) => { take(self.file); 1 }, None => 0 } }"
+        ]),
+        ["type error: self.file is lent to this match's arm, so it cannot be changed in it"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn Holder.f(self) -> Int { match self.file { Some(x) => { self.file = None; 1 }, None => 0 } }"
+        ]),
+        ["type error: self.file is lent to this match's arm, so it cannot be changed in it"]
+    );
+    // The new value cannot move the place it goes into.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn eat(own f: File) -> File { f }",
+            "{ var x = File { name: \"x\" }; let w = replace(x, eat(x)); 1 }"
+        ]),
+        ["type error: x was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn eat(own h: Holder) -> File { File { name: \"e\" } }",
+            "fn t(own h: Holder) { let w = replace(h.main, eat(h)) }"
+        ]),
+        ["type error: h was moved on line 1, so it cannot be used after that"]
+    );
+    // A call in an arm cannot reach the place the arm is lent.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn Holder.close(self) { match take(self.file) { Some(f) => drop(f), None => {} } }",
+            "fn Holder.bad(self) -> Str { match self.file { Some(x) => { self.close(); x.name }, None => \"\" } }"
+        ]),
+        ["type error: self.file is lent to this match's arm, so self cannot be passed to Holder.close in it"]
+    );
+    // Nor a temporary's field, which nothing would drop.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn mk() -> Holder { Holder { file: None, main: File { name: \"m\" } } }",
+            "{ let f = take(mk().file); 1 }"
+        ]),
+        ["type error: the resource whose .file changes is made just for this: put it in a variable first"]
+    );
+    // A global's resources stay put inside functions.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "var g = Holder { file: None, main: File { name: \"m\" } }",
+            "take(g.file)"
+        ]),
+        ["type error: g is a global, which the session keeps: define it again to change what it holds"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "var g = Holder { file: None, main: File { name: \"m\" } }",
+            "fn f() { g.main = File { name: \"n\" } }"
+        ]),
+        ["type error: g is a global, which the session keeps: a function cannot swap the resources in it"]
+    );
+    // A call is lent one resource once, not a resource and what is in it.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn Holder.swap(self, f: File) { }",
+            "fn t(h: Holder) { h.swap(h.main) }"
+        ]),
+        ["type error: h is passed to Holder.swap twice: a resource is lent to one parameter at a time"]
+    );
+}
+
+#[test]
+fn lists_and_records_hold_resources() {
+    const FILES: &str = "fn files() -> List<File> { [File { name: \"x\" }, File { name: \"y\" }] }";
+    let check = |input: &str| with_file(&[FILES, input]);
+    // A list is lent to a loop over it, so nothing changes it in the loop.
+    assert_eq!(
+        check("{ var xs = files(); for f in xs { xs.push(File { name: \"q\" }) } }"),
+        ["type error: xs[_] is lent to this loop, so it cannot be changed in it"]
+    );
+    assert_eq!(
+        check("{ var xs = files(); for f in xs { drop(xs) } }"),
+        ["type error: xs[_] is lent to this loop, so it cannot be moved in it"]
+    );
+    assert_eq!(
+        check("{ var xs = files(); for f in xs { xs[0] = File { name: \"q\" } } }"),
+        ["type error: xs[_] is lent to this loop, so it cannot be changed in it"]
+    );
+    assert_eq!(
+        check("{ var xs = files(); match xs[0] { f => xs.pop() } }"),
+        ["type error: xs[_] is lent to this match's arm, so it cannot be changed in it"]
+    );
+    // Items stay in their list: lend them.
+    assert_eq!(
+        check("{ let xs = files(); let y = xs[0] }"),
+        ["type error: a resource cannot be moved out of a list"]
+    );
+    assert_eq!(
+        check("files()[0].name"),
+        ["type error: the resources in this list would end with it: put the list in a variable first"]
+    );
+    // A list of resources is moved, never copied.
+    assert_eq!(
+        check("{ let xs = files(); let ys = xs; len(xs) }"),
+        ["type error: xs was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
+        check("{ let xs = files(); xs + xs }"),
+        ["type error: cannot use + on List<File>, which would copy its resources: push them one by one"]
+    );
+    assert_eq!(
+        check("{ let xs = files(); sort(xs) }"),
+        ["type error: sort cannot take a resource (List<File>)"]
+    );
+    assert_eq!(
+        check("{ let f = File { name: \"f\" }; let xs = [f]; f.name }"),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
+        check("{ var xs = files(); let f = File { name: \"f\" }; xs.push(f); f.name }"),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
+    // A list literal moves each item as it comes.
+    assert_eq!(
+        check("{ let f = File { name: \"f\" }; let xs = [f, f] }"),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
+    // A list made just for it would drop with what was put in it.
+    assert_eq!(
+        check("files()[0] = File { name: \"q\" }"),
+        ["type error: the resources in this list would end with it: put the list in a variable first"]
+    );
+    // A function cannot change a global list of resources: its caller
+    // may be lent an item.
+    let global =
+        "type error: g is a global, which the session keeps: a function cannot change the resources in it";
+    for f in [
+        "fn h() { let x = g.pop() }",
+        "fn h() { g.push(File { name: \"n\" }) }",
+        "fn h() { g[0] = File { name: \"n\" } }",
+    ] {
+        assert_eq!(with_file(&[FILES, "let g = files()", f]), [global], "{f}");
+    }
+    // Nothing holds itself.
+    let itself = "type error: n is moved into a place inside itself: a resource cannot hold itself";
+    for input in [
+        "{ let n = Node { name: \"a\", kids: [], next: None }; n.kids.push(n) }",
+        "{ let n = Node { name: \"a\", kids: [], next: None }; push(n.kids, n) }",
+        "{ let n = Node { name: \"a\", kids: [Node { name: \"b\", kids: [], next: None }], next: None }; n.kids[0] = n }",
+        "{ let n = Node { name: \"a\", kids: [], next: None }; n.next = Some(n) }",
+    ] {
+        assert_eq!(
+            with_file(&[
+                "resource Node { name: Str, kids: List<Node>, var next: Option<Node> }",
+                input
+            ]),
+            [itself],
+            "{input}"
+        );
+    }
+    // A record holding one is moved too, and cannot be copied with ..base.
+    assert_eq!(
+        with_file(&[
+            "record Pair { f: File, n: Int }",
+            "{ let p = Pair { f: File { name: \"a\" }, n: 1 }; let q = Pair { n: 2, ..p } }"
+        ]),
+        [
+            "type error: ..x copies the rest of x's fields, and a resource is not copied: give Pair every field"
+        ]
+    );
+    // What a global list holds drops when the global is defined again.
+    assert_eq!(
+        with_file(&[
+            FILES,
+            "let g = files()",
+            "g.push(File { name: \"z\" })",
+            "let g = 1"
+        ]),
+        ["g : Int", "closing x", "closing y", "closing z"]
+    );
+}
+
+#[test]
+fn tuples_hold_several_values() {
+    assert_eq!(one("(1, \"a\")"), "(1, \"a\") : (Int, Str)");
+    assert_eq!(eval(&["let (q, r) = (7 / 2, 7 % 2)"]), ["q : Int", "r : Int"]);
+    assert_eq!(eval(&["let t = (1, (\"a\", true))", "t.1.0"]), ["\"a\" : Str"]);
+    assert_eq!(eval(&["let t = (1, \"a\")", ":type t"]), ["(Int, Str)"]);
+    assert_eq!(
+        eval(&["fn first<T, U>(t: (T, U)) -> T { t.0 }", "first((1, \"a\"))"]),
+        ["1 : Int"]
+    );
+    // A global taken apart from a call uses what the call does.
+    assert_eq!(
+        eval(&["let p = (1, 2)", "fn get() -> Int { p.0 }", "let p = (\"a\", 2)"]),
+        [
+            "type error: p would change type from (Int, Int) to (Str, Int), but get uses it: redefine it too, in the same input, after it"
+        ]
+    );
+    for (input, error) in [
+        (
+            "(1, \"a\").2",
+            "type error: a (Int, Str) has no part 2: its parts are .0 to .1",
+        ),
+        ("(1, 2) < (1, 3)", "type error: cannot order (Int, Int)s with <"),
+        (
+            "let (a, b) = (1, 2, 3)",
+            "type error: a pattern of a tuple of 2 parts cannot match a (Int, Int, Int)",
+        ),
+        (
+            "(1,)",
+            "syntax error: a tuple has two or more parts, like (1, \"a\")",
+        ),
+        (
+            "let x: (Int) = 1",
+            "syntax error: a tuple type has two or more parts, like (Int, Str)",
+        ),
+        ("let (a, a) = (1, 2)", "syntax error: a is named twice"),
+        (
+            "let (_, (_, _)) = (1, (2, 3))",
+            "syntax error: this takes a tuple apart into no names: use the value as it is (drop(x) ends a resource)",
+        ),
+        (
+            "let (a, 1) = (1, 2)",
+            "syntax error: let and for take a tuple apart into names and _, like (a, _); match on it to look at its parts",
+        ),
+        (
+            "var (a, b) = (1, 2)",
+            "syntax error: var cannot take a tuple apart: let (a, b) = ..., then var x = a",
+        ),
+    ] {
+        assert_eq!(one(input), error, "{input}");
+    }
+}
+
+#[test]
+fn a_match_on_tuples_covers_every_combination() {
+    for (input, missing) in [
+        (
+            "fn f(t: (Int, Bool)) -> Int { match t { (1, true) => 1, (_, false) => 2 } }",
+            "(_, true)",
+        ),
+        (
+            "fn f(t: (Bool, Bool)) -> Int { match t { (true, _) => 1, (false, true) => 2 } }",
+            "(false, false)",
+        ),
+        (
+            "fn f(t: (Option<Int>, Bool)) -> Int { match t { (Some(_), _) => 1, (None, true) => 2 } }",
+            "(None, false)",
+        ),
+        (
+            "fn f(t: Option<(Bool, Int)>) -> Int { match t { Some((true, _)) => 1, None => 2 } }",
+            "Some((false, _))",
+        ),
+        (
+            "fn f(t: (Option<Int>, Option<Int>)) -> Int { match t { (Some(a), Some(b)) => a + b, (None, _) => 0 } }",
+            "(Some(_), None)",
+        ),
+    ] {
+        assert_eq!(
+            one(input),
+            format!("type error: this match does not cover {missing}: add an arm for it"),
+            "{input}"
+        );
+    }
+    // A match that surely covers everything is not tried case by case.
+    let wide = vec!["Bool"; 40].join(", ");
+    assert_eq!(
+        one(&format!("fn f(t: ({wide})) -> Int {{ match t {{ _ => 1 }} }}")),
+        format!("f : fn(({wide})) -> Int")
+    );
+    let trues = vec!["true"; 40].join(", ");
+    assert_eq!(
+        one(&format!(
+            "fn f(t: ({wide})) -> Int {{ match t {{ ({trues}) => 1, x => 2 }} }}"
+        )),
+        format!("f : fn(({wide})) -> Int")
+    );
+    assert_eq!(
+        one(
+            "fn f(t: (Bool, Option<Int>)) -> Int { match t { (true, Some(n)) => n, (false, Some(_)) => 0, (_, None) => -1 } }"
+        ),
+        "f : fn((Bool, Option<Int>)) -> Int"
+    );
+}
+
+#[test]
+fn tuples_holding_resources_are_moved() {
+    let check = |input: &str| with_file(&["fn file(n: Str) -> File { File { name: n } }", input]);
+    assert_eq!(
+        check("fn f(t: (File, Int)) -> File { t.0 }"),
+        ["type error: a resource cannot be moved out of its field (.0): lend it, like x.0.f()"]
+    );
+    assert_eq!(
+        check("fn f(own t: (File, Int)) -> Int { let u = t; t.1 }"),
+        ["type error: t was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
+        check("(file(\"a\"), 1) == (file(\"b\"), 1)"),
+        ["type error: resources cannot be compared ((File, Int))"]
+    );
+    // Taking a lent tuple apart lends its parts.
+    assert_eq!(
+        check("fn f(t: (File, Int)) -> Int { let (g, n) = t; n }"),
+        ["f : fn((File, Int)) -> Int"]
+    );
+    assert_eq!(
+        check("fn f(t: (File, Int)) -> File { let (g, n) = t; g }"),
+        ["type error: g is lent to this function, which cannot keep it or give it away: take it with own g"]
+    );
+    // A global's resources stay in it.
+    assert_eq!(
+        with_file(&[
+            "let g = (File { name: \"a\" }, 1)",
+            "fn f() -> Int { let (h, n) = g; n }"
+        ]),
+        [
+            "type error: this would lend the resources in a global for the rest of the block: match on it to look at its parts"
+        ]
+    );
+    assert_eq!(
+        with_file(&["let g = (File { name: \"a\" }, 1)", "let (h, n) = g"]),
+        [
+            "type error: g is a global, which the session keeps: lend it to functions, or define it again to drop it"
+        ]
+    );
+    // Globals taken apart from a tuple drop what they held once defined
+    // again; a part under _ drops at once.
+    assert_eq!(
+        with_file(&[
+            "let (a, b) = (File { name: \"a\" }, File { name: \"b\" })",
+            "let (a, _) = (File { name: \"c\" }, File { name: \"d\" })"
+        ]),
+        ["closing d", "a : File", "closing a"]
     );
 }

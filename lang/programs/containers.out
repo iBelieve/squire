@@ -1,0 +1,81 @@
+2
+end
+closing a
+closing b
+after
+---
+popped 3
+2
+closing 3
+closing 1
+closing 2
+after
+---
+1
+f1
+moved
+closing g1
+closing f1
+closing g2
+closing f2
+2
+closing g3
+closing f3
+after
+---
+x
+y
+x
+kept
+closing x
+closing y
+t
+u
+closing t
+closing u
+b1
+closing b1
+closing b2
+closing r1
+closing r2
+1
+---
+assigned
+set d
+closing a
+end
+closing d
+closing c
+closing b
+---
+mid
+closing late
+fill done
+closing filled
+after fill
+1
+closing k
+---
+5
+closing nf
+closing s
+closing 00
+closing 01
+closing 10
+after
+---
+made
+closing dir d with 2
+closing one
+closing two
+---
+closing a
+closing ok
+Ok(2)
+closing a
+Err("no")
+closing 1
+closing 2
+closing 3
+3
+after

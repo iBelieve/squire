@@ -41,9 +41,9 @@ jobs:
         working-directory: kernel
         run: cargo clippy --lib --tests --target x86_64-unknown-linux-gnu -- -D warnings
       - name: clippy (WebAssembly)
-        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p squire-store -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p rogue-driver -- -D warnings
+        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p squire-store -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p lang-runtime -p rogue-driver -p wasi-adapter -- -D warnings
       - name: clippy (host tools)
-        run: cargo clippy --all-targets -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p rogue-driver -- -D warnings
+        run: cargo clippy --all-targets -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p lang-runtime -p rogue-driver -p wasi-adapter -- -D warnings
       - name: rustdoc (kernel)
         working-directory: kernel
         run: cargo doc --no-deps --document-private-items
@@ -63,7 +63,7 @@ jobs:
         # The store's tests check its disks with e2fsprogs (on the runner).
         env:
           SQUIRE_REQUIRE_JUDGES: 1
-        run: cargo test -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p rogue-driver
+        run: cargo test -p squire-mkimage -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p hello -p ping -p pong -p spinner -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p lang-runtime -p rogue-driver -p wasi-adapter
 
   miri:
     name: unit tests under Miri
@@ -95,7 +95,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: shellcheck tools/*.sh
+      - run: shellcheck tools/*.sh tools/js/*.sh
 
   web:
     name: web REPL
@@ -187,6 +187,18 @@ jobs:
           # push master's out of the repository's 10 GB.
           key: ${{ matrix.profile }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      # StarlingMonkey's componentizer, for the TypeScript apps: built from
+      # source (starlingmonkey-ng has no releases yet), once per pinned
+      # commit, which is in the script.
+      - name: Cache StarlingMonkey
+        uses: actions/cache@v5
+        with:
+          path: |
+            target/starling/bin
+            target/starling/installed-commit
+          key: starling-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/js/install-starling.sh') }}
+      - name: Build StarlingMonkey
+        run: tools/js/install-starling.sh
       - name: Boot test
         env:
           SQUIRE_TEST_LOG: ${{ runner.temp }}/serial.log

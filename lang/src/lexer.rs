@@ -275,7 +275,10 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                     i += 1;
                 }
                 // A dot and a digit make a float; `1..3` is a range.
-                let float = bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
+                // After a dot, digits name a tuple's part: `pair.0.1`.
+                let float = bytes.get(i) == Some(&b'.')
+                    && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+                    && tokens.last().is_none_or(|t: &Token| t.tok != Tok::Dot);
                 if float {
                     i += 1;
                     while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {

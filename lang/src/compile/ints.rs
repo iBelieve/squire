@@ -1,0 +1,379 @@
+//! Integers: Int and the sized ones (U8 to S32, U64), as i64s.
+//!
+//! An integer is an i64 holding its value: a U8 200 is 200, an S8 -56 is
+//! -56. A U64 holds its bits, so one past the largest Int is negative as
+//! an i64, and U64s compare and divide unsigned. Arithmetic on a narrow
+//! type is exact in 64 bits, so it overflows when the result does not
+//! hold its own value cut to size ([`normalize`]). What fails fails with
+//! the interpreter's message (`Interp::integers`).
+
+use super::func::FnGen;
+use super::helpers::helper;
+use super::{Compiler, rt};
+use crate::ast::BinOp;
+use crate::types::{Ty, Width};
+use wasm_encoder::{BlockType, Instruction as I, ValType};
+
+type Gen = Result<(), String>;
+
+/// The i64 an integer `n` of type `width` is held as.
+pub fn repr(n: i128) -> i64 {
+    n as i64
+}
+
+/// Cut the i64 on the stack to `width`'s bits, as its value: masked for
+/// an unsigned type, sign-extended for a signed one.
+pub fn normalize(f: &mut FnGen, width: Width) {
+    match width {
+        Width::U8 | Width::U16 | Width::U32 => {
+            f.emit(I::I64Const(width.mask() as i64));
+            f.emit(I::I64And);
+        }
+        Width::S8 => f.emit(I::I64Extend8S),
+        Width::S16 => f.emit(I::I64Extend16S),
+        Width::S32 => f.emit(I::I64Extend32S),
+        Width::U64 | Width::S64 => {}
+    }
+}
+
+/// The runtime function showing an integer of `width` as text.
+pub fn to_str(width: Width) -> u32 {
+    match width {
+        Width::U64 => rt::func::u64_to_str,
+        _ => rt::func::int_to_str,
+    }
+}
+
+/// Fail with `message`, then the text of the i64 in local `value` (shown
+/// as `width`), then `rest`.
+fn fail_with(c: &mut Compiler, f: &mut FnGen, message: &str, value: u32, width: Width, rest: &str) {
+    f.text(c, message);
+    f.emit(I::LocalGet(value));
+    f.emit(I::Call(to_str(width)));
+    f.emit(I::Call(rt::func::concat));
+    if !rest.is_empty() {
+        f.text(c, rest);
+        f.emit(I::Call(rt::func::concat));
+    }
+    f.emit(I::Call(rt::func::fail));
+}
+
+/// Fail with `message` if the i32 on the stack is true.
+fn fail_if(c: &mut Compiler, f: &mut FnGen, message: &str) {
+    f.open(I::If(BlockType::Empty));
+    f.text(c, message);
+    f.emit(I::Call(rt::func::fail));
+    f.close();
+}
+
+/// `a op b` for two integers of type `width` (for a shift, `b` is of type
+/// `by`): leaves the result (an i64, or an i32 Bool for a comparison).
+pub fn binary(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width, by: Width) -> Gen {
+    use BinOp::*;
+    let unsigned64 = width == Width::U64;
+    match op {
+        Eq => f.emit(I::I64Eq),
+        Ne => f.emit(I::I64Ne),
+        Lt => f.emit(if unsigned64 { I::I64LtU } else { I::I64LtS }),
+        Le => f.emit(if unsigned64 { I::I64LeU } else { I::I64LeS }),
+        Gt => f.emit(if unsigned64 { I::I64GtU } else { I::I64GtS }),
+        Ge => f.emit(if unsigned64 { I::I64GeU } else { I::I64GeS }),
+        BitAnd => f.emit(I::I64And),
+        BitOr => f.emit(I::I64Or),
+        BitXor => f.emit(I::I64Xor),
+        Add | Sub | Mul | Div | Rem => {
+            let func = arithmetic(c, op, width)?;
+            f.emit(I::Call(func));
+        }
+        Shl | Shr => {
+            let func = shift(c, op, width, by)?;
+            f.emit(I::Call(func));
+        }
+    }
+    Ok(())
+}
+
+/// The function doing checked `a op b` (`+ - * / %`) on `width`.
+fn arithmetic(c: &mut Compiler, op: BinOp, width: Width) -> Result<u32, String> {
+    if width == Width::S64 {
+        return Ok(match op {
+            BinOp::Add => rt::func::add,
+            BinOp::Sub => rt::func::sub,
+            BinOp::Mul => rt::func::mul,
+            BinOp::Div => rt::func::div,
+            _ => rt::func::rem,
+        });
+    }
+    let kind: &'static str = match op {
+        BinOp::Add => "int+",
+        BinOp::Sub => "int-",
+        BinOp::Mul => "int*",
+        BinOp::Div => "int/",
+        _ => "int%",
+    };
+    let overflow = format!("{} overflow in {op}", width.name());
+    helper(
+        c,
+        kind,
+        &width.ty(),
+        vec![ValType::I64, ValType::I64],
+        Some(ValType::I64),
+        |c, f| {
+            let r = f.local(ValType::I64);
+            if matches!(op, BinOp::Div | BinOp::Rem) {
+                f.emit(I::LocalGet(1));
+                f.emit(I::I64Eqz);
+                fail_if(c, f, "division by zero");
+            }
+            f.emit(I::LocalGet(0));
+            f.emit(I::LocalGet(1));
+            if width == Width::U64 {
+                match op {
+                    BinOp::Add => {
+                        // Overflow: the sum is smaller than a.
+                        f.emit(I::I64Add);
+                        f.emit(I::LocalTee(r));
+                        f.emit(I::LocalGet(0));
+                        f.emit(I::I64LtU);
+                        fail_if(c, f, &overflow);
+                    }
+                    BinOp::Sub => {
+                        f.emit(I::I64LtU);
+                        fail_if(c, f, &overflow);
+                        f.emit(I::LocalGet(0));
+                        f.emit(I::LocalGet(1));
+                        f.emit(I::I64Sub);
+                        f.emit(I::LocalSet(r));
+                    }
+                    BinOp::Mul => {
+                        // Overflow: a is not 0 and the product over a is not b.
+                        f.emit(I::I64Mul);
+                        f.emit(I::LocalSet(r));
+                        f.emit(I::LocalGet(0));
+                        f.emit(I::I64Eqz);
+                        f.emit(I::I32Eqz);
+                        f.open(I::If(BlockType::Empty));
+                        f.emit(I::LocalGet(r));
+                        f.emit(I::LocalGet(0));
+                        f.emit(I::I64DivU);
+                        f.emit(I::LocalGet(1));
+                        f.emit(I::I64Ne);
+                        fail_if(c, f, &overflow);
+                        f.close();
+                    }
+                    BinOp::Div => {
+                        f.emit(I::I64DivU);
+                        f.emit(I::LocalSet(r));
+                    }
+                    _ => {
+                        f.emit(I::I64RemU);
+                        f.emit(I::LocalSet(r));
+                    }
+                }
+            } else {
+                // Exact in 64 bits (a U32 product as unsigned bits), so it
+                // overflowed if it is not its own value cut to size.
+                f.emit(match op {
+                    BinOp::Add => I::I64Add,
+                    BinOp::Sub => I::I64Sub,
+                    BinOp::Mul => I::I64Mul,
+                    BinOp::Div => I::I64DivS,
+                    _ => I::I64RemS,
+                });
+                f.emit(I::LocalTee(r));
+                f.emit(I::LocalGet(r));
+                normalize(f, width);
+                f.emit(I::I64Ne);
+                fail_if(c, f, &overflow);
+            }
+            f.emit(I::LocalGet(r));
+            Ok(())
+        },
+    )
+}
+
+/// The function doing `a << b` or `a >> b` on `width`, by an integer of
+/// type `by`: a shift by as many bits as it has or more fails.
+fn shift(c: &mut Compiler, op: BinOp, width: Width, by: Width) -> Result<u32, String> {
+    let kind: &'static str = if op == BinOp::Shl { "int<<" } else { "int>>" };
+    helper(
+        c,
+        kind,
+        &Ty::func(vec![width.ty(), by.ty()], Ty::Nil),
+        vec![ValType::I64, ValType::I64],
+        Some(ValType::I64),
+        |c, f| {
+            // A negative b is a huge one, unsigned.
+            f.emit(I::LocalGet(1));
+            f.emit(I::I64Const(i64::from(width.bits())));
+            f.emit(I::I64GeU);
+            f.open(I::If(BlockType::Empty));
+            fail_with(
+                c,
+                f,
+                &format!("cannot shift {} by ", width.a_name()),
+                1,
+                by,
+                &format!(": it has {} bits", width.bits()),
+            );
+            f.close();
+            f.emit(I::LocalGet(0));
+            f.emit(I::LocalGet(1));
+            match op {
+                BinOp::Shl => {
+                    f.emit(I::I64Shl);
+                    normalize(f, width);
+                }
+                // A signed value is sign-extended: the sign fills in.
+                _ if width.signed() => f.emit(I::I64ShrS),
+                _ => f.emit(I::I64ShrU),
+            }
+            Ok(())
+        },
+    )
+}
+
+/// `-a`: only on signed types.
+pub fn negate(c: &mut Compiler, f: &mut FnGen, width: Width) -> Gen {
+    if width == Width::S64 {
+        f.emit(I::Call(rt::func::neg));
+        return Ok(());
+    }
+    // 0 - a, which fails as "S8 overflow in -", as the interpreter's -a.
+    let a = f.local(ValType::I64);
+    f.emit(I::LocalSet(a));
+    f.emit(I::I64Const(0));
+    f.emit(I::LocalGet(a));
+    let sub = arithmetic(c, BinOp::Sub, width)?;
+    f.emit(I::Call(sub));
+    Ok(())
+}
+
+/// `!a` on an integer: every bit flipped.
+pub fn not(f: &mut FnGen, width: Width) {
+    f.emit(I::I64Const(-1));
+    f.emit(I::I64Xor);
+    normalize(f, width);
+}
+
+/// `abs(a)`.
+pub fn abs(c: &mut Compiler, f: &mut FnGen, width: Width) -> Gen {
+    if width == Width::S64 {
+        f.emit(I::Call(rt::func::abs));
+        return Ok(());
+    }
+    if !width.signed() {
+        return Ok(());
+    }
+    let func = helper(
+        c,
+        "abs",
+        &width.ty(),
+        vec![ValType::I64],
+        Some(ValType::I64),
+        |c, f| {
+            f.emit(I::LocalGet(0));
+            f.emit(I::I64Const(repr(width.min())));
+            f.emit(I::I64Eq);
+            fail_if(c, f, &format!("abs: {} overflow", width.name()));
+            f.emit(I::I64Const(0));
+            f.emit(I::LocalGet(0));
+            f.emit(I::I64Sub);
+            f.emit(I::LocalGet(0));
+            f.emit(I::LocalGet(0));
+            f.emit(I::I64Const(0));
+            f.emit(I::I64LtS);
+            f.emit(I::Select);
+            Ok(())
+        },
+    )?;
+    f.emit(I::Call(func));
+    Ok(())
+}
+
+/// Convert the integer of type `from` on the stack to `to`, failing as the
+/// built-in `who` does if it does not fit ("u8: 300 does not fit in a U8
+/// (0 to 255)").
+pub fn convert(c: &mut Compiler, f: &mut FnGen, from: Width, to: Width, who: &'static str) -> Gen {
+    if from == to {
+        return Ok(());
+    }
+    let func = helper(
+        c,
+        who,
+        &Ty::func(vec![from.ty()], to.ty()),
+        vec![ValType::I64],
+        Some(ValType::I64),
+        |c, f| {
+            let rest = format!(" does not fit in {} ({} to {})", to.a_name(), to.min(), to.max());
+            // Negative as an i64 does not fit: a U64 past the largest Int
+            // fits only in a U64, and a negative value not in a U64.
+            let negative_fails = from == Width::U64 || (to == Width::U64 && from.signed());
+            let mut checks = 0;
+            if negative_fails {
+                f.emit(I::LocalGet(0));
+                f.emit(I::I64Const(0));
+                f.emit(I::I64LtS);
+                checks += 1;
+            }
+            // Else (a value in the i64), it fits if cutting it to size
+            // keeps it.
+            if to.bits() < 64 {
+                f.emit(I::LocalGet(0));
+                f.emit(I::LocalGet(0));
+                normalize(f, to);
+                f.emit(I::I64Ne);
+                checks += 1;
+            }
+            if checks == 2 {
+                f.emit(I::I32Or);
+            }
+            if checks > 0 {
+                f.open(I::If(BlockType::Empty));
+                fail_with(c, f, &format!("{who}: "), 0, from, &rest);
+                f.close();
+            }
+            f.emit(I::LocalGet(0));
+            Ok(())
+        },
+    )?;
+    f.emit(I::Call(func));
+    Ok(())
+}
+
+/// `signed(x)` and `unsigned(x)`: the same bits, as `to`.
+pub fn reinterpret(f: &mut FnGen, to: Width) {
+    normalize(f, to);
+}
+
+/// `wrapping_add(a, b)` and the like: `op` on the i64s, cut to `width`.
+pub fn wrapping(f: &mut FnGen, op: BinOp, width: Width) {
+    f.emit(match op {
+        BinOp::Add => I::I64Add,
+        BinOp::Sub => I::I64Sub,
+        _ => I::I64Mul,
+    });
+    normalize(f, width);
+}
+
+/// `float(x)`.
+pub fn to_float(f: &mut FnGen, width: Width) {
+    f.emit(if width == Width::U64 {
+        I::F64ConvertI64U
+    } else {
+        I::F64ConvertI64S
+    });
+}
+
+/// `hex(x)`: an Int's bits in hex (two's complement), a sized integer's
+/// with all its digits.
+pub fn hex(f: &mut FnGen, width: Width) {
+    if width == Width::S64 {
+        f.emit(I::I32Const(0));
+    } else {
+        f.emit(I::I64Const(width.mask() as i64));
+        f.emit(I::I64And);
+        f.emit(I::I32Const(width.bits() as i32 / 4));
+    }
+    f.emit(I::Call(rt::func::hex_str));
+}

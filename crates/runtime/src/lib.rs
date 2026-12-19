@@ -7,14 +7,18 @@
 //!
 //! The boot image holds:
 //!
-//! - The compiler component, the one thing compiled on a host, twice:
+//! - The compiler component, compiled on a host, twice:
 //!   [`NATIVE_COMPILER`], native aarch64 code for the kernel, and
 //!   [`PULLEY_COMPILER`], Pulley bytecode, to compare with (milestone 7).
-//!   Whichever the platform picks ([`CompilerCode`]) compiles everything
-//!   else on the device and composes components. Components run as native
+//!   Whichever the platform picks ([`CompilerCode`]) compiles the rest on
+//!   the device and composes components. Components run as native
 //!   code from Winch first, and from Cranelift once the compiler has
 //!   recompiled them in the background ([`compiler`]). What it compiles is
 //!   kept in a [`cache`] for the rest of the boot.
+//! - Init and the services that boot starts (the block driver, the store,
+//!   the shell and others; `tools/build-image.sh` lists them),
+//!   precompiled on the host with Cranelift too, so that the device need
+//!   not compile them at every boot ([`precompiled`]).
 //! - `system/init.wasm`: init, the root component (`system/init`).
 //! - Everything else init asks for: the composition graph
 //!   (`system/boot.graph`) and the components it names, such as
@@ -52,6 +56,8 @@ pub mod devices;
 mod init;
 mod instances;
 mod launch;
+pub mod precompiled;
+pub mod shared;
 mod table;
 pub mod virtio;
 
@@ -229,11 +235,15 @@ pub const APP_MEMORY: usize = 64 << 20;
 /// The memory all component instances share, init's included (not the
 /// compilers'). Sized for QEMU's 1 GiB: the kernel heap is about 870 MiB.
 /// The rest goes to the two compilers (256 + 128 MiB), the compile cache
-/// (64 MiB), the compilers' own code (about 50 MiB), and growing memories,
-/// which briefly need their old and new size at once.
+/// (64 MiB), the compilers' own code (about 50 MiB), precompiled code (the
+/// shared JavaScript engine's is about 75 MiB), and growing memories, which
+/// briefly need their old and new size at once.
 pub const INSTANCES_MEMORY: usize = 256 << 20;
 
 /// The compiler's memory limit. It is trusted code, but its input is not.
+/// A JavaScript engine (SpiderMonkey, about 14 MiB of code) would need
+/// about 1 GiB even with Winch, so it is precompiled on the host and shared
+/// by every TypeScript app instead.
 pub const COMPILER_MEMORY: usize = 256 << 20;
 
 /// The background compiler's memory limit, which runs alongside the
@@ -241,6 +251,12 @@ pub const COMPILER_MEMORY: usize = 256 << 20;
 /// the heap together. A component too big to optimize within it keeps its
 /// baseline code.
 pub const BACKGROUND_COMPILER_MEMORY: usize = 128 << 20;
+
+/// The biggest component the background compiler optimizes: what is bigger
+/// keeps its baseline code. Something as big as a JavaScript engine would
+/// take Cranelift over 12 minutes under QEMU, and more memory than the
+/// background compiler gets.
+pub const OPTIMIZE_MAX_BYTES: usize = 4 << 20;
 
 /// Times a guest was preempted: the timer advanced the epoch while it ran,
 /// and it yielded to the scheduler.
@@ -263,7 +279,9 @@ pub fn preemptions() -> u64 {
 /// `compiler.code` is loaded as Wasmtime output for `compiler.engine`,
 /// which Wasmtime cannot fully check: it must have been made by
 /// `tools/mkimage` with this Wasmtime version and that engine's
-/// configuration. The boot image is as trusted as the kernel.
+/// configuration. So are the components precompiled in the boot image
+/// ([`precompiled`]), for `engines.optimized`. The boot image is as
+/// trusted as the kernel.
 pub unsafe fn boot(
     engines: Engines,
     compiler: CompilerCode<'_>,
@@ -294,6 +312,10 @@ pub unsafe fn boot(
         .iter()
         .find(|f| f.name == CACHE_KEY)
         .and_then(|f| <[u8; 32]>::try_from(f.data).ok());
+    let modules = shared::Modules::new(all_files);
+    // SAFETY: the caller vouches for the boot image (see above).
+    let precompiled =
+        unsafe { precompiled::Precompiled::load(&engines, options.code, platform, all_files, &modules) };
     let args: Vec<String> = options.args.iter().map(ToString::to_string).collect();
     let code = options.code;
     let compiler_engine = compiler.engine.clone();
@@ -305,7 +327,11 @@ pub unsafe fn boot(
             compiler_component,
             platform,
             scheduler.clone(),
-            cache_key,
+            compiler::FromImage {
+                signing_key: cache_key,
+                precompiled,
+                modules,
+            },
         )
         .await?;
         init::run(platform, scheduler, compiler, files, &args).await

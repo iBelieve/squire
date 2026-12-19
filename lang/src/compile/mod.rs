@@ -11,17 +11,36 @@
 //!
 //! | Squire | WebAssembly |
 //! |---|---|
-//! | Int, Float | i64, f64 |
+//! | Int, U8 to S32, U64, Float | i64 (holding the value; a U64 its bits), f64 |
 //! | Bool, Nil | i32 (Nil is always 0) |
 //! | Str | a GC array of UTF-8 bytes |
-//! | List<T> | a GC struct: its length, and a GC array with room for more |
-//! | a function value | a GC struct with a typed function reference, and a subtype per closure holding what it captured |
+//! | Bytes | a GC struct: its length, and a GC array of bytes with room for more |
+//! | `List<T>` | a GC struct: its length, and a GC array with room for more |
+//! | a function value | a GC struct with a typed function reference and how it prints, and a subtype per closure holding what it captured |
 //! | a record | a GC struct |
 //! | an enum, Option, Result | a GC struct holding a tag, and a subtype for each case that holds a value |
 //!
-//! References are all nullable, so locals need no initializer; nothing
-//! the compiler makes is ever null. The interpreter stays the reference:
-//! the tests run programs both ways and compare what they print.
+//! References are all nullable, so locals need no initializer; the only
+//! null a program sees is a local a resource was moved out of.
+//!
+//! Resources drop as in the interpreter (`func`): each block keeps a
+//! frame of the locals owning one, dropped the last first as it ends, or
+//! as `return`, `break`, `continue` or `?` leaves it. Moving a resource
+//! (`let`, `own` arguments, a block's value, a field) nulls the local it
+//! was in. A resource made just to be lent to a call, read or shown drops
+//! right after. A replaced field drops when the call replacing it ends,
+//! and a global's old value when the program ends, so each is kept in a
+//! list of what is owed until then (`helpers::Owed`). A failing drop does
+//! not stop the others: each runs in a `try_table`, and the first failure
+//! is thrown once all ran.
+//!
+//! The interpreter and the compiler stay in lock step. The interpreter is
+//! the reference: the test programs in `lang/programs` run both ways and
+//! must print the same, as their `.out` files say, and together they must
+//! use every form of syntax and every operator and built-in with every
+//! kind of value the checker lets it take (`coverage`). A built-in is
+//! one entry in [`crate::builtins::BUILTINS`] holding its type rule, how
+//! the interpreter runs it and how this compiles it ([`builtins`]).
 //!
 //! What a program can get wrong at run time (an index out of range, an Int
 //! overflowing) throws the runtime's `fail` exception, which `run` returns
@@ -29,18 +48,23 @@
 //! depth limit: an endless loop runs until it is stopped, and endless
 //! recursion traps when the stack runs out.
 
+pub mod builtins;
+mod coverage;
 mod func;
 mod helpers;
+mod ints;
+mod link;
 mod module;
 mod resolve;
 pub mod rt;
+mod wit;
 
-use crate::ast::{Block, FnDef, StmtKind};
+use crate::ast::{Block, FnDef, StmtKind, TypeBody};
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::Ty;
-use func::FnGen;
+pub use func::FnGen;
 use module::{ModuleBuilder, sub};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -60,6 +84,14 @@ pub fn component(source: &str) -> Result<Vec<u8>, String> {
 /// imports the console's `print` and exports `run`, `memory` and
 /// `cabi_realloc` as the component model expects.
 pub fn module(source: &str) -> Result<Vec<u8>, String> {
+    // A file that names a world is a component of that world, with
+    // exports and imports (`crate::module`): squire-mkimage runs those with
+    // the interpreter for now. Compiled, a program is its top-level code.
+    if let Ok((world, _)) = crate::module::world_of(source) {
+        return Err(format!(
+            "this file is a component of the world {world}: squire build compiles programs (top-level code, no world line) for now, and squire-mkimage compiles a world's file with the world"
+        ));
+    }
     let prelude = parse(PRELUDE).map_err(|e| format!("the prelude: {}", e.message))?;
     let program = parse(source).map_err(|e| format!("syntax error: {e}"))?;
     let mut checker = Checker::recording();
@@ -73,6 +105,65 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
     let mut c = Compiler::new(&checker, rec, &[&prelude, &program]);
     c.program(&program)?;
     c.m.finish()
+}
+
+/// Compile the file of a world (see [`crate::module`]) to a core module:
+/// the runtime and the file, importing and exporting what the world does
+/// under the core names `names` gives (`wit` has the glue). `wit-component`
+/// makes it a component with the world, as for any core module.
+pub fn world_module(
+    desc: &crate::module::Descriptor,
+    names: &crate::module::CoreNames,
+) -> Result<Vec<u8>, String> {
+    if names.imports.len() != desc.imports.len() || names.exports.len() != desc.exports.len() {
+        return Err("the world's core names do not match its functions".into());
+    }
+    let mut checker = Checker::recording();
+    let checked = crate::module::check_world(desc, &mut checker)?;
+    let rec = checker.recorded().expect("recording");
+    let blocks: Vec<&Block> = checked.blocks.iter().collect();
+    let mut c = Compiler::new(&checker, rec, &blocks);
+    let glue = wit::Glue { desc };
+    // The imports first: the file's top-level code may call them.
+    let mut stubs = Vec::new();
+    let mut glue_fns = Vec::new();
+    for func in &desc.imports {
+        let (params, results) = glue.core_signature(func, true);
+        stubs.push(wit::stub(&mut c, &params, &results));
+        let squire: Vec<ValType> = func.params.iter().map(|t| c.val(&desc.squire_type(t))).collect();
+        let ret = func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t));
+        let ret = c.val(&ret);
+        let ty = c.m.func_type(squire, vec![ret]);
+        let index = c.m.add_func(ty);
+        c.m.name_func(index, func.name.as_str());
+        c.host_imports.push(index);
+        glue_fns.push(index);
+    }
+    for ((func, stub), index) in desc.imports.iter().zip(&stubs).zip(&glue_fns) {
+        glue.import(&mut c, func, *stub, *index)?;
+    }
+    let file = checked.blocks.last().expect("the file");
+    let main = c.main(file, false)?;
+    let start = wit::start(&mut c, main);
+    for (func, name) in desc.exports.iter().zip(&names.exports) {
+        let target = c.instance(&Rc::from(func.name.as_str()), vec![])?;
+        let (export, post) = glue.export(&mut c, func, target, start)?;
+        c.m.export_func(name, export);
+        c.m.export_func(&format!("cabi_post_{name}"), post);
+    }
+    while let Some(job) = c.jobs.pop() {
+        c.generate(job)?;
+    }
+    let module = c.m.finish()?;
+    let console = crate::module::console(desc);
+    link::link(
+        &module,
+        &link::Imports {
+            names: &names.imports,
+            stubs: &stubs,
+            console,
+        },
+    )
 }
 
 /// Wrap a compiled core module in a component (see [`component`]). The
@@ -97,26 +188,15 @@ fn component_from(module: &[u8]) -> Vec<u8> {
 #[derive(Clone)]
 pub enum Lowered {
     /// A list: its struct and its array.
-    List {
-        list: u32,
-        array: u32,
-    },
+    List { list: u32, array: u32 },
     /// A function value: the closure struct every closure of this type
     /// extends, and its code's function type.
-    Fn {
-        closure: u32,
-        func: u32,
-    },
-    Record {
-        ty: u32,
-        fields: Vec<(Rc<str>, Ty)>,
-    },
+    Fn { closure: u32, func: u32 },
+    /// A record, class or resource, or a tuple (its fields named 0, 1, ...).
+    Record { ty: u32, fields: Vec<(Rc<str>, Ty)> },
     /// An enum: the struct holding the tag, and for each case its name and,
     /// if it holds a value, its subtype and the value's type.
-    Enum {
-        base: u32,
-        cases: Vec<Case>,
-    },
+    Enum { base: u32, cases: Vec<Case> },
 }
 
 /// An enum's case: its name, and if it holds a value, its subtype and the
@@ -157,7 +237,7 @@ pub struct Compiler<'a> {
     types: HashMap<Ty, Lowered>,
     boxes: HashMap<ValType, u32>,
     envs: HashMap<(u32, Vec<ValType>), u32>,
-    /// What each closure environment struct captures, by field (from 1).
+    /// What each closure environment struct captures, by field (from 2).
     env_fields: HashMap<u32, Vec<ValType>>,
     instances: HashMap<(Rc<str>, Vec<Ty>), u32>,
     trampolines: HashMap<(Rc<str>, Vec<Ty>), u32>,
@@ -168,9 +248,17 @@ pub struct Compiler<'a> {
     jobs: Vec<Job>,
     /// The globals printing writes text with (`helpers::repr`).
     out: Option<[u32; 4]>,
-    /// Why the program cannot compile, if a type it uses is not
-    /// compiled yet.
-    unsupported: Option<&'static str>,
+    /// The globals holding what the program owes a drop to later
+    /// (`helpers::Owed`): each list's array and length.
+    owed: Option<[u32; 7]>,
+    /// Whether the program defines a resource type: only then does code
+    /// keep track of what it owes a drop to later.
+    pub resources: bool,
+    /// For a world's file, the function calling each import, which
+    /// `__host(i, ...)` calls (see `wit`).
+    pub host_imports: Vec<u32>,
+    /// The functions `wit` generates for each type that needs one.
+    pub wit_helpers: HashMap<(&'static str, String), u32>,
     /// How many closures so far, to name each (`f.fn#3`).
     pub closures: u32,
 }
@@ -215,6 +303,10 @@ impl<'a> Compiler<'a> {
         all.sort_by_key(|d| *d as *const FnDef);
         all.dedup_by_key(|d| *d as *const FnDef);
         let boxed = resolve::boxed(all, blocks);
+        let resources = blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(|s| matches!(&s.kind, StmtKind::Type(def) if matches!(def.body, TypeBody::Resource(_))));
         Compiler {
             checker,
             rec,
@@ -234,7 +326,10 @@ impl<'a> Compiler<'a> {
             helpers: HashMap::new(),
             jobs: Vec::new(),
             out: None,
-            unsupported: None,
+            owed: None,
+            resources,
+            host_imports: Vec::new(),
+            wit_helpers: HashMap::new(),
             closures: 0,
         }
     }
@@ -242,8 +337,25 @@ impl<'a> Compiler<'a> {
     /// Compile the program: `main` runs its top-level statements, and the
     /// `run` export calls it, returning what it threw as its error.
     fn program(&mut self, program: &Block) -> Result<(), String> {
+        let main = self.main(program, true)?;
+        self.run_export(main);
+        while let Some(job) = self.jobs.pop() {
+            self.generate(job)?;
+        }
+        Ok(())
+    }
+
+    /// `main`, running the program's top-level statements, and then, if
+    /// `drop_globals` (the program ends there), dropping what its globals
+    /// hold.
+    fn main(&mut self, program: &Block, drop_globals: bool) -> Result<u32, String> {
         for stmt in &program.stmts {
-            if let StmtKind::Let(name, ..) = &stmt.kind {
+            let names = match &stmt.kind {
+                StmtKind::Let(name, ..) => vec![name],
+                StmtKind::Unpack(pattern, _) => pattern.names(),
+                _ => Vec::new(),
+            };
+            for name in names {
                 let ty = self.checker.globals()[name].scheme.ty.clone();
                 let ty = concrete(&ty, &[]);
                 let val = self.val(&ty);
@@ -289,6 +401,15 @@ impl<'a> Compiler<'a> {
             f.define(self, part)?;
             parts.push(part);
         }
+        // Then what the globals hold drops.
+        if self.resources && drop_globals {
+            let part = self.m.add_func(main_ty);
+            let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
+            f.name = "main.drop".into();
+            f.drop_globals(self)?;
+            f.define(self, part)?;
+            parts.push(part);
+        }
         let main = self.m.add_func(main_ty);
         self.m.name_func(main, "main");
         let mut f = Function::new([]);
@@ -297,14 +418,7 @@ impl<'a> Compiler<'a> {
         }
         f.instruction(&wasm_encoder::Instruction::End);
         self.m.define_func(main, f);
-        self.run_export(main);
-        while let Some(job) = self.jobs.pop() {
-            self.generate(job)?;
-        }
-        match self.unsupported {
-            Some(why) => Err(why.into()),
-            None => Ok(()),
-        }
+        Ok(main)
     }
 
     /// `run(args: list<string>) -> result<_, string>`, as the canonical ABI
@@ -424,6 +538,37 @@ impl<'a> Compiler<'a> {
         globals
     }
 
+    /// The globals of the lists of what is owed (see `helpers::Owed`),
+    /// made the first time they are asked for: each list's array and
+    /// length (deferred, retired, and what a drop still has to drop), and
+    /// the first failure of the drop running.
+    pub fn owed_globals(&mut self) -> [u32; 7] {
+        if let Some(globals) = self.owed {
+            return globals;
+        }
+        let vals = [
+            reference(rt::ty::owed_list),
+            ValType::I32,
+            reference(rt::ty::owed_list),
+            ValType::I32,
+            reference(rt::ty::owed_list),
+            ValType::I32,
+            reference(rt::ty::bytes),
+        ];
+        let globals = vals.map(|val| {
+            self.m.add_global(
+                GlobalType {
+                    val_type: val,
+                    mutable: true,
+                    shared: false,
+                },
+                zero(val),
+            )
+        });
+        self.owed = Some(globals);
+        globals
+    }
+
     /// The global holding the top-level function `name` (with type
     /// arguments `args`) as a value of type `ty`.
     pub fn fn_value(&mut self, name: &Rc<str>, args: Vec<Ty>, ty: &Ty) -> Result<u32, String> {
@@ -433,16 +578,24 @@ impl<'a> Compiler<'a> {
         }
         let func = self.trampoline(name, key.1.clone(), ty)?;
         let (closure, _) = self.fn_types(ty);
+        let text = fn_text(&self.fns[name]);
+        let mut init = vec![wasm_encoder::Instruction::RefFunc(func)];
+        init.extend(
+            text.bytes()
+                .map(|b| wasm_encoder::Instruction::I32Const(b.into())),
+        );
+        init.push(wasm_encoder::Instruction::ArrayNewFixed {
+            array_type_index: rt::ty::bytes,
+            array_size: text.len() as u32,
+        });
+        init.push(wasm_encoder::Instruction::StructNew(closure));
         let global = self.m.add_global(
             GlobalType {
                 val_type: reference(closure),
                 mutable: false,
                 shared: false,
             },
-            ConstExpr::extended([
-                wasm_encoder::Instruction::RefFunc(func),
-                wasm_encoder::Instruction::StructNew(closure),
-            ]),
+            ConstExpr::extended(init),
         );
         self.m
             .name_global(global, format!("{}.value", instance_name(&key.0, &key.1)));
@@ -484,13 +637,9 @@ impl<'a> Compiler<'a> {
     pub fn val(&mut self, ty: &Ty) -> ValType {
         match ty {
             Ty::Nil | Ty::Bool | Ty::Var(_) | Ty::Param(_) => ValType::I32,
-            Ty::Int => ValType::I64,
-            // Not compiled yet: noted, so that compiling fails.
-            Ty::Sized(_) | Ty::Bytes => {
-                self.unsupported = Some(func::SIZED);
-                ValType::I64
-            }
+            Ty::Int | Ty::Sized(_) => ValType::I64,
             Ty::Float => ValType::F64,
+            Ty::Bytes => reference(rt::ty::buf),
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),
             Ty::List(_) => match self.lower(ty) {
@@ -498,7 +647,7 @@ impl<'a> Compiler<'a> {
                 _ => unreachable!(),
             },
             Ty::Fn(..) => reference(self.fn_types(ty).0),
-            Ty::Named(..) => match self.lower(ty) {
+            Ty::Named(..) | Ty::Tuple(_) => match self.lower(ty) {
                 Lowered::Record { ty, .. } => reference(ty),
                 Lowered::Enum { base, .. } => reference(base),
                 _ => unreachable!(),
@@ -517,7 +666,8 @@ impl<'a> Compiler<'a> {
                     list: rt::ty::list_str,
                     array: rt::ty::arr_str,
                 },
-                Ty::Int => Lowered::List {
+                // Sized integers are i64s too.
+                Ty::Int | Ty::Sized(_) => Lowered::List {
                     list: rt::ty::list_int,
                     array: rt::ty::arr_int,
                 },
@@ -561,13 +711,32 @@ impl<'a> Compiler<'a> {
                 let (closure, func) = self.fn_types(ty);
                 Lowered::Fn { closure, func }
             }
+            // As a record whose fields are named 0, 1, and so on.
+            Ty::Tuple(parts) => {
+                let index = self.m.reserve_type();
+                let fields: Vec<(Rc<str>, Ty)> = parts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (i.to_string().into(), t.clone()))
+                    .collect();
+                let lowered = Lowered::Record {
+                    ty: index,
+                    fields: fields.clone(),
+                };
+                self.types.insert(ty.clone(), lowered.clone());
+                let vals: Vec<FieldType> = parts.iter().map(|t| field(self.val(t), false)).collect();
+                self.m.define_type(
+                    index,
+                    sub(
+                        CompositeInnerType::Struct(StructType { fields: vals.into() }),
+                        true,
+                        None,
+                    ),
+                );
+                return lowered;
+            }
             Ty::Named(name, args) => {
                 let info = self.checker.type_info(name).expect("a known type");
-                if info.resource {
-                    // Not compiled yet: a resource's drop must run when
-                    // its owner is done with it.
-                    self.unsupported = Some(func::RESOURCES);
-                }
                 match &info.body {
                     Body::Record(fields) => {
                         let index = self.m.reserve_type();
@@ -673,7 +842,11 @@ impl<'a> Compiler<'a> {
             closure,
             sub(
                 CompositeInnerType::Struct(StructType {
-                    fields: vec![field(reference(func), false)].into(),
+                    fields: vec![
+                        field(reference(func), false),
+                        field(reference(rt::ty::bytes), false),
+                    ]
+                    .into(),
                 }),
                 false,
                 None,
@@ -713,7 +886,10 @@ impl<'a> Compiler<'a> {
         if let Some(&index) = self.envs.get(&key) {
             return index;
         }
-        let mut fields = vec![field(reference(func), false)];
+        let mut fields = vec![
+            field(reference(func), false),
+            field(reference(rt::ty::bytes), false),
+        ];
         fields.extend(key.1.iter().map(|v| field(*v, false)));
         let index = self.m.struct_type(fields, true, Some(closure));
         self.m
@@ -725,7 +901,17 @@ impl<'a> Compiler<'a> {
 
     /// The type of field `field` of the closure environment `env`.
     pub fn env_field(&self, env: u32, field: u32) -> ValType {
-        self.env_fields[&env][field as usize - 1]
+        self.env_fields[&env][field as usize - 2]
+    }
+}
+
+/// How a function value prints, as in the interpreter: `fn name(a, b)`,
+/// or `fn(a, b)` for one without a name.
+pub fn fn_text(def: &crate::ast::FnDef) -> String {
+    let params: Vec<&str> = def.params.iter().map(|p| &*p.name).collect();
+    match &def.name {
+        Some(name) => format!("fn {name}({})", params.join(", ")),
+        None => format!("fn({})", params.join(", ")),
     }
 }
 
@@ -771,6 +957,7 @@ pub fn concrete(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::Param(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Nil),
         Ty::Var(_) => Ty::Nil,
         Ty::List(item) => Ty::list(concrete(item, args)),
+        Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| concrete(t, args)).collect()),
         Ty::Fn(params, ret) => Ty::func(
             params.iter().map(|p| concrete(p, args)).collect(),
             concrete(ret, args),
@@ -792,6 +979,11 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
             }
         }
         (Ty::List(a), Ty::List(b)) => bind(a, b, out),
+        (Ty::Tuple(a), Ty::Tuple(b)) => {
+            for (a, b) in a.iter().zip(b.iter()) {
+                bind(a, b, out);
+            }
+        }
         (Ty::Fn(ap, ar), Ty::Fn(bp, br)) => {
             for (a, b) in ap.iter().zip(bp.iter()) {
                 bind(a, b, out);

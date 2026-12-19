@@ -7,7 +7,7 @@
 // after it. The compiler names things (lang/src/compile/module.rs): the
 // runtime's names start with `rt.`, fmt.rs's go unnamed, and everything the
 // program adds is named. Its types are one recursion group, the last type
-// item.
+// item, with any plain function types after it.
 
 /**
  * The module's top-level items, in order: `{ text, runtime }` with `text`
@@ -28,24 +28,26 @@ export function items(wat) {
     }
     found.at(-1).text += `${line}\n`;
   }
-  let lastType = -1;
+  // The program's types: its recursion group, the last, and any plain
+  // function types after it (those the component model lifts and lowers).
+  let group = -1;
   found.forEach((item, i) => {
-    if (/^ {2}\((type|rec)\b/.test(item.text)) {
-      lastType = i;
+    if (/^ {2}\(rec\b/.test(item.text)) {
+      group = i;
     }
   });
   found.forEach((item, i) => {
-    item.runtime = isRuntime(item.text, i === lastType);
+    item.runtime = isRuntime(item.text, group !== -1 && i >= group);
   });
   return { head, items: found, tail };
 }
 
-function isRuntime(text, lastType) {
+function isRuntime(text, programTypes) {
   const [, kind, name] = /^ {2}\((\w+)(?: (\$\S+))?/.exec(text) ?? [];
   switch (kind) {
     case "type":
     case "rec":
-      return !lastType;
+      return !programTypes;
     case "export":
       return !text.startsWith('  (export "run"');
     case "elem":
