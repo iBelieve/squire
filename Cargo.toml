@@ -12,7 +12,6 @@ members = [
     "apps/beat",
     "components/wasi-adapter",
     "drivers/pl011",
-    "drivers/virtio-rng",
     "drivers/virtio-blk",
     "drivers/virtio-net",
     "components/netstack",
