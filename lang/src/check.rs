@@ -1380,6 +1380,9 @@ impl Checker {
         if builtins::find(name).is_some() {
             return Err(format!("{name} is built in: pick another name"));
         }
+        if let Some((key, method)) = name.split_once('.') {
+            hides_built_in(key, method)?;
+        }
         if let Some(owner) = self.case_type(name) {
             return Err(format!("{name} is a case of {owner}: pick another name"));
         }
@@ -1870,6 +1873,9 @@ impl Checker {
         };
         let target = self.impl_target(def)?;
         let key = &def.target;
+        for m in &info.methods {
+            hides_built_in(key, &m.name)?;
+        }
         let title = def.title();
         let mut provided = BTreeSet::new();
         for method in &def.methods {
@@ -4010,6 +4016,19 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
 
 /// The name methods of `ty` go under: `List` for `List<Int>`. Tuples,
 /// functions, unknowns and type parameters have none.
+/// Fail if the method `key.method` would hide a built-in method: a
+/// built-in type's methods do not take a built-in's name, so `xs.len()`
+/// always means the built-in, whatever is defined later.
+fn hides_built_in(key: &str, method: &str) -> Checked<()> {
+    match builtins::find(method) {
+        Some(builtin) if builtin.method && BUILT_IN_TYPES.contains(&key) => Err(format!(
+            "{method} is a built-in method ({}): {key} cannot have one of its own, so pick another name",
+            builtin.usage()
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn type_key(ty: &Ty) -> Option<&str> {
     Some(match ty {
         Ty::Nil => "Nil",

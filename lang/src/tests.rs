@@ -994,23 +994,31 @@ fn methods_belong_to_their_type() {
         eval(&[types, "fn f(c: Cat) -> Int { 1 }", "Cat { name: \"Tom\" }.f()"]),
         ["type error: Cat has no method f: f(x) calls the function f"]
     );
-    // Code calls what it was checked against: a later method does not
-    // take a built-in's place under it.
+    // A built-in type's methods do not take a built-in method's name, so
+    // xs.len() always means the built-in, whatever is defined later.
     assert_eq!(
-        eval(&[
-            "fn f(xs: List<Int>) -> Int { xs.len() }",
-            "fn List<T>.len(self) -> Str { \"x\" }",
-            "[f([1]) + 1, [1].len().byte_len()]"
-        ]),
-        ["[2, 1] : List<Int>"]
+        one("fn List<T>.len(self) -> Str { \"x\" }"),
+        "type error: len is a built-in method (xs.len()): List cannot have one of its own, so pick another name"
+    );
+    assert_eq!(
+        one("fn Int.hex(self) -> Int { 5 }"),
+        "type error: hex is a built-in method (x.hex()): Int cannot have one of its own, so pick another name"
     );
     assert_eq!(
         eval(&[
-            "fn show(x: Int) -> Str { x.hex() }",
-            "fn Int.hex(self) -> Int { 5 }",
-            "[show(255), str((255).hex())]"
+            "trait Sorts { fn sort(self) -> Int }",
+            "impl<T> Sorts for List<T> { fn sort(self) -> Int { 1 } }"
+        ])[0],
+        "type error: sort is a built-in method (xs.sort()): List cannot have one of its own, so pick another name"
+    );
+    // A type of one's own may: the built-in does not take it.
+    assert_eq!(
+        eval(&[
+            types,
+            "fn Cat.len(self) -> Int { 9 }",
+            "Cat { name: \"Tom\" }.len()"
         ]),
-        [r#"["ff", "5"] : List<Str>"#]
+        ["9 : Int"]
     );
     // A method can be redefined live, and its callers follow.
     assert_eq!(
