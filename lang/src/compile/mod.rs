@@ -13,6 +13,7 @@
 //! |---|---|
 //! | Int, U8 to S32, U64, Float | i64 (holding the value; a U64 its bits), f64 |
 //! | Bool, Nil | i32 (Nil is always 0) |
+//! | Char | i32, its code point |
 //! | Str | a GC array of UTF-8 bytes |
 //! | Bytes | a GC struct: its length, and a GC array of bytes with room for more |
 //! | `List<T>` | a GC struct: its length, and a GC array with room for more |
@@ -187,26 +188,15 @@ fn component_from(module: &[u8]) -> Vec<u8> {
 #[derive(Clone)]
 pub enum Lowered {
     /// A list: its struct and its array.
-    List {
-        list: u32,
-        array: u32,
-    },
+    List { list: u32, array: u32 },
     /// A function value: the closure struct every closure of this type
     /// extends, and its code's function type.
-    Fn {
-        closure: u32,
-        func: u32,
-    },
-    Record {
-        ty: u32,
-        fields: Vec<(Rc<str>, Ty)>,
-    },
+    Fn { closure: u32, func: u32 },
+    /// A record, class or resource, or a tuple (its fields named 0, 1, ...).
+    Record { ty: u32, fields: Vec<(Rc<str>, Ty)> },
     /// An enum: the struct holding the tag, and for each case its name and,
     /// if it holds a value, its subtype and the value's type.
-    Enum {
-        base: u32,
-        cases: Vec<Case>,
-    },
+    Enum { base: u32, cases: Vec<Case> },
 }
 
 /// An enum's case: its name, and if it holds a value, its subtype and the
@@ -357,7 +347,12 @@ impl<'a> Compiler<'a> {
     /// hold.
     fn main(&mut self, program: &Block, drop_globals: bool) -> Result<u32, String> {
         for stmt in &program.stmts {
-            if let StmtKind::Let(name, ..) = &stmt.kind {
+            let names = match &stmt.kind {
+                StmtKind::Let(name, ..) => vec![name],
+                StmtKind::Unpack(pattern, _) => pattern.names(),
+                _ => Vec::new(),
+            };
+            for name in names {
                 let ty = self.checker.globals()[name].scheme.ty.clone();
                 let ty = concrete(&ty, &[]);
                 let val = self.val(&ty);
@@ -624,7 +619,8 @@ impl<'a> Compiler<'a> {
     /// The WebAssembly type of a Squire type (concrete: no parameters).
     pub fn val(&mut self, ty: &Ty) -> ValType {
         match ty {
-            Ty::Nil | Ty::Bool | Ty::Var(_) | Ty::Param(_) => ValType::I32,
+            // A Char is its code point.
+            Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => ValType::I32,
             Ty::Int | Ty::Sized(_) => ValType::I64,
             Ty::Float => ValType::F64,
             Ty::Bytes => reference(rt::ty::buf),
@@ -635,7 +631,7 @@ impl<'a> Compiler<'a> {
                 _ => unreachable!(),
             },
             Ty::Fn(..) => reference(self.fn_types(ty).0),
-            Ty::Named(..) => match self.lower(ty) {
+            Ty::Named(..) | Ty::Tuple(_) => match self.lower(ty) {
                 Lowered::Record { ty, .. } => reference(ty),
                 Lowered::Enum { base, .. } => reference(base),
                 _ => unreachable!(),
@@ -662,6 +658,10 @@ impl<'a> Compiler<'a> {
                 Ty::Float => Lowered::List {
                     list: rt::ty::list_float,
                     array: rt::ty::arr_float,
+                },
+                Ty::Char => Lowered::List {
+                    list: rt::ty::list_char,
+                    array: rt::ty::arr_char,
                 },
                 item => {
                     let list = self.m.reserve_type();
@@ -696,6 +696,30 @@ impl<'a> Compiler<'a> {
             Ty::Fn(..) => {
                 let (closure, func) = self.fn_types(ty);
                 Lowered::Fn { closure, func }
+            }
+            // As a record whose fields are named 0, 1, and so on.
+            Ty::Tuple(parts) => {
+                let index = self.m.reserve_type();
+                let fields: Vec<(Rc<str>, Ty)> = parts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (i.to_string().into(), t.clone()))
+                    .collect();
+                let lowered = Lowered::Record {
+                    ty: index,
+                    fields: fields.clone(),
+                };
+                self.types.insert(ty.clone(), lowered.clone());
+                let vals: Vec<FieldType> = parts.iter().map(|t| field(self.val(t), false)).collect();
+                self.m.define_type(
+                    index,
+                    sub(
+                        CompositeInnerType::Struct(StructType { fields: vals.into() }),
+                        true,
+                        None,
+                    ),
+                );
+                return lowered;
             }
             Ty::Named(name, args) => {
                 let info = self.checker.type_info(name).expect("a known type");
@@ -894,6 +918,7 @@ pub fn concrete(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::Param(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Nil),
         Ty::Var(_) => Ty::Nil,
         Ty::List(item) => Ty::list(concrete(item, args)),
+        Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| concrete(t, args)).collect()),
         Ty::Fn(params, ret) => Ty::func(
             params.iter().map(|p| concrete(p, args)).collect(),
             concrete(ret, args),
@@ -915,6 +940,11 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
             }
         }
         (Ty::List(a), Ty::List(b)) => bind(a, b, out),
+        (Ty::Tuple(a), Ty::Tuple(b)) => {
+            for (a, b) in a.iter().zip(b.iter()) {
+                bind(a, b, out);
+            }
+        }
         (Ty::Fn(ap, ar), Ty::Fn(bp, br)) => {
             for (a, b) in ap.iter().zip(bp.iter()) {
                 bind(a, b, out);

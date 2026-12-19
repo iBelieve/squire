@@ -12,6 +12,10 @@
 //!   Cranelift, each named by the SHA-256 of the component
 //!   (`squire_runtime::precompiled`): init and the services every boot
 //!   starts, so the device does not compile them at every boot.
+//! - `compiler/modules/HASH.wasm`: the shared modules (a JavaScript
+//!   engine) that `build`'s `--share` took out of the components carrying
+//!   them, each once, named by its SHA-256 (`squire_runtime::shared`); their
+//!   code is under `compiler/precompiled/` too, by the same hash.
 //! - `system/init.wasm`: init, the root component (`system/init`), which
 //!   the kernel starts (precompiled, or compiled on the device).
 //! - Whatever init reads: the composition graphs (`system/boot.graph`,
@@ -24,16 +28,21 @@
 //!   read anything under `compiler/`.
 //!
 //! ```text
-//! squire-mkimage build [--precompile PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
+//! squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
 //! squire-mkimage disk [--size MIB] <disk.img> [PLACE=FILE...]
 //! squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
 //! ```
 //!
 //! `build` puts each `FILE` in the image at `PATH`, and precompiles each
-//! component at a `PATH` that `--precompile` names. A `.wasm` file is a core
+//! component at a `PATH` that `--precompile` names. For each component at a
+//! `PATH` that `--share` names (a TypeScript app), it takes the JavaScript
+//! engine out of the component and puts it in the image once, precompiled,
+//! for the component to import (`share.rs`). A `.wasm` file is a core
 //! module as `cargo build` produces it, with its WIT world embedded by
 //! `wit-bindgen`, and is turned into a component first. That is packaging,
-//! not compilation: it stays WebAssembly. A `.wat` file is a component in
+//! not compilation: it stays WebAssembly. A `.wasm` file that is a
+//! component already, such as a TypeScript app `tools/js/build.mjs`
+//! built, goes in as it is. A `.wat` file is a component in
 //! the WebAssembly text format, such as a hand-written test
 //! (`system/tests/gc.wat`), and goes in as binary WebAssembly, again
 //! packaging only. A `.sq` file is a Squire module, which goes in as a
@@ -76,12 +85,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 mod disk;
+mod share;
 mod squire;
 use wasmtime::Engine;
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
-const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
+const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
        squire-mkimage disk [--size MIB] <disk.img> [PLACE=FILE...]
        squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]";
 
@@ -89,11 +99,15 @@ fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     match args.split_first() {
         Some((cmd, mut args)) if cmd == "build" => {
-            let mut precompile = Vec::new();
+            let (mut precompile, mut share) = (Vec::new(), Vec::new());
             while let [flag, path, rest @ ..] = args
-                && flag == "--precompile"
+                && (flag == "--precompile" || flag == "--share")
             {
-                precompile.push(path.to_str().context(USAGE)?.to_string());
+                let path = path.to_str().context(USAGE)?.to_string();
+                match flag == "--share" {
+                    true => share.push(path),
+                    false => precompile.push(path),
+                }
                 args = rest;
             }
             let (squire, args) = match args {
@@ -104,7 +118,7 @@ fn main() -> Result<()> {
                 bail!("{USAGE}");
             };
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
-            build(compiler, out, &files, &precompile, squire)
+            build(compiler, out, &files, &precompile, &share, squire)
         }
         Some((cmd, mut args)) if cmd == "disk" => {
             let mut mib = disk::DEFAULT_MIB;
@@ -203,6 +217,7 @@ fn build(
     out: &Path,
     inputs: &[(String, PathBuf)],
     precompile: &[String],
+    share: &[String],
     squire: Option<&Path>,
 ) -> Result<()> {
     // The compiler's full path: `run` finds it here, from any directory.
@@ -211,6 +226,9 @@ fn build(
     let mut first = compiler.display().to_string();
     for path in precompile {
         first += &format!("\nprecompile {path}");
+    }
+    for path in share {
+        first += &format!("\nshare {path}");
     }
     let mut extra = vec![compiler.clone()];
     if let Some(wit) = squire {
@@ -240,6 +258,31 @@ fn build(
         files.push((path.clone(), data));
     }
 
+    // The engines the components in `share` carry, taken out of them:
+    // each goes in the image once, and is precompiled.
+    let mut modules: Vec<Vec<u8>> = Vec::new();
+    for path in share {
+        let Some((_, data)) = files.iter_mut().find(|(p, _)| p == path) else {
+            bail!("--share {path}: the image has no {path}");
+        };
+        let start = Instant::now();
+        let split = share::split(data).with_context(|| format!("--share {path}"))?;
+        eprintln!(
+            "took the engine ({} KiB, {}) out of {path} ({} KiB left) in {:.1?}",
+            split.engine.len() >> 10,
+            &squire_runtime::shared::path(&split.engine)[squire_runtime::shared::MODULES.len()..][..12],
+            split.component.len() >> 10,
+            start.elapsed(),
+        );
+        *data = split.component;
+        if !modules.contains(&split.engine) {
+            modules.push(split.engine);
+        }
+    }
+    for module in &modules {
+        files.push((squire_runtime::shared::path(module), module.clone()));
+    }
+
     let mut components = Vec::new();
     for path in precompile {
         let Some((_, file)) = inputs.iter().find(|(p, _)| p == path) else {
@@ -261,7 +304,8 @@ fn build(
         }
     }
     let cache_dir = out.parent().unwrap_or(Path::new("."));
-    let mut precompiled = precompile_all(compiler, &components, cache_dir)?;
+    let modules: Vec<&[u8]> = modules.iter().map(Vec::as_slice).collect();
+    let mut precompiled = precompile_all(compiler, &components, &modules, cache_dir)?;
     precompiled.push((squire_runtime::CACHE_KEY.to_string(), cache_key()?));
     files.splice(0..0, precompiled);
 
@@ -332,6 +376,7 @@ fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)]) -> Result<()> {
 fn precompile_all(
     compiler: &Path,
     components: &[(&str, &[u8])],
+    modules: &[&[u8]],
     cache_dir: &Path,
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let device = || squire_engine::Tier::Optimized.config(Some(squire_engine::DEVICE_TARGET));
@@ -368,6 +413,7 @@ fn precompile_all(
                 }
                 Ok(component.clone().expect("just made"))
             }),
+            module: false,
         });
     }
     for &(path, component) in components {
@@ -379,6 +425,24 @@ fn precompile_all(
             source_hash: sha256_hex(&component),
             cached: cache_dir.join("precompiled").join(cache_name(path)),
             component: Box::new(move || Ok(component)),
+            module: false,
+        });
+    }
+    for &module in modules {
+        let module = module.to_vec();
+        let hex = sha256_hex(&module);
+        jobs.push(Precompile {
+            path: squire_runtime::precompiled::path(&module),
+            what: format!(
+                "the shared module {} for {}",
+                &hex[..12],
+                squire_engine::DEVICE_TARGET
+            ),
+            config: device()?,
+            source_hash: hex.clone(),
+            cached: cache_dir.join("precompiled").join(format!("module-{hex}.cwasm")),
+            component: Box::new(move || Ok(module)),
+            module: true,
         });
     }
     std::thread::scope(|scope| {
@@ -406,6 +470,8 @@ struct Precompile<'a> {
     cached: PathBuf,
     /// The component, made only if it needs compiling.
     component: Box<dyn FnOnce() -> Result<Vec<u8>> + Send + 'a>,
+    /// Whether it is a core module (a shared one), not a component.
+    module: bool,
 }
 
 impl Precompile<'_> {
@@ -419,6 +485,7 @@ impl Precompile<'_> {
             source_hash,
             cached,
             component,
+            module,
         } = self;
         let engine = Engine::new(&config)?;
         let mut engine_hash = DefaultHasher::new();
@@ -433,9 +500,11 @@ impl Precompile<'_> {
         }
         let component = component()?;
         let start = Instant::now();
-        let cwasm = engine
-            .precompile_component(&component)
-            .with_context(|| format!("precompiling {what}"))?;
+        let cwasm = match module {
+            true => engine.precompile_module(&component),
+            false => engine.precompile_component(&component),
+        }
+        .with_context(|| format!("precompiling {what}"))?;
         eprintln!(
             "precompiled {what} ({} KiB) to {} KiB in {:.1?}",
             component.len() >> 10,
@@ -477,10 +546,20 @@ fn sha256_hex(data: &[u8]) -> String {
 /// section (as `wit-bindgen` puts it there), into a component.
 fn componentize(path: &Path) -> Result<Vec<u8>> {
     let core = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if is_component(&core) {
+        return Ok(core);
+    }
     wit_component::ComponentEncoder::default()
         .module(&core)
         .and_then(|encoder| encoder.validate(true).encode())
         .map_err(|e| Error::msg(format!("turning {} into a component: {e:#}", path.display())))
+}
+
+/// Whether `wasm` is a component already (a TypeScript app, which
+/// `tools/js/build.mjs` builds), not a core module: its preamble's layer
+/// field (the last two of its eight bytes) is 1.
+fn is_component(wasm: &[u8]) -> bool {
+    wasm.starts_with(b"\0asm") && wasm.get(6..8) == Some(&[1, 0])
 }
 
 /// Whether `out` exists and is newer than every input.

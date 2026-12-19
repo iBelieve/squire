@@ -49,7 +49,7 @@ mod tests {
     fn async_imports_and_exports_are_called_plainly() {
         let source = "world squire:demo/beat\n\n\
             fn run(args: List<Str>) -> Result<Nil, Str> {\n\
-                Timer.wait_for(u64(len(args)))\n\
+                Timer.wait_for(u64(args.len()))\n\
                 Ok(nil)\n\
             }\n";
         let (_, _, desc, names) = lang::wit::world(source, &repo().join("wit")).unwrap();

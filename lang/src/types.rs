@@ -14,12 +14,16 @@ pub enum Ty {
     /// An integer of a given size, as WIT has them: `U8`, `S16`.
     Sized(Width),
     Float,
+    /// A Unicode scalar value (WIT's `char`): `'a'`.
+    Char,
     Str,
     /// A buffer of bytes (WIT's `list<u8>`), which can change.
     Bytes,
     /// `start..end`: a range of Ints.
     Range,
     List(Rc<Ty>),
+    /// `(Int, Str)`: two or more values, together.
+    Tuple(Rc<[Ty]>),
     /// Parameters and result.
     Fn(Rc<[Ty]>, Rc<Ty>),
     /// A record or enum, by name, with its type arguments:
@@ -175,6 +179,10 @@ impl Ty {
         Ty::List(Rc::new(item))
     }
 
+    pub fn tuple(parts: Vec<Ty>) -> Ty {
+        Ty::Tuple(parts.into())
+    }
+
     pub fn func(params: Vec<Ty>, ret: Ty) -> Ty {
         Ty::Fn(params.into(), Rc::new(ret))
     }
@@ -196,6 +204,7 @@ impl Ty {
         match self {
             Ty::Var(_) => true,
             Ty::List(item) => item.has_vars(),
+            Ty::Tuple(parts) => parts.iter().any(Ty::has_vars),
             Ty::Fn(params, ret) => ret.has_vars() || params.iter().any(Ty::has_vars),
             Ty::Named(_, args) => args.iter().any(Ty::has_vars),
             _ => false,
@@ -206,6 +215,7 @@ impl Ty {
     pub fn mentions(&self, name: &str) -> bool {
         match self {
             Ty::List(item) => item.mentions(name),
+            Ty::Tuple(parts) => parts.iter().any(|p| p.mentions(name)),
             Ty::Fn(params, ret) => ret.mentions(name) || params.iter().any(|p| p.mentions(name)),
             Ty::Named(n, args) => **n == *name || args.iter().any(|a| a.mentions(name)),
             _ => false,
@@ -237,9 +247,20 @@ impl fmt::Display for Show<'_> {
             Ty::Sized(width) => f.write_str(width.name()),
             Ty::Bytes => f.write_str("Bytes"),
             Ty::Float => f.write_str("Float"),
+            Ty::Char => f.write_str("Char"),
             Ty::Str => f.write_str("Str"),
             Ty::Range => f.write_str("Range"),
             Ty::List(item) => write!(f, "List<{}>", show(item)),
+            Ty::Tuple(parts) => {
+                f.write_str("(")?;
+                for (i, part) in parts.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}", show(part))?;
+                }
+                f.write_str(")")
+            }
             Ty::Fn(params, ret) => {
                 f.write_str("fn(")?;
                 for (i, param) in params.iter().enumerate() {

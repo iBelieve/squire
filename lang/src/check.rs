@@ -88,6 +88,8 @@ pub enum Shown {
     Value(String),
     /// A global was defined with this type.
     Defined(Rc<str>, String),
+    /// Globals were defined with these types, by taking a tuple apart.
+    DefinedAll(Vec<(Rc<str>, String)>),
     /// Something else to say: `record Point`.
     Note(String),
 }
@@ -198,8 +200,8 @@ fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
 
 /// Names of built-in types, which cannot be defined again.
 const BUILT_IN_TYPES: &[&str] = &[
-    "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Str", "Bytes", "Range",
-    "List", "Option", "Result",
+    "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Char", "Str", "Bytes",
+    "Range", "List", "Option", "Result",
 ];
 
 /// The built-in enums: `Option<T>` and `Result<T, E>`.
@@ -547,8 +549,8 @@ impl Checker {
             // anywhere (an expression or an assignment).
             let mut users: Option<Vec<Rc<str>>> = Some(Vec::new());
             self.user = match &stmt.kind {
-                StmtKind::Let(..) | StmtKind::Fn(_) => {
-                    User::Global(defined_name(&stmt.kind).expect("named").clone())
+                StmtKind::Let(..) | StmtKind::Fn(_) | StmtKind::Unpack(..) => {
+                    User::Global(defined_names(&stmt.kind)[0].clone())
                 }
                 StmtKind::Trait(def) => User::Trait(def.name.clone()),
                 _ => User::Stored,
@@ -560,12 +562,24 @@ impl Checker {
                     (Shown::Nothing, Some(ty))
                 }
                 StmtKind::Let(..) | StmtKind::Fn(_) => {
-                    let name = defined_name(&stmt.kind).expect("named");
+                    let name = defined_names(&stmt.kind)[0];
                     self.stmt(&stmt.kind)?;
                     let uses = std::mem::take(&mut self.uses);
                     self.globals.get_mut(name).expect("defined").uses = uses;
                     users = Some(vec![name.clone()]);
                     (Shown::Defined(name.clone(), String::new()), None)
+                }
+                // Each global it defines uses what the statement does.
+                StmtKind::Unpack(..) => {
+                    let names = defined_names(&stmt.kind);
+                    self.stmt(&stmt.kind)?;
+                    let uses = std::mem::take(&mut self.uses);
+                    for name in &names {
+                        self.globals.get_mut(*name).expect("defined").uses = uses.clone();
+                    }
+                    users = Some(names.iter().map(|n| (*n).clone()).collect());
+                    let shown = names.iter().map(|n| ((*n).clone(), String::new())).collect();
+                    (Shown::DefinedAll(shown), None)
                 }
                 StmtKind::Type(def) => {
                     let kind = match def.body {
@@ -638,7 +652,7 @@ impl Checker {
         for stmt in &program.stmts {
             match &stmt.kind {
                 StmtKind::Impl(def) => defined.extend(self.impl_globals(def)),
-                kind => defined.extend(defined_name(kind).cloned()),
+                kind => defined.extend(defined_names(kind).into_iter().cloned()),
             }
         }
         // Traits and impls this input defines.
@@ -732,7 +746,7 @@ impl Checker {
                 let mut users = dedup(users);
                 // This input's code that used it before a `let` changed it
                 // (a `fn`'s new type holds from the input's start).
-                let by_let = matches!(program.stmts[def].kind, StmtKind::Let(..));
+                let by_let = matches!(program.stmts[def].kind, StmtKind::Let(..) | StmtKind::Unpack(..));
                 if let Some((at, user)) = used_at.get(name)
                     && by_let
                     && *at < def
@@ -936,6 +950,12 @@ impl Checker {
             (Shown::Defined(name, _), _) => {
                 Shown::Defined(name.clone(), self.globals[name].scheme.to_string())
             }
+            (Shown::DefinedAll(defined), _) => Shown::DefinedAll(
+                defined
+                    .iter()
+                    .map(|(name, _)| (name.clone(), self.globals[name].scheme.to_string()))
+                    .collect(),
+            ),
             (_, Some(ty)) => {
                 let ty = self.zonk(ty);
                 match ty {
@@ -1095,6 +1115,7 @@ impl Checker {
         match self.resolve(ty) {
             Ty::Var(v) if self.ints[v as usize] => Ty::Int,
             Ty::List(item) => Ty::list(self.zonk(&item)),
+            Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.zonk(p)).collect()),
             Ty::Fn(params, ret) => Ty::func(params.iter().map(|p| self.zonk(p)).collect(), self.zonk(&ret)),
             Ty::Named(name, args) => Ty::Named(name, args.iter().map(|a| self.zonk(a)).collect()),
             ty => ty,
@@ -1105,6 +1126,7 @@ impl Checker {
         match self.resolve(ty) {
             Ty::Var(w) => v == w,
             Ty::List(item) => self.occurs(v, &item),
+            Ty::Tuple(parts) => parts.iter().any(|p| self.occurs(v, p)),
             Ty::Fn(params, ret) => self.occurs(v, &ret) || params.iter().any(|p| self.occurs(v, p)),
             Ty::Named(_, args) => args.iter().any(|a| self.occurs(v, a)),
             _ => false,
@@ -1132,6 +1154,9 @@ impl Checker {
                 true
             }
             (Ty::List(a), Ty::List(b)) => self.unify(a, b),
+            (Ty::Tuple(a), Ty::Tuple(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| self.unify(a, b))
+            }
             (Ty::Fn(ap, ar), Ty::Fn(bp, br)) => {
                 ap.len() == bp.len()
                     && ap.iter().zip(bp.iter()).all(|(a, b)| self.unify(a, b))
@@ -1314,10 +1339,13 @@ impl Checker {
             }
             return Ok(ty);
         }
-        if builtins::find(name).is_some() {
-            return Err(format!(
-                "{name} is built in: call it, or pass fn(x) {{ {name}(x) }} instead"
-            ));
+        if let Some(builtin) = builtins::find(name) {
+            return Err(match builtin.method {
+                true => {
+                    format!("{name} is a built-in method: call it, or pass fn(x) {{ x.{name}() }} instead")
+                }
+                false => format!("{name} is built in: call it, or pass fn(x) {{ {name}(x) }} instead"),
+            });
         }
         if let Some(info) = self.type_info(name) {
             if let Some(f) = self.statics_of(name).first() {
@@ -1351,6 +1379,9 @@ impl Checker {
     fn define(&mut self, name: &Rc<str>, ty: Ty, kind: Kind) -> Checked<()> {
         if builtins::find(name).is_some() {
             return Err(format!("{name} is built in: pick another name"));
+        }
+        if let Some((key, method)) = name.split_once('.') {
+            hides_built_in(key, method)?;
         }
         if let Some(owner) = self.case_type(name) {
             return Err(format!("{name} is a case of {owner}: pick another name"));
@@ -1405,6 +1436,9 @@ impl Checker {
 
     fn type_expr(&mut self, te: &TypeExpr) -> Checked<Ty> {
         Ok(match te {
+            TypeExpr::Tuple(parts) => {
+                Ty::Tuple(parts.iter().map(|p| self.type_expr(p)).collect::<Checked<_>>()?)
+            }
             TypeExpr::Fn(params, ret) => Ty::func(
                 params.iter().map(|p| self.type_expr(p)).collect::<Checked<_>>()?,
                 match ret {
@@ -1443,6 +1477,7 @@ impl Checker {
                     "Nil" => Ty::Nil,
                     "Bool" => Ty::Bool,
                     "Float" => Ty::Float,
+                    "Char" => Ty::Char,
                     "Str" => Ty::Str,
                     "Bytes" => Ty::Bytes,
                     "Range" => Ty::Range,
@@ -1455,7 +1490,7 @@ impl Checker {
                     _ => {
                         let Some(info) = self.type_info(name) else {
                             return Err(format!(
-                                "unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+                                "unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
                             ));
                         };
                         arity(info.params)?;
@@ -1485,6 +1520,7 @@ impl Checker {
         for stmt in &block.stmts {
             let defined: Vec<&Rc<str>> = match &stmt.kind {
                 StmtKind::Let(name, ..) => vec![name],
+                StmtKind::Unpack(pattern, _) => pattern.names(),
                 StmtKind::Fn(def) => vec![def.name.as_ref().expect("named")],
                 StmtKind::Type(def) => vec![&def.name],
                 StmtKind::Trait(def) => vec![&def.name],
@@ -1779,6 +1815,7 @@ impl Checker {
             "Nil" => Ty::Nil,
             "Bool" => Ty::Bool,
             "Float" => Ty::Float,
+            "Char" => Ty::Char,
             "Str" => Ty::Str,
             "Bytes" => Ty::Bytes,
             "Range" => Ty::Range,
@@ -1819,7 +1856,7 @@ impl Checker {
     fn defines(&self, stmt: &StmtKind, name: &str) -> bool {
         match stmt {
             StmtKind::Impl(def) => self.impl_globals(def).iter().any(|g| **g == *name),
-            kind => defined_name(kind).is_some_and(|n| **n == *name),
+            kind => defined_names(kind).iter().any(|n| ***n == *name),
         }
     }
 
@@ -1836,6 +1873,9 @@ impl Checker {
         };
         let target = self.impl_target(def)?;
         let key = &def.target;
+        for m in &info.methods {
+            hides_built_in(key, &m.name)?;
+        }
         let title = def.title();
         let mut provided = BTreeSet::new();
         for method in &def.methods {
@@ -2215,6 +2255,8 @@ impl Checker {
         let (name, args) = match self.resolve(ty) {
             // A list of resources owns them.
             Ty::List(item) => return self.affine_in(&item, seen),
+            // So does a tuple, as a record.
+            Ty::Tuple(parts) => return parts.iter().any(|p| self.affine_in(p, seen)),
             Ty::Named(name, args) => (name, args),
             _ => return false,
         };
@@ -2573,6 +2615,44 @@ impl Checker {
                 self.define(name, ty, if mutable.0 { Kind::Var } else { Kind::Let })?;
                 Ok(Ty::Nil)
             }
+            StmtKind::Unpack(pattern, value) => {
+                let ty = self.expr(value)?;
+                // Taking apart a lent variable lends its parts, as a
+                // match on it does. A global's or a field's resources
+                // would be lent for the rest of the block: match on it.
+                let lends = match value {
+                    Expr::Var(name) => match self.local_at(name) {
+                        Some((_, local)) => local.lent,
+                        None => !self.scopes.is_empty(),
+                    },
+                    value => is_place(value),
+                };
+                if lends
+                    && self.affine(&ty)
+                    && !matches!(value, Expr::Var(name) if self.local_at(name).is_some())
+                {
+                    return Err(format!(
+                        "this would lend the resources in a {} for the rest of the block: match on it to look at its parts",
+                        if matches!(value, Expr::Var(_)) {
+                            "global"
+                        } else {
+                            "field"
+                        }
+                    ));
+                }
+                if !lends {
+                    self.consume(value, &ty)?;
+                }
+                self.pattern(pattern, &ty)?;
+                if lends && let Some(scope) = self.scopes.last_mut() {
+                    for name in pattern.names() {
+                        if let Some(local) = scope.get_mut(name) {
+                            local.lent = true;
+                        }
+                    }
+                }
+                Ok(Ty::Nil)
+            }
             // Defined before the program's statements; checked by `top`.
             StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Ty::Nil),
             StmtKind::Fn(def) => {
@@ -2807,6 +2887,7 @@ impl Checker {
             *budget -= 1;
             match c.resolve(ty) {
                 Ty::List(item) => count(c, &item, budget),
+                Ty::Tuple(parts) => parts.iter().all(|p| count(c, p, budget)),
                 Ty::Fn(params, ret) => params.iter().all(|p| count(c, p, budget)) && count(c, &ret, budget),
                 Ty::Named(_, args) => args.iter().all(|a| count(c, a, budget)),
                 _ => true,
@@ -2822,6 +2903,7 @@ impl Checker {
             Expr::Bool(_) => Ty::Bool,
             Expr::Int(n, slot) => self.literal(*n, Some(slot)),
             Expr::Float(_) => Ty::Float,
+            Expr::Char(_) => Ty::Char,
             Expr::Str(_) => Ty::Str,
             Expr::List(items, owns) => {
                 let item = self.fresh();
@@ -2893,7 +2975,7 @@ impl Checker {
                         self.same(*op, &l, &r)?;
                         match self.resolve(&l) {
                             _ if self.is_integer(&l) => Ty::Bool,
-                            Ty::Float | Ty::Str => Ty::Bool,
+                            Ty::Float | Ty::Char | Ty::Str => Ty::Bool,
                             Ty::Var(_) => {
                                 return Err("cannot tell the type of the operands: add a type".into());
                             }
@@ -2963,7 +3045,12 @@ impl Checker {
                     }
                     Ty::List(item) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),
-                    Ty::Str => Ty::Str,
+                    Ty::Str => {
+                        return Err(
+                            "a string counts in bytes or in characters: say which, with s.byte_at(i) or s.char_at(i) (or for c in s)"
+                                .into(),
+                        );
+                    }
                     Ty::Range => Ty::Int,
                     Ty::Var(_) => return Err("cannot tell what is being indexed: add a type".into()),
                     ty => return Err(format!("cannot index a {}", self.display(&ty))),
@@ -3007,7 +3094,7 @@ impl Checker {
                     Ty::List(item) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Range => Ty::Int,
-                    Ty::Str => Ty::Str,
+                    Ty::Str => Ty::Char,
                     Ty::Var(_) => return Err("cannot tell what this loops over: add a type".into()),
                     ty => return Err(format!("cannot loop over a {}", self.display(&ty))),
                 };
@@ -3060,6 +3147,16 @@ impl Checker {
                 Ty::Str
             }
             Expr::Record(name, fields, base) => self.record(name, fields, base.as_deref())?,
+            // Each part moved in as it comes, as a record's fields.
+            Expr::Tuple(parts) => {
+                let mut tys = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let ty = self.expr(part)?;
+                    self.consume(part, &ty)?;
+                    tys.push(ty);
+                }
+                Ty::tuple(tys)
+            }
             Expr::Field(base, field) => self.field(base, field)?,
             Expr::Match(subject, arms) => {
                 let subject_ty = self.expr(subject)?;
@@ -3243,13 +3340,21 @@ impl Checker {
                     )),
                 }
             }
+            Ty::Tuple(parts) => match field.parse::<usize>().ok().and_then(|i| parts.get(i)) {
+                Some(part) => Ok(part.clone()),
+                None => Err(format!(
+                    "a {} has no part {field}: its parts are .0 to .{}",
+                    self.display(&ty),
+                    parts.len() - 1
+                )),
+            },
             Ty::Var(_) => Err(format!(
                 "cannot tell the type of this, for its .{field}: add a type"
             )),
             ty => {
                 let method =
                     type_key(&ty).is_some_and(|key| self.globals.contains_key(&*format!("{key}.{field}")));
-                let hint = if method || builtins::find(field).is_some() {
+                let hint = if method || builtins::find(field).is_some_and(|b| b.method) {
                     format!(": call the method, like x.{field}()")
                 } else {
                     String::new()
@@ -3280,6 +3385,7 @@ impl Checker {
                 let int = self.literal(*n, None);
                 literal(self, int, n.to_string())
             }
+            Pattern::Char(c) => literal(self, Ty::Char, format!("{c:?}")),
             Pattern::Str(s) => literal(self, Ty::Str, format!("{s:?}")),
             Pattern::Bool(b) => literal(self, Ty::Bool, b.to_string()),
             Pattern::Case(name, inner) => {
@@ -3304,52 +3410,118 @@ impl Checker {
                     (None, None) => Ok(()),
                 }
             }
+            Pattern::Tuple(parts) => {
+                let tys: Vec<Ty> = parts.iter().map(|_| self.fresh()).collect();
+                if !self.unify(ty, &Ty::tuple(tys.clone())) {
+                    return Err(format!(
+                        "a pattern of a tuple of {} parts cannot match a {}",
+                        parts.len(),
+                        self.display(ty)
+                    ));
+                }
+                for (part, ty) in parts.iter().zip(&tys) {
+                    self.pattern(part, ty)?;
+                }
+                Ok(())
+            }
         }
     }
 
     /// A value of type `ty` that none of `patterns` matches, as a pattern
     /// (`_` for any), if there is one.
     fn missing(&self, patterns: &[&Pattern], ty: &Ty) -> Option<String> {
-        if patterns
-            .iter()
-            .any(|p| matches!(p, Pattern::Any | Pattern::Bind(_)))
-        {
+        let rows: Vec<Vec<&Pattern>> = patterns.iter().map(|p| vec![*p]).collect();
+        self.missing_in(&rows, std::slice::from_ref(ty))
+            .map(|mut values| values.remove(0))
+    }
+
+    /// Values of `tys`, one of each, that no row of `rows` (a pattern for
+    /// each of `tys`) matches, as patterns, if there are some. The cases
+    /// of an enum, `true` and `false`, and a tuple's parts are tried one by
+    /// one; any other value only `_` or a name surely matches.
+    fn missing_in(&self, rows: &[Vec<&Pattern>], tys: &[Ty]) -> Option<Vec<String>> {
+        const ANY: &Pattern = &Pattern::Any;
+        let Some((ty, rest)) = tys.split_first() else {
+            return rows.is_empty().then(Vec::new);
+        };
+        if rows.is_empty() {
+            return Some(vec!["_".into(); tys.len()]);
+        }
+        let wild = |p: &Pattern| matches!(p, Pattern::Any | Pattern::Bind(_));
+        // A row of names and _ matches everything.
+        if rows.iter().any(|row| row.iter().all(|p| wild(p))) {
             return None;
         }
+        // The rows a value fits whose head `head` takes apart into `parts`
+        // patterns, each row's head replaced by those (`_`s for a wild one).
+        let specialize = |parts: usize, head: &dyn Fn(&Pattern) -> Option<Vec<&Pattern>>| {
+            rows.iter()
+                .filter_map(|row| {
+                    let inner = match wild(row[0]) {
+                        true => vec![ANY; parts],
+                        false => head(row[0])?,
+                    };
+                    Some(
+                        inner
+                            .into_iter()
+                            .chain(row[1..].iter().copied())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let with = |first: String, mut found: Vec<String>| {
+            found.insert(0, first);
+            found
+        };
+        // No row looks into this value: only the rows' other parts can
+        // leave something out, so try those, not every case of this one.
+        let looks = rows.iter().any(|row| !wild(row[0]));
         match self.resolve(ty) {
-            Ty::Bool => [true, false]
-                .into_iter()
-                .find(|b| !patterns.iter().any(|p| matches!(p, Pattern::Bool(c) if c == b)))
-                .map(|b| b.to_string()),
-            Ty::Named(name, args) => {
-                let info = self.type_info(&name)?;
-                let Body::Enum(cases) = &info.body else {
-                    return Some("_".into());
-                };
-                for (case, holds) in cases {
-                    let inner: Vec<Option<&Pattern>> = patterns
-                        .iter()
-                        .filter_map(|p| match p {
-                            Pattern::Case(c, inner) if c == case => Some(inner.as_deref()),
-                            _ => None,
-                        })
-                        .collect();
-                    if inner.is_empty() {
-                        return Some(match holds {
-                            Some(_) => format!("{case}(_)"),
-                            None => case.to_string(),
-                        });
-                    }
-                    if let Some(holds) = holds {
-                        let inner: Vec<&Pattern> = inner.into_iter().flatten().collect();
-                        if let Some(missing) = self.missing(&inner, &replace_params(holds, &args)) {
-                            return Some(format!("{case}({missing})"));
-                        }
-                    }
-                }
-                None
+            _ if !looks => {
+                let rows = specialize(0, &|_| None);
+                self.missing_in(&rows, rest).map(|found| with("_".into(), found))
             }
-            _ => Some("_".into()),
+            Ty::Bool => [true, false].into_iter().find_map(|b| {
+                let rows = specialize(0, &|p| matches!(p, Pattern::Bool(c) if *c == b).then(Vec::new));
+                self.missing_in(&rows, rest)
+                    .map(|found| with(b.to_string(), found))
+            }),
+            Ty::Tuple(parts) => {
+                let rows = specialize(parts.len(), &|p| match p {
+                    Pattern::Tuple(ps) => Some(ps.iter().collect()),
+                    _ => None,
+                });
+                let tys: Vec<Ty> = parts.iter().chain(rest).cloned().collect();
+                let mut found = self.missing_in(&rows, &tys)?;
+                let after = found.split_off(parts.len());
+                Some(with(format!("({})", found.join(", ")), after))
+            }
+            Ty::Named(name, args)
+                if let Some(info) = self.type_info(&name)
+                    && let Body::Enum(cases) = &info.body =>
+            {
+                cases.iter().find_map(|(case, holds)| {
+                    let n = usize::from(holds.is_some());
+                    let rows = specialize(n, &|p| match p {
+                        Pattern::Case(c, inner) if c == case => Some(inner.iter().map(|p| &**p).collect()),
+                        _ => None,
+                    });
+                    let held = holds.as_ref().map(|h| replace_params(h, &args));
+                    let tys: Vec<Ty> = held.into_iter().chain(rest.iter().cloned()).collect();
+                    let mut found = self.missing_in(&rows, &tys)?;
+                    let after = found.split_off(n);
+                    let value = match found.pop() {
+                        Some(inner) => format!("{case}({inner})"),
+                        None => case.to_string(),
+                    };
+                    Some(with(value, after))
+                })
+            }
+            _ => {
+                let rows = specialize(0, &|_| None);
+                self.missing_in(&rows, rest).map(|found| with("_".into(), found))
+            }
         }
     }
 
@@ -3503,6 +3675,12 @@ impl Checker {
             }
         }
         if let Some(builtin) = builtins::find(name) {
+            if !builtin.method {
+                return Err(format!(
+                    "{name} is a function, not a method: write {}",
+                    builtin.usage()
+                ));
+            }
             *chosen.borrow_mut() = Callee::Builtin;
             let mut tys = vec![receiver_ty];
             for arg in args {
@@ -3673,6 +3851,9 @@ impl Checker {
             return Ok(ty);
         }
         if !defined && let Some(builtin) = builtins::find(name) {
+            if builtin.method {
+                return Err(format!("{name} is a method: write {}", builtin.usage()));
+            }
             // A literal converted is of the type it is converted to:
             // `u64(0xffff_ffff_ffff_ffff)`.
             let converts_to = Width::ALL
@@ -3820,6 +4001,7 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
     match ty {
         Ty::Param(i) => with[*i as usize].clone(),
         Ty::List(item) => Ty::list(replace_params(item, with)),
+        Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| replace_params(p, with)).collect()),
         Ty::Fn(params, ret) => Ty::func(
             params.iter().map(|p| replace_params(p, with)).collect(),
             replace_params(ret, with),
@@ -3832,8 +4014,21 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
     }
 }
 
-/// The name methods of `ty` go under: `List` for `List<Int>`. Functions,
-/// unknowns and type parameters have none.
+/// The name methods of `ty` go under: `List` for `List<Int>`. Tuples,
+/// functions, unknowns and type parameters have none.
+/// Fail if the method `key.method` would hide a built-in method: a
+/// built-in type's methods do not take a built-in's name, so `xs.len()`
+/// always means the built-in, whatever is defined later.
+fn hides_built_in(key: &str, method: &str) -> Checked<()> {
+    match builtins::find(method) {
+        Some(builtin) if builtin.method && BUILT_IN_TYPES.contains(&key) => Err(format!(
+            "{method} is a built-in method ({}): {key} cannot have one of its own, so pick another name",
+            builtin.usage()
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn type_key(ty: &Ty) -> Option<&str> {
     Some(match ty {
         Ty::Nil => "Nil",
@@ -3842,11 +4037,12 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Sized(width) => width.name(),
         Ty::Bytes => "Bytes",
         Ty::Float => "Float",
+        Ty::Char => "Char",
         Ty::Str => "Str",
         Ty::Range => "Range",
         Ty::List(_) => "List",
         Ty::Named(name, _) => name,
-        Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return None,
+        Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return None,
     })
 }
 
@@ -3863,12 +4059,13 @@ fn capitalize(name: &str) -> String {
     }
 }
 
-/// The global a `let` or `fn` statement defines.
-fn defined_name(stmt: &StmtKind) -> Option<&Rc<str>> {
+/// The globals a `let` or `fn` statement defines.
+fn defined_names(stmt: &StmtKind) -> Vec<&Rc<str>> {
     match stmt {
-        StmtKind::Let(name, ..) => Some(name),
-        StmtKind::Fn(def) => def.name.as_ref(),
-        _ => None,
+        StmtKind::Let(name, ..) => vec![name],
+        StmtKind::Unpack(pattern, _) => pattern.names(),
+        StmtKind::Fn(def) => def.name.iter().collect(),
+        _ => Vec::new(),
     }
 }
 

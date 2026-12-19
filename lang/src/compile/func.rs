@@ -15,7 +15,7 @@ use super::resolve::{self, key};
 use super::{Compiler, Lowered, concrete, reference, rt};
 use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
 use crate::check::{built_in_case, type_key};
-use crate::interp::{binds, is_place};
+use crate::interp::is_place;
 use crate::types::{Ty, Width};
 use std::rc::Rc;
 use wasm_encoder::{BlockType, Function, HeapType, Instruction as I, ValType};
@@ -70,6 +70,12 @@ pub struct FnGen {
     lent: std::collections::HashSet<u32>,
     /// Whether the pattern being compiled binds lent names.
     lending: bool,
+    /// Whether the pattern being compiled is a `let`'s, whose boxed names
+    /// have boxes from when the block started.
+    unpacking: bool,
+    /// The parts holding resources that the pattern being compiled does
+    /// not name, in locals: if it matches (and does not lend), they drop.
+    unbound: Vec<(u32, Ty)>,
     /// The local holding how many values the function's caller owed
     /// before the call: fields it replaced drop when it returns.
     deferred: Option<u32>,
@@ -92,6 +98,8 @@ impl FnGen {
             frames: Vec::new(),
             lent: Default::default(),
             lending: false,
+            unpacking: false,
+            unbound: Vec::new(),
             deferred: None,
             top,
         }
@@ -184,6 +192,17 @@ impl FnGen {
     /// if `site` needs one.
     fn bind_value(&mut self, c: &mut Compiler, name: &Rc<str>, site: usize, ty: &Ty) {
         let val = c.val(ty);
+        // A `let`'s box, made when its block started.
+        if self.unpacking
+            && c.boxed.contains(&site)
+            && let Some(binding @ Binding::Boxed(..)) = self.lookup(&format!(" box {name}"))
+        {
+            let tmp = self.local(val);
+            self.emit(I::LocalSet(tmp));
+            self.set(&binding, tmp);
+            self.bind(name, binding);
+            return;
+        }
         if c.boxed.contains(&site) {
             let boxed = c.box_type(val);
             let local = self.local(reference(boxed));
@@ -295,6 +314,27 @@ impl FnGen {
                     }
                     self.set_global(c, name);
                 }
+                // Its names are globals.
+                StmtKind::Unpack(pattern, value) => {
+                    note(|| coverage::stmt(&stmt.kind).into());
+                    self.take(c, value)?;
+                    let ty = self.ty(c, value);
+                    let s = self.local(c.val(&ty));
+                    self.emit(I::LocalSet(s));
+                    let mut named = Vec::new();
+                    let mut unbound = Vec::new();
+                    self.unpack_top(c, pattern, s, &ty, &mut named, &mut unbound)?;
+                    // What the pattern does not name drops; then the
+                    // globals take the rest, as a `let` each.
+                    self.drop_all(c, &unbound, true)?;
+                    for (name, local, ty) in named {
+                        if c.checker.affine(&ty) {
+                            self.retire_global(c, name, &ty)?;
+                        }
+                        self.emit(I::LocalGet(local));
+                        self.set_global(c, name);
+                    }
+                }
                 StmtKind::Expr(e) if !is_place(e) && c.checker.affine(&self.ty(c, e)) => {
                     let ty = self.ty(c, e);
                     self.stmt(c, &stmt.kind, stmt)?;
@@ -347,6 +387,43 @@ impl FnGen {
             })?;
         }
         self.throw_first(first);
+        Ok(())
+    }
+
+    /// Take apart the tuple in the local `s` (of type `ty`) for a top-level
+    /// `let`: the parts `pattern` names, in locals, go in `named`, and
+    /// those holding resources that it does not name in `unbound`.
+    fn unpack_top<'p>(
+        &mut self,
+        c: &mut Compiler,
+        pattern: &'p Pattern,
+        s: u32,
+        ty: &Ty,
+        named: &mut Vec<(&'p str, u32, Ty)>,
+        unbound: &mut Vec<(u32, Ty)>,
+    ) -> Gen {
+        note(|| coverage::pattern(pattern).into());
+        match pattern {
+            Pattern::Bind(name) => named.push((name, s, ty.clone())),
+            Pattern::Any if c.checker.affine(ty) => unbound.push((s, ty.clone())),
+            Pattern::Any => {}
+            Pattern::Tuple(parts) => {
+                let Lowered::Record { ty: st, fields } = c.lower(ty) else {
+                    return Err(format!("a {ty} is not a tuple"));
+                };
+                for (i, (part, (_, part_ty))) in parts.iter().zip(fields).enumerate() {
+                    let local = self.local(c.val(&part_ty));
+                    self.emit(I::LocalGet(s));
+                    self.emit(I::StructGet {
+                        struct_type_index: st,
+                        field_index: i as u32,
+                    });
+                    self.emit(I::LocalSet(local));
+                    self.unpack_top(c, part, local, &part_ty, named, unbound)?;
+                }
+            }
+            _ => return Err("a let takes a tuple apart only into names and _".into()),
+        }
         Ok(())
     }
 
@@ -732,6 +809,14 @@ impl FnGen {
                     let ty = self.ty(c, value);
                     self.new_box(c, name, &ty, Some(key(&stmt.kind)));
                 }
+                StmtKind::Unpack(pattern, value) => {
+                    let ty = self.ty(c, value);
+                    for (name, site, ty) in parts_of(pattern, &ty) {
+                        if c.boxed.contains(&site) {
+                            self.new_box(c, name, &ty, Some(site));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -823,6 +908,20 @@ impl FnGen {
                     let ty = self.ty(c, value);
                     self.bind_value(c, name, site, &ty);
                 }
+                self.emit(I::I32Const(0));
+            }
+            // As a match with one arm, whose names are the block's.
+            StmtKind::Unpack(pattern, value) => {
+                let ty = self.ty(c, value);
+                let lends = self.lends(value);
+                match lends {
+                    true => self.expr(c, value)?,
+                    false => self.take(c, value)?,
+                }
+                let s = self.local(c.val(&ty));
+                self.emit(I::LocalSet(s));
+                let unbound = self.match_pattern(c, pattern, s, &ty, lends, true, None)?;
+                self.drop_all(c, &unbound, true)?;
                 self.emit(I::I32Const(0));
             }
             StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => {
@@ -1020,6 +1119,7 @@ impl FnGen {
                 self.emit(I::I64Const(ints::repr(*n)));
             }
             Expr::Float(x) => self.emit(I::F64Const((*x).into())),
+            Expr::Char(ch) => self.emit(I::I32Const(*ch as i32)),
             Expr::Str(s) => self.text(c, s),
             Expr::List(items, _) => {
                 let ty = self.ty(c, e);
@@ -1156,7 +1256,6 @@ impl FnGen {
                         self.emit(I::Call(get));
                     }
                     Ty::Bytes => self.emit(I::Call(rt::func::bytes_get)),
-                    Ty::Str => self.emit(I::Call(rt::func::char_at)),
                     Ty::Range => self.emit(I::Call(rt::func::range_index)),
                     ty => return Err(format!("cannot index a {ty}")),
                 }
@@ -1292,6 +1391,36 @@ impl FnGen {
                 }
                 self.emit(I::StructNew(st));
             }
+            // Each part moved in as it comes: what is taken drops if a
+            // later part leaves.
+            Expr::Tuple(parts) => {
+                let ty = self.ty(c, e);
+                let Lowered::Record { ty: st, .. } = c.lower(&ty) else {
+                    return Err(format!("a {ty} is not a tuple"));
+                };
+                self.frames.push(Vec::new());
+                let mut locals = Vec::new();
+                let mut result = Ok(());
+                for part in parts {
+                    let part_ty = self.ty(c, part);
+                    result = self.take(c, part);
+                    if result.is_err() {
+                        break;
+                    }
+                    let local = self.local(c.val(&part_ty));
+                    self.emit(I::LocalSet(local));
+                    locals.push(local);
+                    if c.checker.affine(&part_ty) {
+                        self.frames.last_mut().expect("pushed").push((local, part_ty));
+                    }
+                }
+                self.frames.pop();
+                result?;
+                for local in locals {
+                    self.emit(I::LocalGet(local));
+                }
+                self.emit(I::StructNew(st));
+            }
             Expr::Field(base, field) => {
                 let ty = self.ty(c, base);
                 let Lowered::Record { ty: st, fields } = c.lower(&ty) else {
@@ -1326,13 +1455,7 @@ impl FnGen {
                 // A match on a field, a global or a lent variable only
                 // looks: what it names is lent to the arm. Otherwise it
                 // takes the value.
-                let lends = match &**subject {
-                    Expr::Var(name) => !matches!(
-                        self.lookup(name),
-                        Some(Binding::Local(local)) if !self.lent.contains(&local)
-                    ),
-                    subject => is_place(subject),
-                };
+                let lends = self.lends(subject);
                 match lends {
                     true => self.expr(c, subject)?,
                     false => self.take(c, subject)?,
@@ -1344,16 +1467,11 @@ impl FnGen {
                     let next = self.open(I::Block(BlockType::Empty));
                     self.scopes.push(Vec::new());
                     self.frames.push(Vec::new());
-                    let lending = std::mem::replace(&mut self.lending, lends);
-                    let pattern = self.pattern(c, &arm.pattern, s, &subject_ty, next);
-                    self.lending = lending;
-                    pattern?;
-                    // A resource the pattern does not name ends here.
-                    if !lends && !binds(&arm.pattern) && c.checker.affine(&subject_ty) {
-                        self.emit(I::LocalGet(s));
-                        let drop = helpers::drop(c, &subject_ty)?;
-                        self.emit(I::Call(drop));
-                    }
+                    let unbound =
+                        self.match_pattern(c, &arm.pattern, s, &subject_ty, lends, false, Some(next))?;
+                    // Resources the pattern does not name end here; those
+                    // it names are the arm's.
+                    self.drop_all(c, &unbound, true)?;
                     let body = self.take(c, &arm.body);
                     self.scopes.pop();
                     body?;
@@ -1698,6 +1816,45 @@ impl FnGen {
         Ok(())
     }
 
+    /// Whether a match on `subject` (or a `let` taking it apart) only
+    /// looks, lending what it names: a field, a global or a lent variable.
+    /// Otherwise it takes the value.
+    fn lends(&self, subject: &Expr) -> bool {
+        match subject {
+            Expr::Var(name) => !matches!(
+                self.lookup(name),
+                Some(Binding::Local(local)) if !self.lent.contains(&local)
+            ),
+            subject => is_place(subject),
+        }
+    }
+
+    /// Match the value in the local `s` (of type `ty`) against `pattern`,
+    /// branching to `fail` if it does not fit (a `let`'s always does), and
+    /// binding its names, lent if `lends`. The parts holding resources it
+    /// does not name, to drop, unless it lends.
+    #[allow(clippy::too_many_arguments)]
+    fn match_pattern(
+        &mut self,
+        c: &mut Compiler,
+        pattern: &Pattern,
+        s: u32,
+        ty: &Ty,
+        lends: bool,
+        unpacking: bool,
+        fail: Option<u32>,
+    ) -> Result<Vec<(u32, Ty)>, String> {
+        let lending = std::mem::replace(&mut self.lending, lends);
+        let unpacking = std::mem::replace(&mut self.unpacking, unpacking);
+        let outer = std::mem::take(&mut self.unbound);
+        // A `let`'s pattern never fails, so never branches to `fail`.
+        let result = self.pattern(c, pattern, s, ty, fail.unwrap_or(u32::MAX));
+        self.lending = lending;
+        self.unpacking = unpacking;
+        let unbound = std::mem::replace(&mut self.unbound, outer);
+        result.map(|()| unbound)
+    }
+
     /// Check that the value in local `s` (of type `ty`) fits `pattern`,
     /// branching to `fail` if not, and bind the names it binds.
     fn pattern(&mut self, c: &mut Compiler, pattern: &Pattern, s: u32, ty: &Ty, fail: u32) -> Gen {
@@ -1706,10 +1863,29 @@ impl FnGen {
             note(|| format!("pattern integer {}", kind(c.checker, ty)));
         }
         match pattern {
-            Pattern::Any => {}
+            Pattern::Any => {
+                if !self.lending && c.checker.affine(ty) {
+                    self.unbound.push((s, ty.clone()));
+                }
+            }
             Pattern::Bind(name) => {
                 self.emit(I::LocalGet(s));
                 self.bind_value(c, name, key(pattern), ty);
+            }
+            Pattern::Tuple(parts) => {
+                let Lowered::Record { ty: st, fields } = c.lower(ty) else {
+                    return Err(format!("a {ty} is not a tuple"));
+                };
+                for (i, (part, (_, part_ty))) in parts.iter().zip(fields).enumerate() {
+                    let local = self.local(c.val(&part_ty));
+                    self.emit(I::LocalGet(s));
+                    self.emit(I::StructGet {
+                        struct_type_index: st,
+                        field_index: i as u32,
+                    });
+                    self.emit(I::LocalSet(local));
+                    self.pattern(c, part, local, &part_ty, fail)?;
+                }
             }
             Pattern::Int(n) => match ty.width() {
                 // A number the type cannot hold never matches.
@@ -1721,6 +1897,12 @@ impl FnGen {
                     self.br_if(fail);
                 }
             },
+            Pattern::Char(ch) => {
+                self.emit(I::LocalGet(s));
+                self.emit(I::I32Const(*ch as i32));
+                self.emit(I::I32Ne);
+                self.br_if(fail);
+            }
             Pattern::Bool(b) => {
                 self.emit(I::LocalGet(s));
                 self.emit(I::I32Const(i32::from(*b)));
@@ -1773,7 +1955,7 @@ impl FnGen {
         // A list to walk (a range is walked as numbers).
         let (list_ty, item_ty) = match &ty {
             Ty::List(item) => (ty.clone(), (**item).clone()),
-            Ty::Str => (Ty::list(Ty::Str), Ty::Str),
+            Ty::Str => (Ty::list(Ty::Char), Ty::Char),
             Ty::Bytes => (Ty::list(Ty::Sized(Width::U8)), Ty::Sized(Width::U8)),
             Ty::Range => (Ty::Range, Ty::Int),
             ty => return Err(format!("cannot loop over a {ty}")),
@@ -1938,6 +2120,13 @@ impl FnGen {
                     Gt => I::F64Gt,
                     _ => I::F64Ge,
                 }),
+                // Characters order by their code points.
+                Ty::Char => self.emit(match op {
+                    Lt => I::I32LtU,
+                    Le => I::I32LeU,
+                    Gt => I::I32GtU,
+                    _ => I::I32GeU,
+                }),
                 Ty::Str => {
                     self.emit(I::Call(rt::func::str_cmp));
                     self.emit(I::I32Const(0));
@@ -1961,7 +2150,7 @@ impl FnGen {
             Ty::Int | Ty::Sized(_) => self.emit(I::I64Eq),
             Ty::Float => self.emit(I::F64Eq),
             Ty::Bytes => self.emit(I::Call(rt::func::bytes_eq)),
-            Ty::Nil | Ty::Bool | Ty::Var(_) | Ty::Param(_) => self.emit(I::I32Eq),
+            Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => self.emit(I::I32Eq),
             Ty::Str => self.emit(I::Call(rt::func::str_eq)),
             Ty::Fn(..) => self.emit(I::RefEq),
             ty => {
@@ -1974,8 +2163,13 @@ impl FnGen {
 
     /// The value of type `ty` on the stack as `print` and `str` show it.
     pub fn display(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
-        if *ty == Ty::Str {
-            return Ok(());
+        match ty {
+            Ty::Str => return Ok(()),
+            Ty::Char => {
+                self.emit(I::Call(rt::func::char_str));
+                return Ok(());
+            }
+            _ => {}
         }
         let show = helpers::show(c, ty)?;
         self.emit(I::Call(show));
@@ -2067,4 +2261,18 @@ pub fn unary_text(op: UnOp) -> &'static str {
 /// Which of `def`'s parameters take what they are given.
 fn owns(def: &FnDef) -> Vec<bool> {
     def.params.iter().map(|p| p.own).collect()
+}
+
+/// The names a `let`'s tuple pattern binds, each with its site and the
+/// type of the part it names, in a tuple of type `ty`.
+fn parts_of<'p>(pattern: &'p Pattern, ty: &Ty) -> Vec<(&'p Rc<str>, usize, Ty)> {
+    match (pattern, ty) {
+        (Pattern::Bind(name), ty) => vec![(name, key(pattern), ty.clone())],
+        (Pattern::Tuple(parts), Ty::Tuple(tys)) => parts
+            .iter()
+            .zip(tys.iter())
+            .flat_map(|(p, t)| parts_of(p, t))
+            .collect(),
+        _ => Vec::new(),
+    }
 }

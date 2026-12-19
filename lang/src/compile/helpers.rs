@@ -121,7 +121,7 @@ pub fn list_set(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
-/// `push(xs, x)`: in place, growing the array when it is full.
+/// `xs.push(x)`: in place, growing the array when it is full.
 pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
     helper(c, "push", ty, vec![reference(list), item], None, |_, f| {
@@ -180,7 +180,7 @@ pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
-/// `pop(xs)`.
+/// `xs.pop()`.
 pub fn list_pop(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
     helper(c, "pop", ty, vec![reference(list)], Some(item), |_, f| {
@@ -258,7 +258,7 @@ pub fn list_concat(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
-/// `slice(xs, start, end)`: a new list (`list(xs)` copies it whole).
+/// `xs.slice(start, end)`: a new list (`list(xs)` copies it whole).
 pub fn list_slice(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, _) = list_parts(c, ty);
     helper(
@@ -386,7 +386,7 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
             Ty::Named(name, _) if c.checker.type_info(name).is_some_and(|info| info.class) => {
                 f.emit(I::I32Const(0));
             }
-            Ty::Named(..) => match c.lower(ty) {
+            Ty::Named(..) | Ty::Tuple(_) => match c.lower(ty) {
                 Lowered::Record { ty: st, fields } => {
                     for (i, (_, fty)) in fields.iter().enumerate() {
                         for side in 0..2 {
@@ -485,6 +485,7 @@ pub fn repr(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
         Ty::Int => return Ok(rt::func::int_to_str),
         Ty::Sized(width) => return Ok(ints::to_str(*width)),
         Ty::Float => return Ok(rt::func::float_to_str),
+        Ty::Char => return Ok(rt::func::debug_char),
         _ => {}
     }
     let write = write(c, ty)?;
@@ -763,7 +764,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     let out = out(c);
     helper(c, "write", ty, vec![val], None, |c, f| {
         match ty {
-            Ty::Str | Ty::Int | Ty::Sized(_) | Ty::Float => {
+            Ty::Str | Ty::Char | Ty::Int | Ty::Sized(_) | Ty::Float => {
                 let text = repr(c, ty)?;
                 f.emit(I::LocalGet(0));
                 f.emit(I::Call(text));
@@ -864,6 +865,29 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 put(c, f, "]");
                 leave(c, f, true);
             }
+            // (1, "a"), cut where records are, past MAX_RECORD_DEPTH.
+            Ty::Tuple(parts) => {
+                let Lowered::Record { ty: st, .. } = c.lower(ty) else {
+                    return Err(format!("cannot print a {ty}"));
+                };
+                enter(c, f, "(...)", false, false, true);
+                put(c, f, "(");
+                for (i, part) in parts.iter().enumerate() {
+                    if i > 0 {
+                        put(c, f, ", ");
+                    }
+                    let write_part = write(c, part)?;
+                    f.emit(I::LocalGet(0));
+                    f.emit(I::StructGet {
+                        struct_type_index: st,
+                        field_index: i as u32,
+                    });
+                    f.emit(I::Call(write_part));
+                    stop_if_full(c, f);
+                }
+                put(c, f, ")");
+                leave(c, f, false);
+            }
             Ty::Named(name, _) => match c.lower(ty) {
                 Lowered::Record { ty: st, fields } => {
                     let class = c.checker.type_info(name).is_some_and(|info| info.class);
@@ -928,7 +952,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     })
 }
 
-/// `sort(xs)` for a `List<U64>`: as Ints with the top bit flipped, which
+/// `xs.sort()` for a `List<U64>`: as Ints with the top bit flipped, which
 /// orders them as U64s.
 pub fn sort_u64(c: &mut Compiler) -> u32 {
     let ty = Ty::list(Ty::Sized(Width::U64));
@@ -1079,13 +1103,15 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
         f.emit(I::Return);
         f.close();
         match c.lower(ty) {
+            // A tuple's parts drop as a record's fields.
             Lowered::Record { ty: st, fields } => {
-                let Ty::Named(name, _) = ty else {
-                    return Err(format!("{ty} is not a resource"));
+                let method: Option<std::rc::Rc<str>> = match ty {
+                    Ty::Named(name, _) if c.checker.type_info(name).is_some_and(|info| info.resource) => {
+                        Some(format!("{name}.drop").into())
+                    }
+                    _ => None,
                 };
-                let method: std::rc::Rc<str> = format!("{name}.drop").into();
-                let resource = c.checker.type_info(name).is_some_and(|info| info.resource);
-                if resource && c.fns.contains_key(&method) {
+                if let Some(method) = method.filter(|m| c.fns.contains_key(m)) {
                     let func = c.instance(&method, vec![])?;
                     let first = f.local(reference(rt::ty::bytes));
                     f.guarded(c, first, |f| {

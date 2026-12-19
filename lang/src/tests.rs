@@ -161,8 +161,8 @@ fn type_errors_stop_a_program_before_it_runs() {
         "type error: f should return Str, but its last line is Int"
     );
     assert_eq!(
-        one("len(1)"),
-        "type error: len: takes a list, string, Bytes or range, not Int"
+        one("(1).len()"),
+        "type error: len: takes a list, Bytes or range, not Int"
     );
     assert_eq!(
         one("let print = 1"),
@@ -238,7 +238,7 @@ fn run_time_errors_say_where() {
     assert_eq!(one("1 / 0"), "error: division by zero");
     assert_eq!(one("9223372036854775807 + 1"), "error: Int overflow in +");
     assert_eq!(
-        one("pop([0].filter(fn(x) { x > 0 }))"),
+        one("[0].filter(fn(x) { x > 0 }).pop()"),
         "error: pop: the list is empty"
     );
     assert_eq!(
@@ -340,7 +340,7 @@ fn commands() {
     assert!(
         lines(&mut session, ":help")
             .iter()
-            .any(|l| l.contains("push(xs, x)"))
+            .any(|l| l.contains("xs.push(x)"))
     );
     assert_eq!(lines(&mut session, ":defs")[0], "nothing defined yet");
     lines(&mut session, "fn sq(x: Int) -> Int {\n  x * x\n}\nlet n = 3");
@@ -476,15 +476,16 @@ fn big_copies_count_as_many_steps() {
     );
     // Constant-time built-ins stay cheap on long lists: map pushes 100000
     // times without paying for the list's length each time.
-    let lines = eval(&["let s = join(list(0..100000).map(fn(i) { \"x\" }), \"\")"]);
+    let lines = eval(&["let s = list(0..100000).map(fn(i) { \"x\" }).join(\"\")"]);
     assert_eq!(lines, ["s : Str"]);
+    // A walk of a long string pays for its length.
     let lines = eval(&[
-        "let s = join(list(0..100000).map(fn(i) { \"x\" }), \"\")",
-        "while true { len(s) }",
+        "let s = list(0..100000).map(fn(i) { \"x\" }).join(\"\")",
+        "while true { s.char_len() }",
     ]);
     assert_eq!(
         lines,
-        ["error: len: stopped after 10000000 steps: is there an endless loop?"]
+        ["error: stopped after 10000000 steps: is there an endless loop?"]
     );
 }
 
@@ -524,10 +525,10 @@ fn functions_defined_inside_calls_do_not_leak() {
 
 #[test]
 fn ranges_are_not_limited_to_usize() {
-    assert_eq!(one("len(0..10000000000)"), "10000000000 : Int");
+    assert_eq!(one("(0..10000000000).len()"), "10000000000 : Int");
     assert_eq!(one("(0..10000000000)[5000000000]"), "5000000000 : Int");
     assert_eq!(
-        one("len(-9223372036854775807..9223372036854775807)"),
+        one("(-9223372036854775807..9223372036854775807).len()"),
         "9223372036854775807 : Int"
     );
 }
@@ -553,12 +554,46 @@ fn let_names_a_value_and_var_a_variable() {
 }
 
 #[test]
+fn strings_count_bytes_and_chars_are_their_own_type() {
+    assert_eq!(one("'é'"), "'é' : Char");
+    assert_eq!(one("\"héllo\".byte_len()"), "6 : Int");
+    assert_eq!(one("\"héllo\".char_len()"), "5 : Int");
+    assert_eq!(one("\"héllo\".char_at(1)"), "'é' : Char");
+    assert_eq!(one("\"héllo\".substring(1, 3)"), "\"él\" : Str");
+    assert_eq!(one("\"héllo\".find(\"l\")"), "Some(2) : Option<Int>");
+    assert_eq!(one("\"héllo\".byte_find(\"l\")"), "Some(3) : Option<Int>");
+    assert_eq!(
+        one("\"héllo\".len()"),
+        "type error: len: a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(a, b) or s.substring(a, b)"
+    );
+    assert_eq!(one("list(\"hé\")"), "['h', 'é'] : List<Char>");
+    assert_eq!(
+        one("\"abc\"[0]"),
+        "type error: a string counts in bytes or in characters: say which, with s.byte_at(i) or s.char_at(i) (or for c in s)"
+    );
+    assert_eq!(one("'a' + 'b'").split(':').next(), Some("type error"));
+    assert_eq!(one("'a' == \"a\"").split(':').next(), Some("type error"));
+    assert_eq!(one("\" 12 \".trim().parse_int()"), "Ok(12) : Result<Int, Str>");
+    assert!(one("record Char { code: Int }").starts_with("type error"));
+    // Building and cutting up a long string costs what is pushed and cut,
+    // not the whole string each time.
+    assert_eq!(
+        eval(&[
+            "let b = StrBuilder()",
+            "for i in 0..200000 { b.push_char('x'); b.push(\"\\n\") }",
+            "[b.byte_len(), b.to_str().lines().len()]"
+        ]),
+        ["[400000, 200000] : List<Int>"]
+    );
+}
+
+#[test]
 fn strings_can_hold_code() {
     assert_eq!(
         eval(&["let name = \"Ada\"", "\"Hi, {name}! {1 + 1} {[1, 2]} {{ok}}\""]),
         ["\"Hi, Ada! 2 [1, 2] {ok}\" : Str"]
     );
-    assert_eq!(one(r#""{join(["a", "b"], ", ")}""#), r#""a, b" : Str"#);
+    assert_eq!(one(r#""{["a", "b"].join(", ")}""#), r#""a, b" : Str"#);
     assert_eq!(one(r#""{nope}""#), "type error: nope is not defined");
     assert_eq!(
         one(r#""{1 +}""#),
@@ -884,6 +919,44 @@ fn long_chains_of_records_print_compare_and_go() {
 }
 
 #[test]
+fn built_ins_are_called_one_way() {
+    // A built-in is a method or a function, never both, so each call has
+    // one way to write it; the error shows that way.
+    assert_eq!(one("len([1])"), "type error: len is a method: write xs.len()");
+    assert_eq!(
+        one("slice([1], 0, 1)"),
+        "type error: slice is a method: write xs.slice(start, end)"
+    );
+    assert_eq!(
+        one("[1].print()"),
+        "type error: print is a function, not a method: write print(a, b, ...)"
+    );
+    assert_eq!(
+        one("(5).u8()"),
+        "type error: u8 is a function, not a method: write u8(x)"
+    );
+    assert_eq!(
+        one("(1).min(2)"),
+        "type error: min is a function, not a method: write min(a, b)"
+    );
+    assert_eq!(
+        one("[[1]].map(len)"),
+        "type error: len is a built-in method: call it, or pass fn(x) { x.len() } instead"
+    );
+    assert_eq!(
+        one("[1].len"),
+        "type error: a List<Int> has no field len: call the method, like x.len()"
+    );
+    assert_eq!(one("(1).str"), "type error: a Int has no field str");
+    // Their names stay taken.
+    assert_eq!(
+        one("fn len(x: Int) -> Int { x }"),
+        "type error: len is built in: pick another name"
+    );
+    assert_eq!(one("[1, 2].len()"), "2 : Int");
+}
+
+#[test]
 fn methods_belong_to_their_type() {
     let types = "record Cat { name: Str }\nrecord Car { name: Str, year: Int }";
     let methods = "fn Cat.describe(self) -> Str { \"{self.name} the cat\" }\nfn Car.describe(self) -> Str { \"a {self.year} {self.name}\" }";
@@ -921,23 +994,31 @@ fn methods_belong_to_their_type() {
         eval(&[types, "fn f(c: Cat) -> Int { 1 }", "Cat { name: \"Tom\" }.f()"]),
         ["type error: Cat has no method f: f(x) calls the function f"]
     );
-    // Code calls what it was checked against: a later method does not
-    // take a built-in's place under it.
+    // A built-in type's methods do not take a built-in method's name, so
+    // xs.len() always means the built-in, whatever is defined later.
     assert_eq!(
-        eval(&[
-            "fn f(xs: List<Int>) -> Int { xs.len() }",
-            "fn List<T>.len(self) -> Str { \"x\" }",
-            "[f([1]) + 1, [1].len().len()]"
-        ]),
-        ["[2, 1] : List<Int>"]
+        one("fn List<T>.len(self) -> Str { \"x\" }"),
+        "type error: len is a built-in method (xs.len()): List cannot have one of its own, so pick another name"
+    );
+    assert_eq!(
+        one("fn Int.hex(self) -> Int { 5 }"),
+        "type error: hex is a built-in method (x.hex()): Int cannot have one of its own, so pick another name"
     );
     assert_eq!(
         eval(&[
-            "fn show<T>(x: T) -> Str { x.str() }",
-            "fn Int.str(self) -> Int { 5 }",
-            "[show(1), str(1.str())]"
+            "trait Sorts { fn sort(self) -> Int }",
+            "impl<T> Sorts for List<T> { fn sort(self) -> Int { 1 } }"
+        ])[0],
+        "type error: sort is a built-in method (xs.sort()): List cannot have one of its own, so pick another name"
+    );
+    // A type of one's own may: the built-in does not take it.
+    assert_eq!(
+        eval(&[
+            types,
+            "fn Cat.len(self) -> Int { 9 }",
+            "Cat { name: \"Tom\" }.len()"
         ]),
-        [r#"["1", "5"] : List<Str>"#]
+        ["9 : Int"]
     );
     // A method can be redefined live, and its callers follow.
     assert_eq!(
@@ -968,7 +1049,7 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         one("fn Nope.x(self) {}"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
 }
 
@@ -1040,23 +1121,23 @@ fn sized_integers() {
         "error: int: 18446744073709551615 does not fit in an Int (-9223372036854775808 to 9223372036854775807)"
     );
     assert_eq!(one("float(s16(-3))"), "-3.0 : Float");
-    assert_eq!(one("abs(s8(-5))"), "5 : S8");
-    assert_eq!(one("signed(u8(255))"), "-1 : S8");
-    assert_eq!(one("unsigned(-1)"), "18446744073709551615 : U64");
+    assert_eq!(one("s8(-5).abs()"), "5 : S8");
+    assert_eq!(one("u8(255).signed()"), "-1 : S8");
+    assert_eq!(one("(-1).unsigned()"), "18446744073709551615 : U64");
     assert_eq!(
-        one("signed(-1)"),
+        one("(-1).signed()"),
         "type error: signed: takes an unsigned integer, not Int"
     );
-    assert_eq!(one("wrapping_add(u8(250), 10)"), "4 : U8");
+    assert_eq!(one("u8(250).wrapping_add(10)"), "4 : U8");
     assert_eq!(one("u8(3).wrapping_sub(4)"), "255 : U8");
     assert_eq!(
         one("u64(0xFFFF_FFFF_FFFF_FFFF).wrapping_mul(0xFFFF_FFFF_FFFF_FFFF)"),
         "1 : U64"
     );
     assert_eq!(one("s8(127).wrapping_add(1)"), "-128 : S8");
-    assert_eq!(one("hex(u16(0xab))"), "\"00ab\" : Str");
-    assert_eq!(one("hex(255)"), "\"ff\" : Str");
-    assert_eq!(one("hex(s8(-1))"), "\"ff\" : Str");
+    assert_eq!(one("u16(0xab).hex()"), "\"00ab\" : Str");
+    assert_eq!(one("(255).hex()"), "\"ff\" : Str");
+    assert_eq!(one("s8(-1).hex()"), "\"ff\" : Str");
     // Patterns can be of any integer type, and must fit it.
     assert_eq!(
         one("match u8(3) { 0 => \"zero\", 3 => \"three\", _ => \"other\" }"),
@@ -1147,8 +1228,8 @@ fn bytes() {
         one("bytes([256])"),
         "type error: 256 does not fit in a U8 (0 to 255)"
     );
-    assert_eq!(one("utf8(bytes(\"hé\"))"), "Some(\"hé\") : Option<Str>");
-    assert_eq!(one("utf8(bytes([0xff]))"), "None : Option<Str>");
+    assert_eq!(one("bytes(\"hé\").utf8()"), "Some(\"hé\") : Option<Str>");
+    assert_eq!(one("bytes([0xff]).utf8()"), "None : Option<Str>");
     assert_eq!(
         eval(&["var b = bytes(2)", "b[0] = 0xab", "b[1] += 1", "b"]),
         ["bytes([0xab, 0x01]) : Bytes"]
@@ -1168,7 +1249,7 @@ fn bytes() {
     assert_eq!(one("bytes([1, 2, 3]).slice(1, 3)"), "bytes([0x02, 0x03]) : Bytes");
     assert_eq!(one("list(bytes([1, 2]))"), "[1, 2] : List<U8>");
     assert_eq!(one("bytes([1, 2]) == bytes([1, 2])"), "true : Bool");
-    assert_eq!(one("hex(bytes([0xde, 0xad, 1]))"), "\"dead01\" : Str");
+    assert_eq!(one("bytes([0xde, 0xad, 1]).hex()"), "\"dead01\" : Str");
     assert_eq!(
         eval(&[
             "let b = bytes(0)",
@@ -1198,12 +1279,12 @@ fn bytes() {
 fn numbers_in_bytes() {
     let b = "let b = bytes([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0])";
     assert_eq!(eval(&[b, "b.u16_be(0)"]), ["4660 : U16"]);
-    assert_eq!(eval(&[b, "hex(b.u16_le(0))"]), ["\"3412\" : Str"]);
-    assert_eq!(eval(&[b, "hex(b.u32_be(4))"]), ["\"9abcdef0\" : Str"]);
-    assert_eq!(eval(&[b, "hex(b.u32_le(4))"]), ["\"f0debc9a\" : Str"]);
-    assert_eq!(eval(&[b, "hex(b.u64_be(0))"]), ["\"123456789abcdef0\" : Str"]);
-    assert_eq!(eval(&[b, "hex(b.u64_le(0))"]), ["\"f0debc9a78563412\" : Str"]);
-    assert_eq!(eval(&[b, "signed(b.u16_be(6))"]), ["-8464 : S16"]);
+    assert_eq!(eval(&[b, "b.u16_le(0).hex()"]), ["\"3412\" : Str"]);
+    assert_eq!(eval(&[b, "b.u32_be(4).hex()"]), ["\"9abcdef0\" : Str"]);
+    assert_eq!(eval(&[b, "b.u32_le(4).hex()"]), ["\"f0debc9a\" : Str"]);
+    assert_eq!(eval(&[b, "b.u64_be(0).hex()"]), ["\"123456789abcdef0\" : Str"]);
+    assert_eq!(eval(&[b, "b.u64_le(0).hex()"]), ["\"f0debc9a78563412\" : Str"]);
+    assert_eq!(eval(&[b, "b.u16_be(6).signed()"]), ["-8464 : S16"]);
     assert_eq!(
         eval(&[b, "b.u32_be(5)"]),
         ["error: u32_be: 4 bytes at 5 are not within the 8 there are"]
@@ -1221,7 +1302,7 @@ fn numbers_in_bytes() {
             "let n = -2",
             "b.set_le(8, n)",
             "b.set_be(16, s8(-1))",
-            "hex(b)"
+            "b.hex()"
         ]),
         ["\"12343412deadbeeffeffffffffffffffff\" : Str"]
     );
@@ -1425,7 +1506,7 @@ fn bounds_let_generic_code_call_trait_methods() {
     );
     // Without a matching trait method, built-ins still work on T.
     assert_eq!(
-        eval(&[SHOW, "fn f<T: Show>(x: T) -> Str { x.str() }", "f(1)"]),
+        eval(&[SHOW, "fn f<T: Show>(x: T) -> Str { str(x) }", "f(1)"]),
         ["\"1\" : Str"]
     );
 }
@@ -1723,7 +1804,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: List.contains, List.filter, List.find, List.get, List.map, List.reduce, List.reverse, List.sum, Option.unwrap_or"
+            "and the prelude's: Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, List.contains, List.filter, List.find, List.get, List.map, List.reduce, List.reverse, List.sum, Option.unwrap_or, Str.byte_find, Str.byte_find_from, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
         ]
     );
 }
@@ -1842,7 +1923,7 @@ fn class_errors() {
     // A static function is for a type that exists.
     assert_eq!(
         one("fn Nope.make() -> Int { 1 }"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
     // A static function does not hide a built-in method of its name.
     assert_eq!(
@@ -2205,7 +2286,7 @@ fn resources_stay_in_one_place() {
         ["type error: generic functions cannot take a resource (File) yet"]
     );
     assert_eq!(
-        eval(&[FILE, "{ let f = File { name: \"x\" }; len(f) }"]),
+        eval(&[FILE, "{ let f = File { name: \"x\" }; f.len() }"]),
         ["type error: len cannot take a resource (File)"]
     );
     assert_eq!(
@@ -2555,7 +2636,7 @@ fn lists_and_records_hold_resources() {
     );
     // A list of resources is moved, never copied.
     assert_eq!(
-        check("{ let xs = files(); let ys = xs; len(xs) }"),
+        check("{ let xs = files(); let ys = xs; xs.len() }"),
         ["type error: xs was moved on line 1, so it cannot be used after that"]
     );
     assert_eq!(
@@ -2563,7 +2644,7 @@ fn lists_and_records_hold_resources() {
         ["type error: cannot use + on List<File>, which would copy its resources: push them one by one"]
     );
     assert_eq!(
-        check("{ let xs = files(); sort(xs) }"),
+        check("{ let xs = files(); xs.sort() }"),
         ["type error: sort cannot take a resource (List<File>)"]
     );
     assert_eq!(
@@ -2599,7 +2680,7 @@ fn lists_and_records_hold_resources() {
     let itself = "type error: n is moved into a place inside itself: a resource cannot hold itself";
     for input in [
         "{ let n = Node { name: \"a\", kids: [], next: None }; n.kids.push(n) }",
-        "{ let n = Node { name: \"a\", kids: [], next: None }; push(n.kids, n) }",
+        "{ let n = Node { name: \"a\", kids: [], next: None }; n.kids.push(n) }",
         "{ let n = Node { name: \"a\", kids: [Node { name: \"b\", kids: [], next: None }], next: None }; n.kids[0] = n }",
         "{ let n = Node { name: \"a\", kids: [], next: None }; n.next = Some(n) }",
     ] {
@@ -2631,5 +2712,160 @@ fn lists_and_records_hold_resources() {
             "let g = 1"
         ]),
         ["g : Int", "closing x", "closing y", "closing z"]
+    );
+}
+
+#[test]
+fn tuples_hold_several_values() {
+    assert_eq!(one("(1, \"a\")"), "(1, \"a\") : (Int, Str)");
+    assert_eq!(eval(&["let (q, r) = (7 / 2, 7 % 2)"]), ["q : Int", "r : Int"]);
+    assert_eq!(eval(&["let t = (1, (\"a\", true))", "t.1.0"]), ["\"a\" : Str"]);
+    assert_eq!(eval(&["let t = (1, \"a\")", ":type t"]), ["(Int, Str)"]);
+    assert_eq!(
+        eval(&["fn first<T, U>(t: (T, U)) -> T { t.0 }", "first((1, \"a\"))"]),
+        ["1 : Int"]
+    );
+    // A global taken apart from a call uses what the call does.
+    assert_eq!(
+        eval(&["let p = (1, 2)", "fn get() -> Int { p.0 }", "let p = (\"a\", 2)"]),
+        [
+            "type error: p would change type from (Int, Int) to (Str, Int), but get uses it: redefine it too, in the same input, after it"
+        ]
+    );
+    for (input, error) in [
+        (
+            "(1, \"a\").2",
+            "type error: a (Int, Str) has no part 2: its parts are .0 to .1",
+        ),
+        ("(1, 2) < (1, 3)", "type error: cannot order (Int, Int)s with <"),
+        (
+            "let (a, b) = (1, 2, 3)",
+            "type error: a pattern of a tuple of 2 parts cannot match a (Int, Int, Int)",
+        ),
+        (
+            "(1,)",
+            "syntax error: a tuple has two or more parts, like (1, \"a\")",
+        ),
+        (
+            "let x: (Int) = 1",
+            "syntax error: a tuple type has two or more parts, like (Int, Str)",
+        ),
+        ("let (a, a) = (1, 2)", "syntax error: a is named twice"),
+        (
+            "let (_, (_, _)) = (1, (2, 3))",
+            "syntax error: this takes a tuple apart into no names: use the value as it is (drop(x) ends a resource)",
+        ),
+        (
+            "let (a, 1) = (1, 2)",
+            "syntax error: let and for take a tuple apart into names and _, like (a, _); match on it to look at its parts",
+        ),
+        (
+            "var (a, b) = (1, 2)",
+            "syntax error: var cannot take a tuple apart: let (a, b) = ..., then var x = a",
+        ),
+    ] {
+        assert_eq!(one(input), error, "{input}");
+    }
+}
+
+#[test]
+fn a_match_on_tuples_covers_every_combination() {
+    for (input, missing) in [
+        (
+            "fn f(t: (Int, Bool)) -> Int { match t { (1, true) => 1, (_, false) => 2 } }",
+            "(_, true)",
+        ),
+        (
+            "fn f(t: (Bool, Bool)) -> Int { match t { (true, _) => 1, (false, true) => 2 } }",
+            "(false, false)",
+        ),
+        (
+            "fn f(t: (Option<Int>, Bool)) -> Int { match t { (Some(_), _) => 1, (None, true) => 2 } }",
+            "(None, false)",
+        ),
+        (
+            "fn f(t: Option<(Bool, Int)>) -> Int { match t { Some((true, _)) => 1, None => 2 } }",
+            "Some((false, _))",
+        ),
+        (
+            "fn f(t: (Option<Int>, Option<Int>)) -> Int { match t { (Some(a), Some(b)) => a + b, (None, _) => 0 } }",
+            "(Some(_), None)",
+        ),
+    ] {
+        assert_eq!(
+            one(input),
+            format!("type error: this match does not cover {missing}: add an arm for it"),
+            "{input}"
+        );
+    }
+    // A match that surely covers everything is not tried case by case.
+    let wide = vec!["Bool"; 40].join(", ");
+    assert_eq!(
+        one(&format!("fn f(t: ({wide})) -> Int {{ match t {{ _ => 1 }} }}")),
+        format!("f : fn(({wide})) -> Int")
+    );
+    let trues = vec!["true"; 40].join(", ");
+    assert_eq!(
+        one(&format!(
+            "fn f(t: ({wide})) -> Int {{ match t {{ ({trues}) => 1, x => 2 }} }}"
+        )),
+        format!("f : fn(({wide})) -> Int")
+    );
+    assert_eq!(
+        one(
+            "fn f(t: (Bool, Option<Int>)) -> Int { match t { (true, Some(n)) => n, (false, Some(_)) => 0, (_, None) => -1 } }"
+        ),
+        "f : fn((Bool, Option<Int>)) -> Int"
+    );
+}
+
+#[test]
+fn tuples_holding_resources_are_moved() {
+    let check = |input: &str| with_file(&["fn file(n: Str) -> File { File { name: n } }", input]);
+    assert_eq!(
+        check("fn f(t: (File, Int)) -> File { t.0 }"),
+        ["type error: a resource cannot be moved out of its field (.0): lend it, like x.0.f()"]
+    );
+    assert_eq!(
+        check("fn f(own t: (File, Int)) -> Int { let u = t; t.1 }"),
+        ["type error: t was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
+        check("(file(\"a\"), 1) == (file(\"b\"), 1)"),
+        ["type error: resources cannot be compared ((File, Int))"]
+    );
+    // Taking a lent tuple apart lends its parts.
+    assert_eq!(
+        check("fn f(t: (File, Int)) -> Int { let (g, n) = t; n }"),
+        ["f : fn((File, Int)) -> Int"]
+    );
+    assert_eq!(
+        check("fn f(t: (File, Int)) -> File { let (g, n) = t; g }"),
+        ["type error: g is lent to this function, which cannot keep it or give it away: take it with own g"]
+    );
+    // A global's resources stay in it.
+    assert_eq!(
+        with_file(&[
+            "let g = (File { name: \"a\" }, 1)",
+            "fn f() -> Int { let (h, n) = g; n }"
+        ]),
+        [
+            "type error: this would lend the resources in a global for the rest of the block: match on it to look at its parts"
+        ]
+    );
+    assert_eq!(
+        with_file(&["let g = (File { name: \"a\" }, 1)", "let (h, n) = g"]),
+        [
+            "type error: g is a global, which the session keeps: lend it to functions, or define it again to drop it"
+        ]
+    );
+    // Globals taken apart from a tuple drop what they held once defined
+    // again; a part under _ drops at once.
+    assert_eq!(
+        with_file(&[
+            "let (a, b) = (File { name: \"a\" }, File { name: \"b\" })",
+            "let (a, _) = (File { name: \"c\" }, File { name: \"d\" })"
+        ]),
+        ["closing d", "a : File", "closing a"]
     );
 }

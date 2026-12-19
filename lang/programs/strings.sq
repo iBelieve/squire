@@ -1,0 +1,94 @@
+// Strings: each method says whether it counts UTF-8 bytes or characters.
+// Characters, building, searching, trimming, lines and parsing.
+let s = "héllo, wörld"
+print(s.byte_len(), s.char_len(), s.byte_at(1), s.char_at(1), s.char_at(2), s.byte_slice(0, 3), s.substring(0, 3))
+print(s.find("wö"), s.byte_find("wö"), s.find("x"), s.byte_find("x"), s.contains("llo"), s.char_at_byte(1), s.char_at_byte(3))
+var at = 0
+while at < s.byte_len() {
+    let c = s.char_at_byte(at)
+    print(at, c, c.len_utf8())
+    at += c.len_utf8()
+}
+print(s.starts_with("hé"), s.starts_with(""), s.ends_with("rld"), s.ends_with("x"), "ab".ends_with("abc"), s.byte_find_from("o", 5), s.holds_at_byte(1, "é"))
+print("[" + "  a b \n".trim() + "]", "[" + " x ".trim_start() + "]", "[" + " x ".trim_end() + "]", "[" + " \t\r\n".trim() + "]")
+print("a\r\nb\n\nc\n".lines(), "".lines(), "x".lines(), "\n".lines(), "a\r".lines())
+print("a-b-c".replace("-", "--"), "aaa".replace("aa", "b"), "héllo".replace("é", "e"), "x".replace("y", "z"))
+print("42".parse_int(), "-9223372036854775808".parse_int(), "9223372036854775807".parse_int(), "+7".parse_int(), "007".parse_int())
+print("9223372036854775808".parse_int(), "-9223372036854775809".parse_int(), "".parse_int(), "-".parse_int(), " 1".parse_int(), "12a".parse_int(), "1_000".parse_int())
+let b = StrBuilder()
+for i in 0..5 {
+    b.push(str(i))
+}
+b.push_char('é')
+b.push("")
+print(b.to_str(), b.byte_len(), StrBuilder().to_str())
+let word = StrBuilder()
+for c in "Hello, World 42" {
+    if c.is_ascii_alphabetic() {
+        word.push_char(c.to_ascii_lowercase())
+    } else if c.is_ascii_digit() {
+        word.push_char('#')
+    }
+}
+print(word.to_str())
+print('a'.is_ascii(), 'é'.is_ascii(), 'f'.is_ascii_hexdigit(), 'g'.is_ascii_hexdigit(), 'Q'.is_ascii_uppercase(), 'q'.is_ascii_lowercase())
+print('7'.is_ascii_alphanumeric(), '_'.is_ascii_alphanumeric(), ' '.is_ascii_whitespace(), 'x'.is_ascii_whitespace(), 'é'.to_ascii_uppercase(), 'A'.to_ascii_lowercase())
+print('a'.len_utf8(), 'é'.len_utf8(), '€'.len_utf8(), '𝄞'.len_utf8())
+print(u8('7').is_ascii_digit(), u8('z').is_ascii_alphabetic(), u8('_').is_ascii_alphanumeric(), u8('\t').is_ascii_whitespace())
+// A tiny lexer: numbers and words, a byte at a time.
+fn tokens(src: Str) -> List<Str> {
+    let out = []
+    var i = 0
+    while i < src.byte_len() {
+        let start = i
+        if src.byte_at(i).is_ascii_digit() {
+            while i < src.byte_len() && src.byte_at(i).is_ascii_digit() {
+                i += 1
+            }
+        } else if src.byte_at(i).is_ascii_alphabetic() {
+            while i < src.byte_len() && src.byte_at(i).is_ascii_alphanumeric() {
+                i += 1
+            }
+        } else {
+            let c = src.char_at_byte(i)
+            i += c.len_utf8()
+            if c.is_ascii_whitespace() {
+                continue
+            }
+        }
+        out.push(src.byte_slice(start, i))
+    }
+    out
+}
+print(tokens("let x1 = 42 + y → z"))
+---
+print("héllo".byte_slice(0, 2))
+---
+print("héllo".byte_slice(2, 9))
+---
+print("héllo".substring(2, 9))
+---
+print("héllo".substring(-1, 2))
+---
+print("héllo".char_at_byte(2))
+---
+print("héllo".char_at(5))
+---
+print("abc".char_at_byte(3))
+---
+print("abc".byte_at(3))
+---
+print("abc".byte_at(-1))
+---
+print("abc".replace("", "x"))
+---
+print(char(-1))
+---
+print(char(0x110000))
+---
+print(char(u64(18446744073709551615)))
+---
+print(u8('€'))
+---
+let b = bytes(1048575)
+b.push_str("ab")
