@@ -3044,9 +3044,22 @@ fn a_list_cannot_change_while_a_loop_walks_it() {
         eval(&["{ var xs = [1, 2]; for x in xs { xs[0] = x } }"]),
         ["type error: xs cannot change inside a loop that walks it"]
     );
+    // Giving the variable a new list leaves the one walked alone.
     assert_eq!(
-        eval(&["{ var xs = [1, 2]; for x in xs { xs = [] } }"]),
-        ["type error: xs cannot change inside a loop that walks it"]
+        eval(&["{ var xs = [1, 2]; for x in xs { xs = [x] }; print(xs) }"]),
+        ["[2]"]
+    );
+    // Nor is another variable of the same name the list walked, or a
+    // closure that changes it later.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { var xs = [x]; xs.push(0); print(xs) } }"]),
+        ["[1, 0]", "[2, 0]"]
+    );
+    assert_eq!(
+        eval(&[
+            "{ var xs = [1, 2]; var fs: List<fn() -> Nil> = []; for x in xs { fs.push(fn() { xs.push(x) }) }; for f in fs { f() }; print(xs) }"
+        ]),
+        ["[1, 2, 1, 2]"]
     );
     assert_eq!(
         eval(&[
@@ -3054,6 +3067,15 @@ fn a_list_cannot_change_while_a_loop_walks_it() {
             "{ let b = Bag { items: [1] }; for x in b.items { b.items.push(x) } }"
         ]),
         ["type error: b.items cannot change inside a loop that walks it"]
+    );
+    // A resource holding the list walked is lent as usual.
+    assert_eq!(
+        eval(&[
+            "resource Conn { var log: List<Str> }",
+            "fn Conn.write(self, s: Str) { print(s) }",
+            "{ let c = Conn { log: [\"a\", \"b\"] }; for line in c.log { c.write(line) } }"
+        ]),
+        ["a", "b"]
     );
     // Other lists can.
     assert_eq!(

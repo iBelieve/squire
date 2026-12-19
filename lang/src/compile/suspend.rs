@@ -514,8 +514,7 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::I32Const(REWINDING));
             g.emit(I::I32Eq);
             g.open(I::If(BlockType::Empty));
-            g.emit(I::I32Const(0));
-            g.emit(I::GlobalSet(rt::global::mode));
+            g.emit(I::Call(rt::func::resumed));
             failed(g, parent);
             g.emit(I::LocalGet(parent));
             g.emit(I::StructGet {

@@ -106,10 +106,11 @@ pub fn inline_int(f: &mut FnGen, op: BinOp, known: Option<i64>) -> bool {
     };
     match (op, known) {
         (BinOp::Add | BinOp::Sub, _) => {
+            // Both operands are on the stack already.
             let (a, b, out) = (
-                f.local(ValType::I64),
-                f.local(ValType::I64),
-                f.local(ValType::I64),
+                f.scratch(ValType::I64, 0),
+                f.scratch(ValType::I64, 1),
+                f.scratch(ValType::I64, 2),
             );
             f.emit(I::LocalSet(b));
             f.emit(I::LocalTee(a));
@@ -139,7 +140,7 @@ pub fn inline_int(f: &mut FnGen, op: BinOp, known: Option<i64>) -> bool {
             } else {
                 (i64::MAX / k, i64::MIN / k)
             };
-            let a = f.local(ValType::I64);
+            let a = f.scratch(ValType::I64, 0);
             f.emit(I::Drop);
             f.emit(I::LocalTee(a));
             f.emit(I::I64Const(lo));

@@ -1209,6 +1209,10 @@
   (global $tail (mut (ref null $task)) (ref.null $task))
   ;; Which part of `main` runs (see `Compiler::main`).
   (global $main_part (mut i32) (i32.const 0))
+  ;; 1 while a task that will never run again (`dead`) rewinds: the place
+  ;; it suspended in fails instead of going on, so what the task's code
+  ;; does as a failure passes ends (as a loop's walk of a list).
+  (global $cancel (mut i32) (i32.const 0))
 
   (func $task_new (param $parent (ref null $task)) (param $index i32) (param $f anyref) (param $run funcref)
     (result (ref $task))
@@ -1274,9 +1278,15 @@
   ;; first (it always suspends: in `at_once`, the next function starts).
   (func $yield_now
     (if (i32.eq (global.get $mode) (i32.const 2))
-      (then (global.set $mode (i32.const 0)) (return)))
+      (then (call $resumed) (return)))
     (call $enqueue (global.get $current))
     (global.set $mode (i32.const 1)))
+
+  ;; The place a task suspended in sees it resume (mode 2): it goes on
+  ;; running, unless the task is being cancelled.
+  (func $resumed
+    (global.set $mode (i32.const 0))
+    (if (global.get $cancel) (then (throw $fail (ref.null $bytes)))))
 
   ;; Whether a task failed that `t` runs for: then `t` never runs again.
   (func $dead (param $t (ref null $task)) (result i32)
@@ -1327,7 +1337,22 @@
         (local.set $t (call $dequeue))
         (if (ref.is_null (local.get $t))
           (then (throw $fail (array.new_data $bytes $d_waiting (i32.const 0) (i32.const 49)))))
-        (br_if $find (call $dead (local.get $t))))
+        (if (call $dead (local.get $t))
+          (then
+            ;; It ends here: it rewinds and fails where it suspended.
+            (call $switch_to (local.get $t))
+            (global.set $mode (i32.const 2))
+            (global.set $cancel (i32.const 1))
+            (block $ended
+              (block $cancelled (result (ref null $bytes))
+                (try_table (catch $fail $cancelled)
+                  (call_ref $task_fn (local.get $t)
+                    (ref.cast (ref $task_fn) (struct.get $task $run (local.get $t)))))
+                (br $ended))
+              (drop))
+            (global.set $cancel (i32.const 0))
+            (global.set $mode (i32.const 0))
+            (br $find))))
       (call $switch_to (local.get $t))
       (global.set $mode (i32.const 2))
       (if (ref.eq (local.get $t) (local.get $program))

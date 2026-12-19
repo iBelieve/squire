@@ -46,6 +46,15 @@ pub(super) enum Binding {
 /// (wasmparser's limit, which Wasmtime uses).
 const MAX_LOCALS: usize = 50_000;
 
+/// A list a loop walks: its local and struct type, and the local that is
+/// 1 until the walk ends.
+#[derive(Clone, Copy)]
+struct Walk {
+    l: u32,
+    list: u32,
+    on: u32,
+}
+
 pub struct FnGen {
     /// What each type parameter stands for in this copy of the function.
     subst: Rc<[Ty]>,
@@ -69,9 +78,11 @@ pub struct FnGen {
     /// is dropped the last first, as the interpreter's `drop_all`.
     frames: Vec<Vec<(u32, Ty)>>,
     /// The lists loops are walking, innermost last: the frame of each
-    /// loop, and the list's local and struct type. Leaving the frame ends
-    /// the walk, so the list can change again.
-    walking: Vec<(usize, u32, u32)>,
+    /// loop, and the list's [`Walk`]. Leaving the frame ends the walk, so
+    /// the list can change again.
+    walking: Vec<(usize, Walk)>,
+    /// Locals short code sequences share, by type (see [`Self::scratch`]).
+    scratch: Vec<(ValType, Vec<u32>)>,
     /// Locals lent a resource (parameters not marked `own`, and what a
     /// match that only looks binds): never moved or dropped here.
     lent: std::collections::HashSet<u32>,
@@ -107,6 +118,7 @@ impl FnGen {
             loops: Vec::new(),
             frames: Vec::new(),
             walking: Vec::new(),
+            scratch: Vec::new(),
             lent: Default::default(),
             lending: false,
             unpacking: false,
@@ -162,6 +174,25 @@ impl FnGen {
     pub(super) fn local(&mut self, val: ValType) -> u32 {
         self.locals.push(val);
         self.params + self.locals.len() as u32 - 1
+    }
+
+    /// The `n`th scratch local of type `val`: shared by every short
+    /// sequence that sets and reads it with no other code (nor another
+    /// sequence) in between, so a long function needs a few, not one per
+    /// `+` (which a function that can suspend saves at each pause).
+    pub(super) fn scratch(&mut self, val: ValType, n: usize) -> u32 {
+        let at = match self.scratch.iter().position(|(ty, _)| *ty == val) {
+            Some(at) => at,
+            None => {
+                self.scratch.push((val, Vec::new()));
+                self.scratch.len() - 1
+            }
+        };
+        while self.scratch[at].1.len() <= n {
+            let l = self.local(val);
+            self.scratch[at].1.push(l);
+        }
+        self.scratch[at].1[n]
     }
 
     /// Open a block, loop or if: its label.
@@ -690,13 +721,25 @@ impl FnGen {
     fn close_frame(&mut self, c: &mut Compiler) -> Gen {
         let owned = self.frames.pop().expect("a frame");
         let at = self.frames.len();
-        while let Some(&(frame, l, list)) = self.walking.last()
+        while let Some(&(frame, walk)) = self.walking.last()
             && frame == at
         {
             self.walking.pop();
-            self.walk(l, list, -1);
+            self.end_walk(walk);
         }
         self.drop_all(c, &owned, true)
+    }
+
+    /// End `walk`, if it has not ended yet: code leaving the loop ends it,
+    /// and so does a failure passing through it (which may come after,
+    /// as what leaving drops fails).
+    fn end_walk(&mut self, walk: Walk) {
+        self.emit(I::LocalGet(walk.on));
+        self.open(I::If(BlockType::Empty));
+        self.walk(walk.l, walk.list, -1);
+        self.emit(I::I32Const(0));
+        self.emit(I::LocalSet(walk.on));
+        self.close();
     }
 
     /// Add `by` to the count of loops walking the list in local `l`, of
@@ -731,15 +774,15 @@ impl FnGen {
         let frames: Vec<(usize, Vec<(u32, Ty)>)> =
             self.frames.iter().cloned().enumerate().skip(from).rev().collect();
         for (at, owned) in frames {
-            let walked: Vec<(u32, u32)> = self
+            let walked: Vec<Walk> = self
                 .walking
                 .iter()
                 .rev()
-                .filter(|(frame, ..)| *frame == at)
-                .map(|&(_, l, list)| (l, list))
+                .filter(|(frame, _)| *frame == at)
+                .map(|&(_, walk)| walk)
                 .collect();
-            for (l, list) in walked {
-                self.walk(l, list, -1);
+            for walk in walked {
+                self.end_walk(walk);
             }
             self.drop_all(c, &owned, true)?;
         }
@@ -1394,7 +1437,8 @@ impl FnGen {
                         };
                         let Ty::List(item) = &ty else { unreachable!() };
                         let item = c.val(item);
-                        let (l, i) = (self.local(reference(list)), self.local(ValType::I64));
+                        // Base and index are on the stack already.
+                        let (l, i) = (self.scratch(reference(list), 0), self.scratch(ValType::I64, 0));
                         self.emit(I::LocalSet(i));
                         self.emit(I::LocalSet(l));
                         self.emit(I::LocalGet(i));
@@ -2198,7 +2242,10 @@ impl FnGen {
                 f.emit(I::LocalSet(a));
                 if !fresh {
                     f.walk(l, list, 1);
-                    walked = Some((l, list));
+                    let on = f.local(ValType::I32);
+                    f.emit(I::I32Const(1));
+                    f.emit(I::LocalSet(on));
+                    walked = Some(Walk { l, list, on });
                 }
                 items = Some((a, array));
             }
@@ -2206,9 +2253,22 @@ impl FnGen {
         })?;
         self.frames
             .push(temp.map(|l| (l, ty.clone())).into_iter().collect());
-        if let Some((l, list)) = walked {
-            self.walking.push((self.frames.len() - 1, l, list));
-        }
+        // A failure passing through the loop ends its walk too (the
+        // export or task it ends may not end the program).
+        let caught = walked.map(|walk| {
+            self.walking.push((self.frames.len() - 1, walk));
+            let ok = self.open(I::Block(BlockType::Empty));
+            self.open(I::Block(BlockType::Result(reference(rt::ty::bytes))));
+            self.open(I::TryTable(
+                BlockType::Empty,
+                vec![wasm_encoder::Catch::One {
+                    tag: rt::tag::fail,
+                    label: 0,
+                }]
+                .into(),
+            ));
+            (walk, ok)
+        });
         let done = self.open(I::Block(BlockType::Empty));
         let top = self.open(I::Loop(BlockType::Empty));
         self.scopes.push(Vec::new());
@@ -2249,6 +2309,17 @@ impl FnGen {
         self.br(top);
         self.close();
         self.close();
+        if let Some((walk, ok)) = caught {
+            self.close();
+            self.br(ok);
+            self.close();
+            let message = self.local(reference(rt::ty::bytes));
+            self.emit(I::LocalSet(message));
+            self.end_walk(walk);
+            self.emit(I::LocalGet(message));
+            self.emit(I::Call(rt::func::fail));
+            self.close();
+        }
         self.close_frame(c)?;
         self.emit(I::I32Const(0));
         Ok(())

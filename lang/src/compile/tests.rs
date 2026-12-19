@@ -1576,6 +1576,34 @@ fn an_async_export_runs_its_tasks_to_the_end() {
 }
 
 #[test]
+fn many_sums_share_their_locals() {
+    // Each `+`, `-` and `xs[i]` needs locals: shared, they add a few to
+    // the one each assignment keeps (a function that can suspend saves
+    // them all at each pause).
+    let adds: String = (0..200).map(|_| "    a = a + xs[1] - 1\n").collect();
+    let source = format!(
+        "fn big(xs: List<Int>) -> Int {{\n    var a = 0\n    await yield_now()\n{adds}    a\n}}\nprint(await big([0, 2]))\n"
+    );
+    let wasm = super::module(&source).expect("it compiles");
+    let most = wasmparser::Parser::new(0)
+        .parse_all(&wasm)
+        .filter_map(|payload| match payload.unwrap() {
+            wasmparser::Payload::CodeSectionEntry(body) => Some(
+                body.get_locals_reader()
+                    .unwrap()
+                    .into_iter()
+                    .map(|l| l.unwrap().0)
+                    .sum::<u32>(),
+            ),
+            _ => None,
+        })
+        .max()
+        .unwrap();
+    assert!(most < 300, "a function keeps {most} locals");
+    assert_eq!(compiled(&source), interpret(&source));
+}
+
+#[test]
 fn a_function_that_suspends_saves_at_most_so_many_locals() {
     let lets: String = (0..10_001).map(|i| format!("    let a{i} = {i}\n")).collect();
     let source = format!("fn big() -> Int {{\n    await yield_now()\n{lets}    a0\n}}\nprint(await big())\n");
