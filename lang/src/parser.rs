@@ -13,7 +13,7 @@
 //!          | "enum" NAME "{" {NAME ["(" type ")"] ","} "}"
 //!          | "trait" NAME "{" {method [block] ","} "}"
 //!          | "impl" [tparams] NAME "for" TYPE ["<" NAME {"," NAME} ">"] "{" {method block ","} "}"
-//!          | "return" [expr] | "break" | "continue"
+//!          | "return" [expr] | "yield" expr | "break" | "continue"
 //!          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 //! expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
 //! cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range]
@@ -246,6 +246,10 @@ impl Parser<'_> {
                 } else {
                     Ok(StmtKind::Return(Some(self.expr()?)))
                 }
+            }
+            Tok::Yield => {
+                self.next();
+                Ok(StmtKind::Yield(self.expr()?))
             }
             Tok::Break => {
                 self.next();
@@ -1012,7 +1016,7 @@ impl Parser<'_> {
                         },
                     );
                 }
-                return Ok(Expr::For(name, Box::new(iter), body));
+                return Ok(Expr::For(name, Box::new(iter), Rc::new(body)));
             }
             _ => return Err(self.unexpected("an expression")),
         };
