@@ -130,7 +130,7 @@ print("counted to {next()}")
 // arguments they are used with: find both copies of twice.
 
 fn twice<T>(x: T, f: fn(T) -> T) -> T {
-    f(f(x))
+    await f(f(x))
 }
 
 fn first_or<T>(xs: List<T>, default: T) -> T {
