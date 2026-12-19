@@ -3030,6 +3030,75 @@ fn tuples_holding_resources_are_moved() {
 }
 
 #[test]
+fn a_list_cannot_change_while_a_loop_walks_it() {
+    // What the loop's own code does to the list is a type error.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.push(x) } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.pop() } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs[0] = x } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    // Giving the variable a new list leaves the one walked alone.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs = [x] }; print(xs) }"]),
+        ["[2]"]
+    );
+    // Nor is another variable of the same name the list walked, or a
+    // closure that changes it later.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { var xs = [x]; xs.push(0); print(xs) } }"]),
+        ["[1, 0]", "[2, 0]"]
+    );
+    assert_eq!(
+        eval(&[
+            "{ var xs = [1, 2]; var fs: List<fn() -> Nil> = []; for x in xs { fs.push(fn() { xs.push(x) }) }; for f in fs { f() }; print(xs) }"
+        ]),
+        ["[1, 2, 1, 2]"]
+    );
+    assert_eq!(
+        eval(&[
+            "class Bag { var items: List<Int> }",
+            "{ let b = Bag { items: [1] }; for x in b.items { b.items.push(x) } }"
+        ]),
+        ["type error: b.items cannot change inside a loop that walks it"]
+    );
+    // A resource holding the list walked is lent as usual.
+    assert_eq!(
+        eval(&[
+            "resource Conn { var log: List<Str> }",
+            "fn Conn.write(self, s: Str) { print(s) }",
+            "{ let c = Conn { log: [\"a\", \"b\"] }; for line in c.log { c.write(line) } }"
+        ]),
+        ["a", "b"]
+    );
+    // Other lists can.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; var ys = []; for x in xs { ys.push(x) }; print(ys) }"]),
+        ["[1, 2]"]
+    );
+    // What other names for it do fails as it runs, and once the loop has
+    // ended (even by failing), the list can change again.
+    let inputs = [
+        "var xs = [1, 2]",
+        "var alias = xs",
+        "for x in xs { alias.push(x) }",
+        "alias.push(3)",
+        "print(xs)",
+    ];
+    assert_eq!(
+        eval(&inputs[..3]),
+        ["error: push: the list cannot change while a loop walks it"]
+    );
+    assert_eq!(eval(&inputs), ["[1, 2, 3]"]);
+}
+
+#[test]
 fn what_a_function_passes_on_or_gives_back_keeps_its_effect() {
     let need = |f: &str| {
         format!(

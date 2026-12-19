@@ -99,6 +99,23 @@ pub fn list_get(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
+/// Fail (as `fail_walked(what)`) if a loop is walking the list in local
+/// `at`, of struct type `list`: it cannot change until the loop ends.
+pub fn changeable(f: &mut FnGen, list: u32, at: u32, what: i32) {
+    f.emit(I::LocalGet(at));
+    f.emit(I::StructGet {
+        struct_type_index: list,
+        field_index: WALKERS,
+    });
+    f.open(I::If(BlockType::Empty));
+    f.emit(I::I32Const(what));
+    f.emit(I::Call(rt::func::fail_walked));
+    f.close();
+}
+
+/// A list's field counting the loops walking it.
+pub const WALKERS: u32 = 2;
+
 /// `xs[i] = x`.
 pub fn list_set(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
@@ -127,6 +144,7 @@ pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
     helper(c, "push", ty, vec![reference(list), item], None, |_, f| {
         let n = f.local(ValType::I32);
         let grown = f.local(reference(array));
+        changeable(f, list, 0, 0);
         len(f, list, 0);
         f.emit(I::LocalTee(n));
         f.emit(I::I32Const(MAX_LEN));
@@ -185,6 +203,7 @@ pub fn list_pop(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
     helper(c, "pop", ty, vec![reference(list)], Some(item), |_, f| {
         let n = f.local(ValType::I32);
+        changeable(f, list, 0, 1);
         len(f, list, 0);
         f.emit(I::I32Eqz);
         f.open(I::If(BlockType::Empty));
@@ -251,6 +270,7 @@ pub fn list_concat(c: &mut Compiler, ty: &Ty) -> u32 {
             });
             f.emit(I::LocalGet(total));
             f.emit(I::LocalGet(out));
+            f.emit(I::I32Const(0));
             f.emit(I::StructNew(list));
             Ok(())
         },
@@ -308,6 +328,7 @@ pub fn list_slice(c: &mut Compiler, ty: &Ty) -> u32 {
             });
             f.emit(I::LocalGet(n));
             f.emit(I::LocalGet(out));
+            f.emit(I::I32Const(0));
             f.emit(I::StructNew(list));
             Ok(())
         },

@@ -473,6 +473,8 @@ fn at_once_in_turn(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.close();
             g.emit(I::LocalGet(n));
             g.emit(I::LocalGet(results));
+            // No loop is walking it yet.
+            g.emit(I::I32Const(0));
             g.emit(I::StructNew(p.out.0));
             Ok(())
         },
@@ -512,8 +514,7 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::I32Const(REWINDING));
             g.emit(I::I32Eq);
             g.open(I::If(BlockType::Empty));
-            g.emit(I::I32Const(0));
-            g.emit(I::GlobalSet(rt::global::mode));
+            g.emit(I::Call(rt::func::resumed));
             failed(g, parent);
             g.emit(I::LocalGet(parent));
             g.emit(I::StructGet {
@@ -524,6 +525,8 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::LocalTee(results));
             g.emit(I::ArrayLen);
             g.emit(I::LocalGet(results));
+            // No loop is walking it yet.
+            g.emit(I::I32Const(0));
             g.emit(I::StructNew(p.out.0));
             g.emit(I::Return);
             g.close();
@@ -630,6 +633,8 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.close();
             g.emit(I::LocalGet(n));
             g.emit(I::LocalGet(results));
+            // No loop is walking it yet.
+            g.emit(I::I32Const(0));
             g.emit(I::StructNew(p.out.0));
             Ok(())
         },

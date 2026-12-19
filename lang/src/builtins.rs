@@ -297,6 +297,7 @@ pub const BUILTINS: &[Builtin] = &[
             let Value::List(items) = &args[0] else {
                 return Err("bad argument".into());
             };
+            items.changeable()?;
             let mut items = items.borrow_mut();
             Interp::check_len(items.len() + 1)?;
             items.push(item);
@@ -344,7 +345,10 @@ pub const BUILTINS: &[Builtin] = &[
             Ok(item)
         },
         run: |_, args| match &args[0] {
-            Value::List(items) => items.borrow_mut().pop().ok_or_else(|| "the list is empty".into()),
+            Value::List(items) => {
+                items.changeable()?;
+                items.borrow_mut().pop().ok_or_else(|| "the list is empty".into())
+            }
             Value::Bytes(bytes) => match bytes.borrow_mut().pop() {
                 Some(byte) => Ok(Value::of_bits(Width::U8, byte.into())),
                 None => Err("the Bytes are empty".into()),

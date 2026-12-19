@@ -819,7 +819,13 @@ impl<'a> Compiler<'a> {
                         list,
                         sub(
                             CompositeInnerType::Struct(StructType {
-                                fields: vec![field(ValType::I32, true), field(reference(array), true)].into(),
+                                fields: vec![
+                                    field(ValType::I32, true),
+                                    field(reference(array), true),
+                                    // How many loops are walking it.
+                                    field(ValType::I32, true),
+                                ]
+                                .into(),
                             }),
                             true,
                             None,
