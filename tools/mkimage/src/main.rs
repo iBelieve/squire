@@ -301,7 +301,7 @@ fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)]) -> Result<()> {
 /// changed (tools/qemu-test.sh writes a new network test graph every run)
 /// is packed again without compiling again. The compiler's are
 /// `compiler-aarch64.cwasm` and `compiler-pulley.cwasm`; a component's is
-/// under `precompiled/`, named after its path in the image.
+/// under `precompiled/`, named after its path in the image ([`cache_name`]).
 fn precompile_all(
     compiler: &Path,
     components: &[(&str, &[u8])],
@@ -350,9 +350,7 @@ fn precompile_all(
             what: format!("{path} for {}", squire_engine::DEVICE_TARGET),
             config: device()?,
             source_hash: sha256_hex(&component),
-            cached: cache_dir
-                .join("precompiled")
-                .join(format!("{}.cwasm", path.replace('/', "-"))),
+            cached: cache_dir.join("precompiled").join(cache_name(path)),
             component: Box::new(move || Ok(component)),
         });
     }
@@ -433,6 +431,14 @@ impl Precompile<'_> {
         fs::rename(&tmp, &key_path)?;
         Ok((path, cwasm))
     }
+}
+
+/// The name of the file that keeps the code of the component at `path` in
+/// the image between builds: `path` with `%` and `/` escaped as `%25` and
+/// `%2F` (one-to-one, so two components never share a file), and
+/// `.cwasm`.
+fn cache_name(path: &str) -> String {
+    format!("{}.cwasm", path.replace('%', "%25").replace('/', "%2F"))
 }
 
 /// SHA-256 of `data`, in hex.
@@ -687,6 +693,14 @@ mod tests {
         let manifest = include_str!("../../../Cargo.toml");
         let pinned = format!("wasmtime = {{ version = \"={}\"", squire_engine::WASMTIME_VERSION);
         assert!(manifest.contains(&pinned), "Cargo.toml does not pin {pinned}");
+    }
+
+    #[test]
+    fn components_never_share_a_cache_file() {
+        use super::cache_name;
+        assert_eq!(cache_name("system/init.wasm"), "system%2Finit.wasm.cwasm");
+        assert_ne!(cache_name("system/init.wasm"), cache_name("system-init.wasm"));
+        assert_ne!(cache_name("a%2Fb"), cache_name("a/b"));
     }
 
     #[test]
