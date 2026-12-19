@@ -2,6 +2,12 @@
 """Drive QEMU through its QMP socket, for tools/qemu-test.sh's graphics test.
 
     tools/qmp.py SOCKET key QCODE              press and release a key
+    tools/qmp.py SOCKET type TEXT              press and release the keys of
+                                               TEXT: lower-case letters,
+                                               digits and spaces
+    tools/qmp.py SOCKET click X Y              move the tablet to (X, Y), then
+                                               press and release the left
+                                               button
     tools/qmp.py SOCKET drag X0 Y0 X1 Y1       move the tablet to (X0, Y0),
                                                press the left button, move to
                                                (X1, Y1), release
@@ -11,10 +17,17 @@
                                                DEVICE) as a PPM
     tools/qmp.py pixel FILE X Y                print the colour at (X, Y) of a
                                                PPM, as rrggbb
+    tools/qmp.py dark FILE X Y W H             print how many pixels of the
+                                               W by H rectangle at (X, Y) of a
+                                               PPM are dark (text, say)
 
-Positions are fractions of the screen, 0 to 1: QEMU's tablet scales them
-to its own range, 0 to 32767, which the guest scales to the screen.
+Positions are in pixels of a 1280x800 screen (QEMU's GPU's size), or of
+the size in SQUIRE_SCREEN (WIDTHxHEIGHT). QEMU's tablet has its own range,
+0 to 32767, which the guest scales to the screen: value * (size - 1) /
+32767, rounded down.
 """
+
+import os
 
 import json
 import socket
@@ -53,11 +66,18 @@ class Qmp:
         time.sleep(0.2)
 
 
+SCREEN = tuple(int(n) for n in os.environ.get("SQUIRE_SCREEN", "1280x800").split("x"))
+
+
+def scale(pixel, size):
+    """The smallest tablet value the guest scales to `pixel`."""
+    return max(0, min(32767, -(-int(pixel) * 32767 // (size - 1))))
+
+
 def abs_move(x, y):
-    scale = lambda f: max(0, min(32767, round(float(f) * 32767)))
     return [
-        {"type": "abs", "data": {"axis": "x", "value": scale(x)}},
-        {"type": "abs", "data": {"axis": "y", "value": scale(y)}},
+        {"type": "abs", "data": {"axis": "x", "value": scale(x, SCREEN[0])}},
+        {"type": "abs", "data": {"axis": "y", "value": scale(y, SCREEN[1])}},
     ]
 
 
@@ -69,7 +89,8 @@ def key(qcode, down):
     return {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": qcode}}}
 
 
-def pixel(path, x, y):
+def read_ppm(path):
+    """A PPM's width, height and pixels, 3 bytes each."""
     with open(path, "rb") as f:
         data = f.read()
     # P6, then width, height and the largest value, then the bytes.
@@ -88,17 +109,35 @@ def pixel(path, x, y):
         at = end
     if fields[0] != b"P6" or fields[3] != b"255":
         raise SystemExit(f"{path} is not an 8-bit PPM")
-    width, height = int(fields[1]), int(fields[2])
-    pixels = data[at + 1 :]
-    px = min(width - 1, int(float(x) * width))
-    py = min(height - 1, int(float(y) * height))
+    return int(fields[1]), int(fields[2]), data[at + 1 :]
+
+
+def pixel(path, x, y):
+    width, height, pixels = read_ppm(path)
+    px, py = int(x), int(y)
+    if not (0 <= px < width and 0 <= py < height):
+        raise SystemExit(f"({px}, {py}) is not on the {width}x{height} screen")
     start = 3 * (py * width + px)
     return pixels[start : start + 3].hex()
+
+
+def dark(path, x, y, w, h):
+    width, height, pixels = read_ppm(path)
+    count = 0
+    for py in range(int(y), min(height, int(y) + int(h))):
+        for px in range(int(x), min(width, int(x) + int(w))):
+            start = 3 * (py * width + px)
+            if max(pixels[start : start + 3]) < 0x80:
+                count += 1
+    return count
 
 
 def main(args):
     if len(args) == 4 and args[0] == "pixel":
         print(pixel(*args[1:]))
+        return
+    if len(args) == 6 and args[0] == "dark":
+        print(dark(*args[1:]))
         return
     if len(args) < 2:
         raise SystemExit(__doc__)
@@ -107,6 +146,15 @@ def main(args):
     if command == "key" and len(rest) == 1:
         qmp.events(key(rest[0], True))
         qmp.events(key(rest[0], False))
+    elif command == "type" and len(rest) == 1:
+        for c in rest[0]:
+            qcode = "spc" if c == " " else c
+            qmp.events(key(qcode, True))
+            qmp.events(key(qcode, False))
+    elif command == "click" and len(rest) == 2:
+        qmp.events(*abs_move(*rest))
+        qmp.events(button(True))
+        qmp.events(button(False))
     elif command == "drag" and len(rest) == 4:
         x0, y0, x1, y1 = rest
         qmp.events(*abs_move(x0, y0))

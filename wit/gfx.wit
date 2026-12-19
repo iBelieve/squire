@@ -30,12 +30,3 @@ world gpu-driver {
   include squire:virtio/gpu-driver@0.1.0;
   export display;
 }
-
-/// A program that draws on a screen and reads a keyboard and a pointer: a
-/// console app with those links too.
-world graphical-app {
-  include squire:console/app@0.1.0;
-  import display;
-  import squire:input/keyboard@0.1.0;
-  import squire:input/pointer@0.1.0;
-}

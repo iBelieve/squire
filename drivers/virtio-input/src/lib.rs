@@ -28,9 +28,12 @@ use std::cell::RefCell;
 const INPUT: u32 = 18;
 
 /// How many events the device can have waiting for the driver: buffers
-/// in the event queue. Each buffer takes a page of the driver's DMA
-/// budget.
-const EVENTS: u16 = 32;
+/// in the event queue, as many as QEMU's queue holds. A device with no
+/// buffers for a group of events drops the whole group, and the driver
+/// gives buffers back only when it is called, so the more there are, the
+/// longer its caller can be busy without losing keys. Each buffer takes a
+/// page of the driver's DMA budget.
+const EVENTS: u16 = 64;
 
 /// An event's size: type (16 bits), code (16) and value (32).
 const EVENT: u32 = 8;

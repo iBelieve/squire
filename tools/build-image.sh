@@ -44,7 +44,9 @@ components=(
     virtio-net=drivers/virtio-net.wasm
     virtio-gpu=drivers/virtio-gpu.wasm
     virtio-input=drivers/virtio-input.wasm
+    compositor=system/compositor.wasm
     sketch=apps/sketch.wasm
+    counter=apps/counter.wasm
     netstack=services/netstack.wasm
     egress=services/egress.wasm
     fetch=apps/fetch.wasm
@@ -56,7 +58,7 @@ components=(
 )
 
 # The components precompiled on the host, by their path in the image:
-# init and everything system/boot.graph starts (sketch too), so that
+# init and everything system/boot.graph starts (its apps too), so that
 # booting compiles nothing on the device. Other apps and everything else
 # the device compiles, and keeps on disk for the next boot. Native code
 # takes room: these come to about 13 MiB of the image.
@@ -73,7 +75,9 @@ precompiled=(
     system/shell.wasm
     drivers/virtio-gpu.wasm
     drivers/virtio-input.wasm
+    system/compositor.wasm
     apps/sketch.wasm
+    apps/counter.wasm
 )
 
 # What a fresh disk holds: crate (or file in the repository) and place.

@@ -56,10 +56,13 @@
 # The kernel powers off by itself after that (`test-exit-after`), and on
 # panic.
 #
-# Meanwhile sketch draws on the test's GPU: the test presses 2 and drags
-# QEMU's tablet across the screen, over QMP (tools/qmp.py), saves the
-# screen, and checks its pixels: a red line where the drag went, paper
-# elsewhere (the graphics milestone).
+# Meanwhile the compositor shows sketch's and counter's windows on the
+# test's GPU, and the test works them with QEMU's tablet and keyboard,
+# over QMP (tools/qmp.py): it clicks counter's button twice, tabs to its
+# text field and types a name, draws a black line on sketch's canvas,
+# clicks its Red button and draws a red line. Then it saves the screen and
+# checks its pixels: the lines, the paper, the title bars, the name in the
+# field (the graphics milestone).
 #
 # The machine has a disk too, a fresh copy of the one tools/build-image.sh
 # makes: the virtio-blk driver and the store start first in boot.graph,
@@ -377,18 +380,43 @@ typist() {
     touch "$typing/done"
 }
 
-# Draw in sketch through QEMU's tablet and keyboard, from its QMP socket:
-# key 2 picks red ink, and a drag draws a line a third of the way down the
-# screen. Then save the screen sketch draws on (the test's own GPU) next
-# to the log, for the checks after QEMU powers off. Writes $typing/painted
-# when it is through. Runs alongside the typist, which waits for it last.
+# Where the compositor put the content of the window titled $1, from its
+# log line: "X Y".
+content_corner() {
+    tr -d '\r' <"$log" |
+        sed -nE "s/^\[compositor\] opened \"$1\", its content at \(([0-9]+), ([0-9]+)\)\$/\1 \2/p" | head -n 1
+}
+
+# Work the windows through QEMU's tablet and keyboard, from its QMP
+# socket. A window's first node is at its content's corner, and the
+# second of sketch's (its buttons) is under its 480x320 canvas, 8 pixels
+# down. Then save the screen (the test's own GPU) next to the log, for
+# the checks after QEMU powers off. Writes $typing/painted when it is
+# through. Runs alongside the typist, which waits for it last.
 painter() {
     local qmp=(python3 "$root/tools/qmp.py" "$typing/qmp.sock")
-    wait_for_match "^\[sketch\] ready: [0-9]+x[0-9]+, with a tablet, 0 to 32767\$" || return 0
-    "${qmp[@]}" key 2 || return 0
+    wait_for_line "[sketch] ready: a 480x320 page" || return 0
+    wait_for_line "[counter] ready" || return 0
+    local sx sy cx cy
+    read -r sx sy <<<"$(content_corner Sketch)"
+    read -r cx cy <<<"$(content_corner Counter)"
+    # Counter: "Add one" twice, then Tab to the name field, and a name.
+    "${qmp[@]}" click $((cx + 10)) $((cy + 10)) || return 0
+    wait_for_line "[counter] clicked 1 times" || return 0
+    "${qmp[@]}" click $((cx + 10)) $((cy + 10)) || return 0
+    wait_for_line "[counter] clicked 2 times" || return 0
+    "${qmp[@]}" key tab || return 0
+    "${qmp[@]}" type squire || return 0
+    wait_for_line "[counter] hello, squire" || return 0
+    # Sketch: a black line, Red, a red line.
+    "${qmp[@]}" drag $((sx + 100)) $((sy + 100)) $((sx + 400)) $((sy + 100)) || return 0
+    wait_for_match "^\[sketch\] stroke of [0-9]+ points, to \(400, 100\)\$" || return 0
+    "${qmp[@]}" click $((sx + 80)) $((sy + 338)) || return 0
     wait_for_line "[sketch] ink red" || return 0
-    "${qmp[@]}" drag 0.2 0.3 0.8 0.3 || return 0
-    wait_for_match "^\[sketch\] stroke of [0-9]+ points, to \(1023, 239\)\$" || return 0
+    "${qmp[@]}" drag $((sx + 100)) $((sy + 200)) $((sx + 400)) $((sy + 200)) || return 0
+    wait_for_match "^\[sketch\] stroke of [0-9]+ points, to \(400, 200\)\$" || return 0
+    # The canvas is painted after the stroke's events are handled.
+    sleep 2
     "${qmp[@]}" screendump "$log.screen.ppm" test-gpu || return 0
     touch "$typing/painted"
 }
@@ -490,7 +518,7 @@ expected=(
     "heap: ok"
     "timer: 100 Hz"
     "wasm: loaded the compiler component"
-    "wasm: loaded 13 components precompiled in the boot image ("
+    "wasm: loaded 15 components precompiled in the boot image ("
     "wasm: init ("
     "wasm: starting init"
     "[init] following system/boot.graph"
@@ -514,15 +542,21 @@ expected=(
     "wasm: shell ("
     "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, compiler <- lang, clock <- kernel, files <- store, zones <- store, launcher <- kernel"
     "[init] spawned shell"
-    # Graphics: the GPU's and the input devices' drivers, and sketch.
+    # Graphics: the GPU's and the input devices' drivers, the compositor,
+    # and two apps with windows.
     "wasm: virtio-gpu ("
     "[init] started gpu (restarts if it traps): console <- kernel, device <- kernel virtio-gpu"
     "wasm: virtio-input ("
     "[init] started tablet (restarts if it traps): console <- kernel, device <- kernel virtio-input"
     "[init] started keyboard (restarts if it traps): console <- kernel, device <- kernel virtio-input-2"
+    "wasm: compositor ("
+    "[init] started compositor (restarts if it traps): console <- kernel, display <- gpu, keyboard <- keyboard, pointer <- tablet"
     "wasm: sketch ("
-    "[init] started sketch: console <- kernel, display <- gpu, keyboard <- keyboard, pointer <- tablet"
+    "[init] started sketch: console <- kernel, windows <- compositor"
     "[init] spawned sketch"
+    "wasm: counter ("
+    "[init] started counter: console <- kernel, windows <- compositor"
+    "[init] spawned counter"
     "[init] following system/demos.graph"
     "wasm: compiled hello ("
     "[init] started hello: console <- kernel"
@@ -656,7 +690,7 @@ expected=(
     "[divide] trapping with a division by zero"
     "wasm: divide trapped: wasm trap: integer divide by zero"
     "wasm: init failed: 14 steps failed"
-    "wasm: compiled 10 components, found 1 in the compile cache, 0 on disk and 13 precompiled in the boot image"
+    "wasm: compiled 10 components, found 1 in the compile cache, 0 on disk and 15 precompiled in the boot image"
     # help
     "commands:"
     "  echo TEXT         print TEXT"
@@ -728,19 +762,29 @@ for pattern in "${expected[@]}"; do
 done
 
 serial=$(tr -d '\r' <"$log")
-# Graphics: the drivers started, and the screen QEMU saved shows sketch's
-# paper with the red line the tablet drew a third of the way down, and
-# paper below it.
+# Graphics: the drivers and the compositor started, and the screen QEMU
+# saved shows sketch's two lines on its paper, its window on top with the
+# keyboard (its title bar blue, counter's grey), the desktop around them,
+# and the name typed into counter's field (dark pixels where it is).
 for ready in "[gpu] virtio-gpu driver ready: 1280x800" "[tablet] virtio-input driver ready: QEMU Virtio Tablet" \
-    "[keyboard] virtio-input driver ready: QEMU Virtio Keyboard"; do
+    "[keyboard] virtio-input driver ready: QEMU Virtio Keyboard" "[compositor] showing windows on a 1280x800 screen"; do
     has_line "$ready" || fail "expected \"$ready\""
 done
 [[ -s "$log.screen.ppm" ]] || fail "QEMU did not save the screen"
-for check in "0.5 0.3 d03030 the red line" "0.25 0.3 d03030 the red line" "0.5 0.6 f5f0e6 paper" "0.1 0.1 f5f0e6 paper"; do
+read -r sx sy <<<"$(content_corner Sketch)"
+read -r cx cy <<<"$(content_corner Counter)"
+for check in "$((sx + 250)) $((sy + 100)) 202020 the_black_line" "$((sx + 250)) $((sy + 200)) d03030 the_red_line" \
+    "$((sx + 250)) $((sy + 150)) f5f0e6 paper" "$((sx + 250)) $((sy + 300)) f5f0e6 paper" \
+    "$((sx + 50)) $((sy - 27)) 3a5f8f sketch's_title_bar" "$((cx + 50)) $((cy - 27)) d6d3cc counter's_title_bar" \
+    "1275 795 2b3a4a the_desktop"; do
     read -r x y want what <<<"$check"
     got=$(python3 "$root/tools/qmp.py" pixel "$log.screen.ppm" "$x" "$y")
-    [[ "$got" == "$want" ]] || fail "expected $what (#$want) at ($x, $y) of the screen, got #$got"
+    [[ "$got" == "$want" ]] || fail "expected ${what//_/ } (#$want) at ($x, $y) of the screen, got #$got"
 done
+# Counter's field is its third node: under the buttons' row and a line of
+# text. "squire" in it takes more dark pixels than the caret alone.
+dark=$(python3 "$root/tools/qmp.py" dark "$log.screen.ppm" $((cx + 4)) $((cy + 70)) 200 22)
+((dark > 60)) || fail "expected the name in counter's text field, found $dark dark pixels there"
 # Every call was timed over both kinds of link.
 for app in ping ping-fused; do
     for row in "local call (baseline)" "pong.nop" "counter.add" "new counter + drop" "echo, 16 B string" "echo, 4 KiB string"; do
@@ -763,7 +807,7 @@ grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 co
     fail "expected the native compiler"
 # Init and boot.graph's services but the serial driver came precompiled
 # in the boot image, and the device compiled none of them.
-precompiled_names="init virtio-blk store pl011 virtio-rng lang virtio-net netstack egress shell virtio-gpu virtio-input sketch"
+precompiled_names="init virtio-blk store pl011 virtio-rng lang virtio-net netstack egress shell virtio-gpu virtio-input compositor sketch counter"
 for name in $precompiled_names; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image \(optimized \(Cranelift\) code\), found in [0-9]+ us\$" <<<"$serial" ||
         fail "expected $name precompiled in the boot image"
@@ -928,7 +972,7 @@ for name in $precompiled_names; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image " <<<"$second" ||
         fail "expected $name precompiled in the boot image in the second boot"
 done
-grep -qxF "wasm: compiled 0 components, found 0 in the compile cache, 0 on disk and 13 precompiled in the boot image" <<<"$second" ||
+grep -qxF "wasm: compiled 0 components, found 0 in the compile cache, 0 on disk and 15 precompiled in the boot image" <<<"$second" ||
     fail "expected the second boot to compile nothing"
 grep -qE "^wasm: hello \([0-9]+ bytes\) was on disk \((baseline \(Winch\)|optimized \(Cranelift\)) code, [0-9a-f]{12}\), loaded in [0-9]+ ms\$" <<<"$second" ||
     fail "expected hello from the disk in the second boot"
@@ -937,4 +981,4 @@ failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$s
 $failures"
 log=$first_log
 
-echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a GPU driver showed a screen, where sketch drew a red line from QEMU's keyboard and tablet through input drivers, and a rogue GPU driver was refused 3D and trapped making its own attach request; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm came from the compile cache on the disk"
+echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; the compositor showed two apps' windows from their trees, where the tablet clicked buttons and drew on a canvas and the keyboard typed into a text field, through the GPU's and input devices' drivers, and a rogue GPU driver was refused 3D and trapped making its own attach request; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm came from the compile cache on the disk"
