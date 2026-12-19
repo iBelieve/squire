@@ -1339,10 +1339,13 @@ impl Checker {
             }
             return Ok(ty);
         }
-        if builtins::find(name).is_some() {
-            return Err(format!(
-                "{name} is built in: call it, or pass fn(x) {{ {name}(x) }} instead"
-            ));
+        if let Some(builtin) = builtins::find(name) {
+            return Err(match builtin.method {
+                true => {
+                    format!("{name} is a built-in method: call it, or pass fn(x) {{ x.{name}() }} instead")
+                }
+                false => format!("{name} is built in: call it, or pass fn(x) {{ {name}(x) }} instead"),
+            });
         }
         if let Some(info) = self.type_info(name) {
             if let Some(f) = self.statics_of(name).first() {
@@ -1376,6 +1379,9 @@ impl Checker {
     fn define(&mut self, name: &Rc<str>, ty: Ty, kind: Kind) -> Checked<()> {
         if builtins::find(name).is_some() {
             return Err(format!("{name} is built in: pick another name"));
+        }
+        if let Some((key, method)) = name.split_once('.') {
+            hides_built_in(key, method)?;
         }
         if let Some(owner) = self.case_type(name) {
             return Err(format!("{name} is a case of {owner}: pick another name"));
@@ -1867,6 +1873,9 @@ impl Checker {
         };
         let target = self.impl_target(def)?;
         let key = &def.target;
+        for m in &info.methods {
+            hides_built_in(key, &m.name)?;
+        }
         let title = def.title();
         let mut provided = BTreeSet::new();
         for method in &def.methods {
@@ -3345,7 +3354,7 @@ impl Checker {
             ty => {
                 let method =
                     type_key(&ty).is_some_and(|key| self.globals.contains_key(&*format!("{key}.{field}")));
-                let hint = if method || builtins::find(field).is_some() {
+                let hint = if method || builtins::find(field).is_some_and(|b| b.method) {
                     format!(": call the method, like x.{field}()")
                 } else {
                     String::new()
@@ -3666,6 +3675,12 @@ impl Checker {
             }
         }
         if let Some(builtin) = builtins::find(name) {
+            if !builtin.method {
+                return Err(format!(
+                    "{name} is a function, not a method: write {}",
+                    builtin.usage()
+                ));
+            }
             *chosen.borrow_mut() = Callee::Builtin;
             let mut tys = vec![receiver_ty];
             for arg in args {
@@ -3836,6 +3851,9 @@ impl Checker {
             return Ok(ty);
         }
         if !defined && let Some(builtin) = builtins::find(name) {
+            if builtin.method {
+                return Err(format!("{name} is a method: write {}", builtin.usage()));
+            }
             // A literal converted is of the type it is converted to:
             // `u64(0xffff_ffff_ffff_ffff)`.
             let converts_to = Width::ALL
@@ -3998,6 +4016,19 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
 
 /// The name methods of `ty` go under: `List` for `List<Int>`. Tuples,
 /// functions, unknowns and type parameters have none.
+/// Fail if the method `key.method` would hide a built-in method: a
+/// built-in type's methods do not take a built-in's name, so `xs.len()`
+/// always means the built-in, whatever is defined later.
+fn hides_built_in(key: &str, method: &str) -> Checked<()> {
+    match builtins::find(method) {
+        Some(builtin) if builtin.method && BUILT_IN_TYPES.contains(&key) => Err(format!(
+            "{method} is a built-in method ({}): {key} cannot have one of its own, so pick another name",
+            builtin.usage()
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn type_key(ty: &Ty) -> Option<&str> {
     Some(match ty {
         Ty::Nil => "Nil",
