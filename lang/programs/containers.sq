@@ -6,7 +6,7 @@ fn File.drop(self) { print("closing {self.name}") }
     let a = File { name: "a" }
     let b = File { name: "b" }
     let xs = [a, b]
-    print(len(xs))
+    print(xs.len())
     print("end")
 }
 print("after")
@@ -17,12 +17,12 @@ fn File.drop(self) { print("closing {self.name}") }
 {
     var xs: List<File> = []
     xs.push(File { name: "1" })
-    push(xs, File { name: "2" })
+    xs.push(File { name: "2" })
     let f = File { name: "3" }
     xs.push(f)
     let p = xs.pop()
     print("popped {p.name}")
-    print(len(xs))
+    print(xs.len())
 }
 print("after")
 ---
@@ -104,7 +104,7 @@ fn fill(own xs: List<File>) {
 fn keep(own xs: List<File>) -> List<File> { xs }
 {
     let k = keep([File { name: "k" }])
-    print(len(k))
+    print(k.len())
 }
 ---
 // Lists of lists, Options and records in lists: all owned, all dropped.
@@ -115,7 +115,7 @@ record Named { label: Str, file: Option<File> }
     let grid = [[File { name: "00" }, File { name: "01" }], [File { name: "10" }]]
     let maybe = [Some(File { name: "s" }), None]
     let named = [Named { label: "n", file: Some(File { name: "nf" }) }]
-    print(len(grid) + len(maybe) + len(named))
+    print(grid.len() + maybe.len() + named.len())
 }
 print("after")
 ---
@@ -124,7 +124,7 @@ print("after")
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
 resource Dir { name: Str, files: List<File> }
-fn Dir.drop(self) { print("closing dir {self.name} with {len(self.files)}") }
+fn Dir.drop(self) { print("closing dir {self.name} with {self.files.len()}") }
 fn Dir.add(self, n: Str) { self.files.push(File { name: n }) }
 {
     let d = Dir { name: "d", files: [] }
@@ -143,7 +143,7 @@ fn need(ok: Bool) -> Result<File, Str> {
 fn both(ok: Bool) -> Result<Int, Str> {
     let a = File { name: "a" }
     let xs = [a, need(ok)?]
-    Ok(len(xs))
+    Ok(xs.len())
 }
 print(both(true))
 print(both(false))

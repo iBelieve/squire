@@ -168,7 +168,7 @@ pub extern "C" fn sq_fmt_u64(n: u64, out: *mut u8) -> usize {
     write(out, 20, format_args!("{n}"))
 }
 
-/// `bits` in hex, with at least `digits` digits (`hex(x)`). At most 16
+/// `bits` in hex, with at least `digits` digits (`x.hex()`). At most 16
 /// bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn sq_fmt_hex(bits: u64, digits: usize, out: *mut u8) -> usize {

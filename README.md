@@ -86,10 +86,10 @@ world squire:todo/service
 var items: List<Item> = []
 
 fn add(text: Str) -> Result<Item, Str> {
-    if len(text) == 0 {
+    if text.len() == 0 {
         return Err("say what to do: todo add TEXT")
     }
-    let item = Item { id: u32(len(items) + 1), text: text, done: false }
+    let item = Item { id: u32(items.len() + 1), text: text, done: false }
     items.push(item)
     Console.print("added item {item.id}")
     Ok(item)

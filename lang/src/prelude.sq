@@ -168,12 +168,12 @@ fn StrBuilder.push_char(self, c: Char) {
 
 // How many bytes it holds so far.
 fn StrBuilder.byte_len(self) -> Int {
-    len(self.bytes)
+    self.bytes.len()
 }
 
 fn StrBuilder.to_str(self) -> Str {
     // Only strings went in, so the bytes are UTF-8.
-    match utf8(self.bytes) {
+    match self.bytes.utf8() {
         Some(s) => s
         None => ""
     }

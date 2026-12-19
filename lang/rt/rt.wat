@@ -494,7 +494,7 @@
       (i32.gt_u (array.len (local.get $a)) (array.len (local.get $b)))
       (i32.lt_u (array.len (local.get $a)) (array.len (local.get $b)))))
 
-;; `char_len(s)`: how many characters `s` holds.
+;; `s.char_len()`: how many characters `s` holds.
   (func $char_len (param $s (ref null $bytes)) (result i64)
     (local $i i32) (local $count i32) (local $len i32)
     (local.set $len (array.len (local.get $s)))
@@ -554,13 +554,13 @@
       (local.get $s) (local.get $start) (i32.sub (local.get $end) (local.get $start)))
     (local.get $out))
 
-  ;; `byte_at(s, i)`.
+  ;; `s.byte_at(i)`.
   (func $str_byte_at (param $s (ref null $bytes)) (param $i i64) (result i64)
     (call $check_index_in (local.get $i) (i64.extend_i32_u (array.len (local.get $s)))
       (array.new_data $bytes $d_byte_at (i32.const 0) (i32.const 7)))
     (i64.extend_i32_u (array.get_u $bytes (local.get $s) (i32.wrap_i64 (local.get $i)))))
 
-  ;; `char_at(s, i)`: character `i`.
+  ;; `s.char_at(i)`: character `i`.
   (func $str_char_at (param $s (ref null $bytes)) (param $i i64) (result i32)
     (call $check_index_in (local.get $i) (call $char_len (local.get $s))
       (array.new_data $bytes $d_char_at (i32.const 0) (i32.const 7)))
@@ -568,7 +568,7 @@
       (call $decode (local.get $s) (call $char_offset (local.get $s) (i32.wrap_i64 (local.get $i))))
       (i32.const 3)))
 
-  ;; `char_at_byte(s, i)`: the character that starts at byte `i`.
+  ;; `s.char_at_byte(i)`: the character that starts at byte `i`.
   (func $str_char_at_byte (param $s (ref null $bytes)) (param $i i64) (result i32)
     (local $who (ref null $bytes))
     (local.set $who (array.new_data $bytes $d_char_at_byte (i32.const 0) (i32.const 12)))
@@ -602,7 +602,7 @@
                 (call $int_to_str (i64.extend_i32_u (local.get $at)))))
             (array.new_data $bytes $d_inside (i32.const 0) (i32.const 22)))))))
 
-  ;; `byte_slice(s, start, end)`, which must not cut a character.
+  ;; `s.byte_slice(start, end)`, which must not cut a character.
   (func $str_byte_slice (param $s (ref null $bytes)) (param $start i64) (param $end i64) (result (ref null $bytes))
     (local $who (ref null $bytes))
     (local.set $who (array.new_data $bytes $d_byte_slice (i32.const 0) (i32.const 10)))
@@ -612,7 +612,7 @@
     (call $check_at_char (local.get $s) (i32.wrap_i64 (local.get $end)) (local.get $who))
     (call $substr (local.get $s) (i32.wrap_i64 (local.get $start)) (i32.wrap_i64 (local.get $end))))
 
-  ;; `substring(s, start, end)`, in characters.
+  ;; `s.substring(start, end)`, in characters.
   (func $str_substring (param $s (ref null $bytes)) (param $start i64) (param $end i64) (result (ref null $bytes))
     (call $check_within (local.get $start) (local.get $end) (call $char_len (local.get $s))
       (array.new_data $bytes $d_substring (i32.const 0) (i32.const 9)))
@@ -694,7 +694,7 @@
         (br $next)))
     (i32.const 1))
 
-  ;; `split(s, sep)`, as Rust's `str::split` does it.
+  ;; `s.split(sep)`, as Rust's `str::split` does it.
   (func $split (param $s (ref null $bytes)) (param $sep (ref null $bytes)) (result (ref null $list_str))
     (local $out (ref null $list_str)) (local $at i32) (local $start i32)
     (if (i32.eqz (array.len (local.get $sep)))
@@ -717,7 +717,7 @@
       (call $substr (local.get $s) (local.get $start) (array.len (local.get $s))))
     (local.get $out))
 
-  ;; `join(xs, sep)`.
+  ;; `xs.join(sep)`.
   (func $join (param $list (ref null $list_str)) (param $sep (ref null $bytes)) (result (ref null $bytes))
     (local $out (ref null $bytes)) (local $i i32) (local $len i32) (local $items (ref null $arr_str))
     (local.set $out (array.new_default $bytes (i32.const 0)))
@@ -936,7 +936,7 @@
         (br $next)))
     (struct.new $list_int (local.get $len) (local.get $items)))
 
-  ;; Fail unless `0 <= i < len(b)`.
+  ;; Fail unless `0 <= i < b.len()`.
   (func $bytes_check (param $b (ref null $buf)) (param $i i64)
     (if (i32.or
           (i64.lt_s (local.get $i) (i64.const 0))
@@ -955,7 +955,7 @@
     (array.set $bytes (struct.get $buf $items (local.get $b)) (i32.wrap_i64 (local.get $i))
       (i32.wrap_i64 (local.get $x))))
 
-  ;; `push(b, x)`: in place, growing the array when it is full.
+  ;; `b.push(x)`: in place, growing the array when it is full.
   (func $bytes_push (param $b (ref null $buf)) (param $x i64)
     (local $len i32) (local $grown (ref null $bytes))
     (local.set $len (struct.get $buf $len (local.get $b)))
@@ -974,7 +974,7 @@
     (array.set $bytes (struct.get $buf $items (local.get $b)) (local.get $len) (i32.wrap_i64 (local.get $x)))
     (struct.set $buf $len (local.get $b) (i32.add (local.get $len) (i32.const 1))))
 
-  ;; `push_str(b, s)`: the bytes of `s` added to `b`, growing it to at
+  ;; `b.push_str(s)`: the bytes of `s` added to `b`, growing it to at
   ;; least twice its length when it is full.
   (func $bytes_push_str (param $b (ref null $buf)) (param $s (ref null $bytes))
     (local $len i32) (local $n i32) (local $need i32) (local $grown (ref null $bytes))
@@ -997,7 +997,7 @@
       (local.get $s) (i32.const 0) (local.get $n))
     (struct.set $buf $len (local.get $b) (local.get $need)))
 
-  ;; `pop(b)`.
+  ;; `b.pop()`.
   (func $bytes_pop (param $b (ref null $buf)) (result i64)
     (local $len i32)
     (local.set $len (struct.get $buf $len (local.get $b)))
@@ -1007,7 +1007,7 @@
     (struct.set $buf $len (local.get $b) (local.get $len))
     (i64.extend_i32_u (array.get_u $bytes (struct.get $buf $items (local.get $b)) (local.get $len))))
 
-  ;; `slice(b, start, end)`.
+  ;; `b.slice(start, end)`.
   (func $bytes_slice (param $b (ref null $buf)) (param $start i64) (param $end i64) (result (ref null $buf))
     (local $len i64) (local $out (ref null $buf))
     (local.set $len (i64.extend_i32_u (struct.get $buf $len (local.get $b))))
@@ -1062,7 +1062,7 @@
     (array.set $bytes (local.get $s) (i32.add (local.get $at) (i32.const 1))
       (array.get_u $bytes (array.new_data $bytes $d_hex (i32.and (local.get $byte) (i32.const 15)) (i32.const 1)) (i32.const 0))))
 
-  ;; `hex(b)`: two digits a byte.
+  ;; `b.hex()`: two digits a byte.
   (func $bytes_hex (param $b (ref null $buf)) (result (ref null $bytes))
     (local $i i32) (local $len i32) (local $out (ref null $bytes))
     (local.set $len (struct.get $buf $len (local.get $b)))
@@ -1085,7 +1085,7 @@
     (call $put_hex (local.get $out) (i32.const 2) (local.get $byte))
     (local.get $out))
 
-  ;; `utf8(b)`: the text, or null if it is not UTF-8.
+  ;; `b.utf8()`: the text, or null if it is not UTF-8.
   (func $bytes_utf8 (param $b (ref null $buf)) (result (ref null $bytes))
     (local $s (ref null $bytes))
     (local.set $s (array.new_default $bytes (struct.get $buf $len (local.get $b))))
@@ -1122,7 +1122,7 @@
             (array.new_data $bytes $d_there_are (i32.const 0) (i32.const 10))))))
     (i32.wrap_i64 (local.get $at)))
 
-  ;; `u16_be(b, at)` and the like: the `size` bytes at `at`, big-endian
+  ;; `b.u16_be(at)` and the like: the `size` bytes at `at`, big-endian
   ;; (`big`) or little-endian.
   (func $bytes_read (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $big i32) (param $who (ref null $bytes)) (result i64)
     (local $start i32) (local $k i32) (local $n i64) (local $byte i64)
@@ -1140,7 +1140,7 @@
         (br $next)))
     (local.get $n))
 
-  ;; `set_be(b, at, x)` and `set_le`: the low `size` bytes of `bits`.
+  ;; `b.set_be(at, x)` and `set_le`: the low `size` bytes of `bits`.
   (func $bytes_write (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $big i32) (param $bits i64) (param $who (ref null $bytes))
     (local $start i32) (local $k i32) (local $shift i32)
     (local.set $start (call $bytes_place (local.get $b) (local.get $at) (local.get $size) (local.get $who)))

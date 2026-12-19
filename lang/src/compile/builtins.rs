@@ -386,7 +386,7 @@ pub fn char(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     Ok(())
 }
 
-/// `signed(x)` and `unsigned(x)`: the same bits, as the result's type.
+/// `x.signed()` and `x.unsigned()`: the same bits, as the result's type.
 pub fn reinterpret(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], result: &Ty) -> Gen {
     ints::reinterpret(f, width("signed", tys, result)?);
     Ok(())
