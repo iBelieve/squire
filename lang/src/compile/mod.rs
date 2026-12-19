@@ -56,6 +56,7 @@ mod ints;
 mod link;
 mod module;
 mod resolve;
+mod suspend;
 pub mod rt;
 mod wit;
 
@@ -143,6 +144,9 @@ pub fn world_module(
     }
     let file = checked.blocks.last().expect("the file");
     let main = c.main(file, false)?;
+    if c.main_suspends {
+        return Err("a module's top-level code cannot suspend".into());
+    }
     let start = wit::start(&mut c, main);
     for (func, name) in desc.exports.iter().zip(&names.exports) {
         let target = c.instance(&Rc::from(func.name.as_str()), vec![], vec![])?;
@@ -243,6 +247,10 @@ pub struct Compiler<'a> {
     types: HashMap<Ty, Lowered>,
     boxes: HashMap<ValType, u32>,
     envs: HashMap<(u32, Vec<ValType>), u32>,
+    /// Whether `main` can suspend: then the program runs as tasks.
+    main_suspends: bool,
+    /// The frames of functions that can suspend, by their locals' types.
+    frames: HashMap<Vec<ValType>, u32>,
     /// What each closure environment struct captures, by field (from 2).
     env_fields: HashMap<u32, Vec<ValType>>,
     instances: HashMap<Inst, u32>,
@@ -320,6 +328,8 @@ impl<'a> Compiler<'a> {
             types: HashMap::new(),
             boxes: HashMap::new(),
             envs: HashMap::new(),
+            frames: HashMap::new(),
+            main_suspends: false,
             env_fields: HashMap::new(),
             instances: HashMap::new(),
             trampolines: HashMap::new(),
@@ -385,15 +395,24 @@ impl<'a> Compiler<'a> {
         let main_ty = self.m.func_type(vec![], vec![]);
         let mut parts = Vec::new();
         let mut stmts = &program.stmts[..];
+        let mut suspends = false;
         while !stmts.is_empty() {
             let part = self.m.add_func(main_ty);
             let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
+            // A part that may hold code that suspends can.
+            if stmts.iter().any(|s| f.stmt_has_sites(self, &s.kind)) {
+                f.begin_suspending();
+            }
             let mut n = 0;
             while n < stmts.len() && f.locals() < MAIN_PART_LOCALS {
                 f.top_level(self, &stmts[n..n + 1])?;
                 n += 1;
             }
             stmts = &stmts[n..];
+            if f.can_suspend() {
+                f.end_suspending(self, None);
+                suspends = true;
+            }
             self.m.define_func(part, f.finish()?);
             parts.push(part);
         }
@@ -405,13 +424,37 @@ impl<'a> Compiler<'a> {
             self.m.define_func(part, f.finish()?);
             parts.push(part);
         }
-        let main = self.m.add_func(main_ty);
+        // Of the runtime's type, which `run_program` calls.
+        let main = self.m.add_func(rt::ty::main_fn);
         let mut f = Function::new([]);
-        for part in parts {
-            f.instruction(&wasm_encoder::Instruction::Call(part));
+        for (k, part) in parts.into_iter().enumerate() {
+            use wasm_encoder::{BlockType, Instruction as I};
+            if !suspends {
+                f.instruction(&I::Call(part));
+                continue;
+            }
+            // Resuming, the parts before the one that suspended are done.
+            f.instruction(&I::GlobalGet(rt::global::main_part));
+            f.instruction(&I::I32Const(k as i32));
+            f.instruction(&I::I32LeU);
+            f.instruction(&I::If(BlockType::Empty));
+            f.instruction(&I::I32Const(k as i32));
+            f.instruction(&I::GlobalSet(rt::global::main_part));
+            f.instruction(&I::Call(part));
+            f.instruction(&I::GlobalGet(rt::global::mode));
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::If(BlockType::Empty));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+            f.instruction(&I::End);
         }
         f.instruction(&wasm_encoder::Instruction::End);
         self.m.define_func(main, f);
+        if suspends {
+            self.m.declare(main);
+            self.main_suspends = true;
+        }
         Ok(main)
     }
 
@@ -435,7 +478,13 @@ impl<'a> Compiler<'a> {
             }]
             .into(),
         ));
-        f.instruction(&I::Call(main));
+        // A program that can suspend runs as tasks.
+        if self.main_suspends {
+            f.instruction(&I::RefFunc(main));
+            f.instruction(&I::Call(rt::func::run_program));
+        } else {
+            f.instruction(&I::Call(main));
+        }
         f.instruction(&I::End);
         f.instruction(&I::Call(rt::func::ok_result));
         f.instruction(&I::Return);
@@ -857,6 +906,18 @@ impl<'a> Compiler<'a> {
         }
         let index = self.m.struct_type(vec![field(val, true)], true, None);
         self.boxes.insert(val, index);
+        index
+    }
+
+    /// The struct holding the locals of a function that suspended, of
+    /// these types (see `suspend`).
+    pub fn frame_type(&mut self, locals: Vec<ValType>) -> u32 {
+        if let Some(&index) = self.frames.get(&locals) {
+            return index;
+        }
+        let fields = locals.iter().map(|v| field(*v, false)).collect();
+        let index = self.m.struct_type(fields, true, None);
+        self.frames.insert(locals, index);
         index
     }
 
