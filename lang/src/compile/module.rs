@@ -5,6 +5,12 @@
 //! [`rt`], and its own types, functions, globals and data segments are
 //! numbered after the runtime's.
 //!
+//! What nothing the module exports can reach is left out
+//! ([`ModuleBuilder::finish`]): every program carries the whole runtime,
+//! and most use a little of it (printing a string needs no float printer).
+//! A function left out keeps its index, with a body that only traps, so
+//! nothing is renumbered.
+//!
 //! The program's types are one recursive group, so they can refer to each
 //! other in any order (a record can hold an option of itself).
 //!
@@ -19,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use wasm_encoder::{
     CodeSection, CompositeInnerType, CompositeType, ConstExpr, DataSection, ElementSection, Elements, Encode,
     ExportKind, ExportSection, FieldType, FuncType, Function, FunctionSection, GlobalSection, GlobalType,
-    IndirectNameMap, NameMap, NameSection, StructType, SubType, TypeSection, ValType,
+    IndirectNameMap, Instruction, NameMap, NameSection, StructType, SubType, TypeSection, ValType,
 };
 
 #[derive(Default)]
@@ -29,7 +35,9 @@ pub struct ModuleBuilder {
     types: Vec<Option<SubType>>,
     func_types: HashMap<(Vec<ValType>, Vec<ValType>), u32>,
     /// Functions: type, and body once generated.
-    funcs: Vec<(u32, Option<Function>)>,
+    funcs: Vec<(u32, Option<FuncBody>)>,
+    /// Functions that something other than code names (a global).
+    roots: Vec<u32>,
     globals: Vec<(GlobalType, ConstExpr)>,
     datas: Vec<Vec<u8>>,
     data_index: HashMap<Vec<u8>, u32>,
@@ -133,8 +141,13 @@ impl ModuleBuilder {
         rt::count::funcs + self.funcs.len() as u32 - 1
     }
 
-    pub fn define_func(&mut self, index: u32, body: Function) {
+    pub fn define_func(&mut self, index: u32, body: FuncBody) {
         self.funcs[(index - rt::count::funcs) as usize].1 = Some(body);
+    }
+
+    /// Keep `func`: something other than code names it.
+    pub fn keep(&mut self, func: u32) {
+        self.roots.push(func);
     }
 
     pub fn add_global(&mut self, ty: GlobalType, init: ConstExpr) -> u32 {
@@ -235,6 +248,7 @@ impl ModuleBuilder {
     /// The finished module.
     pub fn finish(self) -> Result<Vec<u8>, String> {
         let names = self.name_section();
+        let (live, live_data) = self.reached()?;
         let mut types = TypeSection::new();
         let group: Vec<SubType> = self
             .types
@@ -252,7 +266,10 @@ impl ModuleBuilder {
         }
         let mut functions = FunctionSection::new();
         let mut code = CodeSection::new();
-        for (ty, body) in &self.funcs {
+        let mut trap = Function::new([]);
+        trap.instruction(&Instruction::Unreachable);
+        trap.instruction(&Instruction::End);
+        for (i, (ty, body)) in self.funcs.iter().enumerate() {
             functions.function(match ty.checked_sub(PLAIN) {
                 Some(plain) => plain_base + plain,
                 None => *ty,
@@ -260,7 +277,29 @@ impl ModuleBuilder {
             let Some(body) = body else {
                 return Err("a function was never generated".into());
             };
-            code.function(body);
+            code.function(if live[rt::count::funcs as usize + i] {
+                &body.code
+            } else {
+                &trap
+            });
+        }
+        // The runtime's code and data, but what nothing reaches.
+        let mut rt_code = Vec::new();
+        for (i, &(start, end, _, _)) in rt::CODE.iter().enumerate() {
+            if live[1 + i] {
+                rt_code.extend_from_slice(&rt_items(10)[start..end]);
+            } else {
+                trap.encode(&mut rt_code);
+            }
+        }
+        let mut rt_data = Vec::new();
+        for (i, &(start, end, _)) in rt::DATA.iter().enumerate() {
+            if live_data[i] {
+                rt_data.extend_from_slice(&rt_items(11)[start..end]);
+            } else {
+                // An empty passive segment.
+                rt_data.extend_from_slice(&[0x01, 0x00]);
+            }
         }
         let mut globals = GlobalSection::new();
         for (ty, init) in &self.globals {
@@ -298,6 +337,11 @@ impl ModuleBuilder {
         for &(id, count, rt_items) in rt::SECTIONS {
             written.insert(id);
             let (n, ours) = mine.get(&id).map_or((0, &[][..]), |(n, b)| (*n, &b[..]));
+            let rt_items = match id {
+                10 => &rt_code[..],
+                11 => &rt_data[..],
+                _ => rt_items,
+            };
             let mut content = Vec::new();
             (count + n).encode(&mut content);
             content.extend_from_slice(rt_items);
@@ -314,6 +358,98 @@ impl ModuleBuilder {
         }
         wasm_encoder::Section::append_to(&names, &mut out);
         Ok(out)
+    }
+}
+
+impl ModuleBuilder {
+    /// Which functions (the runtime's and the program's) and which of the
+    /// runtime's data segments what the module exports can reach.
+    fn reached(&self) -> Result<(Vec<bool>, Vec<bool>), String> {
+        let rt_funcs = rt::count::funcs as usize;
+        let mut live = vec![false; rt_funcs + self.funcs.len()];
+        // Active segments are always written.
+        let mut live_data: Vec<bool> = rt::DATA.iter().map(|&(_, _, passive)| !passive).collect();
+        let mut work: Vec<u32> = rt::ROOTS
+            .iter()
+            .copied()
+            .chain(self.roots.iter().copied())
+            .collect();
+        work.extend(self.exports.iter().map(|(_, f)| *f));
+        while let Some(func) = work.pop() {
+            let func = func as usize;
+            match live.get_mut(func) {
+                Some(true) => continue,
+                Some(l) => *l = true,
+                None => return Err(format!("no function {func}")),
+            }
+            let (funcs, datas) = match func.checked_sub(rt_funcs) {
+                Some(i) => match &self.funcs[i].1 {
+                    Some(body) => (&body.funcs[..], &body.datas[..]),
+                    None => return Err("a function was never generated".into()),
+                },
+                // The runtime's print is an import.
+                None if func == 0 => (&[][..], &[][..]),
+                None => {
+                    let (_, _, funcs, datas) = rt::CODE[func - 1];
+                    (funcs, datas)
+                }
+            };
+            work.extend_from_slice(funcs);
+            for &data in datas {
+                if let Some(l) = live_data.get_mut(data as usize) {
+                    *l = true;
+                }
+            }
+        }
+        Ok((live, live_data))
+    }
+}
+
+/// The runtime's items of section `id`.
+fn rt_items(id: u8) -> &'static [u8] {
+    rt::SECTIONS.iter().find(|s| s.0 == id).map_or(&[], |s| s.2)
+}
+
+/// A function's code, and what it uses: the functions it calls or names,
+/// and the data segments it reads.
+pub struct FuncBody {
+    code: Function,
+    funcs: Vec<u32>,
+    datas: Vec<u32>,
+}
+
+impl FuncBody {
+    /// A function with `locals` and the instructions `code` (without the
+    /// last `end`).
+    pub fn new(locals: impl IntoIterator<Item = ValType>, code: &[Instruction]) -> FuncBody {
+        let mut f = Function::new_with_locals_types(locals);
+        let mut funcs = Vec::new();
+        let mut datas = Vec::new();
+        for i in code {
+            match *i {
+                Instruction::Call(func) | Instruction::ReturnCall(func) | Instruction::RefFunc(func) => {
+                    funcs.push(func)
+                }
+                Instruction::MemoryInit { data_index, .. }
+                | Instruction::DataDrop(data_index)
+                | Instruction::ArrayNewData {
+                    array_data_index: data_index,
+                    ..
+                }
+                | Instruction::ArrayInitData {
+                    array_data_index: data_index,
+                    ..
+                } => datas.push(data_index),
+                _ => {}
+            }
+            f.instruction(i);
+        }
+        f.instruction(&Instruction::End);
+        FuncBody {
+            code: f,
+            funcs,
+            datas,
+        }
     }
 }
 

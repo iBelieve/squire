@@ -400,6 +400,7 @@ fn write_pieces(linked: &Linked, out_dir: &Path) -> Result<()> {
         );
     }
     rs.push_str("];\n");
+    write_uses(&linked.module, &mut rs)?;
     for (kind, names) in &linked.names {
         let _ = writeln!(
             rs,
@@ -443,4 +444,165 @@ fn write_pieces(linked: &Linked, out_dir: &Path) -> Result<()> {
     }
     rs.push_str("    ];\n}\n");
     std::fs::write(out_dir.join("rt.rs"), rs).map_err(err)
+}
+
+/// For leaving out what a program never uses (`ModuleBuilder::finish`):
+/// where each function's code and each data segment is in the section's
+/// items, what each function uses, and what the runtime itself must keep
+/// (its exports and tables).
+fn write_uses(module: &[u8], rs: &mut String) -> Result<()> {
+    use wasmparser::{DataKind, ElementItems, ElementKind, ExternalKind, Operator as O};
+    let mut roots = Vec::new();
+    let mut code = Vec::new();
+    let mut uses = Vec::new();
+    let mut datas = Vec::new();
+    let mut code_start = 0;
+    let mut data_start = 0;
+    let imported = 1;
+    let refs = |e: wasmparser::ConstExpr, roots: &mut Vec<u32>| -> Result<()> {
+        let mut ops = e.get_operators_reader();
+        while !ops.eof() {
+            if let O::RefFunc { function_index } = ops.read().map_err(err)? {
+                roots.push(function_index);
+            }
+        }
+        Ok(())
+    };
+    for payload in Parser::new(0).parse_all(module) {
+        match payload.map_err(err)? {
+            Payload::ImportSection(s) => {
+                if s.into_imports().count() != imported {
+                    return Err("the runtime imports more than print".into());
+                }
+            }
+            Payload::ExportSection(s) => {
+                for export in s {
+                    let export = export.map_err(err)?;
+                    if export.kind == ExternalKind::Func {
+                        roots.push(export.index);
+                    }
+                }
+            }
+            Payload::StartSection { func, .. } => roots.push(func),
+            Payload::GlobalSection(s) => {
+                for global in s {
+                    refs(global.map_err(err)?.init_expr, &mut roots)?;
+                }
+            }
+            Payload::TableSection(s) => {
+                for table in s {
+                    if let wasmparser::TableInit::Expr(e) = table.map_err(err)?.init {
+                        refs(e, &mut roots)?;
+                    }
+                }
+            }
+            Payload::ElementSection(s) => {
+                for element in s {
+                    let element = element.map_err(err)?;
+                    // A declared segment's functions are named where
+                    // `ref.func` is.
+                    if matches!(element.kind, ElementKind::Declared) {
+                        continue;
+                    }
+                    match element.items {
+                        ElementItems::Functions(f) => {
+                            for func in f {
+                                roots.push(func.map_err(err)?);
+                            }
+                        }
+                        ElementItems::Expressions(_, e) => {
+                            for expr in e {
+                                refs(expr.map_err(err)?, &mut roots)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Payload::CodeSectionStart { unchecked_range, .. } => {
+                let range = unchecked_range.start as usize..unchecked_range.end as usize;
+                let mut reader = wasmparser::BinaryReader::new(&module[range.clone()], range.start as u64);
+                reader.read_var_u32().map_err(err)?;
+                code_start = reader.original_position() as usize;
+            }
+            Payload::CodeSectionEntry(body) => {
+                let end = body.range().end as usize;
+                code.push((code.last().map_or(code_start, |&(_, e)| e), end));
+                let (mut funcs, mut data) = (Vec::new(), Vec::new());
+                let mut ops = body.get_operators_reader().map_err(err)?;
+                while !ops.eof() {
+                    match ops.read().map_err(err)? {
+                        O::Call { function_index }
+                        | O::ReturnCall { function_index }
+                        | O::RefFunc { function_index } => {
+                            funcs.push(function_index);
+                        }
+                        O::MemoryInit { data_index, .. }
+                        | O::DataDrop { data_index }
+                        | O::ArrayNewData {
+                            array_data_index: data_index,
+                            ..
+                        }
+                        | O::ArrayInitData {
+                            array_data_index: data_index,
+                            ..
+                        } => data.push(data_index),
+                        _ => {}
+                    }
+                }
+                funcs.sort_unstable();
+                funcs.dedup();
+                data.sort_unstable();
+                data.dedup();
+                uses.push((funcs, data));
+            }
+            Payload::DataSection(s) => {
+                let range = s.range().start as usize..s.range().end as usize;
+                let mut reader = wasmparser::BinaryReader::new(&module[range.clone()], range.start as u64);
+                reader.read_var_u32().map_err(err)?;
+                data_start = reader.original_position() as usize;
+                for data in s {
+                    let data = data.map_err(err)?;
+                    datas.push((
+                        data.range.start as usize,
+                        data.range.end as usize,
+                        matches!(data.kind, DataKind::Passive),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    let _ = writeln!(rs, "\n/// Functions the runtime itself uses (exports, tables).");
+    let _ = writeln!(rs, "pub const ROOTS: &[u32] = &{roots:?};");
+    let _ = writeln!(
+        rs,
+        "\n/// Each defined function's code: where it is in the code section's items\n/// (its size first), and the functions and data segments it uses."
+    );
+    rs.push_str("pub const CODE: &[(usize, usize, &[u32], &[u32])] = &[\n");
+    for ((start, end), (funcs, data)) in code.iter().zip(&uses) {
+        let _ = writeln!(
+            rs,
+            "    ({}, {}, &{funcs:?}, &{data:?}),",
+            start - code_start,
+            end - code_start
+        );
+    }
+    rs.push_str("];\n");
+    let _ = writeln!(
+        rs,
+        "\n/// Each data segment: where it is in the data section's items, and\n/// whether it is passive (kept only if used)."
+    );
+    rs.push_str("pub const DATA: &[(usize, usize, bool)] = &[\n");
+    for (start, end, passive) in &datas {
+        let _ = writeln!(
+            rs,
+            "    ({}, {}, {passive}),",
+            start - data_start,
+            end - data_start
+        );
+    }
+    rs.push_str("];\n");
+    Ok(())
 }

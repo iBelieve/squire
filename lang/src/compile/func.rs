@@ -11,6 +11,7 @@
 use super::coverage::{self, kind, note};
 use super::helpers::{self, Owed};
 use super::ints;
+use super::module::FuncBody;
 use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{Compiler, Lowered, concrete_in, reference, rt};
@@ -20,7 +21,7 @@ use crate::interp::is_place;
 use crate::types::{Ty, Width};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use wasm_encoder::{BlockType, Function, HeapType, Instruction as I, ValType};
+use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 type Gen = Result<(), String>;
 
@@ -131,19 +132,14 @@ impl FnGen {
 
     /// The function's code, or an error if it needs more locals than
     /// WebAssembly engines accept.
-    pub fn finish(mut self) -> Result<Function, String> {
+    pub fn finish(mut self) -> Result<FuncBody, String> {
         if self.locals.len() > MAX_LOCALS {
             return Err(format!(
                 "a function needs {} WebAssembly locals, more than the {MAX_LOCALS} engines accept: split it into smaller functions",
                 self.locals.len()
             ));
         }
-        let mut f = Function::new_with_locals_types(self.locals.drain(..));
-        for i in &self.code {
-            f.instruction(i);
-        }
-        f.instruction(&I::End);
-        Ok(f)
+        Ok(FuncBody::new(self.locals.drain(..), &self.code))
     }
 
     /// How many locals the function has.

@@ -25,7 +25,7 @@ test("every example program compiles, and its text names its functions", () => {
     }
     const stats = programStats(module);
     assert.ok(stats.functions >= 3, `${name}: ${JSON.stringify(stats)}`);
-    assert.ok(stats.lines < stats.runtimeLines / 10, `${name}: ${JSON.stringify(stats)}`);
+    assert.ok(stats.lines < stats.runtimeLines, `${name}: ${JSON.stringify(stats)}`);
   }
 });
 

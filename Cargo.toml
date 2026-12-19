@@ -71,6 +71,14 @@ winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-51
 [profile.dev]
 panic = "abort"
 
+# Debug builds run their dependencies optimized: Wasmtime's runtime and
+# Cranelift are most of the time a debug kernel and the unit tests spend,
+# and unoptimized they made the debug QEMU test the slowest job in CI by
+# far. Squire's own crates stay unoptimized, and debug assertions and
+# overflow checks stay on everywhere.
+[profile.dev.package."*"]
+opt-level = 2
+
 # Debug kernels still run WebAssembly at a usable speed: every component is
 # interpreted by Pulley (and the on-device compiler too, with
 # `compiler=pulley`).
