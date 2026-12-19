@@ -1,0 +1,34 @@
+// How text shows and reads: one implementation (rt/text.rs) in both
+// engines, so these must agree; text_tests.rs checks it against Rust.
+fn text(xs: List<U8>) -> Str {
+    match bytes(xs).utf8() { Some(s) => s, None => "not UTF-8" }
+}
+let controls = text([u8(7), 27, 91, 51, 49, 109, 127, 0, 9, 10, 13])
+print([controls, "quote \" and \\ back", "é 日本 🦀 e" + text([u8(0xcc), 0x81])])
+print([text([u8(0xc2), 0x85, 0xe2, 0x80, 0x8b, 0xe2, 0x80, 0xae, 0xef, 0xbb, 0xbf, 0xc2, 0xad])])
+---
+let floats = [0.1, 0.5, 1.0 / 3.0, 2.0 / 3.0, 100.0, -0.0, 0.0, 123456.789, 0.000001, 0.0000001, float("1e300") * 10.0]
+print(floats)
+let reads = ["1e16", "9999999999999999.0", "1e-7", "5e-324", "2.4703282292062328e-324", "1.7976931348623157e308",
+    "1.7976931348623159e308", "2.2250738585072011e-308", "0.30000000000000004", "123456789012345678901234567890",
+    "  -12.5e3 ", ".5", "5.", "+.5e-3", "inf", "-Infinity", "NaN", "1e400", "-1e-400"]
+for s in reads { print(s, float(s)) }
+print(-float("1e300") * 10000000000.0, float("9007199254740993"), float("4.35"), float("4.35") * 100.0)
+---
+for s in ["42", " -17\n", "+5", "9223372036854775807", "-9223372036854775808", "0042"] { print(int(s)) }
+print(255.hex(), (-1).hex(), u8(7).hex(), s16(-2).hex(), u64(0).hex())
+---
+print(int("9223372036854775808"))
+---
+print(int("1 2"))
+---
+print(float("1e"))
+---
+fn text(xs: List<U8>) -> Str {
+    match bytes(xs).utf8() { Some(s) => s, None => "not UTF-8" }
+}
+print(float(text([u8(9), 49, 46, 53, 0])))
+---
+print(int(float("1e300")))
+---
+print(int(float("-inf")))
