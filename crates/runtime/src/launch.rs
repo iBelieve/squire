@@ -127,6 +127,8 @@ impl launcher::HostInstance for Guest {
         links: Vec<String>,
     ) -> Result<Result<Resource<Instance>, String>> {
         let holder = self.name.clone();
+        // What it starts may hold what its holder knows: its labels.
+        let labels = self.taint.labels();
         let launcher = self.launcher()?;
         if launcher.instances.is_full() {
             return Ok(Err(format!("too many instances (at most {MAX_HANDLES})")));
@@ -139,11 +141,11 @@ impl launcher::HostInstance for Guest {
             providers.push((link, provider.clone()));
         }
         let loaded = &launcher.components.get(&component)?.0;
-        match launcher
+        let started = launcher
             .context
-            .start(name, loaded, providers, false, launcher.number)
-            .await
-        {
+            .start(name, loaded, providers, false, launcher.number, false, &labels)
+            .await;
+        match started {
             Ok(running) => launcher.instances.insert(Instance(running)),
             Err(e) => Ok(Err(e)),
         }
@@ -153,15 +155,25 @@ impl launcher::HostInstance for Guest {
         Ok(self.launcher()?.instances.get(&instance)?.0.name.clone())
     }
 
+    /// The arguments carry the holder's data to the instance, and what
+    /// `run` returns carries the instance's back, so labels go both ways.
     async fn run(&mut self, instance: Resource<Instance>, args: Vec<String>) -> Result<Result<(), String>> {
+        let taint = self.taint.clone();
         let launcher = self.launcher()?;
         let running = &launcher.instances.get(&instance)?.0;
-        Ok(launcher.context.run(running, args).await)
+        running.taint.add(&taint.labels());
+        let result = launcher.context.run(running, args).await;
+        taint.add(&running.taint.labels());
+        Ok(result)
     }
 
+    /// The arguments carry the holder's labels to the instance. Nothing
+    /// comes back but whether it started.
     async fn spawn(&mut self, instance: Resource<Instance>, args: Vec<String>) -> Result<Result<(), String>> {
+        let taint = self.taint.clone();
         let launcher = self.launcher()?;
         let running = &launcher.instances.get(&instance)?.0;
+        running.taint.add(&taint.labels());
         Ok(launcher.context.spawn(running, args).await)
     }
 

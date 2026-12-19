@@ -11,12 +11,26 @@
 //! parent, so what someone was handed is all they can reach. The disk is
 //! opened on first use, replaying its journal if a crash left a change in
 //! it.
+//!
+//! The store is trusted with labeled data (the taint and grants
+//! milestone): init's graph starts it `trusted`, so it never takes on
+//! labels itself, and the kernel tells it who calls it
+//! (`squire:taint/caller`). It keeps labels per file instead: reading a
+//! file taints the reader with the file's labels, and writing one adds
+//! the writer's labels to the file. Labels starting `app:` say which app's
+//! zone a file is in, not what it holds, so they taint no one.
+//!
+//! It also keeps the user's standing folder grants (`granted`), in the
+//! system zone's `folder-grants` file: an app asks for a folder by name,
+//! and gets it if the user granted it to the app, by the app's instance
+//! name, which the kernel tells the store.
 
 wit_bindgen::generate!({
     path: [
         "../../wit/console.wit",
         "../../wit/virtio.wit",
         "../../wit/block.wit",
+        "../../wit/taint.wit",
         "../../wit/storage.wit",
     ],
     world: "squire:storage/store",
@@ -26,9 +40,10 @@ wit_bindgen::generate!({
 use exports::squire::storage::files::{
     self, Entry, FileInfo, Guest as FilesGuest, GuestFile, GuestFolder, Kind, Version,
 };
-use exports::squire::storage::{compile_cache, zones};
+use exports::squire::storage::{compile_cache, granted, zones};
 use squire::block::block_device;
 use squire::console::console::print;
+use squire::taint::caller;
 use squire_store::{Disk, Place, SECTOR_SIZE, Store, Zone};
 use std::cell::RefCell;
 
@@ -94,6 +109,26 @@ fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T, squire_store::Error>) -
     })
 }
 
+/// Taint the caller with `labels`, a file's or folder's, before it gets
+/// what they label: all but `app:` ones. An error, so that the caller gets
+/// nothing, if the kernel will not take them.
+fn taint_caller(labels: &[String]) -> Result<(), String> {
+    let labels: Vec<String> = labels
+        .iter()
+        .filter(|l| !l.starts_with("app:"))
+        .cloned()
+        .collect();
+    if labels.is_empty() {
+        return Ok(());
+    }
+    caller::taint(&labels)
+}
+
+/// The labels the caller holds, which what it writes keeps.
+fn caller_labels() -> Vec<String> {
+    caller::labels()
+}
+
 struct Folder(Place);
 
 struct File(Place);
@@ -104,6 +139,8 @@ impl GuestFolder for Folder {
     }
 
     fn entries(&self) -> Result<Vec<Entry>, String> {
+        let labels = with_store(|s| s.labels(&self.0))?;
+        taint_caller(&labels)?;
         let entries = with_store(|s| s.list(&self.0))?;
         Ok(entries
             .into_iter()
@@ -137,7 +174,10 @@ impl GuestFolder for Folder {
         match with_store(|s| s.kind(&place))? {
             Some(squire_store::Kind::File { .. }) => {}
             Some(squire_store::Kind::Folder) => return Err(format!("{path} is a folder")),
-            None if create => with_store(|s| s.create_file(&place))?,
+            None if create => {
+                let labels = caller_labels();
+                with_store(|s| s.create_labeled_file(&place, &labels))?
+            }
             None => return Err(format!("there is no file {path}")),
         }
         Ok(files::File::new(File(place)))
@@ -153,6 +193,14 @@ impl GuestFolder for Folder {
         let to = self.0.join(&to).map_err(|e| e.0)?;
         with_store(|s| s.rename(&from, &to))
     }
+
+    fn labels(&self) -> Result<Vec<String>, String> {
+        with_store(|s| s.labels(&self.0))
+    }
+
+    fn add_label(&self, label: String) -> Result<(), String> {
+        with_store(|s| s.add_labels(&self.0, &[label])).map(drop)
+    }
 }
 
 impl GuestFile for File {
@@ -161,11 +209,14 @@ impl GuestFile for File {
     }
 
     fn read(&self) -> Result<Vec<u8>, String> {
+        let labels = with_store(|s| s.labels(&self.0))?;
+        taint_caller(&labels)?;
         with_store(|s| s.read(&self.0, None))
     }
 
     fn write(&self, data: Vec<u8>) -> Result<u32, String> {
-        with_store(|s| s.write(&self.0, &data))
+        let labels = caller_labels();
+        with_store(|s| s.write_labeled(&self.0, &data, &labels))
     }
 
     fn versions(&self) -> Result<Vec<Version>, String> {
@@ -182,6 +233,8 @@ impl GuestFile for File {
     }
 
     fn read_version(&self, number: u32) -> Result<Vec<u8>, String> {
+        let labels = with_store(|s| s.labels(&self.0))?;
+        taint_caller(&labels)?;
         with_store(|s| s.read(&self.0, Some(number)))
     }
 
@@ -191,6 +244,10 @@ impl GuestFile for File {
 
     fn labels(&self) -> Result<Vec<String>, String> {
         with_store(|s| s.labels(&self.0))
+    }
+
+    fn add_label(&self, label: String) -> Result<(), String> {
+        with_store(|s| s.add_labels(&self.0, &[label])).map(drop)
     }
 }
 
@@ -212,6 +269,99 @@ impl zones::Guest for Component {
 
     fn app(name: String) -> Result<files::Folder, String> {
         zone(Zone::App(name))
+    }
+
+    fn grant_folder(app: String, path: String) -> Result<(), String> {
+        squire_store::layout::check_app_name(&app).map_err(|e| e.0)?;
+        let folder = with_store(|s| s.zone(Zone::User))?.join(&path).map_err(|e| e.0)?;
+        match with_store(|s| s.kind(&folder))? {
+            Some(squire_store::Kind::Folder) => {}
+            Some(_) => return Err(format!("{path} is a file")),
+            None => return Err(format!("there is no folder {path}")),
+        }
+        let mut grants = folder_grants()?;
+        if grants
+            .iter()
+            .any(|(a, p)| *a == app && last_name(p) == folder.name())
+        {
+            return Err(format!("{app} has a folder called {} already", folder.name()));
+        }
+        if grants.len() >= MAX_FOLDER_GRANTS {
+            return Err(format!("too many folder grants (at most {MAX_FOLDER_GRANTS})"));
+        }
+        grants.push((app, path));
+        save_folder_grants(&grants)
+    }
+
+    fn revoke_folder(app: String, name: String) -> Result<(), String> {
+        let mut grants = folder_grants()?;
+        let before = grants.len();
+        grants.retain(|(a, p)| !(*a == app && last_name(p) == name));
+        if grants.len() == before {
+            return Err(format!("{app} has no folder called {name}"));
+        }
+        save_folder_grants(&grants)
+    }
+
+    fn folder_grants() -> Result<Vec<(String, String)>, String> {
+        folder_grants()
+    }
+}
+
+/// The most folder grants the store keeps.
+const MAX_FOLDER_GRANTS: usize = 64;
+
+/// The system zone's file of folder grants: a line for each, the app's
+/// name, a tab and the folder's path in the user's zone.
+const FOLDER_GRANTS: &str = "folder-grants";
+
+/// The last name in `path`.
+fn last_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The folder grants, as [`FOLDER_GRANTS`] keeps them.
+fn folder_grants() -> Result<Vec<(String, String)>, String> {
+    let file = with_store(|s| s.zone(Zone::System))?
+        .join(FOLDER_GRANTS)
+        .map_err(|e| e.0)?;
+    if with_store(|s| s.kind(&file))?.is_none() {
+        return Ok(Vec::new());
+    }
+    let text = with_store(|s| s.read(&file, None))?;
+    let text = String::from_utf8(text).map_err(|_| "the folder grants are corrupt".to_string())?;
+    Ok(text
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(app, path)| (app.to_string(), path.to_string()))
+        .collect())
+}
+
+fn save_folder_grants(grants: &[(String, String)]) -> Result<(), String> {
+    let file = with_store(|s| s.zone(Zone::System))?
+        .join(FOLDER_GRANTS)
+        .map_err(|e| e.0)?;
+    let text: String = grants
+        .iter()
+        .map(|(app, path)| format!("{app}\t{path}\n"))
+        .collect();
+    with_store(|s| s.write(&file, text.as_bytes())).map(drop)
+}
+
+impl granted::Guest for Component {
+    fn open(name: String) -> Result<files::Folder, String> {
+        let Some(app) = caller::name() else {
+            return Err("only an instance has granted folders".into());
+        };
+        let grants = folder_grants()?;
+        let Some((_, path)) = grants.iter().find(|(a, p)| *a == app && last_name(p) == name) else {
+            return Err(format!("{app} was not granted a folder called {name}"));
+        };
+        let place = with_store(|s| s.zone(Zone::User))?.join(path).map_err(|e| e.0)?;
+        match with_store(|s| s.kind(&place))? {
+            Some(squire_store::Kind::Folder) => Ok(files::Folder::new(Folder(place))),
+            _ => Err(format!("the folder {name} granted to {app} is gone")),
+        }
     }
 }
 

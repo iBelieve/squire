@@ -247,6 +247,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
+name = "contacts"
+version = "0.1.0"
+dependencies = [
+ "squire-http",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1982,6 +1990,7 @@ dependencies = [
 name = "squire-link"
 version = "0.1.0"
 dependencies = [
+ "spin 0.12.3",
  "squire-engine",
  "squire-sched",
  "wasmtime",

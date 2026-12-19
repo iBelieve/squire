@@ -1,0 +1,13 @@
+package squire:contacts@0.1.0;
+
+/// The contacts app (`apps/contacts`, the taint and grants milestone): it
+/// keeps the user's contacts in the folder called `Contacts` that the user
+/// granted it, and can send them to a host through egress. Reading them
+/// taints it with the folder's labels (`user:contacts`), so egress lets
+/// them go only where the user's grants release that label.
+world app {
+  include squire:console/app@0.1.0;
+  import squire:storage/files@0.1.0;
+  import squire:storage/granted@0.1.0;
+  import squire:net/egress@0.1.0;
+}

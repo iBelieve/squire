@@ -6,7 +6,9 @@ package squire:shell@0.1.0;
 /// REPL and compiler, for its `squire` command; read the clock; browse and
 /// edit storage; and start components from it (the storage milestone).
 /// What it starts gets some of its own capabilities: the console, the
-/// clock and entropy.
+/// clock and entropy. It speaks for the user about labeled data: it gives
+/// and revokes grants, and shows the audit log (the taint and grants
+/// milestone).
 world shell {
   include squire:serial/terminal-app@0.1.0;
   import squire:random/entropy@0.1.0;
@@ -17,4 +19,5 @@ world shell {
   import squire:storage/files@0.1.0;
   import squire:storage/zones@0.1.0;
   import squire:launch/launcher@0.1.0;
+  import squire:taint/grants@0.1.0;
 }

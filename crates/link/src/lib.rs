@@ -50,10 +50,19 @@
 //! them against the callee's function type, and a stand-in handle only maps
 //! back to the callee's resource of the same type. A caller that imports
 //! something the callee does not export fails to link.
+//!
+//! Every call also moves labels (the taint and grants milestone, see
+//! [`taint`]): a caller holding labels an ordinary callee lacks is
+//! refused, as a failed call, and a caller takes on its callee's labels
+//! when the call returns.
 
 #![no_std]
 
 extern crate alloc;
+
+pub mod taint;
+
+pub use taint::{Labels, Taint};
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -121,6 +130,8 @@ pub trait Supervisor<U>: Send {
 /// running one, or why there is none.
 pub struct Live<U: 'static> {
     name: String,
+    /// Its labels, the same for every instance that takes its place.
+    taint: Arc<Taint>,
     running: Option<Running<U>>,
     /// Why it is stopped, when it is.
     stopped: String,
@@ -150,11 +161,13 @@ struct Running<U: 'static> {
 
 impl<U: Send + 'static> Callee<U> {
     /// `instance` of `component`, which lives in `store`, as a callee
-    /// called `name`. Its exports are looked up now, so that linking to it
-    /// never has to wait for a call it is busy with. When it traps,
-    /// `supervisor` decides what happens; without one, it stays stopped.
+    /// called `name`, with the labels `taint`. Its exports are looked up
+    /// now, so that linking to it never has to wait for a call it is busy
+    /// with. When it traps, `supervisor` decides what happens; without one,
+    /// it stays stopped.
     pub fn new(
         name: &str,
+        taint: Arc<Taint>,
         mut store: Store<U>,
         instance: Instance,
         component: &Component,
@@ -213,6 +226,7 @@ impl<U: Send + 'static> Callee<U> {
         Arc::new(Callee {
             live: Arc::new(squire_sched::Mutex::new(Live {
                 name: name.into(),
+                taint,
                 running: Some(Running {
                     store,
                     instance,
@@ -265,6 +279,11 @@ impl<U: Send + 'static> Live<U> {
     /// Its name, for messages.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Its labels.
+    pub fn taint(&self) -> &Arc<Taint> {
+        &self.taint
     }
 
     /// Its store and instance, unless it is stopped.
@@ -332,15 +351,23 @@ impl<U: Send + 'static> Live<U> {
     }
 
     /// Call the function with the number `func` (see [`Export::Func`])
-    /// with `params`, for `results`. If it traps, or the callee is stopped,
-    /// the call fails as `error` says.
+    /// with `params`, for `results`, for the caller whose labels are
+    /// `caller`. If the caller may not send the callee its data, the callee
+    /// traps, or the callee is stopped, the call fails as `error` says.
+    /// Whatever happens, the caller takes on the callee's labels (see
+    /// [`taint`]).
     async fn call(
         &mut self,
         func: usize,
         params: &[Val],
         results: &mut [Val],
         error: Option<ErrorResult>,
+        caller: &Arc<Taint>,
     ) -> Result<()> {
+        if let Some(refusal) = caller.refusal(&self.taint) {
+            return fail(error, results, refusal);
+        }
+        let _serving = Taint::serving(&self.taint, caller);
         let Some(running) = &mut self.running else {
             return fail(error, results, self.stopped.clone());
         };
@@ -401,6 +428,8 @@ fn fail(error: Option<ErrorResult>, results: &mut [Val], message: String) -> Res
 /// [`Links::link`] defines find it. Dropping it drops the resources the
 /// caller still holds, in their callees.
 pub struct Links<U: Send + 'static> {
+    /// The caller's labels.
+    taint: Arc<Taint>,
     providers: Vec<Provider<U>>,
     /// The next host resource type number to stand in for a callee's
     /// resource type in the caller.
@@ -497,10 +526,12 @@ async fn drop_resource<U: Send + 'static>(live: &mut Live<U>, resource: Resource
 }
 
 impl<U: Send + 'static> Links<U> {
-    /// No links yet. Dropping resources left over when the caller goes runs
-    /// on `scheduler`, counted in `cleanups`.
-    pub fn new(scheduler: Handle, cleanups: Cleanups) -> Self {
+    /// No links yet, for the caller whose labels are `taint`. Dropping
+    /// resources left over when the caller goes runs on `scheduler`,
+    /// counted in `cleanups`.
+    pub fn new(taint: Arc<Taint>, scheduler: Handle, cleanups: Cleanups) -> Self {
         Links {
+            taint,
             providers: Vec::new(),
             next_type: 0,
             scheduler,
@@ -638,9 +669,11 @@ impl<U: Send + 'static> Links<U> {
                         // go straight through.
                         linker.func_new_async(name, move |mut store, _, params, results| {
                             Box::new(async move {
-                                let callee = get(store.data_mut()).providers[provider.0].callee.clone();
+                                let links = get(store.data_mut());
+                                let callee = links.providers[provider.0].callee.clone();
+                                let caller = links.taint.clone();
                                 let mut live = callee.lock().await;
-                                live.call(index, params, results, error).await
+                                live.call(index, params, results, error, &caller).await
                             })
                         })?;
                     }
@@ -676,6 +709,12 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
     // not have taken resources out of its handles yet (they would leak).
     let callee = get(store.data_mut()).providers[provider_id.0].callee.clone();
     let mut live = callee.lock().await;
+
+    // A call the caller may not make leaves its handles as they were.
+    let caller = get(store.data_mut()).taint.clone();
+    if let Some(refusal) = caller.refusal(&live.taint) {
+        return fail(error, results, refusal);
+    }
 
     // Check every handle before taking any, so that a call that fails
     // here leaves them as they were.
@@ -729,7 +768,7 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
     })?;
     let mut returned = vec![Val::Bool(false); results.len()];
     let generation = live.generation;
-    live.call(index, &params, &mut returned, error).await?;
+    live.call(index, &params, &mut returned, error, &caller).await?;
     let returned_by = (live.generation == generation)
         .then(|| live.running.as_ref().map(|running| running.resources.clone()))
         .flatten();

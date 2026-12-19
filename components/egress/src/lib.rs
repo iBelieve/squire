@@ -20,10 +20,17 @@
 //!
 //! Each client gets an egress instance of its own, and init's graph gives
 //! that instance its configuration through `run`: the grants, extra roots,
-//! a DNS server. That is where the taint and grants milestone takes over:
-//! grants will release labeled data to hosts, and egress will check the
-//! client's labels against them ([`grants::Grants::check`] already takes
-//! them; [`client_labels`] is where they will come from).
+//! a DNS server.
+//!
+//! Egress is where labeled data would leave the machine, so it is trusted
+//! with labeled data (the taint and grants milestone): init's graph starts
+//! it `trusted`, and the kernel tells it its caller's labels. Before it
+//! looks a host up, egress asks the kernel whether the user's grants
+//! release every label its caller holds to that host
+//! (`squire:taint/release`), and refuses if not, so a refused name never
+//! leaves the machine either. A client that picks up more labels while a
+//! connection is open is asked about again before its next write. The
+//! kernel logs every release and refusal.
 //!
 //! An instance that traps and is restarted comes back with no
 //! configuration (init does not run it again), so it refuses everything:
@@ -40,6 +47,7 @@ wit_bindgen::generate!({
         "../../wit/clock.wit",
         "../../wit/virtio.wit",
         "../../wit/random.wit",
+        "../../wit/taint.wit",
         "../../wit/net.wit",
     ],
     world: "squire:net/service",
@@ -56,6 +64,7 @@ use squire::clock::{clock, wall_clock};
 use squire::console::console::print;
 use squire::net::sockets::{self, TcpConnection};
 use squire::random::entropy;
+use squire::taint::{caller, release};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -215,10 +224,10 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// The labels on the client's data: what grants must release for it to
-/// leave (the taint and grants milestone). None yet.
-fn client_labels() -> Vec<String> {
-    Vec::new()
+/// May the caller send its data to `host`? The labels released, or why
+/// not (see the module's documentation).
+fn release(host: &Host) -> Result<Vec<String>, String> {
+    release::release(&host.to_string())
 }
 
 /// A deadline `ns` from now.
@@ -344,13 +353,15 @@ impl tls::Transport for Tcp {
     }
 }
 
-/// Connect to `host` on `port` with TLS, if `config` grants it.
-fn connect(config: &Config, host: &str, port: u16) -> Result<tls::Session<Tcp>, String> {
+/// Connect to `host` on `port` with TLS, if `config` grants it and the
+/// user's grants release the caller's labels to it.
+fn connect(config: &Config, host: &str, port: u16) -> Result<Connection, String> {
     let host = Host::parse(host)?;
     if port == 0 {
         return Err("port 0 is no port".into());
     }
-    config.grants.check(&host, &client_labels())?;
+    config.grants.check(&host)?;
+    let released = release(&host)?;
     let until = deadline(CONNECT_TIMEOUT_NS);
     let settings = network_settings(until)?;
     let addresses = match &host {
@@ -373,7 +384,11 @@ fn connect(config: &Config, host: &str, port: u16) -> Result<tls::Session<Tcp>, 
             "connected to {host} ({address}:{port}) with {}",
             session.describe()
         ));
-        return Ok(session);
+        return Ok(Connection {
+            session: RefCell::new(session),
+            host,
+            released: RefCell::new(released),
+        });
     }
     Err(last_error)
 }
@@ -398,33 +413,45 @@ impl egress::Guest for Egress {
             let config = config
                 .as_ref()
                 .ok_or("egress has no configuration, so it grants nothing")?;
-            let session = connect(config, &host, port)?;
-            Ok(egress::Connection::new(Connection(RefCell::new(session))))
+            Ok(egress::Connection::new(connect(config, &host, port)?))
         })
     }
 }
 
 /// A client's TLS connection.
-pub struct Connection(RefCell<tls::Session<Tcp>>);
+pub struct Connection {
+    session: RefCell<tls::Session<Tcp>>,
+    host: Host,
+    /// The labels released to the host for this connection.
+    released: RefCell<Vec<String>>,
+}
 
 impl GuestConnection for Connection {
+    /// A client that picked up labels since its data was last released
+    /// to the host is asked about again: the user's grants must release
+    /// those too.
     fn write(&self, bytes: Vec<u8>) -> Result<(), String> {
-        self.0.borrow_mut().write(&bytes)
+        let held = caller::labels();
+        let new = held.iter().any(|label| !self.released.borrow().contains(label));
+        if new {
+            *self.released.borrow_mut() = release(&self.host)?;
+        }
+        self.session.borrow_mut().write(&bytes)
     }
 
     fn read(&self) -> Result<Option<Vec<u8>>, String> {
-        self.0.borrow_mut().read()
+        self.session.borrow_mut().read()
     }
 
     fn close(&self) -> Result<(), String> {
-        self.0.borrow_mut().close()
+        self.session.borrow_mut().close()
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
         // Best effort: the TCP connection closes either way.
-        let _ = self.0.get_mut().close();
+        let _ = self.session.get_mut().close();
     }
 }
 

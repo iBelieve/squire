@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 squire-sched.workspace = true
 wasmtime = { workspace = true, features = ["runtime", "component-model-async"] }
+# Labels (see `taint`): never held across an await.
+spin = { version = "0.12", default-features = false, features = ["spin_mutex"] }
 
 [dev-dependencies]
 squire-engine.workspace = true

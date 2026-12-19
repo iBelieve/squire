@@ -74,7 +74,13 @@ interface kernel {
     /// `spawn`), and a name stays taken while an instance with it is alive,
     /// spawned ones included. `on-trap` says what happens if it traps; a
     /// restarted instance serves calls, but does not `run` again.
-    start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<instance, string>;
+    ///
+    /// A `trusted` instance is trusted with labeled data (the taint and
+    /// grants milestone, `wit/taint.wit`): it never takes on labels, and
+    /// it can be linked to `squire:taint/caller` and `release`, to keep
+    /// labels on what it holds and to see who calls it. Every other
+    /// instance takes on the labels of the data it sees.
+    start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap, trusted: bool) -> result<instance, string>;
 
     /// Call its `run` export (from the `squire:console/app` world) with
     /// `args`, and wait for it to return. Other tasks run meanwhile. A trap
@@ -109,6 +115,7 @@ interface kernel {
 /// graph and starts and wires everything else.
 world init {
   include squire:console/app@0.1.0;
+  import squire:taint/grants@0.1.0;
   import kernel;
 }
 
@@ -122,4 +129,7 @@ world capabilities {
   import squire:hw/device@0.1.0;
   import squire:virtio/device@0.1.0;
   import squire:launch/launcher@0.1.0;
+  import squire:taint/caller@0.1.0;
+  import squire:taint/release@0.1.0;
+  import squire:taint/grants@0.1.0;
 }

@@ -2,7 +2,7 @@
 //! model's text format: a provider exporting `test:link/api` and a caller
 //! importing it.
 
-use squire_link::{Callee, Cleanups, Links, MAX_HANDLES, ProviderId, Restarted, Supervisor};
+use squire_link::{Callee, Cleanups, Labels, Links, MAX_HANDLES, ProviderId, Restarted, Supervisor, Taint};
 use squire_sched::{Clock, Handle, Scheduler};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -389,9 +389,14 @@ fn store<T>(engine: &Engine, data: T) -> Store<T> {
 
 /// Instantiate the provider, which stays stopped if it traps.
 async fn provider(engine: &Engine) -> Result<Arc<Callee<()>>> {
+    provider_with(engine, Taint::new("provider", false)).await
+}
+
+/// Instantiate the provider with the labels `taint`.
+async fn provider_with(engine: &Engine, taint: Arc<Taint>) -> Result<Arc<Callee<()>>> {
     let component = Component::new(engine, PROVIDER)?;
     let (store, instance) = instantiate(engine, &component).await?;
-    Ok(Callee::new("provider", store, instance, &component, None))
+    Ok(Callee::new("provider", taint, store, instance, &component, None))
 }
 
 /// A store with an instance of `component` in it.
@@ -437,6 +442,7 @@ async fn restarting(
     };
     let callee = Callee::new(
         "provider",
+        Taint::new("provider", false),
         store,
         instance,
         &component,
@@ -470,8 +476,28 @@ async fn link_counting(
     caller: &str,
     cleanups: &Cleanups,
 ) -> Result<(Store<Caller>, Instance, ProviderId)> {
+    link_with(
+        scheduler,
+        engine,
+        callee,
+        caller,
+        cleanups,
+        Taint::new("caller", false),
+    )
+    .await
+}
+
+/// Like [`link_counting`], with the caller's labels `taint`.
+async fn link_with(
+    scheduler: &Handle,
+    engine: &Engine,
+    callee: Arc<Callee<()>>,
+    caller: &str,
+    cleanups: &Cleanups,
+    taint: Arc<Taint>,
+) -> Result<(Store<Caller>, Instance, ProviderId)> {
     let engine = engine.clone();
-    let mut links = Links::new(scheduler.clone(), cleanups.clone());
+    let mut links = Links::new(taint, scheduler.clone(), cleanups.clone());
     let id = links.add(callee);
 
     let caller = Component::new(&engine, caller)?;
@@ -504,6 +530,115 @@ where
         .get_typed_func::<P, R>(&mut *store, name)?
         .call_async(&mut *store, params)
         .await
+}
+
+/// A provider and a caller with labels of their own, linked.
+async fn labeled(
+    scheduler: &Handle,
+    provider: Arc<Taint>,
+    caller: Arc<Taint>,
+) -> Result<(Store<Caller>, Instance, ProviderId)> {
+    let engine = engine();
+    let callee = provider_with(&engine, provider).await?;
+    link_with(
+        scheduler,
+        &engine,
+        callee,
+        &full_caller(),
+        &Cleanups::default(),
+        caller,
+    )
+    .await
+}
+
+fn labels(names: &[&str]) -> Labels {
+    Labels::of(names).unwrap()
+}
+
+#[test]
+fn a_caller_takes_on_the_labels_of_what_it_calls() -> Result<()> {
+    run(|scheduler| async move {
+        let provider = Taint::new("provider", false);
+        let caller = Taint::new("caller", false);
+        provider.add(&labels(&["user:health"]));
+        let (mut store, instance, _) = labeled(&scheduler, provider, caller.clone()).await?;
+        assert_eq!(call::<(), (u32,)>(&mut store, &instance, "add", ()).await?, (42,));
+        assert_eq!(caller.labels(), labels(&["user:health"]));
+        // Through resources too.
+        let caller = Taint::new("caller", false);
+        let provider = Taint::new("provider", false);
+        provider.add(&labels(&["user:notes"]));
+        let (mut store, instance, _) = labeled(&scheduler, provider, caller.clone()).await?;
+        assert_eq!(
+            call::<(), (u32,)>(&mut store, &instance, "counters", ()).await?,
+            (82,)
+        );
+        assert_eq!(caller.labels(), labels(&["user:notes"]));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_tainted_caller_cannot_reach_an_untainted_provider() -> Result<()> {
+    run(|scheduler| async move {
+        let provider = Taint::new("provider", false);
+        let caller = Taint::new("caller", false);
+        caller.add(&labels(&["user:contacts"]));
+        let (mut store, instance, _) = labeled(&scheduler, provider.clone(), caller).await?;
+        // A function with an error result gets the refusal as its error.
+        assert_eq!(
+            call::<(), (i32,)>(&mut store, &instance, "try-add", ()).await?,
+            (-1,)
+        );
+        // One without traps the caller.
+        let err = call::<(), (u32,)>(&mut store, &instance, "add", ())
+            .await
+            .unwrap_err();
+        let message = format!("{err:?}");
+        assert!(
+            message.contains("caller holds data labeled user:contacts, which provider may not see"),
+            "{message}"
+        );
+        // The provider saw nothing, so it took on nothing.
+        assert!(provider.labels().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn a_refused_call_leaves_the_callers_handles_alone() -> Result<()> {
+    run(|scheduler| async move {
+        let provider = Taint::new("provider", false);
+        let caller = Taint::new("caller", false);
+        let (mut store, instance, id) = labeled(&scheduler, provider, caller.clone()).await?;
+        call::<(), ()>(&mut store, &instance, "keep", ()).await?;
+        caller.add(&labels(&["private"]));
+        // `get-kept` borrows the kept counter: refused, so the caller traps,
+        // but the handle stays the caller's.
+        assert!(
+            call::<(), (u32,)>(&mut store, &instance, "get-kept", ())
+                .await
+                .is_err()
+        );
+        assert_eq!(store.data().links.handles(id), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_trusted_provider_sees_its_caller_and_takes_on_nothing() -> Result<()> {
+    run(|scheduler| async move {
+        let provider = Taint::new("provider", true);
+        let caller = Taint::new("caller", false);
+        caller.add(&labels(&["user:contacts"]));
+        let (mut store, instance, _) = labeled(&scheduler, provider.clone(), caller.clone()).await?;
+        assert_eq!(call::<(), (u32,)>(&mut store, &instance, "add", ()).await?, (42,));
+        assert!(provider.labels().is_empty());
+        // Its caller is only set while it serves the call.
+        assert!(provider.caller().is_none());
+        assert_eq!(caller.labels(), labels(&["user:contacts"]));
+        Ok(())
+    })
 }
 
 #[test]
@@ -880,7 +1015,7 @@ fn the_same_callee_gets_the_same_id() -> Result<()> {
     run(|scheduler| async move {
         let engine = engine();
         let callee = provider(&engine).await?;
-        let mut links = Links::<()>::new(scheduler, Cleanups::default());
+        let mut links = Links::<()>::new(Taint::new("caller", false), scheduler, Cleanups::default());
         let a = links.add(callee.clone());
         assert_eq!(links.add(callee), a);
         assert_ne!(links.add(provider(&engine).await?), a);

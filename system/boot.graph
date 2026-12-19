@@ -2,8 +2,10 @@
 #
 #   component NAME = PATH                    compile the component in PATH
 #   component NAME = compose SOCKET PLUG...  fuse components (fused links)
-#   instance NAME = COMPONENT [restart]      start an instance of COMPONENT,
-#                                            restarted if it traps
+#   instance NAME = COMPONENT [restart] [trusted]
+#                                            start an instance of COMPONENT,
+#                                            restarted if it traps, trusted
+#                                            with labeled data
 #       IMPORT <- kernel                     link one of its imports to the kernel
 #       IMPORT <- kernel DEVICE              or to the kernel with a device
 #       IMPORT <- INSTANCE                   or to an instance started above
@@ -11,12 +13,22 @@
 #   spawn INSTANCE [ARG...]                  the same, in a task of its own
 #   keep-compiled INSTANCE                   keep compiled code in INSTANCE's
 #                                            compile cache, across reboots
+#   grant APP LABEL HOST once|session        let APP send data labeled LABEL
+#                                            to HOST
 #
 # An instance needs a link for each of its imports, and those links are all
 # it can use: this file is the boot configuration and the security policy
 # in one. Take out a component's console link and it cannot log (it cannot
 # even start). See system/init for the details, and system/demos.graph for
 # the demos of milestones 3 to 6.
+#
+# Labels (the taint and grants milestone, wit/taint.wit): an instance
+# that reads labeled data takes on its labels, and from then on can only
+# reach the console and instances that hold them too, or are `trusted`
+# with labeled data: the store, egress and the shell, which keep labels
+# per file, check them at the network's edge, and speak for the user.
+# Only a trusted instance can be linked to the kernel's `caller` and
+# `release`; whoever holds `grants` gives grants for the user.
 
 # The block driver: a virtio driver, for the disk. It sees sectors, not
 # files. It and the store come first, so that what is compiled after them
@@ -29,11 +41,14 @@ instance disk = virtio-blk restart
 # The store: files, versions, labels and zones, in an ext4 file system on
 # the disk. Only the store reads and writes the disk. It keeps the
 # kernel's compiled code too, sealed with a key it never sees, so a reboot
-# skips compiling what it compiled before.
+# skips compiling what it compiled before. It is trusted with labeled
+# data: it taints whoever reads a file with the file's labels, and labels
+# what is written with the writer's, so it asks the kernel who calls.
 component store = system/store.wasm
-instance store = store restart
+instance store = store restart trusted
     console <- kernel
     block-device <- disk
+    caller <- kernel
 keep-compiled store
 
 # The serial driver: an ordinary component, which gets the UART's input
@@ -65,7 +80,9 @@ instance lang = lang restart
 # reaches only the hosts it was granted. Nothing but egress gets the
 # stack, and nothing gets the network but through egress. Each client
 # gets an egress instance of its own, which `run` configures: here, the
-# hosts the shell may fetch from.
+# hosts the shell may fetch from. Egress is trusted with labeled data: it
+# asks the kernel whether its caller's labels may go to a host before
+# anything leaves.
 component virtio-net = drivers/virtio-net.wasm
 instance nic = virtio-net restart
     console <- kernel
@@ -77,21 +94,25 @@ instance net = netstack restart
     entropy <- rng
     link <- nic
 component egress = services/egress.wasm
-instance shell-egress = egress
+instance shell-egress = egress trusted
     console <- kernel
     clock <- kernel
     wall-clock <- kernel
     entropy <- rng
     sockets <- net
+    caller <- kernel
+    release <- kernel
 run shell-egress allow example.com *.example.com wikipedia.org *.wikipedia.org
 
 # The shell reads what is typed through the serial driver, and runs
 # commands. Its random command reads from the entropy driver, its fetch
 # command goes out through its egress, and its squire command talks to the
-# language's REPL (and squire build to its compiler); its storage commands go to the store, and it starts
-# components from storage with the launcher.
+# language's REPL (and squire build to its compiler); its storage commands
+# go to the store, and it starts components from storage with the
+# launcher. It is the user's trusted console: reading the user's files
+# does not taint it, and it gives the user's grants.
 component shell = system/shell.wasm
-instance shell = shell
+instance shell = shell trusted
     console <- kernel
     port <- serial
     entropy <- rng
@@ -102,4 +123,5 @@ instance shell = shell
     files <- store
     zones <- store
     launcher <- kernel
+    grants <- kernel
 spawn shell

@@ -79,7 +79,7 @@ use wasmtime::{Error, Result, bail};
 
 const USAGE: &str =
     "usage: squire-mkimage build [--precompile PATH]... <compiler.wasm> <boot.img> [PATH=FILE...]
-       squire-mkimage disk [--size MIB] <disk.img> [PLACE=FILE...]
+       squire-mkimage disk [--size MIB] [--folder PLACE[=LABEL,...]]... <disk.img> [PLACE=FILE...]
        squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]";
 
 fn main() -> Result<()> {
@@ -101,17 +101,22 @@ fn main() -> Result<()> {
         }
         Some((cmd, mut args)) if cmd == "disk" => {
             let mut mib = disk::DEFAULT_MIB;
-            if let [flag, value, rest @ ..] = args
-                && flag == "--size"
+            let mut folders = Vec::new();
+            while let [flag, value, rest @ ..] = args
+                && flag.to_str().is_some_and(|f| f.starts_with("--"))
             {
-                mib = value.to_str().and_then(|v| v.parse().ok()).context(USAGE)?;
+                match (flag.to_str(), value.to_str()) {
+                    (Some("--size"), Some(value)) => mib = value.parse().ok().context(USAGE)?,
+                    (Some("--folder"), Some(value)) => folders.push(disk::parse_folder(value)?),
+                    _ => bail!("{USAGE}"),
+                }
                 args = rest;
             }
             let [out, files @ ..] = args else {
                 bail!("{USAGE}");
             };
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
-            make_disk(out, mib, &files)
+            make_disk(out, mib, &folders, &files)
         }
         Some((cmd, mut args)) if cmd == "run" => {
             let mut kind = Kind::Native;
@@ -268,8 +273,9 @@ fn cache_key() -> Result<Vec<u8>> {
 
 /// `disk`: make the disk image `out`, `mib` MiB, with `inputs` in its
 /// zones.
-fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)]) -> Result<()> {
-    let Some(manifest) = manifest(out, &format!("disk {mib} MiB"), inputs, &[])? else {
+fn make_disk(out: &Path, mib: u64, folders: &[disk::Folder], inputs: &[(String, PathBuf)]) -> Result<()> {
+    let what = format!("disk {mib} MiB, folders {folders:?}");
+    let Some(manifest) = manifest(out, &what, inputs, &[])? else {
         return Ok(());
     };
     let mut files = Vec::new();
@@ -281,7 +287,7 @@ fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)]) -> Result<()> {
         };
         files.push((place.clone(), data));
     }
-    disk::build(out, mib, &files)?;
+    disk::build(out, mib, folders, &files)?;
     fs::write(manifest_path(out), manifest)?;
     eprintln!("wrote {} ({mib} MiB, {} files)", out.display(), files.len());
     Ok(())

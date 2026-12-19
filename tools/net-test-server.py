@@ -8,11 +8,12 @@ a DNS server on the host's loopback, which QEMU's user networking puts at
 CERT and KEY (PEM) are the HTTPS server's certificate for squire.test. The
 server writes its two ports to DIR/ports ("HTTPS DNS"), each DNS question
 it gets to DIR/dns.log, and each HTTP request line and header to
-DIR/http.log. It serves until killed.
+DIR/http.log, and the body of each POST to DIR/posted.log. It serves
+until killed.
 
 DNS: squire.test and wrong-name.test are 10.0.2.2; every other name does
-not exist. HTTPS: GET /hello answers a few lines of text; anything else is
-a 404.
+not exist. HTTPS: GET /hello answers a few lines of text; POST /contacts
+takes up to 64 KiB and says how much it got; anything else is a 404.
 """
 
 import http.server
@@ -46,6 +47,23 @@ def main():
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self):
+            log("http.log", self.requestline)
+            for name, value in self.headers.items():
+                log("http.log", f"{name}: {value}")
+            length = min(int(self.headers.get("Content-Length", "0")), 65536)
+            body = self.rfile.read(length)
+            if self.path == "/contacts":
+                log("posted.log", body.decode("utf-8", "replace").rstrip("\n"))
+                reply, status = f"got {len(body)} bytes\n".encode(), 200
+            else:
+                reply, status = b"not found\n", 404
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
 
         def log_message(self, *args):
             pass

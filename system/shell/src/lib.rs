@@ -28,6 +28,12 @@
 //! from them; and the kernel's launcher, to compile components it reads
 //! from storage and start, run and stop them while the system runs.
 //!
+//! For the taint and grants milestone it is the trusted console: init's
+//! graph starts it `trusted`, so reading the user's files does not taint
+//! it, and links it to the kernel's grants, so that the user can release
+//! labeled data to hosts, see the audit log, label files and grant folders
+//! to apps (`grants.rs`).
+//!
 //! What the shell starts gets only some of the shell's own capabilities:
 //! the console, the clock and entropy, if it imports them. Nothing else:
 //! no storage, no serial port, no launcher.
@@ -38,6 +44,7 @@
 
 mod editor;
 mod fetch;
+mod grants;
 mod repl;
 
 wit_bindgen::generate!({
@@ -48,6 +55,7 @@ wit_bindgen::generate!({
         "../../wit/virtio.wit",
         "../../wit/serial.wit",
         "../../wit/random.wit",
+        "../../wit/taint.wit",
         "../../wit/net.wit",
         "../../wit/lang.wit",
         "../../wit/block.wit",
@@ -93,8 +101,9 @@ const GIVES: [&str; 3] = [
 
 /// The commands that use the shell's folder: when one fails, the store may
 /// have restarted.
-const STORAGE_COMMANDS: [&str; 13] = [
+const STORAGE_COMMANDS: [&str; 15] = [
     "ls", "cd", "cat", "write", "mkdir", "rm", "mv", "versions", "revert", "run", "spawn", "zone", "squire",
+    "label", "labels",
 ];
 
 /// The most bytes `cat` prints.
@@ -186,7 +195,7 @@ fn write(text: &str) {
 }
 
 /// The help text.
-const HELP: [&str; 26] = [
+const HELP: [&str; 36] = [
     "commands:",
     "  help              this list",
     "  echo TEXT         print TEXT",
@@ -206,6 +215,16 @@ const HELP: [&str; 26] = [
     "  mv FILE NEWPATH   move a file",
     "  versions FILE     a file's versions and labels",
     "  revert FILE N     make version N the newest again",
+    "  labels PATH       a file's or folder's labels",
+    "  label PATH LABEL  add a label (a folder's go to the files made in it)",
+    "labels and grants (reading labeled data taints a component):",
+    "  taint NAME        the labels an instance holds",
+    "  grant APP LABEL HOST [once]   let APP send data labeled LABEL to HOST",
+    "  revoke N          take back grant N",
+    "  grants            the grants in force, and folders granted to apps",
+    "  audit             what labeled data went where, or was refused",
+    "  grant-folder APP PATH   give APP a folder of your files, by its name",
+    "  revoke-folder APP NAME  take it back",
     "components:",
     "  ps                the instances alive",
     "  run FILE [ARGS]   compile the component FILE, run it, and wait",
@@ -288,6 +307,15 @@ impl State {
             },
             "versions" => self.versions(args),
             "revert" => self.revert(args),
+            "labels" => self.here().and_then(|here| grants::labels(here, args)),
+            "label" => self.here().and_then(|here| grants::label(here, args)),
+            "taint" => grants::taint(args),
+            "grant" => grants::grant(args),
+            "revoke" => grants::revoke(args),
+            "grants" => grants::list(),
+            "audit" => Ok(grants::audit()),
+            "grant-folder" => grants::grant_folder(args),
+            "revoke-folder" => grants::revoke_folder(args),
             "ps" => {
                 self.forget_done();
                 Ok(ps(&launcher::instances()))

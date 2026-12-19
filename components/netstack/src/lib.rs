@@ -26,6 +26,7 @@ wit_bindgen::generate!({
         "../../wit/clock.wit",
         "../../wit/virtio.wit",
         "../../wit/random.wit",
+        "../../wit/taint.wit",
         "../../wit/net.wit",
     ],
     world: "squire:net/stack",

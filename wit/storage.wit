@@ -16,6 +16,15 @@ package squire:storage@0.1.0;
 /// caller linked to the store through the kernel gets an error, not a
 /// trap, if the store traps. Handles from a store that trapped are gone
 /// with it: using one fails.
+///
+/// Files and folders have labels (the taint and grants milestone,
+/// `wit/taint.wit`), which only grow. A new file gets the labels of the
+/// folders it is in, or its zone's if they have none (`private` for the
+/// user's content). Reading a file taints the reader with its labels, and
+/// so does listing a folder with the folder's; writing a file adds the
+/// writer's labels to it, so labeled data stays labeled wherever it is
+/// saved. Names, sizes and versions are not labeled yet, beyond a
+/// folder's own listing.
 interface files {
   /// What is in a folder.
   variant kind {
@@ -67,6 +76,12 @@ interface files {
 
     /// Move the file `old-path` to `new-path`, both inside it.
     rename: func(old-path: string, new-path: string) -> result<_, string>;
+
+    /// Its labels: the files made in it get them.
+    labels: func() -> result<list<string>, string>;
+
+    /// Add `label` to it, for the files made in it from now on.
+    add-label: func(label: string) -> result<_, string>;
   }
 
   resource file {
@@ -91,7 +106,20 @@ interface files {
 
     /// Its labels, such as "private" for the user's content.
     labels: func() -> result<list<string>, string>;
+
+    /// Add `label` to it. A label is never taken away.
+    add-label: func(label: string) -> result<_, string>;
   }
+}
+
+/// What an app gets of the user's content: the folders the user granted
+/// it, which it gets again every time it starts (standing grants). The
+/// store knows which instance asks, by name, from the kernel.
+interface granted {
+  use files.{folder};
+
+  /// The folder called `name` that the user granted the caller.
+  open: func(name: string) -> result<folder, string>;
 }
 
 /// The zones: the system's storage, the user's content, and one private
@@ -108,6 +136,19 @@ interface zones {
 
   /// The app `name`'s private storage, made if it has none yet.
   app: func(name: string) -> result<folder, string>;
+
+  /// Grant the folder `path` of the user's zone to the instance `app`, by
+  /// name, under the folder's own name: it is there for `granted` from now
+  /// on, across reboots, until revoked. An error if there is no such
+  /// folder, the app has a folder of that name already, or there are too
+  /// many grants (64).
+  grant-folder: func(app: string, path: string) -> result<_, string>;
+
+  /// Take back the folder called `name` from `app`.
+  revoke-folder: func(app: string, name: string) -> result<_, string>;
+
+  /// The folders granted: each app, and the path of a folder it has.
+  folder-grants: func() -> result<list<tuple<string, string>>, string>;
 }
 
 /// Compiled components, kept in the system zone across reboots. The
@@ -136,7 +177,9 @@ interface compile-cache {
 world store {
   import squire:console/console@0.1.0;
   import squire:block/block-device@0.1.0;
+  import squire:taint/caller@0.1.0;
   export files;
+  export granted;
   export zones;
   export compile-cache;
 }

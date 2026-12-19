@@ -130,7 +130,9 @@ interface egress {
 
   /// Connect to `host` on `port` with TLS, and check that it is `host`
   /// (its certificate, from a root egress trusts). An error if the host is
-  /// not granted, cannot be found or reached, or is not who it says.
+  /// not granted, cannot be found or reached, or is not who it says, or if
+  /// the caller holds labeled data that the user's grants do not release
+  /// to it (asked before the host is looked up).
   connect: func(host: string, port: u16) -> result<connection, string>;
 }
 
@@ -139,11 +141,18 @@ interface egress {
 /// subdomains, or an IPv4 address), `trust CERT` (a root certificate as
 /// base64 DER, besides the built-in roots), `dns ADDRESS[:PORT]` (a DNS
 /// server instead of DHCP's).
+///
+/// Egress is trusted with labeled data (the taint and grants milestone):
+/// it asks the kernel whether its caller's labels may go to a host
+/// (`squire:taint/release`) before it looks the host up, and again before
+/// a write if the caller picked up more since (`squire:taint/caller`).
 world service {
   include squire:console/app@0.1.0;
   import squire:clock/clock@0.1.0;
   import squire:clock/wall-clock@0.1.0;
   import squire:random/entropy@0.1.0;
+  import squire:taint/caller@0.1.0;
+  import squire:taint/release@0.1.0;
   import sockets;
   export egress;
 }
