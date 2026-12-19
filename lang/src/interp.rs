@@ -1100,6 +1100,15 @@ impl Interp {
             // `take(x.f)`, `replace(x.f, new)`: change the place, for what
             // it held.
             None if builtins::is_place_form(name, args.len()) => {
+                // The place's object first, then the new value, as for an
+                // assignment: nothing is taken until both are known.
+                let object = match args[0] {
+                    Expr::Field(base, field) => match self.expr(base, env)? {
+                        Value::Object(object) => Some(object),
+                        _ => return self.fail(format!("only an object's fields can change, not .{field}")),
+                    },
+                    _ => None,
+                };
                 let new = match args.get(1) {
                     Some(value) => self.take(value, env)?,
                     None => Value::Case("None".into(), None),
@@ -1112,10 +1121,8 @@ impl Interp {
                         self.set(var, new, env);
                         Ok(old)
                     }
-                    Expr::Field(base, field) => {
-                        let Value::Object(object) = self.expr(base, env)? else {
-                            return self.fail(format!("only an object's fields can change, not .{field}"));
-                        };
+                    Expr::Field(_, field) => {
+                        let object = object.expect("an object");
                         match object.set(field, new) {
                             Some(old) => Ok(old),
                             None => self.fail(format!("{} has no field {field}", object.name)),

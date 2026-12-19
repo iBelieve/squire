@@ -1425,11 +1425,31 @@ impl FnGen {
     }
 
     /// `take(place)` or `replace(place, new)`: put the new value (None for
-    /// take) in the place, leaving what it held on the stack. The new
-    /// value is worked out first, as the interpreter does.
+    /// take) in the place, leaving what it held on the stack.
     fn change_place(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[Expr]) -> Gen {
         let ty = self.ty(c, e);
         let val = c.val(&ty);
+        // The place's object first, then the new value, as for an
+        // assignment: nothing is taken until both are known.
+        let field = match &args[0] {
+            Expr::Var(_) => None,
+            Expr::Field(object, field) => {
+                let object_ty = self.ty(c, object);
+                let Lowered::Record { ty: st, fields } = c.lower(&object_ty) else {
+                    return Err(format!("a {object_ty} has no fields"));
+                };
+                let index = fields
+                    .iter()
+                    .position(|(f, _)| f == field)
+                    .ok_or_else(|| format!("{object_ty} has no field {field}"))?
+                    as u32;
+                self.expr(c, object)?;
+                let o = self.local(reference(st));
+                self.emit(I::LocalSet(o));
+                Some((o, st, index))
+            }
+            _ => return Err(format!("{name} changes a variable or a field")),
+        };
         match args.get(1) {
             Some(new) => self.take(c, new)?,
             None => self.case(c, "None", &ty, None)?,
@@ -1437,8 +1457,23 @@ impl FnGen {
         let new = self.local(val);
         self.emit(I::LocalSet(new));
         let old = self.local(val);
-        match &args[0] {
-            Expr::Var(var) => {
+        match (&args[0], field) {
+            (_, Some((o, st, index))) => {
+                note(|| format!("call {name} field"));
+                self.emit(I::LocalGet(o));
+                self.emit(I::StructGet {
+                    struct_type_index: st,
+                    field_index: index,
+                });
+                self.emit(I::LocalSet(old));
+                self.emit(I::LocalGet(o));
+                self.emit(I::LocalGet(new));
+                self.emit(I::StructSet {
+                    struct_type_index: st,
+                    field_index: index,
+                });
+            }
+            (Expr::Var(var), None) => {
                 note(|| format!("call {name} var"));
                 match self.lookup(var) {
                     Some(binding) => {
@@ -1453,32 +1488,6 @@ impl FnGen {
                         self.set_global(c, var);
                     }
                 }
-            }
-            Expr::Field(object, field) => {
-                note(|| format!("call {name} field"));
-                let object_ty = self.ty(c, object);
-                let Lowered::Record { ty: st, fields } = c.lower(&object_ty) else {
-                    return Err(format!("a {object_ty} has no fields"));
-                };
-                let index = fields
-                    .iter()
-                    .position(|(f, _)| f == field)
-                    .ok_or_else(|| format!("{object_ty} has no field {field}"))?
-                    as u32;
-                self.expr(c, object)?;
-                let o = self.local(reference(st));
-                self.emit(I::LocalTee(o));
-                self.emit(I::StructGet {
-                    struct_type_index: st,
-                    field_index: index,
-                });
-                self.emit(I::LocalSet(old));
-                self.emit(I::LocalGet(o));
-                self.emit(I::LocalGet(new));
-                self.emit(I::StructSet {
-                    struct_type_index: st,
-                    field_index: index,
-                });
             }
             _ => return Err(format!("{name} changes a variable or a field")),
         }

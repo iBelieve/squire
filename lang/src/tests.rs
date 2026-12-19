@@ -2453,6 +2453,63 @@ fn take_and_replace_change_a_place() {
         ]),
         ["type error: self.file is lent to this match's arm, so it cannot be changed in it"]
     );
+    // The new value cannot move the place it goes into.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn eat(own f: File) -> File { f }",
+            "{ var x = File { name: \"x\" }; let w = replace(x, eat(x)); 1 }"
+        ]),
+        ["type error: x was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn eat(own h: Holder) -> File { File { name: \"e\" } }",
+            "fn t(own h: Holder) { let w = replace(h.main, eat(h)) }"
+        ]),
+        ["type error: h was moved on line 1, so it cannot be used after that"]
+    );
+    // A call in an arm cannot reach the place the arm is lent.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn Holder.close(self) { match take(self.file) { Some(f) => drop(f), None => {} } }",
+            "fn Holder.bad(self) -> Str { match self.file { Some(x) => { self.close(); x.name }, None => \"\" } }"
+        ]),
+        ["type error: self.file is lent to this match's arm, so self cannot be passed to Holder.close in it"]
+    );
+    // Nor a temporary's field, which nothing would drop.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn mk() -> Holder { Holder { file: None, main: File { name: \"m\" } } }",
+            "{ let f = take(mk().file); 1 }"
+        ]),
+        ["type error: the resource whose .file changes is made just for this: put it in a variable first"]
+    );
+    // A global's resources stay put inside functions.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "var g = Holder { file: None, main: File { name: \"m\" } }",
+            "take(g.file)"
+        ]),
+        ["type error: g is a global, which the session keeps: define it again to change what it holds"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "var g = Holder { file: None, main: File { name: \"m\" } }",
+            "fn f() { g.main = File { name: \"n\" } }"
+        ]),
+        ["type error: g is a global, which the session keeps: a function cannot swap the resources in it"]
+    );
     // A call is lent one resource once, not a resource and what is in it.
     assert_eq!(
         eval(&[

@@ -1564,6 +1564,12 @@ impl Checker {
     fn changeable_field(&mut self, base: &Expr, field: &Rc<str>) -> Checked<Ty> {
         let base_ty = self.expr(base)?;
         let field_ty = self.field_of(&base_ty, field)?;
+        // A resource made just for this would never be dropped.
+        if !is_place(base) && self.affine(&base_ty) {
+            return Err(format!(
+                "the resource whose .{field} changes is made just for this: put it in a variable first"
+            ));
+        }
         let Ty::Named(name, _) = self.resolve(&base_ty) else {
             return Err(format!("only a class's var fields can change, not .{field}"));
         };
@@ -1588,18 +1594,12 @@ impl Checker {
     /// The type of the place `expr` that `take` or `replace` changes: a
     /// `var` or a changeable field.
     fn changeable_place(&mut self, f: &str, expr: &Expr) -> Checked<Ty> {
+        if let Some(root) = self.global_resource(expr) {
+            return Err(format!(
+                "{root} is a global, which the session keeps: define it again to change what it holds"
+            ));
+        }
         let ty = match expr {
-            Expr::Var(name)
-                if self.local_at(name).is_none()
-                    && self
-                        .globals
-                        .get(&**name)
-                        .is_some_and(|g| self.affine(&g.scheme.ty)) =>
-            {
-                return Err(format!(
-                    "{name} is a global, which the session keeps: define it again to change what it holds"
-                ));
-            }
             Expr::Var(name) => match self.kind_of(name) {
                 Some(Kind::Var) => self.var(name)?,
                 Some(_) => return Err(format!("{f} changes {name}, so define it with var {name} = ...")),
@@ -1610,6 +1610,13 @@ impl Checker {
         };
         self.not_lent_place(place_path(expr), "changed")?;
         Ok(ty)
+    }
+
+    /// The global resource that the place `expr` is, or is in.
+    fn global_resource(&self, expr: &Expr) -> Option<Rc<str>> {
+        let (root, _) = place_path(expr)?;
+        let global = self.globals.get(&*root)?;
+        (self.local_at(&root).is_none() && self.affine(&global.scheme.ty)).then_some(root)
     }
 
     /// Fail if the place `expr` (or one inside it, or around it) is lent
@@ -2298,6 +2305,21 @@ impl Checker {
             .zip(params)
             .map(|(arg, param)| if self.affine(param) { place_path(arg) } else { None })
             .collect();
+        // Nor what holds a place lent to the match arm being checked: the
+        // call could change the place under the arm.
+        for path in paths.iter().flatten() {
+            if let Some(lent) = self
+                .lent_places
+                .iter()
+                .find(|lent| path.0 == lent.0 && path.1.len() < lent.1.len() && overlaps(path, lent))
+            {
+                return Err(format!(
+                    "{} is lent to this match's arm, so {} cannot be passed to {f} in it",
+                    show_path(lent),
+                    show_path(path)
+                ));
+            }
+        }
         for (i, a) in paths.iter().enumerate() {
             let Some(a) = a else { continue };
             if let Some(b) = paths[i + 1..].iter().flatten().find(|b| overlaps(a, b)) {
@@ -2605,6 +2627,16 @@ impl Checker {
                     }
                     Target::Field(base, field) => {
                         let field_ty = self.changeable_field(base, field)?;
+                        // A function cannot tell whether code that called it
+                        // is looking at what this replaces.
+                        if !self.fns.is_empty()
+                            && self.affine(&field_ty)
+                            && let Some(root) = self.global_resource(base)
+                        {
+                            return Err(format!(
+                                "{root} is a global, which the session keeps: a function cannot swap the resources in it"
+                            ));
+                        }
                         let path = place_path(base).map(|(root, mut fields)| {
                             fields.push(field.clone());
                             (root, fields)
@@ -3556,6 +3588,13 @@ impl Checker {
             } else {
                 self.expect(args[1], &ty, "the new value")?;
                 self.consume(args[1], &ty)?;
+                // The new value is worked out after the place's object, and
+                // must not move it: replace(x, eat(x)).
+                if let Some((root, _)) = place_path(args[0])
+                    && self.local_at(&root).is_some()
+                {
+                    self.var(&root)?;
+                }
             }
             return Ok(ty);
         }
