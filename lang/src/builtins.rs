@@ -633,6 +633,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "yield_now",
         walks: false,
+        method: false,
         compile: compiled::yield_now,
         doc: "yield_now()         let the other tasks waiting to run run first (it suspends: await yield_now())",
         check: |c, args| {
@@ -646,6 +647,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "at_once",
         walks: false,
+        method: false,
         compile: compiled::at_once,
         doc: "at_once(fs) -> List<T>  run the functions fs at once, for their results in order: each runs until it first waits, in turn, then all wait for the slowest (await it if any can suspend)",
         check: |c, args| {
