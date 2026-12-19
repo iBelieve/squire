@@ -220,7 +220,9 @@ impl<'d> Glue<'d> {
         let (base, squire, abi_cases) = self.variant_parts(c, ty);
         let out = f.open(I::Block(BlockType::Result(reference(base))));
         let bad = f.open(I::Block(BlockType::Empty));
-        let labels: Vec<u32> = (0..abi_cases.len()).map(|_| f.open(I::Block(BlockType::Empty))).collect();
+        let labels: Vec<u32> = (0..abi_cases.len())
+            .map(|_| f.open(I::Block(BlockType::Empty)))
+            .collect();
         f.emit(I::LocalGet(tag));
         // The innermost block's end is where case 0's code starts.
         let targets: Vec<u32> = labels.iter().rev().copied().collect();
@@ -307,7 +309,8 @@ impl<'d> Glue<'d> {
         let Lowered::List { list, array } = c.lower(&list_ty) else {
             unreachable!("a list")
         };
-        let func_ty = c.m.func_type(vec![ValType::I32, ValType::I32], vec![reference(list)]);
+        let func_ty =
+            c.m.func_type(vec![ValType::I32, ValType::I32], vec![reference(list)]);
         let index = c.m.add_func(func_ty);
         c.wit_helpers.insert(key, index);
         let mut f = FnGen::new(Rc::new([]), vec![ValType::I32, ValType::I32], Ty::Nil, false);
@@ -521,7 +524,9 @@ impl<'d> Glue<'d> {
             by_tag[*tag] = Some(abi_case);
         }
         let out = f.open(I::Block(BlockType::Empty));
-        let labels: Vec<u32> = (0..squire.len()).map(|_| f.open(I::Block(BlockType::Empty))).collect();
+        let labels: Vec<u32> = (0..squire.len())
+            .map(|_| f.open(I::Block(BlockType::Empty)))
+            .collect();
         f.emit(I::LocalGet(value));
         f.emit(I::StructGet {
             struct_type_index: base,
@@ -853,7 +858,13 @@ impl<'d> Glue<'d> {
 
     /// The export `func`, calling the Squire function `target` (after
     /// `start`), and its post-return function: their indices.
-    pub fn export(&self, c: &mut Compiler, func: &Func, target: u32, start: u32) -> Result<(u32, u32), String> {
+    pub fn export(
+        &self,
+        c: &mut Compiler,
+        func: &Func,
+        target: u32,
+        start: u32,
+    ) -> Result<(u32, u32), String> {
         let abi = self.abi();
         let (params, results) = self.core_signature(func, false);
         let vals = |cores: &[Core]| cores.iter().map(|c| core_val(*c)).collect::<Vec<_>>();

@@ -21,7 +21,8 @@ pub fn world(
     let world = resolve
         .select_world(&packages, Some(name))
         .map_err(|e| format!("finding world {name}: {e:#}"))?;
-    let (desc, names) = describe(&resolve, world, source.to_string()).map_err(|e| format!("world {name}: {e}"))?;
+    let (desc, names) =
+        describe(&resolve, world, source.to_string()).map_err(|e| format!("world {name}: {e}"))?;
     Ok((resolve, world, desc, names))
 }
 
@@ -34,9 +35,19 @@ pub fn component(source: &str, wit_dir: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// A core module of `world` as a component.
-pub fn componentize(mut core: Vec<u8>, resolve: &Resolve, world: wit_parser::WorldId) -> Result<Vec<u8>, String> {
-    wit_component::embed_component_metadata(&mut core, resolve, world, wit_component::StringEncoding::UTF8, false)
-        .map_err(|e| format!("{e:#}"))?;
+pub fn componentize(
+    mut core: Vec<u8>,
+    resolve: &Resolve,
+    world: wit_parser::WorldId,
+) -> Result<Vec<u8>, String> {
+    wit_component::embed_component_metadata(
+        &mut core,
+        resolve,
+        world,
+        wit_component::StringEncoding::UTF8,
+        false,
+    )
+    .map_err(|e| format!("{e:#}"))?;
     wit_component::ComponentEncoder::default()
         .module(&core)
         .and_then(|encoder| encoder.validate(true).encode())
@@ -47,7 +58,11 @@ pub fn componentize(mut core: Vec<u8>, resolve: &Resolve, world: wit_parser::Wor
 /// uses are in.
 pub fn load_wit(dir: &Path) -> Result<(Resolve, Vec<wit_parser::PackageId>), String> {
     let mut pending: Vec<_> = fs::read_dir(dir)
-        .and_then(|entries| entries.map(|entry| entry.map(|e| e.path())).collect::<Result<Vec<_>, _>>())
+        .and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|e| e.path()))
+                .collect::<Result<Vec<_>, _>>()
+        })
         .map_err(|e| format!("reading {}: {e}", dir.display()))?;
     pending.retain(|p| p.extension().is_some_and(|e| e == "wit"));
     pending.sort();
@@ -129,7 +144,11 @@ pub fn describe(
                 let func = Func {
                     interface: interface.as_deref().map(value_name).transpose()?,
                     name: value_name(&f.name)?,
-                    params: f.params.iter().map(|p| types.abi(&p.ty)).collect::<Result<_, _>>()?,
+                    params: f
+                        .params
+                        .iter()
+                        .map(|p| types.abi(&p.ty))
+                        .collect::<Result<_, _>>()?,
                     result: f.result.as_ref().map(|t| types.abi(t)).transpose()?,
                 };
                 if imports {
@@ -232,4 +251,3 @@ impl Types<'_> {
         })
     }
 }
-

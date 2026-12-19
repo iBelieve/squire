@@ -265,7 +265,10 @@ fn build(
                     wit,
                     interpreter: Some(runtime),
                 }) => squire::interpreted(file, runtime, wit)?,
-                Some(Squire { wit, interpreter: None }) => squire::compile(file, wit)?,
+                Some(Squire {
+                    wit,
+                    interpreter: None,
+                }) => squire::compile(file, wit)?,
                 None => bail!("{}: a Squire file needs --squire\n{USAGE}", file.display()),
             },
             _ => fs::read(file).with_context(|| format!("reading {}", file.display()))?,

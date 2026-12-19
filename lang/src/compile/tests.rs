@@ -1105,7 +1105,9 @@ impl Arg {
             Arg::Str(s) => Val::String(s.to_string()),
             Arg::Opt(a) => Val::Option(a.as_ref().map(|a| Box::new(a.val(results)))),
             Arg::Enum(name) => Val::Enum(name.to_string()),
-            Arg::Case(name, held) => Val::Variant(name.to_string(), held.as_ref().map(|a| Box::new(a.val(results)))),
+            Arg::Case(name, held) => {
+                Val::Variant(name.to_string(), held.as_ref().map(|a| Box::new(a.val(results))))
+            }
             Arg::Prev(i) => results[*i].clone(),
         }
     }
@@ -1268,7 +1270,9 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
         .instance("test:abi/console@0.1.0")
         .unwrap()
         .func_new("print", |mut store, _, params, _| {
-            let Val::String(line) = &params[0] else { panic!("a string") };
+            let Val::String(line) = &params[0] else {
+                panic!("a string")
+            };
             store.data_mut().push(line.clone());
             Ok(())
         })
@@ -1349,7 +1353,10 @@ fn worlds_agree(source: &str, steps: &[Step]) -> Vec<String> {
             .unwrap()
     };
     let compiled = world_compiled(source, steps);
-    assert_eq!(interpreted, compiled, "interpreted (left) and compiled (right) differ");
+    assert_eq!(
+        interpreted, compiled,
+        "interpreted (left) and compiled (right) differ"
+    );
     compiled
 }
 
@@ -1385,7 +1392,14 @@ fn a_world_passes_every_wit_type_both_ways() {
         ),
         (
             "take-many",
-            vec![U8(7), F32(1e30), Opt(None), Case("dot", None), Char('𝄞'), Bool(false)],
+            vec![
+                U8(7),
+                F32(1e30),
+                Opt(None),
+                Case("dot", None),
+                Char('𝄞'),
+                Bool(false),
+            ],
         ),
         ("take-color", vec![Enum("blue")]),
         ("take-color", vec![Prev(13)]),
@@ -1397,7 +1411,10 @@ fn a_world_passes_every_wit_type_both_ways() {
         ("take-s8", vec![Prev(19)]),
         ("take-all", vec![Prev(1)]),
         ("calls", vec![]),
-        ("take-many", vec![U8(1), F32(0.0), Opt(None), Prev(7), Char('x'), Bool(true)]),
+        (
+            "take-many",
+            vec![U8(1), F32(0.0), Opt(None), Prev(7), Char('x'), Bool(true)],
+        ),
     ];
     let printed = worlds_agree(&abi_source(), &steps);
     assert_eq!(printed[0], "started");
@@ -1453,7 +1470,10 @@ fn calls() -> U32 {
     let rest = abi_source();
     let rest = &rest[rest.find("fn make_all").unwrap()..];
     let rest = rest.replace("fn calls() -> U32 {\n    count\n}", "");
-    let source = format!("{source}\nvar count: U32 = u32(0)\n{}", rest.replace("Console.print", "print"));
+    let source = format!(
+        "{source}\nvar count: U32 = u32(0)\n{}",
+        rest.replace("Console.print", "print")
+    );
     let printed = worlds_agree(&source, &[("calls", vec![]), ("fail", vec![Arg::S32(9)])]);
     assert_eq!(printed, ["trap"]);
 }

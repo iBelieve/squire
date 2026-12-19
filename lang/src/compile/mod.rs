@@ -111,7 +111,10 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
 /// the runtime and the file, importing and exporting what the world does
 /// under the core names `names` gives (`wit` has the glue). `wit-component`
 /// makes it a component with the world, as for any core module.
-pub fn world_module(desc: &crate::module::Descriptor, names: &crate::module::CoreNames) -> Result<Vec<u8>, String> {
+pub fn world_module(
+    desc: &crate::module::Descriptor,
+    names: &crate::module::CoreNames,
+) -> Result<Vec<u8>, String> {
     if names.imports.len() != desc.imports.len() || names.exports.len() != desc.exports.len() {
         return Err("the world's core names do not match its functions".into());
     }

@@ -168,7 +168,9 @@ pub fn link(module: &[u8], imports: &Imports) -> Result<Vec<u8>, String> {
             }
             Payload::ElementSection(s) => {
                 let mut section = ElementSection::new();
-                remap.parse_element_section(&mut section, s.clone()).map_err(err)?;
+                remap
+                    .parse_element_section(&mut section, s.clone())
+                    .map_err(err)?;
                 out.section(&section);
             }
             Payload::DataCountSection { count, .. } => {
@@ -196,7 +198,11 @@ pub fn link(module: &[u8], imports: &Imports) -> Result<Vec<u8>, String> {
                 out.section(&section);
             }
             Payload::Version { .. } | Payload::End(_) | Payload::CustomSection(_) => {}
-            other => return Err(format!("a compiled module has a section this cannot link: {other:?}")),
+            other => {
+                return Err(format!(
+                    "a compiled module has a section this cannot link: {other:?}"
+                ));
+            }
         }
     }
     Ok(out.finish())
