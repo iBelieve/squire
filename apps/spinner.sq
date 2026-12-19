@@ -1,0 +1,31 @@
+// Spinner, written in Squire: a console app that loops forever and never
+// waits for anything (the `squire:demo/spinner` world, wit/demo.wit). It
+// reads the clock to report its progress once a second. Two instances of
+// it both make progress only because the timer preempts them (milestone
+// 6): compiled Squire code is preempted like any other.
+
+world squire:demo/spinner
+
+// How many rounds go by between looks at the clock.
+let rounds_per_look: U64 = 4096
+
+let second: U64 = 1000000000
+
+fn progress(seconds: U64, rounds: U64) -> Str {
+    "{seconds} s: {rounds} rounds"
+}
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    var next = Clock.now() + second
+    var seconds: U64 = 0
+    var rounds: U64 = 0
+    while true {
+        rounds += 1
+        if rounds % rounds_per_look == 0 && Clock.now() >= next {
+            seconds += 1
+            next += second
+            print(progress(seconds, rounds))
+        }
+    }
+    Err("the spinner stopped")
+}

@@ -179,8 +179,8 @@ See [kernel/README.md](kernel/README.md) for more.
 
 On the host, once per build:
 
-1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the Squire language's REPL (`lang`), the drivers (`drivers/pl011`, `drivers/virtio-rng`, `drivers/virtio-net`, `drivers/virtio-blk`), the store (`system/store`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`, `apps/fetch`) and the services (`components/pong`, `components/netstack`, `components/egress`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
-2. `tools/mkimage` turns them into components (packaging, not compilation), compiles each Squire file (`components/todo.sq`) to a component of its world, precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), keeping both next to the image until the compiler or mkimage changes, and packs it with the other components, the composition graphs and a new key for sealing compiled code into `boot.img`, a tar archive. `squire-mkimage disk` makes a fresh ext4 disk with the store's layout and the apps the shell can run from it.
+1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the Squire language's REPL (`lang`), the drivers (`drivers/pl011`, `drivers/virtio-rng`, `drivers/virtio-net`, `drivers/virtio-blk`), the store (`system/store`), the apps (`apps/ping`, `apps/beat`, `apps/fetch`) and the services (`components/pong`, `components/netstack`, `components/egress`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
+2. `tools/mkimage` turns them into components (packaging, not compilation), compiles each Squire file (`components/todo.sq`, and the apps written in Squire, `apps/hello.sq` and `apps/spinner.sq`) to a component of its world, precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), keeping both next to the image until the compiler or mkimage changes, and packs it with the other components, the composition graphs and a new key for sealing compiled code into `boot.img`, a tar archive. `squire-mkimage disk` makes a fresh ext4 disk with the store's layout and the apps the shell can run from it.
 
 On the device, every boot:
 
@@ -208,7 +208,7 @@ components/  Base components: on-device compiler, pong, the network stack and eg
 drivers/     Drivers, as components: the PL011 UART, virtio entropy, virtio network and virtio disks (today)
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers, the store, HTTP)
 system/      Higher-level OS: init, the composition graphs, the shell, the store and test components (today); file browser, providers (planned)
-apps/        Built-in apps (today: hello, ping, spinner, beat and fetch, squire:console components)
+apps/        Built-in apps (today: hello and spinner, written in Squire; ping, beat and fetch, in Rust; squire:console components)
 lang/        The Squire language: its REPL component (parser, type checker, interpreter, compiler), and lang/runtime, the interpreter as a component for a Squire file
 tools/       Boot image builder (mkimage), QEMU runner, dev scripts
 docs/        Design notes (planned)

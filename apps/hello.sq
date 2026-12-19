@@ -1,0 +1,36 @@
+// The first program Squire runs, now written in Squire: a component in
+// the `squire:console/app` world (wit/console.wit).
+//
+// It greets whoever its arguments name, through the console's `print`
+// import. Its arguments come from the composition graph (`run hello
+// Squire` in system/demos.graph) or the shell's `run`. squire-mkimage
+// compiles this file to a WebAssembly GC component, and the kernel
+// compiles that to native code on the device.
+world squire:console/app
+
+// Who to greet: the arguments after the program's name, or the world.
+fn greetee(args: List<Str>) -> Str {
+    if len(args) < 2 {
+        return "world"
+    }
+    join(args.slice(1, len(args)), " ")
+}
+
+// The nth Fibonacci number, counted up from 0 and 1.
+fn fib(n: Int) -> U64 {
+    var a: U64 = 0
+    var b: U64 = 1
+    for _ in 0..n {
+        let next = a + b
+        a = b
+        b = next
+    }
+    a
+}
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    print("hello from a WebAssembly component!")
+    print("hello, {greetee(args)}!")
+    print("fib(90) = {fib(90)}")
+    Ok(nil)
+}
