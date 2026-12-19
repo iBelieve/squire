@@ -1,0 +1,28 @@
+// A console app written in Squire that uses the to-do service, also
+// written in Squire: tools/qemu-test.sh runs it from
+// system/tests/squire.graph and checks what it prints. It covers both
+// ways across a component boundary: its `run` export takes a list and
+// returns a result, and its imports pass records, results and lists.
+world squire:todo/client
+
+fn show(item: Item) -> Str {
+    let mark = if item.done { "x" } else { " " }
+    "[{mark}] {item.id} {item.text}"
+}
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    for text in args.slice(1, len(args)) {
+        Todos.add(text)?
+    }
+    Todos.finish(1)?
+    for refused in [Todos.add(""), Todos.finish(99)] {
+        match refused {
+            Ok(item) => print("not refused: {show(item)}"),
+            Err(e) => print("refused: {e}"),
+        }
+    }
+    for item in Todos.all()? {
+        print(show(item))
+    }
+    Ok(nil)
+}
