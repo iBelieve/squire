@@ -91,6 +91,7 @@
   (data $d_there_are " there are")
   (data $d_hex "0123456789abcdef")
   (data $d_hex_name "hex")
+  (data $d_join "join")
 
   ;; Strings and linear memory.
 
@@ -596,19 +597,40 @@
       (call $substr (local.get $s) (local.get $start) (array.len (local.get $s))))
     (local.get $out))
 
-  ;; `join(xs, sep)`.
+  ;; `join(xs, sep)`. Measures first, then copies each piece once, so it
+  ;; takes time in proportion to the result, not its square.
   (func $join (param $list (ref null $list_str)) (param $sep (ref null $bytes)) (result (ref null $bytes))
     (local $out (ref null $bytes)) (local $i i32) (local $len i32) (local $items (ref null $arr_str))
-    (local.set $out (array.new_default $bytes (i32.const 0)))
+    (local $total i64) (local $at i32) (local $piece (ref null $bytes))
     (local.set $len (struct.get $list_str $len (local.get $list)))
     (local.set $items (struct.get $list_str $items (local.get $list)))
+    (if (i32.gt_u (local.get $len) (i32.const 1))
+      (then (local.set $total
+        (i64.mul (i64.extend_i32_u (i32.sub (local.get $len) (i32.const 1)))
+          (i64.extend_i32_u (array.len (local.get $sep)))))))
+    (block $measured
+      (loop $measure
+        (br_if $measured (i32.ge_u (local.get $i) (local.get $len)))
+        (local.set $total (i64.add (local.get $total)
+          (i64.extend_i32_u (array.len (array.get $arr_str (local.get $items) (local.get $i))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $measure)))
+    (if (i64.gt_u (local.get $total) (i64.const 1048576))
+      (then (call $fail_too_long_in (array.new_data $bytes $d_join (i32.const 0) (i32.const 4)))))
+    (local.set $out (array.new_default $bytes (i32.wrap_i64 (local.get $total))))
+    (local.set $i (i32.const 0))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
         (if (i32.gt_u (local.get $i) (i32.const 0))
-          (then (local.set $out (call $concat (local.get $out) (local.get $sep)))))
-        (local.set $out
-          (call $concat (local.get $out) (array.get $arr_str (local.get $items) (local.get $i))))
+          (then
+            (array.copy $bytes $bytes (local.get $out) (local.get $at)
+              (local.get $sep) (i32.const 0) (array.len (local.get $sep)))
+            (local.set $at (i32.add (local.get $at) (array.len (local.get $sep))))))
+        (local.set $piece (array.get $arr_str (local.get $items) (local.get $i)))
+        (array.copy $bytes $bytes (local.get $out) (local.get $at)
+          (local.get $piece) (i32.const 0) (array.len (local.get $piece)))
+        (local.set $at (i32.add (local.get $at) (array.len (local.get $piece))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $next)))
     (local.get $out))
