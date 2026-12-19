@@ -57,7 +57,8 @@ components=(
 # init and the services system/boot.graph starts, so that booting compiles
 # nothing on the device. Apps and everything else the device compiles, and
 # keeps on disk for the next boot. Native code takes room: these come to
-# about 13 MiB of the image.
+# about 22 MiB of the image (each Squire service brings an interpreter, about
+# 5.5 MiB of native code).
 precompiled=(
     system/init.wasm
     drivers/virtio-blk.wasm

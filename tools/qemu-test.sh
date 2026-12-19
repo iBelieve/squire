@@ -892,7 +892,7 @@ for name in $precompiled_names; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image " <<<"$second" ||
         fail "expected $name precompiled in the boot image in the second boot"
 done
-grep -qxF "wasm: compiled 0 components, found 0 in the compile cache, 0 on disk and 10 precompiled in the boot image" <<<"$second" ||
+grep -qxF "wasm: compiled 0 components, found 0 in the compile cache, 0 on disk and 11 precompiled in the boot image" <<<"$second" ||
     fail "expected the second boot to compile nothing"
 grep -qE "^wasm: hello \([0-9]+ bytes\) was on disk \((baseline \(Winch\)|optimized \(Cranelift\)) code, [0-9a-f]{12}\), loaded in [0-9]+ ms\$" <<<"$second" ||
     fail "expected hello from the disk in the second boot"
