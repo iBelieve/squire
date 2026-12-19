@@ -485,13 +485,6 @@ fn bit_operators_on_int() {
 }
 
 #[test]
-fn sized_integers_are_not_compiled_yet() {
-    let error = super::module("let b: U8 = 200\nprint(b)").unwrap_err();
-    assert!(error.contains("not compiled yet"), "{error}");
-    assert!(super::module("fn f(b: Bytes) -> Int { 1 }\nprint(2)").is_ok());
-}
-
-#[test]
 fn resources_are_not_compiled_yet() {
     let error = super::module("resource Log { var n: Int }\nlet l = Log { n: 1 }\nprint(l.n)").unwrap_err();
     assert!(error.contains("resources are not compiled yet"), "{error}");
@@ -753,6 +746,299 @@ fn programs_are_components_in_the_app_world() {
     };
     assert_eq!(result, Err("assert: stop".to_string()));
     assert_eq!(store.data(), &["hi 42"]);
+}
+
+// The shared test programs, `lang/programs`: each runs through the
+// interpreter and the compiler, which must agree with each other and with
+// the expected output, and together they must cover the language.
+
+/// The cases of each test program: a file holds several, between lines
+/// of `---`, each run on its own.
+fn programs() -> Vec<(std::path::PathBuf, Vec<String>)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("programs");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("lang/programs")
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "sq"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).expect("a test program");
+            (path, split_cases(&text))
+        })
+        .collect()
+}
+
+fn split_cases(text: &str) -> Vec<String> {
+    let mut cases = vec![String::new()];
+    for line in text.lines() {
+        if line == "---" {
+            cases.push(String::new());
+        } else {
+            let case = cases.last_mut().expect("a case");
+            case.push_str(line);
+            case.push('\n');
+        }
+    }
+    cases
+}
+
+/// A run as its `.out` file shows it: the lines printed, then the error
+/// it stopped with, if any.
+fn out_text(run: &Run) -> String {
+    let mut text = String::new();
+    for line in &run.0 {
+        text.push_str(line);
+        text.push('\n');
+    }
+    if let Some(error) = &run.1 {
+        text.push_str(&format!("error: {error}\n"));
+    }
+    text
+}
+
+/// Each test program's cases, run both ways, against its `.out` file
+/// (`SQUIRE_BLESS=1` writes the interpreter's output there instead).
+#[test]
+fn programs_run_the_same_both_ways() {
+    let bless = std::env::var_os("SQUIRE_BLESS").is_some();
+    let jobs: Vec<(usize, usize, String)> = programs()
+        .iter()
+        .enumerate()
+        .flat_map(|(f, (_, cases))| {
+            cases
+                .iter()
+                .enumerate()
+                .map(move |(i, case)| (f, i, case.clone()))
+        })
+        .collect();
+    let files = programs();
+    // The cases in parallel: compiling each is slow in debug builds.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = Mutex::new(vec![None; jobs.len()]);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((_, _, case)) = jobs.get(n) else { break };
+                    let owned = case.clone();
+                    let interpreted = std::thread::Builder::new()
+                        .stack_size(256 << 20)
+                        .spawn(move || interpret(&owned))
+                        .unwrap()
+                        .join()
+                        .unwrap();
+                    let got = compiled(case);
+                    results.lock().unwrap()[n] = Some((interpreted, got));
+                }
+            });
+        }
+    });
+    let results = results.into_inner().unwrap();
+    let mut failures = Vec::new();
+    for (f, (path, cases)) in files.iter().enumerate() {
+        let name = path.file_name().unwrap().to_string_lossy();
+        let mut outs = Vec::new();
+        for (i, case) in cases.iter().enumerate() {
+            let n = jobs.iter().position(|(jf, ji, _)| *jf == f && *ji == i).unwrap();
+            let (interpreted, got) = results[n].clone().expect("every case ran");
+            if got != interpreted {
+                failures.push(format!(
+                    "{name}, case {}: the compiler printed\n{}the interpreter\n{}\n{case}",
+                    i + 1,
+                    out_text(&got),
+                    out_text(&interpreted)
+                ));
+            }
+            outs.push(out_text(&interpreted));
+        }
+        let out_path = path.with_extension("out");
+        let text = outs.join("---\n");
+        if bless {
+            std::fs::write(&out_path, &text).unwrap();
+            continue;
+        }
+        let expected = std::fs::read_to_string(&out_path).unwrap_or_default();
+        if expected != text {
+            let expected = split_cases(&expected);
+            for (i, (got, case)) in outs.iter().zip(cases).enumerate() {
+                if expected.get(i) != Some(got) {
+                    failures.push(format!(
+                        "{name}, case {}: expected\n{}got\n{got}\n{case}",
+                        i + 1,
+                        expected.get(i).map_or("(nothing)\n", |s| s)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures (SQUIRE_BLESS=1 updates the .out files):\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+/// What the language has that coverage counts, but the compiler does not
+/// compile yet, so the test programs cannot cover it.
+const NOT_YET: &[&str] = &["resource"];
+
+/// The test programs together use every form of syntax, and every
+/// operator and built-in on every kind of type the checker lets it take
+/// (see `coverage`).
+#[test]
+fn programs_cover_the_language() {
+    use super::coverage;
+    use crate::types::{Ty, Width};
+    coverage::watch();
+    for (path, cases) in programs() {
+        for (i, case) in cases.iter().enumerate() {
+            if let Err(e) = super::module(case) {
+                panic!("{}, case {}: {e}\n{case}", path.display(), i + 1);
+            }
+        }
+    }
+    let seen = coverage::seen();
+
+    // What there is to cover: syntax and literals...
+    let mut wanted: std::collections::BTreeSet<String> =
+        coverage::FORMS.iter().map(|f| f.to_string()).collect();
+    for width in Width::ALL {
+        wanted.insert(format!("integer {}", width.name()));
+    }
+    // ...and each operator, indexing, loop and integer pattern on each
+    // kind of type the checker takes, trying one of each.
+    let mut checker = Checker::default();
+    checker.check_program(&parse(PRELUDE).unwrap()).unwrap();
+    let defs = "record Rec { a: Int }\nenum Shape { Dot, Box(Int) }\nclass Counter { var n: Int }\nresource Res { n: Int }";
+    checker.check_program(&parse(defs).unwrap()).unwrap();
+    let mut samples = vec![
+        Ty::Nil,
+        Ty::Bool,
+        Ty::Int,
+        Ty::Float,
+        Ty::Str,
+        Ty::Bytes,
+        Ty::Range,
+    ];
+    samples.extend(
+        Width::ALL
+            .iter()
+            .filter(|w| **w != Width::S64)
+            .map(|w| Ty::Sized(*w)),
+    );
+    for item in [
+        Ty::Int,
+        Ty::Sized(Width::U8),
+        Ty::Sized(Width::U64),
+        Ty::Float,
+        Ty::Str,
+        Ty::named("Rec", vec![]),
+    ] {
+        samples.push(Ty::list(item));
+    }
+    for name in ["Rec", "Shape", "Counter", "Res"] {
+        samples.push(Ty::named(name, vec![]));
+    }
+    samples.push(Ty::option(Ty::Int));
+    samples.push(Ty::result(Ty::Int, Ty::Str));
+    samples.push(Ty::func(vec![Ty::Int], Ty::Int));
+    let kind = |c: &Checker, ty: &Ty| coverage::kind(c, ty);
+    let probe = |checker: &mut Checker, source: String| match parse(&source) {
+        Ok(program) => checker.check_program(&program).is_ok(),
+        Err(e) => panic!("{source}: {e}"),
+    };
+    use crate::ast::BinOp::*;
+    for l in &samples {
+        for op in [
+            Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, BitAnd, BitOr, BitXor, Shl, Shr,
+        ] {
+            for r in &samples {
+                if (r != l && !matches!(op, Shl | Shr)) || (r.width().is_none() && matches!(op, Shl | Shr)) {
+                    continue;
+                }
+                if probe(
+                    &mut checker,
+                    format!("fn probe(a: {l}, b: {r}) {{ let x = a {op} b }}"),
+                ) {
+                    wanted.insert(format!("binary {op} {} {}", kind(&checker, l), kind(&checker, r)));
+                }
+            }
+        }
+        for op in ["-", "!"] {
+            if probe(&mut checker, format!("fn probe(a: {l}) {{ let x = {op}a }}")) {
+                wanted.insert(format!("unary {op} {}", kind(&checker, l)));
+            }
+        }
+        let k = kind(&checker, l);
+        for (key, source) in [
+            ("index", format!("fn probe(a: {l}) {{ let x = a[0] }}")),
+            ("index=", format!("fn probe(a: {l}) {{ a[0] = a[0] }}")),
+            (
+                "for",
+                format!("fn probe(a: {l}) {{ for x in a {{ let y = 1 }} }}"),
+            ),
+            (
+                "pattern integer",
+                format!("fn probe(a: {l}) {{ let x = match a {{ 1 => 0, _ => 1 }} }}"),
+            ),
+        ] {
+            if probe(&mut checker, source) {
+                wanted.insert(format!("{key} {k}"));
+            }
+        }
+    }
+    // ...and each built-in, by the kinds each argument can be (a built-in
+    // taking any number of anything, like print, for one argument).
+    for builtin in crate::builtins::BUILTINS {
+        let takes = |checker: &mut Checker, args: &[Ty]| (builtin.check)(checker, args).is_ok();
+        let variadic = takes(&mut checker, &[]) && takes(&mut checker, &[Ty::Int, Ty::Int, Ty::Int]);
+        let most = if variadic { 1 } else { 3 };
+        for n in 0..=most {
+            let mut args = vec![0; n];
+            loop {
+                let tys: Vec<Ty> = args.iter().map(|&i| samples[i].clone()).collect();
+                if takes(&mut checker, &tys) {
+                    wanted.insert(format!("call {}/{n}", builtin.name));
+                    for (i, ty) in tys.iter().enumerate() {
+                        wanted.insert(format!("call {}/{n} {i} {}", builtin.name, kind(&checker, ty)));
+                    }
+                }
+                // The next combination.
+                let mut i = 0;
+                while i < n {
+                    args[i] += 1;
+                    if args[i] < samples.len() {
+                        break;
+                    }
+                    args[i] = 0;
+                    i += 1;
+                }
+                if i == n {
+                    break;
+                }
+            }
+        }
+    }
+    let missing: Vec<&String> = wanted
+        .iter()
+        .filter(|w| !seen.contains(*w) && !NOT_YET.iter().any(|n| w.contains(n)))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the test programs in lang/programs do not cover {} things the language has:\n{}",
+        missing.len(),
+        missing
+            .iter()
+            .map(|m| format!("  {m}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 }
 
 #[test]
