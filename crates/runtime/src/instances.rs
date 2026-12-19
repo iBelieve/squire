@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor};
 use squire_sched::{Handle, OwnedMutexGuard};
+use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, Instance, Linker};
 use wasmtime::{Error, Store, WasmBacktrace};
 
@@ -77,25 +78,63 @@ pub(crate) struct Listed {
     pub owner: usize,
 }
 
-/// A compiled component, which init or a launcher holds a handle to.
+/// A component, which init or a launcher holds a handle to.
 pub struct Loaded {
     /// A short name for the log, such as `hello` for `apps/hello.wasm`.
     pub(crate) name: String,
     /// Its WebAssembly, for composing and optimizing.
     pub(crate) wasm: Arc<[u8]>,
-    pub(crate) compiled: Compiled,
+    /// Its code, once something needed it. Init compiles a component when
+    /// it is first started or asked for its imports, so one that is only
+    /// composed into others (a JavaScript app, whose engine alone takes
+    /// minutes to compile, composed with its WASI adapter) is never
+    /// compiled by itself. A compile that failed is not tried again: the
+    /// error stays.
+    pub(crate) compiled: Option<Result<Compiled, String>>,
 }
 
 impl Loaded {
-    /// The interfaces it imports, by full name.
-    pub(crate) fn imports(&self) -> Vec<String> {
-        let (component, _) = self.compiled.current();
-        component
-            .component_type()
-            .imports(component.engine())
-            .map(|(name, _)| name.into())
-            .collect()
+    /// Its code, compiled now if it was not before. An error is the
+    /// compiler's message.
+    pub(crate) async fn compiled(&mut self, context: &Context) -> wasmtime::Result<Result<Compiled, String>> {
+        if let Some(compiled) = &self.compiled {
+            return Ok(compiled.clone());
+        }
+        let compiled = context
+            .compiler
+            .lock()
+            .await
+            .compile(&self.name, &self.wasm)
+            .await?;
+        self.compiled = Some(compiled.clone());
+        Ok(compiled)
     }
+
+    /// The interfaces it imports, by full name, compiling it first if it
+    /// was not. An error is the compiler's message.
+    pub(crate) async fn imports(
+        &mut self,
+        context: &Context,
+    ) -> wasmtime::Result<Result<Vec<String>, String>> {
+        let compiled = match self.compiled(context).await? {
+            Ok(compiled) => compiled,
+            Err(e) => return Ok(Err(e)),
+        };
+        let (component, _) = compiled.current();
+        Ok(Ok(linkable_imports(&component)))
+    }
+}
+
+/// The imports of `component` that something has to be linked to: all
+/// but the shared modules it imports, which the kernel gives it
+/// (`crate::shared`).
+fn linkable_imports(component: &Component) -> Vec<String> {
+    component
+        .component_type()
+        .imports(component.engine())
+        .filter(|(_, item)| !matches!(item.ty, ComponentItem::Module(_)))
+        .map(|(name, _)| name.into())
+        .collect()
 }
 
 /// A running instance, which init or a launcher holds a handle to.
@@ -160,7 +199,26 @@ impl Context {
     pub(crate) async fn start(
         self: &Arc<Self>,
         name: String,
+        loaded: &mut Loaded,
+        links: Vec<(String, Provided)>,
+        restart: bool,
+        owner: usize,
+    ) -> wasmtime::Result<Result<Running, String>> {
+        let compiled = match loaded.compiled(self).await? {
+            Ok(compiled) => compiled,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(self
+            .start_compiled(name, loaded, compiled, links, restart, owner)
+            .await)
+    }
+
+    /// [`Context::start`], once `loaded` is compiled to `compiled`.
+    async fn start_compiled(
+        self: &Arc<Self>,
+        name: String,
         loaded: &Loaded,
+        compiled: Compiled,
         links: Vec<(String, Provided)>,
         restart: bool,
         owner: usize,
@@ -175,14 +233,13 @@ impl Context {
         let recipe = Recipe {
             context: self.clone(),
             name: name.clone(),
-            compiled: loaded.compiled.clone(),
+            compiled: compiled.clone(),
             links,
             stop: stop.clone(),
         };
         let callee = start(recipe, restart).await?;
         // In use: worth optimizing, if it is not yet.
-        self.optimizer
-            .started(&loaded.name, &loaded.wasm, &loaded.compiled);
+        self.optimizer.started(&loaded.name, &loaded.wasm, &compiled);
         let spawned = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         {
@@ -335,11 +392,7 @@ struct Recipe {
 async fn start(recipe: Recipe, restart: bool) -> Result<Arc<Callee<Guest>>, String> {
     let name = &recipe.name;
     let (component, _) = recipe.compiled.current();
-    let imports: Vec<String> = component
-        .component_type()
-        .imports(component.engine())
-        .map(|(name, _)| name.into())
-        .collect();
+    let imports = linkable_imports(&component);
     let links = &recipe.links;
     for (i, (interface, provider)) in links.iter().enumerate() {
         if !imports.contains(interface) {
@@ -370,7 +423,15 @@ async fn start(recipe: Recipe, restart: bool) -> Result<Arc<Callee<Guest>>, Stri
     if let Some(open) = imports.iter().find(|i| !linked(i)) {
         return Err(format!("nothing is linked to its import {open}"));
     }
+    let platform = recipe.context.platform;
+    let began = platform.now_ns();
     let (store, instance, component) = instantiate(&recipe, component).await?;
+    crate::log!(
+        platform,
+        "wasm: instantiated {name} in {} ms, with {} KiB of memory",
+        (platform.now_ns() - began) / 1_000_000,
+        store.data().limits.taken >> 10,
+    );
     let supervisor = Supervise {
         recipe,
         restart,
@@ -434,6 +495,13 @@ async fn instantiate(
             }
         };
         linked.map_err(|e| format!("cannot link {interface}: {}", e.root_cause()))?;
+    }
+    // The shared modules it imports, compiled with it.
+    for (import, module) in recipe.compiled.modules().iter() {
+        linker
+            .root()
+            .module(import, module)
+            .map_err(|e| format!("cannot link the shared module {import}: {}", e.root_cause()))?;
     }
     guest.links = kernel_links;
     let mut store = Guest::store(&engine, guest);

@@ -192,7 +192,7 @@ impl<'d> Glue<'d> {
             Char => {
                 slot(f, 0);
                 f.emit(I::I32WrapI64);
-                f.emit(I::Call(rt::func::char_str));
+                f.emit(I::Call(rt::func::check_char));
             }
             Own(_) | Borrow(_) => {
                 slot(f, 0);
@@ -405,7 +405,7 @@ impl<'d> Glue<'d> {
             F64 => f.emit(I::F64Load(mem(offset, 3))),
             Char => {
                 f.emit(I::I32Load(mem(offset, 2)));
-                f.emit(I::Call(rt::func::char_str));
+                f.emit(I::Call(rt::func::check_char));
             }
             Own(_) | Borrow(_) => {
                 f.emit(I::I32Load(mem(offset, 2)));
@@ -483,10 +483,7 @@ impl<'d> Glue<'d> {
                 f.emit(I::I64ExtendI32U);
             }
             F64 => f.emit(I::I64ReinterpretF64),
-            Char => {
-                f.emit(I::Call(rt::func::str_char));
-                f.emit(I::I64ExtendI32U);
-            }
+            Char => f.emit(I::I64ExtendI32U),
             Own(_) | Borrow(_) => {
                 self.lower_handle(c, f, ty)?;
                 f.emit(I::I64ExtendI32U);
@@ -763,10 +760,7 @@ impl<'d> Glue<'d> {
                 f.emit(I::F32Store(mem(offset, 2)));
             }
             F64 => f.emit(I::F64Store(mem(offset, 3))),
-            Char => {
-                f.emit(I::Call(rt::func::str_char));
-                f.emit(I::I32Store(mem(offset, 2)));
-            }
+            Char => f.emit(I::I32Store(mem(offset, 2))),
             Own(_) | Borrow(_) => {
                 self.lower_handle(c, f, ty)?;
                 f.emit(I::I32Store(mem(offset, 2)));
@@ -1282,7 +1276,7 @@ impl<'d> Glue<'d> {
         report(c, &mut f, &format!("{}: error: ", func.name));
         f.close();
         // The result, lowered: a value that does not fit its WIT type
-        // (a Str for a `char`) fails, as in the interpreter.
+        // fails, as in the interpreter.
         if let Some(t) = &func.result {
             let (_, in_memory) = abi.flat_results(Some(t));
             let out = f.local(core_val(results[0]));

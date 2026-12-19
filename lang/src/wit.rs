@@ -66,6 +66,18 @@ pub fn load_wit(dir: &Path) -> Result<(Resolve, Vec<wit_parser::PackageId>), Str
                 .collect::<Result<Vec<_>, _>>()
         })
         .map_err(|e| format!("reading {}: {e}", dir.display()))?;
+    // Packages from elsewhere, such as WASI's (wit/wasi), are a folder
+    // down.
+    for folder in pending.clone().iter().filter(|p| p.is_dir()) {
+        let entries = fs::read_dir(folder)
+            .and_then(|entries| {
+                entries
+                    .map(|entry| entry.map(|e| e.path()))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|e| format!("reading {}: {e}", folder.display()))?;
+        pending.extend(entries);
+    }
     pending.retain(|p| p.extension().is_some_and(|e| e == "wit"));
     pending.sort();
     let mut resolve = Resolve::default();

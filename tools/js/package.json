@@ -1,0 +1,9 @@
+{
+  "name": "squire-js-tools",
+  "private": true,
+  "description": "Builds Squire's TypeScript apps (tools/js/build.mjs)",
+  "type": "module",
+  "devDependencies": {
+    "typescript": "7.1.2"
+  }
+}

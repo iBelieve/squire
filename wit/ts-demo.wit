@@ -1,0 +1,20 @@
+package squire:ts-demo@0.1.0;
+
+/// Hello, TypeScript (`apps/ts-hello`): a console app written in
+/// TypeScript and run on SpiderMonkey (StarlingMonkey), which holds a
+/// resource of the pong service with `using` and awaits the timer, an
+/// async function. StarlingMonkey also imports some of WASI 0.3, which the
+/// graph serves by composing it with the WASI adapter
+/// (`wit/wasi-adapter.wit`).
+world hello {
+  include squire:console/app@0.1.0;
+  import squire:ping/pong@0.1.0;
+  import squire:clock/timer@0.1.0;
+}
+
+/// A second TypeScript app (`apps/ts-greet`), with only the console: its
+/// bindings differ from `hello`'s, but SpiderMonkey is the same, and the
+/// two apps share it (see `tools/mkimage`'s `--share`).
+world greet {
+  include squire:console/app@0.1.0;
+}
