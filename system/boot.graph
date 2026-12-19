@@ -59,6 +59,14 @@ instance rng = virtio-rng restart
 component lang = system/lang.wasm
 instance lang = lang restart
 
+# The to-do list: a service written in Squire (components/todo.sq).
+# squire-mkimage packed the file into the language's interpreter, as a
+# component of the WIT world the file names, so the graph starts and links
+# it like any other. It gets only the console.
+component todo = services/todo.wasm
+instance todo = todo restart
+    console <- kernel
+
 # The network: the virtio-net driver, another ordinary component; the
 # TCP/IP stack (smoltcp) on the driver's frames, with an address from
 # DHCP; and egress, the one way out, which looks names up, speaks TLS, and
@@ -87,8 +95,9 @@ run shell-egress allow example.com *.example.com wikipedia.org *.wikipedia.org
 
 # The shell reads what is typed through the serial driver, and runs
 # commands. Its random command reads from the entropy driver, its fetch
-# command goes out through its egress, and its squire command talks to the
-# language's REPL (and squire build to its compiler); its storage commands go to the store, and it starts
+# command goes out through its egress, its squire command talks to the
+# language's REPL (and squire build to its compiler), and its todo command
+# to the to-do service; its storage commands go to the store, and it starts
 # components from storage with the launcher.
 component shell = system/shell.wasm
 instance shell = shell
@@ -102,4 +111,5 @@ instance shell = shell
     files <- store
     zones <- store
     launcher <- kernel
+    todos <- todo
 spawn shell
