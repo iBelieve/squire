@@ -1,6 +1,6 @@
 //! A file that names a WIT world (`crate::module`), compiled: the glue
-//! between its Squire functions and the component model's canonical ABI,
-//! in place of the interpreter's (`lang/runtime`).
+//! between its Squire functions and the component model's canonical ABI.
+//! It does what `crate::abi` does for the interpreter's values.
 //!
 //! - Each import is a function taking and giving Squire's GC values,
 //!   which the preamble's `__host(i, ...)` calls: it copies the arguments
