@@ -21,6 +21,13 @@ pub trait Mmio: Sync {
     /// The byte at `offset` (of the configuration space).
     fn read8(&self, offset: usize) -> u8;
 
+    /// Write the 16-bit field at byte `offset` (of the configuration
+    /// space).
+    fn write16(&self, offset: usize, value: u16);
+
+    /// Write the byte at `offset` (of the configuration space).
+    fn write8(&self, offset: usize, value: u8);
+
     /// How many bytes the window has: at least [`MIN_WINDOW`], and the
     /// configuration space ends there or at `CONFIG + CONFIG_SIZE`,
     /// whichever comes first.
@@ -161,20 +168,43 @@ pub(crate) fn write64(io: &dyn Mmio, low: usize, value: u64) {
     io.write32(low + 4, (value >> 32) as u32);
 }
 
-/// The configuration field at byte `offset`, `width` bytes wide (1, 2 or
-/// 4) and aligned to it. `None` if it is not in the configuration space.
-/// (Version 2 devices want each field read at its own width.)
-pub fn read_config(io: &dyn Mmio, offset: u32, width: u8) -> Option<u32> {
+/// Where the configuration field at byte `offset`, `width` bytes wide (1,
+/// 2 or 4) and aligned to it, is in the register window. `None` if it is
+/// not in the configuration space.
+fn config_field(io: &dyn Mmio, offset: u32, width: u8) -> Option<usize> {
     let offset = offset as usize;
     let width = usize::from(width);
     let size = CONFIG_SIZE.min(io.window().saturating_sub(CONFIG));
     if !matches!(width, 1 | 2 | 4) || !offset.is_multiple_of(width) || offset + width > size {
         return None;
     }
-    let at = CONFIG + offset;
+    Some(CONFIG + offset)
+}
+
+/// The configuration field at byte `offset`, `width` bytes wide (1, 2 or
+/// 4) and aligned to it. `None` if it is not in the configuration space.
+/// (Version 2 devices want each field read at its own width.)
+pub fn read_config(io: &dyn Mmio, offset: u32, width: u8) -> Option<u32> {
+    let at = config_field(io, offset, width)?;
     Some(match width {
         1 => u32::from(io.read8(at)),
         2 => u32::from(io.read16(at)),
         _ => io.read32(at),
     })
+}
+
+/// Write `value` to the configuration field at byte `offset`, `width`
+/// bytes wide (1, 2 or 4) and aligned to it; `value` must fit. `None` if
+/// it is not in the configuration space, or does not fit. Configuration
+/// fields hold settings, never addresses (an input device's `select`, a
+/// disk's write-back cache), so a driver may write any of them: the
+/// device ignores the read-only ones.
+pub fn write_config(io: &dyn Mmio, offset: u32, width: u8, value: u32) -> Option<()> {
+    let at = config_field(io, offset, width)?;
+    match width {
+        1 => io.write8(at, u8::try_from(value).ok()?),
+        2 => io.write16(at, u16::try_from(value).ok()?),
+        _ => io.write32(at, value),
+    }
+    Some(())
 }

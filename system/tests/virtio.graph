@@ -27,3 +27,18 @@ instance rogue-2 = rogue
 instance rogue-3 = rogue
     console <- kernel
     device <- kernel uart
+
+# A GPU's driver that misbehaves on purpose, on a second GPU
+# (tools/qemu-test.sh gives QEMU two, and QEMU puts the one it was given
+# last first: the test's own is virtio-gpu, which sketch draws on, and
+# this one is tools/qemu-run.sh's). It is refused 3D and blob resources, and backings past its
+# budget; the kernel attaches a backing for it, and the device refuses one
+# for a resource that does not exist; and the kernel traps it when it makes
+# the attach request itself, with an address of its own.
+instance rogue-gpu = rogue restart
+    console <- kernel
+    device <- kernel virtio-gpu-2
+run rogue-gpu gpu-features
+run rogue-gpu gpu-budget
+run rogue-gpu gpu-backing
+run rogue-gpu gpu-attach

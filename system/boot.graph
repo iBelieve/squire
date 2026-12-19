@@ -103,3 +103,29 @@ instance shell = shell
     zones <- store
     launcher <- kernel
 spawn shell
+
+# Graphics: the GPU's driver, another ordinary component. It gets the GPU,
+# and memory for its pixels from the kernel, which attaches that memory
+# to the GPU itself: the driver never sees an address, and the kernel
+# checks every request it makes of the GPU. A driver for each input
+# device: QEMU puts the device it was given last first, so the tablet
+# (tools/qemu-run.sh adds it after the keyboard) is virtio-input. Sketch, the demo until the
+# compositor comes, draws on the screen with the pointer.
+component virtio-gpu = drivers/virtio-gpu.wasm
+instance gpu = virtio-gpu restart
+    console <- kernel
+    device <- kernel virtio-gpu
+component virtio-input = drivers/virtio-input.wasm
+instance tablet = virtio-input restart
+    console <- kernel
+    device <- kernel virtio-input
+instance keyboard = virtio-input restart
+    console <- kernel
+    device <- kernel virtio-input-2
+component sketch = apps/sketch.wasm
+instance sketch = sketch
+    console <- kernel
+    display <- gpu
+    keyboard <- keyboard
+    pointer <- tablet
+spawn sketch

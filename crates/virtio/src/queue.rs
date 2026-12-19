@@ -49,6 +49,14 @@ pub enum SubmitError {
     ReadAfterWrite { part: usize },
     /// It has more parts than the queue has room for.
     NoRoom { parts: usize, room: usize },
+    /// A GPU's chain whose first part is not a request for the device to
+    /// read (a header's worth of bytes at least).
+    NoRequest,
+    /// A GPU's request that only the kernel may make, or that the kernel
+    /// does not allow at all (see [`crate::gpu`]).
+    Forbidden { queue: usize, command: u32 },
+    /// A GPU's control queue, while the kernel's own request is on it.
+    Busy,
 }
 
 impl fmt::Display for SubmitError {
@@ -66,6 +74,18 @@ impl fmt::Display for SubmitError {
             SubmitError::NoRoom { parts, room } => {
                 write!(f, "a chain of {parts} buffers, with room for {room}")
             }
+            SubmitError::NoRequest => write!(
+                f,
+                "a GPU's chain starts with a request for the device to read, of {} bytes or more",
+                crate::gpu::HEADER
+            ),
+            SubmitError::Forbidden { queue, command } => {
+                write!(
+                    f,
+                    "request {command:#06x} on queue {queue} is not one a GPU's driver may make"
+                )
+            }
+            SubmitError::Busy => write!(f, "the kernel is attaching memory on that queue"),
         }
     }
 }

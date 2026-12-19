@@ -16,7 +16,10 @@
 # Last, system/tests/virtio.graph runs a virtio driver that misbehaves on
 # purpose, on a second entropy device: the kernel refuses everything it
 # tries, and resets the device before freeing a buffer the device had (the
-# virtio foundation). Then system/tests/net.graph, the network end to end
+# virtio foundation). On a second GPU, a GPU's driver misbehaves on
+# purpose too: it is refused 3D and backings past its budget, and trapped
+# when it makes the request that attaches memory, with an address, itself
+# (the graphics milestone). Then system/tests/net.graph, the network end to end
 # without the internet: on a second network card, a stack and an egress
 # instance of their own fetch a page over TLS from a DNS and an HTTPS
 # server this script runs on the host (tools/net-test-server.py), with a
@@ -49,6 +52,11 @@
 # The background compiler shares the CPU with the spinners, so the test runs
 # long enough after init for it to optimize the driver. The kernel powers
 # off by itself after that (`test-exit-after`), and on panic.
+#
+# Meanwhile sketch draws on the test's GPU: the test presses 2 and drags
+# QEMU's tablet across the screen, over QMP (tools/qmp.py), saves the
+# screen, and checks its pixels: a red line where the drag went, paper
+# elsewhere (the graphics milestone).
 #
 # The machine has a disk too, a fresh copy of the one tools/build-image.sh
 # makes: the virtio-blk driver and the store start first in boot.graph,
@@ -248,7 +256,8 @@ wait_for_match() {
 # the driver. Each step waits for the one before to show. Writes
 # $typing/done when it is through.
 typist() {
-    wait_for_line "wasm: init failed: 10 steps failed" || return 0
+    painter </dev/null >"$typing/painter.log" 2>&1 &
+    wait_for_line "wasm: init failed: 11 steps failed" || return 0
     printf 'help\r'
     wait_for_line "  echo TEXT         print TEXT" || return 0
     printf 'ech\x7fho hello,  squire\r'
@@ -357,7 +366,27 @@ typist() {
     wait_for_match "^built fib\\.wasm version 1 \\([0-9]+ KiB\\) in [0-9]+ ms: run fib\\.wasm runs it\$" || return 0
     printf 'run fib.wasm\r'
     wait_for_line "fib finished" || return 0
+    until [[ -e "$typing/painted" ]]; do
+        [[ -e "$typing/qemu-done" ]] && return 0
+        sleep 0.1
+    done
     touch "$typing/done"
+}
+
+# Draw in sketch through QEMU's tablet and keyboard, from its QMP socket:
+# key 2 picks red ink, and a drag draws a line a third of the way down the
+# screen. Then save the screen sketch draws on (the test's own GPU) next
+# to the log, for the checks after QEMU powers off. Writes $typing/painted
+# when it is through. Runs alongside the typist, which waits for it last.
+painter() {
+    local qmp=(python3 "$root/tools/qmp.py" "$typing/qmp.sock")
+    wait_for_match "^\[sketch\] ready: [0-9]+x[0-9]+, with a tablet, 0 to 32767\$" || return 0
+    "${qmp[@]}" key 2 || return 0
+    wait_for_line "[sketch] ink red" || return 0
+    "${qmp[@]}" drag 0.2 0.3 0.8 0.3 || return 0
+    wait_for_match "^\[sketch\] stroke of [0-9]+ points, to \(1023, 239\)\$" || return 0
+    "${qmp[@]}" screendump "$log.screen.ppm" test-gpu || return 0
+    touch "$typing/painted"
 }
 
 # The second boot's typing: the file saved in the first boot is there.
@@ -387,11 +416,16 @@ boot() {
     # The serial console is QEMU's stdin and stdout (-nographic): keys from
     # the typist, output to the log.
     SQUIRE_CMDLINE="$cmdline" SQUIRE_IMAGE="$boot_image" SQUIRE_DISK="$disk" \
-        run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" "$@" <&3 >"$log" 2>"$qemu_stderr" || status=$?
+        run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" \
+        -qmp "unix:$typing/qmp.sock,server=on,wait=off" "$@" <&3 >"$log" 2>"$qemu_stderr" || status=$?
     touch "$typing/qemu-done"
     wait "$typist_pid" || true
     exec 3>&-
     [[ -e "$typing/done" ]] && typed=yes
+    if [[ -s "$typing/painter.log" ]]; then
+        echo "Painter output:"
+        sed 's/^/  ! /' "$typing/painter.log"
+    fi
     rm -rf "$typing"
     tr -d '\r' <"$log" 2>/dev/null | sed 's/^/  | /'
     if [[ -s "$qemu_stderr" ]]; then
@@ -434,8 +468,10 @@ check_disk() {
     rm -f "$log.e2fsck" "$copy"
 }
 
+rm -f "$log.screen.ppm"
 boot "test-exit-after=$seconds -- $graphs" typist \
     -device virtio-rng-device -device virtio-rng-device \
+    -device virtio-gpu-device,id=test-gpu \
     -netdev "user,id=testnet" -device "virtio-net-device,netdev=testnet"
 check_disk
 
@@ -471,6 +507,15 @@ expected=(
     "wasm: compiled shell ("
     "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, compiler <- lang, clock <- kernel, files <- store, zones <- store, launcher <- kernel"
     "[init] spawned shell"
+    # Graphics: the GPU's and the input devices' drivers, and sketch.
+    "wasm: compiled virtio-gpu ("
+    "[init] started gpu (restarts if it traps): console <- kernel, device <- kernel virtio-gpu"
+    "wasm: compiled virtio-input ("
+    "[init] started tablet (restarts if it traps): console <- kernel, device <- kernel virtio-input"
+    "[init] started keyboard (restarts if it traps): console <- kernel, device <- kernel virtio-input-2"
+    "wasm: compiled sketch ("
+    "[init] started sketch: console <- kernel, display <- gpu, keyboard <- keyboard, pointer <- tablet"
+    "[init] spawned sketch"
     "[init] following system/demos.graph"
     "wasm: compiled hello ("
     "[init] started hello: console <- kernel"
@@ -541,6 +586,19 @@ expected=(
     "[rogue] read 64 bytes of entropy through the queue"
     "[init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already"
     "[init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0"
+    # A GPU's driver that misbehaves on purpose, on the second GPU: no 3D,
+    # no backings past its budget, and its own attach request, with an
+    # address in it, traps it. The kernel's attach works.
+    "[init] started rogue-gpu (restarts if it traps): console <- kernel, device <- kernel virtio-gpu-2"
+    "[rogue-gpu] asking for 3D (virgl): feature bit 0 needs requests the kernel does not allow drivers"
+    "[rogue-gpu] asking for blob resources: feature bit 3 needs requests the kernel does not allow drivers"
+    "[rogue-gpu] allocated 2 backings of 16 MiB, then: a GPU's driver has at most 16 backings of 32 MiB in all"
+    "[rogue-gpu] created resource 1 (reply 0x1100); the kernel attached a backing of 16384 bytes to it"
+    "[rogue-gpu] attaching a backing to resource 99: the GPU refused to attach memory to resource 99 (reply 0x1203)"
+    "[rogue-gpu] attaching the kernel's code to a resource, by address"
+    "wasm: reset virtio-gpu-2 as its driver went (requests in flight: 0)"
+    "wasm: rogue-gpu trapped: rogue-gpu submitted a bad chain: request 0x0106 on queue 0 is not one a GPU's driver may make"
+    "wasm: restarted rogue-gpu (1 of at most 5 restarts a minute)"
     # The network, end to end, on the second card: a page over TLS from
     # the test's HTTPS server, found through its DNS server.
     "[init] following system/tests/net.graph"
@@ -578,8 +636,8 @@ expected=(
     "[gc-hog] keeping 64 KiB arrays alive until the GC heap is full"
     "wasm: gc-hog trapped: GC heap out of memory: "
     "[init] line 15: gc-hog failed: trapped: GC heap out of memory: "
-    "wasm: init failed: 10 steps failed"
-    "wasm: compiled 19 components, found 1 in the compile cache and 0 on disk"
+    "wasm: init failed: 11 steps failed"
+    "wasm: compiled 22 components, found 1 in the compile cache and 0 on disk"
     # help
     "commands:"
     "  echo TEXT         print TEXT"
@@ -651,6 +709,19 @@ for pattern in "${expected[@]}"; do
 done
 
 serial=$(tr -d '\r' <"$log")
+# Graphics: the drivers started, and the screen QEMU saved shows sketch's
+# paper with the red line the tablet drew a third of the way down, and
+# paper below it.
+for ready in "[gpu] virtio-gpu driver ready: 1280x800" "[tablet] virtio-input driver ready: QEMU Virtio Tablet" \
+    "[keyboard] virtio-input driver ready: QEMU Virtio Keyboard"; do
+    has_line "$ready" || fail "expected \"$ready\""
+done
+[[ -s "$log.screen.ppm" ]] || fail "QEMU did not save the screen"
+for check in "0.5 0.3 d03030 the red line" "0.25 0.3 d03030 the red line" "0.5 0.6 f5f0e6 paper" "0.1 0.1 f5f0e6 paper"; do
+    read -r x y want what <<<"$check"
+    got=$(python3 "$root/tools/qmp.py" pixel "$log.screen.ppm" "$x" "$y")
+    [[ "$got" == "$want" ]] || fail "expected $what (#$want) at ($x, $y) of the screen, got #$got"
+done
 # Every call was timed over both kinds of link.
 for app in ping ping-fused; do
     for row in "local call (baseline)" "pong.nop" "counter.add" "new counter + drop" "echo, 16 B string" "echo, 4 KiB string"; do
@@ -676,7 +747,7 @@ grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 co
 # with Cranelift in the background (the shell too, if there was time).
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 20 && baseline == 18)) || fail "expected 18 of 20 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 23 && baseline == 21)) || fail "expected 21 of 23 components compiled to baseline code, got $baseline of $compiled"
 grep -qE "^wasm: compiled gc \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
     fail "expected the GC component compiled with Cranelift"
 grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
@@ -690,7 +761,7 @@ grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{
 # The milestone 6 check: with init done, both spinners kept counting, each
 # printing a line about once a second, though neither ever waits. Their
 # counts only go up.
-after_init=$(sed -n '/^wasm: init failed: 10 steps failed$/,$p' <<<"$serial")
+after_init=$(sed -n '/^wasm: init failed: 11 steps failed$/,$p' <<<"$serial")
 # The shell printed 40 random bytes, 32 to a line. Other tasks (the
 # spinners, the background compiler) may log between the two lines.
 sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
@@ -745,11 +816,13 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 17: rogue failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
 [init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
+wasm: rogue-gpu trapped: rogue-gpu submitted a bad chain: request 0x0106 on queue 0 is not one a GPU's driver may make
+[init] line 44: rogue-gpu failed: trapped: rogue-gpu submitted a bad chain: request 0x0106 on queue 0 is not one a GPU's driver may make
 [init] line 43: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
 [init] line 47: fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131112 bytes
 [init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131112 bytes
-wasm: init failed: 10 steps failed
+wasm: init failed: 11 steps failed
 wasm: serial trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
@@ -816,4 +889,4 @@ failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$s
 $failures"
 log=$first_log
 
-echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"
+echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a GPU driver showed a screen, where sketch drew a red line from QEMU's keyboard and tablet through input drivers, and a rogue GPU driver was refused 3D and trapped making its own attach request; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"

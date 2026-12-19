@@ -113,6 +113,60 @@ interface device {
   /// Read the configuration field at byte `offset`, 1, 2 or 4 bytes wide
   /// (aligned to its width). Traps outside the configuration space.
   read-config: func(offset: u32, width: u8) -> u32;
+
+  /// Write `value` to the configuration field at byte `offset`, 1, 2 or 4
+  /// bytes wide (aligned to its width): to choose what an input device's
+  /// configuration shows, say. Traps outside the configuration space, or
+  /// if `value` does not fit. Configuration fields hold settings, never
+  /// addresses.
+  write-config: func(offset: u32, width: u8, value: u32);
+}
+
+/// What a GPU's driver gets besides queues and buffers: memory for its
+/// resources' pixels, which only the kernel attaches.
+///
+/// A virtio GPU's requests are data, but one: attaching memory to a
+/// resource names that memory by address. So a GPU's driver never makes
+/// that request. It allocates a backing, asks the kernel to attach it, and
+/// writes pixels into it by handle; then it asks the device to copy them
+/// to the screen, with requests the kernel checks on their way to the
+/// device. Every request on the control queue must be one of the 2D ones
+/// without an address (`GET_DISPLAY_INFO`, `RESOURCE_CREATE_2D`,
+/// `RESOURCE_UNREF`, `SET_SCANOUT`, `RESOURCE_FLUSH`,
+/// `TRANSFER_TO_HOST_2D`, `RESOURCE_DETACH_BACKING`, `GET_EDID`), and on
+/// the cursor queue `UPDATE_CURSOR` or `MOVE_CURSOR`; anything else traps
+/// the driver.
+interface gpu {
+  /// Memory for a resource's pixels, up to 32 MiB, which the device sees
+  /// as one run of bytes. Once attached, the device may read it until the
+  /// driver is gone: dropping the handle then only stops the driver
+  /// writing it.
+  resource backing {
+    /// How many bytes it has.
+    size: func() -> u32;
+
+    /// Write `bytes` at byte `offset`. Traps if that goes past its end.
+    write: func(offset: u32, bytes: list<u8>);
+
+    /// Write `bytes` as rows of `row-len` bytes: the first at byte
+    /// `offset`, each of the others `stride` bytes after the one before.
+    /// That is a rectangle of an image `stride` bytes wide. Traps if a row
+    /// goes past its end, or `bytes` is not whole rows.
+    write-rows: func(offset: u32, stride: u32, row-len: u32, bytes: list<u8>);
+  }
+
+  /// A backing of `size` bytes, all zero. An error if the driver's
+  /// backings would come to more than 32 MiB (those it dropped after
+  /// attaching them count until it is gone), or the kernel has no memory
+  /// for it.
+  allocate-backing: func(size: u32) -> result<backing, string>;
+
+  /// Attach `backing` to the GPU's resource `resource-id`, which the
+  /// driver created: the kernel makes the request on the control queue,
+  /// and waits for the device's reply. The control queue must be idle (no
+  /// chain in flight). An error with the reply's type if the device
+  /// refused, such as for a resource that does not exist.
+  attach-backing: func(resource-id: u32, backing: borrow<backing>) -> result<_, string>;
 }
 
 /// A virtio driver: a component that gets a virtio device and nothing else
@@ -120,4 +174,10 @@ interface device {
 world driver {
   import squire:console/console@0.1.0;
   import device;
+}
+
+/// A GPU's driver: a virtio driver, with the GPU's memory too.
+world gpu-driver {
+  include driver;
+  import gpu;
 }
