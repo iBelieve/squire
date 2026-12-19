@@ -122,6 +122,12 @@ squire_files=(
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
+# StarlingMonkey's componentizer, built from source the first time (and
+# again when tools/js/install-starling.sh pins a newer commit), unless
+# STARLING_COMPONENTIZE names one.
+if [[ -z "${STARLING_COMPONENTIZE:-}" ]]; then
+    tools/js/install-starling.sh >&2
+fi
 if [[ ! -d tools/js/node_modules ]]; then
     npm ci --prefix tools/js --ignore-scripts --no-audit --no-fund >&2
 fi

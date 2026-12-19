@@ -5,7 +5,7 @@
 # target/starling/bin/starling-componentize, where tools/js/build.mjs finds
 # it. starlingmonkey-ng has no releases yet, so this builds it from source
 # (about 6 minutes; SpiderMonkey itself comes prebuilt). It does nothing if
-# that commit is installed already.
+# that commit is installed already. tools/build-image.sh runs it.
 #
 #   tools/js/install-starling.sh
 #
@@ -34,6 +34,7 @@ stamp="$dir/installed-commit"
 if [[ -x "$bin" && "$(cat "$stamp" 2>/dev/null)" == "$STARLING_COMMIT" ]]; then
     exit 0
 fi
+echo "building StarlingMonkey's componentizer for the TypeScript apps (once per pinned commit, about 6 minutes)" >&2
 mkdir -p "$dir/tools"
 export PATH="$dir/tools:$PATH"
 

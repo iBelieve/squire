@@ -69,6 +69,9 @@ function parseArgs(argv) {
 
 function run(command, args, what) {
     const result = spawnSync(command, args, { stdio: ["ignore", "inherit", "inherit"] });
+    if (result.error?.code === "ENOENT" && command === starling) {
+        fail(`${what}: no ${command}; run tools/js/install-starling.sh to build it, or set STARLING_COMPONENTIZE`);
+    }
     if (result.error) fail(`${what}: ${result.error.message}`);
     if (result.status !== 0) fail(`${what} failed`);
 }
