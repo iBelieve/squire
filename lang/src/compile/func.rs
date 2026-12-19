@@ -544,6 +544,15 @@ impl FnGen {
         self.close_frame(c)
     }
 
+    /// The type of a block's value: its last statement's, if that is an
+    /// expression.
+    fn block_ty(&self, c: &Compiler, block: &Block) -> Ty {
+        match block.stmts.last().map(|s| &s.kind) {
+            Some(StmtKind::Expr(e)) => self.ty(c, e),
+            _ => Ty::Nil,
+        }
+    }
+
     /// Close the innermost frame: drop what it owns. The value on the
     /// stack (the block's) stays: the code dropping is in blocks of its
     /// own, which leave what is below them alone.
@@ -1130,7 +1139,8 @@ impl FnGen {
                     None => {
                         self.open(I::If(BlockType::Empty));
                         self.block(c, then)?;
-                        self.emit(I::Drop);
+                        let ty = self.block_ty(c, then);
+                        self.discard(c, &ty)?;
                         self.close();
                         self.emit(I::I32Const(0));
                     }
@@ -1146,7 +1156,8 @@ impl FnGen {
                 let result = self.block(c, body);
                 self.loops.pop();
                 result?;
-                self.emit(I::Drop);
+                let ty = self.block_ty(c, body);
+                self.discard(c, &ty)?;
                 self.br(top);
                 self.close();
                 self.close();
@@ -1798,7 +1809,8 @@ impl FnGen {
         let result = self.block(c, body);
         self.loops.pop();
         result?;
-        self.emit(I::Drop);
+        let ty = self.block_ty(c, body);
+        self.discard(c, &ty)?;
         self.close();
         self.scopes.pop();
         self.emit(I::LocalGet(i));

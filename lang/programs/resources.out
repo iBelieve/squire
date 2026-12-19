@@ -138,3 +138,15 @@ made
 node 3
 node 2
 node 1
+---
+closing if
+closing local
+after the ifs
+closing while 1
+closing while 2
+closing for 0
+closing for 1
+0
+---
+built
+dropped 100000

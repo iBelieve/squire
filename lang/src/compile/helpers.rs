@@ -980,15 +980,104 @@ pub fn sort_u64(c: &mut Compiler) -> u32 {
 /// out): run each resource's `drop` method, if it has one, then drop its
 /// fields, the last first, as the interpreter's `drop_value`. One that
 /// fails does not stop the rest; the first failure is thrown at the end.
+///
+/// Like the interpreter's, it walks a list of what is left to drop rather
+/// than recursing, so a long chain of resources does not run out of
+/// stack: each type's [`drop_step`] drops one value and adds what it
+/// holds to the list. The list is shared, so a drop method that drops
+/// something runs a walk of its own above this one's part.
 pub fn drop(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     let val = c.val(ty);
-    helper(c, "drop", ty, vec![val], None, |c, f| {
+    let step = drop_step(c, ty)?;
+    let globals = c.owed_globals();
+    let (arr, len, error) = (globals[4], globals[5], globals[6]);
+    let push = push_owed(c, "drop push", arr, len);
+    helper(c, "drop", ty, vec![val], None, |_, f| {
         f.emit(I::LocalGet(0));
         f.emit(I::RefIsNull);
         f.open(I::If(BlockType::Empty));
         f.emit(I::Return);
         f.close();
+        // The failure of a walk this one runs inside waits until it ends.
+        let saved = f.local(reference(rt::ty::bytes));
+        f.emit(I::GlobalGet(error));
+        f.emit(I::LocalSet(saved));
+        f.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)));
+        f.emit(I::GlobalSet(error));
+        let base = f.local(ValType::I32);
+        f.emit(I::GlobalGet(len));
+        f.emit(I::LocalSet(base));
+        f.emit(I::LocalGet(0));
+        f.emit(I::RefFunc(step));
+        f.emit(I::Call(push));
+        // Until the list is back where it was: take the last, drop it.
+        let owed = f.local(reference(rt::ty::owed));
+        let done = f.open(I::Block(BlockType::Empty));
+        let top = f.open(I::Loop(BlockType::Empty));
+        f.emit(I::GlobalGet(len));
+        f.emit(I::LocalGet(base));
+        f.emit(I::I32LeS);
+        f.br_if(done);
+        f.emit(I::GlobalGet(len));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Sub);
+        f.emit(I::GlobalSet(len));
+        f.emit(I::GlobalGet(arr));
+        f.emit(I::GlobalGet(len));
+        f.emit(I::ArrayGet(rt::ty::owed_list));
+        f.emit(I::LocalSet(owed));
+        f.emit(I::GlobalGet(arr));
+        f.emit(I::GlobalGet(len));
+        f.emit(I::RefNull(HeapType::Concrete(rt::ty::owed)));
+        f.emit(I::ArraySet(rt::ty::owed_list));
+        f.emit(I::LocalGet(owed));
+        f.emit(I::StructGet {
+            struct_type_index: rt::ty::owed,
+            field_index: 0,
+        });
+        f.emit(I::LocalGet(owed));
+        f.emit(I::StructGet {
+            struct_type_index: rt::ty::owed,
+            field_index: 1,
+        });
+        f.emit(I::CallRef(rt::ty::drop_fn));
+        f.br(top);
+        f.close();
+        f.close();
         let first = f.local(reference(rt::ty::bytes));
+        f.emit(I::GlobalGet(error));
+        f.emit(I::LocalSet(first));
+        f.emit(I::LocalGet(saved));
+        f.emit(I::GlobalSet(error));
+        f.throw_first(first);
+        Ok(())
+    })
+}
+
+/// One step of [`drop`] for a value of `ty` (passed as an `anyref`): run
+/// its `drop` method, if it is a resource with one, then add what it
+/// holds to the list of what is left to drop, in order, so the last is
+/// dropped first. It throws nothing: a failure is kept for the walk.
+fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
+    let val = c.val(ty);
+    let ValType::Ref(r) = val else {
+        return Err(format!("a {ty} is not a reference"));
+    };
+    if let Some(&index) = c.helpers.get(&("drop step", ty.clone())) {
+        return Ok(index);
+    }
+    let globals = c.owed_globals();
+    let (arr, len, error) = (globals[4], globals[5], globals[6]);
+    let push = push_owed(c, "drop push", arr, len);
+    let index = helper_typed(c, "drop step", ty, rt::ty::drop_fn, |c, f| {
+        let v = f.local(val);
+        f.emit(I::LocalGet(0));
+        f.emit(I::RefCastNullable(r.heap_type));
+        f.emit(I::LocalTee(v));
+        f.emit(I::RefIsNull);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::Return);
+        f.close();
         match c.lower(ty) {
             Lowered::Record { ty: st, fields } => {
                 let Ty::Named(name, _) = ty else {
@@ -997,27 +1086,33 @@ pub fn drop(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 let method: std::rc::Rc<str> = format!("{name}.drop").into();
                 if c.fns.contains_key(&method) {
                     let func = c.instance(&method, vec![])?;
+                    let first = f.local(reference(rt::ty::bytes));
                     f.guarded(c, first, |f| {
-                        f.emit(I::LocalGet(0));
+                        f.emit(I::LocalGet(v));
                         f.emit(I::Call(func));
                         f.emit(I::Drop);
                         Ok(())
                     })?;
+                    // Kept if it is the walk's first.
+                    f.emit(I::GlobalGet(error));
+                    f.emit(I::RefIsNull);
+                    f.open(I::If(BlockType::Empty));
+                    f.emit(I::LocalGet(first));
+                    f.emit(I::GlobalSet(error));
+                    f.close();
                 }
-                for (i, (_, field)) in fields.iter().enumerate().rev() {
+                for (i, (_, field)) in fields.iter().enumerate() {
                     if !c.checker.affine(field) {
                         continue;
                     }
-                    let drop_field = drop(c, field)?;
-                    f.guarded(c, first, |f| {
-                        f.emit(I::LocalGet(0));
-                        f.emit(I::StructGet {
-                            struct_type_index: st,
-                            field_index: i as u32,
-                        });
-                        f.emit(I::Call(drop_field));
-                        Ok(())
-                    })?;
+                    let step = drop_step(c, field)?;
+                    f.emit(I::LocalGet(v));
+                    f.emit(I::StructGet {
+                        struct_type_index: st,
+                        field_index: i as u32,
+                    });
+                    f.emit(I::RefFunc(step));
+                    f.emit(I::Call(push));
                 }
             }
             Lowered::Enum { base, cases } => {
@@ -1026,8 +1121,8 @@ pub fn drop(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     if !c.checker.affine(held) {
                         continue;
                     }
-                    let drop_held = drop(c, held)?;
-                    f.emit(I::LocalGet(0));
+                    let step = drop_step(c, held)?;
+                    f.emit(I::LocalGet(v));
                     f.emit(I::StructGet {
                         struct_type_index: base,
                         field_index: 0,
@@ -1035,25 +1130,23 @@ pub fn drop(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     f.emit(I::I32Const(k as i32));
                     f.emit(I::I32Eq);
                     f.open(I::If(BlockType::Empty));
-                    let st = *st;
-                    f.guarded(c, first, |f| {
-                        f.emit(I::LocalGet(0));
-                        f.emit(I::RefCastNullable(HeapType::Concrete(st)));
-                        f.emit(I::StructGet {
-                            struct_type_index: st,
-                            field_index: 1,
-                        });
-                        f.emit(I::Call(drop_held));
-                        Ok(())
-                    })?;
+                    f.emit(I::LocalGet(v));
+                    f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
+                    f.emit(I::StructGet {
+                        struct_type_index: *st,
+                        field_index: 1,
+                    });
+                    f.emit(I::RefFunc(step));
+                    f.emit(I::Call(push));
                     f.close();
                 }
             }
             _ => return Err(format!("a {ty} holds no resource")),
         }
-        f.throw_first(first);
         Ok(())
-    })
+    })?;
+    c.m.declare(index);
+    Ok(index)
 }
 
 /// [`drop`] for a value of `ty` passed as an `anyref`, to keep in a list
@@ -1121,15 +1214,21 @@ pub fn owed_len(c: &mut Compiler, which: Owed) -> u32 {
 /// what is owed.
 pub fn owe(c: &mut Compiler, which: Owed) -> u32 {
     let (arr, len) = owed_globals(c, which);
+    let kind = match which {
+        Owed::Deferred => "owe deferred",
+        Owed::Retired => "owe retired",
+    };
+    push_owed(c, kind, arr, len)
+}
+
+/// Add a value (an `anyref`) and the function dropping it to the list in
+/// the globals `arr` and `len`.
+fn push_owed(c: &mut Compiler, kind: &'static str, arr: u32, len: u32) -> u32 {
     let anyref = ValType::Ref(wasm_encoder::RefType::ANYREF);
     let drop_fn = ValType::Ref(wasm_encoder::RefType {
         nullable: false,
         heap_type: HeapType::Concrete(rt::ty::drop_fn),
     });
-    let kind = match which {
-        Owed::Deferred => "owe deferred",
-        Owed::Retired => "owe retired",
-    };
     helper(c, kind, &Ty::Nil, vec![anyref, drop_fn], None, |_, f| {
         let grown = f.local(reference(rt::ty::owed_list));
         // Full (or not made yet): twice as big, and room for a few more.
