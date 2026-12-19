@@ -1998,6 +1998,8 @@ dependencies = [
  "squire-store",
  "tar",
  "target-lexicon",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
  "wasmtime",
  "wat",
  "wit-component 0.264.0",
@@ -2014,6 +2016,7 @@ dependencies = [
  "squire-link",
  "squire-sched",
  "squire-virtio",
+ "wasmparser 0.258.3",
  "wasmtime",
 ]
 

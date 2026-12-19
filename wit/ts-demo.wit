@@ -11,3 +11,10 @@ world hello {
   import squire:ping/pong@0.1.0;
   import squire:clock/timer@0.1.0;
 }
+
+/// A second TypeScript app (`apps/ts-greet`), with only the console: its
+/// bindings differ from `hello`'s, but SpiderMonkey is the same, and the
+/// two apps share it (see `tools/mkimage`'s `--share`).
+world greet {
+  include squire:console/app@0.1.0;
+}

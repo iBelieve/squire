@@ -23,5 +23,8 @@ target-lexicon = "0.13.5"
 # host is.
 wasmtime = { workspace = true, features = ["cranelift", "winch", "all-arch", "runtime", "component-model-async", "pulley", "std"] }
 wit-component.workspace = true
+# `--share`: taking a JavaScript engine out of the apps that carry it.
+wasm-encoder = { workspace = true, features = ["wasmparser", "component-model"] }
+wasmparser.workspace = true
 # Hand-written test components, in the WebAssembly text format.
 wat = "1.264.0"

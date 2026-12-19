@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor};
 use squire_sched::{Handle, OwnedMutexGuard};
+use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, Instance, Linker};
 use wasmtime::{Error, Store, WasmBacktrace};
 
@@ -123,12 +124,20 @@ impl Loaded {
             Err(e) => return Ok(Err(e)),
         };
         let (component, _) = compiled.current();
-        Ok(Ok(component
-            .component_type()
-            .imports(component.engine())
-            .map(|(name, _)| name.into())
-            .collect()))
+        Ok(Ok(linkable_imports(&component)))
     }
+}
+
+/// The imports of `component` that something has to be linked to: all
+/// but the shared modules it imports, which the kernel gives it
+/// (`crate::shared`).
+fn linkable_imports(component: &Component) -> Vec<String> {
+    component
+        .component_type()
+        .imports(component.engine())
+        .filter(|(_, item)| !matches!(item.ty, ComponentItem::Module(_)))
+        .map(|(name, _)| name.into())
+        .collect()
 }
 
 /// A running instance, which init or a launcher holds a handle to.
@@ -386,11 +395,7 @@ struct Recipe {
 async fn start(recipe: Recipe, restart: bool) -> Result<Arc<Callee<Guest>>, String> {
     let name = &recipe.name;
     let (component, _) = recipe.compiled.current();
-    let imports: Vec<String> = component
-        .component_type()
-        .imports(component.engine())
-        .map(|(name, _)| name.into())
-        .collect();
+    let imports = linkable_imports(&component);
     let links = &recipe.links;
     for (i, (interface, provider)) in links.iter().enumerate() {
         if !imports.contains(interface) {
@@ -493,6 +498,13 @@ async fn instantiate(
             }
         };
         linked.map_err(|e| format!("cannot link {interface}: {}", e.root_cause()))?;
+    }
+    // The shared modules it imports, compiled with it.
+    for (import, module) in recipe.compiled.modules().iter() {
+        linker
+            .root()
+            .module(import, module)
+            .map_err(|e| format!("cannot link the shared module {import}: {}", e.root_cause()))?;
     }
     guest.links = kernel_links;
     let mut store = Guest::store(&engine, guest);

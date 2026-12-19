@@ -7,7 +7,9 @@
 # system/tests/ts.graph: a TypeScript app (apps/ts-hello), componentized
 # with StarlingMonkey and composed with the WASI adapter, holds a resource
 # of the pong service with `using` and awaits the timer (the TypeScript
-# milestone, step 1). Then system/demos.graph: hello
+# milestone, step 1), and a second one (apps/ts-greet) prints from its
+# snapshot; both run on one copy of SpiderMonkey, a shared module that the
+# boot image has precompiled. Then system/demos.graph: hello
 # greets the argument the graph gives it through its console link; ping
 # calls a shared pong instance over kernel links, then a copy of itself
 # composed with pong on the device (fused links), timing its calls both
@@ -479,21 +481,26 @@ expected=(
     "wasm: shell ("
     "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, compiler <- lang, clock <- kernel, files <- store, zones <- store, launcher <- kernel"
     "[init] spawned shell"
-    # TypeScript (system/tests/ts.graph): the app composed with the WASI
-    # adapter, and only that composition compiled, SpiderMonkey and all.
+    # TypeScript (system/tests/ts.graph): each app composed with the WASI
+    # adapter, and only that composition compiled, without SpiderMonkey,
+    # which both import from the boot image, precompiled.
     "[init] following system/tests/ts.graph"
     "[init] started rng-4 (restarts if it traps): console <- kernel, device <- kernel virtio-rng-4"
     "wasm: compiled pong ("
     "[init] started ts-pong, with no links"
     "wasm: composing ts-hello+wasi on the device (fused links)"
     "wasm: compiled ts-hello+wasi ("
-    "wasm: ts-hello+wasi is too big to keep on disk ("
     "wasm: instantiated ts-hello in "
-    "wasm: ts-hello+wasi ("
     "[init] started ts-hello: console <- kernel, clock <- kernel, timer <- kernel, wall-clock <- kernel, entropy <- rng-4, pong <- ts-pong"
     "[ts-hello] hello, TypeScript, from TypeScript: waited "
     "[ts-hello] the counter was dropped at the end of its block (using)"
     "[init] ts-hello finished"
+    "wasm: composing ts-greet+wasi on the device (fused links)"
+    "wasm: compiled ts-greet+wasi ("
+    "wasm: instantiated ts-greet in "
+    "[init] started ts-greet: console <- kernel, clock <- kernel, timer <- kernel, wall-clock <- kernel, entropy <- rng-4"
+    "[ts-greet] hello, TypeScript; bonjour, TypeScript; こんにちは, TypeScript (3 languages, from the snapshot)"
+    "[init] ts-greet finished"
     "[init] following system/demos.graph"
     "wasm: compiled hello ("
     "[init] started hello: console <- kernel"
@@ -602,7 +609,7 @@ expected=(
     "wasm: gc-hog trapped: GC heap out of memory: "
     "[init] line 15: gc-hog failed: trapped: GC heap out of memory: "
     "wasm: init failed: 10 steps failed"
-    "wasm: compiled 11 components, found 1 in the compile cache, 0 on disk and 9 precompiled in the boot image"
+    "wasm: compiled 12 components, found 1 in the compile cache, 0 on disk and 9 precompiled in the boot image"
     # help
     "commands:"
     "  echo TEXT         print TEXT"
@@ -703,24 +710,35 @@ for name in $precompiled_names; do
     ! grep -qE "^wasm: compiled $name \(" <<<"$serial" || fail "$name was compiled on the device"
 done
 # Everything else was compiled with Winch first but the GC components,
-# which Winch cannot compile (gc and the compiled fib.sq), and the driver
-# again with Cranelift in the background.
+# which Winch cannot compile (gc and the compiled fib.sq), and the
+# TypeScript apps, which share an engine precompiled with Cranelift, and
+# the driver again with Cranelift in the background.
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 12 && baseline == 10)) || fail "expected 10 of 12 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 13 && baseline == 9)) || fail "expected 9 of 13 components compiled to baseline code, got $baseline of $compiled"
 grep -qE "^wasm: compiled gc \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
     fail "expected the GC component compiled with Cranelift"
 grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
     fail "expected Winch to refuse the GC component for its GC"
 grep -qE "^wasm: optimized pl011 in the background in [0-9]+ ms" <<<"$serial" ||
     fail "expected the driver to be optimized in the background"
-# The TypeScript app was only composed, so only the composition was
-# compiled; it is too big to optimize in the background. Its wait took at
-# least the 50 ms it asked for.
-! grep -qF "wasm: compiled ts-hello (" <<<"$serial" ||
-    fail "the TypeScript app was compiled by itself, not only composed"
-grep -qE "^wasm: ts-hello\+wasi \([0-9]+ bytes\) is too big to optimize in the background" <<<"$serial" ||
-    fail "expected the TypeScript app to keep its baseline code"
+# The TypeScript apps were only composed, so only the compositions were
+# compiled, and without SpiderMonkey: the boot image has it once, as a
+# shared module, precompiled, and the device never compiled it. Each app
+# compiled to Cranelift's code (the engine's tier), less than 12 MB with
+# its snapshot (it was 22 MB, engine and all), and linked the engine. The
+# hello app's wait took at least the 50 ms it asked for.
+grep -qE "^wasm: loaded 1 shared modules precompiled in the boot image \([0-9]+ KiB of optimized \(Cranelift\) code\)" <<<"$serial" ||
+    fail "expected the shared JavaScript engine precompiled in the boot image"
+! grep -qF "wasm: compiled the shared module" <<<"$serial" ||
+    fail "the device compiled the shared JavaScript engine"
+for app in ts-hello ts-greet; do
+    ! grep -qF "wasm: compiled $app (" <<<"$serial" ||
+        fail "the TypeScript app $app was compiled by itself, not only composed"
+    size=$(sed -nE "s/^wasm: compiled $app\+wasi \(([0-9]+) bytes\) to optimized \(Cranelift\) code on the device in [0-9]+ ms \([0-9]+ preemptions\), sharing 1 modules\$/\1/p" <<<"$serial")
+    [[ -n "$size" ]] || fail "expected $app+wasi compiled to optimized code, sharing the engine"
+    ((size < 12000000)) || fail "expected $app+wasi without its engine, not $size bytes"
+done
 waited=$(sed -nE 's/^\[ts-hello\] hello, TypeScript, from TypeScript: waited ([0-9]+) ms.*/\1/p' <<<"$serial")
 [[ -n "$waited" && "$waited" -ge 50 ]] || fail "expected the TypeScript app to wait at least 50 ms, not ${waited:-?}"
 [[ $(grep -cF "wasm: compiled ping+pong (" <<<"$serial") -eq 1 ]] ||
@@ -818,16 +836,20 @@ if [[ "${SQUIRE_TEST_MOUNT:-0}" == 1 ]]; then
     mounted="; Linux mounted it and read the saved file's blob"
 fi
 
-# Second boot, the same disk: the components compiled after the store
-# started in the first boot come from the disk now (the serial driver),
-# and the rest from the boot image again: the device compiles nothing.
+# Second boot, the same disk, with the TypeScript apps too: the components
+# compiled after the store started in the first boot come from the disk now
+# (the serial driver, pong and the two apps, which link the engine from
+# the boot image), and the rest from the boot image again: the device
+# compiles nothing.
 # When the first boot powered off before it saved Cranelift's code, the
 # second optimizes the driver again in the background and saves it through
 # the store, and the shell's cat waits its turn at the store: on a slow CI
 # runner, that took more than 5 seconds, so the second boot gets 30.
 first_log=$log
 log="$log.second"
-boot "test-exit-after=30 -- system/boot.graph" second_typist
+# The same entropy devices: ts.graph's driver takes the fourth.
+boot "test-exit-after=30 -- system/boot.graph system/tests/ts.graph" second_typist \
+    -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device
 check_disk
 expected=(
     "wasm: virtio-blk ("
@@ -837,6 +859,10 @@ expected=(
     "wasm: virtio-rng ("
     "wasm: lang ("
     "wasm: shell ("
+    "wasm: ts-hello+wasi ("
+    "[ts-hello] the counter was dropped at the end of its block (using)"
+    "wasm: ts-greet+wasi ("
+    "[ts-greet] hello, TypeScript; bonjour, TypeScript; こんにちは, TypeScript (3 languages, from the snapshot)"
     "wasm: init finished"
     "first"
     "test run complete"
@@ -852,10 +878,17 @@ for name in $precompiled_names; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image " <<<"$second" ||
         fail "expected $name precompiled in the boot image in the second boot"
 done
-grep -qxF "wasm: compiled 0 components, found 0 in the compile cache, 1 on disk and 9 precompiled in the boot image" <<<"$second" ||
+grep -qxF "wasm: compiled 0 components, found 0 in the compile cache, 4 on disk and 9 precompiled in the boot image" <<<"$second" ||
     fail "expected the second boot to compile nothing"
-grep -qE "^wasm: pl011 \([0-9]+ bytes\) was on disk \((baseline \(Winch\)|optimized \(Cranelift\)) code, [0-9a-f]{12}\), loaded in [0-9]+ ms\$" <<<"$second" ||
-    fail "expected pl011 from the disk in the second boot"
+for name in pl011 pong; do
+    grep -qE "^wasm: $name \([0-9]+ bytes\) was on disk \((baseline \(Winch\)|optimized \(Cranelift\)) code, [0-9a-f]{12}\), loaded in [0-9]+ ms\$" <<<"$second" ||
+        fail "expected $name from the disk in the second boot"
+done
+# The TypeScript apps too, each with the engine from the boot image.
+for app in ts-hello ts-greet; do
+    grep -qE "^wasm: $app\+wasi \([0-9]+ bytes\) was on disk \(optimized \(Cranelift\) code, [0-9a-f]{12}, sharing 1 modules\), loaded in [0-9]+ ms\$" <<<"$second" ||
+        fail "expected $app+wasi from the disk in the second boot"
+done
 failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$second" || true)
 [[ -z "$failures" ]] || fail "unexpected failures in the second boot:
 $failures"

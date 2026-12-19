@@ -19,6 +19,7 @@
 //! nothing to do for it. With `code=pulley` it is not used.
 
 use crate::compiler::{Code, Compiled, Engines};
+use crate::shared::Modules;
 use crate::{File, Platform, log};
 use alloc::format;
 use alloc::string::String;
@@ -60,6 +61,8 @@ impl Precompiled {
     /// components are native code for the device: the code was compiled
     /// for `squire_engine::DEVICE_TARGET`. Code that will not load is
     /// reported and left out (the device compiles the component then).
+    /// The code of shared modules (`crate::shared`), named by the hash of
+    /// one of `modules`, goes to `modules`.
     ///
     /// # Safety
     ///
@@ -72,6 +75,7 @@ impl Precompiled {
         code: Code,
         platform: &'static dyn Platform,
         files: &[File<'_>],
+        modules: &Modules,
     ) -> Self {
         let mut precompiled = Self::none();
         if code == Code::Pulley || engines.target != squire_engine::DEVICE_TARGET {
@@ -79,6 +83,7 @@ impl Precompiled {
         }
         let start = platform.now_ns();
         let mut bytes = 0;
+        let (mut modules_loaded, mut module_bytes) = (0, 0);
         for file in files {
             let Some(hash) = file
                 .name
@@ -88,6 +93,23 @@ impl Precompiled {
             else {
                 continue;
             };
+            // A shared module's code (`crate::shared`), which the image
+            // has the module of by the same hash.
+            if let Some(module) = modules.by_hash(&hash) {
+                // SAFETY: as for components, below.
+                match unsafe { wasmtime::Module::deserialize(&engines.optimized, file.data) } {
+                    Ok(code) => {
+                        modules_loaded += 1;
+                        module_bytes += file.data.len();
+                        modules.add(&module, Tier::Optimized, code);
+                    }
+                    Err(e) => platform.report(
+                        &format!("wasm: cannot load {} from the boot image: ", file.name),
+                        &format!("{e:?}"),
+                    ),
+                }
+                continue;
+            }
             // SAFETY: the caller vouches for the boot image (see above);
             // mkimage compiled this code for the optimized tier's
             // configuration and the device's target, and Wasmtime checks
@@ -104,6 +126,15 @@ impl Precompiled {
                     &format!("{e:?}"),
                 ),
             }
+        }
+        if modules_loaded > 0 {
+            log!(
+                platform,
+                "wasm: loaded {modules_loaded} shared modules precompiled in the boot image ({} KiB of {} code) in {} ms",
+                module_bytes >> 10,
+                Tier::Optimized.name(),
+                (platform.now_ns() - start) / 1_000_000,
+            );
         }
         if !precompiled.entries.is_empty() {
             log!(
@@ -133,7 +164,7 @@ impl Precompiled {
 }
 
 /// The 32 bytes of a SHA-256 written in 64 lowercase hex digits.
-fn parse_hash(hex: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_hash(hex: &str) -> Option<[u8; 32]> {
     let digits = hex.as_bytes();
     if digits.len() != 64 {
         return None;

@@ -58,6 +58,16 @@ components=(
 # module, and the WIT files of the world and the packages it uses.
 js_apps=(
     "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
+    "apps/ts-greet.wasm squire:ts-demo/greet apps/ts-greet/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
+)
+
+# The components that carry a JavaScript engine (the TypeScript apps):
+# tools/mkimage takes the engine out of each (`--share`), so the image has
+# one, precompiled, which every app imports, and each app only its own
+# snapshot (squire_runtime::shared). About 73 MiB of native code, once.
+shared=(
+    apps/ts-hello.wasm
+    apps/ts-greet.wasm
 )
 
 # The components precompiled on the host, by their path in the image:
@@ -117,6 +127,9 @@ done
 precompile=()
 for path in "${precompiled[@]}"; do
     precompile+=(--precompile "$path")
+done
+for path in "${shared[@]}"; do
+    precompile+=(--share "$path")
 done
 "$target_dir/release/squire-mkimage" build "${precompile[@]}" "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
 

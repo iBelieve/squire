@@ -57,6 +57,7 @@ mod init;
 mod instances;
 mod launch;
 pub mod precompiled;
+pub mod shared;
 mod table;
 pub mod virtio;
 
@@ -315,8 +316,10 @@ pub unsafe fn boot(
         .iter()
         .find(|f| f.name == CACHE_KEY)
         .and_then(|f| <[u8; 32]>::try_from(f.data).ok());
+    let modules = shared::Modules::new(all_files);
     // SAFETY: the caller vouches for the boot image (see above).
-    let precompiled = unsafe { precompiled::Precompiled::load(&engines, options.code, platform, all_files) };
+    let precompiled =
+        unsafe { precompiled::Precompiled::load(&engines, options.code, platform, all_files, &modules) };
     let args: Vec<String> = options.args.iter().map(ToString::to_string).collect();
     let code = options.code;
     let compiler_engine = compiler.engine.clone();
@@ -331,6 +334,7 @@ pub unsafe fn boot(
             compiler::FromImage {
                 signing_key: cache_key,
                 precompiled,
+                modules,
             },
         )
         .await?;
