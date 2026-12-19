@@ -177,6 +177,7 @@ pub fn describe(
                             params: vec![AbiType::Borrow(t)],
                             result: None,
                             kind: FuncKind::Drop(t),
+                            is_async: false,
                         });
                         names
                             .imports
@@ -229,6 +230,12 @@ pub fn describe(
                         .collect::<Result<_, _>>()?,
                     result: f.result.as_ref().map(|t| types.abi(t)).transpose()?,
                     kind,
+                    is_async: matches!(
+                        f.kind,
+                        FunctionKind::AsyncFreestanding
+                            | FunctionKind::AsyncMethod(_)
+                            | FunctionKind::AsyncStatic(_)
+                    ),
                 };
                 if imports {
                     desc.imports.push(func);

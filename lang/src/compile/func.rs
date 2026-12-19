@@ -12,7 +12,8 @@ use super::coverage::{self, kind, note};
 use super::helpers::{self, Owed};
 use super::ints;
 use super::resolve::{self, key};
-use super::{Compiler, Lowered, concrete, reference, rt};
+use super::suspend::{Suspending, suspends};
+use super::{Compiler, Lowered, concrete_in, reference, rt};
 use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
 use crate::check::{built_in_case, type_key};
 use crate::interp::is_place;
@@ -48,6 +49,8 @@ const MAX_LOCALS: usize = 50_000;
 pub struct FnGen {
     /// What each type parameter stands for in this copy of the function.
     subst: Rc<[Ty]>,
+    /// Whether each of its effect parameters suspends, in this copy.
+    pub(super) effs: Rc<[bool]>,
     params: u32,
     param_types: Vec<ValType>,
     locals: Vec<ValType>,
@@ -81,12 +84,15 @@ pub struct FnGen {
     deferred: Option<u32>,
     /// Whether this is `main`, where names outside any block are globals.
     top: bool,
+    /// Whether it can suspend, and how (see `suspend`).
+    pub(super) suspending: Suspending,
 }
 
 impl FnGen {
     pub fn new(subst: Rc<[Ty]>, params: Vec<ValType>, ret: Ty, top: bool) -> FnGen {
         FnGen {
             subst,
+            effs: Rc::new([]),
             params: params.len() as u32,
             param_types: params,
             locals: Vec::new(),
@@ -102,6 +108,7 @@ impl FnGen {
             unbound: Vec::new(),
             deferred: None,
             top,
+            suspending: Suspending::default(),
         }
     }
 
@@ -129,6 +136,22 @@ impl FnGen {
 
     pub(super) fn emit(&mut self, i: I<'static>) {
         self.code.push(i);
+    }
+
+    /// How many instructions so far.
+    pub(super) fn code_len(&self) -> usize {
+        self.code.len()
+    }
+
+    /// Replace the instruction at `at`.
+    pub(super) fn patch(&mut self, at: usize, i: I<'static>) {
+        self.code[at] = i;
+    }
+
+    /// Put `code` before all the code so far: a whole block, or straight
+    /// code, so the labels of what follows stay as they are.
+    pub(super) fn prepend(&mut self, code: Vec<I<'static>>) {
+        self.code.splice(0..0, code);
     }
 
     pub(super) fn local(&mut self, val: ValType) -> u32 {
@@ -164,12 +187,12 @@ impl FnGen {
         self.emit(I::BrIf(self.depth - label));
     }
 
-    fn ty(&self, c: &Compiler, e: &Expr) -> Ty {
-        concrete(c.rec.expr(e), &self.subst)
+    pub(super) fn ty(&self, c: &Compiler, e: &Expr) -> Ty {
+        concrete_in(c.rec.expr(e), &self.subst, &self.effs)
     }
 
-    fn concrete(&self, ty: &Ty) -> Ty {
-        concrete(ty, &self.subst)
+    pub(super) fn concrete(&self, ty: &Ty) -> Ty {
+        concrete_in(ty, &self.subst, &self.effs)
     }
 
     fn lookup(&self, name: &str) -> Option<Binding> {
@@ -299,64 +322,68 @@ impl FnGen {
     /// Top-level statements, as the body of `main` (or of one part of it).
     pub fn top_level(&mut self, c: &mut Compiler, stmts: &[crate::ast::Stmt]) -> Gen {
         for stmt in stmts {
-            // A resource the statement makes and does not keep.
-            let mut made = None;
-            match &stmt.kind {
-                StmtKind::Fn(_) | StmtKind::Type(_) => note(|| coverage::stmt(&stmt.kind).into()),
-                StmtKind::Let(name, _, value, _) => {
-                    note(|| coverage::stmt(&stmt.kind).into());
-                    self.take(c, value)?;
-                    let ty = self.ty(c, value);
-                    // A global defined again drops what it held once the
-                    // program is done.
-                    if c.checker.affine(&ty) {
-                        self.retire_global(c, name, &ty)?;
-                    }
-                    self.set_global(c, name);
-                }
-                // Its names are globals.
-                StmtKind::Unpack(pattern, value) => {
-                    note(|| coverage::stmt(&stmt.kind).into());
-                    self.take(c, value)?;
-                    let ty = self.ty(c, value);
-                    let s = self.local(c.val(&ty));
-                    self.emit(I::LocalSet(s));
-                    let mut named = Vec::new();
-                    let mut unbound = Vec::new();
-                    self.unpack_top(c, pattern, s, &ty, &mut named, &mut unbound)?;
-                    // What the pattern does not name drops; then the
-                    // globals take the rest, as a `let` each.
-                    self.drop_all(c, &unbound, true)?;
-                    for (name, local, ty) in named {
+            let sites = self.can_suspend() && self.stmt_has_sites(c, &stmt.kind);
+            self.resumable(c, sites, None, |f, c| {
+                // A resource the statement makes and does not keep.
+                let mut made = None;
+                match &stmt.kind {
+                    StmtKind::Fn(_) | StmtKind::Type(_) => note(|| coverage::stmt(&stmt.kind).into()),
+                    StmtKind::Let(name, _, value, _) => {
+                        note(|| coverage::stmt(&stmt.kind).into());
+                        f.take(c, value)?;
+                        let ty = f.ty(c, value);
+                        // A global defined again drops what it held once the
+                        // program is done.
                         if c.checker.affine(&ty) {
-                            self.retire_global(c, name, &ty)?;
+                            f.retire_global(c, name, &ty)?;
                         }
-                        self.emit(I::LocalGet(local));
-                        self.set_global(c, name);
+                        f.set_global(c, name);
+                    }
+                    // Its names are globals.
+                    StmtKind::Unpack(pattern, value) => {
+                        note(|| coverage::stmt(&stmt.kind).into());
+                        f.take(c, value)?;
+                        let ty = f.ty(c, value);
+                        let s = f.local(c.val(&ty));
+                        f.emit(I::LocalSet(s));
+                        let mut named = Vec::new();
+                        let mut unbound = Vec::new();
+                        f.unpack_top(c, pattern, s, &ty, &mut named, &mut unbound)?;
+                        // What the pattern does not name drops; then the
+                        // globals take the rest, as a `let` each.
+                        f.drop_all(c, &unbound, true)?;
+                        for (name, local, ty) in named {
+                            if c.checker.affine(&ty) {
+                                f.retire_global(c, name, &ty)?;
+                            }
+                            f.emit(I::LocalGet(local));
+                            f.set_global(c, name);
+                        }
+                    }
+                    StmtKind::Expr(e) if !is_place(e) && c.checker.affine(&f.ty(c, e)) => {
+                        let ty = f.ty(c, e);
+                        f.stmt(c, &stmt.kind, stmt)?;
+                        let local = f.local(c.val(&ty));
+                        f.emit(I::LocalSet(local));
+                        made = Some((local, ty));
+                    }
+                    kind => {
+                        f.stmt(c, kind, stmt)?;
+                        f.emit(I::Drop);
                     }
                 }
-                StmtKind::Expr(e) if !is_place(e) && c.checker.affine(&self.ty(c, e)) => {
-                    let ty = self.ty(c, e);
-                    self.stmt(c, &stmt.kind, stmt)?;
-                    let local = self.local(c.val(&ty));
-                    self.emit(I::LocalSet(local));
-                    made = Some((local, ty));
+                // As the interpreter's `run_top`: the fields it replaced
+                // drop, then what it made.
+                if c.resources {
+                    f.settle(c, Owed::Deferred, None);
                 }
-                kind => {
-                    self.stmt(c, kind, stmt)?;
-                    self.emit(I::Drop);
+                if let Some((local, ty)) = made {
+                    f.emit(I::LocalGet(local));
+                    let drop = helpers::drop(c, &ty)?;
+                    f.emit(I::Call(drop));
                 }
-            }
-            // As the interpreter's `run_top`: the fields it replaced
-            // drop, then what it made.
-            if c.resources {
-                self.settle(c, Owed::Deferred, None);
-            }
-            if let Some((local, ty)) = made {
-                self.emit(I::LocalGet(local));
-                let drop = helpers::drop(c, &ty)?;
-                self.emit(I::Call(drop));
-            }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -448,41 +475,52 @@ impl FnGen {
         params: &[Ty],
         env: Option<Vec<(Rc<str>, Binding)>>,
     ) -> Gen {
+        if self.block_has_sites(c, &def.body) {
+            self.begin_suspending();
+        }
         self.scopes.push(Vec::new());
         self.frames.push(Vec::new());
-        // Fields the call replaces are dropped as it returns.
-        if c.resources {
-            let mark = self.local(ValType::I32);
-            let len = helpers::owed_len(c, Owed::Deferred);
-            self.emit(I::GlobalGet(len));
-            self.emit(I::LocalSet(mark));
-            self.deferred = Some(mark);
-        }
-        let first = u32::from(env.is_some());
-        if let Some(captures) = env {
-            for (name, binding) in captures {
-                self.bind(&name, binding);
+        // As it resumes, all this was done before it suspended.
+        self.resumable(c, false, None, |f, c| {
+            // Fields the call replaces are dropped as it returns.
+            if c.resources {
+                let mark = f.local(ValType::I32);
+                let len = helpers::owed_len(c, Owed::Deferred);
+                f.emit(I::GlobalGet(len));
+                f.emit(I::LocalSet(mark));
+                f.deferred = Some(mark);
             }
-        }
-        for (i, (param, ty)) in def.params.iter().zip(params).enumerate() {
-            let index = first + i as u32;
-            if c.boxed.contains(&key(param)) {
-                self.emit(I::LocalGet(index));
-                self.bind_value(c, &param.name, key(param), ty);
-            } else {
-                self.bind(&param.name, Binding::Local(index));
-                // A parameter not marked own is lent: the caller drops it.
-                if param.own {
-                    self.own(c, index, ty);
-                } else {
-                    self.lent.insert(index);
+            let first = u32::from(env.is_some());
+            if let Some(captures) = env {
+                for (name, binding) in captures {
+                    f.bind(&name, binding);
                 }
             }
-        }
+            for (i, (param, ty)) in def.params.iter().zip(params).enumerate() {
+                let index = first + i as u32;
+                if c.boxed.contains(&key(param)) {
+                    f.emit(I::LocalGet(index));
+                    f.bind_value(c, &param.name, key(param), ty);
+                } else {
+                    f.bind(&param.name, Binding::Local(index));
+                    // A parameter not marked own is lent: the caller drops it.
+                    if param.own {
+                        f.own(c, index, ty);
+                    } else {
+                        f.lent.insert(index);
+                    }
+                }
+            }
+            Ok(())
+        })?;
         self.block_in_scope(c, &def.body)?;
         self.scopes.pop();
         self.close_frame(c)?;
         self.settle_deferred(c);
+        if self.can_suspend() {
+            let ret = c.val(&self.ret);
+            self.end_suspending(c, Some(ret))?;
+        }
         Ok(())
     }
 
@@ -524,7 +562,7 @@ impl FnGen {
     /// block defines later.
     fn closure_of(&mut self, c: &mut Compiler, def: &FnDef, ty: &Ty, named: bool) -> Gen {
         let (closure, func_ty) = c.fn_types(ty);
-        let Ty::Fn(params, ret) = ty else {
+        let Ty::Fn(params, ret, _) = ty else {
             return Err("a function value of a type that is not a function".into());
         };
         // What it captures: the names it uses that are locals here.
@@ -555,6 +593,7 @@ impl FnGen {
         let mut param_vals = vec![reference(closure)];
         param_vals.extend(params.iter().map(|p| c.val(p)));
         let mut inner = FnGen::new(self.subst.clone(), param_vals, (**ret).clone(), false);
+        inner.effs = self.effs.clone();
         let env_local = inner.local(reference(env));
         inner.emit(I::LocalGet(0));
         inner.emit(I::RefCastNullable(HeapType::Concrete(env)));
@@ -580,6 +619,9 @@ impl FnGen {
             ));
         }
         inner.function_body(c, def, params, Some(bindings))?;
+        if inner.can_suspend() && !suspends(ty) {
+            return Err("internal error: a function that can suspend, typed as one that cannot".into());
+        }
         let body = inner.finish()?;
         c.m.define_func(func, body);
 
@@ -606,7 +648,7 @@ impl FnGen {
         Ok(())
     }
 
-    fn local_type(&self, local: u32) -> ValType {
+    pub(super) fn local_type(&self, local: u32) -> ValType {
         if local < self.params {
             return self.param_types[local as usize];
         }
@@ -767,7 +809,16 @@ impl FnGen {
     /// a resource: the local is not read again (the checker made sure),
     /// and not dropped when its block ends.
     pub(super) fn take(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
-        self.expr(c, e)?;
+        if !self.can_suspend() {
+            return self.take_raw(c, e);
+        }
+        let sites = self.has_sites(c, e);
+        let val = c.val(&self.ty(c, e));
+        self.resumable(c, sites, Some(val), |f, c| f.take_raw(c, e))
+    }
+
+    fn take_raw(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
+        self.expr_raw(c, e)?;
         if let Expr::Var(name) = e
             && let Some(Binding::Local(local)) = self.lookup(name)
             && c.checker.affine(&self.ty(c, e))
@@ -794,8 +845,49 @@ impl FnGen {
 
     /// A block's statements, leaving its value.
     fn block_in_scope(&mut self, c: &mut Compiler, block: &Block) -> Gen {
-        // Boxes for the block's boxed names first, so the named functions
-        // made next can capture them; then the named functions.
+        // As a function that suspended resumes, its boxes and functions
+        // are made already.
+        self.resumable(c, false, None, |f, c| f.block_start(c, block))?;
+        let n = block.stmts.len();
+        if n == 0 {
+            self.emit(I::I32Const(0));
+        }
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            let last = i + 1 == n;
+            match &stmt.kind {
+                // The block's value moves out of it.
+                StmtKind::Expr(e) if last => {
+                    note(|| coverage::stmt(&stmt.kind).into());
+                    self.take(c, e)?;
+                }
+                kind => {
+                    let sites = self.can_suspend() && self.stmt_has_sites(c, kind);
+                    let result = last.then_some(ValType::I32);
+                    self.resumable(c, sites, result, |f, c| match kind {
+                        // A resource made and not kept ends here.
+                        StmtKind::Expr(e) if !is_place(e) => {
+                            note(|| coverage::stmt(&stmt.kind).into());
+                            let ty = f.ty(c, e);
+                            f.expr(c, e)?;
+                            f.discard(c, &ty)
+                        }
+                        kind => {
+                            f.stmt(c, kind, stmt)?;
+                            if !last {
+                                f.emit(I::Drop);
+                            }
+                            Ok(())
+                        }
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// As a block starts: boxes for its boxed names first, so the named
+    /// functions made next can capture them; then the named functions.
+    fn block_start(&mut self, c: &mut Compiler, block: &Block) -> Gen {
         let mut fns = Vec::new();
         for stmt in &block.stmts {
             match &stmt.kind {
@@ -836,32 +928,6 @@ impl FnGen {
                     let local = self.local(val);
                     self.emit(I::LocalSet(local));
                     self.bind(name, Binding::Local(local));
-                }
-            }
-        }
-        let n = block.stmts.len();
-        if n == 0 {
-            self.emit(I::I32Const(0));
-        }
-        for (i, stmt) in block.stmts.iter().enumerate() {
-            match &stmt.kind {
-                // The block's value moves out of it.
-                StmtKind::Expr(e) if i + 1 == n => {
-                    note(|| coverage::stmt(&stmt.kind).into());
-                    self.take(c, e)?;
-                }
-                // A resource made and not kept ends here.
-                StmtKind::Expr(e) if !is_place(e) => {
-                    note(|| coverage::stmt(&stmt.kind).into());
-                    let ty = self.ty(c, e);
-                    self.expr(c, e)?;
-                    self.discard(c, &ty)?;
-                }
-                kind => {
-                    self.stmt(c, kind, stmt)?;
-                    if i + 1 < n {
-                        self.emit(I::Drop);
-                    }
                 }
             }
         }
@@ -1110,8 +1176,23 @@ impl FnGen {
     // Expressions.
 
     pub fn expr(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
+        // `await` only marks the calls in it.
+        if let Expr::Await(inner) = e {
+            note(|| coverage::expr(e).into());
+            return self.expr(c, inner);
+        }
+        if !self.can_suspend() {
+            return self.expr_raw(c, e);
+        }
+        let sites = self.has_sites(c, e);
+        let val = c.val(&self.ty(c, e));
+        self.resumable(c, sites, Some(val), |f, c| f.expr_raw(c, e))
+    }
+
+    fn expr_raw(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
         note(|| coverage::expr(e).into());
         match e {
+            Expr::Await(inner) => self.expr(c, inner)?,
             Expr::Nil => self.emit(I::I32Const(0)),
             Expr::Bool(b) => self.emit(I::I32Const(i32::from(*b))),
             Expr::Int(n, width) => {
@@ -1588,12 +1669,15 @@ impl FnGen {
             return Err(format!("{name} is not a function the compiler knows"));
         }
         let type_args = c.type_args(name, &callee_ty);
-        let func = c.instance(name, type_args)?;
+        let effs = c.effect_args(name, &callee_ty);
+        self.check_suspends(c, e, name, &type_args, &effs)?;
+        let func = c.instance(name, type_args, effs)?;
         let mut all: Vec<&Expr> = receiver.into_iter().collect();
         all.extend(args);
         let own = owns(&c.fns[name]);
         let temps = self.args(c, &all, &own)?;
         self.emit(I::Call(func));
+        self.site(c, e)?;
         self.drop_all(c, &temps, true)
     }
 
@@ -1681,11 +1765,14 @@ impl FnGen {
                             .ok_or("a call without a type")?,
                     );
                     let type_args = c.type_args(name, &callee_ty);
-                    let func = c.instance(name, type_args)?;
+                    let effs = c.effect_args(name, &callee_ty);
+                    self.check_suspends(c, e, name, &type_args, &effs)?;
+                    let func = c.instance(name, type_args, effs)?;
                     let own = owns(&c.fns[name]);
                     let all: Vec<&Expr> = args.iter().collect();
                     let temps = self.args(c, &all, &own)?;
                     self.emit(I::Call(func));
+                    self.site(c, e)?;
                     return self.drop_all(c, &temps, true);
                 }
                 if c.checker.case_type(name).is_some() || built_in_case(name).is_some() {
@@ -1745,6 +1832,7 @@ impl FnGen {
             field_index: 0,
         });
         self.emit(I::CallRef(func));
+        self.site(c, e)?;
         self.drop_all(c, &temps, true)
     }
 
@@ -1963,104 +2051,116 @@ impl FnGen {
             Ty::Range => (Ty::Range, Ty::Int),
             ty => return Err(format!("cannot loop over a {ty}")),
         };
-        self.expr(c, iter)?;
-        // A string's characters and Bytes' U8s are a new list already.
-        let fresh = matches!(ty, Ty::Str | Ty::Bytes);
-        match ty {
-            Ty::Str => self.emit(I::Call(rt::func::chars)),
-            Ty::Bytes => self.emit(I::Call(rt::func::bytes_list)),
-            _ => {}
-        }
         let mut temp = None;
         // i: the index (or for a range, the number); end: where it stops.
         let i = self.local(ValType::I64);
         let end = self.local(ValType::I64);
         let mut items = None;
-        if list_ty == Ty::Range {
-            let r = self.local(reference(rt::ty::range));
-            self.emit(I::LocalTee(r));
-            self.emit(I::StructGet {
-                struct_type_index: rt::ty::range,
-                field_index: 0,
-            });
-            self.emit(I::LocalSet(i));
-            self.emit(I::LocalGet(r));
-            self.emit(I::StructGet {
-                struct_type_index: rt::ty::range,
-                field_index: 1,
-            });
-            self.emit(I::LocalSet(end));
-        } else {
-            // A copy of the items as the loop starts, as the interpreter
-            // walks a copy: what the body does to the list does not
-            // change what it walks.
-            let Lowered::List { list, array } = c.lower(&list_ty) else {
-                return Err("not a list".into());
-            };
-            let l = self.local(reference(list));
-            let a = self.local(reference(array));
-            let n = self.local(ValType::I32);
-            self.emit(I::LocalTee(l));
-            // A list of resources made just to loop over ends after the
-            // loop, however it ends; its items are lent to it.
-            if !is_place(iter) && c.checker.affine(&ty) {
-                temp = Some(l);
+        // As it resumes, the loop is under way: what it walks is known.
+        let sites = self.can_suspend() && self.has_sites(c, iter);
+        self.resumable(c, sites, None, |f, c| {
+            f.expr(c, iter)?;
+            // A string's characters and Bytes' U8s are a new list already.
+            let fresh = matches!(ty, Ty::Str | Ty::Bytes);
+            match ty {
+                Ty::Str => f.emit(I::Call(rt::func::chars)),
+                Ty::Bytes => f.emit(I::Call(rt::func::bytes_list)),
+                _ => {}
             }
-            self.emit(I::StructGet {
-                struct_type_index: list,
-                field_index: 0,
-            });
-            self.emit(I::LocalTee(n));
-            self.emit(I::I64ExtendI32U);
-            self.emit(I::LocalSet(end));
-            if fresh {
-                self.emit(I::LocalGet(l));
-                self.emit(I::StructGet {
-                    struct_type_index: list,
+            if list_ty == Ty::Range {
+                let r = f.local(reference(rt::ty::range));
+                f.emit(I::LocalTee(r));
+                f.emit(I::StructGet {
+                    struct_type_index: rt::ty::range,
+                    field_index: 0,
+                });
+                f.emit(I::LocalSet(i));
+                f.emit(I::LocalGet(r));
+                f.emit(I::StructGet {
+                    struct_type_index: rt::ty::range,
                     field_index: 1,
                 });
-                self.emit(I::LocalSet(a));
+                f.emit(I::LocalSet(end));
             } else {
-                self.emit(I::LocalGet(n));
-                self.emit(I::ArrayNewDefault(array));
-                self.emit(I::LocalTee(a));
-                self.emit(I::I32Const(0));
-                self.emit(I::LocalGet(l));
-                self.emit(I::StructGet {
+                // A copy of the items as the loop starts, as the interpreter
+                // walks a copy: what the body does to the list does not
+                // change what it walks.
+                let Lowered::List { list, array } = c.lower(&list_ty) else {
+                    return Err("not a list".into());
+                };
+                let l = f.local(reference(list));
+                let a = f.local(reference(array));
+                let n = f.local(ValType::I32);
+                f.emit(I::LocalTee(l));
+                // A list of resources made just to loop over ends after the
+                // loop, however it ends; its items are lent to it.
+                if !is_place(iter) && c.checker.affine(&ty) {
+                    temp = Some(l);
+                }
+                f.emit(I::StructGet {
                     struct_type_index: list,
-                    field_index: 1,
+                    field_index: 0,
                 });
-                self.emit(I::I32Const(0));
-                self.emit(I::LocalGet(n));
-                self.emit(I::ArrayCopy {
-                    array_type_index_dst: array,
-                    array_type_index_src: array,
-                });
+                f.emit(I::LocalTee(n));
+                f.emit(I::I64ExtendI32U);
+                f.emit(I::LocalSet(end));
+                // From the start, each time the loop runs (in a loop).
+                f.emit(I::I64Const(0));
+                f.emit(I::LocalSet(i));
+                if fresh {
+                    f.emit(I::LocalGet(l));
+                    f.emit(I::StructGet {
+                        struct_type_index: list,
+                        field_index: 1,
+                    });
+                    f.emit(I::LocalSet(a));
+                } else {
+                    f.emit(I::LocalGet(n));
+                    f.emit(I::ArrayNewDefault(array));
+                    f.emit(I::LocalTee(a));
+                    f.emit(I::I32Const(0));
+                    f.emit(I::LocalGet(l));
+                    f.emit(I::StructGet {
+                        struct_type_index: list,
+                        field_index: 1,
+                    });
+                    f.emit(I::I32Const(0));
+                    f.emit(I::LocalGet(n));
+                    f.emit(I::ArrayCopy {
+                        array_type_index_dst: array,
+                        array_type_index_src: array,
+                    });
+                }
+                items = Some((a, array));
             }
-            items = Some((a, array));
-        }
+            Ok(())
+        })?;
         self.frames
             .push(temp.map(|l| (l, ty.clone())).into_iter().collect());
         let done = self.open(I::Block(BlockType::Empty));
         let top = self.open(I::Loop(BlockType::Empty));
-        self.emit(I::LocalGet(i));
-        self.emit(I::LocalGet(end));
-        self.emit(I::I64GeS);
-        self.br_if(done);
         self.scopes.push(Vec::new());
-        match items {
-            Some((a, array)) => {
-                self.emit(I::LocalGet(a));
-                self.emit(I::LocalGet(i));
-                self.emit(I::I32WrapI64);
-                self.emit(I::ArrayGet(array));
+        // As it resumes, the round under way has its item.
+        self.resumable(c, false, None, |f, c| {
+            f.emit(I::LocalGet(i));
+            f.emit(I::LocalGet(end));
+            f.emit(I::I64GeS);
+            f.br_if(done);
+            match items {
+                Some((a, array)) => {
+                    f.emit(I::LocalGet(a));
+                    f.emit(I::LocalGet(i));
+                    f.emit(I::I32WrapI64);
+                    f.emit(I::ArrayGet(array));
+                }
+                None => f.emit(I::LocalGet(i)),
             }
-            None => self.emit(I::LocalGet(i)),
-        }
-        // The loop's variable is lent its item.
-        let lending = std::mem::replace(&mut self.lending, true);
-        self.bind_value(c, name, key(e), &item_ty);
-        self.lending = lending;
+            // The loop's variable is lent its item.
+            let lending = std::mem::replace(&mut f.lending, true);
+            f.bind_value(c, name, key(e), &item_ty);
+            f.lending = lending;
+            Ok(())
+        })?;
         let next = self.open(I::Block(BlockType::Empty));
         self.loops.push((done, next, self.frames.len()));
         let result = self.block(c, body);
@@ -2193,6 +2293,7 @@ impl FnGen {
         let owns: Vec<bool> = (0..args.len()).map(|i| crate::builtins::owns(name, i)).collect();
         let temps = self.args(c, args, &owns)?;
         (builtin.compile)(self, c, &tys, &result)?;
+        self.site(c, e)?;
         self.drop_all(c, &temps, true)
     }
 

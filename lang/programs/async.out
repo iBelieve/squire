@@ -1,0 +1,40 @@
+a
+b
+---
+a 0
+b 0
+a 1
+b 1
+a 2
+[30, 20, 7]
+---
+one
+two
+[1, 2]
+[]
+---
+p.x 0
+p.y 0
+q 0
+p.x 1
+p.y 1
+q 1
+q 2
+["p done", "q done"]
+---
+left 1
+right 4
+left 2
+right 5
+left 3
+[[2, 4, 6], [8, 10]]
+---
+r1 still held
+drop r1
+r2 still held
+drop r2
+[1, 1]
+---
+tick 0
+tick 1
+error: index 5 is out of range (the length is 1)

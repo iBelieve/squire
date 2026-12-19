@@ -14,3 +14,5 @@ arguments back, and check that both print the same.
   options), and the file's counters (a class) and files (a resource),
   which it exports. What the host and the file print shows when each
   one drops.
+- `tasks.sq`: an async export that runs tasks, which wait on an async
+  import.
