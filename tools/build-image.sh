@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the boot image: compile the compiler component, init and the
 # components the composition graph names to WebAssembly (with the Squire
-# files among them packed into the language's interpreter), then have
+# files among them compiled by tools/mkimage), then have
 # tools/mkimage precompile the compiler (to native code and to Pulley) and
 # the components in `precompiled` (to native code), and pack everything
 # into a tar archive the kernel gets as its initrd.
@@ -89,9 +89,6 @@ for file in "${disk_files[@]}"; do
     [[ "$file" == */*=* ]] || wasm_crates+=(-p "${file%%=*}")
 done
 cargo build --quiet --target wasm32-unknown-unknown --profile wasm "${wasm_crates[@]}" >&2
-# The Squire interpreter for Squire files, built on its own: in one build
-# with the REPL component, cargo would give it the REPL's exports too.
-cargo build --quiet --target wasm32-unknown-unknown --profile wasm -p lang-runtime >&2
 cargo build --quiet --release -p squire-mkimage >&2
 
 wasm_dir="$target_dir/wasm32-unknown-unknown/wasm"
@@ -100,8 +97,8 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
-# Components written in Squire: mkimage checks each file and packs it into
-# the interpreter.
+# Components written in Squire: mkimage checks each file against its WIT
+# world and compiles it to WebAssembly GC code.
 squire_files=(
     services/todo.wasm=components/todo.sq
 )
@@ -112,7 +109,7 @@ precompile=()
 for path in "${precompiled[@]}"; do
     precompile+=(--precompile "$path")
 done
-"$target_dir/release/squire-mkimage" build "${precompile[@]}" --squire "$wasm_dir/lang_runtime.wasm" "$root/wit" \
+"$target_dir/release/squire-mkimage" build "${precompile[@]}" --squire "$root/wit" \
     "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
 
 disk=()

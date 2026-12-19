@@ -17,14 +17,17 @@
 //! }
 //! ```
 //!
-//! For now the interpreter runs the file, inside the component: the host
-//! tool (`squire-mkimage`) turns the WIT world into a [`Descriptor`] (the
-//! world's types and functions in Squire's terms) and packs it, with the
-//! file, into the interpreter's core module (`lang/runtime`), with glue for
-//! each import and export. [`Module`] is what runs in there, and what the
-//! host tool checks the file with first, so a file that does not type-check
-//! never makes it into an image. The WebAssembly GC compiler will make the
-//! same component without the interpreter.
+//! The host tool (`squire-mkimage`) turns the WIT world into a
+//! [`Descriptor`] (the world's types and functions in Squire's terms,
+//! `crate::wit`) and checks the file against it, so a file that does not
+//! type-check never makes it into an image. Then the WebAssembly GC
+//! compiler compiles it, with glue for each import and export
+//! (`crate::compile::world_module`). Or the interpreter runs it: the host
+//! tool packs the descriptor, with the file, into the interpreter's core
+//! module (`lang/runtime`), with glue for each import and export, and
+//! [`Module`] is what runs in there. Both run the file the same way: its
+//! top-level code on the first call of an export, and an error printed on
+//! the console, if the world imports it, before the component traps.
 //!
 //! WIT names become Squire's: `wall-clock` is `wall_clock` as a value or
 //! function and `WallClock` as a type, and a WIT record `item` or variant
@@ -508,52 +511,85 @@ pub struct Module {
     exports: Vec<Rc<str>>,
 }
 
+/// The core names of a world's functions, as `wit-component` expects
+/// them: each import's module and name
+/// (`squire:console/console@0.1.0`, `print`), and each export's name
+/// (`squire:todo/todos@0.1.0#add`).
+#[derive(Debug, Clone, Default)]
+pub struct CoreNames {
+    pub imports: Vec<(String, String)>,
+    pub exports: Vec<String>,
+}
+
+/// The import that prints a line on the console, if the world has it:
+/// where `print` prints.
+pub fn console(desc: &Descriptor) -> Option<usize> {
+    desc.imports.iter().position(|f| {
+        f.interface.as_deref() == Some("console")
+            && f.name == "print"
+            && f.params == [AbiType::String]
+            && f.result.is_none()
+    })
+}
+
+/// A world's file, checked: the prelude, the code for the world's
+/// imports ([`Descriptor::preamble`]) and the file, to run in this order.
+pub struct Checked {
+    pub blocks: Vec<Block>,
+}
+
+/// Parse and check `desc`'s file with `checker`, and check that it
+/// defines every export with the type the world gives it.
+pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, String> {
+    let (_, source) = world_of(&desc.source)?;
+    let preamble = desc.preamble()?;
+    let mut blocks = Vec::new();
+    let parts = [
+        (PRELUDE, "the prelude"),
+        (preamble.as_str(), "the code for the world's imports"),
+        (source.as_str(), ""),
+    ];
+    for (text, what) in parts {
+        let block = parse(text).map_err(|e| match what {
+            "" => format!("syntax error: {e}"),
+            what => format!("syntax error in {what}: {e}\n{text}"),
+        })?;
+        checker.allow_host = !what.is_empty();
+        let checked = checker.check_program(&block);
+        checker.allow_host = false;
+        checked.map_err(|e| match what {
+            "" => format!("type error: {e}"),
+            what => format!("type error in {what}: {e}\n{text}"),
+        })?;
+        blocks.push(block);
+    }
+    for func in &desc.exports {
+        let want = Scheme::mono(desc.fn_type(func));
+        let name = &func.name;
+        let defined = checker.globals().get(name.as_str());
+        let ok = defined.is_some_and(|g| {
+            g.kind == Kind::Fn && checker.zonk(&g.scheme.ty) == want.ty && g.scheme.params.is_empty()
+        });
+        if !ok {
+            let found = match defined {
+                Some(g) => format!(", not {}", g.scheme),
+                None => String::new(),
+            };
+            return Err(format!(
+                "the world exports {name}, so the file needs a function {name} : {want}{found}"
+            ));
+        }
+    }
+    Ok(Checked { blocks })
+}
+
 impl Module {
     /// Parse and check `desc`'s file, and check that it defines every
     /// export with the type the world gives it. Nothing runs yet.
     pub fn check(desc: &Descriptor) -> Result<Module, String> {
-        let (_, source) = world_of(&desc.source)?;
-        let preamble = desc.preamble()?;
         let mut checker = Checker::default();
-        let mut programs = Vec::new();
-        let parts = [
-            (PRELUDE, "the prelude"),
-            (preamble.as_str(), "the code for the world's imports"),
-            (source.as_str(), ""),
-        ];
-        for (text, what) in parts {
-            let block = parse(text).map_err(|e| match what {
-                "" => format!("syntax error: {e}"),
-                what => format!("syntax error in {what}: {e}\n{text}"),
-            })?;
-            checker.allow_host = !what.is_empty();
-            let checked = checker.check_program(&block);
-            checker.allow_host = false;
-            checked.map_err(|e| match what {
-                "" => format!("type error: {e}"),
-                what => format!("type error in {what}: {e}\n{text}"),
-            })?;
-            programs.push(block);
-        }
-        let mut exports = Vec::new();
-        for func in &desc.exports {
-            let want = Scheme::mono(desc.fn_type(func));
-            let name = &func.name;
-            let defined = checker.globals().get(name.as_str());
-            let ok = defined.is_some_and(|g| {
-                g.kind == Kind::Fn && checker.zonk(&g.scheme.ty) == want.ty && g.scheme.params.is_empty()
-            });
-            if !ok {
-                let found = match defined {
-                    Some(g) => format!(", not {}", g.scheme),
-                    None => String::new(),
-                };
-                return Err(format!(
-                    "the world exports {name}, so the file needs a function {name} : {want}{found}"
-                ));
-            }
-            exports.push(Rc::from(name.as_str()));
-        }
+        let programs = check_world(desc, &mut checker)?.blocks;
+        let exports = desc.exports.iter().map(|f| Rc::from(f.name.as_str())).collect();
         let mut interp = Interp::default();
         interp.max_steps = u64::MAX;
         Ok(Module {

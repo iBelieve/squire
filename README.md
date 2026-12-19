@@ -68,7 +68,7 @@ fn add(text: Str) -> Result<Item, Str> {
 }
 ```
 
-`tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and packs it into the interpreter's core module ([`lang/runtime`](lang/runtime)), with glue for each import and export, to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`) and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. Each such component carries its own copy of the interpreter for now (about 470 KB); the WebAssembly GC compiler will make them small.
+`tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and compiles it with the WebAssembly GC compiler, with glue for each import and export that copies Squire's GC values to and from the component model's canonical ABI ([`lang/src/compile/wit.rs`](lang/src/compile/wit.rs)), to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`) and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. The file's top-level code runs on the first call; a run-time error prints on the console and traps the component, so the kernel restarts it if its graph says so. The interpreter runs the same files the same way ([`lang/runtime`](lang/runtime), with `squire-mkimage build --squire-interpreter`), and a test passes every WIT type both ways through each ([`lang/worlds`](lang/worlds)).
 
 The network ([`wit/net.wit`](wit/net.wit)): three untrusted components, and only the last one reaches anything outside.
 
@@ -179,8 +179,8 @@ See [kernel/README.md](kernel/README.md) for more.
 
 On the host, once per build:
 
-1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the Squire language's REPL (`lang`) and its interpreter for Squire files (`lang/runtime`), the drivers (`drivers/pl011`, `drivers/virtio-rng`, `drivers/virtio-net`, `drivers/virtio-blk`), the store (`system/store`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`, `apps/fetch`) and the services (`components/pong`, `components/netstack`, `components/egress`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
-2. `tools/mkimage` turns them into components (packaging, not compilation), packs each Squire file (`components/todo.sq`) into the interpreter as a component of its world, precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), keeping both next to the image until the compiler or mkimage changes, and packs it with the other components, the composition graphs and a new key for sealing compiled code into `boot.img`, a tar archive. `squire-mkimage disk` makes a fresh ext4 disk with the store's layout and the apps the shell can run from it.
+1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the Squire language's REPL (`lang`), the drivers (`drivers/pl011`, `drivers/virtio-rng`, `drivers/virtio-net`, `drivers/virtio-blk`), the store (`system/store`), the apps (`apps/hello`, `apps/ping`, `apps/spinner`, `apps/beat`, `apps/fetch`) and the services (`components/pong`, `components/netstack`, `components/egress`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds.
+2. `tools/mkimage` turns them into components (packaging, not compilation), compiles each Squire file (`components/todo.sq`) to a component of its world, precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), keeping both next to the image until the compiler or mkimage changes, and packs it with the other components, the composition graphs and a new key for sealing compiled code into `boot.img`, a tar archive. `squire-mkimage disk` makes a fresh ext4 disk with the store's layout and the apps the shell can run from it.
 
 On the device, every boot:
 
@@ -209,7 +209,7 @@ drivers/     Drivers, as components: the PL011 UART, virtio entropy, virtio netw
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers, the store, HTTP)
 system/      Higher-level OS: init, the composition graphs, the shell, the store and test components (today); file browser, providers (planned)
 apps/        Built-in apps (today: hello, ping, spinner, beat and fetch, squire:console components)
-lang/        The Squire language: its REPL component (parser, type checker, interpreter), and lang/runtime, the interpreter Squire files run in as components
+lang/        The Squire language: its REPL component (parser, type checker, interpreter, compiler), and lang/runtime, the interpreter as a component for a Squire file
 tools/       Boot image builder (mkimage), QEMU runner, dev scripts
 docs/        Design notes (planned)
 ```

@@ -28,8 +28,8 @@
 # second instance that keeps everything alive traps when its GC heap
 # reaches its store's memory limit. Then system/tests/squire.graph: a
 # console app written in Squire uses the to-do service, also written in
-# Squire, each a component that squire-mkimage packed into the language's
-# interpreter (modules as components). Then system/tests/crash.graph runs a
+# Squire, each a component that squire-mkimage compiled to WebAssembly GC
+# code (modules as components). Then system/tests/crash.graph runs a
 # component that traps on purpose in Winch's code, three ways
 # (system/tests/crash.wat): Winch's code raises traps by faulting, so the
 # kernel hands each fault to Wasmtime, which reports the trap the
@@ -37,8 +37,8 @@
 # precompiled in the boot image (Cranelift's code, compiled on the host);
 # everything else is compiled to native code with Winch first, and
 # components that start are compiled again with Cranelift in the
-# background. Winch cannot compile GC code, so the GC component gets
-# Cranelift's code from the start.
+# background. Winch cannot compile GC code, so the GC component and the
+# Squire test client get Cranelift's code from the start.
 #
 # With init done, the kernel waits some seconds while the spinners keep running:
 # both must keep making progress, which only the timer preempting them
@@ -96,7 +96,7 @@ fi
 # Cranelift took 36 more), and CI runners can be 2.5 times slower: a
 # release run on CI stopped the spinner from the disk 112 seconds after
 # init, and a debug one reached `revert` only after 117 seconds once the
-# two Squire components (each with its own interpreter) were compiled,
+# two Squire components (each with its own interpreter, then) were compiled,
 # optimized and saved too. Compiling 22 components on the device takes
 # about 35 seconds with Winch (several minutes with the compiler on
 # Pulley), and CI runners can be 2.5 times slower than that; a debug
