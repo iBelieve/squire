@@ -1,0 +1,114 @@
+// Every WIT type across the component boundary, both ways: the test
+// (`lang/src/compile/tests.rs`) runs this file interpreted and compiled,
+// calls its exports and gives its imports their arguments back, and
+// checks that both print the same.
+world test:abi/tester
+
+var count: U32 = u32(0)
+Console.print("started")
+Host.nothing()
+
+fn make_all() -> All {
+    All {
+        yes: true,
+        tiny: s8(-5),
+        byte: u8(200),
+        short: s16(-30000),
+        ushort: u16(65000),
+        int: s32(-2000000000),
+        uint: u32(4000000000),
+        long: -9000000000000000000,
+        ulong: u64(0xffff_ffff_ffff_fff0),
+        single: 0.1,
+        double: 0.1,
+        letter: "é",
+        text: "hello, wörld",
+        raw: bytes("hi\n"),
+        names: ["a", "", "ccc"],
+        maybe: Some(s32(-7)),
+        outcome: Err(u8(3)),
+        color: Green,
+        shapes: [Circle(0.5), Square(u64(1) << u64(40)), Named("tri"), Dot],
+        nested: [[s16(1), s16(-2)], [], [s16(3)]],
+        smalls: [Small { byte: u8(1), short: s16(-1) }, Small { byte: u8(255), short: s16(32767) }],
+        deep: Some(None),
+        unit: Ok(nil),
+    }
+}
+
+fn take_all(x: All) -> All {
+    count += u32(1)
+    print("take_all got {x}")
+    let back = Host.echo_all(x)
+    print("the host gave back {back}")
+    print("the same: {back == x}")
+    let other = All { maybe: None, outcome: Ok("fine"), deep: Some(Some(u8(9))), unit: Err(nil), ..back }
+    print("another {Host.echo_all(other)}")
+    back
+}
+
+fn make_shape(i: U8) -> Shape {
+    match int(i) {
+        0 => Circle(-1.5),
+        1 => Square(u64(0xffff_ffff_ffff_ffff)),
+        2 => Named("a name"),
+        _ => Dot,
+    }
+}
+
+fn take_shape(s: Shape) -> Shape {
+    count += u32(1)
+    let back = Host.echo_shape(s)
+    print("take_shape {s} -> {back}")
+    back
+}
+
+fn take_many(a: U8, b: Float, c: Option<Float>, d: Shape, e: Str, f: Bool) -> U32 {
+    count += u32(1)
+    let n = Host.many(a, b, c, d, e, f)
+    print("take_many {a} {b} {c} {d} {e} {f} -> {n}")
+    n
+}
+
+fn take_color(c: Color) -> Color {
+    let back = Host.echo_color(c)
+    print("take_color {c} -> {back}")
+    back
+}
+
+fn take_char(c: Str) -> Str {
+    let back = Host.echo_char(c)
+    print("take_char {c} -> {back}")
+    back
+}
+
+fn take_f32(x: Float) -> Float {
+    let back = Host.echo_f32(x)
+    print("take_f32 {x} -> {back}")
+    back
+}
+
+fn take_s8(x: S8) -> S8 {
+    let back = Host.echo_s8(x)
+    print("take_s8 {x} -> {back}")
+    print("names {Host.echo_names([])} {Host.echo_names(["x", "yz"])}")
+    print("maybe {Host.maybe(None)} {Host.maybe(Some(u16(65535)))}")
+    back
+}
+
+fn calls() -> U32 {
+    count
+}
+
+fn fail(i: S32) -> S32 {
+    let xs = [1, 2]
+    s32(xs[int(i)])
+}
+
+fn bad_char() -> Str {
+    Host.echo_char("ab")
+}
+
+fn bad_result() -> Str {
+    ""
+}

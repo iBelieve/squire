@@ -34,6 +34,8 @@ pub mod parser;
 pub mod session;
 pub mod types;
 pub mod value;
+#[cfg(any(test, feature = "wit"))]
+pub mod wit;
 
 /// The component's stack, in bytes (set in `build.rs`).
 pub const STACK_SIZE: usize = 8 << 20;

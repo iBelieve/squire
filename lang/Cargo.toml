@@ -10,7 +10,13 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wit-bindgen = { workspace = true, features = ["macros", "realloc"], optional = true }
-wasm-encoder = { workspace = true }
+wasm-encoder = { workspace = true, features = ["wasmparser"] }
+# A world's file, compiled: its imports are made in a last pass
+# (`src/compile/link.rs`).
+wasmparser = { workspace = true }
+# `wit`, for the host tools.
+wit-component = { workspace = true, optional = true }
+wit-parser = { workspace = true, optional = true }
 
 [build-dependencies]
 wasm-encoder = { workspace = true, features = ["wasmparser"] }
@@ -20,6 +26,8 @@ wit-component = { workspace = true }
 wit-parser = { workspace = true }
 
 [dev-dependencies]
+wit-component = { workspace = true }
+wit-parser = { workspace = true }
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }
 wasmparser = { workspace = true }
 
@@ -28,3 +36,5 @@ wasmparser = { workspace = true }
 # host tools, which only use the language.
 default = ["repl"]
 repl = ["dep:wit-bindgen"]
+# WIT worlds (`src/wit.rs`), for the host tools.
+wit = ["dep:wit-component", "dep:wit-parser"]

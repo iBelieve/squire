@@ -632,9 +632,11 @@ fn char_value(c: u32) -> Result<Value, String> {
 }
 
 fn record(name: &str, fields: Vec<(Rc<str>, Value)>) -> Value {
+    let owns = fields.iter().any(|(_, value)| value.holds_resource());
     Value::Record(Rc::new(Record {
         name: name.into(),
         fields: fields.into(),
+        owns,
     }))
 }
 

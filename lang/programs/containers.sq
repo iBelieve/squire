@@ -1,0 +1,152 @@
+// A list of resources owns them: it drops them, the first first, when
+// its owner is done with it.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+{
+    let a = File { name: "a" }
+    let b = File { name: "b" }
+    let xs = [a, b]
+    print(len(xs))
+    print("end")
+}
+print("after")
+---
+// push moves its item in; pop moves the last one out.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+{
+    var xs: List<File> = []
+    xs.push(File { name: "1" })
+    push(xs, File { name: "2" })
+    let f = File { name: "3" }
+    xs.push(f)
+    let p = xs.pop()
+    print("popped {p.name}")
+    print(len(xs))
+}
+print("after")
+---
+// A record holding resources owns them too, and drops them the last
+// field first. Reading a field of a record made just for that drops it.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+record Pair { f: File, g: File, n: Int }
+fn pair(n: Int) -> Pair { Pair { f: File { name: "f{n}" }, g: File { name: "g{n}" }, n: n } }
+{
+    let p = pair(1)
+    print(p.n)
+    print(p.f.name)
+    let q = p
+    print("moved")
+}
+print(pair(2).n)
+pair(3)
+print("after")
+---
+// A loop is lent the items of a list it walks; a list made just for
+// the loop drops after it, however the loop ends.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn files(a: Str, b: Str) -> List<File> { [File { name: a }, File { name: b }] }
+fn first(xs: List<File>) -> Str {
+    for f in xs { return f.name }
+    "none"
+}
+{
+    let xs = files("x", "y")
+    for f in xs { print(f.name) }
+    print(first(xs))
+    print("kept")
+}
+for f in files("t", "u") { print(f.name) }
+for f in files("b1", "b2") { print(f.name); break }
+fn early() -> Int {
+    for f in files("r1", "r2") { return 1 }
+    0
+}
+print(early())
+---
+// Assigning an item drops what it held when the statement (or the
+// function doing it) ends.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn set(xs: List<File>, n: Str) {
+    xs[0] = File { name: n }
+    print("set {n}")
+}
+{
+    var xs = [File { name: "a" }, File { name: "b" }]
+    xs[1] = File { name: "c" }
+    print("assigned")
+    set(xs, "d")
+    print("end")
+}
+---
+// Moving a list, even an empty one, moves its owner: the list drops
+// once, where it ends up.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn fill(own xs: List<File>) {
+    xs.push(File { name: "filled" })
+    print("fill done")
+}
+{
+    let e: List<File> = []
+    let m = e
+    m.push(File { name: "late" })
+    print("mid")
+}
+{
+    let e: List<File> = []
+    fill(e)
+    print("after fill")
+}
+fn keep(own xs: List<File>) -> List<File> { xs }
+{
+    let k = keep([File { name: "k" }])
+    print(len(k))
+}
+---
+// Lists of lists, Options and records in lists: all owned, all dropped.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+record Named { label: Str, file: Option<File> }
+{
+    let grid = [[File { name: "00" }, File { name: "01" }], [File { name: "10" }]]
+    let maybe = [Some(File { name: "s" }), None]
+    let named = [Named { label: "n", file: Some(File { name: "nf" }) }]
+    print(len(grid) + len(maybe) + len(named))
+}
+print("after")
+---
+// A resource can hold a list of them: its own drop runs first, then the
+// list's items.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Dir { name: Str, files: List<File> }
+fn Dir.drop(self) { print("closing dir {self.name} with {len(self.files)}") }
+fn Dir.add(self, n: Str) { self.files.push(File { name: n }) }
+{
+    let d = Dir { name: "d", files: [] }
+    d.add("one")
+    d.add("two")
+    print("made")
+}
+---
+// What a list literal took drops if a later item leaves with ?; pop on a
+// list made just for it drops the rest.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn need(ok: Bool) -> Result<File, Str> {
+    if ok { Ok(File { name: "ok" }) } else { Err("no") }
+}
+fn both(ok: Bool) -> Result<Int, Str> {
+    let a = File { name: "a" }
+    let xs = [a, need(ok)?]
+    Ok(len(xs))
+}
+print(both(true))
+print(both(false))
+fn three() -> List<File> { [File { name: "1" }, File { name: "2" }, File { name: "3" }] }
+print(three().pop().name)
+print("after")

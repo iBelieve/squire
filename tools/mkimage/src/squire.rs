@@ -1,11 +1,16 @@
 //! Squire files as components: a `.sq` file in the image becomes a
 //! component of the WIT world its first line names (see `lang::module`).
 //!
-//! The component is the Squire interpreter's core module
-//! (`lang/runtime`, built for WebAssembly) with the file packed in: this
-//! turns the world into a `lang::module::Descriptor` and checks the file
-//! against it, so a file that does not type-check never makes an image;
-//! then it rewrites the core module, adding
+//! By default the file is compiled (`lang::compile::world_module`, by way
+//! of `lang::wit`): the component is the file's own WebAssembly GC code
+//! and the compiler's runtime, with no interpreter in it.
+//!
+//! With `--squire-interpreter`, the component is instead the Squire
+//! interpreter's core module (`lang/runtime`, built for WebAssembly) with
+//! the file packed in: this turns the world into a
+//! `lang::module::Descriptor` and checks the file against it, so a file
+//! that does not type-check never makes an image; then it rewrites the
+//! core module, adding
 //!
 //! - the descriptor, as a passive data segment that `descriptor_read`
 //!   copies out (`descriptor_len` gives its length);
@@ -24,8 +29,8 @@
 //! for any other core module. All of this is packaging, not compilation:
 //! the device compiles the component like any other.
 
-use lang::abi::{Abi, AbiType, Core, TypeDef};
-use lang::module::{Descriptor, Func, Module, type_name, value_name, world_of};
+use lang::abi::{Abi, Core};
+use lang::module::{CoreNames, Descriptor, Func, Module};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
@@ -39,248 +44,27 @@ use wasm_encoder::{
 use wasmparser::{Payload, TypeRef};
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
-use wit_component::StringEncoding;
-use wit_parser::{FunctionKind, Resolve, Type, TypeDefKind, TypeId, WorldItem, WorldKey};
+
+/// The component for the Squire file `file`, compiled, with the WIT files
+/// in `wit_dir`.
+pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
+    let source = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    lang::wit::component(&source, wit_dir).map_err(|e| Error::msg(format!("{}: {e}", file.display())))
+}
 
 /// The runtime's imports that this replaces.
 const RUNTIME_MODULE: &str = "squire:module";
 
-/// The component for the Squire file `file`, made with the runtime core
-/// module `runtime` and the WIT files in `wit_dir`.
-pub fn componentize(file: &Path, runtime: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
+/// The component for the Squire file `file`, made with the interpreter's
+/// core module `runtime` and the WIT files in `wit_dir`.
+pub fn interpreted(file: &Path, runtime: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
     let source = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let (world_name, _) = world_of(&source).map_err(|e| Error::msg(format!("{}: {e}", file.display())))?;
-    let world_name = world_name.to_string();
-    let resolve_and_world = || -> Result<(Resolve, wit_parser::WorldId)> {
-        let (resolve, packages) = load_wit(wit_dir)?;
-        let world = resolve
-            .select_world(&packages, Some(&world_name))
-            .map_err(|e| Error::msg(format!("{e:#}")))?;
-        Ok((resolve, world))
-    };
-    let (resolve, world) =
-        resolve_and_world().with_context(|| format!("{}: finding world {world_name}", file.display()))?;
-    let (desc, names) = describe(&resolve, world, source)
-        .with_context(|| format!("{}: world {world_name}", file.display()))?;
-    Module::check(&desc).map_err(|e| Error::msg(format!("{}: {e}", file.display())))?;
-
+    let what = |e: String| Error::msg(format!("{}: {e}", file.display()));
+    let (resolve, world, desc, names) = lang::wit::world(&source, wit_dir).map_err(what)?;
+    Module::check(&desc).map_err(what)?;
     let runtime = fs::read(runtime).with_context(|| format!("reading {}", runtime.display()))?;
-    let mut core = rewrite(&runtime, &desc, &names).with_context(|| format!("packing {}", file.display()))?;
-    wit_component::embed_component_metadata(&mut core, &resolve, world, StringEncoding::UTF8, false)
-        .map_err(|e| Error::msg(format!("{e:#}")))?;
-    let component = wit_component::ComponentEncoder::default()
-        .module(&core)
-        .and_then(|encoder| encoder.validate(true).encode())
-        .map_err(|e| Error::msg(format!("{e:#}")))
-        .with_context(|| format!("making a component of {}", file.display()))?;
-    Ok(component)
-}
-
-/// Every WIT file in `dir`, each a package, pushed once the packages it
-/// uses are in.
-fn load_wit(dir: &Path) -> Result<(Resolve, Vec<wit_parser::PackageId>)> {
-    let mut pending: Vec<_> = fs::read_dir(dir)
-        .with_context(|| format!("reading {}", dir.display()))?
-        .map(|entry| entry.map(|e| e.path()))
-        .collect::<Result<_, _>>()?;
-    // Packages from elsewhere, such as WASI's (wit/wasi), are a folder
-    // down.
-    for folder in pending.clone().iter().filter(|p| p.is_dir()) {
-        for entry in fs::read_dir(folder).with_context(|| format!("reading {}", folder.display()))? {
-            pending.push(entry?.path());
-        }
-    }
-    pending.retain(|p| p.extension().is_some_and(|e| e == "wit"));
-    pending.sort();
-    let mut resolve = Resolve::default();
-    let mut packages = Vec::new();
-    while !pending.is_empty() {
-        let mut last_error = None;
-        let before = pending.len();
-        pending.retain(|path| {
-            let mut attempt = resolve.clone();
-            match attempt.push_file(path) {
-                Ok(id) => {
-                    resolve = attempt;
-                    packages.push(id);
-                    false
-                }
-                Err(e) => {
-                    last_error = Some(format!("{}: {e:#}", path.display()));
-                    true
-                }
-            }
-        });
-        if pending.len() == before {
-            bail!("{}", last_error.unwrap_or_default());
-        }
-    }
-    Ok((resolve, packages))
-}
-
-/// The core names of a world's functions: each import's module and
-/// field, and each export's name.
-struct CoreNames {
-    imports: Vec<(String, String)>,
-    exports: Vec<String>,
-}
-
-/// The world in Squire's terms.
-fn describe(
-    resolve: &Resolve,
-    world: wit_parser::WorldId,
-    source: String,
-) -> Result<(Descriptor, CoreNames)> {
-    let mut types = Types {
-        resolve,
-        defs: Vec::new(),
-        ids: HashMap::new(),
-    };
-    let mut desc = Descriptor {
-        source,
-        ..Descriptor::default()
-    };
-    let mut names = CoreNames {
-        imports: Vec::new(),
-        exports: Vec::new(),
-    };
-    let world = &resolve.worlds[world];
-    for (imports, items) in [(true, &world.imports), (false, &world.exports)] {
-        for (key, item) in items {
-            let (interface, funcs): (Option<String>, Vec<&wit_parser::Function>) = match item {
-                WorldItem::Interface { id, .. } => {
-                    let iface = &resolve.interfaces[*id];
-                    let name = match key {
-                        WorldKey::Name(name) => name.clone(),
-                        WorldKey::Interface(_) => iface.name.clone().context("an anonymous interface")?,
-                    };
-                    (Some(name), iface.functions.values().collect())
-                }
-                WorldItem::Function(f) => (None, vec![f]),
-                // Types come along with the functions that use them.
-                WorldItem::Type { .. } => continue,
-            };
-            let module = match item {
-                WorldItem::Interface { .. } => resolve.name_world_key(key),
-                _ => "$root".to_string(),
-            };
-            for f in funcs {
-                if !matches!(
-                    f.kind,
-                    FunctionKind::Freestanding | FunctionKind::AsyncFreestanding
-                ) {
-                    bail!(
-                        "{} is a resource's function: Squire modules cannot use resources yet",
-                        f.name
-                    );
-                }
-                let func = Func {
-                    interface: interface
-                        .as_deref()
-                        .map(value_name)
-                        .transpose()
-                        .map_err(Error::msg)?,
-                    name: value_name(&f.name).map_err(Error::msg)?,
-                    params: f.params.iter().map(|p| types.abi(&p.ty)).collect::<Result<_>>()?,
-                    result: f.result.as_ref().map(|t| types.abi(t)).transpose()?,
-                };
-                if imports {
-                    desc.imports.push(func);
-                    names.imports.push((module.clone(), f.name.clone()));
-                } else {
-                    if desc.exports.iter().any(|e| e.name == func.name) {
-                        bail!("the world exports two functions named {}", f.name);
-                    }
-                    desc.exports.push(func);
-                    names.exports.push(match item {
-                        WorldItem::Interface { .. } => format!("{module}#{}", f.name),
-                        _ => f.name.clone(),
-                    });
-                }
-            }
-        }
-    }
-    desc.types = types.defs;
-    Ok((desc, names))
-}
-
-/// WIT types to [`AbiType`]s, each record and variant once.
-struct Types<'a> {
-    resolve: &'a Resolve,
-    defs: Vec<TypeDef>,
-    ids: HashMap<TypeId, u32>,
-}
-
-impl Types<'_> {
-    fn abi(&mut self, ty: &Type) -> Result<AbiType> {
-        Ok(match ty {
-            Type::Bool => AbiType::Bool,
-            Type::U8 => AbiType::U8,
-            Type::U16 => AbiType::U16,
-            Type::U32 => AbiType::U32,
-            Type::U64 => AbiType::U64,
-            Type::S8 => AbiType::S8,
-            Type::S16 => AbiType::S16,
-            Type::S32 => AbiType::S32,
-            Type::S64 => AbiType::S64,
-            Type::F32 => AbiType::F32,
-            Type::F64 => AbiType::F64,
-            Type::Char => AbiType::Char,
-            Type::String => AbiType::String,
-            Type::ErrorContext => bail!("Squire modules cannot use error-context yet"),
-            Type::Id(id) => {
-                if let Some(index) = self.ids.get(id) {
-                    return Ok(AbiType::Named(*index));
-                }
-                let def = &self.resolve.types[*id];
-                let name = || def.name.as_deref().map(type_name).context("a type with no name");
-                let new = match &def.kind {
-                    TypeDefKind::Type(t) => return self.abi(t),
-                    TypeDefKind::Option(t) => return Ok(AbiType::Option(Box::new(self.abi(t)?))),
-                    TypeDefKind::List(t) => return Ok(AbiType::List(Box::new(self.abi(t)?))),
-                    TypeDefKind::Result(r) => {
-                        let ok = r.ok.as_ref().map(|t| self.abi(t).map(Box::new)).transpose()?;
-                        let err = r.err.as_ref().map(|t| self.abi(t).map(Box::new)).transpose()?;
-                        return Ok(AbiType::Result(ok, err));
-                    }
-                    TypeDefKind::Record(r) => TypeDef::Record {
-                        name: name()?,
-                        fields: r
-                            .fields
-                            .iter()
-                            .map(|f| Ok((value_name(&f.name).map_err(Error::msg)?, self.abi(&f.ty)?)))
-                            .collect::<Result<_>>()?,
-                    },
-                    TypeDefKind::Variant(v) => TypeDef::Enum {
-                        name: name()?,
-                        cases: v
-                            .cases
-                            .iter()
-                            .map(|c| {
-                                Ok((
-                                    type_name(&c.name),
-                                    c.ty.as_ref().map(|t| self.abi(t)).transpose()?,
-                                ))
-                            })
-                            .collect::<Result<_>>()?,
-                    },
-                    TypeDefKind::Enum(e) => TypeDef::Enum {
-                        name: name()?,
-                        cases: e.cases.iter().map(|c| (type_name(&c.name), None)).collect(),
-                    },
-                    kind => bail!(
-                        "{}: Squire modules cannot use {} types yet",
-                        def.name.as_deref().unwrap_or("a type"),
-                        kind.as_str()
-                    ),
-                };
-                let index = self.defs.len() as u32;
-                self.defs.push(new);
-                self.ids.insert(*id, index);
-                AbiType::Named(index)
-            }
-        })
-    }
+    let core = rewrite(&runtime, &desc, &names).with_context(|| format!("packing {}", file.display()))?;
+    lang::wit::componentize(core, &resolve, world).map_err(what)
 }
 
 fn val_type(core: Core) -> ValType {
@@ -698,13 +482,16 @@ fn rewrite(runtime: &[u8], desc: &Descriptor, names: &CoreNames) -> Result<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lang::module::world_of;
+    use lang::wit::{describe, load_wit};
+    use wit_component::StringEncoding;
 
     fn repo() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
     }
 
-    /// The Squire files in the repository, checked against their worlds,
-    /// as `build` checks them.
+    /// The Squire files in the repository, checked against their worlds
+    /// and compiled, as `build` does.
     #[test]
     fn squire_files_check_against_their_worlds() {
         let (resolve, packages) = load_wit(&repo().join("wit")).unwrap();
@@ -715,6 +502,7 @@ mod tests {
             let (desc, names) = describe(&resolve, world, source.clone()).unwrap();
             Module::check(&desc).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert_eq!(names.exports.len(), desc.exports.len());
+            compile(&repo().join(file), &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e:#}"));
         }
     }
 

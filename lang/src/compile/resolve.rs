@@ -174,7 +174,7 @@ impl Resolver {
         match expr {
             Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Str(_) => {}
             Expr::Var(name) => self.use_name(name),
-            Expr::List(items) => items.iter().for_each(|e| self.expr(e)),
+            Expr::List(items, _) => items.iter().for_each(|e| self.expr(e)),
             Expr::Unary(_, e) | Expr::Field(e, _) | Expr::Try(e) => self.expr(e),
             Expr::Binary(_, a, b)
             | Expr::And(a, b)
@@ -280,7 +280,7 @@ fn walk_block(block: &Block, add: &mut impl FnMut(&Rc<str>)) {
 fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
     match expr {
         Expr::Var(name) => add(name),
-        Expr::List(items) => items.iter().for_each(|e| walk(e, add)),
+        Expr::List(items, _) => items.iter().for_each(|e| walk(e, add)),
         Expr::Unary(_, e) | Expr::Field(e, _) | Expr::Try(e) => walk(e, add),
         Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Range(a, b) | Expr::Index(a, b) => {
             walk(a, add);

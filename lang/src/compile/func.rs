@@ -145,6 +145,13 @@ impl FnGen {
         self.emit(I::Br(self.depth - label));
     }
 
+    /// Branch to `labels[i]` for the i32 `i` on the stack, or to
+    /// `default`.
+    pub(super) fn br_table(&mut self, labels: &[u32], default: u32) {
+        let targets: Vec<u32> = labels.iter().map(|l| self.depth - l).collect();
+        self.emit(I::BrTable(targets.into(), self.depth - default));
+    }
+
     pub(super) fn br_if(&mut self, label: u32) {
         self.emit(I::BrIf(self.depth - label));
     }
@@ -943,7 +950,7 @@ impl FnGen {
                 self.expr(c, index)?;
                 let i = self.local(ValType::I64);
                 self.emit(I::LocalSet(i));
-                self.expr(c, value)?;
+                self.take(c, value)?;
                 let v = self.local(c.val(&value_ty));
                 self.emit(I::LocalSet(v));
                 let (get, set) = match list_ty {
@@ -963,6 +970,17 @@ impl FnGen {
                     }
                     None => v,
                 };
+                // What the item held drops when the call doing this ends,
+                // as a field's.
+                if c.checker.affine(&item_ty) {
+                    let drop = helpers::drop_any(c, &item_ty)?;
+                    let owe = helpers::owe(c, Owed::Deferred);
+                    self.emit(I::LocalGet(l));
+                    self.emit(I::LocalGet(i));
+                    self.emit(I::Call(get));
+                    self.emit(I::RefFunc(drop));
+                    self.emit(I::Call(owe));
+                }
                 self.emit(I::LocalGet(l));
                 self.emit(I::LocalGet(i));
                 self.emit(I::LocalGet(v));
@@ -1003,7 +1021,7 @@ impl FnGen {
             }
             Expr::Float(x) => self.emit(I::F64Const((*x).into())),
             Expr::Str(s) => self.text(c, s),
-            Expr::List(items) => {
+            Expr::List(items, _) => {
                 let ty = self.ty(c, e);
                 let Lowered::List { list, array } = c.lower(&ty) else {
                     return Err("a list of a type that is not a list".into());
@@ -1013,8 +1031,34 @@ impl FnGen {
                     self.emit(I::I32Const(4));
                     self.emit(I::ArrayNewDefault(array));
                 } else {
+                    // Moved in; what is taken drops if a later item leaves.
+                    let Ty::List(item_ty) = &ty else {
+                        return Err("a list of a type that is not a list".into());
+                    };
+                    let val = c.val(item_ty);
+                    let affine = c.checker.affine(item_ty);
+                    let mut locals = Vec::new();
+                    self.frames.push(Vec::new());
+                    let mut result = Ok(());
                     for item in items {
-                        self.expr(c, item)?;
+                        result = self.take(c, item);
+                        if result.is_err() {
+                            break;
+                        }
+                        let local = self.local(val);
+                        self.emit(I::LocalSet(local));
+                        locals.push(local);
+                        if affine {
+                            self.frames
+                                .last_mut()
+                                .expect("pushed")
+                                .push((local, (**item_ty).clone()));
+                        }
+                    }
+                    self.frames.pop();
+                    result?;
+                    for local in locals {
+                        self.emit(I::LocalGet(local));
                     }
                     self.emit(I::ArrayNewFixed {
                         array_type_index: array,
@@ -1550,6 +1594,9 @@ impl FnGen {
                     self.emit(I::I32Const(0));
                     return Ok(());
                 }
+                if **name == *crate::module::HOST {
+                    return self.host(c, args);
+                }
                 let args: Vec<&Expr> = args.iter().collect();
                 return self.builtin(c, e, name, &args);
             }
@@ -1580,6 +1627,22 @@ impl FnGen {
             field_index: 0,
         });
         self.emit(I::CallRef(func));
+        self.drop_all(c, &temps, true)
+    }
+
+    /// `__host(i, args...)`, in the preamble of a world's file: call
+    /// import `i` (see `wit`).
+    fn host(&mut self, c: &mut Compiler, args: &[Expr]) -> Gen {
+        let Some((Expr::Int(i, _), args)) = args.split_first() else {
+            return Err("__host takes an import's index first".into());
+        };
+        let glue = usize::try_from(*i)
+            .ok()
+            .and_then(|i| c.host_imports.get(i).copied())
+            .ok_or_else(|| format!("the world has no import {i}"))?;
+        let args: Vec<&Expr> = args.iter().collect();
+        let temps = self.args(c, &args, &[])?;
+        self.emit(I::Call(glue));
         self.drop_all(c, &temps, true)
     }
 
@@ -1723,7 +1786,7 @@ impl FnGen {
             Ty::Bytes => self.emit(I::Call(rt::func::bytes_list)),
             _ => {}
         }
-        let item_val = c.val(&item_ty);
+        let mut temp = None;
         // i: the index (or for a range, the number); end: where it stops.
         let i = self.local(ValType::I64);
         let end = self.local(ValType::I64);
@@ -1753,6 +1816,11 @@ impl FnGen {
             let a = self.local(reference(array));
             let n = self.local(ValType::I32);
             self.emit(I::LocalTee(l));
+            // A list of resources made just to loop over ends after the
+            // loop, however it ends; its items are lent to it.
+            if !is_place(iter) && c.checker.affine(&ty) {
+                temp = Some(l);
+            }
             self.emit(I::StructGet {
                 struct_type_index: list,
                 field_index: 0,
@@ -1786,6 +1854,8 @@ impl FnGen {
             }
             items = Some((a, array));
         }
+        self.frames
+            .push(temp.map(|l| (l, ty.clone())).into_iter().collect());
         let done = self.open(I::Block(BlockType::Empty));
         let top = self.open(I::Loop(BlockType::Empty));
         self.emit(I::LocalGet(i));
@@ -1802,8 +1872,10 @@ impl FnGen {
             }
             None => self.emit(I::LocalGet(i)),
         }
-        let _ = item_val;
+        // The loop's variable is lent its item.
+        let lending = std::mem::replace(&mut self.lending, true);
         self.bind_value(c, name, key(e), &item_ty);
+        self.lending = lending;
         let next = self.open(I::Block(BlockType::Empty));
         self.loops.push((done, next, self.frames.len()));
         let result = self.block(c, body);
@@ -1820,6 +1892,7 @@ impl FnGen {
         self.br(top);
         self.close();
         self.close();
+        self.close_frame(c)?;
         self.emit(I::I32Const(0));
         Ok(())
     }
@@ -1919,8 +1992,9 @@ impl FnGen {
         for (i, ty) in tys.iter().enumerate() {
             note(|| format!("call {name}/{} {i} {}", tys.len(), kind(c.checker, ty)));
         }
-        // Built-ins are lent what they are given.
-        let temps = self.args(c, args, &[])?;
+        // Built-ins are lent what they are given, but for push's item.
+        let owns: Vec<bool> = (0..args.len()).map(|i| crate::builtins::owns(name, i)).collect();
+        let temps = self.args(c, args, &owns)?;
         (builtin.compile)(self, c, &tys, &result)?;
         self.drop_all(c, &temps, true)
     }
