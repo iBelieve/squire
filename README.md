@@ -26,15 +26,17 @@ export async function run(args: string[]): Promise<void> {
 
 [`tools/js/build.mjs`](tools/js/build.mjs) builds it into a component for the boot image: TypeScript declarations generated from the app's world, a strict `tsc` check against them (only erasable TypeScript syntax, and the app's exports must match the world's), type stripping, then componentizing with **StarlingMonkey** ([starlingmonkey-ng](https://github.com/bytecodealliance/starlingmonkey-ng), its next version, which speaks WASI 0.3 and the component model's async ABI), which runs the module's top level and snapshots the engine. StarlingMonkey has no releases yet, so [`tools/js/install-starling.sh`](tools/js/install-starling.sh) builds it from a pinned commit. Its runtime imports a little of WASI 0.3 (clocks, random, the environment, exit); the **WASI adapter** ([`components/wasi-adapter`](components/wasi-adapter), [`wit/wasi-adapter.wit`](wit/wasi-adapter.wit)) serves those from Squire's own capabilities, and the graph composes each app with an adapter of its own (`component ts-hello = compose ts-hello-app wasi`, [`system/tests/ts.graph`](system/tests/ts.graph)). Apps print with `squire:console` for now: WASI's standard streams hand the callee a stream to drain after the call, which a component can only do in an async function.
 
-A JavaScript engine is a big thing to compile on the device:
+A JavaScript engine is a big thing to compile on the device, so the device does not: every app carries the same engine and only its own snapshot differs, and `tools/mkimage build --share` ([`tools/mkimage/src/share.rs`](tools/mkimage/src/share.rs)) takes the engine out of each app into one core module, precompiled on the host, which the boot image holds once. Each app keeps its snapshot as a small restore module and imports the engine (`shared-module-sha256-x…`); the runtime links it from the boot image ([`crates/runtime/src/shared.rs`](crates/runtime/src/shared.rs)). A second app, [`apps/ts-greet`](apps/ts-greet/main.ts), proves the sharing:
 
-| `ts-hello` composed with its adapter (22 MB of WebAssembly), QEMU release kernel | |
-| --- | --- |
-| compile with Winch | 224 s, 1.1 GiB of compiler memory |
-| compile with Cranelift (measured on the 11 MB StarlingMonkey 0.x engine) | 12.7 min |
-| instantiate (from the snapshot) | 0.4 s, 17.5 MiB of memory |
+| QEMU release kernel | one engine per app (before) | shared engine |
+| --- | --- | --- |
+| app size (composed with its adapter) | 22 MB | 8.5 MB |
+| engine | compiled per app on the device | 74.5 MB of Cranelift's code, precompiled once, loaded at boot in 0.24 s |
+| compile an app on the device | 224 s with Winch, 1.1 GiB of compiler memory | 8.3-9.0 s with Cranelift, under 256 MiB |
+| load an app from the disk cache (second boot) | too big to keep | 2.3 s |
+| instantiate (from the snapshot) | 0.4 s, 17.5 MiB of memory | 22-111 ms, 17.5 MiB of memory |
 
-So the kernel now compiles a component only when something starts it (one that is only composed into others never is), gives the compiler up to 1.5 GiB and a fresh instance after a job that needed more than 256 MiB, keeps components over 4 MiB on Winch's code, and QEMU gets 4 GiB of RAM: linear memories are still plain heap allocations that double and are copied as they grow.
+The kernel compiles a component only when something starts it (one that is only composed into others never is), and still allows the compiler up to 1.5 GiB, sized for per-app engines, with a fresh instance after a job over 256 MiB. QEMU still gets 4 GiB of RAM: linear memories are plain heap allocations that double and are copied as they grow.
 
 A tiny shell and storage: Squire has a disk. A **virtio-blk driver** ([`drivers/virtio-blk`](drivers/virtio-blk)), an untrusted component on the kernel's virtqueues like the entropy driver, serves sectors ([`wit/block.wit`](wit/block.wit)) to the **store** ([`system/store`](system/store), on [`crates/store`](crates/store)), the one component that reads and writes the disk. The disk is **ext4** with a journal, so Linux and e2fsprogs can check it; on it the store keeps Squire's own layout under `/squire`, served as capability handles ([`wit/storage.wit`](wit/storage.wit)):
 

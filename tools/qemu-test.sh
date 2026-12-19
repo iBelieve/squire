@@ -888,11 +888,6 @@ expected=(
     "wasm: virtio-rng ("
     "wasm: lang ("
     "wasm: shell ("
-    "wasm: ts-hello+wasi ("
-    "[ts-hello] the counter was dropped at the end of its block (using)"
-    "wasm: ts-greet+wasi ("
-    "[ts-greet] hello, TypeScript; bonjour, TypeScript; こんにちは, TypeScript (3 languages, from the snapshot)"
-    "wasm: init finished"
     "first"
     "wasm: hello ("
     "[hello] hello, again!"
@@ -910,13 +905,28 @@ for name in $precompiled_names; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image " <<<"$second" ||
         fail "expected $name precompiled in the boot image in the second boot"
 done
-grep -qxF "wasm: compiled 0 components, found 0 in the compile cache, 3 on disk and 10 precompiled in the boot image" <<<"$second" ||
+# The shell runs hello.wasm while init loads the TypeScript apps, so hello
+# may be counted or not.
+grep -qE "^wasm: compiled 0 components, found 0 in the compile cache, [34] on disk and 10 precompiled in the boot image\$" <<<"$second" ||
     fail "expected the second boot to compile nothing"
 for name in pong hello; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) was on disk \((baseline \(Winch\)|optimized \(Cranelift\)) code, [0-9a-f]{12}\), loaded in [0-9]+ ms\$" <<<"$second" ||
         fail "expected $name from the disk in the second boot"
 done
-# The TypeScript apps too, each with the engine from the boot image.
+# The TypeScript apps too, each with the engine from the boot image, in
+# init's order (the shell's lines come in between).
+ts_lines=(
+    "wasm: ts-hello+wasi ("
+    "[ts-hello] the counter was dropped at the end of its block (using)"
+    "wasm: ts-greet+wasi ("
+    "[ts-greet] hello, TypeScript; bonjour, TypeScript; こんにちは, TypeScript (3 languages, from the snapshot)"
+    "wasm: init finished"
+)
+rest=$second
+for want in "${ts_lines[@]}"; do
+    [[ "$rest" == *"$want"* ]] || fail "expected \"$want\" in the second boot's output (in init's order)"
+    rest=${rest#*"$want"}
+done
 for app in ts-hello ts-greet; do
     grep -qE "^wasm: $app\+wasi \([0-9]+ bytes\) was on disk \(optimized \(Cranelift\) code, [0-9a-f]{12}, sharing 1 modules\), loaded in [0-9]+ ms\$" <<<"$second" ||
         fail "expected $app+wasi from the disk in the second boot"
