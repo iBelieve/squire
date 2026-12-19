@@ -1421,6 +1421,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lang-runtime"
+version = "0.1.0"
+dependencies = [
+ "lang",
+]
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2323,6 +2330,7 @@ dependencies = [
 name = "squire-mkimage"
 version = "0.1.0"
 dependencies = [
+ "lang",
  "sha2 0.11.3",
  "squire-engine",
  "squire-runtime",
@@ -2330,9 +2338,12 @@ dependencies = [
  "squire-store",
  "tar",
  "target-lexicon",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
  "wasmtime",
  "wat",
  "wit-component 0.264.0",
+ "wit-parser 0.264.0",
 ]
 
 [[package]]

@@ -31,6 +31,7 @@ members = [
     "system/compositor",
     "apps/counter",
     "lang",
+    "lang/runtime",
     "system/tests/rogue-driver",
     "tools/mkimage",
 ]

@@ -6,9 +6,7 @@
 //! too long and nesting too deep, which keep the REPL responsive and its
 //! stack bounded.
 
-use crate::ast::{
-    BinOp, Block, Callee, Expr, FnDef, Param, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp,
-};
+use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp};
 use crate::builtins;
 use crate::check::built_in_case;
 use crate::types::Width;
@@ -138,6 +136,12 @@ pub struct Interp {
     pub max_steps: u64,
     depth: u32,
     line: u32,
+    /// Where a module's imports go (see [`crate::module`]): the import's
+    /// index and its arguments, to its result.
+    pub host: Option<Rc<HostFn>>,
+    /// Where printed lines go, if not to [`output`](Self::output): a
+    /// module's console. Then there is no limit on output.
+    pub print_to: Option<Rc<PrintFn>>,
     /// Resources that globals held before the input defined them again,
     /// dropped once it finishes (or put back if it fails).
     pub retired: Vec<Value>,
@@ -146,6 +150,12 @@ pub struct Interp {
     /// still be lending them.
     deferred: Vec<Value>,
 }
+
+/// A module's way out: see [`Interp::host`].
+pub type HostFn = dyn Fn(u32, Vec<Value>) -> Result<Value, String>;
+
+/// Where a module's printed lines go: see [`Interp::print_to`].
+pub type PrintFn = dyn Fn(&str);
 
 impl Default for Interp {
     fn default() -> Interp {
@@ -158,6 +168,8 @@ impl Default for Interp {
             max_steps: MAX_STEPS,
             depth: 0,
             line: 1,
+            host: None,
+            print_to: None,
             retired: Vec::new(),
             deferred: Vec::new(),
         }
@@ -391,6 +403,10 @@ impl Interp {
 
     /// Print a line (or several, if `text` has newlines).
     pub fn print(&mut self, text: &str) -> Result<(), String> {
+        if let Some(print_to) = &self.print_to {
+            text.split('\n').for_each(|line| print_to(line));
+            return Ok(());
+        }
         self.output_bytes += text.len() + 1;
         if self.output_bytes > MAX_OUTPUT {
             return Err(format!("printed more than {} KiB", MAX_OUTPUT / 1024));
@@ -532,6 +548,21 @@ impl Interp {
                     );
                 }
                 Value::Case(_, Some(held)) if held.holds_resource() => stack.push(held.0.clone()),
+                // Its fields, the last first.
+                Value::Record(record) if record.owns => {
+                    stack.extend(
+                        record
+                            .fields
+                            .iter()
+                            .map(|(_, value)| value.clone())
+                            .filter(Value::holds_resource),
+                    );
+                }
+                // Its items, the first first.
+                Value::List(list) if list.owns => {
+                    let items = std::mem::take(&mut *list.borrow_mut());
+                    stack.extend(items.into_iter().rev().filter(Value::holds_resource));
+                }
                 _ => {}
             }
         }
@@ -577,7 +608,7 @@ impl Interp {
     fn args_for(
         &mut self,
         args: &[&Expr],
-        params: Option<&[Param]>,
+        owns: impl Fn(usize) -> bool,
         env: &Option<Env>,
     ) -> Result<(Vec<Value>, Vec<Value>), Flow> {
         let mut values = Vec::with_capacity(args.len());
@@ -585,7 +616,7 @@ impl Interp {
         // What this call owns so far: moved in, or made for it.
         let mut taken = Vec::new();
         for (i, arg) in args.iter().enumerate() {
-            let own = params.and_then(|p| p.get(i)).is_some_and(|p| p.own);
+            let own = owns(i);
             let value = match own {
                 true => self.take(arg, env),
                 false => self.expr(arg, env),
@@ -646,7 +677,7 @@ impl Interp {
             StmtKind::Assign(Target::Index(list, index), op, value) => {
                 let list = self.expr(list, env)?;
                 let index = self.expr(index, env)?;
-                let mut value = self.expr(value, env)?;
+                let mut value = self.take(value, env)?;
                 if let Value::Bytes(bytes) = list {
                     let i = self.index(&index, bytes.borrow().len())?;
                     if let Some(op) = op {
@@ -667,7 +698,12 @@ impl Interp {
                     let old = items.borrow()[i].clone();
                     value = self.binary(*op, old, value)?;
                 }
-                items.borrow_mut()[i] = value;
+                let old = std::mem::replace(&mut items.borrow_mut()[i], value);
+                // As for a field: what it held may be lent to a caller,
+                // so it ends with the call (or the statement).
+                if old.holds_resource() {
+                    self.deferred.push(old);
+                }
                 Ok(Value::Nil)
             }
             StmtKind::Assign(Target::Field(base, field), op, value) => {
@@ -731,12 +767,15 @@ impl Interp {
             },
             Expr::Float(x) => Value::Float(*x),
             Expr::Str(s) => Value::Str(s.clone()),
-            Expr::List(items) => {
+            Expr::List(items, owns) => {
                 let mut values = Vec::with_capacity(items.len());
                 for item in items {
-                    values.push(self.expr(item, env)?);
+                    match self.take(item, env) {
+                        Ok(value) => values.push(value),
+                        Err(flow) => return Err(self.abandon(flow, values)),
+                    }
                 }
-                Value::list(values)
+                Value::list_of(values, owns.get())
             }
             Expr::Var(name) => match self.lookup(name, env) {
                 Some(value) => value,
@@ -796,7 +835,7 @@ impl Interp {
                 match chosen {
                     Callee::Method(f) | Callee::Static(f) => self.call_global(&f, &all, env)?,
                     Callee::Builtin => {
-                        let (values, temps) = self.args_for(&all, None, env)?;
+                        let (values, temps) = self.args_for(&all, |i| builtins::owns(name, i), env)?;
                         let value = self.call_builtin(name, values)?;
                         self.drop_all(temps)?;
                         value
@@ -804,7 +843,7 @@ impl Interp {
                     // A trait's method: the one of the type the receiver
                     // has, now. Trait methods lend all their parameters.
                     Callee::Trait(name) => {
-                        let (values, temps) = self.args_for(&all, None, env)?;
+                        let (values, temps) = self.args_for(&all, |_| false, env)?;
                         let method: Rc<str> = match self.type_key(&values[0]) {
                             Some(key) => format!("{key}.{name}").into(),
                             None => return self.fail(format!("a function has no method {name}")),
@@ -881,7 +920,11 @@ impl Interp {
                 Value::Nil
             }
             Expr::For(name, iter, body) => {
-                let items: Box<dyn Iterator<Item = Value>> = match self.expr(iter, env)? {
+                let iterated = self.expr(iter, env)?;
+                // A list of resources made just to loop over ends after
+                // the loop, however it ends; its items are lent to it.
+                let temp = (!is_place(iter) && iterated.holds_resource()).then(|| iterated.clone());
+                let items: Box<dyn Iterator<Item = Value>> = match iterated {
                     Value::List(items) => {
                         self.charge(items.borrow().len())?;
                         Box::new(items.borrow().clone().into_iter())
@@ -905,12 +948,18 @@ impl Interp {
                     let scope = Scope::new(env.clone());
                     scope.define(name, item);
                     self.steps += 1;
-                    match self.block(body, &Some(scope)) {
-                        Ok(value) => self.drop_value(value)?,
-                        Err(Flow::Continue) => {}
+                    let ended = match self.block(body, &Some(scope)) {
+                        Ok(value) => self.drop_value(value),
+                        Err(Flow::Continue) => Ok(()),
                         Err(Flow::Break) => break,
-                        Err(flow) => return Err(flow),
+                        Err(flow) => Err(flow),
+                    };
+                    if let Err(flow) = ended {
+                        return Err(self.abandon(flow, temp.into_iter().collect()));
                     }
+                }
+                if let Some(temp) = temp {
+                    self.drop_value(temp)?;
                 }
                 Value::Nil
             }
@@ -984,17 +1033,26 @@ impl Interp {
                         resource: self.types.resources.contains(name),
                     }))
                 } else {
+                    let owns = out.iter().any(|(_, value)| value.holds_resource());
                     Value::Record(Rc::new(Record {
                         name: name.clone(),
                         fields: out.into(),
+                        owns,
                     }))
                 }
             }
             Expr::Field(base, field) => match self.expr(base, env)? {
-                Value::Record(record) => match record.fields.iter().find(|(f, _)| f == field) {
-                    Some((_, value)) => value.clone(),
-                    None => return self.fail(format!("{} has no field {field}", record.name)),
-                },
+                Value::Record(record) => {
+                    let Some((_, value)) = record.fields.iter().find(|(f, _)| f == field) else {
+                        return self.fail(format!("{} has no field {field}", record.name));
+                    };
+                    let value = value.clone();
+                    // Resources made just to read a field end here.
+                    if record.owns && !is_place(base) {
+                        self.drop_value(Value::Record(record))?;
+                    }
+                    value
+                }
                 Value::Object(object) => {
                     let Some(value) = object.get(field) else {
                         return self.fail(format!("{} has no field {field}", object.name));
@@ -1147,7 +1205,7 @@ impl Interp {
                 Ok(Value::Nil)
             }
             None => {
-                let (values, temps) = self.args_for(args, None, env)?;
+                let (values, temps) = self.args_for(args, |i| builtins::owns(name, i), env)?;
                 let value = self.call_builtin(name, values)?;
                 self.drop_all(temps)?;
                 Ok(value)
@@ -1170,8 +1228,8 @@ impl Interp {
             Value::Fn(closure) => Some(closure.def.clone()),
             _ => None,
         };
-        let params = def.as_deref().map(|def| &def.params[..]);
-        let (values, temps) = self.args_for(args, params, env)?;
+        let params = def.as_deref().map_or(&[][..], |def| &def.params[..]);
+        let (values, temps) = self.args_for(args, |i| params.get(i).is_some_and(|p| p.own), env)?;
         let value = self.call(f, values)?;
         self.drop_all(temps)?;
         Ok(value)
@@ -1189,7 +1247,19 @@ impl Interp {
         first
     }
 
-    fn call_builtin(&mut self, name: &str, args: Vec<Value>) -> Eval {
+    fn call_builtin(&mut self, name: &str, mut args: Vec<Value>) -> Eval {
+        if name == crate::module::HOST
+            && let Some(host) = self.host.clone()
+            && let Some(Value::Int(import)) = args.first()
+        {
+            let import = *import as u32;
+            args.remove(0);
+            self.charge(args.iter().map(size).sum())?;
+            return match host(import, args) {
+                Ok(value) => Ok(value),
+                Err(message) => self.fail(message),
+            };
+        }
         let Some(builtin) = builtins::find(name) else {
             return self.fail(format!("{name} has no value yet (its definition has not run)"));
         };

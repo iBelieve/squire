@@ -1,0 +1,14 @@
+# Squire modules: components written in Squire, packed by squire-mkimage
+# into the language's interpreter (lang/runtime) for the WIT world each
+# names. A client app, written in Squire, adds to and reads the to-do
+# service of system/boot.graph, written in Squire too, through an
+# instance of its own (init loads services/todo.wasm once, so it is not
+# compiled again). tools/qemu-test.sh checks what it prints.
+component todo-service = services/todo.wasm
+component todo-client = system/tests/todo-client.wasm
+instance todo-list = todo-service
+    console <- kernel
+instance todo-client = todo-client
+    console <- kernel
+    todos <- todo-list
+run todo-client milk eggs

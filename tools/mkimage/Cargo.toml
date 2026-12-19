@@ -23,5 +23,10 @@ target-lexicon = "0.13.5"
 # host is.
 wasmtime = { workspace = true, features = ["cranelift", "winch", "all-arch", "runtime", "component-model-async", "pulley", "std"] }
 wit-component.workspace = true
+# Squire files, packed into the interpreter's core module (src/squire.rs).
+lang = { path = "../../lang", default-features = false }
+wasm-encoder = { version = "0.264.0", features = ["wasmparser"] }
+wasmparser = "0.264.0"
+wit-parser = "0.264.0"
 # Hand-written test components, in the WebAssembly text format.
 wat = "1.264.0"

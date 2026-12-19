@@ -6,10 +6,10 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
+wit-bindgen = { workspace = true, features = ["macros", "realloc"], optional = true }
 wasm-encoder = { workspace = true }
 
 [build-dependencies]
@@ -22,3 +22,9 @@ wit-parser = { workspace = true }
 [dev-dependencies]
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }
 wasmparser = { workspace = true }
+
+[features]
+# The REPL component (`system/lang.wasm`). Off for `lang/runtime` and the
+# host tools, which only use the language.
+default = ["repl"]
+repl = ["dep:wit-bindgen"]

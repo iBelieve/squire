@@ -283,6 +283,9 @@ impl Recorded {
 
 #[derive(Default)]
 pub struct Checker {
+    /// Whether code may call [`crate::module::HOST`]: only the code a
+    /// module generates for its imports (see [`crate::module`]).
+    pub allow_host: bool,
     /// Types recorded for the compiler, if it asked: what this input
     /// recorded is solved and added to `recorded` when the input checks.
     recording: Option<(Recorded, Recorded)>,
@@ -291,6 +294,9 @@ pub struct Checker {
     /// Which type variables must be integer types: an integer literal's
     /// type. Left unsolved, they are `Int`.
     ints: Vec<bool>,
+    /// The list literals checked, and where the interpreter learns
+    /// whether each one's items are resources.
+    lists: Vec<(Ty, Rc<Cell<bool>>)>,
     /// The integer literals checked so far, to settle once all is checked.
     literals: Vec<Literal>,
     /// Integers negated before their type was known, and the line: each
@@ -330,7 +336,7 @@ pub struct Checker {
     lent_moves: Vec<(Ty, Rc<str>, u32)>,
     /// The places lent to the match arms being checked, as a variable and
     /// its fields: `self.file`.
-    lent_places: Vec<Path>,
+    lent_places: Vec<(Path, &'static str)>,
     /// The traits each of them must have.
     bounds: Bounds,
     /// What `Self` is, in an impl.
@@ -970,6 +976,7 @@ impl Checker {
     fn clear_vars(&mut self) {
         self.subst.clear();
         self.ints.clear();
+        self.lists.clear();
         self.literals.clear();
         self.negated.clear();
     }
@@ -1055,6 +1062,9 @@ impl Checker {
             if let Some(slot) = &literal.slot {
                 slot.set(width);
             }
+        }
+        for (ty, owns) in &self.lists {
+            owns.set(self.affine(ty));
         }
         for (ty, line) in &self.negated {
             if let Some(width) = self.resolve(ty).width()
@@ -1440,9 +1450,6 @@ impl Checker {
                     "List" => {
                         arity(1)?;
                         let item = self.type_expr(&args[0])?;
-                        if self.affine(&item) {
-                            return Err(no_resource_lists(&self.display(&item)));
-                        }
                         return Ok(Ty::list(item));
                     }
                     _ => {
@@ -1626,9 +1633,9 @@ impl Checker {
         let Some(path) = path else {
             return Ok(());
         };
-        match self.lent_places.iter().find(|lent| overlaps(lent, &path)) {
-            Some(lent) => Err(format!(
-                "{} is lent to this match's arm, so it cannot be {how} in it",
+        match self.lent_places.iter().find(|(lent, _)| overlaps(lent, &path)) {
+            Some((lent, to)) => Err(format!(
+                "{} is lent to {to}, so it cannot be {how} in it",
                 show_path(lent)
             )),
             None => Ok(()),
@@ -2152,22 +2159,21 @@ impl Checker {
             };
             self.types.get_mut(&def.name).expect("defined").body = body;
         }
-        // Only a resource or an enum holds a resource: a record or a class
-        // can be shared, and a shared holder has no one moment to drop it.
+        // A class cannot hold a resource: it can be shared, and a shared
+        // holder has no one moment to drop it. (A record holding one is
+        // moved like one, so it has one owner.)
         for (stmt, def) in &defs {
             self.line = stmt.line;
-            let kind = match def.body {
-                TypeBody::Record(_) => "record",
-                TypeBody::Class(_) => "class",
-                _ => continue,
-            };
+            if !matches!(def.body, TypeBody::Class(_)) {
+                continue;
+            }
             let Body::Record(fields) = self.types[&def.name].body.clone() else {
                 continue;
             };
             for (field, ty) in &fields {
                 if self.affine(ty) {
                     return Err(format!(
-                        "a {kind} cannot hold a resource ({field}: {}): make {} a resource too",
+                        "a class cannot hold a resource ({field}: {}): make {} a resource too",
                         self.display(ty),
                         def.name
                     ));
@@ -2183,7 +2189,7 @@ impl Checker {
                 let Body::Record(fields) = &info.body else {
                     continue;
                 };
-                if info.resource {
+                if !info.class || info.resource {
                     continue;
                 }
                 if let Some((field, ty)) = fields.iter().find(|(_, ty)| self.affine(ty)) {
@@ -2199,14 +2205,18 @@ impl Checker {
     }
 
     /// Whether values of `ty` are resources or hold one (an Option of one,
-    /// an enum with a case that holds one): moved, never copied.
+    /// an enum with a case that holds one, a record with a field that
+    /// does, a list of them): moved, never copied.
     pub fn affine(&self, ty: &Ty) -> bool {
         self.affine_in(ty, &mut Vec::new())
     }
 
     fn affine_in(&self, ty: &Ty, seen: &mut Vec<Rc<str>>) -> bool {
-        let Ty::Named(name, args) = self.resolve(ty) else {
-            return false;
+        let (name, args) = match self.resolve(ty) {
+            // A list of resources owns them.
+            Ty::List(item) => return self.affine_in(&item, seen),
+            Ty::Named(name, args) => (name, args),
+            _ => return false,
         };
         if args.iter().any(|a| self.affine_in(a, seen)) {
             return true;
@@ -2225,6 +2235,11 @@ impl Checker {
             Body::Enum(cases) => cases
                 .iter()
                 .any(|(_, ty)| ty.as_ref().is_some_and(|ty| self.affine_in(ty, seen))),
+            // A record holding one owns it; a class cannot hold one.
+            Body::Record(fields) if !info.class => fields.iter().any(|(_, ty)| {
+                let ty = replace_params(ty, &args);
+                self.affine_in(&ty, seen)
+            }),
             Body::Record(_) => false,
         }
     }
@@ -2276,6 +2291,7 @@ impl Checker {
                 if local.lent {
                     return Err(lent_error(name));
                 }
+                self.not_lent_place(Some((name.clone(), Vec::new())), "moved")?;
                 self.moved.insert((depth, name.clone()), self.line);
                 Ok(())
             }
@@ -2308,13 +2324,13 @@ impl Checker {
         // Nor what holds a place lent to the match arm being checked: the
         // call could change the place under the arm.
         for path in paths.iter().flatten() {
-            if let Some(lent) = self
+            if let Some((lent, to)) = self
                 .lent_places
                 .iter()
-                .find(|lent| path.0 == lent.0 && path.1.len() < lent.1.len() && overlaps(path, lent))
+                .find(|(lent, _)| path.0 == lent.0 && path.1.len() < lent.1.len() && overlaps(path, lent))
             {
                 return Err(format!(
-                    "{} is lent to this match's arm, so {} cannot be passed to {f} in it",
+                    "{} is lent to {to}, so {} cannot be passed to {f} in it",
                     show_path(lent),
                     show_path(path)
                 ));
@@ -2623,7 +2639,22 @@ impl Checker {
                             ty => return Err(format!("cannot assign into a {}", self.display(&ty))),
                         };
                         self.expect(index, &Ty::Int, "the index")?;
+                        if self.affine(&item) {
+                            if !is_place(list) {
+                                return Err(
+                                    "the resources in this list would end with it: put the list in a variable first".into(),
+                                );
+                            }
+                            self.not_global_list(list)?;
+                            let path = place_path(list).map(|(root, mut fields)| {
+                                fields.push("[]".into());
+                                (root, fields)
+                            });
+                            self.not_lent_place(path, "changed")?;
+                        }
                         self.assign(&item, *op, value, "the element")?;
+                        self.consume(value, &item)?;
+                        self.not_into_itself(list)?;
                     }
                     Target::Field(base, field) => {
                         let field_ty = self.changeable_field(base, field)?;
@@ -2644,6 +2675,7 @@ impl Checker {
                         self.not_lent_place(path, "changed")?;
                         self.assign(&field_ty, *op, value, &format!("the field {field}"))?;
                         self.consume(value, &field_ty)?;
+                        self.not_into_itself(base)?;
                     }
                 }
                 Ok(Ty::Nil)
@@ -2791,15 +2823,16 @@ impl Checker {
             Expr::Int(n, slot) => self.literal(*n, Some(slot)),
             Expr::Float(_) => Ty::Float,
             Expr::Str(_) => Ty::Str,
-            Expr::List(items) => {
+            Expr::List(items, owns) => {
                 let item = self.fresh();
+                // Each moved in as it comes, so a later item cannot use it.
                 for (i, expr) in items.iter().enumerate() {
                     self.expect(expr, &item, &format!("item {i} of the list"))?;
+                    self.consume(expr, &item)?;
                 }
-                if self.affine(&item) {
-                    return Err(no_resource_lists(&self.display(&item)));
-                }
-                Ty::list(item)
+                let ty = Ty::list(item);
+                self.lists.push((ty.clone(), owns.clone()));
+                ty
             }
             Expr::Var(name) => {
                 if self.local_at(name).is_none()
@@ -2920,6 +2953,14 @@ impl Checker {
                 let base_ty = self.expr(base)?;
                 self.expect(index, &Ty::Int, "the index")?;
                 match self.resolve(&base_ty) {
+                    // A list made just for this would end, with its
+                    // resources, as soon as one is read.
+                    Ty::List(item) if !is_place(base) && self.affine(&item) => {
+                        return Err(
+                            "the resources in this list would end with it: put the list in a variable first"
+                                .into(),
+                        );
+                    }
                     Ty::List(item) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Str => Ty::Str,
@@ -2970,19 +3011,36 @@ impl Checker {
                     Ty::Var(_) => return Err("cannot tell what this loops over: add a type".into()),
                     ty => return Err(format!("cannot loop over a {}", self.display(&ty))),
                 };
+                // A list of resources lends each to the body, and stays put
+                // while it does; a list made just for the loop ends after it.
+                let owns = self.affine(&item);
+                let lent_place = match owns {
+                    true => place_path(iter).map(|(root, mut fields)| {
+                        fields.push("[]".into());
+                        (root, fields)
+                    }),
+                    false => None,
+                };
                 let mut scope = HashMap::new();
                 scope.insert(
                     name.clone(),
                     Local {
                         ty: item,
                         kind: Kind::Let,
-                        lent: false,
+                        lent: owns,
                     },
                 );
                 self.loop_body(|c| {
+                    let pushed = lent_place.is_some();
+                    if let Some(path) = lent_place {
+                        c.lent_places.push((path, "this loop"));
+                    }
                     c.scopes.push(scope);
                     let body = c.in_loop(|c| c.block(body));
                     c.pop_scope();
+                    if pushed {
+                        c.lent_places.pop();
+                    }
                     body.map(drop)
                 })?;
                 Ty::Nil
@@ -3027,7 +3085,7 @@ impl Checker {
                     };
                     let pushed = lent_place.is_some();
                     if let Some(path) = lent_place {
-                        c.lent_places.push(path);
+                        c.lent_places.push((path, "this match's arm"));
                     }
                     let ty = c.pattern(&arm.pattern, &subject_ty).and_then(|()| {
                         if lends {
@@ -3129,7 +3187,7 @@ impl Checker {
             self.consume(value, field_ty)?;
         }
         match base {
-            Some(_) if info.resource => {
+            Some(_) if self.affine(&ty) => {
                 return Err(format!(
                     "..x copies the rest of x's fields, and a resource is not copied: give {name} every field"
                 ));
@@ -3354,6 +3412,10 @@ impl Checker {
             (_, Ty::Var(_)) => Err("cannot tell the type of the operands: add a type".into()),
             (_, ty) if bits => Err(format!("{op} works on integers, not {}", self.display(&ty))),
             (_, ty @ Ty::Float) => Ok(ty),
+            (BinOp::Add, ty @ Ty::List(_)) if self.affine(&ty) => Err(format!(
+                "cannot use + on {}, which would copy its resources: push them one by one",
+                self.display(&ty)
+            )),
             (BinOp::Add, ty @ (Ty::Str | Ty::List(_) | Ty::Bytes)) => Ok(ty),
             (_, ty) => Err(format!("cannot use {op} on {}", self.display(&ty))),
         }
@@ -3447,7 +3509,9 @@ impl Checker {
                 tys.push(self.expr(arg)?);
             }
             self.builtin_takes(name, &tys)?;
-            return (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"));
+            let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
+            self.list_changes(name, receiver, &tys[0], args.first(), tys.get(1))?;
+            return Ok(ty);
         }
         if let Ty::Var(_) = resolved {
             return Err(format!(
@@ -3573,6 +3637,16 @@ impl Checker {
             self.consume(args[0], &holds)?;
             return Ok(ty);
         }
+        if !defined && self.allow_host && **name == *crate::module::HOST {
+            // `__host(import, args...)`: its type is the import's, which
+            // the generated function around it declares.
+            let index = args.first().ok_or("takes an import's index")?;
+            self.expect(index, &Ty::Int, "the import's index")?;
+            for arg in &args[1..] {
+                self.expr(arg)?;
+            }
+            return Ok(self.fresh());
+        }
         // take(x.file) and replace(x.file, new): change a place, giving
         // back what it held, which may be a resource.
         if !defined && builtins::is_place_form(name, args.len()) {
@@ -3619,6 +3693,9 @@ impl Checker {
             if &**name == "drop" {
                 self.consume(args[0], &tys[0])?;
             }
+            if let Some(list) = args.first() {
+                self.list_changes(name, list, &tys[0], args.get(1).copied(), tys.get(1))?;
+            }
             return Ok(ty);
         }
         let ty = self.var(name).map_err(|e| {
@@ -3634,14 +3711,73 @@ impl Checker {
     }
 
     /// Fail if a resource is passed to a built-in that would keep or copy
-    /// it: only print, str and drop take one.
+    /// it: only print, str and drop take one, and len, push and pop a list
+    /// of them.
     fn builtin_takes(&self, name: &str, tys: &[Ty]) -> Checked<()> {
         if matches!(name, "print" | "str" | "drop") {
+            return Ok(());
+        }
+        if matches!(name, "len" | "push" | "pop")
+            && tys
+                .first()
+                .is_some_and(|ty| matches!(self.resolve(ty), Ty::List(_) | Ty::Var(_)))
+        {
             return Ok(());
         }
         match tys.iter().find(|ty| self.affine(ty)) {
             Some(ty) => Err(format!("{name} cannot take a resource ({})", self.display(ty))),
             None => Ok(()),
+        }
+    }
+
+    /// `push` and `pop` change the list of resources at `list`, which so
+    /// cannot be lent to a match arm; `push` moves its item in.
+    fn list_changes(
+        &mut self,
+        name: &str,
+        list: &Expr,
+        list_ty: &Ty,
+        item: Option<&Expr>,
+        item_ty: Option<&Ty>,
+    ) -> Checked<()> {
+        if !matches!(name, "push" | "pop") {
+            return Ok(());
+        }
+        if self.affine(list_ty) {
+            self.not_global_list(list)?;
+        }
+        self.not_lent_place(place_path(list), "changed")?;
+        if name == "push"
+            && let (Some(item), Some(ty)) = (item, item_ty)
+        {
+            self.consume(item, ty)?;
+            self.not_into_itself(list)?;
+        }
+        Ok(())
+    }
+
+    /// A function cannot change a global list of resources: code that
+    /// called it may be lent one of its items.
+    fn not_global_list(&self, list: &Expr) -> Checked<()> {
+        match self.global_resource(list) {
+            Some(root) if !self.fns.is_empty() => Err(format!(
+                "{root} is a global, which the session keeps: a function cannot change the resources in it"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fail if what was just moved into `place` was what holds it: a
+    /// resource would hold itself, and never be dropped.
+    fn not_into_itself(&self, place: &Expr) -> Checked<()> {
+        let Some((root, _)) = place_path(place) else {
+            return Ok(());
+        };
+        match self.local_at(&root) {
+            Some((depth, _)) if self.moved.contains_key(&(depth, root.clone())) => Err(format!(
+                "{root} is moved into a place inside itself: a resource cannot hold itself"
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -3714,12 +3850,6 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
     })
 }
 
-fn no_resource_lists(item: &str) -> String {
-    format!(
-        "a list cannot hold resources ({item}) yet: a list is shared, so it has no one moment to drop them"
-    )
-}
-
 fn no_field(name: &str, field: &str, fields: &[(Rc<str>, Ty)]) -> String {
     let names: Vec<&str> = fields.iter().map(|(f, _)| &**f).collect();
     format!("{name} has no field {field} (its fields: {})", names.join(", "))
@@ -3767,6 +3897,12 @@ fn place_path(expr: &Expr) -> Option<Path> {
             fields.push(field.clone());
             Some((root, fields))
         }
+        // Any item of a list, as one place.
+        Expr::Index(base, _) => {
+            let (root, mut fields) = place_path(base)?;
+            fields.push("[]".into());
+            Some((root, fields))
+        }
         _ => None,
     }
 }
@@ -3777,9 +3913,15 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 }
 
 fn show_path(path: &Path) -> String {
-    std::iter::once(&path.0)
-        .chain(&path.1)
-        .map(|s| &**s)
-        .collect::<Vec<_>>()
-        .join(".")
+    let mut out = path.0.to_string();
+    for field in &path.1 {
+        match &**field {
+            "[]" => out.push_str("[_]"),
+            field => {
+                out.push('.');
+                out.push_str(field);
+            }
+        }
+    }
+    out
 }

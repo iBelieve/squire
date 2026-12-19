@@ -32,7 +32,7 @@ pub enum Value {
     /// Bytes are shared and can change, like lists.
     Bytes(Rc<RefCell<Vec<u8>>>),
     /// Lists are shared and can change: `let b = a` makes `b` the same list.
-    List(Rc<RefCell<Vec<Value>>>),
+    List(Rc<List>),
     /// `start..end`, end excluded.
     Range(i64, i64),
     Fn(Rc<Closure>),
@@ -54,6 +54,24 @@ pub struct Record {
     pub name: Rc<str>,
     /// Its fields, in the order its type defines them.
     pub fields: Fields,
+    /// Whether a field holds a resource: then the record is moved, never
+    /// copied, and dropping it drops them.
+    pub owns: bool,
+}
+
+/// A list's items, and whether they are resources (known from its type,
+/// so even an empty list of them is moved rather than shared).
+pub struct List {
+    pub items: RefCell<Vec<Value>>,
+    pub owns: bool,
+}
+
+impl std::ops::Deref for List {
+    type Target = RefCell<Vec<Value>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
 }
 
 impl Drop for Record {
@@ -151,9 +169,9 @@ fn drop_in_a_loop(mut stack: Vec<Value>) {
                     stack.push(std::mem::replace(&mut held.0, Value::Nil));
                 }
             }
-            Value::List(items) => {
-                if let Ok(items) = Rc::try_unwrap(items) {
-                    stack.extend(items.into_inner());
+            Value::List(list) => {
+                if let Ok(list) = Rc::try_unwrap(list) {
+                    stack.extend(list.items.into_inner());
                 }
             }
             _ => {}
@@ -170,26 +188,22 @@ pub struct Closure {
 }
 
 impl Value {
-    /// Whether it is a resource, or an enum's case holding one (`Some(log)`):
-    /// something to drop, and to move rather than copy.
+    /// Whether it is a resource, or holds one: an enum's case
+    /// (`Some(log)`), a record or a list of them. Something to drop, and
+    /// to move rather than copy.
     pub fn holds_resource(&self) -> bool {
-        let mut value = self;
-        loop {
-            match value {
-                Value::Object(object) => return object.resource,
-                Value::Case(_, Some(held)) => value = &held.0,
-                _ => return false,
-            }
-        }
+        self.resource_ptr().is_some()
     }
 
-    /// The resource this value is or holds, to tell whether two values
-    /// hold the same one.
-    pub fn resource_ptr(&self) -> Option<*const Object> {
+    /// The resource this value is, or the record or list holding
+    /// resources, to tell whether two values hold the same ones.
+    pub fn resource_ptr(&self) -> Option<*const ()> {
         let mut value = self;
         loop {
             match value {
-                Value::Object(object) if object.resource => return Some(Rc::as_ptr(object)),
+                Value::Object(object) if object.resource => return Some(Rc::as_ptr(object).cast()),
+                Value::Record(record) if record.owns => return Some(Rc::as_ptr(record).cast()),
+                Value::List(list) if list.owns => return Some(Rc::as_ptr(list).cast()),
                 Value::Case(_, Some(held)) => value = &held.0,
                 _ => return None,
             }
@@ -235,7 +249,15 @@ impl Value {
     }
 
     pub fn list(items: Vec<Value>) -> Value {
-        Value::List(Rc::new(RefCell::new(items)))
+        Value::list_of(items, false)
+    }
+
+    /// A list, of resources if `owns`.
+    pub fn list_of(items: Vec<Value>, owns: bool) -> Value {
+        Value::List(Rc::new(List {
+            items: RefCell::new(items),
+            owns,
+        }))
     }
 
     pub fn str(s: &str) -> Value {
@@ -486,6 +508,7 @@ mod tests {
                 ("x".into(), Value::Int(1)),
                 ("y".into(), Value::Case("None".into(), None)),
             ]),
+            owns: false,
         }));
         assert_eq!(point.repr(), "Point { x: 1, y: None }");
         let some = Value::Case("Some".into(), Some(Held::new(Value::str("a"))));
