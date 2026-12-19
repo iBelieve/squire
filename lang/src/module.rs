@@ -226,6 +226,8 @@ impl Descriptor {
                 .map(|(t, p)| format!("{p}: {}", self.squire_type(t)))
                 .collect();
             let args: String = params.iter().map(|p| format!(", {p}")).collect();
+            // An async import's call can suspend.
+            let wait = if func.is_async { "await " } else { "" };
             match &func.interface {
                 Some(interface) => {
                     let ty = type_name(interface);
@@ -235,7 +237,7 @@ impl Descriptor {
                     }
                     _ = writeln!(
                         out,
-                        "fn {ty}.{}({}) -> {ret} {{ {HOST}({index}{args}) }}",
+                        "fn {ty}.{}({}) -> {ret} {{ {wait}{HOST}({index}{args}) }}",
                         func.name,
                         typed.join(", ")
                     );
@@ -244,7 +246,7 @@ impl Descriptor {
                     taken(&func.name)?;
                     _ = writeln!(
                         out,
-                        "fn {}({}) -> {ret} {{ {HOST}({index}{args}) }}",
+                        "fn {}({}) -> {ret} {{ {wait}{HOST}({index}{args}) }}",
                         func.name,
                         typed.join(", ")
                     );

@@ -279,7 +279,7 @@ print(c(), make_counter()())
 fn adder(n: Int) -> fn(Int) -> Int { fn(x) { x + n } }
 let add5 = adder(5)
 print(add5(1), [1, 2, 3].map(adder(10)))
-fn apply(f: fn(Int) -> Int, x: Int) -> Int { f(x) }
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { await f(x) }
 fn square(x: Int) -> Int { x * x }
 print(apply(square, 7), apply(fn(x) { x - 1 }, 7))
 let fs = []
@@ -309,7 +309,7 @@ fn generics() {
 fn first<T>(xs: List<T>) -> T { xs[0] }
 fn pair<A, B>(a: A, b: B) -> List<Str> { [str(a), str(b)] }
 print(first([1, 2]), first(["a"]), first([[true]]), pair(1, "x"), pair([1.5], nil))
-fn twice<T>(f: fn(T) -> T, x: T) -> T { f(f(x)) }
+fn twice<T>(f: fn(T) -> T, x: T) -> T { await f(f(x)) }
 print(twice(fn(n) { n * 3 }, 2), twice(fn(s) { s + "!" }, "hi"))
 fn List<T>.last(self) -> Option<T> { if len(self) > 0 { Some(self[len(self) - 1]) } else { None } }
 print([1, 2, 3].last(), ["a"].last(), [0.5].last().unwrap_or(1.0))
@@ -449,7 +449,7 @@ record Op { name: Str, run: fn(Int) -> Int }
 let ops = [Op { name: "double", run: fn(x) { x * 2 } }, Op { name: "neg", run: fn(x) { -x } }]
 for op in ops {
     let run = op.run
-    print(op.name, run(21))
+    print(op.name, await run(21))
 }
 fn fact(n: Int) -> Int {
     fn go(k: Int, acc: Int) -> Int { if k <= 1 { acc } else { go(k - 1, acc * k) } }
@@ -592,7 +592,7 @@ trait Each { fn each<U>(self, f: fn(Int) -> U) -> List<U> }
 impl Each for Range {
   fn each<U>(self, f: fn(Int) -> U) -> List<U> {
     let out = []
-    for i in self { out.push(f(i)) }
+    for i in self { out.push(await f(i)) }
     out
   }
 }

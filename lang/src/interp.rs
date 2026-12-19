@@ -840,6 +840,10 @@ impl Interp {
     /// [`simple`] expressions, the most common, need no future at all: they
     /// are ready at once.
     fn expr<'a>(&'a self, expr: &'a Expr, env: &'a Option<Env>) -> ExprFut<'a> {
+        // `await` only marks the calls in it.
+        if let Expr::Await(inner) = expr {
+            return self.expr(inner, env);
+        }
         match simple(expr) {
             true => ExprFut::Ready(Some(self.now(expr, env))),
             false => ExprFut::Pending(self.nested(expr, env)),
@@ -922,7 +926,13 @@ impl Interp {
 
     async fn eval(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Str(_) | Expr::Var(_) => {
+            Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Int(..)
+            | Expr::Float(_)
+            | Expr::Str(_)
+            | Expr::Var(_)
+            | Expr::Await(_) => {
                 unreachable!("Interp::expr evaluates these")
             }
             Expr::List(items, owns) => {

@@ -1,22 +1,22 @@
 // yield_now with no other task to run goes straight on.
 fn step() {
     print("a")
-    yield_now()
+    await yield_now()
     print("b")
 }
-step()
+await step()
 ---
 // Two tasks take turns at each yield_now; at_once gives their results in order.
 fn count(name: Str, n: Int) -> Int {
     var i = 0
     while i < n {
         print("{name} {i}")
-        yield_now()
+        await yield_now()
         i += 1
     }
     n * 10
 }
-let results = at_once([fn() { count("a", 3) }, fn() { count("b", 2) }, fn() { 7 }])
+let results = await at_once([fn() { await count("a", 3) }, fn() { await count("b", 2) }, fn() { 7 }])
 print("{results}")
 ---
 // Functions that never suspend run one after the other.
@@ -28,23 +28,23 @@ print("{at_once([])}")
 fn ticks(name: Str, n: Int) {
     for i in 0..n {
         print("{name} {i}")
-        yield_now()
+        await yield_now()
     }
 }
 fn pair(name: Str) -> Str {
-    at_once([fn() { ticks("{name}.x", 2) }, fn() { ticks("{name}.y", 2) }])
+    await at_once([fn() { await ticks("{name}.x", 2) }, fn() { await ticks("{name}.y", 2) }])
     "{name} done"
 }
-print("{at_once([fn() { pair("p") }, fn() { ticks("q", 3); "q done" }])}")
+print("{await at_once([fn() { await pair("p") }, fn() { await ticks("q", 3); "q done" }])}")
 ---
 // Suspending inside a generic function: map's closure yields.
 fn slow(n: Int) -> Int {
-    yield_now()
+    await yield_now()
     n * 2
 }
-let both = at_once([
-    fn() { [1, 2, 3].map(fn(n) { print("left {n}"); slow(n) }) },
-    fn() { [4, 5].map(fn(n) { print("right {n}"); slow(n) }) },
+let both = await at_once([
+    fn() { await [1, 2, 3].map(fn(n) { print("left {n}"); await slow(n) }) },
+    fn() { await [4, 5].map(fn(n) { print("right {n}"); await slow(n) }) },
 ])
 print("{both}")
 ---
@@ -53,15 +53,15 @@ resource Res { name: Str }
 fn Res.drop(self) { print("drop {self.name}") }
 fn hold(name: Str) -> Int {
     let r = Res { name: name }
-    yield_now()
+    await yield_now()
     print("{name} still held")
     1
 }
-print("{at_once([fn() { hold("r1") }, fn() { hold("r2") }])}")
+print("{await at_once([fn() { await hold("r1") }, fn() { await hold("r2") }])}")
 ---
 // A task that fails ends the others, and at_once fails with its error.
 fn boom() -> Int {
-    yield_now()
+    await yield_now()
     let xs = [1]
     xs[5]
 }
@@ -70,9 +70,9 @@ fn loop_forever() -> Int {
     while true {
         print("tick {n}")
         n += 1
-        yield_now()
+        await yield_now()
     }
     n
 }
-at_once([fn() { loop_forever() }, fn() { boom() }])
+await at_once([fn() { await loop_forever() }, fn() { await boom() }])
 print("not reached")

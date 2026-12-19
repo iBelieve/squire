@@ -8,24 +8,24 @@ var calls = 0
 
 fn step(name: Str, n: U32) -> U32 {
     print("{name} starts")
-    yield_now()
-    let got = Waiter.wait(n)
+    await yield_now()
+    let got = await Waiter.wait(n)
     print("{name} got {got}")
-    yield_now()
+    await yield_now()
     print("{name} ends")
     got
 }
 
 fn both(n: U32) -> U32 {
     calls += 1
-    let got = at_once([fn() { step("a", n) }, fn() { step("b", n + u32(1)) }])
+    let got = await at_once([fn() { await step("a", n) }, fn() { await step("b", n + u32(1)) }])
     print("call {calls}: {got[0]} and {got[1]}")
     got[0] + got[1]
 }
 
 fn fails() -> U32 {
-    let got = at_once([fn() { step("ok", u32(1)) }, fn() -> U32 {
-        yield_now()
+    let got = await at_once([fn() { await step("ok", u32(1)) }, fn() -> U32 {
+        await yield_now()
         let none: List<U32> = []
         none[0]
     }])

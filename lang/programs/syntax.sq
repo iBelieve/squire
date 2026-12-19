@@ -90,7 +90,7 @@ d.count = 3
 print(c, d, c.count, c.name)
 let adder = fn(n: Int) { fn(x: Int) { x + n } }
 let add2 = adder(2)
-fn compose(f: fn(Int) -> Int, g: fn(Int) -> Int) -> fn(Int) -> Int { fn(x) { g(f(x)) } }
+fn compose(f: fn(Int) -> Int, g: fn(Int) -> Int) -> fn(Int) -> Int { fn(x) { await g(f(x)) } }
 print(add2(5), compose(add2, adder(10))(1), [1, 2, 3].map(add2))
 var xs = [1, 2, 3]
 xs[0] = 10

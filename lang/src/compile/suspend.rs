@@ -101,7 +101,7 @@ impl FnGen {
             | Expr::Var(_)
             | Expr::Fn(_) => false,
             Expr::List(items, _) | Expr::Tuple(items) => items.iter().any(|i| self.has_sites(c, i)),
-            Expr::Unary(_, x) | Expr::Field(x, _) | Expr::Try(x) => self.has_sites(c, x),
+            Expr::Unary(_, x) | Expr::Await(x) | Expr::Field(x, _) | Expr::Try(x) => self.has_sites(c, x),
             Expr::Binary(_, a, b)
             | Expr::And(a, b)
             | Expr::Or(a, b)

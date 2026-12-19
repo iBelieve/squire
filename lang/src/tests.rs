@@ -1325,7 +1325,7 @@ fn traits_give_types_methods() {
     assert_eq!(
         eval(&[
             "trait Each { fn each<U>(self, f: fn(Int) -> U) -> List<U> }",
-            "impl Each for Range {\n  fn each<U>(self, f: fn(Int) -> U) -> List<U> {\n    let out = []\n    for i in self { out.push(f(i)) }\n    out\n  }\n}",
+            "impl Each for Range {\n  fn each<U>(self, f: fn(Int) -> U) -> List<U> {\n    let out = []\n    for i in self { out.push(await f(i)) }\n    out\n  }\n}",
             "fn strs<T: Each>(x: T) -> List<Str> { x.each(fn(i) { str(i) }) }",
             "[(0..3).each(fn(i) { i * 2 }).len(), strs(1..3).len()]"
         ]),
@@ -2636,27 +2636,30 @@ fn lists_and_records_hold_resources() {
 
 #[test]
 fn the_checker_works_out_which_functions_suspend() {
-    assert_eq!(one("fn f() { yield_now() }"), "f : fn(), suspends");
+    assert_eq!(one("fn f() { await yield_now() }"), "f : fn(), suspends");
     assert_eq!(
-        eval(&["fn f() { yield_now() }", "fn g() { f() }"]),
+        eval(&["fn f() { await yield_now() }", "fn g() { await f() }"]),
         ["g : fn(), suspends"]
     );
     assert_eq!(one("fn h(x: Int) -> Int { x + 1 }"), "h : fn(Int) -> Int");
     // A function that calls what it is passed suspends if that does.
-    let apply = "fn apply(k: fn() -> Int) -> Int { k() }";
+    let apply = "fn apply(k: fn() -> Int) -> Int { await k() }";
     assert_eq!(one(apply), "apply : fn(fn() -> Int) -> Int");
     assert_eq!(
         eval(&[apply, "fn a() -> Int { apply(fn() { 1 }) }"]),
         ["a : fn() -> Int"]
     );
     assert_eq!(
-        eval(&[apply, "fn b() -> Int { apply(fn() { yield_now(); 1 }) }"]),
+        eval(&[
+            apply,
+            "fn b() -> Int { await apply(fn() { await yield_now(); 1 }) }"
+        ]),
         ["b : fn() -> Int, suspends"]
     );
     // Also within one input, whatever the order.
     assert_eq!(
         eval(&[
-            "fn a() -> Int { apply(fn() { 1 }) }\nfn b() -> Int { apply(fn() { yield_now(); 1 }) }\nfn apply(k: fn() -> Int) -> Int { k() }"
+            "fn a() -> Int { apply(fn() { 1 }) }\nfn b() -> Int { await apply(fn() { await yield_now(); 1 }) }\nfn apply(k: fn() -> Int) -> Int { await k() }"
         ]),
         [
             "a : fn() -> Int",
@@ -2666,7 +2669,7 @@ fn the_checker_works_out_which_functions_suspend() {
     );
     // The prelude's methods too.
     assert_eq!(
-        one("fn m() -> List<Int> { [1, 2].map(fn(x) { yield_now(); x }) }"),
+        one("fn m() -> List<Int> { await [1, 2].map(fn(x) { await yield_now(); x }) }"),
         "m : fn() -> List<Int>, suspends"
     );
     assert_eq!(
@@ -2675,7 +2678,9 @@ fn the_checker_works_out_which_functions_suspend() {
     );
     // Through calls that go round.
     assert_eq!(
-        eval(&["fn p(n: Int) { if n > 0 { q(n - 1) } }\nfn q(n: Int) { yield_now(); p(n) }"]),
+        eval(&[
+            "fn p(n: Int) { if n > 0 { await q(n - 1) } }\nfn q(n: Int) { await yield_now(); await p(n) }"
+        ]),
         ["p : fn(Int), suspends", "q : fn(Int), suspends"]
     );
     // at_once suspends if what it runs does.
@@ -2684,41 +2689,104 @@ fn the_checker_works_out_which_functions_suspend() {
         "both : fn() -> List<Int>"
     );
     assert_eq!(
-        one("fn both() -> List<Int> { at_once([fn() { 1 }, fn() { yield_now(); 2 }]) }"),
+        one("fn both() -> List<Int> { await at_once([fn() { 1 }, fn() { await yield_now(); 2 }]) }"),
         "both : fn() -> List<Int>, suspends"
     );
     // A list holding a function that suspends: calling any item may.
     assert_eq!(
-        one("fn c() -> Int { let fs = [fn() { 1 }, fn() { yield_now(); 2 }]; fs[0]() }"),
+        one("fn c() -> Int { let fs = [fn() { 1 }, fn() { await yield_now(); 2 }]; await fs[0]() }"),
         "c : fn() -> Int, suspends"
     );
     // A function that calls two it is passed.
     assert_eq!(
         eval(&[
-            "fn two(f: fn(), g: fn()) { at_once([f, g]) }",
+            "fn two(f: fn(), g: fn()) { await at_once([f, g]) }",
             "fn x() { two(fn() {}, fn() {}) }"
         ]),
         ["x : fn() -> List<Nil>"]
     );
     assert_eq!(
         eval(&[
-            "fn two(f: fn(), g: fn()) { at_once([f, g]) }",
-            "fn y() { two(fn() {}, fn() { yield_now() }) }"
+            "fn two(f: fn(), g: fn()) { await at_once([f, g]) }",
+            "fn y() { await two(fn() {}, fn() { await yield_now() }) }"
         ]),
         ["y : fn() -> List<Nil>, suspends"]
     );
 }
 
 #[test]
+fn calls_that_can_suspend_need_await_and_only_they() {
+    // A call that can suspend needs it: other tasks may run meanwhile.
+    assert_eq!(
+        eval(&["fn f() { yield_now() }"]),
+        [
+            "type error: yield_now can suspend, so its call needs `await` before it: other tasks may run while it waits"
+        ]
+    );
+    assert_eq!(
+        eval(&["fn f() { await yield_now() }", "fn g() { f() }"]),
+        [
+            "type error: f can suspend, so its call needs `await` before it: other tasks may run while it waits"
+        ]
+    );
+    // A call of what a function is passed may suspend: it needs one too,
+    // which does nothing when what it is passed does not suspend.
+    assert_eq!(
+        eval(&["fn apply(k: fn() -> Int) -> Int { k() }"]),
+        [
+            "type error: k can suspend, so its call needs `await` before it: other tasks may run while it waits"
+        ]
+    );
+    // An `await` with nothing that can suspend after it is an error.
+    assert_eq!(
+        eval(&["fn h() -> Int { await 1 + 2 }"]),
+        ["type error: nothing after this `await` can suspend: remove the `await`"]
+    );
+    assert_eq!(
+        eval(&["await [1, 2].map(fn(x) { x })"]),
+        ["type error: nothing after this `await` can suspend: remove the `await`"]
+    );
+    // A function of the same input that gives back a function: the one
+    // it gives suspends if what it was passed does.
+    assert_eq!(
+        eval(&[
+            "fn compose(f: fn(Int) -> Int, g: fn(Int) -> Int) -> fn(Int) -> Int { fn(x) { await g(f(x)) } }\nfn slow(x: Int) -> Int { await yield_now(); x }\nfn add1(x: Int) -> Int { x + 1 }\nfn a() -> Int { await compose(slow, add1)(1) }\nfn b() -> Int { compose(add1, add1)(1) }"
+        ]),
+        [
+            "compose : fn(fn(Int) -> Int, fn(Int) -> Int) -> fn(Int) -> Int",
+            "slow : fn(Int) -> Int, suspends",
+            "add1 : fn(Int) -> Int",
+            "a : fn() -> Int, suspends",
+            "b : fn() -> Int"
+        ]
+    );
+    // An `await` around a function does not reach into its body.
+    assert_eq!(
+        eval(&["fn f() { await yield_now() }", "await at_once([fn() { f() }])"]),
+        [
+            "type error: f can suspend, so its call needs `await` before it: other tasks may run while it waits"
+        ]
+    );
+    // It covers every call in what follows it.
+    assert_eq!(
+        eval(&[
+            "fn f(n: Int) -> Int { await yield_now(); n }",
+            "fn g() -> Int { await f(f(1)) + 1 }\nfn h() -> Option<Int> { Some(await f(2)) }"
+        ]),
+        ["g : fn() -> Int, suspends", "h : fn() -> Option<Int>, suspends"]
+    );
+}
+
+#[test]
 fn some_functions_cannot_suspend() {
     assert_eq!(
-        eval(&["resource R { n: Int }\nfn R.drop(self) { yield_now() }"]),
+        eval(&["resource R { n: Int }\nfn R.drop(self) { await yield_now() }"]),
         [
             "type error: line 2: R.drop runs by itself once its R is done with, so it cannot suspend, but it calls yield_now (line 2), which can suspend"
         ]
     );
     assert_eq!(
-        eval(&["trait T { fn t(self) }\nimpl T for Int { fn t(self) { yield_now() } }"]),
+        eval(&["trait T { fn t(self) }\nimpl T for Int { fn t(self) { await yield_now() } }"]),
         [
             "type error: line 2: Int.t is a trait's method, and a trait's methods cannot suspend (not yet), but it calls yield_now (line 2), which can suspend"
         ]

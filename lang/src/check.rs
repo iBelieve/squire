@@ -286,6 +286,18 @@ impl Recorded {
     }
 }
 
+/// A call, for [`Checker::check_awaits`].
+#[derive(Clone)]
+struct Site {
+    /// The effect of what it calls.
+    eff: Eff,
+    line: u32,
+    /// What it calls, for messages.
+    what: Rc<str>,
+    /// The `await` it is under, if any.
+    under: Option<usize>,
+}
+
 #[derive(Default)]
 pub struct Checker {
     /// Whether code may call [`crate::module::HOST`]: only the code a
@@ -324,6 +336,14 @@ pub struct Checker {
     pub top_never: Option<String>,
     /// Why the last unification failed, if an effect made it.
     eff_error: Option<String>,
+    /// The calls of this input, to check once effects are solved that
+    /// each one that can suspend is under an `await`, and only those.
+    sites: Vec<Site>,
+    /// The `await`s of this input: their lines.
+    awaits: Vec<u32>,
+    /// The `await`s the code being checked is under, innermost last
+    /// (none in a function's body until it has its own).
+    under: Vec<usize>,
     /// Trait methods (impls' and defaults') of this input, by their names
     /// as effect parameters' owners: none may suspend by itself.
     trait_methods: Vec<Rc<str>>,
@@ -546,6 +566,9 @@ impl Checker {
         self.clear_vars();
         self.scopes.clear();
         self.fns.clear();
+        self.sites.clear();
+        self.awaits.clear();
+        self.under.clear();
         self.top_loops = 0;
         self.clear_generics();
         self.obligations.clear();
@@ -561,6 +584,7 @@ impl Checker {
             Ok((shown, used_at)) => self
                 .settle_ints()
                 .and_then(|()| self.solve_effects())
+                .and_then(|()| self.check_awaits())
                 .and_then(|()| self.commit(program, &saved, &used_at))
                 .map(|()| shown),
             Err(e) => Err(e),
@@ -1070,6 +1094,56 @@ impl Checker {
 
     // Effects: which functions can suspend.
 
+    /// Note a call whose effect is `eff`, for [`Checker::check_awaits`].
+    fn site(&mut self, eff: Eff, what: &str) {
+        self.sites.push(Site {
+            eff,
+            line: self.line,
+            what: what.into(),
+            under: self.under.last().copied(),
+        });
+    }
+
+    /// Once effects are solved: a call that can suspend needs `await`,
+    /// and an `await` needs a call that can suspend. The error is the
+    /// first by line.
+    fn check_awaits(&mut self) -> Checked<()> {
+        let mut used = vec![false; self.awaits.len()];
+        let mut errors: Vec<(u32, String)> = Vec::new();
+        for site in &self.sites {
+            let suspends = match &site.eff {
+                Eff::Node(n) => !self.effects.zonk(*n, true).is_never(),
+                eff => !eff.is_never(),
+            };
+            match (suspends, site.under) {
+                (true, Some(at)) => used[at] = true,
+                (true, None) => errors.push((
+                    site.line,
+                    format!(
+                        "{} can suspend, so its call needs `await` before it: other tasks may run while it waits",
+                        site.what
+                    ),
+                )),
+                (false, _) => {}
+            }
+        }
+        for (line, used) in self.awaits.iter().zip(used) {
+            if !used {
+                errors.push((
+                    *line,
+                    "nothing after this `await` can suspend: remove the `await`".into(),
+                ));
+            }
+        }
+        match errors.into_iter().min_by_key(|(line, _)| *line) {
+            Some((line, message)) => {
+                self.line = line;
+                Err(message)
+            }
+            None => Ok(()),
+        }
+    }
+
     /// The node of the effect of the code being checked: the innermost
     /// function's, or the input's top-level code's.
     fn own(&self) -> u32 {
@@ -1085,6 +1159,7 @@ impl Checker {
     /// Note that the code being checked calls something that suspends:
     /// the built-in `what`.
     pub fn suspends_here(&mut self, what: &str) -> Checked<()> {
+        self.site(Eff::Suspends, what);
         let own = self.own();
         let why = Why {
             line: self.line,
@@ -1099,6 +1174,7 @@ impl Checker {
         let Ty::Fn(_, _, eff) = self.resolve(ty) else {
             return Ok(());
         };
+        self.site(eff.clone(), what);
         let own = self.own();
         let why = Why {
             line: self.line,
@@ -1490,20 +1566,32 @@ impl Checker {
         };
         // A function of this input: its effect is known at the end.
         if let Some(prov) = self.effects.provisional.get(name).cloned() {
+            // Its parameters' nodes are the call's; every other node of
+            // its type (its own effect, and those of functions it gives
+            // back) gets a copy, which the call's arguments reach as the
+            // function's own parameters reach it.
             let params: Vec<u32> = prov.params.iter().map(|_| self.effects.fresh()).collect();
-            let own = self.effects.fresh();
-            self.effects.pend(name.into(), params.clone(), own, self.line);
-            let map = |n: u32| -> Eff {
-                if n == prov.own {
-                    Eff::Node(own)
-                } else {
-                    match prov.params.iter().position(|p| *p == n) {
-                        Some(i) => Eff::Node(params[i]),
-                        None => Eff::Node(n),
-                    }
-                }
-            };
-            return map_effects(ty, &map);
+            let mut outs: Vec<(u32, u32)> = Vec::new();
+            let ty = map_effects_with(ty, &mut |eff| match eff {
+                Eff::Node(n) => match prov.params.iter().position(|p| p == n) {
+                    Some(i) => Eff::Node(params[i]),
+                    None => match outs.iter().find(|(orig, _)| orig == n) {
+                        Some(&(_, copy)) => Eff::Node(copy),
+                        None => {
+                            let copy = self.effects.fresh();
+                            outs.push((*n, copy));
+                            Eff::Node(copy)
+                        }
+                    },
+                },
+                eff => eff.clone(),
+            });
+            if !outs.iter().any(|(orig, _)| *orig == prov.own) {
+                let copy = self.effects.fresh();
+                outs.push((prov.own, copy));
+            }
+            self.effects.pend(name.into(), params, outs, self.line);
+            return ty;
         }
         let params: Vec<u32> = (0..scheme.effects).map(|_| self.effects.fresh()).collect();
         let line = self.line;
@@ -3278,6 +3366,8 @@ impl Checker {
             loops: 0,
             base: self.scopes.len(),
         });
+        // An `await` around a function does not reach into its body.
+        let under = std::mem::take(&mut self.under);
         let mut scope = HashMap::new();
         for (param, ty) in def.params.iter().zip(params.iter()) {
             scope.insert(
@@ -3295,6 +3385,7 @@ impl Checker {
         self.diverges = diverges;
         self.pop_scope();
         self.fns.pop();
+        self.under = under;
         let body = body?;
         if !self.unify(&body, &ret) {
             self.line = def.body.stmts.last().map_or(line, |s| s.line);
@@ -3677,6 +3768,13 @@ impl Checker {
                     }
                 }
                 result
+            }
+            Expr::Await(inner) => {
+                self.under.push(self.awaits.len());
+                self.awaits.push(self.line);
+                let ty = self.expr(inner);
+                self.under.pop();
+                ty?
             }
             Expr::Try(inner) => {
                 let ty = self.expr(inner)?;
@@ -4450,13 +4548,6 @@ impl Checker {
 }
 
 /// `ty` with each function type's effect replaced by `map`'s.
-fn map_effects(ty: &Ty, map: &dyn Fn(u32) -> Eff) -> Ty {
-    map_effects_with(ty, &mut |eff| match eff {
-        Eff::Node(n) => map(*n),
-        eff => eff.clone(),
-    })
-}
-
 fn map_effects_with(ty: &Ty, map: &mut dyn FnMut(&Eff) -> Eff) -> Ty {
     match ty {
         Ty::List(item) => Ty::list(map_effects_with(item, map)),

@@ -55,7 +55,9 @@ struct Node {
 struct Pending {
     callee: Rc<str>,
     params: Vec<u32>,
-    own: u32,
+    /// The callee's nodes that the call has copies of, and the copies:
+    /// its own effect, and those of functions it gives back.
+    outs: Vec<(u32, u32)>,
     line: u32,
 }
 
@@ -184,12 +186,14 @@ impl Effects {
     }
 
     /// A call of `callee`, a function of this input, at which its effect
-    /// parameters are the nodes `params` and its effect the node `own`.
-    pub fn pend(&mut self, callee: Rc<str>, params: Vec<u32>, own: u32, line: u32) {
+    /// parameters are the nodes `params`, and nodes of its type are copied
+    /// as `outs` (each of the callee's, and the call's copy): its own
+    /// effect's, and those of the functions it gives back.
+    pub fn pend(&mut self, callee: Rc<str>, params: Vec<u32>, outs: Vec<(u32, u32)>, line: u32) {
         self.pending.push(Pending {
             callee,
             params,
-            own,
+            outs,
             line,
         });
     }
@@ -204,27 +208,28 @@ impl Effects {
             let mut changed = false;
             let pending = std::mem::take(&mut self.pending);
             for p in &pending {
-                let Some(prov) = self.provisional.get(&p.callee) else {
+                if !self.provisional.contains_key(&p.callee) {
                     continue;
-                };
-                let own = self.find(prov.own) as usize;
-                let (always, labels) = &reach[own];
+                }
                 let why = Why {
                     line: p.line,
                     what: p.callee.clone(),
                 };
-                let root = self.find(p.own) as usize;
-                if always.is_some() && reach[root].0.is_none() && self.nodes[root].suspends.is_none() {
-                    self.nodes[root].suspends = Some(why.clone());
-                    changed = true;
-                }
-                for (f, i) in labels {
-                    if *f == p.callee
-                        && let Some(&param) = p.params.get(*i as usize)
-                        && !self.edge_set.contains(&(param, p.own))
-                    {
-                        self.edge(param, p.own, why.clone());
+                for &(orig, copy) in &p.outs {
+                    let (always, labels) = &reach[self.find(orig) as usize];
+                    let root = self.find(copy) as usize;
+                    if always.is_some() && reach[root].0.is_none() && self.nodes[root].suspends.is_none() {
+                        self.nodes[root].suspends = Some(why.clone());
                         changed = true;
+                    }
+                    for (f, i) in labels {
+                        if *f == p.callee
+                            && let Some(&param) = p.params.get(*i as usize)
+                            && !self.edge_set.contains(&(param, copy))
+                        {
+                            self.edge(param, copy, why.clone());
+                            changed = true;
+                        }
                     }
                 }
             }

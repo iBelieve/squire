@@ -1176,6 +1176,11 @@ impl FnGen {
     // Expressions.
 
     pub fn expr(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
+        // `await` only marks the calls in it.
+        if let Expr::Await(inner) = e {
+            note(|| coverage::expr(e).into());
+            return self.expr(c, inner);
+        }
         if !self.can_suspend() {
             return self.expr_raw(c, e);
         }
@@ -1187,6 +1192,7 @@ impl FnGen {
     fn expr_raw(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
         note(|| coverage::expr(e).into());
         match e {
+            Expr::Await(inner) => self.expr(c, inner)?,
             Expr::Nil => self.emit(I::I32Const(0)),
             Expr::Bool(b) => self.emit(I::I32Const(i32::from(*b))),
             Expr::Int(n, width) => {
