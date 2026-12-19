@@ -88,8 +88,9 @@ pub struct Loaded {
     /// it is first started or asked for its imports, so one that is only
     /// composed into others (a JavaScript app, whose engine alone takes
     /// minutes to compile, composed with its WASI adapter) is never
-    /// compiled by itself.
-    pub(crate) compiled: Option<Compiled>,
+    /// compiled by itself. A compile that failed is not tried again: the
+    /// error stays.
+    pub(crate) compiled: Option<Result<Compiled, String>>,
 }
 
 impl Loaded {
@@ -97,20 +98,16 @@ impl Loaded {
     /// compiler's message.
     pub(crate) async fn compiled(&mut self, context: &Context) -> wasmtime::Result<Result<Compiled, String>> {
         if let Some(compiled) = &self.compiled {
-            return Ok(Ok(compiled.clone()));
+            return Ok(compiled.clone());
         }
-        let compiled = match context
+        let compiled = context
             .compiler
             .lock()
             .await
             .compile(&self.name, &self.wasm)
-            .await?
-        {
-            Ok(compiled) => compiled,
-            Err(e) => return Ok(Err(e)),
-        };
+            .await?;
         self.compiled = Some(compiled.clone());
-        Ok(Ok(compiled))
+        Ok(compiled)
     }
 
     /// The interfaces it imports, by full name, compiling it first if it

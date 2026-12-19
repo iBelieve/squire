@@ -290,6 +290,10 @@ pub(crate) struct Compiler {
     shared: Arc<Shared>,
     instance: Instance,
     store: Store<StoreLimits>,
+    /// Shared modules that did not compile, by import name and tier, with
+    /// how: each is tried once, not again for every component importing it
+    /// (a JavaScript engine takes minutes to fail).
+    failed_modules: Vec<(String, Tier, Attempt)>,
 }
 
 impl Compiler {
@@ -340,6 +344,7 @@ impl Compiler {
             shared,
             instance,
             store,
+            failed_modules: Vec::new(),
         })
     }
 
@@ -470,7 +475,6 @@ impl Compiler {
         imports: &[String],
     ) -> Result<Result<Compiled, String>> {
         let platform = self.shared.platform;
-        let start = platform.now_ns();
         if let Some(missing) = imports.iter().find(|i| !self.shared.modules.has(i)) {
             return Ok(Err(format!(
                 "it imports the shared module {missing}, which the boot image does not have"
@@ -480,6 +484,38 @@ impl Compiler {
             true => Tier::Optimized,
             false => self.code.first_tier(),
         };
+        // What Winch refuses, Cranelift compiles, modules and component
+        // alike (they share one engine), as in `compile`.
+        Ok(match self.compile_sharing_at(name, wasm, imports, tier).await? {
+            Ok(compiled) => Ok(compiled),
+            Err(Attempt::Refused(winch)) if tier == Tier::Baseline => {
+                let result = self
+                    .compile_sharing_at(name, wasm, imports, Tier::Optimized)
+                    .await?;
+                if result.is_ok() {
+                    log!(
+                        platform,
+                        "wasm: Winch cannot compile {name} ({}), so Cranelift does",
+                        root_cause(&winch),
+                    );
+                }
+                result.map_err(Attempt::message)
+            }
+            Err(e) => Err(e.message()),
+        })
+    }
+
+    /// [`Compiler::compile_sharing`] to code of `tier`. An error says
+    /// whether the compiler refused or trapped.
+    async fn compile_sharing_at(
+        &mut self,
+        name: &str,
+        wasm: &Arc<[u8]>,
+        imports: &[String],
+        tier: Tier,
+    ) -> Result<Result<Compiled, Attempt>> {
+        let platform = self.shared.platform;
+        let start = platform.now_ns();
         let mut modules = Vec::new();
         for import in imports {
             let module = match self.shared.modules.code(import, tier) {
@@ -525,7 +561,7 @@ impl Compiler {
         let preempted_before = preemptions();
         let code = match self.compile_to(name, wasm, tier).await? {
             Attempt::Compiled(code) => code,
-            Attempt::Refused(e) | Attempt::Trapped(e) => return Ok(Err(e)),
+            failed => return Ok(Err(failed)),
         };
         log!(
             platform,
@@ -550,7 +586,14 @@ impl Compiler {
     /// `tier`, and keep it for every component that imports it. It is not
     /// kept on disk: a shared module is the size of a JavaScript engine,
     /// and the boot image has it precompiled where it matters.
-    async fn compile_module(&mut self, name: &str, tier: Tier) -> Result<Result<Module, String>> {
+    async fn compile_module(&mut self, name: &str, tier: Tier) -> Result<Result<Module, Attempt>> {
+        if let Some((.., failed)) = self
+            .failed_modules
+            .iter()
+            .find(|(n, t, _)| n == name && *t == tier)
+        {
+            return Ok(Err(failed.clone()));
+        }
         let platform = self.shared.platform;
         let start = platform.now_ns();
         let wasm = self.shared.modules.wasm(name).expect("the caller checked");
@@ -563,9 +606,18 @@ impl Compiler {
             .call_compile_module(&mut self.store, &wasm, tier.into(), &self.shared.engines.target)
             .await;
         self.foreground_done();
+        let trapped = result.is_err();
         let code = match self.result(&format!("compile {what}"), result).await? {
             Ok(code) => code,
-            Err(e) => return Ok(Err(format!("compiling {what}: {e}"))),
+            Err(e) => {
+                let e = format!("compiling {what}: {e}");
+                let failed = match trapped {
+                    true => Attempt::Trapped(e),
+                    false => Attempt::Refused(e),
+                };
+                self.failed_modules.push((name.into(), tier, failed.clone()));
+                return Ok(Err(failed));
+            }
         };
         log!(
             platform,
@@ -908,10 +960,21 @@ where
 
 /// How a compile went: the code, the compiler's error message, or its trap
 /// (as a message; the compiler instance was replaced).
+#[derive(Clone)]
 enum Attempt {
     Compiled(Vec<u8>),
     Refused(String),
     Trapped(String),
+}
+
+impl Attempt {
+    /// What went wrong, for whoever asked.
+    fn message(self) -> String {
+        match self {
+            Attempt::Compiled(code) => format!("compiled to {} bytes", code.len()),
+            Attempt::Refused(e) | Attempt::Trapped(e) => e,
+        }
+    }
 }
 
 /// The root cause in an error message from the compiler component, which

@@ -107,7 +107,7 @@ impl launcher::HostComponent for Guest {
         launcher.components.insert(Component(Loaded {
             name,
             wasm,
-            compiled: Some(compiled),
+            compiled: Some(Ok(compiled)),
         }))
     }
 
