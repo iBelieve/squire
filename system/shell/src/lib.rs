@@ -22,6 +22,8 @@
 //! graph links to the shell (`squire:lang/repl`, see `repl.rs`), and
 //! `squire build` compiles a Squire program in storage, through the same
 //! component (`squire:lang/compiler`), to a component that `run` starts.
+//! Its `todo` command uses the to-do service, a component written in
+//! Squire (`squire:todo/todos`, see `todo.rs`).
 //!
 //! For the storage milestone it imports the clock, for `uptime`; storage,
 //! through the store component: the zones, and folder and file handles
@@ -39,6 +41,7 @@
 mod editor;
 mod fetch;
 mod repl;
+mod todo;
 
 wit_bindgen::generate!({
     path: [
@@ -53,13 +56,15 @@ wit_bindgen::generate!({
         "../../wit/block.wit",
         "../../wit/storage.wit",
         "../../wit/launch.wit",
+        "../../wit/todo.wit",
         "../../wit/shell.wit",
     ],
     world: "squire:shell/shell",
     generate_all,
     // `run` is async in WIT; the shell waits only through functions that
     // are not async (the port, the drivers, the language component, the
-    // store and the launcher), so `run` is a plain function.
+    // store, the launcher and the to-do service), so `run` is a plain
+    // function.
     sync: ["export:run"],
 });
 
@@ -186,7 +191,7 @@ fn write(text: &str) {
 }
 
 /// The help text.
-const HELP: [&str; 26] = [
+const HELP: [&str; 27] = [
     "commands:",
     "  help              this list",
     "  echo TEXT         print TEXT",
@@ -195,6 +200,7 @@ const HELP: [&str; 26] = [
     "  squire            the Squire language's REPL (:quit to come back)",
     "  squire build FILE.sq [OUT.wasm]   compile a Squire program, for run",
     "  uptime            time since boot",
+    "  todo [add TEXT | done N]   the to-do list, a service written in Squire",
     "storage (paths are relative to the folder you are in):",
     "  ls [PATH]         what is in a folder",
     "  cd [PATH | ..]    go into a folder, back out of one, or to the zone's top",
@@ -266,6 +272,7 @@ impl State {
                 _ => Ok(vec!["fetch takes one URL".into()]),
             },
             "uptime" => Ok(vec![uptime(clock::now())]),
+            "todo" => Ok(todo::command(line)),
             "ls" => self.ls(args),
             "cd" => self.cd(args).map(|()| Vec::new()),
             "zone" => match args {

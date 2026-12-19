@@ -26,7 +26,10 @@
 # runs a component that uses the WebAssembly GC proposal
 # (system/tests/gc.wat): its objects outlive garbage collections, and a
 # second instance that keeps everything alive traps when its GC heap
-# reaches its store's memory limit. Then system/tests/crash.graph runs a
+# reaches its store's memory limit. Then system/tests/squire.graph: a
+# console app written in Squire uses the to-do service, also written in
+# Squire, each a component that squire-mkimage packed into the language's
+# interpreter (modules as components). Then system/tests/crash.graph runs a
 # component that traps on purpose in Winch's code, three ways
 # (system/tests/crash.wat): Winch's code raises traps by faulting, so the
 # kernel hands each fault to Wasmtime, which reports the trap the
@@ -41,7 +44,8 @@
 # both must keep making progress, which only the timer preempting them
 # allows (milestone 6). Meanwhile the test types into the serial console:
 # commands for the shell, one of which reads entropy through the virtio-rng
-# driver, one fetches from a host the shell was not granted, and a session
+# driver, one fetches from a host the shell was not granted, three use
+# the to-do service written in Squire (system/boot.graph), and a session
 # with the Squire language's REPL component (a function over several
 # lines, a type error, endless recursion stopped, a record and a match,
 # a binary packet decoded into a record, a trait, a class whose object
@@ -71,9 +75,10 @@
 #   tools/qemu-test.sh [--debug]
 #
 # Environment:
-#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 240)
+#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 240;
+#                        420 with --debug)
 #   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600;
-#                        1200 with --debug)
+#                        1800 with --debug)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file);
 #                        the second boot's goes next to it (.second)
 #   SQUIRE_TEST_MOUNT=1  also mount the disk with Linux (needs sudo)
@@ -86,22 +91,25 @@ if [[ "${1:-}" == "--debug" ]]; then
 fi
 # The typing takes 60 to 180 seconds after init (the shell shares the
 # CPU with the spinners and the background compiler, and every disk
-# request waits its turn behind them), and CI runners can be 2.5 times
-# slower: one reached the storage commands only after 45 seconds. Compiling
-# nineteen components on the device takes about 30 seconds with Winch (30
-# to Pulley, several minutes with the compiler on Pulley too), and CI
-# runners can be 2.5 times slower than that; a debug kernel took 8 minutes
-# to finish init on CI. With the language tests, the typing now ends
-# 110-118 seconds after init on CI, and the compiled code that init keeps
-# on disk is saved in the background behind it: with 120 seconds the kernel
-# powered off before the shell's was saved, and the second boot found it
-# missing. Building and running fib.sq adds about a minute more (one run
-# reached squire build after 113 seconds, and compiling fib.sq's component
-# with Cranelift took 36 more), so 240.
-seconds="${SQUIRE_TEST_SECONDS:-240}"
+# request waits its turn behind the compile cache's saves; one run reached
+# squire build after 113 seconds, and compiling fib.sq's component with
+# Cranelift took 36 more), and CI runners can be 2.5 times slower: a
+# release run on CI stopped the spinner from the disk 112 seconds after
+# init, and a debug one reached `revert` only after 117 seconds once the
+# two Squire components (each with its own interpreter) were compiled,
+# optimized and saved too. Compiling 22 components on the device takes
+# about 35 seconds with Winch (several minutes with the compiler on
+# Pulley), and CI runners can be 2.5 times slower than that; a debug
+# kernel took 12 minutes to finish init on CI. The compiled code that init
+# keeps on disk is saved in the background behind the typing: with 120
+# seconds the kernel powered off before the shell's was saved, and the
+# second boot found it missing. A debug run on CI typed `run fib.wasm` 300
+# seconds after init, with the compiled fib.sq still to compile.
 if [[ "$profile" == debug ]]; then
-    timeout_s="${SQUIRE_TEST_TIMEOUT:-1200}"
+    seconds="${SQUIRE_TEST_SECONDS:-420}"
+    timeout_s="${SQUIRE_TEST_TIMEOUT:-1800}"
 else
+    seconds="${SQUIRE_TEST_SECONDS:-240}"
     timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
 fi
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-qemu.XXXXXX)}"
@@ -179,7 +187,7 @@ test_root=$(openssl x509 -in "$net/root.pem" -outform DER | base64 | tr -d '\n')
 sed -e "s/@HTTPS_PORT@/$https_port/g" -e "s/@DNS_PORT@/$dns_port/g" -e "s|@TEST_ROOT@|$test_root|g" \
     "$root/system/tests/net.graph" >"$net/net.graph"
 
-test_graphs=(system/tests/no-console.graph system/tests/cache.graph system/tests/virtio.graph system/tests/net.graph system/tests/gc.graph system/tests/crash.graph)
+test_graphs=(system/tests/no-console.graph system/tests/cache.graph system/tests/virtio.graph system/tests/net.graph system/tests/gc.graph system/tests/squire.graph system/tests/crash.graph)
 # The driver and the shell first: compiling them is quicker before the
 # demos' spinners share the CPU.
 graphs="system/boot.graph system/demos.graph ${test_graphs[*]}"
@@ -191,6 +199,7 @@ for graph in "${test_graphs[@]}"; do
     esac
 done
 image_files+=("system/tests/gc.wasm=$root/system/tests/gc.wat" "system/tests/crash.wasm=$root/system/tests/crash.wat")
+image_files+=("system/tests/todo-client.wasm=$root/system/tests/todo-client.sq")
 boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "${image_files[@]}")
 # A fresh disk for every test.
 disk="$target_dir/squire/test-disk.img"
@@ -263,6 +272,13 @@ typist() {
     wait_for_line "unknown command: unknown (try help)" || return 0
     printf 'fetch https://not-granted.test/\r'
     wait_for_line "fetch: not-granted.test is not granted" || return 0
+    # The to-do service, written in Squire.
+    printf 'todo add write a service in Squire\r'
+    wait_for_line "[ ] 1 write a service in Squire" || return 0
+    printf 'todo done 1\r'
+    wait_for_line "[x] 1 write a service in Squire" || return 0
+    printf 'todo done 7\r'
+    wait_for_line "todo: there is no item 7" || return 0
     # The Squire language's REPL: a function typed over three lines, then
     # called through the prelude's map; a type error caught before
     # anything runs; endless recursion stopped before the stack runs out.
@@ -454,7 +470,7 @@ expected=(
     "heap: ok"
     "timer: 100 Hz"
     "wasm: loaded the compiler component"
-    "wasm: loaded 10 components precompiled in the boot image ("
+    "wasm: loaded 11 components precompiled in the boot image ("
     "wasm: init ("
     "wasm: starting init"
     "[init] following system/boot.graph"
@@ -467,6 +483,9 @@ expected=(
     "[init] started serial (restarts if it traps): console <- kernel, device <- kernel uart"
     "wasm: lang ("
     "[init] started lang (restarts if it traps), with no links"
+    # The to-do service, written in Squire.
+    "wasm: todo ("
+    "[init] started todo (restarts if it traps): console <- kernel"
     # The network: driver, stack, and the shell's egress, configured.
     "wasm: virtio-net ("
     "[init] started nic (restarts if it traps): console <- kernel, device <- kernel virtio-net"
@@ -476,7 +495,7 @@ expected=(
     "[init] started shell-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng, sockets <- net"
     "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: shell ("
-    "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, compiler <- lang, clock <- kernel, files <- store, zones <- store, launcher <- kernel"
+    "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, compiler <- lang, clock <- kernel, files <- store, zones <- store, launcher <- kernel, todos <- todo"
     "[init] spawned shell"
     "[init] following system/demos.graph"
     "wasm: compiled hello ("
@@ -585,6 +604,19 @@ expected=(
     "[gc-hog] keeping 64 KiB arrays alive until the GC heap is full"
     "wasm: gc-hog trapped: GC heap out of memory: "
     "[init] line 15: gc-hog failed: trapped: GC heap out of memory: "
+    # Squire modules: an app written in Squire uses the to-do service,
+    # also written in Squire, through records, results and lists.
+    "[init] following system/tests/squire.graph"
+    "wasm: compiled todo-client ("
+    "[init] started todo-list: console <- kernel"
+    "[init] started todo-client: console <- kernel, todos <- todo-list"
+    "[todo-list] added item 1"
+    "[todo-list] added item 2"
+    "[todo-client] refused: say what to do: todo add TEXT"
+    "[todo-client] refused: there is no item 99"
+    "[todo-client] [x] 1 milk"
+    "[todo-client] [ ] 2 eggs"
+    "[init] todo-client finished"
     # Traps in Winch's code: each fault reaches Wasmtime as its trap.
     "[init] following system/tests/crash.graph"
     "wasm: compiled crash ("
@@ -598,7 +630,7 @@ expected=(
     "[divide] trapping with a division by zero"
     "wasm: divide trapped: wasm trap: integer divide by zero"
     "wasm: init failed: 13 steps failed"
-    "wasm: compiled 10 components, found 1 in the compile cache, 0 on disk and 10 precompiled in the boot image"
+    "wasm: compiled 11 components, found 1 in the compile cache, 0 on disk and 11 precompiled in the boot image"
     # help
     "commands:"
     "  echo TEXT         print TEXT"
@@ -610,6 +642,11 @@ expected=(
     "unknown command: unknown (try help)"
     # fetch from a host the shell's egress was not granted
     "fetch: not-granted.test is not granted"
+    # the to-do service, written in Squire
+    "[todo] added item 1"
+    "[ ] 1 write a service in Squire"
+    "[x] 1 write a service in Squire"
+    "todo: there is no item 7"
     # the Squire language's REPL
     "Squire language. :help for help, :quit to go back to the shell."
     "fib : fn(Int) -> Int"
@@ -692,7 +729,7 @@ grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 co
     fail "expected the native compiler"
 # Init and boot.graph's services but the serial driver came precompiled
 # in the boot image, and the device compiled none of them.
-precompiled_names="init virtio-blk store pl011 virtio-rng lang virtio-net netstack egress shell"
+precompiled_names="init virtio-blk store pl011 virtio-rng lang todo virtio-net netstack egress shell"
 for name in $precompiled_names; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image \(optimized \(Cranelift\) code\), found in [0-9]+ us\$" <<<"$serial" ||
         fail "expected $name precompiled in the boot image"
@@ -703,7 +740,7 @@ done
 # again with Cranelift in the background.
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 11 && baseline == 9)) || fail "expected 9 of 11 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 12 && baseline == 10)) || fail "expected 10 of 12 components compiled to baseline code, got $baseline of $compiled"
 grep -qE "^wasm: compiled crash \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" ||
     fail "expected the crash test component compiled with Winch"
 grep -qE "^wasm: compiled gc \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
@@ -855,7 +892,7 @@ for name in $precompiled_names; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image " <<<"$second" ||
         fail "expected $name precompiled in the boot image in the second boot"
 done
-grep -qxF "wasm: compiled 0 components, found 0 in the compile cache, 0 on disk and 10 precompiled in the boot image" <<<"$second" ||
+grep -qxF "wasm: compiled 0 components, found 0 in the compile cache, 0 on disk and 11 precompiled in the boot image" <<<"$second" ||
     fail "expected the second boot to compile nothing"
 grep -qE "^wasm: hello \([0-9]+ bytes\) was on disk \((baseline \(Winch\)|optimized \(Cranelift\)) code, [0-9a-f]{12}\), loaded in [0-9]+ ms\$" <<<"$second" ||
     fail "expected hello from the disk in the second boot"
@@ -864,4 +901,4 @@ failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$s
 $failures"
 log=$first_log
 
-echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm came from the compile cache on the disk"
+echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm came from the compile cache on the disk"

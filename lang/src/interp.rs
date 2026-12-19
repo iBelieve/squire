@@ -138,6 +138,12 @@ pub struct Interp {
     pub max_steps: u64,
     depth: u32,
     line: u32,
+    /// Where a module's imports go (see [`crate::module`]): the import's
+    /// index and its arguments, to its result.
+    pub host: Option<Rc<HostFn>>,
+    /// Where printed lines go, if not to [`output`](Self::output): a
+    /// module's console. Then there is no limit on output.
+    pub print_to: Option<Rc<PrintFn>>,
     /// Resources that globals held before the input defined them again,
     /// dropped once it finishes (or put back if it fails).
     pub retired: Vec<Value>,
@@ -146,6 +152,12 @@ pub struct Interp {
     /// still be lending them.
     deferred: Vec<Value>,
 }
+
+/// A module's way out: see [`Interp::host`].
+pub type HostFn = dyn Fn(u32, Vec<Value>) -> Result<Value, String>;
+
+/// Where a module's printed lines go: see [`Interp::print_to`].
+pub type PrintFn = dyn Fn(&str);
 
 impl Default for Interp {
     fn default() -> Interp {
@@ -158,6 +170,8 @@ impl Default for Interp {
             max_steps: MAX_STEPS,
             depth: 0,
             line: 1,
+            host: None,
+            print_to: None,
             retired: Vec::new(),
             deferred: Vec::new(),
         }
@@ -391,6 +405,10 @@ impl Interp {
 
     /// Print a line (or several, if `text` has newlines).
     pub fn print(&mut self, text: &str) -> Result<(), String> {
+        if let Some(print_to) = &self.print_to {
+            text.split('\n').for_each(|line| print_to(line));
+            return Ok(());
+        }
         self.output_bytes += text.len() + 1;
         if self.output_bytes > MAX_OUTPUT {
             return Err(format!("printed more than {} KiB", MAX_OUTPUT / 1024));
@@ -1189,7 +1207,19 @@ impl Interp {
         first
     }
 
-    fn call_builtin(&mut self, name: &str, args: Vec<Value>) -> Eval {
+    fn call_builtin(&mut self, name: &str, mut args: Vec<Value>) -> Eval {
+        if name == crate::module::HOST
+            && let Some(host) = self.host.clone()
+            && let Some(Value::Int(import)) = args.first()
+        {
+            let import = *import as u32;
+            args.remove(0);
+            self.charge(args.iter().map(size).sum())?;
+            return match host(import, args) {
+                Ok(value) => Ok(value),
+                Err(message) => self.fail(message),
+            };
+        }
         let Some(builtin) = builtins::find(name) else {
             return self.fail(format!("{name} has no value yet (its definition has not run)"));
         };

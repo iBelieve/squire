@@ -1,0 +1,33 @@
+// A to-do list, kept in memory: the first service written in Squire.
+// squire-mkimage packs this file into a component of the world on its
+// first line (wit/todo.wit), after checking it against the world, and the
+// shell's `todo` command calls it through the graph (system/boot.graph).
+// The world's exports are the functions below; its imports are static
+// functions of a type per interface, such as `Console.print`.
+world squire:todo/service
+
+var items: List<Item> = []
+
+fn add(text: Str) -> Result<Item, Str> {
+    if len(text) == 0 {
+        return Err("say what to do: todo add TEXT")
+    }
+    let item = Item { id: u32(len(items) + 1), text: text, done: false }
+    items.push(item)
+    Console.print("added item {item.id}")
+    Ok(item)
+}
+
+fn finish(id: U32) -> Result<Item, Str> {
+    let i = int(id)
+    if i < 1 || i > len(items) {
+        return Err("there is no item {id}")
+    }
+    let item = Item { done: true, ..items[i - 1] }
+    items[i - 1] = item
+    Ok(item)
+}
+
+fn all() -> Result<List<Item>, Str> {
+    Ok(items)
+}

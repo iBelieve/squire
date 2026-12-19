@@ -1030,3 +1030,14 @@ fn programs_cover_the_language() {
             .join("\n")
     );
 }
+
+#[test]
+fn a_file_that_names_a_world_is_not_a_program() {
+    let err = super::module("// The to-do list.\nworld squire:todo/service\n\nfn all() -> Int { 1 }")
+        .err()
+        .unwrap();
+    assert!(
+        err.starts_with("this file is a component of the world squire:todo/service:"),
+        "{err}"
+    );
+}
