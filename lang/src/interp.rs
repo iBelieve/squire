@@ -1785,6 +1785,8 @@ impl Interp {
     /// One that fails ends the rest, and its error is `at_once`'s.
     async fn at_once(&self, fs: Vec<Value>) -> Eval {
         let parent = self.tasks.borrow().current;
+        // Each starts where its parent is.
+        let (depth, line) = (self.depth.get(), self.line.get());
         let mut kids: Vec<Kid> = Vec::with_capacity(fs.len());
         let mut left = 0;
         for f in fs {
@@ -1793,10 +1795,9 @@ impl Interp {
                 tasks.last += 1;
                 let id = tasks.last;
                 tasks.parents.insert(id, parent);
-                // It starts where its parent is.
                 let saved = Saved {
-                    depth: self.depth.get(),
-                    line: self.line.get(),
+                    depth,
+                    line,
                     deferred: Vec::new(),
                 };
                 tasks.saved.insert(id, saved);

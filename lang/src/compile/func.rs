@@ -2089,6 +2089,9 @@ impl FnGen {
                 f.emit(I::LocalTee(n));
                 f.emit(I::I64ExtendI32U);
                 f.emit(I::LocalSet(end));
+                // From the start, each time the loop runs (in a loop).
+                f.emit(I::I64Const(0));
+                f.emit(I::LocalSet(i));
                 if fresh {
                     f.emit(I::LocalGet(l));
                     f.emit(I::StructGet {

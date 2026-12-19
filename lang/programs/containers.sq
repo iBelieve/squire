@@ -150,3 +150,20 @@ print(both(false))
 fn three() -> List<File> { [File { name: "1" }, File { name: "2" }, File { name: "3" }] }
 print(three().pop().name)
 print("after")
+---
+// A loop over a list, run again by the loop around it, starts over.
+var rounds = 0
+while rounds < 2 {
+    rounds += 1
+    for x in [1, 2] {
+        print("{rounds}.{x}")
+    }
+}
+fn again() {
+    for _ in 0..2 {
+        for s in "ab" {
+            print(s)
+        }
+    }
+}
+again()

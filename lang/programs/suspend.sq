@@ -1,0 +1,185 @@
+// Values made before a call that suspends are kept for after it: in
+// arithmetic, arguments, lists, records, strings and tuples.
+fn slow(n: Int) -> Int {
+    yield_now()
+    n
+}
+fn add3(a: Int, b: Int, c: Int) -> Int { a + b * 10 + c * 100 }
+record Point { x: Int, y: Int }
+fn work(tag: Str) -> Str {
+    let sum = 1 + slow(2) * 3 + slow(4)
+    let args = add3(slow(1), 2, slow(3))
+    let xs = [slow(5), 6, slow(7)]
+    let p = Point { x: slow(8), y: 9 }
+    let text = "{tag}: {slow(10)} and {slow(11)}"
+    let (a, b) = (slow(12), 13)
+    "{text} {sum} {args} {xs} {p.x},{p.y} {a},{b}"
+}
+print(work("one"))
+let both = at_once([fn() { work("x") }, fn() { work("y") }])
+print("{both}")
+---
+// Suspending in conditions, loops, matches, and after break and continue.
+fn flag(b: Bool) -> Bool {
+    yield_now()
+    b
+}
+fn steps(name: Str) -> Int {
+    var total = 0
+    var i = 0
+    while flag(i < 6) {
+        i += 1
+        if i == 2 {
+            continue
+        }
+        if flag(i == 5) {
+            break
+        }
+        total += match i % 3 {
+            0 => { yield_now(); 100 }
+            1 => 10
+            _ => { yield_now(); 1 }
+        }
+        for j in [1, 2] {
+            if j == 2 && flag(true) {
+                print("{name} {i}.{j}")
+            }
+        }
+    }
+    total
+}
+print("{at_once([fn() { steps("a") }, fn() { steps("b") }])}")
+---
+// A loop over a list made by a function that suspends, and a range.
+fn numbers() -> List<Int> {
+    yield_now()
+    [3, 1, 2]
+}
+fn walk(name: Str) -> Int {
+    var sum = 0
+    for n in numbers() {
+        yield_now()
+        sum += n
+        print("{name} at {n}")
+    }
+    for k in 0..3 {
+        yield_now()
+        sum += k * 100
+    }
+    sum
+}
+print("{at_once([fn() { walk("a") }, fn() { walk("b") }])}")
+---
+// Closures that capture a variable they change, across suspending.
+fn counter(name: Str) -> Int {
+    var count = 0
+    let bump = fn() { count += 1 }
+    bump()
+    yield_now()
+    bump()
+    let twice = fn() {
+        bump()
+        yield_now()
+        bump()
+    }
+    twice()
+    print("{name} counted {count}")
+    count
+}
+print("{at_once([fn() { counter("a") }, fn() { counter("b") }])}")
+---
+// Generic functions, copied once for functions that suspend and once for
+// those that do not; and top-level functions as values.
+fn apply_all<T>(xs: List<T>, f: fn(T) -> T) -> List<T> {
+    var out: List<T> = []
+    for x in xs {
+        out.push(f(x))
+    }
+    out
+}
+fn double(n: Int) -> Int { n * 2 }
+fn slow_double(n: Int) -> Int {
+    yield_now()
+    n * 2
+}
+print("{apply_all([1, 2], double)}")
+print("{at_once([fn() { apply_all([1, 2], slow_double) }, fn() { apply_all([3], slow_double) }])}")
+let f = slow_double
+print("{at_once([fn() { f(21) }])}")
+---
+// Recursion that suspends at every level.
+fn depth(n: Int) -> Int {
+    if n == 0 {
+        return 0
+    }
+    yield_now()
+    1 + depth(n - 1)
+}
+print("{at_once([fn() { depth(200) }, fn() { depth(3) }])}")
+---
+// Many tasks, each yielding many times.
+fn spin(n: Int) -> Int {
+    var i = 0
+    while i < n {
+        yield_now()
+        i += 1
+    }
+    n
+}
+var fs: List<fn() -> Int> = []
+for k in 0..300 {
+    fs.push(fn() { spin(k % 7) })
+}
+let results = at_once(fs)
+print("{results.len()} tasks, {results.sum()} rounds")
+---
+// at_once again and again, in a loop, in one task.
+fn round(k: Int) -> Int {
+    let xs = at_once([fn() { yield_now(); k }, fn() { k * 10 }])
+    xs[0] + xs[1]
+}
+var total = 0
+for k in 1..4 {
+    total += round(k)
+}
+print("{total}")
+---
+// ? after a call that suspends.
+fn maybe(n: Int) -> Option<Int> {
+    yield_now()
+    if n > 0 { Some(n) } else { None }
+}
+fn add(a: Int, b: Int) -> Option<Int> {
+    Some(maybe(a)? + maybe(b)?)
+}
+print("{at_once([fn() { add(1, 2) }, fn() { add(1, 0) }])}")
+---
+// Resources moved into a call that suspends, and fields replaced while
+// another task runs.
+resource File { name: Str }
+fn File.drop(self) { print("close {self.name}") }
+resource Box { var file: Option<File> }
+fn keep(own f: File) -> Str {
+    yield_now()
+    "kept {f.name}"
+}
+fn swap(b: Box, name: Str) {
+    b.file = Some(File { name: name })
+    yield_now()
+    print("swapped in {name}")
+}
+let b = Box { file: None }
+print("{at_once([fn() { keep(File { name: "a" }) }, fn() { swap(b, "b1"); "x" }, fn() { swap(b, "b2"); "y" }])}")
+b.file = None
+print("done")
+---
+// A task fails while others wait in at_once of their own.
+fn inner() -> Int {
+    at_once([fn() { yield_now(); yield_now(); 1 }, fn() { yield_now(); 2 }])[0]
+}
+fn fails() -> Int {
+    yield_now()
+    let xs: List<Int> = []
+    xs[0]
+}
+print("{at_once([fn() { inner() }, fn() { fails() }])}")

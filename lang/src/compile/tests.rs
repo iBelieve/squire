@@ -746,6 +746,11 @@ fn programs() -> Vec<(std::path::PathBuf, Vec<String>)> {
         .expect("lang/programs")
         .map(|entry| entry.expect("a directory entry").path())
         .filter(|path| path.extension().is_some_and(|e| e == "sq"))
+        // SQUIRE_PROGRAMS=name runs only name.sq (while working on it).
+        .filter(|path| match std::env::var("SQUIRE_PROGRAMS") {
+            Ok(only) => path.file_stem().is_some_and(|stem| stem == &*only),
+            Err(_) => true,
+        })
         .collect();
     files.sort();
     files
