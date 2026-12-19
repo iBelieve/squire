@@ -21,7 +21,7 @@ fn make_all() -> All {
         ulong: u64(0xffff_ffff_ffff_fff0),
         single: 0.1,
         double: 0.1,
-        letter: "é",
+        letter: 'é',
         text: "hello, wörld",
         raw: bytes("hi\n"),
         names: ["a", "", "ccc"],
@@ -63,7 +63,7 @@ fn take_shape(s: Shape) -> Shape {
     back
 }
 
-fn take_many(a: U8, b: Float, c: Option<Float>, d: Shape, e: Str, f: Bool) -> U32 {
+fn take_many(a: U8, b: Float, c: Option<Float>, d: Shape, e: Char, f: Bool) -> U32 {
     count += u32(1)
     let n = Host.many(a, b, c, d, e, f)
     print("take_many {a} {b} {c} {d} {e} {f} -> {n}")
@@ -76,7 +76,7 @@ fn take_color(c: Color) -> Color {
     back
 }
 
-fn take_char(c: Str) -> Str {
+fn take_char(c: Char) -> Char {
     let back = Host.echo_char(c)
     print("take_char {c} -> {back}")
     back
@@ -105,10 +105,6 @@ fn fail(i: S32) -> S32 {
     s32(xs[int(i)])
 }
 
-fn bad_char() -> Str {
-    Host.echo_char("ab")
-}
-
-fn bad_result() -> Str {
-    ""
+fn bad_char() -> Char {
+    Host.echo_char(char(0xd800))
 }

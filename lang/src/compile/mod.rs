@@ -13,6 +13,7 @@
 //! |---|---|
 //! | Int, U8 to S32, U64, Float | i64 (holding the value; a U64 its bits), f64 |
 //! | Bool, Nil | i32 (Nil is always 0) |
+//! | Char | i32, its code point |
 //! | Str | a GC array of UTF-8 bytes |
 //! | Bytes | a GC struct: its length, and a GC array of bytes with room for more |
 //! | `List<T>` | a GC struct: its length, and a GC array with room for more |
@@ -636,7 +637,8 @@ impl<'a> Compiler<'a> {
     /// The WebAssembly type of a Squire type (concrete: no parameters).
     pub fn val(&mut self, ty: &Ty) -> ValType {
         match ty {
-            Ty::Nil | Ty::Bool | Ty::Var(_) | Ty::Param(_) => ValType::I32,
+            // A Char is its code point.
+            Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => ValType::I32,
             Ty::Int | Ty::Sized(_) => ValType::I64,
             Ty::Float => ValType::F64,
             Ty::Bytes => reference(rt::ty::buf),
@@ -674,6 +676,10 @@ impl<'a> Compiler<'a> {
                 Ty::Float => Lowered::List {
                     list: rt::ty::list_float,
                     array: rt::ty::arr_float,
+                },
+                Ty::Char => Lowered::List {
+                    list: rt::ty::list_char,
+                    array: rt::ty::arr_char,
                 },
                 item => {
                     let list = self.m.reserve_type();

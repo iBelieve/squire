@@ -13,6 +13,8 @@ pub enum Expr {
     /// the checker notes it (`Int` unless something says otherwise).
     Int(i128, Rc<Cell<Width>>),
     Float(f64),
+    /// `'a'`.
+    Char(char),
     Str(Rc<str>),
     /// `[a, b]`, and whether its items are resources (the checker says).
     List(Vec<Expr>, Rc<Cell<bool>>),
@@ -89,6 +91,7 @@ pub enum Pattern {
     Bind(Rc<str>),
     /// An integer, of whatever integer type is matched.
     Int(i128),
+    Char(char),
     Str(Rc<str>),
     Bool(bool),
     /// `Case` or `Case(pattern)`.

@@ -125,7 +125,7 @@ pub fn list_set(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
-/// `push(xs, x)`: in place, growing the array when it is full.
+/// `xs.push(x)`: in place, growing the array when it is full.
 pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
     helper(c, "push", ty, vec![reference(list), item], None, |_, f| {
@@ -184,7 +184,7 @@ pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
-/// `pop(xs)`.
+/// `xs.pop()`.
 pub fn list_pop(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
     helper(c, "pop", ty, vec![reference(list)], Some(item), |_, f| {
@@ -262,7 +262,7 @@ pub fn list_concat(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
-/// `slice(xs, start, end)`: a new list (`list(xs)` copies it whole).
+/// `xs.slice(start, end)`: a new list (`list(xs)` copies it whole).
 pub fn list_slice(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, _) = list_parts(c, ty);
     helper(
@@ -489,6 +489,7 @@ pub fn repr(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
         Ty::Int => return Ok(rt::func::int_to_str),
         Ty::Sized(width) => return Ok(ints::to_str(*width)),
         Ty::Float => return Ok(rt::func::float_to_str),
+        Ty::Char => return Ok(rt::func::debug_char),
         _ => {}
     }
     let write = write(c, ty)?;
@@ -767,7 +768,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     let out = out(c);
     helper(c, "write", ty, vec![val], None, |c, f| {
         match ty {
-            Ty::Str | Ty::Int | Ty::Sized(_) | Ty::Float => {
+            Ty::Str | Ty::Char | Ty::Int | Ty::Sized(_) | Ty::Float => {
                 let text = repr(c, ty)?;
                 f.emit(I::LocalGet(0));
                 f.emit(I::Call(text));
@@ -955,7 +956,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     })
 }
 
-/// `sort(xs)` for a `List<U64>`: as Ints with the top bit flipped, which
+/// `xs.sort()` for a `List<U64>`: as Ints with the top bit flipped, which
 /// orders them as U64s.
 pub fn sort_u64(c: &mut Compiler) -> u32 {
     let ty = Ty::list(Ty::Sized(Width::U64));

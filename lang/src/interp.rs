@@ -365,6 +365,7 @@ impl Interp {
             Value::Int(_) => "Int".into(),
             Value::Sized(width, _) => width.name().into(),
             Value::Float(_) => "Float".into(),
+            Value::Char(_) => "Char".into(),
             Value::Str(_) => "Str".into(),
             Value::Bytes(_) => "Bytes".into(),
             Value::List(_) => "List".into(),
@@ -805,6 +806,7 @@ impl Interp {
                 None => return self.fail(format!("{n} does not fit in {}", width.get().name())),
             },
             Expr::Float(x) => Value::Float(*x),
+            Expr::Char(c) => Value::Char(*c),
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::List(items, owns) => {
                 let mut values = Vec::with_capacity(items.len());
@@ -920,11 +922,6 @@ impl Interp {
                         let i = self.index(&index, bytes.len())?;
                         Value::of_bits(Width::U8, bytes[i].into())
                     }
-                    Value::Str(s) => {
-                        self.charge(s.len())?;
-                        let i = self.index(&index, s.chars().count())?;
-                        Value::str(&s.chars().nth(i).expect("in range").to_string())
-                    }
                     Value::Range(start, end) => match index {
                         Value::Int(i) if (0..range_len(start, end)).contains(&i) => Value::Int(start + i),
                         Value::Int(i) => {
@@ -984,12 +981,10 @@ impl Interp {
                         Box::new(bytes.into_iter().map(|b| Value::of_bits(Width::U8, b.into())))
                     }
                     Value::Range(start, end) => Box::new((start..end).map(Value::Int)),
-                    Value::Str(s) => Box::new(
-                        s.chars()
-                            .map(|c| Value::str(&c.to_string()))
-                            .collect::<Vec<_>>()
-                            .into_iter(),
-                    ),
+                    Value::Str(s) => {
+                        self.charge(s.len())?;
+                        Box::new(s.chars().map(Value::Char).collect::<Vec<_>>().into_iter())
+                    }
                     _ => return self.fail("cannot loop over that".into()),
                 };
                 for item in items {
@@ -1198,6 +1193,7 @@ impl Interp {
             (Pattern::Int(n), value @ (Value::Int(_) | Value::Sized(..))) => {
                 value.int().is_some_and(|(_, m)| *n == m)
             }
+            (Pattern::Char(c), Value::Char(d)) => c == d,
             (Pattern::Str(s), Value::Str(t)) => s == t,
             (Pattern::Bool(b), Value::Bool(c)) => b == c,
             (Pattern::Case(name, inner), Value::Case(case, holds)) => {
@@ -1405,7 +1401,7 @@ impl Interp {
     }
 
     pub fn binary(&mut self, op: BinOp, l: Value, r: Value) -> Result<Value, Flow> {
-        use Value::{Float, Str};
+        use Value::{Char, Float, Str};
         if let (Some((width, a)), Some((_, b))) = (l.int(), r.int())
             && !matches!(op, BinOp::Eq | BinOp::Ne)
         {
@@ -1450,6 +1446,7 @@ impl Interp {
             (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
                 let ordering = match (&l, &r) {
                     (Float(a), Float(b)) => a.partial_cmp(b),
+                    (Char(a), Char(b)) => a.partial_cmp(b),
                     (Str(a), Str(b)) => {
                         self.charge(a.len().min(b.len()))?;
                         a.partial_cmp(b)

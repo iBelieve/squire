@@ -1,4 +1,4 @@
-  ;; `sort(xs)` for {NAME}s: a sorted copy, by a stable bottom-up merge
+  ;; `xs.sort()` for {NAME}s: a sorted copy, by a stable bottom-up merge
   ;; sort. build.rs makes one of these for each of Int, Float and Str,
   ;; replacing {NAME}, {VAL} and {LESS}.
   (func $less_{NAME} (param $x {VAL}) (param $y {VAL}) (result i32)
