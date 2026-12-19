@@ -27,6 +27,7 @@ pub mod ast;
 pub mod builtins;
 pub mod check;
 pub mod compile;
+pub mod effects;
 pub mod interp;
 pub mod lexer;
 pub mod module;

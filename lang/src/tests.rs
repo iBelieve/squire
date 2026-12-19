@@ -2633,3 +2633,81 @@ fn lists_and_records_hold_resources() {
         ["g : Int", "closing x", "closing y", "closing z"]
     );
 }
+
+#[test]
+fn the_checker_works_out_which_functions_suspend() {
+    assert_eq!(one("fn f() { yield_now() }"), "f : fn(), suspends");
+    assert_eq!(eval(&["fn f() { yield_now() }", "fn g() { f() }"]), ["g : fn(), suspends"]);
+    assert_eq!(one("fn h(x: Int) -> Int { x + 1 }"), "h : fn(Int) -> Int");
+    // A function that calls what it is passed suspends if that does.
+    let apply = "fn apply(k: fn() -> Int) -> Int { k() }";
+    assert_eq!(one(apply), "apply : fn(fn() -> Int) -> Int");
+    assert_eq!(eval(&[apply, "fn a() -> Int { apply(fn() { 1 }) }"]), ["a : fn() -> Int"]);
+    assert_eq!(
+        eval(&[apply, "fn b() -> Int { apply(fn() { yield_now(); 1 }) }"]),
+        ["b : fn() -> Int, suspends"]
+    );
+    // Also within one input, whatever the order.
+    assert_eq!(
+        eval(&[
+            "fn a() -> Int { apply(fn() { 1 }) }\nfn b() -> Int { apply(fn() { yield_now(); 1 }) }\nfn apply(k: fn() -> Int) -> Int { k() }"
+        ]),
+        [
+            "a : fn() -> Int",
+            "b : fn() -> Int, suspends",
+            "apply : fn(fn() -> Int) -> Int"
+        ]
+    );
+    // The prelude's methods too.
+    assert_eq!(
+        one("fn m() -> List<Int> { [1, 2].map(fn(x) { yield_now(); x }) }"),
+        "m : fn() -> List<Int>, suspends"
+    );
+    assert_eq!(one("fn n() -> List<Int> { [1, 2].map(fn(x) { x }) }"), "n : fn() -> List<Int>");
+    // Through calls that go round.
+    assert_eq!(
+        eval(&["fn p(n: Int) { if n > 0 { q(n - 1) } }\nfn q(n: Int) { yield_now(); p(n) }"]),
+        ["p : fn(Int), suspends", "q : fn(Int), suspends"]
+    );
+    // at_once suspends if what it runs does.
+    assert_eq!(
+        one("fn both() -> List<Int> { at_once([fn() { 1 }, fn() { 2 }]) }"),
+        "both : fn() -> List<Int>"
+    );
+    assert_eq!(
+        one("fn both() -> List<Int> { at_once([fn() { 1 }, fn() { yield_now(); 2 }]) }"),
+        "both : fn() -> List<Int>, suspends"
+    );
+    // A list holding a function that suspends: calling any item may.
+    assert_eq!(
+        one("fn c() -> Int { let fs = [fn() { 1 }, fn() { yield_now(); 2 }]; fs[0]() }"),
+        "c : fn() -> Int, suspends"
+    );
+    // A function that calls two it is passed.
+    assert_eq!(
+        eval(&[
+            "fn two(f: fn(), g: fn()) { at_once([f, g]) }",
+            "fn x() { two(fn() {}, fn() {}) }"
+        ]),
+        ["x : fn() -> List<Nil>"]
+    );
+    assert_eq!(
+        eval(&[
+            "fn two(f: fn(), g: fn()) { at_once([f, g]) }",
+            "fn y() { two(fn() {}, fn() { yield_now() }) }"
+        ]),
+        ["y : fn() -> List<Nil>, suspends"]
+    );
+}
+
+#[test]
+fn some_functions_cannot_suspend() {
+    assert_eq!(
+        eval(&["resource R { n: Int }\nfn R.drop(self) { yield_now() }"]),
+        ["type error: line 2: R.drop runs by itself once its R is done with, so it cannot suspend, but it calls yield_now (line 2), which can suspend"]
+    );
+    assert_eq!(
+        eval(&["trait T { fn t(self) }\nimpl T for Int { fn t(self) { yield_now() } }"]),
+        ["type error: line 2: Int.t is a trait's method, and a trait's methods cannot suspend (not yet), but it calls yield_now (line 2), which can suspend"]
+    );
+}

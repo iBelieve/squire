@@ -457,6 +457,41 @@ pub const BUILTINS: &[Builtin] = &[
         },
     },
     Builtin {
+        name: "yield_now",
+        walks: false,
+        compile: compiled::yield_now,
+        doc: "yield_now()         let the other tasks waiting to run run first (it suspends)",
+        check: |c, args| {
+            arity(args, 0)?;
+            c.suspends_here("yield_now")?;
+            Ok(Ty::Nil)
+        },
+        // The interpreter's scheduler runs it (`interp::Interp::yield_now`).
+        run: |_, _| Err("runs only in a task".into()),
+    },
+    Builtin {
+        name: "at_once",
+        walks: false,
+        compile: compiled::at_once,
+        doc: "at_once(fs) -> List<T>  run the functions fs at once, for their results in order: each runs until it first waits, in turn, then all wait for the slowest",
+        check: |c, args| {
+            arity(args, 1)?;
+            let result = c.fresh();
+            let task = c.fresh_fn(vec![], result.clone());
+            c.want(&args[0], &Ty::list(task.clone()), "the functions")?;
+            if c.affine(&result) {
+                return Err(format!(
+                    "the functions give back {}, a resource: at_once cannot hold them (not yet)",
+                    c.display(&result)
+                ));
+            }
+            c.calls(&task, "at_once")?;
+            Ok(Ty::list(result))
+        },
+        // The interpreter's scheduler runs it (`interp::Interp::at_once`).
+        run: |_, _| Err("runs only in a task".into()),
+    },
+    Builtin {
         name: "u8",
         walks: false,
         compile: compiled::u8,

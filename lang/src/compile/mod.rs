@@ -474,7 +474,7 @@ impl<'a> Compiler<'a> {
     fn signature(&self, name: &str, args: &[Ty]) -> Result<(Vec<Ty>, Ty), String> {
         let scheme = &self.checker.globals()[name].scheme;
         match concrete(&scheme.ty, args) {
-            Ty::Fn(params, ret) => Ok((params.to_vec(), (*ret).clone())),
+            Ty::Fn(params, ret, _) => Ok((params.to_vec(), (*ret).clone())),
             ty => Err(format!("{name} is a {ty}, not a function")),
         }
     }
@@ -605,7 +605,7 @@ impl<'a> Compiler<'a> {
         let target = self.instance(name, key.1.clone())?;
         let index = self.m.add_func(func_ty);
         self.trampolines.insert(key, index);
-        let Ty::Fn(params, _) = ty else {
+        let Ty::Fn(params, ..) = ty else {
             return Err("not a function".into());
         };
         let mut f = Function::new([]);
@@ -645,6 +645,8 @@ impl<'a> Compiler<'a> {
 
     /// The struct (or for an enum, the tag struct) of a record or enum.
     pub fn lower(&mut self, ty: &Ty) -> Lowered {
+        let erased = ty.erased();
+        let ty = &erased;
         if let Some(lowered) = self.types.get(ty) {
             return lowered.clone();
         }
@@ -780,10 +782,13 @@ impl<'a> Compiler<'a> {
 
     /// A function type's closure struct and code type.
     pub fn fn_types(&mut self, ty: &Ty) -> (u32, u32) {
+        // A function value is the same whether it suspends or not.
+        let erased = ty.erased();
+        let ty = &erased;
         if let Some(Lowered::Fn { closure, func }) = self.types.get(ty) {
             return (*closure, *func);
         }
-        let Ty::Fn(params, ret) = ty else {
+        let Ty::Fn(params, ret, _) = ty else {
             unreachable!("not a function type")
         };
         let closure = self.m.reserve_type();
@@ -894,9 +899,10 @@ pub fn concrete(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::Param(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Nil),
         Ty::Var(_) => Ty::Nil,
         Ty::List(item) => Ty::list(concrete(item, args)),
-        Ty::Fn(params, ret) => Ty::func(
+        Ty::Fn(params, ret, eff) => Ty::func_eff(
             params.iter().map(|p| concrete(p, args)).collect(),
             concrete(ret, args),
+            eff.clone(),
         ),
         Ty::Named(name, a) => Ty::Named(name.clone(), a.iter().map(|t| concrete(t, args)).collect()),
         ty => ty.clone(),
@@ -915,7 +921,7 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
             }
         }
         (Ty::List(a), Ty::List(b)) => bind(a, b, out),
-        (Ty::Fn(ap, ar), Ty::Fn(bp, br)) => {
+        (Ty::Fn(ap, ar, _), Ty::Fn(bp, br, _)) => {
             for (a, b) in ap.iter().zip(bp.iter()) {
                 bind(a, b, out);
             }

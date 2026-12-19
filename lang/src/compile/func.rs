@@ -447,7 +447,7 @@ impl FnGen {
     /// block defines later.
     fn closure_of(&mut self, c: &mut Compiler, def: &FnDef, ty: &Ty, named: bool) -> Gen {
         let (closure, func_ty) = c.fn_types(ty);
-        let Ty::Fn(params, ret) = ty else {
+        let Ty::Fn(params, ret, _) = ty else {
             return Err("a function value of a type that is not a function".into());
         };
         // What it captures: the names it uses that are locals here.
@@ -1997,6 +1997,14 @@ impl FnGen {
         let temps = self.args(c, args, &owns)?;
         (builtin.compile)(self, c, &tys, &result)?;
         self.drop_all(c, &temps, true)
+    }
+
+    pub(super) fn yield_now(&mut self, _c: &mut Compiler, _tys: &[Ty], _ret: &Ty) -> Gen {
+        Err("yield_now does not compile yet".into())
+    }
+
+    pub(super) fn at_once(&mut self, _c: &mut Compiler, _tys: &[Ty], _ret: &Ty) -> Gen {
+        Err("at_once does not compile yet".into())
     }
 
     /// Push the values of `args` for a call, as the interpreter's
