@@ -38,6 +38,8 @@ pub enum Value {
     Fn(Rc<Closure>),
     /// A record: it does not change, so it can be shared.
     Record(Rc<Record>),
+    /// A tuple: `(1, "a")`. Like a record, it does not change.
+    Tuple(Rc<Tuple>),
     /// A class's object: shared, and its `var` fields change, so
     /// `let b = a` makes `b` the same object. A resource is one too, but
     /// the checker lets it have only one owner at a time.
@@ -57,6 +59,22 @@ pub struct Record {
     /// Whether a field holds a resource: then the record is moved, never
     /// copied, and dropping it drops them.
     pub owns: bool,
+}
+
+/// A tuple's parts.
+pub struct Tuple {
+    pub parts: Box<[Value]>,
+    /// Whether a part holds a resource: then the tuple is moved, never
+    /// copied, and dropping it drops them.
+    pub owns: bool,
+}
+
+impl Drop for Tuple {
+    /// As a record's.
+    fn drop(&mut self) {
+        let parts = std::mem::take(&mut self.parts);
+        drop_in_a_loop(parts.into_vec());
+    }
 }
 
 /// A list's items, and whether they are resources (known from its type,
@@ -164,6 +182,11 @@ fn drop_in_a_loop(mut stack: Vec<Value>) {
                     stack.extend(fields.into_vec().into_iter().map(|(_, value)| value));
                 }
             }
+            Value::Tuple(tuple) => {
+                if let Ok(mut tuple) = Rc::try_unwrap(tuple) {
+                    stack.extend(std::mem::take(&mut tuple.parts).into_vec());
+                }
+            }
             Value::Case(_, Some(held)) => {
                 if let Ok(mut held) = Rc::try_unwrap(held) {
                     stack.push(std::mem::replace(&mut held.0, Value::Nil));
@@ -189,7 +212,7 @@ pub struct Closure {
 
 impl Value {
     /// Whether it is a resource, or holds one: an enum's case
-    /// (`Some(log)`), a record or a list of them. Something to drop, and
+    /// (`Some(log)`), a record, a tuple or a list of them. Something to drop, and
     /// to move rather than copy.
     pub fn holds_resource(&self) -> bool {
         self.resource_ptr().is_some()
@@ -203,6 +226,7 @@ impl Value {
             match value {
                 Value::Object(object) if object.resource => return Some(Rc::as_ptr(object).cast()),
                 Value::Record(record) if record.owns => return Some(Rc::as_ptr(record).cast()),
+                Value::Tuple(tuple) if tuple.owns => return Some(Rc::as_ptr(tuple).cast()),
                 Value::List(list) if list.owns => return Some(Rc::as_ptr(list).cast()),
                 Value::Case(_, Some(held)) => value = &held.0,
                 _ => return None,
@@ -256,6 +280,15 @@ impl Value {
     pub fn list_of(items: Vec<Value>, owns: bool) -> Value {
         Value::List(Rc::new(List {
             items: RefCell::new(items),
+            owns,
+        }))
+    }
+
+    /// A tuple of `parts`.
+    pub fn tuple(parts: Vec<Value>) -> Value {
+        let owns = parts.iter().any(Value::holds_resource);
+        Value::Tuple(Rc::new(Tuple {
+            parts: parts.into(),
             owns,
         }))
     }
@@ -349,6 +382,23 @@ impl Value {
                     }
                 }
                 out.push_str(" }");
+            }
+            Value::Tuple(tuple) => {
+                if depth > MAX_RECORD_DEPTH {
+                    out.push_str("(...)");
+                    return;
+                }
+                out.push('(');
+                for (i, part) in tuple.parts.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    part.write_repr(out, depth + 1, lists);
+                    if out.len() > MAX_TEXT {
+                        return;
+                    }
+                }
+                out.push(')');
             }
             Value::Object(object) => {
                 if lists > 16 || depth > MAX_RECORD_DEPTH {
@@ -468,6 +518,20 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
             }
             true
         }
+        (Value::Tuple(a), Value::Tuple(b)) => {
+            if Rc::ptr_eq(a, b) {
+                return Ok(true);
+            }
+            if depth > MAX_RECORD_DEPTH {
+                return Err("tuples nested too deeply to compare".into());
+            }
+            for (a, b) in a.parts.iter().zip(b.parts.iter()) {
+                if !equal_at(a, b, depth + 1, lists, work)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
         (Value::Case(a, x), Value::Case(b, y)) => {
             if a != b {
                 return Ok(false);
@@ -522,6 +586,12 @@ mod tests {
         assert!(matches!(Value::of_int(Width::S64, -2), Some(Value::Int(-2))));
         assert_eq!(Value::bytes(vec![1, 255]).repr(), "bytes([0x01, 0xff])");
         assert_eq!(Value::bytes(vec![]).repr(), "bytes([])");
+        let tuple = Value::tuple(vec![
+            Value::Int(1),
+            Value::tuple(vec![Value::str("a"), Value::Nil]),
+        ]);
+        assert_eq!(tuple.repr(), r#"(1, ("a", nil))"#);
+        assert_eq!(equal(&tuple, &tuple.clone(), &mut 0), Ok(true));
     }
 
     #[test]
