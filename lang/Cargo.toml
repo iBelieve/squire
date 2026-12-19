@@ -17,6 +17,7 @@ wasmparser = { workspace = true }
 # `wit`, for the host tools.
 wit-component = { workspace = true, optional = true }
 wit-parser = { workspace = true, optional = true }
+semver = { workspace = true, optional = true }
 
 [build-dependencies]
 wasm-encoder = { workspace = true, features = ["wasmparser"] }
@@ -24,10 +25,12 @@ wasmparser = { workspace = true }
 wat = { workspace = true }
 wit-component = { workspace = true }
 wit-parser = { workspace = true }
+semver = { workspace = true }
 
 [dev-dependencies]
 wit-component = { workspace = true }
 wit-parser = { workspace = true }
+semver = { workspace = true }
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }
 wasmparser = { workspace = true }
 
@@ -37,4 +40,4 @@ wasmparser = { workspace = true }
 default = ["repl"]
 repl = ["dep:wit-bindgen"]
 # WIT worlds (`src/wit.rs`), for the host tools.
-wit = ["dep:wit-component", "dep:wit-parser"]
+wit = ["dep:wit-component", "dep:wit-parser", "dep:semver"]

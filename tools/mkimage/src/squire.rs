@@ -1,5 +1,7 @@
 //! Squire files as components: a `.sq` file in the image becomes a
-//! component of the WIT world its first line names (see `lang::module`).
+//! component of the WIT world its first line names, or, for a file that
+//! starts with `use` lines, of the console app's world plus the
+//! interfaces they name (see `lang::module`).
 //! It is checked against the world, so a file that does not type-check
 //! never makes an image, and compiled (`lang::compile::world_module`, by
 //! way of `lang::wit`): the component is the file's own WebAssembly GC
@@ -20,8 +22,8 @@ pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lang::module::{Module, world_of};
-    use lang::wit::{describe, load_wit};
+    use lang::module::Module;
+    use lang::wit::{describe, load_wit, world_in};
 
     fn repo() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
@@ -34,9 +36,8 @@ mod tests {
         let (resolve, packages) = load_wit(&repo().join("wit")).unwrap();
         for file in ["components/todo.sq", "system/tests/todo-client.sq"] {
             let source = fs::read_to_string(repo().join(file)).unwrap();
-            let (world, _) = world_of(&source).unwrap();
-            let world = resolve.select_world(&packages, Some(world)).unwrap();
-            let (desc, names) = describe(&resolve, world, source.clone()).unwrap();
+            let (_, _, desc, names) =
+                world_in(&source, resolve.clone(), &packages).unwrap_or_else(|e| panic!("{file}: {e}"));
             Module::check(&desc).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert_eq!(names.exports.len(), desc.exports.len());
             compile(&repo().join(file), &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e:#}"));

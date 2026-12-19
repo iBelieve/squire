@@ -28,10 +28,3 @@ world service {
   import squire:console/console@0.1.0;
   export todos;
 }
-
-/// A test client (`system/tests/todo-client.sq`): a console app, written
-/// in Squire too, that uses the list.
-world client {
-  include squire:console/app@0.1.0;
-  import todos;
-}

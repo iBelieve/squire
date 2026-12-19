@@ -46,8 +46,9 @@
 //! the WebAssembly text format, such as a hand-written test
 //! (`system/tests/gc.wat`), and goes in as binary WebAssembly, again
 //! packaging only. A `.sq` file is a Squire module, which goes in as a
-//! component of the WIT world it names (see `squire.rs`; `--squire` is the
-//! directory of WIT files the world is in), compiled to WebAssembly GC
+//! component of the WIT world it names, or of the app world its `use`
+//! lines make (see `squire.rs`; `--squire` is the directory of WIT files
+//! the world and interfaces are in), compiled to WebAssembly GC
 //! code; it must type-check. Other files go in as they are. It
 //! does nothing if `boot.img` was built from the same arguments (kept in
 //! `boot.img.inputs`) and is newer than all of the files and this tool.

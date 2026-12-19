@@ -1068,6 +1068,10 @@ fn a_file_that_names_a_world_is_not_a_program() {
         err.starts_with("this file is a component of the world squire:todo/service:"),
         "{err}"
     );
+    let err = super::module("use squire:todo/todos\n\nTodos.all()")
+        .err()
+        .unwrap();
+    assert!(err.starts_with("this file uses interfaces"), "{err}");
 }
 
 // Files of a world (`crate::module`): interpreted, by `Module` with the
@@ -1087,6 +1091,8 @@ enum Arg {
     F64(f64),
     Char(char),
     Str(&'static str),
+    /// A `list<string>`.
+    Strs(Vec<&'static str>),
     /// `option`: none or some.
     Opt(Option<Box<Arg>>),
     /// A WIT `enum`'s case.
@@ -1111,6 +1117,7 @@ impl Arg {
             Arg::F64(x) => Value::Float(*x),
             Arg::Char(c) => Value::Char(*c),
             Arg::Str(s) => Value::str(s),
+            Arg::Strs(xs) => Value::list(xs.iter().map(|s| Value::str(s)).collect()),
             Arg::Opt(None) => Value::Case("None".into(), None),
             Arg::Opt(Some(a)) => Value::Case("Some".into(), Some(Held::new(a.value(results)))),
             Arg::Enum(name) => Value::Case(crate::module::type_name(name).into(), None),
@@ -1134,6 +1141,7 @@ impl Arg {
             Arg::F64(x) => Val::Float64(*x),
             Arg::Char(c) => Val::Char(*c),
             Arg::Str(s) => Val::String(s.to_string()),
+            Arg::Strs(xs) => Val::List(xs.iter().map(|s| Val::String(s.to_string())).collect()),
             Arg::Opt(a) => Val::Option(a.as_ref().map(|a| Box::new(a.val(results)))),
             Arg::Enum(name) => Val::Enum(name.to_string()),
             Arg::Case(name, held) => {
@@ -1205,13 +1213,21 @@ fn world_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds")
 }
 
+/// The WIT the worlds' files use: the test worlds, and the console's,
+/// which a file with `use` lines builds on.
+fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
+    let console = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit/console.wit");
+    crate::wit::load_wits(&[&world_dir(), &console]).expect("the WIT")
+}
+
 /// Run a world's file in the interpreter, as a component would: what it
 /// prints, and "trap" where the component would trap.
 fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
     use crate::value::Value;
     use std::cell::RefCell;
     use std::rc::Rc;
-    let (_, _, desc, _) = crate::wit::world(source, &world_dir()).expect("the world");
+    let (resolve, packages) = world_wit();
+    let (_, _, desc, _) = crate::wit::world_in(source, resolve, &packages).expect("the world");
     let desc = Rc::new(desc);
     let console = crate::module::console(&desc);
     let lines = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -1293,21 +1309,25 @@ fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
 /// Run a world's file compiled, as a component in Wasmtime.
 fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
     use wasmtime::component::{Component, Linker as ComponentLinker, Val};
-    let wasm = crate::wit::component(source, &world_dir()).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let (resolve, packages) = world_wit();
+    let wasm =
+        crate::wit::component_in(source, resolve, &packages).unwrap_or_else(|e| panic!("it compiles: {e}"));
     let engine = engine();
     let component = Component::new(&engine, &wasm).expect("the component compiles");
     let mut linker = ComponentLinker::<Vec<String>>::new(&engine);
-    linker
-        .instance("test:abi/console@0.1.0")
-        .unwrap()
-        .func_new("print", |mut store, _, params, _| {
-            let Val::String(line) = &params[0] else {
-                panic!("a string")
-            };
-            store.data_mut().push(line.clone());
-            Ok(())
-        })
-        .unwrap();
+    for console in ["test:abi/console@0.1.0", "squire:console/console@0.1.0"] {
+        linker
+            .instance(console)
+            .unwrap()
+            .func_new("print", |mut store, _, params, _| {
+                let Val::String(line) = &params[0] else {
+                    panic!("a string")
+                };
+                store.data_mut().push(line.clone());
+                Ok(())
+            })
+            .unwrap();
+    }
     let mut host = linker.instance("test:abi/host@0.1.0").unwrap();
     for name in [
         "echo-all",
@@ -1353,18 +1373,21 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
     let mut store = wasmtime::Store::new(&engine, Vec::new());
     // With an async import, the store runs async, as the kernel's do.
     let instance = ready(linker.instantiate_async(&mut store, &component)).expect("it instantiates");
-    let (world, _) = crate::module::world_of(source).unwrap();
-    let api = match world {
-        "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
-        "test:abi/drops" => "test:abi/swapper@0.1.0",
-        "test:abi/tasks" => "test:abi/tasker@0.1.0",
-        other => panic!("no harness for {other}"),
+    // A file with `use` lines is an app: its `run` is the world's own.
+    let api = match crate::module::header(source).unwrap().0 {
+        crate::module::Header::World(world) => Some(match world.as_str() {
+            "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
+            "test:abi/drops" => "test:abi/swapper@0.1.0",
+            "test:abi/tasks" => "test:abi/tasker@0.1.0",
+            other => panic!("no harness for {other}"),
+        }),
+        _ => None,
     };
-    let api = instance.get_export_index(&mut store, None, api).expect("the api");
+    let api = api.map(|api| instance.get_export_index(&mut store, None, api).expect("the api"));
     let mut results: Vec<Val> = Vec::new();
     for (name, args) in steps {
         let index = instance
-            .get_export_index(&mut store, Some(&api), name)
+            .get_export_index(&mut store, api.as_ref(), name)
             .expect("an export");
         let func = instance.get_func(&mut store, index).expect("a function");
         let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
@@ -1474,6 +1497,107 @@ fn a_world_passes_every_wit_type_both_ways() {
     let printed = worlds_agree(&abi_source(), &steps);
     assert_eq!(printed[0], "started");
     assert!(printed.iter().all(|l| l != "trap"), "{printed:#?}");
+}
+
+/// A file with `use` lines is an app: its world is the console app's and
+/// the interfaces it names, and both engines run it alike.
+#[test]
+fn a_file_s_use_lines_make_its_world() {
+    use Arg::*;
+    let source = std::fs::read_to_string(world_dir().join("uses.sq")).unwrap();
+    let printed = worlds_agree(
+        &source,
+        &[
+            ("run", vec![Strs(vec!["uses", "ada", "grace"])]),
+            ("run", vec![Strs(vec!["uses"])]),
+        ],
+    );
+    assert_eq!(
+        printed,
+        [
+            "names: ada, grace",
+            "char: q",
+            "waited for 2",
+            "names: ",
+            "char: q",
+            "waited for 0"
+        ]
+    );
+    let (resolve, packages) = world_wit();
+    let (_, _, desc, names) = crate::wit::world_in(&source, resolve, &packages).unwrap();
+    assert_eq!(names.exports, ["run"]);
+    let imports: Vec<&str> = names.imports.iter().map(|(module, _)| module.as_str()).collect();
+    assert!(imports.contains(&"squire:console/console@0.1.0"), "{imports:?}");
+    assert!(imports.contains(&"test:abi/host@0.1.0"), "{imports:?}");
+    assert!(imports.contains(&"test:abi/waiter@0.1.0"), "{imports:?}");
+    assert!(
+        desc.imports
+            .iter()
+            .any(|f| f.interface.as_deref() == Some("Later"))
+    );
+}
+
+/// What a file's `use` lines can get wrong, each with a message that
+/// says what to do.
+#[test]
+fn use_lines_are_checked() {
+    let (resolve, packages) = world_wit();
+    let run = "fn run(args: List<Str>) -> Result<Nil, Str> {\n    Host.nothing()\n    Ok(nil)\n}\n";
+    let cases = [
+        (
+            "use test:abi/host\nuse test:abi/waiter\n",
+            "line 2: the file uses test:abi/waiter but never calls it",
+        ),
+        (
+            "use test:nope/host\n",
+            "line 1: there is no WIT package test:nope; test has test:abi",
+        ),
+        (
+            "use test:abi/hostess\n",
+            "line 1: test:abi@0.1.0 has no interface hostess; it has",
+        ),
+        (
+            "use test:abi/host@0.2\n",
+            "line 1: no version of WIT package test:abi fits @0.2",
+        ),
+        (
+            "use test:abi/host\nuse test:abi/host\n",
+            "line 2: test:abi/host is used on line 1 already",
+        ),
+        (
+            "use test:abi/waiter\nfn f() -> U32 { await Waiter.wait(u32(1)) }\n",
+            "line 4: Host is an interface the file does not use: add `use test:abi/host` at the top of the file",
+        ),
+        (
+            "use test:abi/host as host\n",
+            "cannot name the interface: it is a type, so Capitalized",
+        ),
+        ("use test:abi/Host\n", "`Host` is not an interface's name"),
+        (
+            "world test:abi/tester\nuse test:abi/host\n",
+            "a file names a world or uses interfaces, not both",
+        ),
+        (
+            "use test:abi/host\nfn x() -> Int { 1 }\nuse test:abi/waiter\n",
+            "a use line goes at the top of a file",
+        ),
+        ("", "this file is a program"),
+    ];
+    for (head, want) in cases {
+        let source = format!("{head}{run}");
+        let err = crate::wit::world_in(&source, resolve.clone(), &packages)
+            .and_then(|(_, _, desc, _)| crate::module::Module::check(&desc).map(|_| ()))
+            .err()
+            .unwrap_or_else(|| panic!("{head:?} is refused"));
+        assert!(err.contains(want), "{head:?}: {err}");
+    }
+    // Several interfaces of a package on one line, with a version.
+    let source = format!(
+        "use test:abi/{{host, waiter}}@0.1.0\n{}",
+        run.replace("Host.nothing()", "Host.nothing()\n    await Waiter.wait(u32(1))")
+    );
+    let (_, _, desc, _) = crate::wit::world_in(&source, resolve.clone(), &packages).unwrap();
+    crate::module::Module::check(&desc).unwrap();
 }
 
 #[test]

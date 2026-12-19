@@ -17,6 +17,24 @@
 //! }
 //! ```
 //!
+//! A file that is an app needs no world of its own: its `use` lines name
+//! the interfaces it imports, and the build makes its world, the
+//! console app's (`squire:console/app`: `run`, `console`) plus those
+//! ([`Header`], `crate::wit::world_in`). Those lines are all it can
+//! reach: a `use` line it never calls is an error, and so is a call of
+//! an interface it does not use.
+//!
+//! ```text
+//! use squire:todo/todos
+//!
+//! fn run(args: List<Str>) -> Result<Nil, Str> {
+//!     for text in args.slice(1, args.len()) {
+//!         Todos.add(text)?
+//!     }
+//!     Ok(nil)
+//! }
+//! ```
+//!
 //! The host tool (`squire-mkimage`) turns the WIT world into a
 //! [`Descriptor`] (the world's types and functions in Squire's terms,
 //! `crate::wit`) and checks the file against it, so a file that does not
@@ -84,7 +102,7 @@ pub struct Func {
 /// Squire's words, which a WIT name cannot become.
 const KEYWORDS: &[&str] = &[
     "let", "var", "fn", "record", "enum", "match", "if", "else", "while", "for", "in", "return", "break",
-    "continue", "true", "false", "nil", "self",
+    "continue", "true", "false", "nil", "self", "use",
 ];
 
 /// A WIT name (`wall-clock`) as a Squire value or function name
@@ -113,32 +131,200 @@ pub fn type_name(wit: &str) -> String {
         .collect()
 }
 
-/// The world a Squire file names on its first line (`world
-/// squire:todo/service`), and the file with that line blanked, so that
-/// line numbers stay the same. Comments and blank lines may come first.
-pub fn world_of(source: &str) -> Result<(&str, String), String> {
-    let mut offset = 0;
-    for line in source.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            offset += line.len();
-            continue;
+/// What a Squire file's first lines say it is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Header {
+    /// No `world` or `use` lines: a program, its top-level code being
+    /// what it runs (`crate::compile::module`).
+    Program,
+    /// `world squire:todo/service`: a component of that WIT world.
+    World(String),
+    /// `use squire:todo/todos` lines: an app (the `squire:console/app`
+    /// world) that also imports each interface they name. Only those
+    /// interfaces: a file cannot reach a service it does not `use`.
+    Uses(Vec<Use>),
+}
+
+/// One `use` line: `use squire:todo/todos`, `use squire:todo/todos@0.1`,
+/// `use squire:todo/todos as Tasks`, `use squire:clock/{timer, wall-clock}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Use {
+    /// The package's namespace and name (`squire:todo`).
+    pub package: String,
+    /// The version it asks for, if any: a version (`0.1.0`) or the start
+    /// of one (`0.1`).
+    pub version: Option<String>,
+    /// Each interface's WIT name, and the type name it goes by if not
+    /// its own (`as Tasks`).
+    pub interfaces: Vec<(String, Option<String>)>,
+    /// Its line, from 1.
+    pub line: usize,
+}
+
+impl Use {
+    /// The interface `name` as the line wrote it, for messages:
+    /// `squire:todo/todos`.
+    pub fn path(&self, name: &str) -> String {
+        format!("{}/{name}", self.package)
+    }
+}
+
+/// Whether `s` is a WIT name: lowercase words joined by `-`.
+fn wit_word(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('-').all(|w| {
+            w.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+}
+
+/// One `use` line's text after `use `.
+fn parse_use(text: &str, line: usize) -> Result<Use, String> {
+    let bad = |why: &str| {
+        Err(format!(
+            "syntax error: line {line}: {why}: a use line names a WIT interface, like `use squire:todo/todos`, `use squire:todo/todos@0.1`, `use squire:todo/todos as Tasks` or `use squire:clock/{{timer, wall-clock}}`"
+        ))
+    };
+    let text = text.trim();
+    let Some((package, rest)) = text.split_once('/') else {
+        return bad("no interface after the package");
+    };
+    let package = package.trim();
+    match package.split_once(':') {
+        Some((ns, name)) if wit_word(ns) && wit_word(name) => {}
+        _ => return bad(&format!("`{package}` is not a package name")),
+    }
+    // The interfaces, then a version and an alias, in that order.
+    let (names, rest) = match rest.strip_prefix('{') {
+        Some(list) => {
+            let Some((names, rest)) = list.split_once('}') else {
+                return bad("no } after the interfaces");
+            };
+            let names: Vec<&str> = names.split(',').map(str::trim).collect();
+            (names, rest)
         }
-        let Some(world) = trimmed
+        None => {
+            let end = rest.find(['@', ' ']).unwrap_or(rest.len());
+            (vec![&rest[..end]], &rest[end..])
+        }
+    };
+    let mut rest = rest.trim_start();
+    let mut version = None;
+    if let Some(v) = rest.strip_prefix('@') {
+        let end = v.find(' ').unwrap_or(v.len());
+        let ver = &v[..end];
+        if ver.is_empty()
+            || !ver
+                .split('.')
+                .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            || ver.split('.').count() > 3
+        {
+            return bad(&format!("`{ver}` is not a version"));
+        }
+        version = Some(ver.to_string());
+        rest = v[end..].trim_start();
+    }
+    let mut alias = None;
+    if let Some(a) = rest.strip_prefix("as ") {
+        let a = a.trim();
+        if !a.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            || !a.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return bad(&format!(
+                "`{a}` cannot name the interface: it is a type, so Capitalized"
+            ));
+        }
+        if names.len() != 1 {
+            return bad("`as` names one interface, not a list");
+        }
+        alias = Some(a.to_string());
+        rest = "";
+    }
+    if !rest.is_empty() {
+        return bad(&format!("`{rest}` is not part of it"));
+    }
+    let mut interfaces = Vec::new();
+    for name in names {
+        if !wit_word(name) {
+            return bad(&format!("`{name}` is not an interface's name"));
+        }
+        interfaces.push((name.to_string(), alias.clone()));
+    }
+    Ok(Use {
+        package: package.to_string(),
+        version,
+        interfaces,
+        line,
+    })
+}
+
+/// What a Squire file's first lines say it is ([`Header`]), and the file
+/// with those lines blanked, so that line numbers stay the same. Comments
+/// and blank lines may come before and between them.
+pub fn header(source: &str) -> Result<(Header, String), String> {
+    let mut out = String::with_capacity(source.len());
+    let mut header = Header::Program;
+    let mut rest_at = source.len();
+    let mut offset = 0;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        let trimmed = line.trim();
+        let blank = |out: &mut String| out.push_str(&line[line.trim_end_matches('\n').len()..]);
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            out.push_str(line);
+        } else if let Some(world) = trimmed
             .strip_prefix("world ")
             .map(str::trim)
             .filter(|w| w.contains(':'))
-        else {
+        {
+            match header {
+                Header::Program => header = Header::World(world.to_string()),
+                Header::World(_) => {
+                    return Err(format!(
+                        "syntax error: line {}: a file names one world",
+                        index + 1
+                    ));
+                }
+                Header::Uses(_) => {
+                    return Err(format!(
+                        "syntax error: line {}: a file names a world or uses interfaces, not both: the world says what it imports",
+                        index + 1
+                    ));
+                }
+            }
+            blank(&mut out);
+        } else if let Some(text) = trimmed.strip_prefix("use ") {
+            let one = parse_use(text, index + 1)?;
+            match &mut header {
+                Header::Program => header = Header::Uses(vec![one]),
+                Header::Uses(uses) => uses.push(one),
+                Header::World(_) => {
+                    return Err(format!(
+                        "syntax error: line {}: a file names a world or uses interfaces, not both: the world says what it imports",
+                        index + 1
+                    ));
+                }
+            }
+            blank(&mut out);
+        } else {
+            rest_at = offset;
             break;
-        };
-        let rest = format!(
-            "{}{}",
-            &source[..offset],
-            &source[offset + line.trim_end_matches('\n').len()..]
-        );
-        return Ok((world, rest));
+        }
+        offset += line.len();
     }
-    Err("a Squire module starts with the world it implements, like `world squire:todo/service`".into())
+    out.push_str(&source[rest_at.min(source.len())..]);
+    Ok((header, out))
+}
+
+/// The world a Squire file names on its first line (`world
+/// squire:todo/service`), and the file with that line blanked, so that
+/// line numbers stay the same. Comments and blank lines may come first.
+pub fn world_of(source: &str) -> Result<(String, String), String> {
+    match header(source)? {
+        (Header::World(world), rest) => Ok((world, rest)),
+        _ => Err(
+            "a Squire module starts with the world it implements, like `world squire:todo/service`".into(),
+        ),
+    }
 }
 
 impl Descriptor {
@@ -297,7 +483,10 @@ pub struct Checked {
 /// Parse and check `desc`'s file with `checker`, and check that it
 /// defines every export with the type the world gives it.
 pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, String> {
-    let (_, source) = world_of(&desc.source)?;
+    let (head, source) = header(&desc.source)?;
+    if head == Header::Program {
+        return Err("a Squire module starts with the world it implements, like `world squire:todo/service`, or with use lines naming the interfaces it uses, like `use squire:todo/todos`".into());
+    }
     let preamble = desc.preamble()?;
     let mut blocks = Vec::new();
     let parts = [
@@ -576,6 +765,50 @@ fn all() -> List<Item> { swap(); items }",
         let source = TODO.replace("    items.push(item)", "    items.push(1)");
         let err = Module::check(&todo_world(&source)).err().unwrap();
         assert!(err.starts_with("type error: line 9:"), "{err}");
+    }
+
+    #[test]
+    fn use_lines_are_a_file_s_header() {
+        let (head, rest) = header(
+            "// An app.\nuse squire:todo/todos\n\nuse squire:clock/{timer, wall-clock}@0.1\nuse a:b/c@1.2.3 as Thing\nfn run() {}\n",
+        )
+        .unwrap();
+        assert_eq!(rest, "// An app.\n\n\n\n\nfn run() {}\n");
+        let Header::Uses(uses) = head else {
+            panic!("{head:?}")
+        };
+        // Each interface: its package, version, name, alias and line.
+        type Flat = (String, Option<String>, String, Option<String>, usize);
+        let flat: Vec<Flat> = uses
+            .iter()
+            .flat_map(|u| {
+                u.interfaces
+                    .iter()
+                    .map(|(i, a)| (u.package.clone(), u.version.clone(), i.clone(), a.clone(), u.line))
+            })
+            .collect();
+        let s = |x: &str| x.to_string();
+        assert_eq!(
+            flat,
+            [
+                (s("squire:todo"), None, s("todos"), None, 2),
+                (s("squire:clock"), Some(s("0.1")), s("timer"), None, 4),
+                (s("squire:clock"), Some(s("0.1")), s("wall-clock"), None, 4),
+                (s("a:b"), Some(s("1.2.3")), s("c"), Some(s("Thing")), 5),
+            ]
+        );
+        assert_eq!(header("let x = 1\n").unwrap().0, Header::Program);
+        for bad in [
+            "use squire:todo\n",
+            "use squire:todo/todos@x\n",
+            "use squire:todo/todos as\n",
+            "use squire:todo/{a, b} as B\n",
+            "use squire:todo/todos extra\n",
+            "use Squire:todo/todos\n",
+        ] {
+            let err = header(bad).unwrap_err();
+            assert!(err.starts_with("syntax error: line 1:"), "{bad:?}: {err}");
+        }
     }
 
     #[test]

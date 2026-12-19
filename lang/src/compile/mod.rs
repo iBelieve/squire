@@ -89,10 +89,19 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
     // A file that names a world is a component of that world, with
     // exports and imports (`crate::module`): squire-mkimage runs those with
     // the interpreter for now. Compiled, a program is its top-level code.
-    if let Ok((world, _)) = crate::module::world_of(source) {
-        return Err(format!(
-            "this file is a component of the world {world}: squire build compiles programs (top-level code, no world line) for now, and squire-mkimage compiles a world's file with the world"
-        ));
+    match crate::module::header(source)?.0 {
+        crate::module::Header::Program => {}
+        crate::module::Header::World(world) => {
+            return Err(format!(
+                "this file is a component of the world {world}: squire build compiles programs (top-level code, no world line) for now, and squire-mkimage compiles a world's file with the world"
+            ));
+        }
+        crate::module::Header::Uses(_) => {
+            return Err(
+                "this file uses interfaces, so it is an app with imports: squire build compiles programs (no use lines) for now, and squire-mkimage compiles a file with use lines"
+                    .into(),
+            );
+        }
     }
     let prelude = parse(PRELUDE).map_err(|e| format!("the prelude: {}", e.message))?;
     let program = parse(source).map_err(|e| format!("syntax error: {e}"))?;
