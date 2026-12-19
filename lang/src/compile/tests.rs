@@ -480,9 +480,15 @@ fn bit_operators_on_int() {
 }
 
 #[test]
-fn loops_walk_a_copy() {
-    agree("let xs = [1, 2, 3]\nfor x in xs { xs[2] = 99\nprint(x) }\nprint(xs)");
-    agree("let xs = [1, 2, 3]\nfor x in xs { if x == 1 { xs.pop()\nxs.push(7) }\nprint(x) }\nprint(xs)");
+fn loops_walk_lists_in_place() {
+    // Changing the list through another name fails as it runs.
+    let (lines, error) = agree("var xs = [1, 2, 3]\nvar ys = xs\nfor x in xs { print(x)\nys[2] = 99 }");
+    assert_eq!(lines, ["1"]);
+    assert!(error.is_some());
+    let (_, error) = agree("var xs = [1, 2, 3]\nvar ys = xs\nfor x in xs { if x == 2 { ys.pop() } }");
+    assert!(error.is_some());
+    // Once the loop ends, it can change again.
+    agree("var xs = [1, 2, 3]\nvar ys = xs\nfor x in xs { if x == 2 { break } }\nys.push(4)\nprint(xs)");
 }
 
 #[test]
@@ -1582,6 +1588,34 @@ fn an_async_export_runs_its_tasks_to_the_end() {
             "trap",
         ]
     );
+}
+
+#[test]
+fn many_sums_share_their_locals() {
+    // Each `+`, `-` and `xs[i]` needs locals: shared, they add a few to
+    // the one each assignment keeps (a function that can suspend saves
+    // them all at each pause).
+    let adds: String = (0..200).map(|_| "    a = a + xs[1] - 1\n").collect();
+    let source = format!(
+        "fn big(xs: List<Int>) -> Int {{\n    var a = 0\n    await yield_now()\n{adds}    a\n}}\nprint(await big([0, 2]))\n"
+    );
+    let wasm = super::module(&source).expect("it compiles");
+    let most = wasmparser::Parser::new(0)
+        .parse_all(&wasm)
+        .filter_map(|payload| match payload.unwrap() {
+            wasmparser::Payload::CodeSectionEntry(body) => Some(
+                body.get_locals_reader()
+                    .unwrap()
+                    .into_iter()
+                    .map(|l| l.unwrap().0)
+                    .sum::<u32>(),
+            ),
+            _ => None,
+        })
+        .max()
+        .unwrap();
+    assert!(most < 300, "a function keeps {most} locals");
+    assert_eq!(compiled(&source), interpret(&source));
 }
 
 #[test]

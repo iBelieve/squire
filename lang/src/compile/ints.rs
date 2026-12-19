@@ -93,6 +93,79 @@ pub fn binary(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width, by: Widt
     Ok(())
 }
 
+/// Emit checked `a op b` on two Ints right here, rather than as a call,
+/// where that is short: `+` and `-` always, and `*`, `/` and `%` when
+/// the right operand is `known`. Returns whether it did; if not, nothing
+/// was emitted. It fails just as the runtime's functions do.
+pub fn inline_int(f: &mut FnGen, op: BinOp, known: Option<i64>) -> bool {
+    let fail = |f: &mut FnGen, which: i32| {
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::I32Const(which));
+        f.emit(I::Call(rt::func::fail_overflow));
+        f.close();
+    };
+    match (op, known) {
+        (BinOp::Add | BinOp::Sub, _) => {
+            // Both operands are on the stack already.
+            let (a, b, out) = (
+                f.scratch(ValType::I64, 0),
+                f.scratch(ValType::I64, 1),
+                f.scratch(ValType::I64, 2),
+            );
+            f.emit(I::LocalSet(b));
+            f.emit(I::LocalTee(a));
+            f.emit(I::LocalGet(b));
+            f.emit(if op == BinOp::Add { I::I64Add } else { I::I64Sub });
+            f.emit(I::LocalSet(out));
+            // Overflow: for a + b, both operands' signs differ from the
+            // sum's; for a - b, the operands' signs differ and the
+            // result's is b's.
+            f.emit(I::LocalGet(a));
+            f.emit(I::LocalGet(out));
+            f.emit(I::I64Xor);
+            f.emit(I::LocalGet(if op == BinOp::Add { b } else { a }));
+            f.emit(I::LocalGet(if op == BinOp::Add { out } else { b }));
+            f.emit(I::I64Xor);
+            f.emit(I::I64And);
+            f.emit(I::I64Const(0));
+            f.emit(I::I64LtS);
+            fail(f, if op == BinOp::Add { 0 } else { 1 });
+            f.emit(I::LocalGet(out));
+            true
+        }
+        // a * k fits exactly when a is within lo..=hi.
+        (BinOp::Mul, Some(k)) if !matches!(k, -1..=1) => {
+            let (lo, hi) = if k > 0 {
+                (i64::MIN / k, i64::MAX / k)
+            } else {
+                (i64::MAX / k, i64::MIN / k)
+            };
+            let a = f.scratch(ValType::I64, 0);
+            f.emit(I::Drop);
+            f.emit(I::LocalTee(a));
+            f.emit(I::I64Const(lo));
+            f.emit(I::I64Sub);
+            f.emit(I::I64Const(hi.wrapping_sub(lo)));
+            f.emit(I::I64GtU);
+            fail(f, 2);
+            f.emit(I::LocalGet(a));
+            f.emit(I::I64Const(k));
+            f.emit(I::I64Mul);
+            true
+        }
+        // Not by zero, and (for /) not MIN / -1: no check left.
+        (BinOp::Rem, Some(k)) if k != 0 => {
+            f.emit(I::I64RemS);
+            true
+        }
+        (BinOp::Div, Some(k)) if k != 0 && k != -1 => {
+            f.emit(I::I64DivS);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The function doing checked `a op b` (`+ - * / %`) on `width`.
 fn arithmetic(c: &mut Compiler, op: BinOp, width: Width) -> Result<u32, String> {
     if width == Width::S64 {

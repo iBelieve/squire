@@ -408,6 +408,11 @@ pub struct Checker {
     /// The places lent to the match arms being checked, as a variable and
     /// its fields: `self.file`.
     lent_places: Vec<(Path, &'static str)>,
+    /// The lists the loops being checked walk (a variable, or a field in
+    /// one), with the depth of the variable's scope (`None`: a global).
+    /// The list cannot change while a loop walks it; the run time checks
+    /// what this cannot see, like a closure the loop calls.
+    walked: Vec<(Path, Option<usize>)>,
     /// The traits each of them must have.
     bounds: Bounds,
     /// What `Self` is, in an impl.
@@ -611,6 +616,7 @@ impl Checker {
         self.instances.clear();
         self.lent_moves.clear();
         self.lent_places.clear();
+        self.walked.clear();
         self.user = User::Now;
         self.line = program.stmts.first().map_or(1, |s| s.line);
         let result = match self.top(program) {
@@ -2252,6 +2258,32 @@ impl Checker {
         }
     }
 
+    /// The list a loop walks, `expr`, as a place the checker can follow (a
+    /// variable or a field in one), and the depth of the variable's scope.
+    fn walked_place(&self, expr: &Expr) -> Option<(Path, Option<usize>)> {
+        let path = place_path(expr)?;
+        if path.1.iter().any(|field| &**field == "[]") {
+            return None;
+        }
+        let depth = self.local_at(&path.0).map(|(depth, _)| depth);
+        Some((path, depth))
+    }
+
+    /// Fail if the list `list` that code changes in place (a push, a pop,
+    /// or an item assigned) is one a loop around it walks.
+    fn not_walked(&self, list: &Expr) -> Checked<()> {
+        let Some(place) = self.walked_place(list) else {
+            return Ok(());
+        };
+        match self.walked.contains(&place) {
+            true => Err(format!(
+                "{} cannot change inside a loop that walks it",
+                show_path(&place.0)
+            )),
+            false => Ok(()),
+        }
+    }
+
     /// A resource's drop method runs by itself as its owner finishes, so
     /// it takes self alone, lent, and gives back nothing.
     fn drop_method(&mut self, name: &str, def: &FnDef) -> Checked<()> {
@@ -3382,6 +3414,7 @@ impl Checker {
                             ty => return Err(format!("cannot assign into a {}", self.display(&ty))),
                         };
                         self.expect(index, &Ty::Int, "the index")?;
+                        self.not_walked(list)?;
                         if self.affine(&item) {
                             if !is_place(list) {
                                 return Err(
@@ -3504,7 +3537,11 @@ impl Checker {
         }
         self.scopes.push(scope);
         let diverges = std::mem::take(&mut self.diverges);
+        // Its body may run after the loops around it end (the run time
+        // checks a call while they walk).
+        let walked = std::mem::take(&mut self.walked);
         let body = self.block_in_scope(&def.body);
+        self.walked = walked;
         self.diverges = diverges;
         self.pop_scope();
         self.fns.pop();
@@ -3782,6 +3819,12 @@ impl Checker {
                     }),
                     false => None,
                 };
+                // Any other list is walked where it is: the body cannot
+                // change it (a list of resources cannot change while lent).
+                let walked = match self.resolve(&iter_ty) {
+                    Ty::List(_) if !owns => self.walked_place(iter),
+                    _ => None,
+                };
                 let mut scope = HashMap::new();
                 scope.insert(
                     name.clone(),
@@ -3796,9 +3839,14 @@ impl Checker {
                     if let Some(path) = lent_place {
                         c.lent_places.push((path, "this loop"));
                     }
+                    let walking = walked.is_some();
+                    c.walked.extend(walked);
                     c.scopes.push(scope);
                     let body = c.in_loop(|c| c.block(body));
                     c.pop_scope();
+                    if walking {
+                        c.walked.pop();
+                    }
                     if pushed {
                         c.lent_places.pop();
                     }
@@ -4616,6 +4664,7 @@ impl Checker {
             self.not_global_list(list)?;
         }
         self.not_lent_place(place_path(list), "changed")?;
+        self.not_walked(list)?;
         if name == "push"
             && let (Some(item), Some(ty)) = (item, item_ty)
         {
