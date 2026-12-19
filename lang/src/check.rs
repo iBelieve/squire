@@ -2637,6 +2637,12 @@ impl Checker {
                         };
                         self.expect(index, &Ty::Int, "the index")?;
                         if self.affine(&item) {
+                            if !is_place(list) {
+                                return Err(
+                                    "the resources in this list would end with it: put the list in a variable first".into(),
+                                );
+                            }
+                            self.not_global_list(list)?;
                             let path = place_path(list).map(|(root, mut fields)| {
                                 fields.push("[]".into());
                                 (root, fields)
@@ -2645,6 +2651,7 @@ impl Checker {
                         }
                         self.assign(&item, *op, value, "the element")?;
                         self.consume(value, &item)?;
+                        self.not_into_itself(list)?;
                     }
                     Target::Field(base, field) => {
                         let field_ty = self.changeable_field(base, field)?;
@@ -2665,6 +2672,7 @@ impl Checker {
                         self.not_lent_place(path, "changed")?;
                         self.assign(&field_ty, *op, value, &format!("the field {field}"))?;
                         self.consume(value, &field_ty)?;
+                        self.not_into_itself(base)?;
                     }
                 }
                 Ok(Ty::Nil)
@@ -2814,10 +2822,9 @@ impl Checker {
             Expr::Str(_) => Ty::Str,
             Expr::List(items, owns) => {
                 let item = self.fresh();
+                // Each moved in as it comes, so a later item cannot use it.
                 for (i, expr) in items.iter().enumerate() {
                     self.expect(expr, &item, &format!("item {i} of the list"))?;
-                }
-                for expr in items {
                     self.consume(expr, &item)?;
                 }
                 let ty = Ty::list(item);
@@ -3500,7 +3507,7 @@ impl Checker {
             }
             self.builtin_takes(name, &tys)?;
             let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
-            self.list_changes(name, place_path(receiver), args.first(), tys.get(1))?;
+            self.list_changes(name, receiver, &tys[0], args.first(), tys.get(1))?;
             return Ok(ty);
         }
         if let Ty::Var(_) = resolved {
@@ -3674,7 +3681,7 @@ impl Checker {
                 self.consume(args[0], &tys[0])?;
             }
             if let Some(list) = args.first() {
-                self.list_changes(name, place_path(list), args.get(1).copied(), tys.get(1))?;
+                self.list_changes(name, list, &tys[0], args.get(1).copied(), tys.get(1))?;
             }
             return Ok(ty);
         }
@@ -3715,20 +3722,50 @@ impl Checker {
     fn list_changes(
         &mut self,
         name: &str,
-        list: Option<Path>,
+        list: &Expr,
+        list_ty: &Ty,
         item: Option<&Expr>,
         item_ty: Option<&Ty>,
     ) -> Checked<()> {
         if !matches!(name, "push" | "pop") {
             return Ok(());
         }
-        self.not_lent_place(list, "changed")?;
+        if self.affine(list_ty) {
+            self.not_global_list(list)?;
+        }
+        self.not_lent_place(place_path(list), "changed")?;
         if name == "push"
             && let (Some(item), Some(ty)) = (item, item_ty)
         {
             self.consume(item, ty)?;
+            self.not_into_itself(list)?;
         }
         Ok(())
+    }
+
+    /// A function cannot change a global list of resources: code that
+    /// called it may be lent one of its items.
+    fn not_global_list(&self, list: &Expr) -> Checked<()> {
+        match self.global_resource(list) {
+            Some(root) if !self.fns.is_empty() => Err(format!(
+                "{root} is a global, which the session keeps: a function cannot change the resources in it"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fail if what was just moved into `place` was what holds it: a
+    /// resource would hold itself, and never be dropped.
+    fn not_into_itself(&self, place: &Expr) -> Checked<()> {
+        let Some((root, _)) = place_path(place) else {
+            return Ok(());
+        };
+        match self.local_at(&root) {
+            Some((depth, _)) if self.moved.contains_key(&(depth, root.clone())) => Err(format!(
+                "{root} is moved into a place inside itself: a resource cannot hold itself"
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn call(&mut self, name: Option<&str>, ty: &Ty, args: &[&Expr], owns: &[bool]) -> Checked<Ty> {

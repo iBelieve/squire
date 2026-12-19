@@ -2574,6 +2574,44 @@ fn lists_and_records_hold_resources() {
         check("{ var xs = files(); let f = File { name: \"f\" }; xs.push(f); f.name }"),
         ["type error: f was moved on line 1, so it cannot be used after that"]
     );
+    // A list literal moves each item as it comes.
+    assert_eq!(
+        check("{ let f = File { name: \"f\" }; let xs = [f, f] }"),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
+    // A list made just for it would drop with what was put in it.
+    assert_eq!(
+        check("files()[0] = File { name: \"q\" }"),
+        ["type error: the resources in this list would end with it: put the list in a variable first"]
+    );
+    // A function cannot change a global list of resources: its caller
+    // may be lent an item.
+    let global =
+        "type error: g is a global, which the session keeps: a function cannot change the resources in it";
+    for f in [
+        "fn h() { let x = g.pop() }",
+        "fn h() { g.push(File { name: \"n\" }) }",
+        "fn h() { g[0] = File { name: \"n\" } }",
+    ] {
+        assert_eq!(with_file(&[FILES, "let g = files()", f]), [global], "{f}");
+    }
+    // Nothing holds itself.
+    let itself = "type error: n is moved into a place inside itself: a resource cannot hold itself";
+    for input in [
+        "{ let n = Node { name: \"a\", kids: [], next: None }; n.kids.push(n) }",
+        "{ let n = Node { name: \"a\", kids: [], next: None }; push(n.kids, n) }",
+        "{ let n = Node { name: \"a\", kids: [Node { name: \"b\", kids: [], next: None }], next: None }; n.kids[0] = n }",
+        "{ let n = Node { name: \"a\", kids: [], next: None }; n.next = Some(n) }",
+    ] {
+        assert_eq!(
+            with_file(&[
+                "resource Node { name: Str, kids: List<Node>, var next: Option<Node> }",
+                input
+            ]),
+            [itself],
+            "{input}"
+        );
+    }
     // A record holding one is moved too, and cannot be copied with ..base.
     assert_eq!(
         with_file(&[
