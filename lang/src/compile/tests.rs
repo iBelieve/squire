@@ -938,6 +938,7 @@ fn programs_cover_the_language() {
     samples.push(Ty::option(Ty::Int));
     samples.push(Ty::result(Ty::Int, Ty::Str));
     samples.push(Ty::func(vec![Ty::Int], Ty::Int));
+    samples.push(Ty::tuple(vec![Ty::Int, Ty::Str]));
     let kind = |c: &Checker, ty: &Ty| coverage::kind(c, ty);
     let probe = |checker: &mut Checker, source: String| match parse(&source) {
         Ok(program) => checker.check_program(&program).is_ok(),
