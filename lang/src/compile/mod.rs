@@ -104,7 +104,7 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
     let rec = checker.recorded().expect("recording");
     let mut c = Compiler::new(&checker, rec, &[&prelude, &program]);
     c.program(&program)?;
-    c.m.finish()
+    link::prune(&c.m.finish()?)
 }
 
 /// Compile the file of a world (see [`crate::module`]) to a core module:
@@ -155,14 +155,15 @@ pub fn world_module(
     }
     let module = c.m.finish()?;
     let console = crate::module::console(desc);
-    link::link(
+    let linked = link::link(
         &module,
         &link::Imports {
             names: &names.imports,
             stubs: &stubs,
             console,
         },
-    )
+    )?;
+    link::prune(&linked)
 }
 
 /// Wrap a compiled core module in a component (see [`component`]). The

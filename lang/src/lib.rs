@@ -32,6 +32,9 @@ pub mod lexer;
 pub mod module;
 pub mod parser;
 pub mod session;
+/// Numbers and strings as text, shared with compiled programs' runtime.
+#[path = "../rt/text.rs"]
+pub mod text;
 pub mod types;
 pub mod value;
 #[cfg(any(test, feature = "wit"))]
@@ -93,3 +96,5 @@ export!(Lang);
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod text_tests;
