@@ -736,11 +736,12 @@ for name in $precompiled_names; do
     ! grep -qE "^wasm: compiled $name \(" <<<"$serial" || fail "$name was compiled on the device"
 done
 # Everything else was compiled with Winch first but the GC components,
-# which Winch cannot compile (gc and the compiled fib.sq), and the spinner
+# which Winch cannot compile (gc, the compiled fib.sq and the Squire test
+# client, todo-client), and the spinner
 # again with Cranelift in the background.
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 12 && baseline == 10)) || fail "expected 10 of 12 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 12 && baseline == 9)) || fail "expected 9 of 12 components compiled to baseline code, got $baseline of $compiled"
 grep -qE "^wasm: compiled crash \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" ||
     fail "expected the crash test component compiled with Winch"
 grep -qE "^wasm: compiled gc \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
