@@ -15,3 +15,22 @@ fn local() -> Int {
     match (got) { Some(v) => v + match x { Some(_) => 100, None => 0 }, None => -1 }
 }
 print(local())
+---
+// A resource gives up what it holds: take and replace move resources out
+// of its fields, to a new owner.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Holder { var file: Option<File>, var main: File }
+fn Holder.drop(self) { print("holder done") }
+fn Holder.close(self) { match take(self.file) { Some(f) => drop(f), None => {} } }
+{
+    let h = Holder { file: Some(File { name: "a" }), main: File { name: "m" } }
+    let old = replace(h.main, File { name: "n" })
+    print("replaced {old.name}")
+    h.close()
+    print("closed")
+    var spare = File { name: "s" }
+    let was = replace(spare, File { name: "t" })
+    print("spare was {was.name}")
+}
+print("after")
