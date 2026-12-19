@@ -43,6 +43,11 @@ components=(
     pl011=drivers/pl011.wasm
     virtio-rng=drivers/virtio-rng.wasm
     virtio-net=drivers/virtio-net.wasm
+    virtio-gpu=drivers/virtio-gpu.wasm
+    virtio-input=drivers/virtio-input.wasm
+    compositor=system/compositor.wasm
+    sketch=apps/sketch.wasm
+    counter=apps/counter.wasm
     netstack=services/netstack.wasm
     egress=services/egress.wasm
     fetch=apps/fetch.wasm
@@ -54,11 +59,12 @@ components=(
 )
 
 # The components precompiled on the host, by their path in the image:
-# init and the services system/boot.graph starts, so that booting compiles
-# nothing on the device. Apps and everything else the device compiles, and
-# keeps on disk for the next boot. Native code takes room: these come to
-# about 22 MiB of the image (each Squire service brings an interpreter, about
-# 5.5 MiB of native code).
+# init and everything system/boot.graph starts (its apps too), so that
+# booting compiles nothing on the device. Other apps and everything else
+# the device compiles, and keeps on disk for the next boot. Native code
+# takes room: these come to about 35 MiB of the image (each Squire
+# service brings an interpreter, about 5.5 MiB of native code, and the
+# compositor its renderer and text layout, about 12 MiB).
 precompiled=(
     system/init.wasm
     drivers/virtio-blk.wasm
@@ -71,6 +77,11 @@ precompiled=(
     services/netstack.wasm
     services/egress.wasm
     system/shell.wasm
+    drivers/virtio-gpu.wasm
+    drivers/virtio-input.wasm
+    system/compositor.wasm
+    apps/sketch.wasm
+    apps/counter.wasm
 )
 
 # What a fresh disk holds: crate (or file in the repository) and place.

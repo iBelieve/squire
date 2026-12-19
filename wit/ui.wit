@@ -1,0 +1,123 @@
+package squire:ui@0.1.0;
+
+/// Windows on the screen, which the compositor draws from trees of nodes
+/// the app describes (the graphics milestone).
+///
+/// An app never sees the screen or another app's pixels. It says what a
+/// window holds: columns and rows of text, buttons, text fields, and
+/// canvases it paints itself. The compositor lays the tree out, draws it,
+/// edits text fields itself, and sends back what the person did.
+///
+/// The compositor serves every app, one call at a time, so no call holds
+/// it for long: `next-events` waits a slice of time (50 ms) at most and
+/// returns what came in it, which may be nothing. The compositor reads
+/// the keyboard and the pointer while an app waits, for every window.
+interface windows {
+  /// A size, in pixels.
+  record dimensions {
+    width: u32,
+    height: u32,
+  }
+
+  /// What a node is.
+  variant kind {
+    /// Its children, top to bottom.
+    column,
+    /// Its children, left to right.
+    row,
+    /// A line of text.
+    text(string),
+    /// A button with this label. Clicking it sends `clicked`.
+    button(string),
+    /// A one-line field the person types in, holding this text. The
+    /// compositor edits it as they type and sends `changed`. Showing the
+    /// tree again with the field's text as the app last showed it, or as
+    /// a `changed` event had it, keeps what they typed since (an app that
+    /// echoes what it was told loses no keys typed meanwhile); other text
+    /// replaces it. Tab moves to the window's next field.
+    text-field(string),
+    /// A rectangle of pixels the app paints with `paint`. It is white
+    /// until then. The pointer over it sends `pointer` events.
+    canvas(dimensions),
+  }
+
+  /// One node of a tree. A tree is a list of nodes: the root first, and
+  /// every other node after its parent. Nodes that are not a column or a
+  /// row have no children.
+  record node {
+    /// The app's name for the node, which events about it carry. No two
+    /// nodes of a tree have the same one.
+    id: u32,
+    /// Its parent's place in the list, none for the root.
+    parent: option<u32>,
+    kind: kind,
+  }
+
+  /// The pointer over a canvas, or anywhere while a button pressed over
+  /// the canvas is held.
+  record pointer {
+    /// The canvas.
+    id: u32,
+    /// Where, in the canvas's pixels from its top left corner. Outside it
+    /// when a button pressed over it is still held.
+    x: s32,
+    y: s32,
+    /// Which buttons are down: 1 the left, 2 the right, 4 the middle.
+    buttons: u32,
+  }
+
+  /// A text field's text, changed by the person.
+  record changed {
+    id: u32,
+    text: string,
+  }
+
+  /// Something the person did in a window.
+  variant event {
+    /// They clicked the button with this id.
+    clicked(u32),
+    /// They changed a text field's text.
+    changed(changed),
+    /// They moved the pointer over a canvas, or pressed or let go of a
+    /// button there.
+    pointer(pointer),
+  }
+
+  /// A window. Dropping it closes it.
+  resource window {
+    /// Show this tree in the window, in place of what it showed. An error
+    /// if the list is not a tree as `node` says, or is too big to show.
+    show: func(nodes: list<node>) -> result<_, string>;
+
+    /// Paint the canvas with this id: rows from the top, each from the
+    /// left, 4 bytes a pixel: red, green, blue, and one that is ignored.
+    /// An error if it is not a canvas in the tree shown or `pixels` is not
+    /// its size.
+    paint: func(id: u32, pixels: list<u8>) -> result<_, string>;
+
+    /// What the person did in this window since the last call, after
+    /// waiting up to `timeout-ns` nanoseconds (at most 50 ms) for
+    /// something.
+    next-events: func(timeout-ns: u64) -> result<list<event>, string>;
+  }
+
+  /// Open a window with this title, empty until it shows a tree.
+  open: func(title: string) -> result<window, string>;
+}
+
+/// The compositor: draws every app's windows on a screen, from a keyboard
+/// and a pointer.
+world compositor {
+  import squire:console/console@0.1.0;
+  import squire:gfx/display@0.1.0;
+  import squire:input/keyboard@0.1.0;
+  import squire:input/pointer@0.1.0;
+  export windows;
+}
+
+/// A program with windows: a console app that is linked to the compositor
+/// too.
+world app {
+  include squire:console/app@0.1.0;
+  import windows;
+}

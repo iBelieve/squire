@@ -1,0 +1,32 @@
+package squire:gfx@0.1.0;
+
+/// A screen: pixels in, nothing out (the graphics milestone).
+///
+/// A GPU's driver serves it. Whatever draws on it sees nothing of the
+/// device: no resources, no queues, only a rectangle of pixels to show.
+/// Its functions return a `result`, so a caller linked to the driver gets
+/// an error, not a trap, if the driver traps.
+interface display {
+  /// A screen's size, in pixels.
+  record dimensions {
+    width: u32,
+    height: u32,
+  }
+
+  /// The screen's size. The screen is black until something is drawn.
+  size: func() -> result<dimensions, string>;
+
+  /// Show `pixels` in the rectangle `width` by `height` whose top left
+  /// corner is at (`x`, `y`): rows from the top, each from the left, 4
+  /// bytes a pixel: red, green, blue, and one that is ignored. An error if
+  /// the rectangle is empty, goes off the screen, or `pixels` is not
+  /// `width` * `height` * 4 bytes.
+  draw: func(x: u32, y: u32, width: u32, height: u32, pixels: list<u8>) -> result<_, string>;
+}
+
+/// A GPU's driver: drives a virtio GPU the kernel gives it, and serves its
+/// first screen.
+world gpu-driver {
+  include squire:virtio/gpu-driver@0.1.0;
+  export display;
+}

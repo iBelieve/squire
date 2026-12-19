@@ -121,5 +121,6 @@ world capabilities {
   import squire:clock/wall-clock@0.1.0;
   import squire:hw/device@0.1.0;
   import squire:virtio/device@0.1.0;
+  import squire:virtio/gpu@0.1.0;
   import squire:launch/launcher@0.1.0;
 }

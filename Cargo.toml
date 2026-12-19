@@ -18,6 +18,9 @@ members = [
     "drivers/virtio-rng",
     "drivers/virtio-blk",
     "drivers/virtio-net",
+    "drivers/virtio-gpu",
+    "drivers/virtio-input",
+    "apps/sketch",
     "components/netstack",
     "components/egress",
     "crates/http",
@@ -25,6 +28,8 @@ members = [
     "system/init",
     "system/shell",
     "system/store",
+    "system/compositor",
+    "apps/counter",
     "lang",
     "lang/runtime",
     "system/tests/rogue-driver",
@@ -56,6 +61,10 @@ squire-sched = { path = "crates/sched" }
 squire-virtio = { path = "crates/virtio" }
 squire-store = { path = "crates/store" }
 squire-http = { path = "crates/http" }
+# The compositor's renderer and text layout (Linebender). No system fonts:
+# the compositor brings its own.
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
+parley = { version = "0.14.0", default-features = false, features = ["std"] }
 
 # Wasmtime from Squire's fork: a release plus Squire's patches, such as
 # `Config::winch_callable`, so that the kernel can load code that Winch

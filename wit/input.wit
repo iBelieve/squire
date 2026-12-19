@@ -1,0 +1,51 @@
+package squire:input@0.1.0;
+
+/// A keyboard (the graphics milestone): its events, as Linux's evdev has
+/// them, which is how virtio input devices send them too.
+///
+/// An input device's driver serves both this and `pointer`, whatever its
+/// device is: which one a program is linked to says what it uses the
+/// device for. (A world cannot import one interface twice, so a program
+/// that has both a keyboard and a pointer needs two interfaces.)
+interface keyboard {
+  /// An input event: its type (1 a key, 2 relative motion, 3 an absolute
+  /// position, 0 the end of a group), a code (which key, which axis) and
+  /// a value (1 pressed, 0 released, 2 repeated; or where or how far).
+  record event {
+    kind: u16,
+    code: u16,
+    value: s32,
+  }
+
+  /// The events that came since the last call, or if none has, those that
+  /// come within `timeout-ns` nanoseconds: none if nothing came by then.
+  /// Events come in groups, each ending with an event of type 0, code 0.
+  read: func(timeout-ns: u64) -> result<list<event>, string>;
+}
+
+/// A pointer: a mouse or a tablet. The same as `keyboard`, and an
+/// absolute axis's range.
+interface pointer {
+  /// See `keyboard`.
+  record event {
+    kind: u16,
+    code: u16,
+    value: s32,
+  }
+
+  /// See `keyboard`.
+  read: func(timeout-ns: u64) -> result<list<event>, string>;
+
+  /// The smallest and largest value of absolute axis `axis` (0 for x, 1
+  /// for y): where a tablet's positions lie. None if the device has no
+  /// such axis.
+  axis-range: func(axis: u16) -> result<option<tuple<s32, s32>>, string>;
+}
+
+/// An input device's driver: drives a virtio input device the kernel gives
+/// it, and serves its events.
+world driver {
+  include squire:virtio/driver@0.1.0;
+  export keyboard;
+  export pointer;
+}

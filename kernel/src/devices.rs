@@ -189,6 +189,16 @@ impl Mmio for VirtioMmio {
         unsafe { read_volatile(self.at(offset, 1) as *const u8) }
     }
 
+    fn write16(&self, offset: usize, value: u16) {
+        // SAFETY: as in `write32`.
+        unsafe { write_volatile(self.at(offset, 2) as *mut u16, value) }
+    }
+
+    fn write8(&self, offset: usize, value: u8) {
+        // SAFETY: as in `write32`.
+        unsafe { write_volatile(self.at(offset, 1) as *mut u8, value) }
+    }
+
     fn window(&self) -> usize {
         self.size
     }

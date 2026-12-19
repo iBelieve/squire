@@ -8,7 +8,8 @@
 # so `cd kernel && cargo run` builds and boots it.
 #
 # The machine has a virtio entropy device, a virtio network card on
-# QEMU's user networking, which reaches the internet through the host, and
+# QEMU's user networking, which reaches the internet through the host, a
+# virtio GPU with a virtio keyboard and tablet (the graphics milestone), and
 # a virtio disk (virtio-mmio version 2: QEMU's default for `virt` is the
 # legacy version 1, which the kernel does not drive). The disk is
 # target/squire/disk.img, next to the boot image, which keeps what is
@@ -27,6 +28,8 @@
 #                   image (made from the fresh disk if it does not exist)
 #   SQUIRE_GDB=1    wait for a debugger on localhost:1234 before booting
 #   SQUIRE_SERIAL   send the serial console here (a file) instead of the terminal
+#   SQUIRE_DISPLAY=1  show the screen in a window (otherwise there is none:
+#                   the GPU draws, and nobody sees it)
 #   QEMU            QEMU binary to use (default: qemu-system-aarch64)
 set -euo pipefail
 
@@ -68,11 +71,18 @@ args=(
     -device "virtio-net-device,netdev=net0"
     -drive "file=$disk,if=none,format=raw,id=disk"
     -device "virtio-blk-device,drive=disk"
+    -device virtio-gpu-device
+    -device virtio-keyboard-device
+    -device virtio-tablet-device
     -kernel "$image"
     -initrd "$boot_image"
 )
 if [[ -n "${SQUIRE_SERIAL:-}" ]]; then
     args+=(-display none -monitor none -serial "file:$SQUIRE_SERIAL")
+elif [[ "${SQUIRE_DISPLAY:-}" == 1 ]]; then
+    # A window for the screen; the serial console stays on this terminal
+    # (Ctrl-A C for QEMU's monitor).
+    args+=(-serial mon:stdio)
 else
     args+=(-nographic)
 fi
