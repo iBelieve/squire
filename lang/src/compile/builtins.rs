@@ -68,6 +68,14 @@ fn show_all(f: &mut FnGen, c: &mut Compiler, tys: &[Ty]) -> Gen {
     Ok(())
 }
 
+pub fn yield_now(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], ret: &Ty) -> Gen {
+    f.yield_now(c, tys, ret)
+}
+
+pub fn at_once(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], ret: &Ty) -> Gen {
+    f.at_once(c, tys, ret)
+}
+
 pub fn print(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     show_all(f, c, tys)?;
     f.emit(I::Call(rt::func::print));
