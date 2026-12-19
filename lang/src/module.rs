@@ -34,9 +34,9 @@
 //! supported yet.
 
 use crate::abi::{AbiType, TypeDef};
-use crate::ast::Block;
+use crate::ast::{Block, StmtKind};
 use crate::check::{Checker, Kind};
-use crate::interp::{Flow, HostFn, Interp, PrintFn};
+use crate::interp::{Flow, HostFn, Interp, PrintFn, is_place};
 use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::{Scheme, Ty, Width};
@@ -94,9 +94,10 @@ pub fn value_name(wit: &str) -> Result<String, String> {
     Ok(name)
 }
 
-/// A WIT name (`wall-clock`) as a Squire type or case name (`WallClock`).
+/// A WIT name (`wall-clock`), or the value name made of one
+/// (`wall_clock`), as a Squire type or case name (`WallClock`).
 pub fn type_name(wit: &str) -> String {
-    wit.split('-')
+    wit.split(['-', '_'])
         .map(|word| {
             let mut chars = word.chars();
             match chars.next() {
@@ -571,8 +572,13 @@ impl Module {
             self.interp.start();
             self.interp.hoist_globals(&program);
             for stmt in &program.stmts {
-                self.interp.run_top(stmt).map_err(|e| e.report(true))?;
+                let value = self.interp.run_top(stmt).map_err(|e| e.report(true))?;
+                // A resource made and not kept ends here, as in the REPL.
+                let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr));
+                self.interp.finish_value(made.then_some(value))?;
             }
+            // Globals given new values drop what they held.
+            self.interp.finish()?;
         }
         Ok(())
     }
@@ -587,11 +593,14 @@ impl Module {
             .cloned()
             .ok_or_else(|| format!("{name} has no value"))?;
         self.interp.start();
-        match self.interp.call(&f, args) {
-            Ok(value) => Ok(value),
-            Err(Flow::Error(e)) => Err(format!("{name}: {}", e.report(true))),
-            Err(_) => Err(format!("{name}: break or continue outside a loop")),
-        }
+        let value = match self.interp.call(&f, args) {
+            Ok(value) => value,
+            Err(Flow::Error(e)) => return Err(format!("{name}: {}", e.report(true))),
+            Err(_) => return Err(format!("{name}: break or continue outside a loop")),
+        };
+        // Globals the call gave new values drop what they held.
+        self.interp.finish().map_err(|e| format!("{name}: {e}"))?;
+        Ok(value)
     }
 }
 
@@ -703,6 +712,42 @@ fn all() -> List<Item> { items }
         );
         let err = Module::check(&todo_world(&source)).err().unwrap();
         assert!(err.contains("no function named __host"), "{err}");
+    }
+
+    #[test]
+    fn interface_types_are_named_in_upper_camel_case() {
+        let name = value_name("wall-clock").unwrap();
+        assert_eq!(name, "wall_clock");
+        assert_eq!(type_name(&name), "WallClock");
+        assert_eq!(type_name("wall-clock"), "WallClock");
+    }
+
+    #[test]
+    fn a_module_drops_the_resources_it_does_not_keep() {
+        let source = TODO.replace(
+            "fn all() -> List<Item> { items }",
+            "resource File { name: Str }
+fn File.drop(self) { print(\"closing {self.name}\") }
+File { name: \"made\" }
+var kept = File { name: \"first\" }
+kept = File { name: \"second\" }
+fn swap() { kept = File { name: \"third\" } }
+fn all() -> List<Item> { swap(); items }",
+        );
+        let mut module = Module::check(&todo_world(&source)).unwrap();
+        let printed = Rc::new(RefCell::new(Vec::<String>::new()));
+        let host: Rc<HostFn> = Rc::new(|_, _| Ok(Value::Nil));
+        let print: Rc<dyn Fn(&str)> = {
+            let printed = printed.clone();
+            Rc::new(move |line| printed.borrow_mut().push(line.to_string()))
+        };
+        module.start(host, print).unwrap();
+        assert_eq!(*printed.borrow(), ["closing made", "closing first"]);
+        module.call(1, vec![]).unwrap();
+        assert_eq!(
+            *printed.borrow(),
+            ["closing made", "closing first", "closing second"]
+        );
     }
 
     #[test]
