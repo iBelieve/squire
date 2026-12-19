@@ -145,7 +145,10 @@ jobs:
       # each kept with a key of what it was compiled from: what did not
       # change since the last run on master is not compiled again (a
       # minute or more of the boot image's build). Both profiles build the
-      # same boot image; only the release job on master saves it.
+      # same boot image; only the release job on master saves it. Keyed by
+      # Cargo.lock too: mkimage's key names Wasmtime's version, which stays
+      # the same across the fork's tags (squire-51.0.1-2, -3), whose code
+      # can differ.
       - name: Restore precompiled code
         uses: actions/cache/restore@v5
         with:
@@ -153,8 +156,8 @@ jobs:
             target/squire/*.cwasm
             target/squire/*.cwasm.key
             target/squire/precompiled
-          key: precompiled-${{ runner.os }}-${{ github.sha }}
-          restore-keys: precompiled-${{ runner.os }}-
+          key: precompiled-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: precompiled-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
       - name: Boot test
         env:
           SQUIRE_TEST_LOG: ${{ runner.temp }}/serial.log
@@ -169,7 +172,7 @@ jobs:
             target/squire/*.cwasm
             target/squire/*.cwasm.key
             target/squire/precompiled
-          key: precompiled-${{ runner.os }}-${{ github.sha }}
+          key: precompiled-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
       - name: Upload serial log
         if: always()
         uses: actions/upload-artifact@v7
