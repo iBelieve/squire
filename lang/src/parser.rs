@@ -877,6 +877,7 @@ impl Parser<'_> {
         let expr = match self.peek().clone() {
             Tok::Int(n) => Expr::int(n.into()),
             Tok::Float(x) => Expr::Float(x),
+            Tok::Char(c) => Expr::Char(c),
             Tok::Str(s) => Expr::Str(s),
             Tok::True => Expr::Bool(true),
             Tok::False => Expr::Bool(false),
@@ -1004,6 +1005,7 @@ impl Parser<'_> {
                 Tok::Int(n) => Pattern::Int(-i128::from(n)),
                 _ => return Err(self.unexpected("a number after -")),
             },
+            Tok::Char(c) => Pattern::Char(c),
             Tok::Str(s) => Pattern::Str(s),
             Tok::True => Pattern::Bool(true),
             Tok::False => Pattern::Bool(false),

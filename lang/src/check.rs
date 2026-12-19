@@ -1443,6 +1443,7 @@ impl Checker {
                     "Nil" => Ty::Nil,
                     "Bool" => Ty::Bool,
                     "Float" => Ty::Float,
+                    "Char" => Ty::Char,
                     "Str" => Ty::Str,
                     "Bytes" => Ty::Bytes,
                     "Range" => Ty::Range,
@@ -1779,6 +1780,7 @@ impl Checker {
             "Nil" => Ty::Nil,
             "Bool" => Ty::Bool,
             "Float" => Ty::Float,
+            "Char" => Ty::Char,
             "Str" => Ty::Str,
             "Bytes" => Ty::Bytes,
             "Range" => Ty::Range,
@@ -2822,6 +2824,7 @@ impl Checker {
             Expr::Bool(_) => Ty::Bool,
             Expr::Int(n, slot) => self.literal(*n, Some(slot)),
             Expr::Float(_) => Ty::Float,
+            Expr::Char(_) => Ty::Char,
             Expr::Str(_) => Ty::Str,
             Expr::List(items, owns) => {
                 let item = self.fresh();
@@ -2893,7 +2896,7 @@ impl Checker {
                         self.same(*op, &l, &r)?;
                         match self.resolve(&l) {
                             _ if self.is_integer(&l) => Ty::Bool,
-                            Ty::Float | Ty::Str => Ty::Bool,
+                            Ty::Float | Ty::Char | Ty::Str => Ty::Bool,
                             Ty::Var(_) => {
                                 return Err("cannot tell the type of the operands: add a type".into());
                             }
@@ -2963,7 +2966,12 @@ impl Checker {
                     }
                     Ty::List(item) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),
-                    Ty::Str => Ty::Str,
+                    Ty::Str => {
+                        return Err(
+                            "a string has no [i]: s.byte(i) is its byte i, s.char_at(i) the character starting there, and for c in s goes through its characters"
+                                .into(),
+                        );
+                    }
                     Ty::Range => Ty::Int,
                     Ty::Var(_) => return Err("cannot tell what is being indexed: add a type".into()),
                     ty => return Err(format!("cannot index a {}", self.display(&ty))),
@@ -3007,7 +3015,7 @@ impl Checker {
                     Ty::List(item) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Range => Ty::Int,
-                    Ty::Str => Ty::Str,
+                    Ty::Str => Ty::Char,
                     Ty::Var(_) => return Err("cannot tell what this loops over: add a type".into()),
                     ty => return Err(format!("cannot loop over a {}", self.display(&ty))),
                 };
@@ -3280,6 +3288,7 @@ impl Checker {
                 let int = self.literal(*n, None);
                 literal(self, int, n.to_string())
             }
+            Pattern::Char(c) => literal(self, Ty::Char, format!("{c:?}")),
             Pattern::Str(s) => literal(self, Ty::Str, format!("{s:?}")),
             Pattern::Bool(b) => literal(self, Ty::Bool, b.to_string()),
             Pattern::Case(name, inner) => {
@@ -3842,6 +3851,7 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Sized(width) => width.name(),
         Ty::Bytes => "Bytes",
         Ty::Float => "Float",
+        Ty::Char => "Char",
         Ty::Str => "Str",
         Ty::Range => "Range",
         Ty::List(_) => "List",
