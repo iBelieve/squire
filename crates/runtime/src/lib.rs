@@ -267,6 +267,35 @@ pub fn preemptions() -> u64 {
     PREEMPTIONS.load(Ordering::Relaxed)
 }
 
+/// Tasks at work in the background: the background compiler, optimizing
+/// what started, and the task that keeps compiled code on disk.
+static BACKGROUND_TASKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether no work is left in the background: nothing waits to be
+/// optimized or to go to disk. The kernel waits for this before it powers
+/// off (its power button), so that the next boot finds on disk what this
+/// one compiled.
+pub fn background_idle() -> bool {
+    BACKGROUND_TASKS.load(Ordering::Acquire) == 0
+}
+
+/// A background task, counted in [`background_idle`] from when it is made,
+/// before the task is spawned, until it is dropped, when the task ends.
+pub(crate) struct BackgroundTask(());
+
+impl BackgroundTask {
+    pub(crate) fn start() -> BackgroundTask {
+        BACKGROUND_TASKS.fetch_add(1, Ordering::AcqRel);
+        BackgroundTask(())
+    }
+}
+
+impl Drop for BackgroundTask {
+    fn drop(&mut self) {
+        BACKGROUND_TASKS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Load the boot image `files`, for a task that has `compiler` compile init
 /// and runs it with `options.args` after its name, on `scheduler`. Init
 /// failing or trapping is reported, and the instances it spawned keep

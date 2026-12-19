@@ -18,9 +18,14 @@
 //! Kernel command line options (QEMU `-append`):
 //!
 //! - `test-exit-after=N`: once init has finished, power off after N seconds
-//!   (while the tasks it spawned keep running); also power off on panic.
-//!   Used by the end-to-end test in `tools/qemu-test.sh`. Before powering
-//!   off, the kernel prints what the timer did meanwhile.
+//!   at most (while the tasks it spawned keep running); also power off on
+//!   panic. Used by the end-to-end test in `tools/qemu-test.sh`, which
+//!   presses the power button sooner, once its typing is through. Before
+//!   powering off, the kernel prints what the timer did meanwhile.
+//!
+//! The power button (QEMU's `system_powerdown`) powers the machine off once
+//! the work in the background is done: once what the kernel optimized is
+//! on disk, so that the next boot finds it there.
 //! - `compiler=pulley`: run the compiler component as Pulley bytecode
 //!   instead of native code, to compare compile times (milestone 7).
 //! - `code=tiered|optimized|pulley`: what components are compiled to.
@@ -49,6 +54,7 @@ mod gic;
 mod heap;
 mod mmu;
 mod panic;
+mod power_button;
 mod psci;
 mod rtc;
 mod timer;
@@ -117,6 +123,7 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
 
     gic::init();
     rtc::init(machine.rtc);
+    power_button::init(machine.power_button);
     devices::init(&machine);
     timer::init(TICK_HZ);
     arch::enable_irqs();
@@ -150,8 +157,8 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
         {
             panic!("running the boot image failed: {e:?}");
         }
-        if let Some(seconds) = exit_after {
-            exit_after_seconds(handle, seconds).await;
+        if exit_after.is_some() || power_button::present() {
+            power_off_when_done(handle, exit_after).await;
         }
         // Stay alive, so the scheduler keeps idling when nothing else runs.
         core::future::pending::<()>().await;
@@ -160,19 +167,45 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     unreachable!("the kernel's own task never finishes");
 }
 
-/// The kernel's own task, once init has finished, with `test-exit-after`:
-/// wait `seconds`, while the instances that init spawned keep running, then
-/// print what the timer did meanwhile and power off. Without the option the
-/// kernel prints nothing once init has finished: the console is the shell's.
-async fn exit_after_seconds(scheduler: Handle, seconds: u64) {
+/// How often the kernel looks at the power button, and, once it is
+/// pressed, whether the work in the background is done.
+const POWER_POLL_NS: u64 = 100_000_000;
+
+/// The kernel's own task, once init has finished: power off once the power
+/// button was pressed and the work in the background is done (compiled
+/// code optimized and on disk), or, with `test-exit-after`, `exit_after`
+/// seconds from now at the latest, while the instances that init spawned
+/// keep running. In a test run it prints what the timer did meanwhile.
+/// Without either, the kernel prints nothing once init has finished: the
+/// console is the shell's.
+async fn power_off_when_done(scheduler: Handle, exit_after: Option<u64>) {
     let (start_ns, start_ticks) = (scheduler.now_ns(), timer::ticks());
     let start_preemptions = squire_runtime::preemptions();
-    scheduler.sleep_until(start_ns + seconds * 1_000_000_000).await;
-    println!(
-        "ran {seconds}s after init ({} timer interrupts, {} preemptions)",
-        timer::ticks() - start_ticks,
-        squire_runtime::preemptions() - start_preemptions,
-    );
-    println!("test run complete, powering off");
+    let deadline = exit_after.map(|seconds| start_ns + seconds * 1_000_000_000);
+    let mut pressed = false;
+    loop {
+        scheduler.sleep(POWER_POLL_NS).await;
+        if !pressed && power_button::pressed() {
+            pressed = true;
+            println!("power button: powering off once the work in the background is done");
+        }
+        if pressed && squire_runtime::background_idle() {
+            break;
+        }
+        if deadline.is_some_and(|deadline| scheduler.now_ns() >= deadline) {
+            break;
+        }
+    }
+    if exit_after.is_some() {
+        println!(
+            "ran {}s after init ({} timer interrupts, {} preemptions)",
+            (scheduler.now_ns() - start_ns) / 1_000_000_000,
+            timer::ticks() - start_ticks,
+            squire_runtime::preemptions() - start_preemptions,
+        );
+        println!("test run complete, powering off");
+    } else {
+        println!("powering off");
+    }
     psci::system_off();
 }

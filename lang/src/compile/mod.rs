@@ -67,12 +67,12 @@ use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::{Eff, Ty};
 pub use func::FnGen;
-use module::{ModuleBuilder, sub};
+use module::{FuncBody, ModuleBuilder, sub};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use wasm_encoder::{
-    ArrayType, CompositeInnerType, ConstExpr, FieldType, Function, GlobalType, HeapType, RefType,
-    StorageType, StructType, ValType,
+    ArrayType, CompositeInnerType, ConstExpr, FieldType, GlobalType, HeapType, RefType, StorageType,
+    StructType, ValType,
 };
 
 /// Compile `source` to a component in the `squire:console/app` world: its
@@ -196,14 +196,15 @@ pub fn world_module(
     let module = c.m.finish()?;
     let console = crate::module::console(desc);
     stubs.extend(intrinsic_stubs);
-    link::link(
+    let linked = link::link(
         &module,
         &link::Imports {
             names: &import_names,
             stubs: &stubs,
             console,
         },
-    )
+    )?;
+    Ok(linked)
 }
 
 /// Wrap a compiled core module in a component (see [`component`]). The
@@ -473,31 +474,32 @@ impl<'a> Compiler<'a> {
         }
         // Of the runtime's type, which `run_program` calls.
         let main = self.m.add_func(rt::ty::main_fn);
-        let mut f = Function::new([]);
+        let mut code = Vec::new();
         for (k, part) in parts.into_iter().enumerate() {
             use wasm_encoder::{BlockType, Instruction as I};
             if !suspends {
-                f.instruction(&I::Call(part));
+                code.push(I::Call(part));
                 continue;
             }
             // Resuming, the parts before the one that suspended are done.
-            f.instruction(&I::GlobalGet(rt::global::main_part));
-            f.instruction(&I::I32Const(k as i32));
-            f.instruction(&I::I32LeU);
-            f.instruction(&I::If(BlockType::Empty));
-            f.instruction(&I::I32Const(k as i32));
-            f.instruction(&I::GlobalSet(rt::global::main_part));
-            f.instruction(&I::Call(part));
-            f.instruction(&I::GlobalGet(rt::global::mode));
-            f.instruction(&I::I32Const(1));
-            f.instruction(&I::I32Eq);
-            f.instruction(&I::If(BlockType::Empty));
-            f.instruction(&I::Return);
-            f.instruction(&I::End);
-            f.instruction(&I::End);
+            code.extend([
+                I::GlobalGet(rt::global::main_part),
+                I::I32Const(k as i32),
+                I::I32LeU,
+                I::If(BlockType::Empty),
+                I::I32Const(k as i32),
+                I::GlobalSet(rt::global::main_part),
+                I::Call(part),
+                I::GlobalGet(rt::global::mode),
+                I::I32Const(1),
+                I::I32Eq,
+                I::If(BlockType::Empty),
+                I::Return,
+                I::End,
+                I::End,
+            ]);
         }
-        f.instruction(&wasm_encoder::Instruction::End);
-        self.m.define_func(main, f);
+        self.m.define_func(main, FuncBody::new([], &code));
         if suspends {
             self.m.declare(main);
             self.main_suspends = true;
@@ -523,16 +525,11 @@ impl<'a> Compiler<'a> {
         let args: Vec<u32> = params.into_iter().map(|val| global(self, val)).collect();
         let result = global(self, ret);
         let run = self.m.add_func(rt::ty::main_fn);
-        let mut f = Function::new([]);
         // Resuming, the arguments are the target's to restore: these go
         // in again, unused.
-        for arg in &args {
-            f.instruction(&I::GlobalGet(*arg));
-        }
-        f.instruction(&I::Call(target));
-        f.instruction(&I::GlobalSet(result));
-        f.instruction(&I::End);
-        self.m.define_func(run, f);
+        let mut code: Vec<I> = args.iter().map(|arg| I::GlobalGet(*arg)).collect();
+        code.extend([I::Call(target), I::GlobalSet(result)]);
+        self.m.define_func(run, FuncBody::new([], &code));
         self.m.declare(run);
         AsTask { run, args, result }
     }
@@ -543,34 +540,35 @@ impl<'a> Compiler<'a> {
     fn run_export(&mut self, main: u32) {
         use wasm_encoder::{BlockType, Catch, Instruction as I};
         let run = self.m.add_func(rt::ty::run);
-        let mut f = Function::new([]);
         let bytes = ValType::Ref(RefType {
             nullable: true,
             heap_type: HeapType::Concrete(rt::ty::bytes),
         });
-        f.instruction(&I::Block(BlockType::Result(bytes)));
-        f.instruction(&I::TryTable(
-            BlockType::Empty,
-            vec![Catch::One {
-                tag: rt::tag::fail,
-                label: 0,
-            }]
-            .into(),
-        ));
+        let mut code = vec![
+            I::Block(BlockType::Result(bytes)),
+            I::TryTable(
+                BlockType::Empty,
+                vec![Catch::One {
+                    tag: rt::tag::fail,
+                    label: 0,
+                }]
+                .into(),
+            ),
+        ];
         // A program that can suspend runs as tasks.
         if self.main_suspends {
-            f.instruction(&I::RefFunc(main));
-            f.instruction(&I::Call(rt::func::run_program));
+            code.extend([I::RefFunc(main), I::Call(rt::func::run_program)]);
         } else {
-            f.instruction(&I::Call(main));
+            code.push(I::Call(main));
         }
-        f.instruction(&I::End);
-        f.instruction(&I::Call(rt::func::ok_result));
-        f.instruction(&I::Return);
-        f.instruction(&I::End);
-        f.instruction(&I::Call(rt::func::err_result));
-        f.instruction(&I::End);
-        self.m.define_func(run, f);
+        code.extend([
+            I::End,
+            I::Call(rt::func::ok_result),
+            I::Return,
+            I::End,
+            I::Call(rt::func::err_result),
+        ]);
+        self.m.define_func(run, FuncBody::new([], &code));
         self.m.export_func("run", run);
     }
 
@@ -700,6 +698,8 @@ impl<'a> Compiler<'a> {
         let func = self.trampoline(name, key.1.clone(), ty)?;
         let (closure, _) = self.fn_types(ty);
         let text = fn_text(&self.fns[name]);
+        // The global names it: it is kept even if no code calls it.
+        self.m.keep(func);
         let mut init = vec![wasm_encoder::Instruction::RefFunc(func)];
         init.extend(
             text.bytes()
@@ -738,13 +738,11 @@ impl<'a> Compiler<'a> {
         let Ty::Fn(params, ..) = ty else {
             return Err("not a function".into());
         };
-        let mut f = Function::new([]);
-        for i in 0..params.len() {
-            f.instruction(&wasm_encoder::Instruction::LocalGet(i as u32 + 1));
-        }
-        f.instruction(&wasm_encoder::Instruction::Call(target));
-        f.instruction(&wasm_encoder::Instruction::End);
-        self.m.define_func(index, f);
+        let mut code: Vec<_> = (0..params.len())
+            .map(|i| wasm_encoder::Instruction::LocalGet(i as u32 + 1))
+            .collect();
+        code.push(wasm_encoder::Instruction::Call(target));
+        self.m.define_func(index, FuncBody::new([], &code));
         self.m.declare(index);
         Ok(index)
     }

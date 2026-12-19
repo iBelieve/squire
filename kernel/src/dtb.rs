@@ -20,6 +20,9 @@ pub struct Machine {
     pub psci: Option<Conduit>,
     /// Where the PL031 real-time clock's registers are, if there is one.
     pub rtc: Option<usize>,
+    /// The power button, if there is one: the PL061 GPIO controller's
+    /// registers and the button's pin on it.
+    pub power_button: Option<(usize, u32)>,
     fdt: Fdt<'static>,
 }
 
@@ -66,6 +69,8 @@ impl Machine {
             .and_then(|node| node.reg()?.next())
             .map(|reg| reg.starting_address as usize);
 
+        let power_button = power_button(&fdt);
+
         let chosen = fdt.find_node("/chosen");
         let chosen_addr = |name| {
             chosen
@@ -84,6 +89,7 @@ impl Machine {
             bootargs: fdt.chosen().bootargs().unwrap_or(""),
             psci,
             rtc,
+            power_button,
             fdt,
         }
     }
@@ -106,6 +112,28 @@ impl Machine {
                 })
             })
     }
+}
+
+/// Linux's code for the power key (KEY_POWER), in `gpio-keys` nodes.
+const KEY_POWER: usize = 116;
+
+/// The power button: a `gpio-keys` key with the power key's code, on a
+/// PL061 GPIO controller (`gpios = <&controller pin flags>`), as QEMU's
+/// `virt` machine has when it boots without firmware.
+fn power_button(fdt: &Fdt<'static>) -> Option<(usize, u32)> {
+    let keys = fdt.find_compatible(&["gpio-keys"])?;
+    keys.children().find_map(|key| {
+        if key.property("linux,code")?.as_usize()? != KEY_POWER {
+            return None;
+        }
+        let gpios = key.property("gpios")?.value;
+        let cell = |i: usize| Some(u32::from_be_bytes(gpios.get(4 * i..4 * i + 4)?.try_into().ok()?));
+        let controller = fdt.find_phandle(cell(0)?)?;
+        if !controller.compatible()?.all().any(|c| c == "arm,pl061") {
+            return None;
+        }
+        Some((controller.reg()?.next()?.starting_address as usize, cell(1)?))
+    })
 }
 
 /// The GIC interrupt ID in an `interrupts` property of three cells: type

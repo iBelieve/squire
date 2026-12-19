@@ -11,6 +11,7 @@
 use squire_store::layout::MKE2FS_ARGS;
 use squire_store::{Disk, Entry, Kind, Place, SECTOR_SIZE, Store, Zone};
 use std::cell::{Cell, RefCell};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -86,6 +87,22 @@ struct Judges {
     dir: PathBuf,
 }
 
+/// Write `image` to `path` as a sparse file: only its blocks that are not
+/// all zeros. The disks are mostly empty, and the crash test checks
+/// hundreds of them: writing each whole made the test I/O-bound (8 minutes
+/// on a CI runner, rather than one).
+fn write_sparse(path: &Path, image: &[u8]) {
+    const BLOCK: usize = 4096;
+    let mut file = std::fs::File::create(path).unwrap();
+    file.set_len(image.len() as u64).unwrap();
+    for (i, block) in image.chunks(BLOCK).enumerate() {
+        if block.iter().any(|&b| b != 0) {
+            file.seek(SeekFrom::Start((i * BLOCK) as u64)).unwrap();
+            file.write_all(block).unwrap();
+        }
+    }
+}
+
 /// Find e2fsprogs, or skip (`None`).
 fn judges(test: &str) -> Option<Judges> {
     let find = |name: &str| {
@@ -139,7 +156,7 @@ impl Judges {
     /// as Linux would on mount.
     fn check(&self, image: &[u8], recover: bool, what: &str) {
         let path = self.dir.join("check.img");
-        std::fs::write(&path, image).unwrap();
+        write_sparse(&path, image);
         if recover {
             let out = Command::new(&self.e2fsck)
                 .args(["-y", "-E", "journal_only"])

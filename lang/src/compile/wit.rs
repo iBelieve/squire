@@ -1435,10 +1435,7 @@ pub(super) fn stub(c: &mut Compiler, params: &[Core], results: &[Core]) -> u32 {
         results.iter().map(|c| core_val(*c)).collect(),
     );
     let index = c.m.add_func(ty);
-    let mut f = wasm_encoder::Function::new([]);
-    f.instruction(&I::Unreachable);
-    f.instruction(&I::End);
-    c.m.define_func(index, f);
+    c.m.define_func(index, super::module::FuncBody::new([], &[I::Unreachable]));
     index
 }
 
