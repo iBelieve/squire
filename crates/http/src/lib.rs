@@ -1,5 +1,6 @@
-//! A tiny HTTP/1.1 client: GET over a byte stream, for the shell's `fetch`
-//! command and `apps/fetch` (the network milestone). The stream is a TLS
+//! A tiny HTTP/1.1 client: GET and POST over a byte stream, for the
+//! shell's `fetch` command and `apps/fetch` (the network milestone), and
+//! `apps/contacts` (the taint and grants milestone). The stream is a TLS
 //! connection from egress; this crate knows nothing of it, so it is tested
 //! on the host.
 
@@ -46,15 +47,38 @@ impl Url {
 
     /// The GET request for it. The connection closes after the response.
     pub fn request(&self) -> Vec<u8> {
-        let host = match self.port {
-            443 => self.host.clone(),
-            port => format!("{}:{port}", self.host),
-        };
         format!(
-            "GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Squire\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-            self.path
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Squire\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            self.path,
+            self.authority()
         )
         .into_bytes()
+    }
+
+    /// A POST request for it, of `body`, whose type is `content_type` (a
+    /// media type, which must have no line breaks). The connection closes
+    /// after the response.
+    pub fn post(&self, content_type: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+        if content_type.bytes().any(|b| b < b' ' || b == 0x7f) {
+            return Err("a content type has no control characters".into());
+        }
+        let mut request = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Squire\r\nAccept: */*\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.path,
+            self.authority(),
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        Ok(request)
+    }
+
+    /// The host, and the port if it is not 443.
+    fn authority(&self) -> String {
+        match self.port {
+            443 => self.host.clone(),
+            port => format!("{}:{port}", self.host),
+        }
     }
 }
 
@@ -286,6 +310,19 @@ mod tests {
                 .unwrap()
                 .contains("Host: example.com\r\n")
         );
+    }
+
+    #[test]
+    fn posts_carry_their_body_and_its_length() {
+        let url = Url::parse("https://squire.test:8443/contacts").unwrap();
+        let request = url.post("text/plain", b"Ada <ada@example.com>\n").unwrap();
+        assert_eq!(
+            String::from_utf8(request).unwrap(),
+            "POST /contacts HTTP/1.1\r\nHost: squire.test:8443\r\nUser-Agent: Squire\r\nAccept: */*\r\n\
+             Content-Type: text/plain\r\nContent-Length: 22\r\nConnection: close\r\n\r\n\
+             Ada <ada@example.com>\n"
+        );
+        assert!(url.post("text/plain\r\nX: y", b"").is_err());
     }
 
     /// A reader that hands out `chunks` one at a time, then the end.

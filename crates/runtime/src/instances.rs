@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor};
+use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor, Taint};
 use squire_sched::{Handle, OwnedMutexGuard};
 use wasmtime::component::{Component, Instance, Linker};
 use wasmtime::{Error, Store, WasmBacktrace};
@@ -46,6 +46,8 @@ pub(crate) struct Context {
     pub compiler: Arc<squire_sched::Mutex<Compiler>>,
     /// The background compiler, and the compile cache.
     pub optimizer: Optimizer,
+    /// The user's grants, and the audit log.
+    pub book: spin::Mutex<crate::taint::Book>,
     registry: spin::Mutex<Vec<Registered>>,
 }
 
@@ -53,6 +55,7 @@ pub(crate) struct Context {
 struct Registered {
     name: String,
     component: String,
+    taint: Arc<Taint>,
     callee: Weak<Callee<Guest>>,
     spawned: Arc<AtomicBool>,
     /// Set when its spawned `run` is over.
@@ -110,6 +113,8 @@ pub struct Running {
     pub(crate) done: Arc<AtomicBool>,
     /// Set to make it trap at the next timer tick while it runs.
     pub(crate) stop: Arc<AtomicBool>,
+    /// Its labels.
+    pub(crate) taint: Arc<Taint>,
 }
 
 /// Who provides an import of an instance.
@@ -134,6 +139,7 @@ impl Context {
             cleanups: Cleanups::default(),
             optimizer: compiler.optimizer(),
             compiler: Arc::new(squire_sched::Mutex::new(compiler)),
+            book: spin::Mutex::default(),
             registry: spin::Mutex::new(Vec::new()),
         })
     }
@@ -153,10 +159,19 @@ impl Context {
             .collect()
     }
 
+    /// The labels of the instance alive called `name`, if there is one.
+    pub(crate) fn taint(&self, name: &str) -> Option<Arc<Taint>> {
+        let mut registry = self.registry.lock();
+        registry.retain(Registered::alive);
+        registry.iter().find(|r| r.name == name).map(|r| r.taint.clone())
+    }
+
     /// Start an instance of `loaded` called `name`, with each import in
     /// `links` linked to its provider, which stops or restarts when it
-    /// traps as `restart` says, for `owner`. An error is a message for
-    /// whoever asked.
+    /// traps as `restart` says, for `owner`. It is trusted with labeled
+    /// data if `trusted`; otherwise it starts with the labels `labels`. An
+    /// error is a message for whoever asked.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start(
         self: &Arc<Self>,
         name: String,
@@ -164,6 +179,8 @@ impl Context {
         links: Vec<(String, Provided)>,
         restart: bool,
         owner: usize,
+        trusted: bool,
+        labels: &squire_link::Labels,
     ) -> Result<Running, String> {
         // Let instances that are gone go first, with their memory.
         let deadline = self.scheduler.now_ns().saturating_add(CLEANUP_WAIT_NS);
@@ -172,12 +189,15 @@ impl Context {
         }
         self.check_name(&name)?;
         let stop = Arc::new(AtomicBool::new(false));
+        let taint = Taint::new(&name, trusted);
+        taint.add(labels);
         let recipe = Recipe {
             context: self.clone(),
             name: name.clone(),
             compiled: loaded.compiled.clone(),
             links,
             stop: stop.clone(),
+            taint: taint.clone(),
         };
         let callee = start(recipe, restart).await?;
         // In use: worth optimizing, if it is not yet.
@@ -195,6 +215,7 @@ impl Context {
             registry.push(Registered {
                 name: name.clone(),
                 component: loaded.name.clone(),
+                taint: taint.clone(),
                 callee: Arc::downgrade(&callee),
                 spawned: spawned.clone(),
                 done: done.clone(),
@@ -207,6 +228,7 @@ impl Context {
             spawned,
             done,
             stop,
+            taint,
         })
     }
 
@@ -328,6 +350,9 @@ struct Recipe {
     links: Vec<(String, Provided)>,
     /// Set when someone stops it: it is not restarted then.
     stop: Arc<AtomicBool>,
+    /// Its labels, which a fresh instance keeps: it may be handed what
+    /// the one before learned.
+    taint: Arc<Taint>,
 }
 
 /// Start an instance as `recipe` says, which stops or restarts when it
@@ -347,6 +372,11 @@ async fn start(recipe: Recipe, restart: bool) -> Result<Arc<Callee<Guest>>, Stri
         }
         if links[..i].iter().any(|(other, _)| other == interface) {
             return Err(format!("{interface} is linked twice"));
+        }
+        if crate::TRUSTED_ONLY.contains(&interface.as_str()) && !recipe.taint.trusted() {
+            return Err(format!(
+                "only an instance trusted with labeled data can be linked to {interface}"
+            ));
         }
         if let Provided::Device(device) = provider
             && *interface != device.interface()
@@ -378,6 +408,7 @@ async fn start(recipe: Recipe, restart: bool) -> Result<Arc<Callee<Guest>>, Stri
     };
     Ok(Callee::new(
         &supervisor.recipe.name.clone(),
+        supervisor.recipe.taint.clone(),
         store,
         instance,
         &component,
@@ -398,23 +429,34 @@ async fn instantiate(
         context.platform,
         &context.scheduler,
         &recipe.name,
+        recipe.taint.clone(),
         &context.budget,
     );
     guest.stop = recipe.stop.clone();
     let mut linker = Linker::new(&engine);
-    let mut kernel_links = Links::new(context.scheduler.clone(), context.cleanups.clone());
+    let mut kernel_links = Links::new(
+        recipe.taint.clone(),
+        context.scheduler.clone(),
+        context.cleanups.clone(),
+    );
     for (interface, provider) in &recipe.links {
         let linked = match provider {
             Provided::Kernel => link_to_kernel(&mut linker, interface).map(|()| {
                 if interface == crate::LAUNCHER {
-                    // It can pass on what it was given, but no device.
+                    // It can pass on what it was given, but no device, and
+                    // nothing that speaks for the user or needs trust.
                     let grants = recipe
                         .links
                         .iter()
-                        .filter(|(_, p)| !matches!(p, Provided::Device(_)))
+                        .filter(|(i, p)| {
+                            !matches!(p, Provided::Device(_)) && !crate::NOT_PASSED_ON.contains(&i.as_str())
+                        })
                         .cloned()
                         .collect();
                     guest.launcher = Some(crate::launch::Launcher::new(context.clone(), grants));
+                }
+                if interface == crate::RELEASE || interface == crate::GRANTS {
+                    guest.context = Some(context.clone());
                 }
             }),
             Provided::Device(device) => {

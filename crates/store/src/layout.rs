@@ -158,6 +158,26 @@ pub fn check_app_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// The most labels a file or folder has.
+pub const MAX_LABELS: usize = 32;
+
+/// Fail unless every one of `labels` is a label (as `wit/taint.wit` says:
+/// 1 to 64 lowercase letters, digits and `: . _ -`, starting with a
+/// letter).
+pub fn check_labels(labels: &[String]) -> Result<(), Error> {
+    for label in labels {
+        let valid = label.len() <= 64
+            && label.starts_with(|c: char| c.is_ascii_lowercase())
+            && label
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, ':' | '.' | '_' | '-'));
+        if !valid {
+            return Err(error(format!("{label:?} is not a label")));
+        }
+    }
+    Ok(())
+}
+
 /// Fail unless `key` is a compile cache key: SHA-256 in lowercase hex.
 pub fn check_cache_key(key: &str) -> Result<(), Error> {
     match is_hash(key) {

@@ -22,6 +22,7 @@ members = [
     "components/egress",
     "crates/http",
     "apps/fetch",
+    "apps/contacts",
     "system/init",
     "system/shell",
     "system/store",

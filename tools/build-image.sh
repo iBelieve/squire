@@ -44,6 +44,7 @@ components=(
     netstack=services/netstack.wasm
     egress=services/egress.wasm
     fetch=apps/fetch.wasm
+    contacts=apps/contacts.wasm
     lang=system/lang.wasm
     shell=system/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
@@ -57,6 +58,14 @@ disk_files=(
     spinner=user/apps/spinner.wasm
     system/disk-readme.txt=user/readme.txt
     lang/examples/fib.sq=user/fib.sq
+    system/folder-grants=system/folder-grants
+)
+
+# Folders the disk starts with, and their labels, which the files made in
+# them get: the user's contacts, which the contacts app is granted (in
+# system/folder-grants above).
+disk_folders=(
+    user/Contacts=user:contacts
 )
 
 wasm_crates=(-p squire-compiler)
@@ -65,6 +74,10 @@ for component in "${components[@]}"; do
 done
 for file in "${disk_files[@]}"; do
     [[ "$file" == */*=* ]] || wasm_crates+=(-p "${file%%=*}")
+done
+folder_args=()
+for folder in "${disk_folders[@]}"; do
+    folder_args+=(--folder "$folder")
 done
 cargo build --quiet --target wasm32-unknown-unknown --profile wasm "${wasm_crates[@]}" >&2
 cargo build --quiet --release -p squire-mkimage >&2
@@ -86,5 +99,5 @@ for file in "${disk_files[@]}"; do
         disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
     fi
 done
-"$target_dir/release/squire-mkimage" disk "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
+"$target_dir/release/squire-mkimage" disk "${folder_args[@]}" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
 echo "$out"

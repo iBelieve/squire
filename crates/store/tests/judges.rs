@@ -545,3 +545,58 @@ fn the_compile_cache_stays_small() {
     drop(store);
     judges.check(&data.borrow(), false, "after pruning the cache");
 }
+
+#[test]
+fn labels_come_from_folders_and_writers_and_only_grow() {
+    let Some(judges) = judges("labels") else { return };
+    let data = Rc::new(RefCell::new(judges.mkfs()));
+    let mut store = open(&data, &Rc::default());
+    let user = store.zone(Zone::User).unwrap();
+    let contacts = user.join("Contacts").unwrap();
+    store.create_folder(&contacts).unwrap();
+    // A folder has no labels until it is given some.
+    assert_eq!(store.labels(&contacts).unwrap(), Vec::<String>::new());
+    let labels = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        store.add_labels(&contacts, &labels(&["user:contacts"])).unwrap(),
+        ["user:contacts"]
+    );
+    // A file made in it, or in a folder in it, gets the folder's labels
+    // in place of the zone's.
+    let ada = contacts.join("ada").unwrap();
+    store.write(&ada, b"ada@example.com").unwrap();
+    assert_eq!(store.labels(&ada).unwrap(), ["user:contacts"]);
+    let work = contacts.join("work").unwrap();
+    store.create_folder(&work).unwrap();
+    let bob = work.join("bob").unwrap();
+    store.create_file(&bob).unwrap();
+    assert_eq!(store.labels(&bob).unwrap(), ["user:contacts"]);
+    // Elsewhere, the zone's.
+    let note = user.join("note").unwrap();
+    store.write(&note, b"hi").unwrap();
+    assert_eq!(store.labels(&note).unwrap(), ["private"]);
+    // A writer's labels stay with the file.
+    store
+        .write_labeled(&note, b"hi ada", &labels(&["user:contacts"]))
+        .unwrap();
+    assert_eq!(store.labels(&note).unwrap(), ["private", "user:contacts"]);
+    store.write(&note, b"hi again").unwrap();
+    assert_eq!(store.labels(&note).unwrap(), ["private", "user:contacts"]);
+    let fresh = user.join("fresh").unwrap();
+    store
+        .create_labeled_file(&fresh, &labels(&["user:health"]))
+        .unwrap();
+    assert_eq!(store.labels(&fresh).unwrap(), ["private", "user:health"]);
+    // Only labels.
+    for bad in ["Upper", "two words", "", "*", "a\nb"] {
+        assert!(store.add_labels(&note, &labels(&[bad])).is_err(), "{bad:?}");
+        assert!(
+            store.write_labeled(&note, b"x", &labels(&[bad])).is_err(),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(store.read(&note, None).unwrap(), b"hi again");
+    assert!(store.labels(&user.join("missing").unwrap()).is_err());
+    drop(store);
+    judges.check(&data.borrow(), false, "after labeling");
+}

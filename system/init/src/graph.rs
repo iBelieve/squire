@@ -6,13 +6,15 @@
 //! # A comment.
 //! component NAME = PATH                      compile the component in PATH
 //! component NAME = compose SOCKET PLUG...    fuse components (fused links)
-//! instance NAME = COMPONENT [restart]        start an instance of COMPONENT
+//! instance NAME = COMPONENT [restart] [trusted]
+//!                                            start an instance of COMPONENT
 //!     IMPORT <- kernel                       link one of its imports to the kernel
 //!     IMPORT <- kernel DEVICE                or to the kernel with a device
 //!     IMPORT <- INSTANCE                     or to an instance started above
 //! run INSTANCE [ARG...]                      call the instance's run export
 //! spawn INSTANCE [ARG...]                    the same in a task of its own
 //! keep-compiled INSTANCE                     keep compiled code on disk through it
+//! grant APP LABEL HOST once|session          release LABEL to HOST for APP
 //! ```
 //!
 //! The indented lines after an `instance` line are its links: one for each
@@ -38,6 +40,18 @@
 //! then on in the instance's compile cache export (a store's), and look
 //! for them there first, so that the next boot need not compile them (the
 //! storage milestone).
+//!
+//! A graph can use the instances of the graphs init followed before it
+//! (`files <- store`, with the store started in `system/boot.graph`): a
+//! name it has not defined itself names the instance of that name that an
+//! earlier graph defined last. Init keeps those instances for it.
+//!
+//! An instance with `trusted` is trusted with labeled data (the taint and
+//! grants milestone, `wit/taint.wit`): it keeps labels per object instead
+//! of taking them on, and only it can be linked to `squire:taint/caller`
+//! and `release`. `grant` gives a grant as the user would at the shell:
+//! the instance called APP may send data labeled LABEL to HOST, once or
+//! until the machine restarts.
 
 use std::fmt;
 
@@ -45,6 +59,8 @@ use std::fmt;
 #[derive(Debug, PartialEq)]
 pub struct Graph<'a> {
     pub steps: Vec<Step<'a>>,
+    /// The instances of earlier graphs that it uses, by name.
+    pub earlier: Vec<&'a str>,
 }
 
 /// One step, and the line it is on (from 1).
@@ -66,6 +82,8 @@ pub enum StepKind<'a> {
         links: Vec<Link<'a>>,
         /// Whether it is restarted when it traps.
         restart: bool,
+        /// Whether it is trusted with labeled data.
+        trusted: bool,
     },
     Run {
         instance: &'a str,
@@ -77,6 +95,13 @@ pub enum StepKind<'a> {
     },
     KeepCompiled {
         instance: &'a str,
+    },
+    Grant {
+        app: &'a str,
+        label: &'a str,
+        host: &'a str,
+        /// For one release, rather than the session.
+        once: bool,
     },
 }
 
@@ -128,11 +153,33 @@ impl fmt::Display for Error {
     }
 }
 
-/// Parse and check the graph `text`.
+/// Parse and check the graph `text`, which uses no earlier graph's
+/// instances.
+#[cfg(test)]
 pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
+    parse_after(text, &[])
+}
+
+/// Parse and check the graph `text`, which may use the instances that
+/// earlier graphs define, `before`.
+pub fn parse_after<'a>(text: &'a str, before: &[String]) -> Result<Graph<'a>, Error> {
     let mut steps: Vec<Step<'_>> = Vec::new();
     let mut components: Vec<&str> = Vec::new();
     let mut instances: Vec<&str> = Vec::new();
+    let mut earlier: Vec<&str> = Vec::new();
+    // A name this graph has not defined (yet) may be an earlier graph's.
+    let mut known = |name: &'a str, instances: &[&str]| {
+        if instances.contains(&name) {
+            return true;
+        }
+        if before.iter().any(|b| b == name) {
+            if !earlier.contains(&name) {
+                earlier.push(name);
+            }
+            return true;
+        }
+        false
+    };
     // Whether the last step is an instance that links may follow.
     let mut in_instance = false;
     for (i, raw) in text.lines().enumerate() {
@@ -167,7 +214,15 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
             }
             let provider = match provider {
                 Provider::Instance("kernel") => Provider::Kernel,
-                Provider::Instance(provider) => provider_named(provider, name, &instances).map_err(error)?,
+                Provider::Instance(provider) => {
+                    if provider == *name {
+                        return Err(error(format!("{name} cannot be linked to itself")));
+                    }
+                    if !known(provider, &instances) {
+                        return Err(error(format!("no instance {provider} is started above")));
+                    }
+                    Provider::Instance(provider)
+                }
                 device => device,
             };
             links.push(Link { import, provider });
@@ -201,10 +256,16 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                 }
             }
             ["instance", name, "=", component, options @ ..] => {
-                let restart = match options {
-                    [] => false,
-                    ["restart"] => true,
-                    _ => return Err(error("an instance can only be followed by restart".into())),
+                let (restart, trusted) = match options {
+                    [] => (false, false),
+                    ["restart"] => (true, false),
+                    ["trusted"] => (false, true),
+                    ["restart", "trusted"] => (true, true),
+                    _ => {
+                        return Err(error(
+                            "an instance can only be followed by restart, trusted, or both".into(),
+                        ));
+                    }
                 };
                 if matches!(*name, "kernel" | "init") {
                     return Err(error(format!("{name} is not a name for an instance")));
@@ -219,10 +280,11 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                     component,
                     links: Vec::new(),
                     restart,
+                    trusted,
                 }
             }
             [verb @ ("run" | "spawn"), instance, args @ ..] => {
-                if !instances.contains(instance) {
+                if !known(instance, &instances) {
                     return Err(error(format!("no instance {instance} is started above")));
                 }
                 let args = args.to_vec();
@@ -232,32 +294,34 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                 }
             }
             ["keep-compiled", instance] => {
-                if !instances.contains(instance) {
+                if !known(instance, &instances) {
                     return Err(error(format!("no instance {instance} is started above")));
                 }
                 StepKind::KeepCompiled { instance }
             }
+            ["grant", app, label, host, duration] => {
+                let once = match *duration {
+                    "once" => true,
+                    "session" => false,
+                    _ => return Err(error("a grant lasts once or session".into())),
+                };
+                StepKind::Grant {
+                    app,
+                    label,
+                    host,
+                    once,
+                }
+            }
             _ => {
                 return Err(error(
-                    "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE or keep-compiled INSTANCE"
+                    "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE, keep-compiled INSTANCE or grant APP LABEL HOST once|session"
                         .into(),
                 ));
             }
         };
         steps.push(Step { line, kind });
     }
-    Ok(Graph { steps })
-}
-
-/// The instance `provider`, for a link of the instance `name`'s.
-fn provider_named<'a>(provider: &'a str, name: &str, instances: &[&str]) -> Result<Provider<'a>, String> {
-    if provider == name {
-        return Err(format!("{name} cannot be linked to itself"));
-    }
-    if !instances.contains(&provider) {
-        return Err(format!("no instance {provider} is started above"));
-    }
-    Ok(Provider::Instance(provider))
+    Ok(Graph { steps, earlier })
 }
 
 /// Add `name` to `names`, unless it is there already.
@@ -380,6 +444,7 @@ mod tests {
                         component: "pong",
                         links: Vec::new(),
                         restart: false,
+                        trusted: false,
                     }
                 ),
                 (
@@ -392,6 +457,7 @@ mod tests {
                             link("squire:ping/pong@0.1.0", Some("pong"))
                         ],
                         restart: false,
+                        trusted: false,
                     }
                 ),
                 (
@@ -418,6 +484,7 @@ mod tests {
                             provider: Provider::Device("uart0")
                         }],
                         restart: true,
+                        trusted: false,
                     }
                 ),
             ]
@@ -426,7 +493,13 @@ mod tests {
 
     #[test]
     fn an_empty_graph_has_no_steps() {
-        assert_eq!(parse("\n# nothing\n").unwrap(), Graph { steps: Vec::new() });
+        assert_eq!(
+            parse("\n# nothing\n").unwrap(),
+            Graph {
+                steps: Vec::new(),
+                earlier: Vec::new()
+            }
+        );
     }
 
     #[test]
@@ -489,8 +562,62 @@ mod tests {
     }
 
     #[test]
+    fn a_graph_can_use_earlier_graphs_instances() {
+        let before = ["store".to_string(), "net".to_string()];
+        let graph = parse_after(
+            "component c = apps/contacts.wasm\n\
+             instance contacts = c\n\
+             \x20   files <- store\n\
+             \x20   granted <- store\n\
+             run contacts list\n\
+             run store\n",
+            &before,
+        )
+        .unwrap();
+        assert_eq!(graph.earlier, ["store"]);
+        // Its own instances come first, and may take an earlier name.
+        let graph = parse_after("component c = c.wasm\ninstance store = c\nrun store\n", &before).unwrap();
+        assert!(graph.earlier.is_empty());
+        assert_eq!(
+            parse_after("run other\n", &before).unwrap_err().to_string(),
+            "line 1: no instance other is started above"
+        );
+    }
+
+    #[test]
+    fn instances_can_be_trusted_and_grants_given() {
+        let graph = parse(
+            "component s = system/store.wasm\n\
+             instance store = s restart trusted\n\
+             instance egress = s trusted\n\
+             grant contacts user:contacts squire.test once\n\
+             grant contacts private squire.test session\n",
+        )
+        .unwrap();
+        let trust: Vec<(bool, bool)> = graph
+            .steps
+            .iter()
+            .filter_map(|s| match s.kind {
+                StepKind::Instance { restart, trusted, .. } => Some((restart, trusted)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(trust, [(true, true), (false, true)]);
+        assert_eq!(
+            graph.steps[3].kind,
+            StepKind::Grant {
+                app: "contacts",
+                label: "user:contacts",
+                host: "squire.test",
+                once: true
+            }
+        );
+        assert!(matches!(graph.steps[4].kind, StepKind::Grant { once: false, .. }));
+    }
+
+    #[test]
     fn malformed_steps_are_errors() {
-        let expected = "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE or keep-compiled INSTANCE";
+        let expected = "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE, keep-compiled INSTANCE or grant APP LABEL HOST once|session";
         assert_eq!(error("start x"), format!("line 1: {expected}"));
         assert_eq!(error("spawn"), format!("line 1: {expected}"));
         assert_eq!(error("component a a.wasm"), format!("line 1: {expected}"));
@@ -500,8 +627,17 @@ mod tests {
         );
         assert_eq!(
             error("component a = a.wasm\ninstance x = a forever"),
-            "line 2: an instance can only be followed by restart"
+            "line 2: an instance can only be followed by restart, trusted, or both"
         );
+        assert_eq!(
+            error("component a = a.wasm\ninstance x = a trusted restart"),
+            "line 2: an instance can only be followed by restart, trusted, or both"
+        );
+        assert_eq!(
+            error("grant a b c forever"),
+            "line 1: a grant lasts once or session"
+        );
+        assert_eq!(error("grant a b c"), format!("line 1: {expected}"));
         assert_eq!(
             error("component a = a.wasm\ninstance x = a\n  d <- kernel uart extra"),
             "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE"

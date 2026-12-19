@@ -20,7 +20,10 @@
 //!   old versions stay (until pruning comes), and a version can be read or
 //!   reverted to.
 //! - Labels and other attributes in extended attributes on pointer files
-//!   (`user.squire.labels`).
+//!   (`user.squire.labels`). A folder can have labels too: then the files
+//!   made in it get them in place of their zone's (the taint and grants
+//!   milestone: a `Contacts` folder labeled `user:contacts`). Labels are
+//!   only ever added.
 //! - `compile-cache`: the system zone's compiled components, plain files
 //!   named by cache key, which only the kernel uses.
 //! - `tmp`: blobs being written, in as many transactions as their size
@@ -295,29 +298,48 @@ impl Store {
         })
     }
 
-    /// Make the file `place`, empty, with its zone's labels. Its folder has
-    /// to exist.
+    /// Make the file `place`, empty, with the labels a new file there
+    /// gets (see [`Store::labels`]). Its folder has to exist.
     pub fn create_file(&mut self, place: &Place) -> Result<(), Error> {
+        self.create_labeled_file(place, &[])
+    }
+
+    /// Like [`Store::create_file`], with `extra` labels too.
+    pub fn create_labeled_file(&mut self, place: &Place, extra: &[String]) -> Result<(), Error> {
         let (parent, _) = place.split().ok_or_else(|| error("a zone is a folder"))?;
+        layout::check_labels(extra)?;
         self.change(|s| {
             s.folder(parent)?;
             if s.exists(&place.path)? {
                 return Err(error("there is something with that name already"));
             }
-            s.new_pointer(place)
+            s.new_pointer(place, extra)
         })
     }
 
-    /// The file `place`'s labels.
+    /// The labels of the file or folder `place`. A file has its labels
+    /// from when it was made, and those added since. A folder has only
+    /// those added to it: a file made in it gets them, and those of the
+    /// folders around it in its zone, or its zone's labels if they have
+    /// none.
     pub fn labels(&mut self, place: &Place) -> Result<Vec<String>, Error> {
         self.read_only(|s| {
-            s.pointer(&place.path)?;
-            let labels =
-                s.fs.get_xattr(place.path.as_str(), LABELS)
-                    .map_err(ext4)?
-                    .unwrap_or_default();
-            let labels = String::from_utf8(labels).map_err(|_| error("a file's labels are corrupt"))?;
-            Ok(labels.lines().map(String::from).collect())
+            if s.kind_of(&place.path)?.is_none() {
+                return Err(error("there is no such file or folder"));
+            }
+            s.labels_of(&place.path)
+        })
+    }
+
+    /// Add `labels` to the file or folder `place`. Labels are never taken
+    /// away: that would release what they keep in.
+    pub fn add_labels(&mut self, place: &Place, labels: &[String]) -> Result<Vec<String>, Error> {
+        layout::check_labels(labels)?;
+        self.change(|s| {
+            if s.kind_of(&place.path)?.is_none() {
+                return Err(error("there is no such file or folder"));
+            }
+            s.add_labels_at(&place.path, labels)
         })
     }
 
@@ -348,7 +370,14 @@ impl Store {
     /// does not exist. Returns the version's number. If the store fails
     /// halfway, the file is as it was.
     pub fn write(&mut self, place: &Place, data: &[u8]) -> Result<u32, Error> {
+        self.write_labeled(place, data, &[])
+    }
+
+    /// Like [`Store::write`], adding `extra` to the file's labels: the
+    /// labels of the data, which the file keeps from then on.
+    pub fn write_labeled(&mut self, place: &Place, data: &[u8], extra: &[String]) -> Result<u32, Error> {
         let (parent, _) = place.split().ok_or_else(|| error("a zone is a folder"))?;
+        layout::check_labels(extra)?;
         // Check first, so that nothing is written for a write that fails.
         let new = self.read_only(|s| {
             s.folder(parent)?;
@@ -361,7 +390,9 @@ impl Store {
         let version = Version::of(data);
         self.put_blob(&version, data, |s| {
             if new {
-                s.new_pointer(place)?;
+                s.new_pointer(place, extra)?;
+            } else if !extra.is_empty() {
+                s.add_labels_at(&place.path, extra)?;
             }
             let mut pointer = s.pointer(&place.path)?;
             pointer.versions.push(version.clone());
@@ -694,13 +725,57 @@ impl Store {
         dir.link(entry_name(name)?, new.inode_mut()).map_err(ext4)
     }
 
-    /// Make the pointer file for the new file `place`, with no versions and
-    /// its zone's labels.
-    fn new_pointer(&mut self, place: &Place) -> Result<(), Error> {
+    /// Make the pointer file for the new file `place`, with no versions,
+    /// the labels of the folders it is in (up to its zone), or its zone's
+    /// if they have none, and `extra`.
+    fn new_pointer(&mut self, place: &Place, extra: &[String]) -> Result<(), Error> {
+        let mut labels = Vec::new();
+        let zone_root = zone_path(&place.zone);
+        let mut folder = place.path.as_str();
+        while let Some((parent, _)) = folder.rsplit_once('/') {
+            if parent.len() < zone_root.len() {
+                break;
+            }
+            labels.extend(self.labels_of(parent)?);
+            folder = parent;
+        }
+        if labels.is_empty() {
+            labels = place.zone.labels();
+        }
+        labels.extend(extra.iter().cloned());
+        labels.sort();
+        labels.dedup();
         self.make_file(&place.path, Pointer::default().to_text().as_bytes())?;
-        let labels = place.zone.labels().join("\n");
+        self.set_labels(&place.path, &labels)
+    }
+
+    /// The labels on the file or folder at `path`, which exists.
+    fn labels_of(&self, path: &str) -> Result<Vec<String>, Error> {
+        let labels = self.fs.get_xattr(path, LABELS).map_err(ext4)?.unwrap_or_default();
+        let labels = String::from_utf8(labels).map_err(|_| error("labels are corrupt"))?;
+        Ok(labels.lines().map(String::from).collect())
+    }
+
+    /// Add `labels` to those on the file or folder at `path`, which
+    /// exists, and return them all.
+    fn add_labels_at(&mut self, path: &str, labels: &[String]) -> Result<Vec<String>, Error> {
+        let mut all = self.labels_of(path)?;
+        all.extend(labels.iter().cloned());
+        all.sort();
+        all.dedup();
+        self.set_labels(path, &all)?;
+        Ok(all)
+    }
+
+    fn set_labels(&mut self, path: &str, labels: &[String]) -> Result<(), Error> {
+        if labels.len() > layout::MAX_LABELS {
+            return Err(error(format!(
+                "a file or folder has at most {} labels",
+                layout::MAX_LABELS
+            )));
+        }
         self.fs
-            .set_xattr(place.path.as_str(), LABELS, labels.as_bytes())
+            .set_xattr(path, LABELS, labels.join("\n").as_bytes())
             .map_err(ext4)
     }
 

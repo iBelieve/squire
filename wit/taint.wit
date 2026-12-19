@@ -1,0 +1,102 @@
+package squire:taint@0.1.0;
+
+/// Labels on data, and the user's grants that release them (the taint and
+/// grants milestone; the planning doc's "taint first, user grants to
+/// release").
+///
+/// The kernel keeps a set of labels for every instance: the labels of the
+/// data it has seen, such as `user:contacts`. They only grow. A call over a
+/// kernel link carries the caller's data to the callee, so an ordinary
+/// callee must hold every label the caller holds, or the call fails; and
+/// the reply carries the callee's data back, so the caller takes on the
+/// callee's labels. A tainted instance's exits close: it can still reach
+/// the console and the instances that hold its labels already, and those
+/// init's graph trusts with labeled data.
+///
+/// A label is 1 to 64 lowercase letters, digits and `: . _ -`, starting
+/// with a letter. The store labels files; `*` stands for every label, which
+/// an instance holds once it has taken on more than 32.
+
+/// For instances that init's graph trusts with labeled data (`trusted`),
+/// such as the store and egress: they keep labels per object rather than
+/// taking them on, so they need to know who calls them. Only a trusted
+/// instance can be linked to this.
+interface caller {
+  /// The name of the instance calling now through a kernel link, or none
+  /// when no instance is (the kernel or init is).
+  name: func() -> option<string>;
+
+  /// The labels the caller holds now (none when there is no caller).
+  labels: func() -> list<string>;
+
+  /// Taint the caller with `labels`, before handing it data with those
+  /// labels. Nothing happens when there is no caller, or it is trusted. An
+  /// error, and nothing done, if one is not a label.
+  taint: func(labels: list<string>) -> result<_, string>;
+}
+
+/// For egress: the one place where data leaves the machine. Only a trusted
+/// instance can be linked to this.
+interface release {
+  /// The caller is about to send data to `host` (a name, lowercase): may it?
+  /// It may if it holds no labels, or if the user's grants release every
+  /// label it holds to `host` for it. Returns the labels released, and
+  /// uses up the grants for once that it took. The kernel logs every
+  /// release and every refusal in the audit log. An error, with the
+  /// labels that no grant releases, if not.
+  release: func(host: string) -> result<list<string>, string>;
+}
+
+/// The user's grants, and the audit log: for the trusted console (the
+/// shell), and for init's graph. Whoever holds this speaks for the user.
+interface grants {
+  /// How long a grant lasts.
+  enum duration {
+    /// For one release: one connection.
+    once,
+    /// Until the machine restarts, or it is revoked.
+    session,
+  }
+
+  record grant {
+    id: u32,
+    /// The instance it releases data for, by name.
+    app: string,
+    label: string,
+    /// Where to: a host name.
+    host: string,
+    duration: duration,
+  }
+
+  /// Release `label` to `host` for the instance `app` (by name), and
+  /// return the grant's id. An error if `label` is not a label, `host` not
+  /// a host name, or there are too many grants (64).
+  give: func(app: string, label: string, host: string, duration: duration) -> result<u32, string>;
+
+  /// Take back the grant `id`. It stops future releases; what was sent is
+  /// gone.
+  revoke: func(id: u32) -> result<_, string>;
+
+  /// The grants in force.
+  current: func() -> list<grant>;
+
+  /// One entry of the audit log.
+  record entry {
+    /// When, in seconds since 1970 (UTC).
+    time: u64,
+    app: string,
+    /// The labels it held.
+    labels: list<string>,
+    host: string,
+    /// Whether it was released; if not, it was refused.
+    released: bool,
+  }
+
+  /// The audit log, oldest first: the last 256 releases and refusals.
+  audit: func() -> list<entry>;
+
+  /// The labels the instance `app` holds, and whether it is trusted with
+  /// labeled data (then it holds none). An error if there is no such
+  /// instance.
+  labels: func(app: string) -> result<tuple<list<string>, bool>, string>;
+}

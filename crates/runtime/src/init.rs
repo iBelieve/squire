@@ -34,6 +34,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use squire_link::{Labels, Taint};
 use squire_sched::Handle;
 use wasmtime::component::{HasSelf, Linker, Resource};
 use wasmtime::{Result, Store, bail};
@@ -46,6 +47,7 @@ mod bindings {
             "../../wit/hw.wit",
             "../../wit/virtio.wit",
             "../../wit/launch.wit",
+            "../../wit/taint.wit",
             "../../wit/init.wit",
         ],
         world: "squire:init/init",
@@ -53,6 +55,7 @@ mod bindings {
         exports: { default: async },
         with: {
             "squire:console/console": crate::console::squire::console::console,
+            "squire:taint/grants": crate::capabilities::squire::taint::grants,
             "squire:init/kernel.component": crate::instances::Loaded,
             "squire:init/kernel.instance": crate::instances::Running,
         },
@@ -99,10 +102,18 @@ pub(crate) async fn run(
     console::squire::console::console::add_to_linker::<_, HasSelf<Guest>>(&mut linker, |init| {
         &mut init.guest
     })?;
+    crate::capabilities::squire::taint::grants::add_to_linker::<_, HasSelf<Guest>>(&mut linker, |init| {
+        &mut init.guest
+    })?;
     kernel::add_to_linker::<_, HasSelf<Init>>(&mut linker, |init| init)?;
+    // Init is not linked through the kernel, so it is no one's caller: it
+    // holds no labels, and passes none on.
+    let mut guest = Guest::new(platform, &scheduler, "init", Taint::new("init", true), &budget);
+    let context = Context::new(platform, scheduler, budget, compiler);
+    guest.context = Some(context.clone());
     let init = Init {
-        guest: Guest::new(platform, &scheduler, "init", &budget),
-        context: Context::new(platform, scheduler, budget, compiler),
+        guest,
+        context,
         files,
         components: Table::new(MAX_COMPONENTS),
         instances: Table::new(MAX_HANDLES),
@@ -229,6 +240,7 @@ impl kernel::HostInstance for Init {
         component: Resource<Loaded>,
         links: Vec<Link>,
         on_trap: OnTrap,
+        trusted: bool,
     ) -> Result<Result<Resource<Running>, String>> {
         if self.instances.is_full() {
             return Ok(Err(format!("too many instances (at most {MAX_HANDLES})")));
@@ -261,7 +273,11 @@ impl kernel::HostInstance for Init {
         }
         let loaded = self.components.get(&component)?;
         let restart = matches!(on_trap, OnTrap::Restart);
-        match self.context.start(name, loaded, providers, restart, 0).await {
+        let started = self
+            .context
+            .start(name, loaded, providers, restart, 0, trusted, &Labels::Empty)
+            .await;
+        match started {
             Ok(running) => self.instances.insert(running),
             Err(e) => Ok(Err(e)),
         }

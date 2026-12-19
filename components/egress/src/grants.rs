@@ -1,13 +1,10 @@
 //! Grants: the hosts a client may reach, by name, as init's graph lists
 //! them.
 //!
-//! This is where the taint and grants milestone plugs in. A grant there
-//! releases data carrying certain labels to a host: a component tainted
-//! with a label may reach only the hosts a grant releases that label to.
-//! For now no component is tainted, and a grant releases nothing
-//! ([`Grant::releases`] is empty), so a grant is plain permission to reach
-//! the host; [`Grants::check`] already takes the client's labels, and
-//! refuses a client whose labels a grant does not release.
+//! These are permission to reach a host at all. Whether a tainted client's
+//! data may go there too is the user's grants' business, which the kernel
+//! keeps (the taint and grants milestone, `squire:taint/release`): egress
+//! asks it after these say yes, and before anything leaves.
 
 use std::net::Ipv4Addr;
 
@@ -19,9 +16,6 @@ pub struct Grants(Vec<Grant>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     pub pattern: Pattern,
-    /// The labels of data that may go to the host (the taint and grants
-    /// milestone). None yet.
-    pub releases: Vec<String>,
 }
 
 /// What a grant names.
@@ -106,35 +100,19 @@ impl Pattern {
 
 impl Grants {
     pub fn add(&mut self, pattern: Pattern) {
-        self.0.push(Grant {
-            pattern,
-            releases: Vec::new(),
-        });
+        self.0.push(Grant { pattern });
     }
 
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// The grant that lets a client whose data carries `labels` reach
-    /// `host`, if there is one.
-    pub fn check(&self, host: &Host, labels: &[String]) -> Result<&Grant, String> {
-        let mut matching = self
-            .0
+    /// The grant that lets a client reach `host`, if there is one.
+    pub fn check(&self, host: &Host) -> Result<&Grant, String> {
+        self.0
             .iter()
-            .filter(|grant| grant.pattern.matches(host))
-            .peekable();
-        if matching.peek().is_none() {
-            return Err(format!("{host} is not granted"));
-        }
-        matching
-            .find(|grant| labels.iter().all(|label| grant.releases.contains(label)))
-            .ok_or_else(|| {
-                format!(
-                    "{host} is granted, but not for data labeled {}",
-                    labels.join(", ")
-                )
-            })
+            .find(|grant| grant.pattern.matches(host))
+            .ok_or_else(|| format!("{host} is not granted"))
     }
 }
 
@@ -151,7 +129,7 @@ mod tests {
     }
 
     fn allowed(grants: &Grants, host: &str) -> bool {
-        grants.check(&Host::parse(host).unwrap(), &[]).is_ok()
+        grants.check(&Host::parse(host).unwrap()).is_ok()
     }
 
     #[test]
@@ -204,19 +182,6 @@ mod tests {
     fn no_grants_reach_nothing_and_say_so() {
         let grants = Grants::default();
         let host = Host::parse("example.com").unwrap();
-        assert_eq!(
-            grants.check(&host, &[]).unwrap_err(),
-            "example.com is not granted"
-        );
-    }
-
-    #[test]
-    fn labeled_data_needs_a_grant_that_releases_it() {
-        let grants = grants(&["example.com"]);
-        let host = Host::parse("example.com").unwrap();
-        assert_eq!(
-            grants.check(&host, &["health".to_string()]).unwrap_err(),
-            "example.com is granted, but not for data labeled health"
-        );
+        assert_eq!(grants.check(&host).unwrap_err(), "example.com is not granted");
     }
 }

@@ -35,6 +35,12 @@
 //! where the function has one), and the instance stays stopped or a fresh
 //! one takes its place, up to [`MAX_RESTARTS`] times a minute.
 //!
+//! Every instance carries labels (the taint and grants milestone,
+//! [`squire_link::taint`]), which kernel links move with the data they
+//! carry. Init can start an instance trusted with labeled data, and the
+//! kernel serves those the caller's labels, egress the user's grants, and
+//! the shell and init the grants and the audit log ([`taint`]).
+//!
 //! All of it runs as tasks on the kernel's scheduler (milestone 6). Every
 //! call into WebAssembly is async: a guest gives the CPU back when it waits
 //! (for a timer, or for a busy component it calls) and when the timer
@@ -53,6 +59,7 @@ mod init;
 mod instances;
 mod launch;
 mod table;
+mod taint;
 pub mod virtio;
 
 pub use compiler::{Code, Engines};
@@ -63,7 +70,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use squire_link::Links;
+use squire_link::{Links, Taint};
 use squire_sched::Handle;
 use wasmtime::component::{Accessor, Component, HasSelf, Linker};
 use wasmtime::{
@@ -89,6 +96,7 @@ mod capabilities {
             "../../wit/hw.wit",
             "../../wit/virtio.wit",
             "../../wit/launch.wit",
+            "../../wit/taint.wit",
             "../../wit/init.wit",
         ],
         world: "squire:init/capabilities",
@@ -194,6 +202,27 @@ const TIMER: &str = "squire:clock/timer@0.1.0";
 const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
 /// The launcher interface, which the kernel provides.
 const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
+
+/// Who is calling, for an instance trusted with labeled data, which the
+/// kernel provides (see [`taint`]).
+const CALLER: &str = "squire:taint/caller@0.1.0";
+
+/// Releasing labeled data to a host, for egress, which the kernel
+/// provides only to a trusted instance (see [`taint`]).
+const RELEASE: &str = "squire:taint/release@0.1.0";
+
+/// The user's grants and the audit log, which the kernel provides (see
+/// [`taint`]).
+const GRANTS: &str = "squire:taint/grants@0.1.0";
+
+/// The interfaces only an instance trusted with labeled data can be
+/// linked to.
+const TRUSTED_ONLY: [&str; 2] = [CALLER, RELEASE];
+
+/// The interfaces a launcher never passes on: those that speak for the
+/// user, and those only trusted instances get (which launched ones are
+/// not).
+const NOT_PASSED_ON: [&str; 3] = [CALLER, RELEASE, GRANTS];
 
 /// The device interface, which the kernel provides with a device.
 const DEVICE: &str = "squire:hw/device@0.1.0";
@@ -316,6 +345,12 @@ pub unsafe fn boot(
 /// the device it drives, if it is a driver.
 struct Guest {
     name: String,
+    /// Its labels, which kernel links move with its data. The same for
+    /// every instance that takes its place when it traps.
+    taint: Arc<Taint>,
+    /// What starts instances, with the user's grants: for the `release`
+    /// and `grants` interfaces.
+    context: Option<Arc<instances::Context>>,
     limits: Limits,
     links: Links<Guest>,
     /// Declared before `buffers`, so a virtio device is reset before any
@@ -342,12 +377,21 @@ struct Guest {
 pub const MAX_TIMERS: usize = 256;
 
 impl Guest {
-    /// The data for the guest `name`, taking memory from `budget`.
-    fn new(platform: &'static dyn Platform, scheduler: &Handle, name: &str, budget: &Budget) -> Guest {
+    /// The data for the guest `name`, with the labels `taint`, taking
+    /// memory from `budget`.
+    fn new(
+        platform: &'static dyn Platform,
+        scheduler: &Handle,
+        name: &str,
+        taint: Arc<Taint>,
+        budget: &Budget,
+    ) -> Guest {
         Guest {
             name: name.into(),
+            links: Links::new(taint.clone(), scheduler.clone(), Default::default()),
+            taint,
+            context: None,
             limits: Limits::new(budget),
-            links: Links::new(scheduler.clone(), Default::default()),
             device: None,
             buffers: table::Table::new(virtio::MAX_BUFFERS),
             dma_used: 0,
@@ -430,6 +474,9 @@ fn link_to_kernel(linker: &mut Linker<Guest>, interface: &str) -> Result<()> {
         TIMER => capabilities::squire::clock::timer::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         WALL_CLOCK => capabilities::squire::clock::wall_clock::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         LAUNCHER => capabilities::squire::launch::launcher::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
+        CALLER => capabilities::squire::taint::caller::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
+        RELEASE => capabilities::squire::taint::release::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
+        GRANTS => capabilities::squire::taint::grants::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
         DEVICE | VIRTIO_DEVICE => bail!("the kernel provides {interface} only with a device"),
         _ if DEVICE_TYPES.contains(&interface) || VIRTIO_TYPES.contains(&interface) => {
             bail!("the kernel provides {interface} with a device")

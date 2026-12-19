@@ -22,7 +22,12 @@
 # server this script runs on the host (tools/net-test-server.py), with a
 # certificate from a root made for the test; a host with the wrong
 # certificate and one that was never granted are refused, the latter before
-# it is even looked up (the network milestone). Then system/tests/gc.graph
+# it is even looked up (the network milestone). On the same card, the
+# contacts app stores a contact in the Contacts folder the disk starts
+# with (labeled user:contacts), lists the contacts, which taints it, and
+# then cannot send them to the HTTPS server until a grant releases
+# user:contacts to it, once; the grant used, it is refused again (the
+# taint and grants milestone). Then system/tests/gc.graph
 # runs a component that uses the WebAssembly GC proposal
 # (system/tests/gc.wat): its objects outlive garbage collections, and a
 # second instance that keeps everything alive traps when its GC heap
@@ -248,7 +253,7 @@ wait_for_match() {
 # the driver. Each step waits for the one before to show. Writes
 # $typing/done when it is through.
 typist() {
-    wait_for_line "wasm: init failed: 10 steps failed" || return 0
+    wait_for_line "wasm: init failed: 12 steps failed" || return 0
     printf 'help\r'
     wait_for_line "  echo TEXT         print TEXT" || return 0
     printf 'ech\x7fho hello,  squire\r'
@@ -339,6 +344,19 @@ typist() {
     wait_for_line "note.txt version 3 is version 1 again" || return 0
     printf 'versions note.txt\r'
     wait_for_line "labels: private" || return 0
+    # Labels and grants: the contacts folder and what the contacts app
+    # stored in it, which the shell reads without taking on its label;
+    # the audit log of what the contacts app sent, or tried to.
+    printf 'labels Contacts\r'
+    wait_for_line "Contacts: user:contacts" || return 0
+    printf 'cat Contacts/Ada\r'
+    wait_for_line "Ada <ada@example.com>" || return 0
+    printf 'taint shell\r'
+    wait_for_line "shell is trusted with labeled data, and holds none" || return 0
+    printf 'audit\r'
+    wait_for_match "^[0-9-]{10} [0-9:]{8}  released: user:contacts to squire\.test for contacts\$" || return 0
+    printf 'grants\r'
+    wait_for_line "     contacts has the folder Contacts" || return 0
     # Components from the disk, while the system runs.
     printf 'cd apps\r'
     printf 'run hello.wasm disk\r'
@@ -452,7 +470,7 @@ expected=(
     "wasm: compiled virtio-blk ("
     "[init] started disk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
     "wasm: compiled store ("
-    "[init] started store (restarts if it traps): console <- kernel, block-device <- disk"
+    "[init] started store (restarts if it traps, trusted with labeled data): console <- kernel, block-device <- disk, caller <- kernel"
     "wasm: keeping compiled components on disk, through store"
     "[disk] virtio-blk driver ready: 256 MiB"
     "[store] opened the disk (256 MiB)"
@@ -466,10 +484,10 @@ expected=(
     "wasm: compiled netstack ("
     "[init] started net (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng, link <- nic"
     "wasm: compiled egress ("
-    "[init] started shell-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng, sockets <- net"
+    "[init] started shell-egress (trusted with labeled data): console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng, sockets <- net, caller <- kernel, release <- kernel"
     "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: compiled shell ("
-    "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, compiler <- lang, clock <- kernel, files <- store, zones <- store, launcher <- kernel"
+    "[init] started shell (trusted with labeled data): console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, compiler <- lang, clock <- kernel, files <- store, zones <- store, launcher <- kernel, grants <- kernel"
     "[init] spawned shell"
     "[init] following system/demos.graph"
     "wasm: compiled hello ("
@@ -547,7 +565,7 @@ expected=(
     "[init] started rng-3 (restarts if it traps): console <- kernel, device <- kernel virtio-rng-3"
     "[init] started nic-2 (restarts if it traps): console <- kernel, device <- kernel virtio-net-2"
     "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2"
-    "[init] started test-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2"
+    "[init] started test-egress (trusted with labeled data): console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2, caller <- kernel, release <- kernel"
     "[test-egress] configured: 2 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
     "wasm: compiled fetch ("
     "[init] started fetch: console <- kernel, egress <- test-egress"
@@ -559,8 +577,30 @@ expected=(
     "[fetch] third line"
     "[init] fetch finished"
     # A certificate for another name, and a name never granted.
-    "[init] line 43: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
-    "[init] line 47: fetch failed: elsewhere.test is not granted"
+    "[init] line 45: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
+    "[init] line 49: fetch failed: elsewhere.test is not granted"
+    # Taint and grants: the contacts app stores a contact, lists them
+    # (which taints it), and cannot send them until a grant releases their
+    # label to the host, once.
+    "[init] started contacts-egress (trusted with labeled data): console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2, caller <- kernel, release <- kernel"
+    "[contacts-egress] configured: 1 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
+    "wasm: compiled contacts ("
+    "[init] started contacts: console <- kernel, files <- store, granted <- store, egress <- contacts-egress"
+    "[contacts] stored Ada"
+    "[init] contacts finished"
+    "[contacts] Ada <ada@example.com>"
+    "[contacts] 1 contacts"
+    "[init] contacts finished"
+    "taint: refused: contacts holds data labeled user:contacts, which no grant releases to squire.test"
+    "[init] line 79: contacts failed: contacts holds data labeled user:contacts, which no grant releases to squire.test"
+    "taint: init granted user:contacts to squire.test for contacts, once"
+    "[init] grant 1: user:contacts may go to squire.test for contacts"
+    "taint: released user:contacts to squire.test for contacts"
+    "[contacts-egress] connected to squire.test (10.0.2.2:$https_port) with TLS 1.3, TLS13_"
+    "[contacts] sent 22 bytes of contacts to squire.test"
+    "[init] contacts finished"
+    "taint: refused: contacts holds data labeled user:contacts, which no grant releases to squire.test"
+    "[init] line 84: contacts failed: contacts holds data labeled user:contacts, which no grant releases to squire.test"
     # A component that uses the GC proposal: Winch cannot compile it, so
     # Cranelift does. Its objects outlive collections and moves, and a
     # second instance that keeps everything alive traps when its GC heap
@@ -578,8 +618,8 @@ expected=(
     "[gc-hog] keeping 64 KiB arrays alive until the GC heap is full"
     "wasm: gc-hog trapped: GC heap out of memory: "
     "[init] line 15: gc-hog failed: trapped: GC heap out of memory: "
-    "wasm: init failed: 10 steps failed"
-    "wasm: compiled 19 components, found 1 in the compile cache and 0 on disk"
+    "wasm: init failed: 12 steps failed"
+    "wasm: compiled 20 components, found 1 in the compile cache and 0 on disk"
     # help
     "commands:"
     "  echo TEXT         print TEXT"
@@ -626,6 +666,14 @@ expected=(
     "v1            5 bytes  a7937b64b8caa58f"
     "v2            6 bytes  16367aacb67a4a01"
     "v3            5 bytes  a7937b64b8caa58f"
+    # labels and grants
+    "Contacts: user:contacts"
+    "Ada <ada@example.com>"
+    "shell is trusted with labeled data, and holds none"
+    "refused: user:contacts to squire.test for contacts"
+    "released: user:contacts to squire.test for contacts"
+    "refused: user:contacts to squire.test for contacts"
+    "     contacts has the folder Contacts"
     # hello.wasm from the disk (the same bytes as the demo's, so the
     # compile cache has it)
     "wasm: hello ("
@@ -676,7 +724,7 @@ grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 co
 # with Cranelift in the background (the shell too, if there was time).
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 20 && baseline == 18)) || fail "expected 18 of 20 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 21 && baseline == 19)) || fail "expected 19 of 21 components compiled to baseline code, got $baseline of $compiled"
 grep -qE "^wasm: compiled gc \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
     fail "expected the GC component compiled with Cranelift"
 grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
@@ -690,7 +738,7 @@ grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{
 # The milestone 6 check: with init done, both spinners kept counting, each
 # printing a line about once a second, though neither ever waits. Their
 # counts only go up.
-after_init=$(sed -n '/^wasm: init failed: 10 steps failed$/,$p' <<<"$serial")
+after_init=$(sed -n '/^wasm: init failed: 12 steps failed$/,$p' <<<"$serial")
 # The shell printed 40 random bytes, 32 to a line. Other tasks (the
 # spinners, the background compiler) may log between the two lines.
 sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
@@ -718,9 +766,18 @@ grep -B1 -F "wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction ex
 dns_asked=$(sort -u "$net/dns.log" 2>/dev/null | tr '\n' ' ')
 [[ "$dns_asked" == "squire.test wrong-name.test " ]] ||
     fail "expected DNS questions for squire.test and wrong-name.test only, got: $dns_asked"
-for request_line in "GET /hello HTTP/1.1" "Host: squire.test:$https_port" "User-Agent: Squire"; do
+for request_line in "GET /hello HTTP/1.1" "Host: squire.test:$https_port" "User-Agent: Squire" "POST /contacts HTTP/1.1"; do
     grep -qxF "$request_line" "$net/http.log" 2>/dev/null || fail "expected \"$request_line\" in the HTTPS server's log"
 done
+# The contacts went out once: when a grant released them, and not before
+# or after.
+posted=$(cat "$net/posted.log" 2>/dev/null || true)
+[[ "$posted" == "Ada <ada@example.com>" ]] ||
+    fail "expected the contacts posted once, got: $posted"
+[[ $(grep -cxF "taint: released user:contacts to squire.test for contacts" <<<"$serial") -eq 1 ]] ||
+    fail "expected one release of user:contacts"
+[[ $(grep -cxF "taint: refused: contacts holds data labeled user:contacts, which no grant releases to squire.test" <<<"$serial") -eq 2 ]] ||
+    fail "expected two refusals for contacts"
 for spinner in spinner-1 spinner-2; do
     rounds=$(sed -n "s/^\[$spinner\] [0-9]* s: \([0-9]*\) rounds\$/\1/p" <<<"$after_init")
     lines=$(grep -c . <<<"$rounds" || true)
@@ -745,11 +802,13 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 17: rogue failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
 [init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
-[init] line 43: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
-[init] line 47: fetch failed: elsewhere.test is not granted
+[init] line 45: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
+[init] line 49: fetch failed: elsewhere.test is not granted
+[init] line 79: contacts failed: contacts holds data labeled user:contacts, which no grant releases to squire.test
+[init] line 84: contacts failed: contacts holds data labeled user:contacts, which no grant releases to squire.test
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131112 bytes
 [init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131112 bytes
-wasm: init failed: 10 steps failed
+wasm: init failed: 12 steps failed
 wasm: serial trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
@@ -816,4 +875,4 @@ failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$s
 $failures"
 log=$first_log
 
-echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"
+echo "PASS: kernel booted; the native compiler compiled each component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped in Winch's code on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; the contacts app, tainted by reading its labeled folder, was refused sending its contacts until a grant released their label to the host once, and refused again after, every answer in the audit log; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot loaded the components compiled in the first from the disk, and the saved file was there"

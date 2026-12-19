@@ -23,12 +23,14 @@ instance net-2 = netstack restart
     entropy <- rng-3
     link <- nic-2
 component egress = services/egress.wasm
-instance test-egress = egress
+instance test-egress = egress trusted
     console <- kernel
     clock <- kernel
     wall-clock <- kernel
     entropy <- rng-3
     sockets <- net-2
+    caller <- kernel
+    release <- kernel
 run test-egress allow squire.test wrong-name.test dns 10.0.2.2:@DNS_PORT@ trust @TEST_ROOT@
 component fetch = apps/fetch.wasm
 instance fetch = fetch
@@ -45,3 +47,38 @@ run fetch https://wrong-name.test:@HTTPS_PORT@/hello
 # A name that was never granted: refused before it is looked up, so the
 # DNS server never hears of it (tools/qemu-test.sh checks).
 run fetch https://elsewhere.test:@HTTPS_PORT@/hello
+
+# Taint and grants: the contacts app, with an egress instance of its own,
+# and the store from system/boot.graph, which gives it the folder Contacts
+# the disk starts with (labeled user:contacts, and granted to contacts in
+# the system zone's folder-grants).
+instance contacts-egress = egress trusted
+    console <- kernel
+    clock <- kernel
+    wall-clock <- kernel
+    entropy <- rng-3
+    sockets <- net-2
+    caller <- kernel
+    release <- kernel
+run contacts-egress allow squire.test dns 10.0.2.2:@DNS_PORT@ trust @TEST_ROOT@
+component contacts = apps/contacts.wasm
+instance contacts = contacts
+    console <- kernel
+    files <- store
+    granted <- store
+    egress <- contacts-egress
+
+# Storing a contact reads nothing, so it taints nothing; the file gets
+# its folder's label.
+run contacts add Ada ada@example.com
+# Listing reads the contacts: from now on contacts holds data labeled
+# user:contacts.
+run contacts list
+# So egress refuses to send for it: no grant releases that label to
+# squire.test. Refused before the name is looked up.
+run contacts send https://squire.test:@HTTPS_PORT@/contacts
+# Until the user grants it, once.
+grant contacts user:contacts squire.test once
+run contacts send https://squire.test:@HTTPS_PORT@/contacts
+# Used up: refused again. (The shell's audit command shows all three.)
+run contacts send https://squire.test:@HTTPS_PORT@/contacts
