@@ -583,7 +583,7 @@ impl Interp {
             match value {
                 Value::Object(object) if object.resource => {
                     let method = format!("{}.drop", object.name);
-                    if let Some(f) = self.global(&*method) {
+                    if let Some(f) = self.global(&method) {
                         let dropped = self.call_once(&f, vec![Value::Object(object.clone())]);
                         if first.is_ok() {
                             first = dropped.map(drop);
@@ -873,7 +873,7 @@ impl Interp {
                 let value = self
                     .now(left, env)
                     .and_then(|l| Ok((l, self.now(right, env)?)))
-                    .and_then(|(l, r)| Ok(self.binary(*op, l, r)?));
+                    .and_then(|(l, r)| self.binary(*op, l, r));
                 self.depth.set(depth);
                 value?
             }
@@ -900,7 +900,7 @@ impl Interp {
             Expr::Binary(op, left, right) => self.counted(async move {
                 let l = self.expr(left, env).await?;
                 let r = self.expr(right, env).await?;
-                Ok(self.binary(*op, l, r)?)
+                self.binary(*op, l, r)
             }),
             _ => self.counted(self.eval(expr, env)),
         }
@@ -1257,8 +1257,9 @@ impl Interp {
         Ok(match expr {
             Expr::Call(callee, args, new) => {
                 let args: Vec<&Expr> = args.iter().collect();
-                if let Some(f) = &*new.borrow() {
-                    return self.call_global(f, &args, env).await;
+                let new = new.borrow().clone();
+                if let Some(f) = new {
+                    return self.call_global(&f, &args, env).await;
                 }
                 match &**callee {
                     Expr::Var(name) => self.call_named(name, &args, env).await?,

@@ -76,6 +76,10 @@ pub struct Solved {
     pub deps: Vec<u32>,
 }
 
+/// For each class root: why it suspends, if it does, and the labels
+/// reaching it.
+type Reached = Vec<(Option<Why>, BTreeSet<(Rc<str>, u32)>)>;
+
 #[derive(Default)]
 pub struct Effects {
     nodes: Vec<Node>,
@@ -85,7 +89,7 @@ pub struct Effects {
     pub provisional: HashMap<Rc<str>, Provisional>,
     /// Once [`solve`](Self::solve) ran: whether each class root suspends
     /// (and why), and the labels reaching it.
-    solved: Option<Vec<(Option<Why>, BTreeSet<(Rc<str>, u32)>)>>,
+    solved: Option<Reached>,
 }
 
 impl Effects {
@@ -252,9 +256,9 @@ impl Effects {
     /// For each class root: whether it suspends (and why: the call that
     /// makes it, the nearest first), and the labels reaching it, through
     /// its class and calls.
-    fn reach(&self) -> Vec<(Option<Why>, BTreeSet<(Rc<str>, u32)>)> {
+    fn reach(&self) -> Reached {
         let n = self.nodes.len();
-        let mut out: Vec<(Option<Why>, BTreeSet<(Rc<str>, u32)>)> = (0..n)
+        let mut out: Reached = (0..n)
             .map(|i| {
                 let node = &self.nodes[i];
                 (node.suspends.clone(), node.labels.clone())

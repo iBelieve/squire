@@ -149,7 +149,18 @@ pub fn world_module(
     }
     let start = wit::start(&mut c, main);
     for (func, name) in desc.exports.iter().zip(&names.exports) {
-        let target = c.instance(&Rc::from(func.name.as_str()), vec![], vec![])?;
+        let fn_name = Rc::from(func.name.as_str());
+        let target = c.instance(&fn_name, vec![], vec![])?;
+        // An async export that can suspend runs as tasks, to the end.
+        let target = match checker.globals()[&fn_name].scheme.suspends() {
+            true => {
+                let params = func.params.iter().map(|t| c.val(&desc.squire_type(t))).collect();
+                let ret = func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t));
+                let ret = c.val(&ret);
+                wit::Target::Tasks(c.as_task(target, params, ret))
+            }
+            false => wit::Target::Call(target),
+        };
         let (export, post) = glue.export(&mut c, func, target, start)?;
         c.m.export_func(name, export);
         c.m.export_func(&format!("cabi_post_{name}"), post);
@@ -185,6 +196,16 @@ fn component_from(module: &[u8]) -> Vec<u8> {
     out.extend_from_slice(module);
     out.extend_from_slice(AFTER);
     out
+}
+
+/// An export's function, run as tasks (see [`Compiler::as_task`]).
+pub struct AsTask {
+    /// The function `run_program` runs.
+    pub run: u32,
+    /// The globals for the arguments.
+    pub args: Vec<u32>,
+    /// The global for the result.
+    pub result: u32,
 }
 
 /// How a type is laid out, once lowered.
@@ -456,6 +477,38 @@ impl<'a> Compiler<'a> {
             self.main_suspends = true;
         }
         Ok(main)
+    }
+
+    /// A function of the runtime's type for `run_program` that calls
+    /// `target` with the arguments in globals, and leaves its result in
+    /// another: for an export that can suspend.
+    fn as_task(&mut self, target: u32, params: Vec<ValType>, ret: ValType) -> AsTask {
+        use wasm_encoder::Instruction as I;
+        let global = |c: &mut Compiler, val: ValType| {
+            c.m.add_global(
+                GlobalType {
+                    val_type: val,
+                    mutable: true,
+                    shared: false,
+                },
+                zero(val),
+            )
+        };
+        let args: Vec<u32> = params.into_iter().map(|val| global(self, val)).collect();
+        let result = global(self, ret);
+        let run = self.m.add_func(rt::ty::main_fn);
+        let mut f = Function::new([]);
+        // Resuming, the arguments are the target's to restore: these go
+        // in again, unused.
+        for arg in &args {
+            f.instruction(&I::GlobalGet(*arg));
+        }
+        f.instruction(&I::Call(target));
+        f.instruction(&I::GlobalSet(result));
+        f.instruction(&I::End);
+        self.m.define_func(run, f);
+        self.m.declare(run);
+        AsTask { run, args, result }
     }
 
     /// `run(args: list<string>) -> result<_, string>`, as the canonical ABI
