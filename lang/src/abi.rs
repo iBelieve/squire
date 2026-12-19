@@ -42,6 +42,13 @@ pub enum AbiType {
     Result(Option<Box<AbiType>>, Option<Box<AbiType>>),
     /// A record or variant, by its index in the module's [`TypeDef`]s.
     Named(u32),
+    /// A handle owning a resource, by its index in the module's
+    /// [`TypeDef`]s (a [`TypeDef::Resource`]): Squire's resource value,
+    /// moved across.
+    Own(u32),
+    /// A handle lending a resource for the call: Squire's resource value,
+    /// lent.
+    Borrow(u32),
 }
 
 /// A record or variant (or WIT `enum`) of a module's imports and exports,
@@ -57,12 +64,25 @@ pub enum TypeDef {
         name: String,
         cases: Vec<(String, Option<AbiType>)>,
     },
+    /// A WIT `resource`. One the world imports is a Squire resource
+    /// holding its handle, which only generated code sees
+    /// ([`IMPORTED_HANDLE`]), with methods that call the imports. One it
+    /// exports is a class or resource the file defines; the component
+    /// keeps each one it hands out in a table, its index the handle's
+    /// representation.
+    Resource { name: String, imported: bool },
 }
+
+/// The field of an imported resource holding its handle. Only generated
+/// code can name a field starting with `__`.
+pub const IMPORTED_HANDLE: &str = "__handle";
 
 impl TypeDef {
     pub fn name(&self) -> &str {
         match self {
-            TypeDef::Record { name, .. } | TypeDef::Enum { name, .. } => name,
+            TypeDef::Record { name, .. } | TypeDef::Enum { name, .. } | TypeDef::Resource { name, .. } => {
+                name
+            }
         }
     }
 }
@@ -130,6 +150,66 @@ pub trait Memory {
     fn alloc(&mut self, size: u32, align: u32) -> Result<u32, String>;
     /// Free what [`alloc`](Self::alloc) (or `cabi_realloc`) gave.
     fn free(&mut self, ptr: u32, size: u32, align: u32);
+
+    /// The value of a resource of type `t` (an index in the module's
+    /// [`TypeDef`]s, a [`TypeDef::Resource`] named `name`), from the core
+    /// value `bits`: an imported resource's handle, or for an exported
+    /// one, a handle if `own` and its representation if lent. An
+    /// imported one is a Squire resource holding its handle; only the
+    /// component's table has an exported one ([`crate::module::Module`]).
+    fn lift_resource(
+        &mut self,
+        t: u32,
+        name: &str,
+        imported: bool,
+        own: bool,
+        bits: u32,
+    ) -> Result<Value, String> {
+        _ = (t, own);
+        match imported {
+            true => Ok(imported_resource(name, bits)),
+            false => Err(format!("{name} is exported, and only a module has its table")),
+        }
+    }
+
+    /// The core value of the resource `value`, of type `t`: the handle of
+    /// an imported one; a new handle owning an exported one.
+    fn lower_resource(
+        &mut self,
+        t: u32,
+        name: &str,
+        imported: bool,
+        own: bool,
+        value: &Value,
+    ) -> Result<u32, String> {
+        _ = (t, own);
+        match imported {
+            true => imported_handle(name, value),
+            false => Err(format!("{name} is exported, and only a module has its table")),
+        }
+    }
+}
+
+/// An imported resource holding `handle`.
+pub fn imported_resource(name: &str, handle: u32) -> Value {
+    let fields: Vec<(Rc<str>, Value)> =
+        vec![(IMPORTED_HANDLE.into(), Value::Sized(Width::U32, handle.into()))];
+    Value::Object(Rc::new(crate::value::Object {
+        name: name.into(),
+        fields: std::cell::RefCell::new(fields.into()),
+        resource: true,
+    }))
+}
+
+/// The handle an imported resource holds.
+pub fn imported_handle(name: &str, value: &Value) -> Result<u32, String> {
+    if let Value::Object(object) = value
+        && *object.name == *name
+        && let Some(Value::Sized(Width::U32, handle)) = object.get(IMPORTED_HANDLE)
+    {
+        return Ok(handle as u32);
+    }
+    Err(format!("expected a {name}, not {}", value.repr()))
 }
 
 fn align_to(n: u32, align: u32) -> u32 {
@@ -163,7 +243,7 @@ impl<'a> Abi<'a> {
             AbiType::Result(ok, err) => Some(Cases::Result(ok.as_deref(), err.as_deref())),
             AbiType::Named(i) => match self.def(*i) {
                 TypeDef::Enum { cases, .. } => Some(Cases::Enum(cases)),
-                TypeDef::Record { .. } => None,
+                TypeDef::Record { .. } | TypeDef::Resource { .. } => None,
             },
             _ => None,
         }
@@ -173,7 +253,7 @@ impl<'a> Abi<'a> {
     pub fn flatten(&self, ty: &AbiType, out: &mut Vec<Core>) {
         use AbiType::*;
         match ty {
-            Bool | S8 | U8 | S16 | U16 | S32 | U32 | Char => out.push(Core::I32),
+            Bool | S8 | U8 | S16 | U16 | S32 | U32 | Char | Own(_) | Borrow(_) => out.push(Core::I32),
             S64 | U64 => out.push(Core::I64),
             F32 => out.push(Core::F32),
             F64 => out.push(Core::F64),
@@ -238,7 +318,7 @@ impl<'a> Abi<'a> {
         match ty {
             Bool | S8 | U8 => (1, 1),
             S16 | U16 => (2, 2),
-            S32 | U32 | F32 | Char => (4, 4),
+            S32 | U32 | F32 | Char | Own(_) | Borrow(_) => (4, 4),
             S64 | U64 | F64 => (8, 8),
             String | List(_) => (8, 4),
             Named(i) if let TypeDef::Record { fields, .. } = self.def(*i) => {
@@ -305,6 +385,7 @@ impl<'a> Abi<'a> {
             F32 => Value::Float(f32::from_bits(next()? as u32) as f64),
             F64 => Value::Float(f64::from_bits(next()?)),
             Char => char_value(next()? as u32)?,
+            Own(t) | Borrow(t) => self.lift_resource(mem, ty, *t, next()? as u32)?,
             String | List(_) => {
                 let ptr = next()? as u32;
                 let len = next()? as u32;
@@ -333,6 +414,30 @@ impl<'a> Abi<'a> {
                 case_value(&cases, case, held)
             }
         })
+    }
+
+    /// The resource of type `t` whose handle (or representation) is
+    /// `bits`.
+    fn lift_resource(&self, mem: &mut dyn Memory, ty: &AbiType, t: u32, bits: u32) -> Result<Value, String> {
+        let TypeDef::Resource { name, imported } = self.def(t) else {
+            return Err("a handle of a type that is not a resource".into());
+        };
+        mem.lift_resource(t, name, *imported, matches!(ty, AbiType::Own(_)), bits)
+    }
+
+    /// The handle (or representation) of the resource `value`, of type
+    /// `t`.
+    fn lower_resource(
+        &self,
+        mem: &mut dyn Memory,
+        ty: &AbiType,
+        t: u32,
+        value: &Value,
+    ) -> Result<u32, String> {
+        let TypeDef::Resource { name, imported } = self.def(t) else {
+            return Err("a handle of a type that is not a resource".into());
+        };
+        mem.lower_resource(t, name, *imported, matches!(ty, AbiType::Own(_)), value)
     }
 
     /// A string or list at `ptr`, `len` bytes or items long.
@@ -397,6 +502,10 @@ impl<'a> Abi<'a> {
             F32 => Value::Float(f32::from_bits(int(mem, 4)? as u32) as f64),
             F64 => Value::Float(f64::from_bits(int(mem, 8)?)),
             Char => char_value(int(mem, 4)? as u32)?,
+            Own(t) | Borrow(t) => {
+                let bits = int(mem, 4)? as u32;
+                self.lift_resource(mem, ty, *t, bits)?
+            }
             String | List(_) => {
                 let words = int(mem, 8)?;
                 self.lift_buffer(mem, ty, words as u32, (words >> 32) as u32, owned)?
@@ -470,6 +579,7 @@ impl<'a> Abi<'a> {
             F32 => out.push((as_float(value)? as f32).to_bits() as u64),
             F64 => out.push(as_float(value)?.to_bits()),
             Char => out.push(as_char(value)? as u64),
+            Own(t) | Borrow(t) => out.push(self.lower_resource(mem, ty, *t, value)?.into()),
             String | List(_) => {
                 let (ptr, len) = self.lower_buffer(mem, ty, value, allocs)?;
                 out.extend([ptr as u64, len as u64]);
@@ -557,6 +667,10 @@ impl<'a> Abi<'a> {
             F32 => put(mem, (as_float(value)? as f32).to_bits() as u64, 4),
             F64 => put(mem, as_float(value)?.to_bits(), 8),
             Char => put(mem, as_char(value)? as u64, 4),
+            Own(t) | Borrow(t) => {
+                let bits = self.lower_resource(mem, ty, *t, value)?;
+                put(mem, bits.into(), 4)
+            }
             String | List(_) => {
                 let (p, len) = self.lower_buffer(mem, ty, value, allocs)?;
                 put(mem, p as u64 | (len as u64) << 32, 8)
@@ -657,6 +771,7 @@ fn type_word(ty: &AbiType) -> &'static str {
         AbiType::List(item) if **item == AbiType::U8 => "Bytes",
         AbiType::List(_) => "List",
         AbiType::Option(_) | AbiType::Result(..) | AbiType::Named(_) => "case or record",
+        AbiType::Own(_) | AbiType::Borrow(_) => "resource",
         _ => "Int",
     }
 }

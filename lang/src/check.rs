@@ -2119,6 +2119,20 @@ impl Checker {
             .retain(|_, owner| !defs.iter().any(|(_, def)| def.name == *owner));
         for (stmt, def) in &defs {
             self.line = stmt.line;
+            let fields: Vec<&Rc<str>> = match &def.body {
+                TypeBody::Record(fields) => fields.iter().map(|(f, _)| f).collect(),
+                TypeBody::Class(fields) | TypeBody::Resource(fields) => {
+                    fields.iter().map(|(f, ..)| f).collect()
+                }
+                TypeBody::Enum(_) => Vec::new(),
+            };
+            if !self.allow_host
+                && let Some(field) = fields.iter().find(|f| f.starts_with("__"))
+            {
+                return Err(format!(
+                    "{field}: names starting with __ are for the code made for a world's imports"
+                ));
+            }
             let body = match &def.body {
                 TypeBody::Record(fields) => Body::Record(
                     fields
@@ -3177,6 +3191,11 @@ impl Checker {
                 "{name} is an enum, not a record: make one with one of its cases"
             ));
         };
+        if def.iter().any(|(f, _)| f.starts_with("__")) {
+            return Err(format!(
+                "{name} is a resource the world imports: make one with {name}(...), if it has a constructor"
+            ));
+        }
         self.use_type(name);
         let ty = Ty::Named(name.clone(), Rc::new([]));
         for (field, value) in fields {
@@ -3226,6 +3245,11 @@ impl Checker {
     /// The type of `.field` of a `ty`.
     fn field_of(&mut self, ty: &Ty, field: &Rc<str>) -> Checked<Ty> {
         let ty = ty.clone();
+        if field.starts_with("__") {
+            return Err(format!(
+                "{field} is the world's: only the code made for a world's imports can use a field starting with __"
+            ));
+        }
         match self.concrete(&ty) {
             Ty::Named(name, args) => {
                 let info = self.type_info(&name).expect("a known type");
@@ -3640,10 +3664,18 @@ impl Checker {
         if !defined && self.allow_host && **name == *crate::module::HOST {
             // `__host(import, args...)`: its type is the import's, which
             // the generated function around it declares.
+            // Then which arguments the import takes for good, as bits.
             let index = args.first().ok_or("takes an import's index")?;
             self.expect(index, &Ty::Int, "the import's index")?;
-            for arg in &args[1..] {
-                self.expr(arg)?;
+            let Some(Expr::Int(owns, _)) = args.get(1) else {
+                return Err("__host takes which arguments it owns second, as a number".into());
+            };
+            let owns = *owns as u64;
+            for (i, arg) in args[2..].iter().enumerate() {
+                let ty = self.expr(arg)?;
+                if owns >> i.min(63) & 1 == 1 {
+                    self.consume(arg, &ty)?;
+                }
             }
             return Ok(self.fresh());
         }
