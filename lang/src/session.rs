@@ -140,6 +140,13 @@ impl Session {
                     printed.and(dropped)
                 }
                 (Ok(_), Shown::Defined(name, ty)) => self.interp.print(&format!("{name} : {ty}")),
+                (Ok(_), Shown::DefinedAll(defined)) => {
+                    let lines: Vec<String> = defined
+                        .iter()
+                        .map(|(name, ty)| format!("{name} : {ty}"))
+                        .collect();
+                    self.interp.print(&lines.join("\n"))
+                }
                 (Ok(_), Shown::Note(note)) => self.interp.print(&note),
                 (Ok(value), Shown::Nothing) => self.interp.finish_value(made.then_some(value)),
             };

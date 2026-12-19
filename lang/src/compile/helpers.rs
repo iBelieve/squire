@@ -386,7 +386,7 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
             Ty::Named(name, _) if c.checker.type_info(name).is_some_and(|info| info.class) => {
                 f.emit(I::I32Const(0));
             }
-            Ty::Named(..) => match c.lower(ty) {
+            Ty::Named(..) | Ty::Tuple(_) => match c.lower(ty) {
                 Lowered::Record { ty: st, fields } => {
                     for (i, (_, fty)) in fields.iter().enumerate() {
                         for side in 0..2 {
@@ -864,6 +864,29 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 put(c, f, "]");
                 leave(c, f, true);
             }
+            // (1, "a"), cut where records are, past MAX_RECORD_DEPTH.
+            Ty::Tuple(parts) => {
+                let Lowered::Record { ty: st, .. } = c.lower(ty) else {
+                    return Err(format!("cannot print a {ty}"));
+                };
+                enter(c, f, "(...)", false, false, true);
+                put(c, f, "(");
+                for (i, part) in parts.iter().enumerate() {
+                    if i > 0 {
+                        put(c, f, ", ");
+                    }
+                    let write_part = write(c, part)?;
+                    f.emit(I::LocalGet(0));
+                    f.emit(I::StructGet {
+                        struct_type_index: st,
+                        field_index: i as u32,
+                    });
+                    f.emit(I::Call(write_part));
+                    stop_if_full(c, f);
+                }
+                put(c, f, ")");
+                leave(c, f, false);
+            }
             Ty::Named(name, _) => match c.lower(ty) {
                 Lowered::Record { ty: st, fields } => {
                     let class = c.checker.type_info(name).is_some_and(|info| info.class);
@@ -1079,13 +1102,15 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
         f.emit(I::Return);
         f.close();
         match c.lower(ty) {
+            // A tuple's parts drop as a record's fields.
             Lowered::Record { ty: st, fields } => {
-                let Ty::Named(name, _) = ty else {
-                    return Err(format!("{ty} is not a resource"));
+                let method: Option<std::rc::Rc<str>> = match ty {
+                    Ty::Named(name, _) if c.checker.type_info(name).is_some_and(|info| info.resource) => {
+                        Some(format!("{name}.drop").into())
+                    }
+                    _ => None,
                 };
-                let method: std::rc::Rc<str> = format!("{name}.drop").into();
-                let resource = c.checker.type_info(name).is_some_and(|info| info.resource);
-                if resource && c.fns.contains_key(&method) {
+                if let Some(method) = method.filter(|m| c.fns.contains_key(m)) {
                     let func = c.instance(&method, vec![])?;
                     let first = f.local(reference(rt::ty::bytes));
                     f.guarded(c, first, |f| {
