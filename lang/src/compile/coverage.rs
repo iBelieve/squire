@@ -58,6 +58,7 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
         Ty::Bytes => "Bytes".into(),
         Ty::Range => "Range".into(),
         Ty::List(item) => format!("List<{}>", kind(checker, item)),
+        Ty::Tuple(_) => "tuple".into(),
         Ty::Fn(..) => "fn".into(),
         Ty::Named(name, _) if matches!(&**name, "Option" | "Result") => name.to_string(),
         Ty::Named(name, _) => match checker.type_info(name) {
@@ -106,9 +107,12 @@ pub const FORMS: &[&str] = &[
     "expr record",
     "expr record with base",
     "expr field",
+    "expr tuple",
+    "expr tuple part",
     "expr match",
     "expr ?",
     "stmt let",
+    "stmt let tuple",
     "stmt var",
     "stmt type",
     "stmt trait",
@@ -133,6 +137,7 @@ pub const FORMS: &[&str] = &[
     "pattern Bool",
     "pattern case",
     "pattern case holding",
+    "pattern tuple",
     "callee built-in",
     "callee method",
     "callee static",
@@ -169,7 +174,9 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Interp(_) => "expr interpolation",
         Expr::Record(_, _, None) => "expr record",
         Expr::Record(_, _, Some(_)) => "expr record with base",
+        Expr::Field(_, field) if field.starts_with(|c: char| c.is_ascii_digit()) => "expr tuple part",
         Expr::Field(..) => "expr field",
+        Expr::Tuple(_) => "expr tuple",
         Expr::Match(..) => "expr match",
         Expr::Try(_) => "expr ?",
     }
@@ -179,6 +186,7 @@ pub fn stmt(kind: &StmtKind) -> &'static str {
     match kind {
         StmtKind::Let(_, _, _, mutable) if mutable.0 => "stmt var",
         StmtKind::Let(..) => "stmt let",
+        StmtKind::Unpack(..) => "stmt let tuple",
         StmtKind::Type(_) => "stmt type",
         StmtKind::Trait(_) => "stmt trait",
         StmtKind::Impl(_) => "stmt impl",
@@ -209,6 +217,7 @@ pub fn pattern(p: &Pattern) -> &'static str {
         Pattern::Bool(_) => "pattern Bool",
         Pattern::Case(_, None) => "pattern case",
         Pattern::Case(_, Some(_)) => "pattern case holding",
+        Pattern::Tuple(_) => "pattern tuple",
     }
 }
 

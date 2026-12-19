@@ -47,6 +47,8 @@ pub enum Expr {
     Match(Box<Expr>, Vec<Arm>),
     /// `x?`: the value in a `Some` or `Ok`, or return the `None` or `Err`.
     Try(Box<Expr>),
+    /// `(a, b)`: a tuple, of two or more values.
+    Tuple(Vec<Expr>),
 }
 
 /// What `x.f(args)` calls, as the checker chose it.
@@ -94,6 +96,8 @@ pub enum Pattern {
     Bool(bool),
     /// `Case` or `Case(pattern)`.
     Case(Rc<str>, Option<Box<Pattern>>),
+    /// `(a, b)`: a tuple's parts.
+    Tuple(Vec<Pattern>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +178,9 @@ pub enum StmtKind {
     /// `let name = value`, or `var name = value` (`mutable`), which can
     /// be assigned again.
     Let(Rc<str>, Option<TypeExpr>, Expr, Mutable),
+    /// `let (a, b) = value`: a tuple taken apart. The pattern is a
+    /// [`Pattern::Tuple`] of names, `_`s and tuples, so it always fits.
+    Unpack(Pattern, Expr),
     /// `record`, `class`, `resource` or `enum`.
     Type(Rc<TypeDef>),
     /// `trait Name { ... }`.
@@ -323,4 +330,24 @@ pub struct Param {
 pub enum TypeExpr {
     Named(Rc<str>, Vec<TypeExpr>),
     Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>),
+    /// `(Int, Str)`.
+    Tuple(Vec<TypeExpr>),
+}
+
+impl Pattern {
+    /// The names it binds, in order.
+    pub fn names(&self) -> Vec<&Rc<str>> {
+        let mut out = Vec::new();
+        self.collect_names(&mut out);
+        out
+    }
+
+    fn collect_names<'a>(&'a self, out: &mut Vec<&'a Rc<str>>) {
+        match self {
+            Pattern::Bind(name) => out.push(name),
+            Pattern::Case(_, Some(inner)) => inner.collect_names(out),
+            Pattern::Tuple(parts) => parts.iter().for_each(|p| p.collect_names(out)),
+            _ => {}
+        }
+    }
 }
