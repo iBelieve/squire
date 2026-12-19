@@ -1,0 +1,33 @@
+// An async export runs tasks: they yield to each other, wait on an async
+// import, and the call returns when all of them are done. Neither the
+// export nor the import is lowered with the async ABI yet: the call
+// blocks the component until it returns.
+world test:abi/tasks
+
+var calls = 0
+
+fn step(name: Str, n: U32) -> U32 {
+    print("{name} starts")
+    yield_now()
+    let got = Waiter.wait(n)
+    print("{name} got {got}")
+    yield_now()
+    print("{name} ends")
+    got
+}
+
+fn both(n: U32) -> U32 {
+    calls += 1
+    let got = at_once([fn() { step("a", n) }, fn() { step("b", n + u32(1)) }])
+    print("call {calls}: {got[0]} and {got[1]}")
+    got[0] + got[1]
+}
+
+fn fails() -> U32 {
+    let got = at_once([fn() { step("ok", u32(1)) }, fn() -> U32 {
+        yield_now()
+        let none: List<U32> = []
+        none[0]
+    }])
+    got[0]
+}

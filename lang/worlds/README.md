@@ -9,3 +9,5 @@ arguments back, and check that both print the same.
 - `abi.wit`: the worlds, with every WIT type a Squire file can use.
 - `abi.sq`: passes each of them across the boundary, both ways.
 - `drops.sq`: resources the file makes, dropped as in the REPL.
+- `tasks.sq`: an async export that runs tasks, which wait on an async
+  import.

@@ -57,13 +57,14 @@ mod link;
 mod module;
 mod resolve;
 pub mod rt;
+mod suspend;
 mod wit;
 
 use crate::ast::{Block, FnDef, StmtKind, TypeBody};
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::parse;
 use crate::session::PRELUDE;
-use crate::types::Ty;
+use crate::types::{Eff, Ty};
 pub use func::FnGen;
 use module::{ModuleBuilder, sub};
 use std::collections::{HashMap, HashSet};
@@ -143,9 +144,23 @@ pub fn world_module(
     }
     let file = checked.blocks.last().expect("the file");
     let main = c.main(file, false)?;
+    if c.main_suspends {
+        return Err("a module's top-level code cannot suspend".into());
+    }
     let start = wit::start(&mut c, main);
     for (func, name) in desc.exports.iter().zip(&names.exports) {
-        let target = c.instance(&Rc::from(func.name.as_str()), vec![])?;
+        let fn_name = Rc::from(func.name.as_str());
+        let target = c.instance(&fn_name, vec![], vec![])?;
+        // An async export that can suspend runs as tasks, to the end.
+        let target = match checker.globals()[&fn_name].scheme.suspends() {
+            true => {
+                let params = func.params.iter().map(|t| c.val(&desc.squire_type(t))).collect();
+                let ret = func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t));
+                let ret = c.val(&ret);
+                wit::Target::Tasks(c.as_task(target, params, ret))
+            }
+            false => wit::Target::Call(target),
+        };
         let (export, post) = glue.export(&mut c, func, target, start)?;
         c.m.export_func(name, export);
         c.m.export_func(&format!("cabi_post_{name}"), post);
@@ -183,6 +198,16 @@ fn component_from(module: &[u8]) -> Vec<u8> {
     out
 }
 
+/// An export's function, run as tasks (see [`Compiler::as_task`]).
+pub struct AsTask {
+    /// The function `run_program` runs.
+    pub run: u32,
+    /// The globals for the arguments.
+    pub args: Vec<u32>,
+    /// The global for the result.
+    pub result: u32,
+}
+
 /// How a type is laid out, once lowered.
 #[derive(Clone)]
 pub enum Lowered {
@@ -206,12 +231,19 @@ pub type Case = (Rc<str>, Option<(u32, Ty)>);
 const MAIN_PART_LOCALS: usize = 1000;
 
 /// What a generated function is: a copy of a top-level function for some
-/// type arguments.
+/// type arguments, and whether each of its effect parameters suspends (a
+/// function given a function that suspends suspends itself: see
+/// [`crate::types::Eff`]).
 struct Job {
     name: Rc<str>,
     args: Vec<Ty>,
+    effs: Vec<bool>,
     index: u32,
 }
+
+/// Which copy of a top-level function: its name, type arguments and
+/// effect arguments (see [`Job`]).
+type Inst = (Rc<str>, Vec<Ty>, Vec<bool>);
 
 pub struct Compiler<'a> {
     pub checker: &'a Checker,
@@ -236,20 +268,21 @@ pub struct Compiler<'a> {
     types: HashMap<Ty, Lowered>,
     boxes: HashMap<ValType, u32>,
     envs: HashMap<(u32, Vec<ValType>), u32>,
+    /// Whether `main` can suspend: then the program runs as tasks.
+    main_suspends: bool,
+    /// The frames of functions that can suspend, by their locals' types.
+    frames: HashMap<Vec<ValType>, u32>,
     /// What each closure environment struct captures, by field (from 2).
     env_fields: HashMap<u32, Vec<ValType>>,
-    instances: HashMap<(Rc<str>, Vec<Ty>), u32>,
-    trampolines: HashMap<(Rc<str>, Vec<Ty>), u32>,
+    instances: HashMap<Inst, u32>,
+    trampolines: HashMap<Inst, u32>,
     /// Each top-level function's value, made once, so that it equals
     /// itself (as in the interpreter): a global holding its closure.
-    fn_values: HashMap<(Rc<str>, Vec<Ty>), u32>,
+    fn_values: HashMap<Inst, u32>,
     pub helpers: HashMap<(&'static str, Ty), u32>,
     jobs: Vec<Job>,
     /// The globals printing writes text with (`helpers::repr`).
     out: Option<[u32; 4]>,
-    /// The globals holding what the program owes a drop to later
-    /// (`helpers::Owed`): each list's array and length.
-    owed: Option<[u32; 7]>,
     /// Whether the program defines a resource type: only then does code
     /// keep track of what it owes a drop to later.
     pub resources: bool,
@@ -316,6 +349,8 @@ impl<'a> Compiler<'a> {
             types: HashMap::new(),
             boxes: HashMap::new(),
             envs: HashMap::new(),
+            frames: HashMap::new(),
+            main_suspends: false,
             env_fields: HashMap::new(),
             instances: HashMap::new(),
             trampolines: HashMap::new(),
@@ -323,7 +358,6 @@ impl<'a> Compiler<'a> {
             helpers: HashMap::new(),
             jobs: Vec::new(),
             out: None,
-            owed: None,
             resources,
             host_imports: Vec::new(),
             wit_helpers: HashMap::new(),
@@ -382,15 +416,24 @@ impl<'a> Compiler<'a> {
         let main_ty = self.m.func_type(vec![], vec![]);
         let mut parts = Vec::new();
         let mut stmts = &program.stmts[..];
+        let mut suspends = false;
         while !stmts.is_empty() {
             let part = self.m.add_func(main_ty);
             let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
+            // A part that may hold code that suspends can.
+            if stmts.iter().any(|s| f.stmt_has_sites(self, &s.kind)) {
+                f.begin_suspending();
+            }
             let mut n = 0;
             while n < stmts.len() && f.locals() < MAIN_PART_LOCALS {
                 f.top_level(self, &stmts[n..n + 1])?;
                 n += 1;
             }
             stmts = &stmts[n..];
+            if f.can_suspend() {
+                f.end_suspending(self, None);
+                suspends = true;
+            }
             self.m.define_func(part, f.finish()?);
             parts.push(part);
         }
@@ -402,14 +445,70 @@ impl<'a> Compiler<'a> {
             self.m.define_func(part, f.finish()?);
             parts.push(part);
         }
-        let main = self.m.add_func(main_ty);
+        // Of the runtime's type, which `run_program` calls.
+        let main = self.m.add_func(rt::ty::main_fn);
         let mut f = Function::new([]);
-        for part in parts {
-            f.instruction(&wasm_encoder::Instruction::Call(part));
+        for (k, part) in parts.into_iter().enumerate() {
+            use wasm_encoder::{BlockType, Instruction as I};
+            if !suspends {
+                f.instruction(&I::Call(part));
+                continue;
+            }
+            // Resuming, the parts before the one that suspended are done.
+            f.instruction(&I::GlobalGet(rt::global::main_part));
+            f.instruction(&I::I32Const(k as i32));
+            f.instruction(&I::I32LeU);
+            f.instruction(&I::If(BlockType::Empty));
+            f.instruction(&I::I32Const(k as i32));
+            f.instruction(&I::GlobalSet(rt::global::main_part));
+            f.instruction(&I::Call(part));
+            f.instruction(&I::GlobalGet(rt::global::mode));
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::If(BlockType::Empty));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+            f.instruction(&I::End);
         }
         f.instruction(&wasm_encoder::Instruction::End);
         self.m.define_func(main, f);
+        if suspends {
+            self.m.declare(main);
+            self.main_suspends = true;
+        }
         Ok(main)
+    }
+
+    /// A function of the runtime's type for `run_program` that calls
+    /// `target` with the arguments in globals, and leaves its result in
+    /// another: for an export that can suspend.
+    fn as_task(&mut self, target: u32, params: Vec<ValType>, ret: ValType) -> AsTask {
+        use wasm_encoder::Instruction as I;
+        let global = |c: &mut Compiler, val: ValType| {
+            c.m.add_global(
+                GlobalType {
+                    val_type: val,
+                    mutable: true,
+                    shared: false,
+                },
+                zero(val),
+            )
+        };
+        let args: Vec<u32> = params.into_iter().map(|val| global(self, val)).collect();
+        let result = global(self, ret);
+        let run = self.m.add_func(rt::ty::main_fn);
+        let mut f = Function::new([]);
+        // Resuming, the arguments are the target's to restore: these go
+        // in again, unused.
+        for arg in &args {
+            f.instruction(&I::GlobalGet(*arg));
+        }
+        f.instruction(&I::Call(target));
+        f.instruction(&I::GlobalSet(result));
+        f.instruction(&I::End);
+        self.m.define_func(run, f);
+        self.m.declare(run);
+        AsTask { run, args, result }
     }
 
     /// `run(args: list<string>) -> result<_, string>`, as the canonical ABI
@@ -432,7 +531,13 @@ impl<'a> Compiler<'a> {
             }]
             .into(),
         ));
-        f.instruction(&I::Call(main));
+        // A program that can suspend runs as tasks.
+        if self.main_suspends {
+            f.instruction(&I::RefFunc(main));
+            f.instruction(&I::Call(rt::func::run_program));
+        } else {
+            f.instruction(&I::Call(main));
+        }
         f.instruction(&I::End);
         f.instruction(&I::Call(rt::func::ok_result));
         f.instruction(&I::Return);
@@ -445,8 +550,8 @@ impl<'a> Compiler<'a> {
 
     /// The function for the top-level function `name` with type arguments
     /// `args`, made the first time it is asked for.
-    pub fn instance(&mut self, name: &Rc<str>, args: Vec<Ty>) -> Result<u32, String> {
-        let key = (name.clone(), args);
+    pub fn instance(&mut self, name: &Rc<str>, args: Vec<Ty>, effs: Vec<bool>) -> Result<u32, String> {
+        let key = (name.clone(), args, effs);
         if let Some(&index) = self.instances.get(&key) {
             return Ok(index);
         }
@@ -459,6 +564,7 @@ impl<'a> Compiler<'a> {
         self.jobs.push(Job {
             name: key.0,
             args: key.1,
+            effs: key.2,
             index,
         });
         Ok(index)
@@ -468,7 +574,7 @@ impl<'a> Compiler<'a> {
     fn signature(&self, name: &str, args: &[Ty]) -> Result<(Vec<Ty>, Ty), String> {
         let scheme = &self.checker.globals()[name].scheme;
         match concrete(&scheme.ty, args) {
-            Ty::Fn(params, ret) => Ok((params.to_vec(), (*ret).clone())),
+            Ty::Fn(params, ret, _) => Ok((params.to_vec(), (*ret).clone())),
             ty => Err(format!("{name} is a {ty}, not a function")),
         }
     }
@@ -480,6 +586,21 @@ impl<'a> Compiler<'a> {
         let mut args = vec![None; scheme.params.len()];
         bind(&scheme.ty, ty, &mut args);
         args.into_iter().map(|a| a.unwrap_or(Ty::Nil)).collect()
+    }
+
+    /// The effect arguments of the top-level function `name` where its
+    /// type is `ty` (concrete): whether each function it is given, by its
+    /// effect parameter, suspends.
+    pub fn effect_args(&self, name: &str, ty: &Ty) -> Vec<bool> {
+        let scheme = &self.checker.globals()[name].scheme;
+        let mut effs = vec![false; scheme.effects as usize];
+        if let (Ty::Fn(params, ret, _), Ty::Fn(actual, actual_ret, _)) = (&scheme.ty, ty) {
+            for (p, a) in params.iter().zip(actual.iter()) {
+                bind_effects(p, a, &mut effs);
+            }
+            bind_effects(ret, actual_ret, &mut effs);
+        }
+        effs
     }
 
     fn generate(&mut self, job: Job) -> Result<(), String> {
@@ -498,6 +619,7 @@ impl<'a> Compiler<'a> {
             ret,
             false,
         );
+        f.effs = job.effs.into();
         f.function_body(self, &def, &params, None)?;
         let body = f.finish()?;
         self.m.define_func(job.index, body);
@@ -529,36 +651,23 @@ impl<'a> Compiler<'a> {
     /// length (deferred, retired, and what a drop still has to drop), and
     /// the first failure of the drop running.
     pub fn owed_globals(&mut self) -> [u32; 7] {
-        if let Some(globals) = self.owed {
-            return globals;
-        }
-        let vals = [
-            reference(rt::ty::owed_list),
-            ValType::I32,
-            reference(rt::ty::owed_list),
-            ValType::I32,
-            reference(rt::ty::owed_list),
-            ValType::I32,
-            reference(rt::ty::bytes),
-        ];
-        let globals = vals.map(|val| {
-            self.m.add_global(
-                GlobalType {
-                    val_type: val,
-                    mutable: true,
-                    shared: false,
-                },
-                zero(val),
-            )
-        });
-        self.owed = Some(globals);
-        globals
+        use rt::global as g;
+        [
+            g::owed_deferred,
+            g::owed_deferred_len,
+            g::owed_retired,
+            g::owed_retired_len,
+            g::owed_work,
+            g::owed_work_len,
+            g::drop_error,
+        ]
     }
 
     /// The global holding the top-level function `name` (with type
     /// arguments `args`) as a value of type `ty`.
     pub fn fn_value(&mut self, name: &Rc<str>, args: Vec<Ty>, ty: &Ty) -> Result<u32, String> {
-        let key = (name.clone(), args);
+        let effs = self.effect_args(name, ty);
+        let key = (name.clone(), args, effs);
         if let Some(&global) = self.fn_values.get(&key) {
             return Ok(global);
         }
@@ -590,16 +699,17 @@ impl<'a> Compiler<'a> {
     /// A closure of the top-level function `name` (with type arguments
     /// `args`) as a value: one that captures nothing and calls it.
     pub fn trampoline(&mut self, name: &Rc<str>, args: Vec<Ty>, ty: &Ty) -> Result<u32, String> {
-        let key = (name.clone(), args);
+        let effs = self.effect_args(name, ty);
+        let key = (name.clone(), args, effs);
         if let Some(&index) = self.trampolines.get(&key) {
             return Ok(index);
         }
         let (closure, func_ty) = self.fn_types(ty);
         let _ = closure;
-        let target = self.instance(name, key.1.clone())?;
+        let target = self.instance(name, key.1.clone(), key.2.clone())?;
         let index = self.m.add_func(func_ty);
         self.trampolines.insert(key, index);
-        let Ty::Fn(params, _) = ty else {
+        let Ty::Fn(params, ..) = ty else {
             return Err("not a function".into());
         };
         let mut f = Function::new([]);
@@ -639,6 +749,8 @@ impl<'a> Compiler<'a> {
 
     /// The struct (or for an enum, the tag struct) of a record or enum.
     pub fn lower(&mut self, ty: &Ty) -> Lowered {
+        let erased = ty.erased();
+        let ty = &erased;
         if let Some(lowered) = self.types.get(ty) {
             return lowered.clone();
         }
@@ -798,10 +910,13 @@ impl<'a> Compiler<'a> {
 
     /// A function type's closure struct and code type.
     pub fn fn_types(&mut self, ty: &Ty) -> (u32, u32) {
+        // A function value is the same whether it suspends or not.
+        let erased = ty.erased();
+        let ty = &erased;
         if let Some(Lowered::Fn { closure, func }) = self.types.get(ty) {
             return (*closure, *func);
         }
-        let Ty::Fn(params, ret) = ty else {
+        let Ty::Fn(params, ret, _) = ty else {
             unreachable!("not a function type")
         };
         let closure = self.m.reserve_type();
@@ -844,6 +959,18 @@ impl<'a> Compiler<'a> {
         }
         let index = self.m.struct_type(vec![field(val, true)], true, None);
         self.boxes.insert(val, index);
+        index
+    }
+
+    /// The struct holding the locals of a function that suspended, of
+    /// these types (see `suspend`).
+    pub fn frame_type(&mut self, locals: Vec<ValType>) -> u32 {
+        if let Some(&index) = self.frames.get(&locals) {
+            return index;
+        }
+        let fields = locals.iter().map(|v| field(*v, false)).collect();
+        let index = self.m.struct_type(fields, true, None);
+        self.frames.insert(locals, index);
         index
     }
 
@@ -908,17 +1035,64 @@ pub fn zero(val: ValType) -> ConstExpr {
 /// `ty` with each type parameter replaced by `args`, and every unknown
 /// left (a value no code looks at, like an empty list never used) as Nil.
 pub fn concrete(ty: &Ty, args: &[Ty]) -> Ty {
+    concrete_in(ty, args, &[])
+}
+
+/// [`concrete`], and each effect as whether it suspends, given whether
+/// each effect parameter does (`effs`): [`Eff::Suspends`] or never.
+pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
     match ty {
         Ty::Param(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Nil),
         Ty::Var(_) => Ty::Nil,
-        Ty::List(item) => Ty::list(concrete(item, args)),
-        Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| concrete(t, args)).collect()),
-        Ty::Fn(params, ret) => Ty::func(
-            params.iter().map(|p| concrete(p, args)).collect(),
-            concrete(ret, args),
+        Ty::List(item) => Ty::list(concrete_in(item, args, effs)),
+        Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| concrete_in(t, args, effs)).collect()),
+        Ty::Fn(params, ret, eff) => Ty::func_eff(
+            params.iter().map(|p| concrete_in(p, args, effs)).collect(),
+            concrete_in(ret, args, effs),
+            match eff.suspends_with(effs) {
+                true => Eff::Suspends,
+                false => Eff::never(),
+            },
         ),
-        Ty::Named(name, a) => Ty::Named(name.clone(), a.iter().map(|t| concrete(t, args)).collect()),
+        Ty::Named(name, a) => Ty::Named(
+            name.clone(),
+            a.iter().map(|t| concrete_in(t, args, effs)).collect(),
+        ),
         ty => ty.clone(),
+    }
+}
+
+/// Match the effects of `pattern` (a type in a function's scheme) against
+/// `actual`'s (concrete), noting which effect parameters suspend.
+fn bind_effects(pattern: &Ty, actual: &Ty, out: &mut [bool]) {
+    match (pattern, actual) {
+        (Ty::List(a), Ty::List(b)) => bind_effects(a, b, out),
+        (Ty::Tuple(a), Ty::Tuple(b)) => {
+            for (a, b) in a.iter().zip(b.iter()) {
+                bind_effects(a, b, out);
+            }
+        }
+        (Ty::Fn(ap, ar, ae), Ty::Fn(bp, br, be)) => {
+            if let Eff::Params(ps) = ae
+                && be.suspends_with(&[])
+            {
+                for p in ps.iter() {
+                    if let Some(slot) = out.get_mut(*p as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            for (a, b) in ap.iter().zip(bp.iter()) {
+                bind_effects(a, b, out);
+            }
+            bind_effects(ar, br, out);
+        }
+        (Ty::Named(_, aa), Ty::Named(_, ba)) => {
+            for (a, b) in aa.iter().zip(ba.iter()) {
+                bind_effects(a, b, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -939,7 +1113,7 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
                 bind(a, b, out);
             }
         }
-        (Ty::Fn(ap, ar), Ty::Fn(bp, br)) => {
+        (Ty::Fn(ap, ar, _), Ty::Fn(bp, br, _)) => {
             for (a, b) in ap.iter().zip(bp.iter()) {
                 bind(a, b, out);
             }

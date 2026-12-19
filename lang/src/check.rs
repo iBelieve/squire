@@ -31,8 +31,9 @@ use crate::ast::{
     TypeDef, TypeExpr, UnOp,
 };
 use crate::builtins;
+use crate::effects::{self, Effects, Why};
 use crate::interp::is_place;
-use crate::types::{Bounds, Scheme, Ty, Width};
+use crate::types::{Bounds, Eff, Scheme, Ty, Width};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -253,6 +254,8 @@ struct Literal {
 /// The function being checked.
 struct FnCtx {
     ret: Ty,
+    /// The node of its effect: what it calls that suspends reaches it.
+    own: u32,
     loops: u32,
     /// How many scopes were open around it: variables in those are
     /// captured, not its own.
@@ -306,6 +309,24 @@ pub struct Checker {
     negated: Vec<(Ty, u32)>,
     /// Local scopes, innermost last; none at the top level.
     scopes: Vec<HashMap<Rc<str>, Local>>,
+    /// Which functions can suspend (see [`crate::effects`]), for this
+    /// input.
+    effects: Effects,
+    /// The node of the effect of the input's top-level code.
+    top_own: u32,
+    /// What a function type written now gets as its effect.
+    fn_effs: FnEffs,
+    /// For a module's generated code: whether each import is async (its
+    /// call suspends).
+    pub host_async: Vec<bool>,
+    /// Why the top-level code being checked must not suspend, if it must
+    /// not: a module's.
+    pub top_never: Option<String>,
+    /// Why the last unification failed, if an effect made it.
+    eff_error: Option<String>,
+    /// Trait methods (impls' and defaults') of this input, by their names
+    /// as effect parameters' owners: none may suspend by itself.
+    trait_methods: Vec<Rc<str>>,
     globals: BTreeMap<Rc<str>, Global>,
     /// Records and enums defined so far (not the built-in ones).
     types: BTreeMap<Rc<str>, TypeInfo>,
@@ -357,6 +378,37 @@ pub struct Checker {
     /// uses inside functions: code that reads them again later.
     uses: BTreeSet<Rc<str>>,
     line: u32,
+}
+
+/// How a function's own effect and the function types in its signature
+/// get their effects (see [`crate::effects`]).
+enum Sig {
+    /// A top-level function, by name: its parameters' function types are
+    /// its effect parameters.
+    Top(Rc<str>),
+    /// A closure or local function: all fresh.
+    Local,
+    /// A trait's method: it suspends if a function it is passed does
+    /// (each one an effect parameter); not otherwise, as no impl's method
+    /// can suspend (not yet). A function type in its result can hold any
+    /// function.
+    Trait,
+}
+
+/// What a function type gets as its effect where it is written.
+#[derive(Clone, Default)]
+enum FnEffs {
+    /// A fresh node: inside a function, or a closure's parameters.
+    #[default]
+    Fresh,
+    /// It can suspend: in a type definition, which outlives this input.
+    Suspends,
+    /// Each one an effect parameter of the top-level function `name`: in
+    /// its parameters' types. The nodes made so far.
+    Params(Rc<str>, Vec<u32>),
+    /// Each one an effect parameter of a trait's method, by number: in
+    /// its parameters' types. How many so far.
+    Count(u32),
 }
 
 /// The largest type the checker builds, in nodes: generic calls can double
@@ -508,6 +560,7 @@ impl Checker {
         let result = match self.top(program) {
             Ok((shown, used_at)) => self
                 .settle_ints()
+                .and_then(|()| self.solve_effects())
                 .and_then(|()| self.commit(program, &saved, &used_at))
                 .map(|()| shown),
             Err(e) => Err(e),
@@ -722,10 +775,17 @@ impl Checker {
                     ty.show(&global.scheme.params)
                 ));
             }
+            // A global variable's functions are no function's effect
+            // parameters.
+            let ty = match global.kind {
+                Kind::Fn => ty,
+                _ => effects::zonk_effects(&self.effects, &ty, false),
+            };
             let scheme = Scheme {
                 params: global.scheme.params.clone(),
                 bounds: global.scheme.bounds.clone(),
                 ty,
+                effects: global.scheme.effects,
             };
             if let Some(old) = saved.globals.get(name)
                 && (old.scheme != scheme || old.owns != global.owns)
@@ -999,12 +1059,176 @@ impl Checker {
         self.lists.clear();
         self.literals.clear();
         self.negated.clear();
+        self.effects.clear();
+        self.top_own = self.effects.fresh();
+        if let Some(why) = &self.top_never {
+            let _ = self.effects.pin_never(self.top_own, why.as_str().into());
+        }
+        self.eff_error = None;
+        self.trait_methods.clear();
+    }
+
+    // Effects: which functions can suspend.
+
+    /// The node of the effect of the code being checked: the innermost
+    /// function's, or the input's top-level code's.
+    fn own(&self) -> u32 {
+        self.fns.last().map_or(self.top_own, |f| f.own)
+    }
+
+    /// The node of the top-level code's effect: a module's makes sure it
+    /// never suspends.
+    pub fn top_effect(&self) -> u32 {
+        self.top_own
+    }
+
+    /// Note that the code being checked calls something that suspends:
+    /// the built-in `what`.
+    pub fn suspends_here(&mut self, what: &str) -> Checked<()> {
+        let own = self.own();
+        let why = Why {
+            line: self.line,
+            what: what.into(),
+        };
+        self.effects.flag(own, why)
+    }
+
+    /// Note that the code being checked calls a function of type `ty`,
+    /// named `what`: if it suspends, so does this code.
+    pub fn calls(&mut self, ty: &Ty, what: &str) -> Checked<()> {
+        let Ty::Fn(_, _, eff) = self.resolve(ty) else {
+            return Ok(());
+        };
+        let own = self.own();
+        let why = Why {
+            line: self.line,
+            what: what.into(),
+        };
+        match eff {
+            Eff::Node(n) => {
+                self.effects.edge(n, own, why);
+                Ok(())
+            }
+            Eff::Suspends => self.effects.flag(own, why),
+            // A global's type, or a type definition's: never, or (as it
+            // is not instantiated) whatever it may be passed.
+            Eff::Params(ps) if ps.is_empty() => Ok(()),
+            Eff::Params(_) => self.effects.flag(own, why),
+        }
+    }
+
+    /// A node for `eff`: itself if it is one.
+    fn eff_node(&mut self, eff: &Eff, why: &str) -> Checked<u32> {
+        Ok(match eff {
+            Eff::Node(n) => *n,
+            Eff::Suspends => {
+                let n = self.effects.fresh();
+                let why = Why {
+                    line: self.line,
+                    what: why.into(),
+                };
+                self.effects.flag(n, why)?;
+                n
+            }
+            Eff::Params(ps) if ps.is_empty() => {
+                let n = self.effects.fresh();
+                self.effects.pin_never(n, why.into())?;
+                n
+            }
+            Eff::Params(_) => self.effects.fresh(),
+        })
+    }
+
+    /// Make the effect node `n` one that must never suspend, because
+    /// `why`.
+    pub fn must_not_suspend(&mut self, n: u32, why: &str) -> Checked<()> {
+        self.effects.pin_never(n, why.into())
+    }
+
+    /// The effect of the function type `ty`, as a node, if it is one.
+    pub fn effect_of(&self, ty: &Ty) -> Option<u32> {
+        match self.resolve(ty) {
+            Ty::Fn(_, _, Eff::Node(n)) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Make effects `a` and `b` one.
+    fn unify_eff(&mut self, a: &Eff, b: &Eff) -> bool {
+        let result = match (a, b) {
+            (Eff::Node(x), Eff::Node(y)) => self.effects.union(*x, *y),
+            (Eff::Node(n), Eff::Suspends) | (Eff::Suspends, Eff::Node(n)) => {
+                let why = Why {
+                    line: self.line,
+                    what: "a function that can suspend".into(),
+                };
+                self.effects.flag(*n, why)
+            }
+            (Eff::Node(n), Eff::Params(ps)) | (Eff::Params(ps), Eff::Node(n)) if ps.is_empty() => self
+                .effects
+                .pin_never(*n, "it goes where a function that cannot suspend goes".into()),
+            (Eff::Suspends, Eff::Params(ps)) | (Eff::Params(ps), Eff::Suspends) if ps.is_empty() => {
+                Err("a function that can suspend cannot go where one that cannot goes".into())
+            }
+            _ => Ok(()),
+        };
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                self.eff_error = Some(e);
+                false
+            }
+        }
+    }
+
+    /// At the end of an input, work out which functions suspend, and give
+    /// each top-level function of the input its effect: its type's
+    /// function types are in terms of its effect parameters.
+    fn solve_effects(&mut self) -> Checked<()> {
+        if let Err((message, line)) = self.effects.solve() {
+            self.line = line;
+            return Err(message);
+        }
+        for name in std::mem::take(&mut self.trait_methods) {
+            let Some(solved) = self.effects.solved_fn(&name) else {
+                continue;
+            };
+            if let Some(why) = solved.always {
+                self.line = why.line;
+                return Err(format!(
+                    "{name} is a trait's method, and a trait's methods cannot suspend (not yet), but it calls {} (line {}), which can suspend",
+                    why.what, why.line
+                ));
+            }
+        }
+        let provisional = self.effects.provisional.clone();
+        for (name, prov) in provisional {
+            let Some(global) = self.globals.get(&name) else {
+                continue;
+            };
+            let solved = self.effects.solved_fn(&name).expect("solved");
+            let own = match solved.always {
+                Some(_) => Eff::Suspends,
+                None => Eff::Params(solved.deps.into()),
+            };
+            let ty = global.scheme.ty.clone();
+            let ty = self.generalize(&ty, &prov, &own);
+            let global = self.globals.get_mut(&name).expect("defined");
+            global.scheme.ty = ty;
+            global.scheme.effects = prov.params.len() as u32;
+        }
+        Ok(())
     }
 
     pub fn fresh(&mut self) -> Ty {
         self.subst.push(None);
         self.ints.push(false);
         Ty::Var(self.subst.len() as u32 - 1)
+    }
+
+    /// A function type of unknown effect.
+    pub fn fresh_fn(&mut self, params: Vec<Ty>, ret: Ty) -> Ty {
+        Ty::func_eff(params, ret, Eff::Node(self.effects.fresh()))
     }
 
     /// An unknown that must be an integer type.
@@ -1116,8 +1340,41 @@ impl Checker {
             Ty::Var(v) if self.ints[v as usize] => Ty::Int,
             Ty::List(item) => Ty::list(self.zonk(&item)),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.zonk(p)).collect()),
-            Ty::Fn(params, ret) => Ty::func(params.iter().map(|p| self.zonk(p)).collect(), self.zonk(&ret)),
+            Ty::Fn(params, ret, eff) => Ty::func_eff(
+                params.iter().map(|p| self.zonk(p)).collect(),
+                self.zonk(&ret),
+                match eff {
+                    Eff::Node(n) => self.effects.zonk(n, true),
+                    eff => eff,
+                },
+            ),
             Ty::Named(name, args) => Ty::Named(name, args.iter().map(|a| self.zonk(a)).collect()),
+            ty => ty,
+        }
+    }
+
+    /// A top-level function's type `ty`, zonked, with its effect
+    /// parameters' nodes as those parameters and its own effect's as `own`.
+    fn generalize(&self, ty: &Ty, prov: &effects::Provisional, own: &Eff) -> Ty {
+        match self.resolve(ty) {
+            Ty::Var(v) if self.ints[v as usize] => Ty::Int,
+            Ty::List(item) => Ty::list(self.generalize(&item, prov, own)),
+            Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.generalize(p, prov, own)).collect()),
+            Ty::Fn(params, ret, eff) => Ty::func_eff(
+                params.iter().map(|p| self.generalize(p, prov, own)).collect(),
+                self.generalize(&ret, prov, own),
+                match eff {
+                    Eff::Node(n) if n == prov.own => own.clone(),
+                    Eff::Node(n) => match prov.params.iter().position(|p| *p == n) {
+                        Some(i) => Eff::Params(Rc::new([i as u32])),
+                        None => self.effects.zonk(n, true),
+                    },
+                    eff => eff,
+                },
+            ),
+            Ty::Named(name, args) => {
+                Ty::Named(name, args.iter().map(|a| self.generalize(a, prov, own)).collect())
+            }
             ty => ty,
         }
     }
@@ -1127,7 +1384,7 @@ impl Checker {
             Ty::Var(w) => v == w,
             Ty::List(item) => self.occurs(v, &item),
             Ty::Tuple(parts) => parts.iter().any(|p| self.occurs(v, p)),
-            Ty::Fn(params, ret) => self.occurs(v, &ret) || params.iter().any(|p| self.occurs(v, p)),
+            Ty::Fn(params, ret, _) => self.occurs(v, &ret) || params.iter().any(|p| self.occurs(v, p)),
             Ty::Named(_, args) => args.iter().any(|a| self.occurs(v, a)),
             _ => false,
         }
@@ -1157,10 +1414,11 @@ impl Checker {
             (Ty::Tuple(a), Ty::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| self.unify(a, b))
             }
-            (Ty::Fn(ap, ar), Ty::Fn(bp, br)) => {
+            (Ty::Fn(ap, ar, ae), Ty::Fn(bp, br, be)) => {
                 ap.len() == bp.len()
                     && ap.iter().zip(bp.iter()).all(|(a, b)| self.unify(a, b))
                     && self.unify(ar, br)
+                    && self.unify_eff(ae, be)
             }
             (Ty::Named(a, aa), Ty::Named(b, ba)) => {
                 a == b && aa.len() == ba.len() && aa.iter().zip(ba.iter()).all(|(a, b)| self.unify(a, b))
@@ -1171,8 +1429,12 @@ impl Checker {
 
     /// Unify, or say what was expected.
     pub fn want(&mut self, found: &Ty, expected: &Ty, what: &str) -> Checked<()> {
+        self.eff_error = None;
         if self.unify(found, expected) {
             return Ok(());
+        }
+        if let Some(e) = self.eff_error.take() {
+            return Err(format!("{what}: {e}"));
         }
         Err(format!(
             "{what} should be {}, not {}",
@@ -1213,8 +1475,78 @@ impl Checker {
             .collect()
     }
 
-    /// A fresh copy of `scheme`'s type for one use.
-    fn instantiate(&mut self, scheme: &Scheme) -> Ty {
+    /// A fresh copy of the global `name`'s type, `scheme`, for one use:
+    /// fresh unknowns for its type parameters, and fresh effect nodes for
+    /// its effect parameters (see [`crate::effects`]).
+    fn instantiate(&mut self, scheme: &Scheme, name: &str) -> Ty {
+        let ty = self.instantiate_types(scheme);
+        self.instantiate_effects(&ty, scheme, name)
+    }
+
+    fn instantiate_effects(&mut self, ty: &Ty, scheme: &Scheme, name: &str) -> Ty {
+        let why = |line| Why {
+            line,
+            what: name.into(),
+        };
+        // A function of this input: its effect is known at the end.
+        if let Some(prov) = self.effects.provisional.get(name).cloned() {
+            let params: Vec<u32> = prov.params.iter().map(|_| self.effects.fresh()).collect();
+            let own = self.effects.fresh();
+            self.effects.pend(name.into(), params.clone(), own, self.line);
+            let map = |n: u32| -> Eff {
+                if n == prov.own {
+                    Eff::Node(own)
+                } else {
+                    match prov.params.iter().position(|p| *p == n) {
+                        Some(i) => Eff::Node(params[i]),
+                        None => Eff::Node(n),
+                    }
+                }
+            };
+            return map_effects(ty, &map);
+        }
+        let params: Vec<u32> = (0..scheme.effects).map(|_| self.effects.fresh()).collect();
+        let line = self.line;
+        // The function's own effect: a fresh node that its effect
+        // parameters reach.
+        let Ty::Fn(ps, ret, own) = ty else {
+            return ty.clone();
+        };
+        let inner = |eff: &Eff, effects: &mut Effects| -> Eff {
+            match eff {
+                Eff::Params(ps) if ps.len() == 1 => Eff::Node(params[ps[0] as usize]),
+                Eff::Params(ps) if !ps.is_empty() => {
+                    let n = effects.fresh();
+                    for p in ps.iter() {
+                        effects.edge(params[*p as usize], n, why(line));
+                    }
+                    Eff::Node(n)
+                }
+                eff => eff.clone(),
+            }
+        };
+        let ps: Vec<Ty> = ps
+            .iter()
+            .map(|p| map_effects_with(p, &mut |e| inner(e, &mut self.effects)))
+            .collect();
+        let ret = map_effects_with(ret, &mut |e| inner(e, &mut self.effects));
+        let node = self.effects.fresh();
+        match own {
+            Eff::Suspends => {
+                // Cannot fail: the node is new.
+                let _ = self.effects.flag(node, why(line));
+            }
+            Eff::Params(deps) => {
+                for d in deps.iter() {
+                    self.effects.edge(params[*d as usize], node, why(line));
+                }
+            }
+            Eff::Node(n) => return Ty::func_eff(ps, ret, Eff::Node(*n)),
+        }
+        Ty::func_eff(ps, ret, Eff::Node(node))
+    }
+
+    fn instantiate_types(&mut self, scheme: &Scheme) -> Ty {
         if scheme.params.is_empty() {
             return scheme.ty.clone();
         }
@@ -1328,8 +1660,13 @@ impl Checker {
                 ));
             }
         }
+        if self.local_at(name).is_none()
+            && let Some(scheme) = self.scheme_of(name)
+        {
+            return Ok(self.instantiate(&scheme, name));
+        }
         if let Some(scheme) = self.scheme_of(name) {
-            return Ok(self.instantiate(&scheme));
+            return Ok(scheme.ty);
         }
         if let Some((ty, holds)) = self.case(name) {
             if holds.is_some() {
@@ -1405,7 +1742,12 @@ impl Checker {
                 self.globals.insert(
                     name.clone(),
                     Global {
-                        scheme: Scheme { params, bounds, ty },
+                        scheme: Scheme {
+                            params,
+                            bounds,
+                            ty,
+                            effects: 0,
+                        },
                         kind,
                         uses: BTreeSet::new(),
                         static_fn: false,
@@ -1433,13 +1775,33 @@ impl Checker {
             TypeExpr::Tuple(parts) => {
                 Ty::Tuple(parts.iter().map(|p| self.type_expr(p)).collect::<Checked<_>>()?)
             }
-            TypeExpr::Fn(params, ret) => Ty::func(
-                params.iter().map(|p| self.type_expr(p)).collect::<Checked<_>>()?,
-                match ret {
-                    Some(ret) => self.type_expr(ret)?,
-                    None => Ty::Nil,
-                },
-            ),
+            TypeExpr::Fn(params, ret) => {
+                let eff = match &mut self.fn_effs {
+                    FnEffs::Fresh => Eff::Node(self.effects.fresh()),
+                    FnEffs::Suspends => Eff::Suspends,
+                    FnEffs::Params(f, nodes) => {
+                        let f = f.clone();
+                        let i = nodes.len() as u32;
+                        let n = self.effects.labelled(&f, i);
+                        if let FnEffs::Params(_, nodes) = &mut self.fn_effs {
+                            nodes.push(n);
+                        }
+                        Eff::Node(n)
+                    }
+                    FnEffs::Count(n) => {
+                        *n += 1;
+                        Eff::Params(Rc::new([*n - 1]))
+                    }
+                };
+                Ty::func_eff(
+                    params.iter().map(|p| self.type_expr(p)).collect::<Checked<_>>()?,
+                    match ret {
+                        Some(ret) => self.type_expr(ret)?,
+                        None => Ty::Nil,
+                    },
+                    eff,
+                )
+            }
             TypeExpr::Named(name, args) => {
                 let arity = |n: usize| -> Checked<()> {
                     if args.len() == n {
@@ -1573,7 +1935,8 @@ impl Checker {
                     ));
                 }
                 let ty = if top {
-                    self.set_generics(def).and_then(|()| self.signature(def))
+                    self.set_generics(def)
+                        .and_then(|()| self.signature_as(def, Sig::Top(name.clone())))
                 } else {
                     self.signature(def)
                 };
@@ -1584,6 +1947,17 @@ impl Checker {
                 ty?;
                 if top {
                     self.drop_method(name, def)?;
+                    if let Some((key, "drop")) = name.split_once('.')
+                        && self.types.get(key).is_some_and(|info| info.resource)
+                        && let Some(own) = self.effects.provisional.get(name).map(|p| p.own)
+                    {
+                        self.must_not_suspend(
+                            own,
+                            &format!(
+                                "{name} runs by itself once its {key} is done with, so it cannot suspend"
+                            ),
+                        )?;
+                    }
                     let global = self.globals.get_mut(name).expect("defined");
                     global.static_fn = def.is_static();
                     global.owns = def.params.iter().map(|p| p.own).collect();
@@ -1742,11 +2116,16 @@ impl Checker {
             for method in &def.methods {
                 self.line = method.def.line;
                 let scheme = self.set_generics(&method.def).and_then(|()| {
-                    let ty = self.signature(&method.def)?;
+                    let ty = self.signature_as(&method.def, Sig::Trait)?;
+                    let effects = match ty.eff() {
+                        Some(Eff::Params(ps)) => ps.len() as u32,
+                        _ => 0,
+                    };
                     Ok(Scheme {
                         params: self.generics.clone(),
                         bounds: self.bounds.clone(),
                         ty,
+                        effects,
                     })
                 });
                 self.clear_generics();
@@ -1770,9 +2149,26 @@ impl Checker {
                 continue;
             }
             self.line = method.def.line;
+            // Its effect parameters as nodes, to see what reaches its own.
+            let name: Rc<str> = format!("{}.{}", def.name, m.name).into();
+            let n = m.scheme.effects;
+            let params: Vec<u32> = (0..n).map(|i| self.effects.labelled(&name, i)).collect();
+            let own = self.effects.fresh();
+            let ty = map_effects_with(&m.scheme.ty, &mut |eff| match eff {
+                Eff::Params(ps) if ps.len() == 1 => Eff::Node(params[ps[0] as usize]),
+                eff => eff.clone(),
+            });
+            let ty = match ty {
+                Ty::Fn(ps, ret, _) => Ty::Fn(ps, ret, Eff::Node(own)),
+                ty => ty,
+            };
+            self.effects
+                .provisional
+                .insert(name.clone(), effects::Provisional { params, own });
+            self.trait_methods.push(name);
             let result = self
                 .set_generics(&method.def)
-                .and_then(|()| self.function(&method.def, &m.scheme.ty));
+                .and_then(|()| self.function(&method.def, &ty));
             self.clear_generics();
             result?;
         }
@@ -1948,11 +2344,18 @@ impl Checker {
                 .expect("a method of the trait");
             self.set_generics(method)?;
             self.self_ty = Some(target.clone());
-            let ty = self.signature(method);
+            let ty = self.signature_as(method, Sig::Top(name.clone()));
             self.self_ty = None;
             let ty = ty?;
+            self.trait_methods.push(name.clone());
             let own = m.scheme.params.len() - 1;
             let expected = replace_params(&m.scheme.ty, &fill(own));
+            // Whether it suspends is checked once its body is (see
+            // `trait_methods`), not by its type.
+            let expected = match (expected, ty.eff()) {
+                (Ty::Fn(ps, ret, _), Some(eff)) => Ty::Fn(ps, ret, eff.clone()),
+                (expected, _) => expected,
+            };
             let as_sets = |bounds: &[Rc<[Rc<str>]>]| -> Vec<BTreeSet<Rc<str>>> {
                 bounds.iter().map(|b| b.iter().cloned().collect()).collect()
             };
@@ -1975,11 +2378,13 @@ impl Checker {
                         .chain(m.scheme.bounds[1..].iter().cloned())
                         .collect(),
                     ty: expected,
+                    effects: 0,
                 };
                 let found = Scheme {
                     params: self.generics.clone(),
                     bounds: self.bounds.clone(),
                     ty,
+                    effects: 0,
                 };
                 return Err(format!(
                     "{name} should be {expected}, as trait {trait_name} says, not {found}"
@@ -2008,6 +2413,7 @@ impl Checker {
                     .chain(m.scheme.bounds[1..].iter().cloned())
                     .collect(),
                 ty: replace_params(&m.scheme.ty, &fill(own)),
+                effects: m.scheme.effects,
             };
             self.globals.insert(
                 format!("{key}.{}", m.name).into(),
@@ -2088,6 +2494,14 @@ impl Checker {
     /// Define the block's records and enums, before anything else, so
     /// they can refer to each other (and themselves) in any order.
     fn define_types(&mut self, block: &Block) -> Checked<()> {
+        // A function type in a type definition can hold any function.
+        let effs = std::mem::replace(&mut self.fn_effs, FnEffs::Suspends);
+        let result = self.define_types_in(block);
+        self.fn_effs = effs;
+        result
+    }
+
+    fn define_types_in(&mut self, block: &Block) -> Checked<()> {
         let defs: Vec<(&Stmt, &Rc<TypeDef>)> = block
             .stmts
             .iter()
@@ -2523,7 +2937,52 @@ impl Checker {
         self.bounds = Rc::new([]);
     }
 
+    /// The type of a closure or local function: fresh effect nodes.
     fn signature(&mut self, def: &FnDef) -> Checked<Ty> {
+        self.signature_as(def, Sig::Local)
+    }
+
+    /// The type of `def`, with effects as `sig` says.
+    fn signature_as(&mut self, def: &FnDef, sig: Sig) -> Checked<Ty> {
+        let saved = self.fn_effs.clone();
+        self.fn_effs = match &sig {
+            Sig::Top(name) => FnEffs::Params(name.clone(), Vec::new()),
+            Sig::Local => FnEffs::Fresh,
+            Sig::Trait => FnEffs::Count(0),
+        };
+        let params = self.signature_params(def);
+        let (labelled, counted) = match std::mem::replace(&mut self.fn_effs, FnEffs::Fresh) {
+            FnEffs::Params(_, nodes) => (nodes, 0),
+            FnEffs::Count(n) => (Vec::new(), n),
+            _ => (Vec::new(), 0),
+        };
+        if matches!(sig, Sig::Trait) {
+            self.fn_effs = FnEffs::Suspends;
+        }
+        let ret = params.and_then(|params| self.signature_ret(def).map(|ret| (params, ret)));
+        self.fn_effs = saved;
+        let (params, ret) = ret?;
+        let own = match sig {
+            // It may call any function it is passed: which impl's method
+            // runs is known only when it runs.
+            Sig::Trait => Eff::Params((0..counted).collect::<Vec<_>>().into()),
+            Sig::Local => Eff::Node(self.effects.fresh()),
+            Sig::Top(name) => {
+                let own = self.effects.fresh();
+                self.effects.provisional.insert(
+                    name,
+                    effects::Provisional {
+                        params: labelled,
+                        own,
+                    },
+                );
+                Eff::Node(own)
+            }
+        };
+        Ok(Ty::func_eff(params, ret, own))
+    }
+
+    fn signature_params(&mut self, def: &FnDef) -> Checked<Vec<Ty>> {
         let mut params = Vec::new();
         for (i, param) in def.params.iter().enumerate() {
             params.push(match (&param.ty, &def.receiver) {
@@ -2554,6 +3013,10 @@ impl Checker {
         {
             self.type_expr(receiver)?;
         }
+        Ok(params)
+    }
+
+    fn signature_ret(&mut self, def: &FnDef) -> Checked<Ty> {
         let ret = match &def.ret {
             Some(te) => self.type_expr(te)?,
             None if def.name.is_some() && !self.generics_of(def).0.is_empty() => {
@@ -2561,7 +3024,7 @@ impl Checker {
             }
             None => self.fresh(),
         };
-        Ok(Ty::func(params, ret))
+        Ok(ret)
     }
 
     fn block(&mut self, block: &Block) -> Checked<Ty> {
@@ -2797,15 +3260,21 @@ impl Checker {
 
     /// Check a function's body against its type `ty`.
     fn function(&mut self, def: &FnDef, ty: &Ty) -> Checked<()> {
-        let Ty::Fn(params, ret) = self.resolve(ty) else {
+        let Ty::Fn(params, ret, eff) = self.resolve(ty) else {
             return Err(format!(
                 "{} is not a function here",
                 def.name.as_deref().unwrap_or("this")
             ));
         };
         let line = self.line;
+        let name = def.name.as_deref().unwrap_or("this function");
+        let own = self.eff_node(
+            &eff,
+            &format!("{name} is a trait's method, and a trait's methods cannot suspend (not yet)"),
+        )?;
         self.fns.push(FnCtx {
             ret: (*ret).clone(),
+            own,
             loops: 0,
             base: self.scopes.len(),
         });
@@ -2877,7 +3346,9 @@ impl Checker {
             match c.resolve(ty) {
                 Ty::List(item) => count(c, &item, budget),
                 Ty::Tuple(parts) => parts.iter().all(|p| count(c, p, budget)),
-                Ty::Fn(params, ret) => params.iter().all(|p| count(c, p, budget)) && count(c, &ret, budget),
+                Ty::Fn(params, ret, _) => {
+                    params.iter().all(|p| count(c, p, budget)) && count(c, &ret, budget)
+                }
                 Ty::Named(_, args) => args.iter().all(|a| count(c, a, budget)),
                 _ => true,
             }
@@ -3610,7 +4081,7 @@ impl Checker {
                 ));
             }
             if !static_fn && let Some(scheme) = self.scheme_of(&method) {
-                let ty = self.instantiate(&scheme);
+                let ty = self.instantiate(&scheme, &method);
                 self.note_callee(call, &ty);
                 let owns = self.owns_of(&method);
                 let ret = self.apply_method(&method, &ty, receiver, &receiver_ty, args, &owns)?;
@@ -3635,7 +4106,7 @@ impl Checker {
                 [] => {}
                 [(trait_name, scheme)] => {
                     self.use_type(trait_name);
-                    let ty = self.instantiate(scheme);
+                    let ty = self.instantiate(scheme, &format!("{trait_name}.{name}"));
                     self.note_callee(call, &ty);
                     let ret = self.apply_method(
                         &format!("{trait_name}.{name}"),
@@ -3705,9 +4176,10 @@ impl Checker {
         args: &[Expr],
         owns: &[bool],
     ) -> Checked<Ty> {
-        let Ty::Fn(params, ret) = ty else {
+        let Ty::Fn(params, ret, _) = ty else {
             return Err(format!("{method} is not a function"));
         };
+        self.calls(ty, method)?;
         if params.len() != args.len() + 1 {
             let n = params.len() - 1;
             return Err(format!(
@@ -3762,7 +4234,7 @@ impl Checker {
             }
         }
         let scheme = self.scheme_of(&f).expect("defined");
-        let ty = self.instantiate(&scheme);
+        let ty = self.instantiate(&scheme, &f);
         self.note_callee(call, &ty);
         let args: Vec<&Expr> = args.iter().collect();
         let owns = self.owns_of(&f);
@@ -3798,6 +4270,12 @@ impl Checker {
             self.expect(index, &Ty::Int, "the import's index")?;
             for arg in &args[1..] {
                 self.expr(arg)?;
+            }
+            // An async import's call waits for it.
+            if let Expr::Int(i, _) = index
+                && self.host_async.get(*i as usize) == Some(&true)
+            {
+                self.suspends_here("an async import")?;
             }
             return Ok(self.fresh());
         }
@@ -3940,16 +4418,18 @@ impl Checker {
             Ty::Var(v) => {
                 let params: Vec<Ty> = args.iter().map(|_| self.fresh()).collect();
                 let ret = self.fresh();
-                let ty = Ty::func(params, ret);
+                let ty = Ty::func_eff(params, ret, Eff::Node(self.effects.fresh()));
                 self.unify(&Ty::Var(v), &ty);
                 ty
             }
             ty => ty,
         };
         let name = name.unwrap_or("this function");
-        let Ty::Fn(params, ret) = ty else {
+        let Ty::Fn(params, ret, _) = &ty else {
             return Err(format!("{name} is a {}, not a function", self.display(&ty)));
         };
+        let (params, ret) = (params.clone(), ret.clone());
+        self.calls(&ty, name)?;
         if params.len() != args.len() {
             return Err(format!(
                 "{name} takes {} argument{}, not {}",
@@ -3969,15 +4449,41 @@ impl Checker {
     }
 }
 
+/// `ty` with each function type's effect replaced by `map`'s.
+fn map_effects(ty: &Ty, map: &dyn Fn(u32) -> Eff) -> Ty {
+    map_effects_with(ty, &mut |eff| match eff {
+        Eff::Node(n) => map(*n),
+        eff => eff.clone(),
+    })
+}
+
+fn map_effects_with(ty: &Ty, map: &mut dyn FnMut(&Eff) -> Eff) -> Ty {
+    match ty {
+        Ty::List(item) => Ty::list(map_effects_with(item, map)),
+        Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| map_effects_with(p, map)).collect()),
+        Ty::Fn(params, ret, eff) => {
+            let params = params.iter().map(|p| map_effects_with(p, map)).collect();
+            let ret = map_effects_with(ret, map);
+            Ty::func_eff(params, ret, map(eff))
+        }
+        Ty::Named(name, args) => Ty::Named(
+            name.clone(),
+            args.iter().map(|a| map_effects_with(a, map)).collect(),
+        ),
+        ty => ty.clone(),
+    }
+}
+
 /// `ty` with each type parameter replaced by its type in `with`.
 pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
     match ty {
         Ty::Param(i) => with[*i as usize].clone(),
         Ty::List(item) => Ty::list(replace_params(item, with)),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| replace_params(p, with)).collect()),
-        Ty::Fn(params, ret) => Ty::func(
+        Ty::Fn(params, ret, eff) => Ty::func_eff(
             params.iter().map(|p| replace_params(p, with)).collect(),
             replace_params(ret, with),
+            eff.clone(),
         ),
         Ty::Named(name, args) => Ty::Named(
             name.clone(),

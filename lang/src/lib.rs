@@ -18,6 +18,15 @@
 //! from hanging the shell; if the component traps anyway, the kernel
 //! restarts it and the shell opens a new session.
 //!
+//! Squire has no `async fn`: the checker works out which functions can
+//! suspend ([`effects`]), and a function type says so (`fn(), suspends`).
+//! `yield_now()` suspends; `at_once(fs)` runs a list of closures as
+//! tasks, each until it is done or suspends, in turn, and gives their
+//! results in order; so does a world's async import. The interpreter
+//! evaluates with Rust futures, and the compiler makes only the functions
+//! that can suspend resumable ([`compile`]'s `suspend`). A world's async
+//! export may suspend; its sync exports and its top-level code may not.
+//!
 //! The same interpreter also runs a Squire file as a component of its own
 //! ([`module`]): `lang/runtime` builds it without the REPL (feature
 //! `repl` off), and `squire-mkimage` packs a file into it.
@@ -27,6 +36,7 @@ pub mod ast;
 pub mod builtins;
 pub mod check;
 pub mod compile;
+pub mod effects;
 pub mod interp;
 pub mod lexer;
 pub mod module;

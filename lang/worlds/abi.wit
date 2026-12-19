@@ -105,3 +105,22 @@ world quiet {
   import host;
   export api;
 }
+
+interface waiter {
+  /// Gives `n` back, after waiting (or not) for something outside.
+  wait: async func(n: u32) -> u32;
+}
+
+interface tasker {
+  /// Runs tasks, which wait on `waiter` and yield to each other.
+  both: async func(n: u32) -> u32;
+  /// Fails in one of its tasks.
+  fails: async func() -> u32;
+}
+
+/// Async functions: tasks in an export call (`tasks.sq`).
+world tasks {
+  import console;
+  import waiter;
+  export tasker;
+}
