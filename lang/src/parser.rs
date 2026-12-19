@@ -3,6 +3,8 @@
 //! ```text
 //! program  = { stmt (NEWLINE | ";") }
 //! stmt     = ("let" | "var") NAME [":" type] "=" expr
+//!          | "let" tuple "=" expr                      (tuple: "(" unpack "," unpack {"," unpack} ")",
+//!                                                       unpack: NAME | "_" | tuple)
 //!          | "fn" [TYPE [tparams] "."] NAME [tparams]
 //!            "(" params ")" ["->" type] block       (with TYPE: a method if self is
 //!                                                     first, else a static function)
@@ -17,14 +19,16 @@
 //! cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range]
 //! range    = sum [".." sum];  sum = product {("+" | "-") product}
 //! product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | postfix
-//! postfix  = primary {"(" args ")" | "[" expr "]" | "." NAME ["(" args ")"] | "?"}
+//! postfix  = primary {"(" args ")" | "[" expr "]" | "." NAME ["(" args ")"] | "." INT | "?"}
 //! primary  = INT | FLOAT | STRING | "true" | "false" | "nil" | NAME
-//!          | "(" expr ")" | "[" args "]" | block | "fn" "(" params ")" ["->" type] block
+//!          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" args "]" | block
+//!          | "fn" "(" params ")" ["->" type] block
 //!          | "if" expr block ["else" (block | if)] | "while" expr block
-//!          | "for" NAME "in" expr block
+//!          | "for" (NAME | tuple) "in" expr block
 //!          | NAME "{" {NAME [":" expr] ","} [".." expr] "}"
 //!          | "match" expr "{" {pattern "=>" expr ","} "}"
 //! pattern  = "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
+//!          | "(" pattern "," pattern {"," pattern} ")"
 //! tparams  = "<" NAME [":" NAME {"+" NAME}] {"," NAME [":" NAME {"+" NAME}]} ">"
 //! method   = "fn" NAME [tparams] "(" "self" {"," NAME ":" type} ")" ["->" type]
 //! ```
@@ -37,7 +41,10 @@
 //!
 //! ```text
 //! type     = NAME ["<" type {"," type} ">"] | "fn" "(" [type {"," type}] ")" ["->" type]
+//!          | "(" type "," type {"," type} ")"
 //! ```
+//!
+//! `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`.
 
 use crate::ast::{
     Arm, BinOp, Block, Expr, FnDef, ImplDef, Mutable, Param, Pattern, Piece, Stmt, StmtKind, Target,
@@ -126,6 +133,14 @@ impl Parser<'_> {
         }
     }
 
+    /// An error that more lines cannot fix.
+    fn wrong(&self, message: String) -> SyntaxError {
+        SyntaxError {
+            incomplete: false,
+            ..self.error(message)
+        }
+    }
+
     fn unexpected(&self, wanted: &str) -> SyntaxError {
         self.error(format!("expected {wanted}, found {}", self.peek()))
     }
@@ -197,6 +212,17 @@ impl Parser<'_> {
         match self.peek() {
             Tok::Let | Tok::Var => {
                 let mutable = Mutable(self.next() == Tok::Var);
+                if *self.peek() == Tok::LParen {
+                    if mutable.0 {
+                        return Err(self.error(
+                            "var cannot take a tuple apart: let (a, b) = ..., then var x = a".into(),
+                        ));
+                    }
+                    let pattern = self.unpack()?;
+                    self.expect(&Tok::Assign)?;
+                    self.skip_newlines();
+                    return Ok(StmtKind::Unpack(pattern, self.expr()?));
+                }
                 let name = self.name()?;
                 let ty = if self.eat(&Tok::Colon) {
                     Some(self.ty()?)
@@ -368,6 +394,16 @@ impl Parser<'_> {
                 None
             };
             TypeExpr::Fn(params, ret)
+        } else if self.eat(&Tok::LParen) {
+            let mut parts = Vec::new();
+            self.items(&Tok::RParen, |p| {
+                parts.push(p.ty()?);
+                Ok(())
+            })?;
+            if parts.len() < 2 {
+                return Err(self.wrong("a tuple type has two or more parts, like (Int, Str)".into()));
+            }
+            TypeExpr::Tuple(parts)
         } else {
             let name = self.name()?;
             let mut args = Vec::new();
@@ -852,11 +888,17 @@ impl Parser<'_> {
                 }
                 Tok::Dot => {
                     self.next();
-                    let name = self.name()?;
-                    if self.eat(&Tok::LParen) {
-                        Expr::Method(Box::new(expr), name, self.args(&Tok::RParen)?, Default::default())
+                    // `pair.0`: a tuple's part.
+                    if let Tok::Int(n) = *self.peek() {
+                        self.next();
+                        Expr::Field(Box::new(expr), n.to_string().into())
                     } else {
-                        Expr::Field(Box::new(expr), name)
+                        let name = self.name()?;
+                        if self.eat(&Tok::LParen) {
+                            Expr::Method(Box::new(expr), name, self.args(&Tok::RParen)?, Default::default())
+                        } else {
+                            Expr::Field(Box::new(expr), name)
+                        }
                     }
                 }
                 Tok::Question => {
@@ -898,10 +940,32 @@ impl Parser<'_> {
             Tok::LParen => {
                 self.next();
                 let no_record = std::mem::replace(&mut self.no_record, false);
+                self.skip_newlines();
                 let expr = self.expr()?;
-                self.no_record = no_record;
+                self.skip_newlines();
+                if *self.peek() != Tok::Comma {
+                    self.no_record = no_record;
+                    self.expect(&Tok::RParen)?;
+                    return Ok(expr);
+                }
+                // `(a, b)`: a tuple.
+                self.nest()?;
+                let mut parts = vec![expr];
+                while self.eat(&Tok::Comma) {
+                    self.skip_newlines();
+                    if *self.peek() == Tok::RParen {
+                        break;
+                    }
+                    parts.push(self.expr()?);
+                    self.skip_newlines();
+                }
+                if parts.len() < 2 {
+                    return Err(self.wrong("a tuple has two or more parts, like (1, \"a\")".into()));
+                }
                 self.expect(&Tok::RParen)?;
-                return Ok(expr);
+                self.nesting -= 1;
+                self.no_record = no_record;
+                return Ok(Expr::Tuple(parts));
             }
             Tok::LBracket => {
                 self.next();
@@ -917,11 +981,30 @@ impl Parser<'_> {
                 return Ok(Expr::While(Box::new(cond), self.block()?));
             }
             Tok::For => {
+                let line = self.line();
                 self.next();
-                let name = self.name()?;
+                let unpack = match self.peek() {
+                    Tok::LParen => Some(self.unpack()?),
+                    _ => None,
+                };
+                let name: Rc<str> = match unpack {
+                    // A name no program can write.
+                    Some(_) => "(item)".into(),
+                    None => self.name()?,
+                };
                 self.expect(&Tok::In)?;
                 let iter = self.head()?;
-                return Ok(Expr::For(name, Box::new(iter), self.block()?));
+                let mut body = self.block()?;
+                if let Some(pattern) = unpack {
+                    body.stmts.insert(
+                        0,
+                        Stmt {
+                            line,
+                            kind: StmtKind::Unpack(pattern, Expr::Var(name.clone())),
+                        },
+                    );
+                }
+                return Ok(Expr::For(name, Box::new(iter), body));
             }
             _ => return Err(self.unexpected("an expression")),
         };
@@ -1007,14 +1090,49 @@ impl Parser<'_> {
             Tok::Str(s) => Pattern::Str(s),
             Tok::True => Pattern::Bool(true),
             Tok::False => Pattern::Bool(false),
+            Tok::LParen => {
+                let mut parts = Vec::new();
+                self.items(&Tok::RParen, |p| {
+                    parts.push(p.pattern()?);
+                    Ok(())
+                })?;
+                if parts.len() < 2 {
+                    return Err(self.wrong("a tuple pattern has two or more parts, like (a, _)".into()));
+                }
+                Pattern::Tuple(parts)
+            }
             tok => {
                 if tok != Tok::Eof {
                     self.at -= 1;
                 }
-                return Err(self.unexpected("a pattern (a case like Some(x), a value, a name or _)"));
+                return Err(self.unexpected("a pattern (a case like Some(x), a value, a name, a tuple or _)"));
             }
         };
         self.nesting -= 1;
+        Ok(pattern)
+    }
+
+    /// `(a, _, (b, c))`, at `(`: what `let` and `for` take a tuple apart
+    /// into. Only names and `_`, so it fits any tuple of its shape.
+    fn unpack(&mut self) -> Parsed<Pattern> {
+        let pattern = self.pattern()?;
+        fn check(p: &Pattern) -> bool {
+            match p {
+                Pattern::Any | Pattern::Bind(_) => true,
+                Pattern::Tuple(parts) => parts.iter().all(check),
+                _ => false,
+            }
+        }
+        let mut names = pattern.names();
+        names.sort();
+        if let Some(twice) = names.windows(2).find(|w| w[0] == w[1]) {
+            return Err(self.wrong(format!("{} is named twice", twice[0])));
+        }
+        if !matches!(pattern, Pattern::Tuple(_)) || !check(&pattern) {
+            return Err(self.wrong(
+                "let and for take a tuple apart into names and _, like (a, _); match on it to look at its parts".into(),
+            ));
+        }
         Ok(pattern)
     }
 
