@@ -29,6 +29,7 @@ pub enum Value {
     /// as many as it has, with the rest zero.
     Sized(Width, u64),
     Float(f64),
+    Char(char),
     Str(Rc<str>),
     /// Bytes are shared and can change, like lists.
     Bytes(Rc<RefCell<Vec<u8>>>),
@@ -302,6 +303,7 @@ impl Value {
     pub fn display(&self) -> String {
         match self {
             Value::Str(s) => s.to_string(),
+            Value::Char(c) => c.to_string(),
             _ => self.repr(),
         }
     }
@@ -346,6 +348,7 @@ impl Value {
                 }
                 out.push_str("])");
             }
+            Value::Char(c) => out.push_str(&quote_char(*c)),
             Value::Str(s) => out.push_str(&quote(s)),
             Value::List(items) => {
                 // A list may hold itself.
@@ -461,6 +464,12 @@ pub fn float_plain(x: f64) -> String {
     text_of(330, |out| text::float_plain(x, out))
 }
 
+/// A character as a Squire literal: quoted, with escapes
+/// ([`text::quote_char`]).
+pub fn quote_char(c: char) -> String {
+    text_of(16, |out| text::quote_char(u32::from(c), out))
+}
+
 /// A string as a Squire literal: quoted, with escapes ([`text::quote`]).
 pub fn quote(s: &str) -> String {
     text_of(6 * s.len() + 2, |out| text::quote(s.as_bytes(), out))
@@ -493,6 +502,7 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
         }
         (Value::Float(a), Value::Float(b)) => a == b,
         (Value::Int(a), Value::Float(b)) | (Value::Float(b), Value::Int(a)) => *a as f64 == *b,
+        (Value::Char(a), Value::Char(b)) => a == b,
         (Value::Str(a), Value::Str(b)) => a == b,
         (Value::Range(a, b), Value::Range(c, d)) => (a, b) == (c, d),
         (Value::List(a), Value::List(b)) => {

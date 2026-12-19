@@ -52,7 +52,7 @@ The **shell** now browses and edits storage (`ls`, `cd`, `cat`, `write`, `mkdir`
 
 `cargo run` boots with `target/squire/disk.img`, made on first use from the fresh disk `tools/build-image.sh` makes with `squire-mkimage disk` (which writes it with the store's own code); it keeps what you write from one boot to the next. Making disks needs e2fsprogs (`mke2fs`; `brew install e2fsprogs` on macOS).
 
-The **Squire language** has begun, as a REPL: type `squire` at the shell. Squire is statically typed with familiar syntax (braces, `let`, `fn`, closures, methods on any type with `fn Point.norm(self)`), and is meant to compile to WebAssembly GC; the design principles are in the planning doc's language section. This first step interprets it inside a component of its own ([`lang`](lang), [`wit/lang.wit`](wit/lang.wit)) that imports nothing, so code typed there can only compute. Every input is **type-checked before any of it runs**: named functions give their parameter types, everything else is inferred, and top-level functions can be generic. The standard library (`xs.map(f)`, `xs.filter(f)`, `xs.reduce(start, f)`, ...) is written in Squire ([`lang/src/prelude.sq`](lang/src/prelude.sq)).
+The **Squire language** has begun, as a REPL: type `squire` at the shell. Squire is statically typed with familiar syntax (braces, `let`, `fn`, closures, methods on any type with `fn Point.norm(self)`), and is meant to compile to WebAssembly GC; the design principles are in the planning doc's language section. This first step interprets it inside a component of its own ([`lang`](lang), [`wit/lang.wit`](wit/lang.wit)) that imports nothing, so code typed there can only compute. Every input is **type-checked before any of it runs**: named functions give their parameter types, everything else is inferred, and top-level functions can be generic. The standard library (`xs.map(f)`, `xs.filter(f)`, `xs.reduce(start, f)`, `s.find(t)`, `s.lines()`, `s.parse_int()`, `StrBuilder`, ...) is written in Squire ([`lang/src/prelude.sq`](lang/src/prelude.sq)). Strings are UTF-8, and each string method says what it counts: `s.byte_len()`, `s.byte_at(i)`, `s.byte_slice(i, j)` and `s.byte_find(t)` count bytes and take constant time (a slice copies only its part); `s.char_len()`, `s.char_at(i)`, `s.substring(i, j)` and `s.find(t)` count characters (`Char`s) and walk the string; `for c in s` goes through the characters.
 
 ```
 sq> fn fib(n: Int) -> Int {
@@ -86,17 +86,17 @@ world squire:todo/service
 var items: List<Item> = []
 
 fn add(text: Str) -> Result<Item, Str> {
-    if len(text) == 0 {
+    if text.len() == 0 {
         return Err("say what to do: todo add TEXT")
     }
-    let item = Item { id: u32(len(items) + 1), text: text, done: false }
+    let item = Item { id: u32(items.len() + 1), text: text, done: false }
     items.push(item)
     Console.print("added item {item.id}")
     Ok(item)
 }
 ```
 
-`tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and compiles it with the WebAssembly GC compiler, with glue for each import and export that copies Squire's GC values to and from the component model's canonical ABI ([`lang/src/compile/wit.rs`](lang/src/compile/wit.rs)), to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`) and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. The file's top-level code runs on the first call; a run-time error prints on the console and traps the component, so the kernel restarts it if its graph says so. The interpreter runs the same files the same way ([`lang/runtime`](lang/runtime), with `squire-mkimage build --squire-interpreter`), and a test passes every WIT type both ways through each ([`lang/worlds`](lang/worlds)).
+`tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and compiles it with the WebAssembly GC compiler, with glue for each import and export that copies Squire's GC values to and from the component model's canonical ABI ([`lang/src/compile/wit.rs`](lang/src/compile/wit.rs)), to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`), `char` is `Char` and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. The file's top-level code runs on the first call; a run-time error prints on the console and traps the component, so the kernel restarts it if its graph says so. The interpreter runs the same files the same way ([`lang/runtime`](lang/runtime), with `squire-mkimage build --squire-interpreter`), and a test passes every WIT type both ways through each ([`lang/worlds`](lang/worlds)).
 
 The network ([`wit/net.wit`](wit/net.wit)): three untrusted components, and only the last one reaches anything outside.
 

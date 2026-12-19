@@ -719,6 +719,28 @@ fn hidden(c: u32) -> bool {
     )
 }
 
+/// Character `c` (of UTF-8 bytes `bytes`) as it shows inside a literal
+/// quoted by `quote_byte` (`"` or `'`).
+fn escape(c: u32, bytes: &[u8], quote_byte: u8, out: &mut Out) {
+    match c {
+        0 => out.push_all(b"\\0"),
+        0x09 => out.push_all(b"\\t"),
+        0x0a => out.push_all(b"\\n"),
+        0x0d => out.push_all(b"\\r"),
+        0x5c => out.push_all(b"\\\\"),
+        c if c == u32::from(quote_byte) => {
+            out.push(b'\\');
+            out.push(quote_byte);
+        }
+        c if hidden(c) => {
+            out.push_all(b"\\u{");
+            hex(u64::from(c), 0, out);
+            out.push(b'}');
+        }
+        _ => out.push_all(bytes),
+    }
+}
+
 /// UTF-8 `s` as a Squire string literal: in double quotes, with `\0`,
 /// `\t`, `\n`, `\r`, `\\` and `\"`, and `\u{..}` (lowercase hex) for the
 /// `hidden` characters. At most `6 * s.len() + 2` bytes.
@@ -726,21 +748,42 @@ pub fn quote(s: &[u8], out: &mut Out) {
     out.push(b'"');
     let mut rest = s;
     while let Some((c, len)) = first_char(rest) {
-        match c {
-            0 => out.push_all(b"\\0"),
-            0x09 => out.push_all(b"\\t"),
-            0x0a => out.push_all(b"\\n"),
-            0x0d => out.push_all(b"\\r"),
-            0x22 => out.push_all(b"\\\""),
-            0x5c => out.push_all(b"\\\\"),
-            c if hidden(c) => {
-                out.push_all(b"\\u{");
-                hex(u64::from(c), 0, out);
-                out.push(b'}');
-            }
-            _ => out.push_all(rest.get(..len).unwrap_or(&[])),
-        }
+        escape(c, rest.get(..len).unwrap_or(&[]), b'"', out);
         rest = rest.get(len..).unwrap_or(&[]);
     }
     out.push(b'"');
+}
+
+/// A character as a Squire literal: in single quotes, escaped as
+/// [`quote`] escapes it but for `\'` in place of `\"`. At most 12 bytes.
+pub fn quote_char(c: u32, out: &mut Out) {
+    // Its UTF-8 bytes (a Char is a scalar value).
+    let mut bytes = [0u8; 4];
+    let len = match c {
+        0..=0x7f => {
+            bytes[0] = c as u8;
+            1
+        }
+        0x80..=0x7ff => {
+            bytes[0] = 0xc0 | (c >> 6) as u8;
+            bytes[1] = 0x80 | (c & 0x3f) as u8;
+            2
+        }
+        0x800..=0xffff => {
+            bytes[0] = 0xe0 | (c >> 12) as u8;
+            bytes[1] = 0x80 | ((c >> 6) & 0x3f) as u8;
+            bytes[2] = 0x80 | (c & 0x3f) as u8;
+            3
+        }
+        _ => {
+            bytes[0] = 0xf0 | ((c >> 18) & 0x07) as u8;
+            bytes[1] = 0x80 | ((c >> 12) & 0x3f) as u8;
+            bytes[2] = 0x80 | ((c >> 6) & 0x3f) as u8;
+            bytes[3] = 0x80 | (c & 0x3f) as u8;
+            4
+        }
+    };
+    out.push(b'\'');
+    escape(c, bytes.get(..len).unwrap_or(&[]), b'\'', out);
+    out.push(b'\'');
 }

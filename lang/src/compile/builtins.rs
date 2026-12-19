@@ -132,13 +132,48 @@ pub fn len(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
             len_field(f, list);
         }
         Ty::Bytes => len_field(f, rt::ty::buf),
-        Ty::Str => f.emit(I::Call(rt::func::str_len)),
         Ty::Range => {
             range_ends(f);
             f.emit(I::Call(rt::func::range_len));
         }
         _ => return Err(bad("len", tys)),
     }
+    Ok(())
+}
+
+pub fn byte_len(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::ArrayLen);
+    f.emit(I::I64ExtendI32U);
+    Ok(())
+}
+
+pub fn char_len(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::char_len));
+    Ok(())
+}
+
+pub fn byte_at(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_byte_at));
+    Ok(())
+}
+
+pub fn char_at(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_char_at));
+    Ok(())
+}
+
+pub fn char_at_byte(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_char_at_byte));
+    Ok(())
+}
+
+pub fn byte_slice(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_byte_slice));
+    Ok(())
+}
+
+pub fn substring(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_substring));
     Ok(())
 }
 
@@ -151,6 +186,12 @@ pub fn push(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
         Ty::Bytes => f.emit(I::Call(rt::func::bytes_push)),
         _ => return Err(bad("push", tys)),
     }
+    f.emit(I::I32Const(0));
+    Ok(())
+}
+
+pub fn push_str(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::bytes_push_str));
     f.emit(I::I32Const(0));
     Ok(())
 }
@@ -197,10 +238,7 @@ pub fn int(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &tys[0] {
         Ty::Float => f.emit(I::Call(rt::func::float_to_int)),
         Ty::Str => f.emit(I::Call(rt::func::parse_int)),
-        ty => {
-            let from = width("int", tys, ty)?;
-            ints::convert(c, f, from, Width::S64, "int")?;
-        }
+        _ => to_width(f, c, tys, Width::S64, "int")?,
     }
     Ok(())
 }
@@ -283,7 +321,6 @@ pub fn sort(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
 
 pub fn slice(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &tys[0] {
-        Ty::Str => f.emit(I::Call(rt::func::str_slice)),
         Ty::Bytes => f.emit(I::Call(rt::func::bytes_slice)),
         list @ Ty::List(_) => {
             let slice = helpers::list_slice(c, list);
@@ -296,7 +333,14 @@ pub fn slice(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
 
 /// A conversion to `to`, as the built-in `who`.
 fn to_width(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], to: Width, who: &'static str) -> Gen {
-    let from = width(who, tys, &tys[0])?;
+    let from = match &tys[0] {
+        // A code point fits a U32.
+        Ty::Char => {
+            f.emit(I::I64ExtendI32U);
+            Width::U32
+        }
+        ty => width(who, tys, ty)?,
+    };
     ints::convert(c, f, from, to, who)
 }
 
@@ -328,7 +372,13 @@ pub fn s32(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     to_width(f, c, tys, Width::S32, "s32")
 }
 
-/// `signed(x)` and `unsigned(x)`: the same bits, as the result's type.
+pub fn char(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    to_width(f, c, tys, Width::S64, "char")?;
+    f.emit(I::Call(rt::func::to_char));
+    Ok(())
+}
+
+/// `x.signed()` and `x.unsigned()`: the same bits, as the result's type.
 pub fn reinterpret(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], result: &Ty) -> Gen {
     ints::reinterpret(f, width("signed", tys, result)?);
     Ok(())

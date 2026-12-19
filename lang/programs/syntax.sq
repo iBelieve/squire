@@ -17,7 +17,7 @@ impl Show for Int { fn show(self) -> Str { str(self) } }
 fn Counter.new(name: Str) -> Counter { Counter { name, count: 0 } }
 fn Counter.bump(self) { self.count += 1 }
 fn Point.swap(self) -> Point { Point { x: self.y, y: self.x } }
-fn loud_all<T: Show>(xs: List<T>) -> Str { join(xs.map(fn(x) { x.loud() }), " ") }
+fn loud_all<T: Show>(xs: List<T>) -> Str { xs.map(fn(x) { x.loud() }).join(" ") }
 
 fn area(s: Shape) -> Float {
     match s {
@@ -61,7 +61,8 @@ fn describe(b: Bool, s: Str, n: Int) -> Str {
     let a = match b { true => "yes", false => "no" }
     let c = match s { "hi" => "greeting", other => "said {other}" }
     let d = match Some(n) { Some(0) => "zero", Some(_) => "some", None => "none" }
-    "{a} {c} {d}"
+    let e = match s.char_at(0) { 'h' => "aitch", '\'' => "quote", other => "starts with {other}" }
+    "{a} {c} {d} {e}"
 }
 
 let p = Point { x: 3, y: 4 }

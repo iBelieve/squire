@@ -388,3 +388,23 @@ fn strings_quote_as_squire_literals() {
     // The most it writes: six bytes for each byte in.
     assert_eq!(quote("\x1e\x1f").len(), 6 * 2 + 2);
 }
+
+#[test]
+fn chars_quote_as_squire_literals() {
+    let quote = |c: char| written(17, |out| text::quote_char(u32::from(c), out));
+    assert_eq!(quote('a'), "'a'");
+    assert_eq!(quote('\''), r"'\''");
+    assert_eq!(quote('"'), "'\"'");
+    assert_eq!(quote('\\'), r"'\\'");
+    assert_eq!(quote('\n'), r"'\n'");
+    assert_eq!(quote('\0'), r"'\0'");
+    assert_eq!(quote('\x1b'), r"'\u{1b}'");
+    assert_eq!(quote('\u{200b}'), r"'\u{200b}'");
+    // Every printable character as itself, in its UTF-8.
+    for c in (0..0x11_0000).filter_map(char::from_u32) {
+        let shown = quote(c);
+        if !matches!(c, '\'' | '\\') && !shown.contains("\\") {
+            assert_eq!(shown, format!("'{c}'"));
+        }
+    }
+}

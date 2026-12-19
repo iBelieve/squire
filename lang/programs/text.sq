@@ -1,7 +1,7 @@
 // How text shows and reads: one implementation (rt/text.rs) in both
 // engines, so these must agree; text_tests.rs checks it against Rust.
 fn text(xs: List<U8>) -> Str {
-    match utf8(bytes(xs)) { Some(s) => s, None => "not UTF-8" }
+    match bytes(xs).utf8() { Some(s) => s, None => "not UTF-8" }
 }
 let controls = text([u8(7), 27, 91, 51, 49, 109, 127, 0, 9, 10, 13])
 print([controls, "quote \" and \\ back", "é 日本 🦀 e" + text([u8(0xcc), 0x81])])
@@ -16,7 +16,7 @@ for s in reads { print(s, float(s)) }
 print(-float("1e300") * 10000000000.0, float("9007199254740993"), float("4.35"), float("4.35") * 100.0)
 ---
 for s in ["42", " -17\n", "+5", "9223372036854775807", "-9223372036854775808", "0042"] { print(int(s)) }
-print(hex(255), hex(-1), hex(u8(7)), hex(s16(-2)), hex(u64(0)))
+print(255.hex(), (-1).hex(), u8(7).hex(), s16(-2).hex(), u64(0).hex())
 ---
 print(int("9223372036854775808"))
 ---
@@ -25,7 +25,7 @@ print(int("1 2"))
 print(float("1e"))
 ---
 fn text(xs: List<U8>) -> Str {
-    match utf8(bytes(xs)) { Some(s) => s, None => "not UTF-8" }
+    match bytes(xs).utf8() { Some(s) => s, None => "not UTF-8" }
 }
 print(float(text([u8(9), 49, 46, 53, 0])))
 ---

@@ -173,7 +173,7 @@ pub unsafe extern "C" fn sq_fmt_u64(n: u64, out: *mut u8) -> usize {
     out.len
 }
 
-/// `bits` in hex, with at least `digits` digits (`hex(x)`). At most 16
+/// `bits` in hex, with at least `digits` digits (`x.hex()`). At most 16
 /// bytes.
 ///
 /// # Safety
@@ -209,6 +209,20 @@ pub unsafe extern "C" fn sq_debug_str(ptr: *const u8, len: usize, out: *mut u8) 
     // SAFETY: as the caller promises.
     let (s, mut out) = unsafe { (bytes(ptr, len), self::out(out, 6 * len + 2)) };
     text::quote(s, &mut out);
+    out.len
+}
+
+/// A character quoted as source text ([`text::quote_char`]): at most 16
+/// bytes.
+///
+/// # Safety
+///
+/// `out` has room for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sq_debug_char(c: u32, out: *mut u8) -> usize {
+    // SAFETY: as the caller promises.
+    let mut out = unsafe { self::out(out, 16) };
+    text::quote_char(c, &mut out);
     out.len
 }
 
