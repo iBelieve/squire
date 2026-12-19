@@ -5,9 +5,9 @@
 //!
 //! The linked module's index spaces: the console's `print` is the only
 //! import (function 0); then `rt.wat`'s functions, then `fmt.rs`'s. Types
-//! and data segments likewise: `rt.wat`'s, then `fmt.rs`'s. The memory,
-//! the table and the globals (its stack pointer) are `fmt.rs`'s: `rt.wat`
-//! defines none. It exports the memory and
+//! and data segments likewise: `rt.wat`'s, then `fmt.rs`'s; globals too
+//! (`fmt.rs`'s is its stack pointer). The memory and the table are
+//! `fmt.rs`'s: `rt.wat` defines none. It exports the memory and
 //! `cabi_realloc`, which the component model needs.
 
 use std::collections::BTreeMap;
@@ -179,6 +179,10 @@ impl Reencode for Fmt<'_> {
     fn data_index(&mut self, data: u32) -> std::result::Result<u32, Error<String>> {
         Ok(self.wat.datas + data)
     }
+
+    fn global_index(&mut self, global: u32) -> std::result::Result<u32, Error<String>> {
+        Ok(self.wat.globals + global)
+    }
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -252,7 +256,7 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
             Payload::TypeSection(s) => w.parse_type_section(&mut types, s).map_err(err)?,
             Payload::FunctionSection(s) => w.parse_function_section(&mut functions, s).map_err(err)?,
             Payload::TagSection(s) => w.parse_tag_section(&mut tags, s).map_err(err)?,
-            Payload::GlobalSection(_) => return Err("rt.wat may define no globals".into()),
+            Payload::GlobalSection(s) => w.parse_global_section(&mut globals, s).map_err(err)?,
             Payload::CodeSectionEntry(body) => w.parse_function_body(&mut code, body).map_err(err)?,
             Payload::DataSection(s) => w.parse_data_section(&mut data, s).map_err(err)?,
             Payload::TableSection(_) | Payload::MemorySection(_) | Payload::ElementSection(_) => {
@@ -266,6 +270,7 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
                             Name::Type(map) => ("ty", map),
                             Name::Tag(map) => ("tag", map),
                             Name::Data(map) => ("data", map),
+                            Name::Global(map) => ("global", map),
                             _ => continue,
                         };
                         for naming in map {
@@ -339,7 +344,7 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
     let mut counts_names = BTreeMap::new();
     counts_names.insert("types".to_string(), wc.types + fc.types);
     counts_names.insert("funcs".to_string(), 1 + wc.funcs + fc.funcs);
-    counts_names.insert("globals".to_string(), fc.globals);
+    counts_names.insert("globals".to_string(), wc.globals + fc.globals);
     counts_names.insert("datas".to_string(), wc.datas + fc.datas);
     counts_names.insert("tags".to_string(), wc.tags);
     names.insert("count", counts_names);

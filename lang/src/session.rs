@@ -156,26 +156,28 @@ impl Session {
                 (Ok(_), Shown::Note(note)) => self.interp.print(&note),
                 (Ok(value), Shown::Nothing) => self.interp.finish_value(made.then_some(value)),
             };
-            out.append(&mut self.interp.output);
+            out.append(self.interp.output.get_mut());
             if let Err(e) = shown {
                 out.push(as_error(e));
                 // Resources the failed input put in globals go with it.
                 let doomed: Vec<Value> = self
                     .interp
                     .globals
+                    .get_mut()
                     .iter()
                     .filter(|(name, value)| {
                         value.resource_ptr().is_some()
-                            && saved_values.0.get(*name).and_then(Value::resource_ptr) != value.resource_ptr()
+                            && saved_values.0.borrow().get(*name).and_then(Value::resource_ptr)
+                                != value.resource_ptr()
                     })
                     .map(|(_, value)| value.clone())
                     .collect();
                 self.checker.restore(saved_types);
                 (self.interp.globals, self.interp.types) = saved_values;
                 self.interp.start();
-                self.interp.retired = doomed;
+                *self.interp.retired.get_mut() = doomed;
                 let dropped = self.interp.finish();
-                out.append(&mut self.interp.output);
+                out.append(self.interp.output.get_mut());
                 if let Err(e) = dropped {
                     out.push(as_error(e));
                 }
@@ -184,7 +186,7 @@ impl Session {
         }
         // Globals defined again drop what they held, once all is done.
         let dropped = self.interp.finish();
-        out.append(&mut self.interp.output);
+        out.append(self.interp.output.get_mut());
         if let Err(e) = dropped {
             out.push(as_error(e));
         }
@@ -194,7 +196,7 @@ impl Session {
     /// A global's value, for tests.
     #[cfg(test)]
     pub fn global(&self, name: &str) -> Option<Value> {
-        self.interp.globals.get(name).cloned()
+        self.interp.globals.borrow().get(name).cloned()
     }
 
     fn command(&mut self, command: &str) -> Vec<String> {
@@ -254,7 +256,10 @@ impl Session {
                         None => vec!["enum Result<T, E> { Ok(T), Err(E) } (built in)".into()],
                     };
                 }
-                match (self.checker.globals().get(arg), self.interp.globals.get(arg)) {
+                match (
+                    self.checker.globals().get(arg),
+                    self.interp.globals.get_mut().get(arg),
+                ) {
                     (Some(global), Some(Value::Fn(f))) if global.kind == Kind::Fn => {
                         f.def.source.lines().map(String::from).collect()
                     }
@@ -282,7 +287,7 @@ impl Session {
             "reset" => {
                 self.interp.start();
                 let dropped = self.interp.drop_globals();
-                let mut out = std::mem::take(&mut self.interp.output);
+                let mut out = self.interp.output.take();
                 if let Err(e) = dropped {
                     out.push(e);
                 }

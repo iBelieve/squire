@@ -20,7 +20,7 @@ fn interpret(source: &str) -> Run {
     let mut interp = Interp::default();
     interp.hoist_globals(&prelude);
     let error = interp.run_program(&program).err();
-    (std::mem::take(&mut interp.output), error)
+    (interp.output.take(), error)
 }
 
 fn engine() -> Engine {
@@ -282,7 +282,7 @@ print(c(), make_counter()())
 fn adder(n: Int) -> fn(Int) -> Int { fn(x) { x + n } }
 let add5 = adder(5)
 print(add5(1), [1, 2, 3].map(adder(10)))
-fn apply(f: fn(Int) -> Int, x: Int) -> Int { f(x) }
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { await f(x) }
 fn square(x: Int) -> Int { x * x }
 print(apply(square, 7), apply(fn(x) { x - 1 }, 7))
 let fs = []
@@ -312,7 +312,7 @@ fn generics() {
 fn first<T>(xs: List<T>) -> T { xs[0] }
 fn pair<A, B>(a: A, b: B) -> List<Str> { [str(a), str(b)] }
 print(first([1, 2]), first(["a"]), first([[true]]), pair(1, "x"), pair([1.5], nil))
-fn twice<T>(f: fn(T) -> T, x: T) -> T { f(f(x)) }
+fn twice<T>(f: fn(T) -> T, x: T) -> T { await f(f(x)) }
 print(twice(fn(n) { n * 3 }, 2), twice(fn(s) { s + "!" }, "hi"))
 fn List<T>.last(self) -> Option<T> { if self.len() > 0 { Some(self[self.len() - 1]) } else { None } }
 print([1, 2, 3].last(), ["a"].last(), [0.5].last().unwrap_or(1.0))
@@ -597,7 +597,7 @@ trait Each { fn each<U>(self, f: fn(Int) -> U) -> List<U> }
 impl Each for Range {
   fn each<U>(self, f: fn(Int) -> U) -> List<U> {
     let out = []
-    for i in self { out.push(f(i)) }
+    for i in self { out.push(await f(i)) }
     out
   }
 }
@@ -766,6 +766,11 @@ fn programs() -> Vec<(std::path::PathBuf, Vec<String>)> {
         .expect("lang/programs")
         .map(|entry| entry.expect("a directory entry").path())
         .filter(|path| path.extension().is_some_and(|e| e == "sq"))
+        // SQUIRE_PROGRAMS=name runs only name.sq (while working on it).
+        .filter(|path| match std::env::var("SQUIRE_PROGRAMS") {
+            Ok(only) => path.file_stem().is_some_and(|stem| stem == &*only),
+            Err(_) => true,
+        })
         .collect();
     files.sort();
     files
@@ -1077,6 +1082,7 @@ enum Arg {
     S8(i8),
     S32(i32),
     U8(u8),
+    U32(u32),
     F32(f32),
     F64(f64),
     Char(char),
@@ -1100,6 +1106,7 @@ impl Arg {
             Arg::S8(n) => Value::of_bits(Width::S8, *n as u8 as u64),
             Arg::S32(n) => Value::of_bits(Width::S32, *n as u32 as u64),
             Arg::U8(n) => Value::of_bits(Width::U8, (*n).into()),
+            Arg::U32(n) => Value::of_bits(Width::U32, (*n).into()),
             Arg::F32(x) => Value::Float((*x).into()),
             Arg::F64(x) => Value::Float(*x),
             Arg::Char(c) => Value::Char(*c),
@@ -1122,6 +1129,7 @@ impl Arg {
             Arg::S8(n) => Val::S8(*n),
             Arg::S32(n) => Val::S32(*n),
             Arg::U8(n) => Val::U8(*n),
+            Arg::U32(n) => Val::U32(*n),
             Arg::F32(x) => Val::Float32(*x),
             Arg::F64(x) => Val::Float64(*x),
             Arg::Char(c) => Val::Char(*c),
@@ -1332,14 +1340,24 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
         })
         .unwrap();
     }
+    linker
+        .instance("test:abi/waiter@0.1.0")
+        .unwrap()
+        .func_new_concurrent("wait", |_, _, params, results| {
+            Box::pin(async move {
+                results[0] = params[0].clone();
+                Ok(())
+            })
+        })
+        .unwrap();
     let mut store = wasmtime::Store::new(&engine, Vec::new());
-    let instance = linker
-        .instantiate(&mut store, &component)
-        .expect("it instantiates");
+    // With an async import, the store runs async, as the kernel's do.
+    let instance = ready(linker.instantiate_async(&mut store, &component)).expect("it instantiates");
     let (world, _) = crate::module::world_of(source).unwrap();
     let api = match world {
         "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
         "test:abi/drops" => "test:abi/swapper@0.1.0",
+        "test:abi/tasks" => "test:abi/tasker@0.1.0",
         other => panic!("no harness for {other}"),
     };
     let api = instance.get_export_index(&mut store, None, api).expect("the api");
@@ -1351,7 +1369,7 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
         let func = instance.get_func(&mut store, index).expect("a function");
         let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
         let mut out = vec![Val::Bool(false); func.ty(&store).results().len()];
-        match func.call(&mut store, &args, &mut out) {
+        match ready(func.call_async(&mut store, &args, &mut out)) {
             Ok(()) => results.push(out.pop().unwrap_or(Val::Bool(false))),
             Err(_) => {
                 store.data_mut().push("trap".into());
@@ -1360,6 +1378,20 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
         }
     }
     store.data().clone()
+}
+
+/// What `future` gives: nothing a world's harness calls waits on
+/// anything outside, so polling it again finishes it.
+fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for polls in 1.. {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+            return value;
+        }
+        assert!(polls < 1000, "it waits");
+    }
+    unreachable!()
 }
 
 /// Run a world's file both ways, on a thread with room for the
@@ -1513,5 +1545,54 @@ fn a_world_s_resources_drop_as_in_the_repl() {
             "closing fourth",
             "closing third",
         ]
+    );
+}
+
+#[test]
+fn an_async_export_runs_its_tasks_to_the_end() {
+    let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
+    let printed = worlds_agree(
+        &source,
+        &[
+            ("both", vec![Arg::U32(5)]),
+            ("both", vec![Arg::U32(7)]),
+            ("fails", vec![]),
+        ],
+    );
+    assert_eq!(
+        printed,
+        [
+            "a starts",
+            "b starts",
+            "a got 5",
+            "b got 6",
+            "a ends",
+            "b ends",
+            "call 1: 5 and 6",
+            "a starts",
+            "b starts",
+            "a got 7",
+            "b got 8",
+            "a ends",
+            "b ends",
+            "call 2: 7 and 8",
+            "ok starts",
+            "ok got 1",
+            "fails: error: index 0 is out of range (the length is 0)",
+            "trap",
+        ]
+    );
+}
+
+#[test]
+fn a_function_that_suspends_saves_at_most_so_many_locals() {
+    let lets: String = (0..10_001).map(|i| format!("    let a{i} = {i}\n")).collect();
+    let source = format!("fn big() -> Int {{\n    await yield_now()\n{lets}    a0\n}}\nprint(await big())\n");
+    let Err(e) = super::module(&source) else {
+        panic!("it compiled")
+    };
+    assert!(
+        e.contains("its saved frame can hold: split it into smaller functions"),
+        "{e}"
     );
 }

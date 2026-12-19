@@ -30,7 +30,7 @@ pub struct Builtin {
     pub doc: &'static str,
     /// Its type rule: the argument types to the result type.
     pub check: fn(&mut Checker, &[Ty]) -> Result<Ty, String>,
-    pub run: fn(&mut Interp, Vec<Value>) -> Result<Value, String>,
+    pub run: fn(&Interp, Vec<Value>) -> Result<Value, String>,
     /// How the compiler compiles a call of it (`compile::builtins`): every
     /// built-in has all three, so the interpreter and the compiler cannot
     /// differ in which there are.
@@ -625,6 +625,43 @@ pub const BUILTINS: &[Builtin] = &[
             (Value::Bool(true), _) => Ok(Value::Nil),
             (_, why) => Err(why.display()),
         },
+    },
+    Builtin {
+        name: "yield_now",
+        walks: false,
+        method: false,
+        compile: compiled::yield_now,
+        doc: "yield_now()         let the other tasks waiting to run run first (it suspends: await yield_now())",
+        check: |c, args| {
+            arity(args, 0)?;
+            c.suspends_here("yield_now")?;
+            Ok(Ty::Nil)
+        },
+        // The interpreter's scheduler runs it (`interp::Interp::yield_now`).
+        run: |_, _| Err("runs only in a task".into()),
+    },
+    Builtin {
+        name: "at_once",
+        walks: false,
+        method: false,
+        compile: compiled::at_once,
+        doc: "at_once(fs) -> List<T>  run the functions fs at once, for their results in order: each runs until it first waits, in turn, then all wait for the slowest (await it if any can suspend)",
+        check: |c, args| {
+            arity(args, 1)?;
+            let result = c.fresh();
+            let task = c.fresh_fn(vec![], result.clone());
+            c.want(&args[0], &Ty::list(task.clone()), "the functions")?;
+            if c.affine(&result) {
+                return Err(format!(
+                    "the functions give back {}, a resource: at_once cannot hold them (not yet)",
+                    c.display(&result)
+                ));
+            }
+            c.calls(&task, "at_once")?;
+            Ok(Ty::list(result))
+        },
+        // The interpreter's scheduler runs it (`interp::Interp::at_once`).
+        run: |_, _| Err("runs only in a task".into()),
     },
     Builtin {
         name: "u8",

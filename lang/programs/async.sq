@@ -1,0 +1,78 @@
+// yield_now with no other task to run goes straight on.
+fn step() {
+    print("a")
+    await yield_now()
+    print("b")
+}
+await step()
+---
+// Two tasks take turns at each yield_now; at_once gives their results in order.
+fn count(name: Str, n: Int) -> Int {
+    var i = 0
+    while i < n {
+        print("{name} {i}")
+        await yield_now()
+        i += 1
+    }
+    n * 10
+}
+let results = await at_once([fn() { await count("a", 3) }, fn() { await count("b", 2) }, fn() { 7 }])
+print("{results}")
+---
+// Functions that never suspend run one after the other.
+let xs = at_once([fn() { print("one"); 1 }, fn() { print("two"); 2 }])
+print("{xs}")
+print("{at_once([])}")
+---
+// A task that starts tasks of its own: they take turns with the rest.
+fn ticks(name: Str, n: Int) {
+    for i in 0..n {
+        print("{name} {i}")
+        await yield_now()
+    }
+}
+fn pair(name: Str) -> Str {
+    await at_once([fn() { await ticks("{name}.x", 2) }, fn() { await ticks("{name}.y", 2) }])
+    "{name} done"
+}
+print("{await at_once([fn() { await pair("p") }, fn() { await ticks("q", 3); "q done" }])}")
+---
+// Suspending inside a generic function: map's closure yields.
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n * 2
+}
+let both = await at_once([
+    fn() { await [1, 2, 3].map(fn(n) { print("left {n}"); await slow(n) }) },
+    fn() { await [4, 5].map(fn(n) { print("right {n}"); await slow(n) }) },
+])
+print("{both}")
+---
+// Resources a task owns drop as it goes, in its own order.
+resource Res { name: Str }
+fn Res.drop(self) { print("drop {self.name}") }
+fn hold(name: Str) -> Int {
+    let r = Res { name: name }
+    await yield_now()
+    print("{name} still held")
+    1
+}
+print("{await at_once([fn() { await hold("r1") }, fn() { await hold("r2") }])}")
+---
+// A task that fails ends the others, and at_once fails with its error.
+fn boom() -> Int {
+    await yield_now()
+    let xs = [1]
+    xs[5]
+}
+fn loop_forever() -> Int {
+    var n = 0
+    while true {
+        print("tick {n}")
+        n += 1
+        await yield_now()
+    }
+    n
+}
+await at_once([fn() { await loop_forever() }, fn() { await boom() }])
+print("not reached")
