@@ -209,15 +209,17 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "byte_slice",
-        walks: true,
+        // It charges for the part it copies, not the whole string.
+        walks: false,
         compile: compiled::byte_slice,
         doc: "byte_slice(s, start, end) -> Str   bytes start to end (not included) of the string s",
         check: str_slice,
-        run: |_, args| {
+        run: |interp, args| {
             let (Value::Str(s), Value::Int(start), Value::Int(end)) = (&args[0], &args[1], &args[2]) else {
                 return Err("bad arguments".into());
             };
             let (start, end) = within(*start, *end, s.len())?;
+            interp.charge_builtin(end - start)?;
             at_char(s, start)?;
             at_char(s, end)?;
             Ok(Value::str(&s[start..end]))
@@ -275,7 +277,9 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "push_str",
-        walks: true,
+        // It charges for what it copies: not for the Bytes, which can be
+        // long, so that building a string costs what is pushed.
+        walks: false,
         compile: compiled::push_str,
         doc: "push_str(b, s)      add the UTF-8 bytes of the string s to the end of the Bytes b",
         check: |c, args| {
@@ -284,10 +288,11 @@ pub const BUILTINS: &[Builtin] = &[
             c.want(&args[1], &Ty::Str, "the string")?;
             Ok(Ty::Nil)
         },
-        run: |_, args| {
+        run: |interp, args| {
             let (Value::Bytes(bytes), Value::Str(s)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
             };
+            interp.charge_builtin(s.len())?;
             let mut bytes = bytes.borrow_mut();
             Interp::check_len(bytes.len() + s.len())?;
             bytes.extend_from_slice(s.as_bytes());

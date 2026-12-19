@@ -574,6 +574,17 @@ fn strings_count_bytes_and_chars_are_their_own_type() {
     assert_eq!(one("'a' + 'b'").split(':').next(), Some("type error"));
     assert_eq!(one("'a' == \"a\"").split(':').next(), Some("type error"));
     assert_eq!(one("\" 12 \".trim().parse_int()"), "Ok(12) : Result<Int, Str>");
+    assert!(one("record Char { code: Int }").starts_with("type error"));
+    // Building and cutting up a long string costs what is pushed and cut,
+    // not the whole string each time.
+    assert_eq!(
+        eval(&[
+            "let b = StrBuilder()",
+            "for i in 0..200000 { b.push_char('x'); b.push(\"\\n\") }",
+            "[b.byte_len(), b.to_str().lines().len()]"
+        ]),
+        ["[400000, 200000] : List<Int>"]
+    );
 }
 
 #[test]
@@ -992,7 +1003,7 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         one("fn Nope.x(self) {}"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
 }
 
@@ -1866,7 +1877,7 @@ fn class_errors() {
     // A static function is for a type that exists.
     assert_eq!(
         one("fn Nope.make() -> Int { 1 }"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
     // A static function does not hide a built-in method of its name.
     assert_eq!(

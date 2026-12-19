@@ -200,8 +200,8 @@ fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
 
 /// Names of built-in types, which cannot be defined again.
 const BUILT_IN_TYPES: &[&str] = &[
-    "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Str", "Bytes", "Range",
-    "List", "Option", "Result",
+    "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Char", "Str", "Bytes",
+    "Range", "List", "Option", "Result",
 ];
 
 /// The built-in enums: `Option<T>` and `Result<T, E>`.
@@ -1484,7 +1484,7 @@ impl Checker {
                     _ => {
                         let Some(info) = self.type_info(name) else {
                             return Err(format!(
-                                "unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
+                                "unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
                             ));
                         };
                         arity(info.params)?;
