@@ -1042,8 +1042,8 @@ fn a_file_that_names_a_world_is_not_a_program() {
     );
 }
 
-// Files of a world (`crate::module`): interpreted, as `lang/runtime` runs
-// them, and compiled to a component (`super::world_module`), they must
+// Files of a world (`crate::module`): interpreted, by `Module` with the
+// canonical ABI of `crate::abi`, and compiled to a component (`super::world_module`), they must
 // print the same and give the same results. `lang/worlds/abi.sq` passes
 // every WIT type both ways.
 
@@ -1117,7 +1117,7 @@ impl Arg {
 type Step = (&'static str, Vec<Arg>);
 
 /// Memory for lowering values in the interpreter's harness: it checks,
-/// as `lang/runtime` does, that a value fits its WIT type.
+/// as a component boundary would, that a value fits its WIT type.
 #[derive(Default)]
 struct Scratch(Vec<u8>);
 
@@ -1138,7 +1138,7 @@ impl crate::abi::Memory for Scratch {
     fn free(&mut self, _: u32, _: u32, _: u32) {}
 }
 
-/// `value` across the component boundary as `ty`, as `lang/runtime`
+/// `value` across the component boundary as `ty`, as `crate::abi`
 /// lowers and lifts it (an `f32` is rounded): or the error lowering it.
 fn through(
     desc: &crate::module::Descriptor,
@@ -1174,7 +1174,7 @@ fn world_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds")
 }
 
-/// Run a world's file in the interpreter, as `lang/runtime` does: what it
+/// Run a world's file in the interpreter, as a component would: what it
 /// prints, and "trap" where the component would trap.
 fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
     use crate::value::Value;
