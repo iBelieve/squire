@@ -548,7 +548,7 @@ impl Interp {
                             .filter(Value::holds_resource),
                     );
                 }
-                Value::Case(_, Some(held)) if held.holds_resource() => stack.push(held.0.clone()),
+                Value::Case(_, Some(held)) if held.holds_resource() => stack.push(held.value().clone()),
                 // Its fields, the last first.
                 Value::Record(record) if record.owns => {
                     stack.extend(
@@ -1176,7 +1176,7 @@ impl Interp {
                 return self.fail(format!("no arm of this match fits {}", subject.repr()));
             }
             Expr::Try(inner) => match self.take(inner, env)? {
-                Value::Case(name, Some(value)) if matches!(&*name, "Some" | "Ok") => value.0.clone(),
+                Value::Case(name, Some(value)) if matches!(&*name, "Some" | "Ok") => value.value().clone(),
                 done @ Value::Case(..) => return Err(Flow::Return(done)),
                 _ => return self.fail("? works on an Option or a Result".into()),
             },
@@ -1207,7 +1207,7 @@ impl Interp {
             (Pattern::Case(name, inner), Value::Case(case, holds)) => {
                 name == case
                     && match (inner, holds) {
-                        (Some(inner), Some(holds)) => self.matches(inner, &holds.0, scope, unbound),
+                        (Some(inner), Some(holds)) => self.matches(inner, holds.value(), scope, unbound),
                         (None, _) => true,
                         (Some(_), None) => false,
                     }
