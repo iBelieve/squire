@@ -177,7 +177,7 @@ fn shortest(x: f64, digits: &mut [u8; 18]) -> (usize, i32) {
         }
     };
     // a < b, or a <= b if the ends count.
-    let before = |a: &Big, b: &Big| match a.cmp(b) {
+    let before = |a: &Big<PRINT_LIMBS>, b: &Big<PRINT_LIMBS>| match a.cmp(b) {
         Ordering::Less => true,
         Ordering::Equal => inclusive,
         Ordering::Greater => false,
@@ -187,7 +187,7 @@ fn shortest(x: f64, digits: &mut [u8; 18]) -> (usize, i32) {
     let nbits = 64 - i64::from((top - 1).leading_zeros());
     let mut k = (((nbits + i64::from(exp)) * 1_292_913_986) >> 32) as i32;
 
-    let mut mant = Big::from(mant);
+    let mut mant = Big::<PRINT_LIMBS>::from(mant);
     let mut minus = Big::from(minus);
     let mut plus = Big::from(plus);
     let mut scale = Big::from(1);
@@ -271,24 +271,25 @@ fn shortest(x: f64, digits: &mut [u8; 18]) -> (usize, i32) {
     (n.min(digits.len()), k)
 }
 
-/// Enough 32-bit limbs for every number the float code makes: parsing
-/// divides by up to 10^1125 (3738 bits), and shifts past it by 55 bits.
-const LIMBS: usize = 128;
+/// Enough 32-bit limbs for the numbers [`shortest`] makes: up to about
+/// 2^1077 * 10^17 (1134 bits).
+const PRINT_LIMBS: usize = 40;
 
-/// An unsigned integer of up to `LIMBS * 32` bits, least significant limb
+/// Enough 32-bit limbs for the numbers [`parse_decimal`] makes: it
+/// divides by up to 10^1125 (3738 bits), shifted by up to 55 bits.
+const PARSE_LIMBS: usize = 128;
+
+/// An unsigned integer of up to `N * 32` bits, least significant limb
 /// first. `len` is at least the number of limbs in use.
 #[derive(Clone, Copy)]
-struct Big {
+struct Big<const N: usize> {
     len: usize,
-    d: [u32; LIMBS],
+    d: [u32; N],
 }
 
-impl Big {
-    fn from(v: u64) -> Big {
-        let mut big = Big {
-            len: 2,
-            d: [0; LIMBS],
-        };
+impl<const N: usize> Big<N> {
+    fn from(v: u64) -> Self {
+        let mut big = Big { len: 2, d: [0; N] };
         big.d[0] = v as u32;
         big.d[1] = (v >> 32) as u32;
         big
@@ -342,7 +343,7 @@ impl Big {
         }
     }
 
-    fn add(&mut self, other: &Big) {
+    fn add(&mut self, other: &Self) {
         let n = self.len.max(other.len);
         let mut carry = 0u64;
         for (x, y) in self.d.iter_mut().zip(other.d.iter()).take(n) {
@@ -360,7 +361,7 @@ impl Big {
     }
 
     /// `self - other`, for `self >= other`.
-    fn sub(&mut self, other: &Big) {
+    fn sub(&mut self, other: &Self) {
         let mut borrow = 0u64;
         for (x, y) in self.d.iter_mut().zip(other.d.iter()).take(self.len) {
             let (v, b1) = x.overflowing_sub(*y);
@@ -381,7 +382,7 @@ impl Big {
     fn shl(&mut self, bits: usize) {
         let limbs = bits / 32;
         let b = (bits % 32) as u32;
-        let n = (self.len + limbs + 1).min(LIMBS);
+        let n = (self.len + limbs + 1).min(N);
         for i in (0..n).rev() {
             let hi = if i >= limbs { self.limb(i - limbs) } else { 0 };
             let lo = if i > limbs { self.limb(i - limbs - 1) } else { 0 };
@@ -407,7 +408,7 @@ impl Big {
         0
     }
 
-    fn cmp(&self, other: &Big) -> Ordering {
+    fn cmp(&self, other: &Self) -> Ordering {
         let n = self.len.max(other.len);
         let mut i = n;
         while i > 0 {
@@ -535,9 +536,13 @@ pub fn parse_float(s: &[u8]) -> Option<f64> {
 
 /// Digits with an optional point and exponent, as a positive float.
 fn parse_decimal(s: &[u8]) -> Option<f64> {
-    let mut num = Big::from(0);
-    num.len = 0;
-    // num * 10^exp is the number (but for digits past MAX_DIGITS).
+    let mut num = Big::<PARSE_LIMBS>::from(0);
+    // The digits kept, as num and then chunk: num * 10^chunk_len + chunk.
+    let mut chunk = 0u32;
+    let mut chunk_len = 0;
+    // The first 19 of them.
+    let mut first = 0u64;
+    // That times 10^exp is the number (but for digits past MAX_DIGITS).
     let mut kept = 0usize;
     let mut digits = 0usize;
     let mut exp: i64 = 0;
@@ -551,8 +556,17 @@ fn parse_decimal(s: &[u8]) -> Option<f64> {
                 if kept == 0 && b == b'0' {
                     // A leading zero.
                 } else if kept < MAX_DIGITS {
-                    num.mul_small(10);
-                    num.add_small(u32::from(b - b'0'));
+                    let d = b - b'0';
+                    chunk = chunk * 10 + u32::from(d);
+                    chunk_len += 1;
+                    if chunk_len == 9 {
+                        num.mul_small(1_000_000_000);
+                        num.add_small(chunk);
+                        (chunk, chunk_len) = (0, 0);
+                    }
+                    if kept < 19 {
+                        first = first * 10 + u64::from(d);
+                    }
                     kept += 1;
                 } else {
                     dropped |= b != b'0';
@@ -604,6 +618,18 @@ fn parse_decimal(s: &[u8]) -> Option<f64> {
     if kept == 0 {
         return Some(0.0);
     }
+    // Few digits and a small exponent: both exact as floats, so one
+    // multiplication or division rounds correctly (Clinger's fast path).
+    if !dropped && kept <= 15 && (-22..=22).contains(&exp) {
+        let mut scale = 1.0;
+        for _ in 0..exp.unsigned_abs() {
+            scale *= 10.0;
+        }
+        let x = first as f64;
+        return Some(if exp < 0 { x / scale } else { x * scale });
+    }
+    num.mul_pow10(chunk_len);
+    num.add_small(chunk);
     if dropped {
         // Past the digits kept, something: as if one more digit, 1.
         num.mul_small(10);
@@ -620,7 +646,7 @@ fn parse_decimal(s: &[u8]) -> Option<f64> {
         return Some(0.0);
     }
     // num / den, scaled by 2^b to a quotient of 54 or 55 bits.
-    let mut den = Big::from(1);
+    let mut den = Big::<PARSE_LIMBS>::from(1);
     if exp >= 0 {
         num.mul_pow10(exp as usize);
     } else {
