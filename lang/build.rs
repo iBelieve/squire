@@ -23,6 +23,7 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("set by cargo"));
     for file in [
         "rt/fmt.rs",
+        "rt/text.rs",
         "rt/rt.wat",
         "rt/rt_sort.wat",
         "rt/link.rs",

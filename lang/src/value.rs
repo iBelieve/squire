@@ -2,6 +2,7 @@
 
 use crate::ast::FnDef;
 use crate::interp::Env;
+use crate::text;
 use crate::types::Width;
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -375,8 +376,8 @@ impl Value {
                 }
                 out.push_str("])");
             }
-            Value::Char(c) => _ = write!(out, "{c:?}"),
-            Value::Str(s) => _ = write!(out, "{:?}", &**s),
+            Value::Char(c) => out.push_str(&quote_char(*c)),
+            Value::Str(s) => out.push_str(&quote(s)),
             Value::List(items) => {
                 // A list may hold itself.
                 if lists > 16 {
@@ -470,20 +471,36 @@ impl Value {
     }
 }
 
+/// What a `text.rs` function writes into a buffer of `cap` bytes.
+fn text_of(cap: usize, write: impl FnOnce(&mut text::Out)) -> String {
+    let mut buf = vec![0u8; cap];
+    let mut out = text::Out::new(&mut buf);
+    write(&mut out);
+    let len = out.len;
+    buf.truncate(len);
+    String::from_utf8(buf).expect("text.rs writes UTF-8")
+}
+
 /// A float as source text: always with a point or an exponent, so it
-/// reads back as a float.
+/// reads back as a float ([`text::float`], as compiled programs show it).
 pub fn float_text(x: f64) -> String {
-    if !x.is_finite() {
-        return format!("{x}");
-    }
-    let magnitude = x.abs();
-    if magnitude != 0.0 && !(1e-6..1e16).contains(&magnitude) {
-        format!("{x:e}")
-    } else if x.fract() == 0.0 {
-        format!("{x:.1}")
-    } else {
-        format!("{x}")
-    }
+    text_of(32, |out| text::float(x, out))
+}
+
+/// A float as Rust's `{}` shows it: in full, never with an exponent.
+pub fn float_plain(x: f64) -> String {
+    text_of(330, |out| text::float_plain(x, out))
+}
+
+/// A character as a Squire literal: quoted, with escapes
+/// ([`text::quote_char`]).
+pub fn quote_char(c: char) -> String {
+    text_of(16, |out| text::quote_char(u32::from(c), out))
+}
+
+/// A string as a Squire literal: quoted, with escapes ([`text::quote`]).
+pub fn quote(s: &str) -> String {
+    text_of(6 * s.len() + 2, |out| text::quote(s.as_bytes(), out))
 }
 
 /// Whether `a` and `b` are equal: numbers by value (`1 == 1.0`), lists,

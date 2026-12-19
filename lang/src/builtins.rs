@@ -8,7 +8,7 @@ use crate::check::Checker;
 use crate::compile::builtins as compiled;
 use crate::interp::{Interp, range_len};
 use crate::types::{Ty, Width};
-use crate::value::{Held, Value};
+use crate::value::{Held, Value, float_plain, quote};
 
 /// A built-in function.
 ///
@@ -412,12 +412,10 @@ pub const BUILTINS: &[Builtin] = &[
             Value::Int(n) => Ok(Value::Int(*n)),
             Value::Sized(..) | Value::Char(_) => convert(&args[0], Width::S64),
             Value::Float(x) if x.is_finite() && x.abs() < 9.2e18 => Ok(Value::Int(*x as i64)),
-            Value::Float(x) => Err(format!("{x} does not fit in an Int")),
-            Value::Str(s) => s
-                .trim()
-                .parse()
+            Value::Float(x) => Err(format!("{} does not fit in an Int", float_plain(*x))),
+            Value::Str(s) => crate::text::parse_int(s.as_bytes())
                 .map(Value::Int)
-                .map_err(|_| format!("{s:?} is not an Int")),
+                .ok_or_else(|| format!("{} is not an Int", quote(s))),
             _ => Err("bad argument".into()),
         },
     },
@@ -439,11 +437,9 @@ pub const BUILTINS: &[Builtin] = &[
             Value::Int(n) => Ok(Value::Float(*n as f64)),
             Value::Sized(width, bits) => Ok(Value::Float(width.value(*bits) as f64)),
             Value::Float(x) => Ok(Value::Float(*x)),
-            Value::Str(s) => s
-                .trim()
-                .parse()
+            Value::Str(s) => crate::text::parse_float(s.as_bytes())
                 .map(Value::Float)
-                .map_err(|_| format!("{s:?} is not a Float")),
+                .ok_or_else(|| format!("{} is not a Float", quote(s))),
             _ => Err("bad argument".into()),
         },
     },

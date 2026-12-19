@@ -704,6 +704,21 @@ print(s.byte_len(), s.byte_slice(290, 300))
     );
 }
 
+/// A program carries only the runtime it uses (`link::prune`): printing
+/// a string needs no float printer or parser.
+#[test]
+fn programs_carry_only_the_runtime_they_use() {
+    let hello = super::component("print(\"hello\")").expect("it compiles");
+    assert!(hello.len() < 4096, "hello is {} bytes", hello.len());
+    let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
+    assert!(
+        floats.len() > hello.len() + 4096,
+        "hello is {} bytes, printing a float {}",
+        hello.len(),
+        floats.len()
+    );
+}
+
 #[test]
 fn programs_are_components_in_the_app_world() {
     use wasmtime::component::{Component, Linker as ComponentLinker};
