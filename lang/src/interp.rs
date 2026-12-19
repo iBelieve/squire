@@ -13,11 +13,11 @@ use crate::types::Width;
 use crate::value::{Closure, Held, Object, Record, Value, equal};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::{Pin, pin};
-use std::task::{Context, Poll, Waker};
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 
 /// How many steps one input may take before it is stopped.
 pub const MAX_STEPS: u64 = 10_000_000;
@@ -107,6 +107,34 @@ type Eval = Result<Value, Flow>;
 
 /// A boxed future: how the interpreter's async functions recurse.
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// Whether `expr` needs no future: a literal, a variable, or an operator on
+/// such. Most expressions are, and they cost no allocation. (The parser
+/// bounds how deeply expressions nest.)
+fn simple(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Str(_) | Expr::Var(_) => true,
+        Expr::Binary(_, left, right) => simple(left) && simple(right),
+        _ => false,
+    }
+}
+
+/// What [`Interp::expr`] gives: a value ready at once, or a future.
+enum ExprFut<'a> {
+    Ready(Option<Eval>),
+    Pending(Fut<'a, Eval>),
+}
+
+impl Future for ExprFut<'_> {
+    type Output = Eval;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Eval> {
+        match self.get_mut() {
+            ExprFut::Ready(value) => Poll::Ready(value.take().expect("polled after it was ready")),
+            ExprFut::Pending(future) => future.as_mut().poll(cx),
+        }
+    }
+}
 
 /// What the interpreter needs of records, enums and traits: the order of
 /// each record's fields, the enum each case belongs to, and the traits'
@@ -260,8 +288,10 @@ impl Interp {
     /// The globals that hold resources, by name.
     fn held_globals(&self) -> Vec<Value> {
         let globals = self.globals.borrow();
-        let mut held: Vec<(&Rc<str>, &Value)> =
-            globals.iter().filter(|(_, value)| value.holds_resource()).collect();
+        let mut held: Vec<(&Rc<str>, &Value)> = globals
+            .iter()
+            .filter(|(_, value)| value.holds_resource())
+            .collect();
         held.sort_by_key(|(name, _)| *name);
         held.into_iter().map(|(_, value)| value.clone()).collect()
     }
@@ -329,7 +359,9 @@ impl Interp {
             if let StmtKind::Impl(def) = &stmt.kind {
                 let entry = self.types.traits.entry(def.trait_name.clone()).or_default();
                 for method in entry.impls.remove(&def.target).unwrap_or_default() {
-                    self.globals.get_mut().remove(&*format!("{}.{method}", def.target));
+                    self.globals
+                        .get_mut()
+                        .remove(&*format!("{}.{method}", def.target));
                 }
                 entry.impls.insert(
                     def.target.clone(),
@@ -348,7 +380,9 @@ impl Interp {
                     .collect();
                 for method in &inherited {
                     let name: Rc<str> = format!("{}.{method}", def.target).into();
-                    self.globals.borrow_mut().insert(name, closure(&entry.methods[method], None));
+                    self.globals
+                        .borrow_mut()
+                        .insert(name, closure(&entry.methods[method], None));
                 }
                 entry
                     .impls
@@ -426,7 +460,9 @@ impl Interp {
         if self.output_bytes.get() > MAX_OUTPUT {
             return Err(format!("printed more than {} KiB", MAX_OUTPUT / 1024));
         }
-        self.output.borrow_mut().extend(text.split('\n').map(String::from));
+        self.output
+            .borrow_mut()
+            .extend(text.split('\n').map(String::from));
         Ok(())
     }
 
@@ -482,45 +518,43 @@ impl Interp {
     }
 
     /// Run `block` in `env`, which is its own scope.
-    fn block_in<'a>(&'a self, block: &'a Block, env: &'a Option<Env>) -> Fut<'a, Eval> {
-        Box::pin(async move {
-            for stmt in &block.stmts {
-                if let StmtKind::Fn(def) = &stmt.kind {
-                    self.define(def.name.as_ref().expect("named"), closure(def, env.clone()), env);
-                }
+    async fn block_in(&self, block: &Block, env: &Option<Env>) -> Eval {
+        for stmt in &block.stmts {
+            if let StmtKind::Fn(def) = &stmt.kind {
+                self.define(def.name.as_ref().expect("named"), closure(def, env.clone()), env);
             }
-            let mut result = Ok(Value::Nil);
-            for (i, stmt) in block.stmts.iter().enumerate() {
-                result = match &stmt.kind {
-                    // The block's value moves out of it.
-                    StmtKind::Expr(expr) if i + 1 == block.stmts.len() => {
-                        self.line.set(stmt.line);
-                        self.take(expr, env).await
-                    }
-                    // A resource made and not kept ends here.
-                    StmtKind::Expr(expr) if !is_place(expr) => self
-                        .stmt(stmt, env.clone())
-                        .await
-                        .and_then(|value| self.drop_value(value).map(|()| Value::Nil)),
-                    _ => self.stmt(stmt, env.clone()).await,
-                };
-                if result.is_err() {
-                    break;
+        }
+        let mut result = Ok(Value::Nil);
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            result = match &stmt.kind {
+                // The block's value moves out of it.
+                StmtKind::Expr(expr) if i + 1 == block.stmts.len() => {
+                    self.line.set(stmt.line);
+                    self.take(expr, env).await
                 }
+                // A resource made and not kept ends here.
+                StmtKind::Expr(expr) if !is_place(expr) => self
+                    .stmt(stmt, env.clone())
+                    .await
+                    .and_then(|value| self.drop_value(value).map(|()| Value::Nil)),
+                _ => self.stmt(stmt, env.clone()).await,
+            };
+            if result.is_err() {
+                break;
             }
-            if let Some(scope) = env {
-                // Its resources end with it, unless the program failed.
-                if !matches!(result, Err(Flow::Error(_))) {
-                    let line = self.line.get();
-                    if let Err(e) = self.drop_scope(scope) {
-                        result = Err(e);
-                    }
-                    self.line.set(line);
+        }
+        if let Some(scope) = env {
+            // Its resources end with it, unless the program failed.
+            if !matches!(result, Err(Flow::Error(_))) {
+                let line = self.line.get();
+                if let Err(e) = self.drop_scope(scope) {
+                    result = Err(e);
                 }
-                release(scope);
+                self.line.set(line);
             }
-            result
-        })
+            release(scope);
+        }
+        result
     }
 
     /// Drop the resources `scope` still owns, the last defined first.
@@ -796,27 +830,29 @@ impl Interp {
 
     // Expressions.
 
-    fn expr<'a>(&'a self, expr: &'a Expr, env: &'a Option<Env>) -> Fut<'a, Eval> {
-        Box::pin(async move {
-            self.steps.set(self.steps.get() + 1);
-            if self.steps.get() > self.max_steps {
-                return self.fail(format!(
-                    "stopped after {} steps: is there an endless loop?",
-                    self.max_steps
-                ));
-            }
-            self.depth.set(self.depth.get() + 1);
-            let value = if self.depth.get() > MAX_DEPTH {
-                self.fail("nested too deeply: is there endless recursion?".into())
-            } else {
-                self.eval(expr, env).await
-            };
-            self.depth.set(self.depth.get() - 1);
-            value
-        })
+    /// Evaluate `expr`, counting the step and the nesting. Calls and
+    /// binary operators, the way recursion goes, get futures of their own
+    /// rather than going through [`Interp::eval`]: each future's code is a
+    /// function of its own in the end, and the native stack a level of
+    /// recursion takes is what those functions' frames take (a WebAssembly
+    /// stack of 1 MiB in the kernel: `crates/engine`).
+    ///
+    /// [`simple`] expressions, the most common, need no future at all: they
+    /// are ready at once.
+    fn expr<'a>(&'a self, expr: &'a Expr, env: &'a Option<Env>) -> ExprFut<'a> {
+        match simple(expr) {
+            true => ExprFut::Ready(Some(self.now(expr, env))),
+            false => ExprFut::Pending(self.nested(expr, env)),
+        }
     }
 
-    async fn eval(&self, expr: &Expr, env: &Option<Env>) -> Eval {
+    /// Evaluate a [`simple`] expression, counting its steps and nesting as
+    /// [`Interp::counted`] does.
+    fn now(&self, expr: &Expr, env: &Option<Env>) -> Eval {
+        self.step()?;
+        if self.depth.get() >= MAX_DEPTH {
+            return self.fail("nested too deeply: is there endless recursion?".into());
+        }
         Ok(match expr {
             Expr::Nil => Value::Nil,
             Expr::Bool(b) => Value::Bool(*b),
@@ -826,6 +862,69 @@ impl Interp {
             },
             Expr::Float(x) => Value::Float(*x),
             Expr::Str(s) => Value::Str(s.clone()),
+            Expr::Var(name) => match self.lookup(name, env) {
+                Some(value) => value,
+                None if self.is_case(name) => Value::Case(name.clone(), None),
+                None => return self.fail(format!("{name} has no value yet (its definition has not run)")),
+            },
+            Expr::Binary(op, left, right) => {
+                let depth = self.depth.get();
+                self.depth.set(depth + 1);
+                let value = self
+                    .now(left, env)
+                    .and_then(|l| Ok((l, self.now(right, env)?)))
+                    .and_then(|(l, r)| Ok(self.binary(*op, l, r)?));
+                self.depth.set(depth);
+                value?
+            }
+            _ => unreachable!("not a simple expression"),
+        })
+    }
+
+    fn step(&self) -> Result<(), Flow> {
+        self.steps.set(self.steps.get() + 1);
+        if self.steps.get() > self.max_steps {
+            return self.fail(format!(
+                "stopped after {} steps: is there an endless loop?",
+                self.max_steps
+            ));
+        }
+        Ok(())
+    }
+
+    /// Evaluate an expression that needs a future.
+    fn nested<'a>(&'a self, expr: &'a Expr, env: &'a Option<Env>) -> Fut<'a, Eval> {
+        match expr {
+            Expr::Call(..) => self.counted(self.eval_call(expr, env)),
+            Expr::Method(..) => self.counted(self.eval_method(expr, env)),
+            Expr::Binary(op, left, right) => self.counted(async move {
+                let l = self.expr(left, env).await?;
+                let r = self.expr(right, env).await?;
+                Ok(self.binary(*op, l, r)?)
+            }),
+            _ => self.counted(self.eval(expr, env)),
+        }
+    }
+
+    fn counted<'a>(&'a self, eval: impl Future<Output = Eval> + 'a) -> Fut<'a, Eval> {
+        Box::pin(async move {
+            self.step()?;
+            self.depth.set(self.depth.get() + 1);
+            let value = if self.depth.get() > MAX_DEPTH {
+                self.fail("nested too deeply: is there endless recursion?".into())
+            } else {
+                eval.await
+            };
+            self.depth.set(self.depth.get() - 1);
+            value
+        })
+    }
+
+    async fn eval(&self, expr: &Expr, env: &Option<Env>) -> Eval {
+        Ok(match expr {
+            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Str(_) | Expr::Var(_) => {
+                unreachable!("Interp::expr evaluates these")
+            }
             Expr::List(items, owns) => {
                 let mut values = Vec::with_capacity(items.len());
                 for item in items {
@@ -846,11 +945,6 @@ impl Interp {
                 }
                 Value::tuple(values)
             }
-            Expr::Var(name) => match self.lookup(name, env) {
-                Some(value) => value,
-                None if self.is_case(name) => Value::Case(name.clone(), None),
-                None => return self.fail(format!("{name} has no value yet (its definition has not run)")),
-            },
             Expr::Unary(op, operand) => match (op, self.expr(operand, env).await?) {
                 (UnOp::Neg, Value::Int(n)) => match n.checked_neg() {
                     Some(n) => Value::Int(n),
@@ -868,63 +962,18 @@ impl Interp {
                 (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
                 _ => return self.fail("bad operand".into()),
             },
-            Expr::Binary(op, left, right) => {
-                let l = self.expr(left, env).await?;
-                let r = self.expr(right, env).await?;
-                self.binary(*op, l, r)?
+            Expr::And(left, right) => {
+                Value::Bool(self.truth(left, env).await? && self.truth(right, env).await?)
             }
-            Expr::And(left, right) => Value::Bool(self.truth(left, env).await? && self.truth(right, env).await?),
-            Expr::Or(left, right) => Value::Bool(self.truth(left, env).await? || self.truth(right, env).await?),
+            Expr::Or(left, right) => {
+                Value::Bool(self.truth(left, env).await? || self.truth(right, env).await?)
+            }
             Expr::Range(start, end) => match (self.expr(start, env).await?, self.expr(end, env).await?) {
                 (Value::Int(start), Value::Int(end)) => Value::Range(start, end),
                 _ => return self.fail("ranges are of Ints".into()),
             },
-            Expr::Call(callee, args, new) => {
-                let args: Vec<&Expr> = args.iter().collect();
-                if let Some(f) = &*new.borrow() {
-                    return self.call_global(f, &args, env).await;
-                }
-                match &**callee {
-                    Expr::Var(name) => self.call_named(name, &args, env).await?,
-                    callee => {
-                        let f = self.expr(callee, env).await?;
-                        self.call_value(&f, &args, env).await?
-                    }
-                }
-            }
-            Expr::Method(receiver, name, args, chosen) => {
-                // What the checker chose: a later method of the same name
-                // does not change what this code calls.
-                let chosen = chosen.borrow().clone();
-                let mut all: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
-                if !matches!(chosen, Callee::Static(_)) {
-                    all.push(receiver);
-                }
-                all.extend(args.iter());
-                match chosen {
-                    Callee::Method(f) | Callee::Static(f) => self.call_global(&f, &all, env).await?,
-                    Callee::Builtin => {
-                        let (values, temps) = self.args_for(&all, |i| builtins::owns(name, i), env).await?;
-                        let value = self.call_builtin(name, values).await?;
-                        self.drop_all(temps)?;
-                        value
-                    }
-                    // A trait's method: the one of the type the receiver
-                    // has, now. Trait methods lend all their parameters.
-                    Callee::Trait(name) => {
-                        let (values, temps) = self.args_for(&all, |_| false, env).await?;
-                        let method: Rc<str> = match self.type_key(&values[0]) {
-                            Some(key) => format!("{key}.{name}").into(),
-                            None => return self.fail(format!("a function has no method {name}")),
-                        };
-                        let value = match self.global(&method) {
-                            Some(f) => self.apply(&f, values).await?,
-                            None => return self.fail(format!("no method {method}")),
-                        };
-                        self.drop_all(temps)?;
-                        value
-                    }
-                }
+            Expr::Call(..) | Expr::Method(..) | Expr::Binary(..) => {
+                unreachable!("Interp::expr evaluates these")
             }
             Expr::Index(base, index) => {
                 let base = self.expr(base, env).await?;
@@ -1203,6 +1252,67 @@ impl Interp {
     /// Whether `value` fits `pattern`; if it does, its names are defined
     /// in `scope`, and the parts holding resources that it does not name
     /// are added to `unbound`, in order.
+    /// Evaluate a call.
+    async fn eval_call(&self, expr: &Expr, env: &Option<Env>) -> Eval {
+        Ok(match expr {
+            Expr::Call(callee, args, new) => {
+                let args: Vec<&Expr> = args.iter().collect();
+                if let Some(f) = &*new.borrow() {
+                    return self.call_global(f, &args, env).await;
+                }
+                match &**callee {
+                    Expr::Var(name) => self.call_named(name, &args, env).await?,
+                    callee => {
+                        let f = self.expr(callee, env).await?;
+                        self.call_value(&f, &args, env).await?
+                    }
+                }
+            }
+            _ => unreachable!("a call"),
+        })
+    }
+
+    /// Evaluate a method call.
+    async fn eval_method(&self, expr: &Expr, env: &Option<Env>) -> Eval {
+        Ok(match expr {
+            Expr::Method(receiver, name, args, chosen) => {
+                // What the checker chose: a later method of the same name
+                // does not change what this code calls.
+                let chosen = chosen.borrow().clone();
+                let mut all: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
+                if !matches!(chosen, Callee::Static(_)) {
+                    all.push(receiver);
+                }
+                all.extend(args.iter());
+                match chosen {
+                    Callee::Method(f) | Callee::Static(f) => self.call_global(&f, &all, env).await?,
+                    Callee::Builtin => {
+                        let (values, temps) = self.args_for(&all, |i| builtins::owns(name, i), env).await?;
+                        let value = self.call_builtin(name, values).await?;
+                        self.drop_all(temps)?;
+                        value
+                    }
+                    // A trait's method: the one of the type the receiver
+                    // has, now. Trait methods lend all their parameters.
+                    Callee::Trait(name) => {
+                        let (values, temps) = self.args_for(&all, |_| false, env).await?;
+                        let method: Rc<str> = match self.type_key(&values[0]) {
+                            Some(key) => format!("{key}.{name}").into(),
+                            None => return self.fail(format!("a function has no method {name}")),
+                        };
+                        let value = match self.global(&method) {
+                            Some(f) => self.apply(&f, values).await?,
+                            None => return self.fail(format!("no method {method}")),
+                        };
+                        self.drop_all(temps)?;
+                        value
+                    }
+                }
+            }
+            _ => unreachable!("a method call"),
+        })
+    }
+
     fn matches(&self, pattern: &Pattern, value: &Value, scope: &Env, unbound: &mut Vec<Value>) -> bool {
         match (pattern, value) {
             (Pattern::Any, value) => {
@@ -1258,22 +1368,37 @@ impl Interp {
     async fn call_named(&self, name: &str, args: &[&Expr], env: &Option<Env>) -> Eval {
         match self.lookup(name, env) {
             Some(f) => self.call_value(&f, args, env).await,
-            None if self.is_case(name) => {
+            None => self.call_unbound(name, args, env).await,
+        }
+    }
+
+    /// Call `name`, which is no variable: a case, a place form, `drop` or
+    /// a built-in. A future of its own, so that calling a function does not
+    /// take the stack these need.
+    fn call_unbound<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a [&'a Expr],
+        env: &'a Option<Env>,
+    ) -> Fut<'a, Eval> {
+        Box::pin(async move {
+            if self.is_case(name) {
                 let value = match args.first() {
                     Some(arg) => Some(Held::new(self.take(arg, env).await?)),
                     None => None,
                 };
                 Ok(Value::Case(name.into(), value))
-            }
-            // `take(x.f)`, `replace(x.f, new)`: change the place, for what
-            // it held.
-            None if builtins::is_place_form(name, args.len()) => {
+            } else if builtins::is_place_form(name, args.len()) {
+                // `take(x.f)`, `replace(x.f, new)`: change the place, for
+                // what it held.
                 // The place's object first, then the new value, as for an
                 // assignment: nothing is taken until both are known.
                 let object = match args[0] {
                     Expr::Field(base, field) => match self.expr(base, env).await? {
                         Value::Object(object) => Some(object),
-                        _ => return self.fail(format!("only an object's fields can change, not .{field}")),
+                        _ => {
+                            return self.fail(format!("only an object's fields can change, not .{field}"));
+                        }
                     },
                     _ => None,
                 };
@@ -1298,20 +1423,18 @@ impl Interp {
                     }
                     _ => self.fail(format!("{name} changes a variable or a field")),
                 }
-            }
-            // `drop(x)`: end the resource now.
-            None if name == "drop" && args.len() == 1 => {
+            } else if name == "drop" && args.len() == 1 {
+                // `drop(x)`: end the resource now.
                 let value = self.take(args[0], env).await?;
                 self.drop_value(value)?;
                 Ok(Value::Nil)
-            }
-            None => {
+            } else {
                 let (values, temps) = self.args_for(args, |i| builtins::owns(name, i), env).await?;
                 let value = self.call_builtin(name, values).await?;
                 self.drop_all(temps)?;
                 Ok(value)
             }
-        }
+        })
     }
 
     /// Call the global function `name`.
@@ -1330,7 +1453,9 @@ impl Interp {
             _ => None,
         };
         let params = def.as_deref().map_or(&[][..], |def| &def.params[..]);
-        let (values, temps) = self.args_for(args, |i| params.get(i).is_some_and(|p| p.own), env).await?;
+        let (values, temps) = self
+            .args_for(args, |i| params.get(i).is_some_and(|p| p.own), env)
+            .await?;
         let value = self.apply(f, values).await?;
         self.drop_all(temps)?;
         Ok(value)
@@ -1400,56 +1525,54 @@ impl Interp {
     }
 
     /// Call the function `f`.
-    fn apply<'a>(&'a self, f: &'a Value, args: Vec<Value>) -> Fut<'a, Eval> {
-        Box::pin(async move {
-            let Value::Fn(f) = f else {
-                return self.fail("only functions can be called".into());
-            };
-            let def = &f.def;
-            if args.len() != def.params.len() {
-                return self.fail(format!(
-                    "expected {} arguments, got {}",
-                    def.params.len(),
-                    args.len()
-                ));
+    async fn apply(&self, f: &Value, args: Vec<Value>) -> Eval {
+        let Value::Fn(f) = f else {
+            return self.fail("only functions can be called".into());
+        };
+        let def = &f.def;
+        if args.len() != def.params.len() {
+            return self.fail(format!(
+                "expected {} arguments, got {}",
+                def.params.len(),
+                args.len()
+            ));
+        }
+        let scope = Scope::new(f.env.clone());
+        for (param, arg) in def.params.iter().zip(args) {
+            if !param.own {
+                scope.lent.borrow_mut().push(param.name.clone());
             }
-            let scope = Scope::new(f.env.clone());
-            for (param, arg) in def.params.iter().zip(args) {
-                if !param.own {
-                    scope.lent.borrow_mut().push(param.name.clone());
+            scope.define(&param.name, arg);
+        }
+        let caller_line = self.line.get();
+        let deferred = self.deferred.borrow().len();
+        self.depth.set(self.depth.get() + 1);
+        let mut result = if self.depth.get() > MAX_DEPTH {
+            self.fail("nested too deeply: is there endless recursion?".into())
+        } else {
+            self.block_in(&def.body, &Some(scope)).await
+        };
+        self.depth.set(self.depth.get() - 1);
+        let replaced = self.deferred.borrow_mut().split_off(deferred);
+        if !matches!(result, Err(Flow::Error(_)))
+            && let Err(e) = self.drop_all(replaced)
+        {
+            result = Err(e);
+        }
+        self.line.set(caller_line);
+        match result {
+            Ok(value) | Err(Flow::Return(value)) => Ok(value),
+            Err(Flow::Error(mut e)) => {
+                if e.frames.len() < 8 {
+                    let name = def.name.as_deref().unwrap_or("fn");
+                    e.frames
+                        .push(format!("{name} line {}", e.line.saturating_sub(def.line) + 1));
                 }
-                scope.define(&param.name, arg);
+                e.line = caller_line;
+                Err(Flow::Error(e))
             }
-            let caller_line = self.line.get();
-            let deferred = self.deferred.borrow().len();
-            self.depth.set(self.depth.get() + 1);
-            let mut result = if self.depth.get() > MAX_DEPTH {
-                self.fail("nested too deeply: is there endless recursion?".into())
-            } else {
-                self.block_in(&def.body, &Some(scope)).await
-            };
-            self.depth.set(self.depth.get() - 1);
-            let replaced = self.deferred.borrow_mut().split_off(deferred);
-            if !matches!(result, Err(Flow::Error(_)))
-                && let Err(e) = self.drop_all(replaced)
-            {
-                result = Err(e);
-            }
-            self.line.set(caller_line);
-            match result {
-                Ok(value) | Err(Flow::Return(value)) => Ok(value),
-                Err(Flow::Error(mut e)) => {
-                    if e.frames.len() < 8 {
-                        let name = def.name.as_deref().unwrap_or("fn");
-                        e.frames
-                            .push(format!("{name} line {}", e.line.saturating_sub(def.line) + 1));
-                    }
-                    e.line = caller_line;
-                    Err(Flow::Error(e))
-                }
-                Err(flow) => Err(flow),
-            }
-        })
+            Err(flow) => Err(flow),
+        }
     }
 
     pub fn binary(&self, op: BinOp, l: Value, r: Value) -> Result<Value, Flow> {
@@ -1805,7 +1928,11 @@ impl Interp {
             };
             self.switch(id);
             let mut call: Fut<'_, Eval> = Box::pin(async move { self.apply(&f, Vec::new()).await });
-            let mut kid = Kid { id, call: None, value: None };
+            let mut kid = Kid {
+                id,
+                call: None,
+                value: None,
+            };
             match call.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
                 Poll::Ready(Ok(value)) => {
                     self.end_task(id);
@@ -1838,7 +1965,9 @@ impl Interp {
                     return Poll::Ready(());
                 }
                 let tasks = self.tasks.borrow();
-                let Some(kid) = kids.iter_mut().find(|kid| kid.call.is_some() && tasks.within(current, kid.id))
+                let Some(kid) = kids
+                    .iter_mut()
+                    .find(|kid| kid.call.is_some() && tasks.within(current, kid.id))
                 else {
                     unreachable!("task {current} runs under no task of this at_once");
                 };
@@ -1866,7 +1995,9 @@ impl Interp {
                 return Err(self.abandon_tasks(parent, &kids, flow));
             }
         }
-        Ok(Value::list(kids.into_iter().map(|kid| kid.value.expect("done")).collect()))
+        Ok(Value::list(
+            kids.into_iter().map(|kid| kid.value.expect("done")).collect(),
+        ))
     }
 
     /// A task `at_once` started has returned.

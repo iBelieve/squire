@@ -1372,10 +1372,9 @@ impl Checker {
                     eff => eff,
                 },
             ),
-            Ty::Named(name, args) => Ty::Named(
-                name,
-                args.iter().map(|a| self.generalize(a, prov, own)).collect(),
-            ),
+            Ty::Named(name, args) => {
+                Ty::Named(name, args.iter().map(|a| self.generalize(a, prov, own)).collect())
+            }
             ty => ty,
         }
     }
@@ -1954,7 +1953,9 @@ impl Checker {
                     {
                         self.must_not_suspend(
                             own,
-                            &format!("{name} runs by itself once its {key} is done with, so it cannot suspend"),
+                            &format!(
+                                "{name} runs by itself once its {key} is done with, so it cannot suspend"
+                            ),
                         )?;
                     }
                     let global = self.globals.get_mut(name).expect("defined");
@@ -3345,7 +3346,9 @@ impl Checker {
             match c.resolve(ty) {
                 Ty::List(item) => count(c, &item, budget),
                 Ty::Tuple(parts) => parts.iter().all(|p| count(c, p, budget)),
-                    Ty::Fn(params, ret, _) => params.iter().all(|p| count(c, p, budget)) && count(c, &ret, budget),
+                Ty::Fn(params, ret, _) => {
+                    params.iter().all(|p| count(c, p, budget)) && count(c, &ret, budget)
+                }
                 Ty::Named(_, args) => args.iter().all(|a| count(c, a, budget)),
                 _ => true,
             }
@@ -4463,7 +4466,10 @@ fn map_effects_with(ty: &Ty, map: &mut dyn FnMut(&Eff) -> Eff) -> Ty {
             let ret = map_effects_with(ret, map);
             Ty::func_eff(params, ret, map(eff))
         }
-        Ty::Named(name, args) => Ty::Named(name.clone(), args.iter().map(|a| map_effects_with(a, map)).collect()),
+        Ty::Named(name, args) => Ty::Named(
+            name.clone(),
+            args.iter().map(|a| map_effects_with(a, map)).collect(),
+        ),
         ty => ty.clone(),
     }
 }

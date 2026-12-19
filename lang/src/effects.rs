@@ -295,7 +295,11 @@ impl Effects {
         let (always, labels) = &reach[self.find(prov.own) as usize];
         Some(Solved {
             always: always.clone(),
-            deps: labels.iter().filter(|(g, _)| **g == *f).map(|(_, i)| *i).collect(),
+            deps: labels
+                .iter()
+                .filter(|(g, _)| **g == *f)
+                .map(|(_, i)| *i)
+                .collect(),
         })
     }
 

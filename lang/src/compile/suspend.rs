@@ -93,14 +93,20 @@ impl FnGen {
 
     fn sites_in(&mut self, c: &mut Compiler, e: &Expr) -> bool {
         match e {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Str(_) | Expr::Var(_) | Expr::Fn(_) => {
-                false
-            }
+            Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Int(..)
+            | Expr::Float(_)
+            | Expr::Str(_)
+            | Expr::Var(_)
+            | Expr::Fn(_) => false,
             Expr::List(items, _) | Expr::Tuple(items) => items.iter().any(|i| self.has_sites(c, i)),
             Expr::Unary(_, x) | Expr::Field(x, _) | Expr::Try(x) => self.has_sites(c, x),
-            Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Range(a, b) | Expr::Index(a, b) => {
-                self.has_sites(c, a) | self.has_sites(c, b)
-            }
+            Expr::Binary(_, a, b)
+            | Expr::And(a, b)
+            | Expr::Or(a, b)
+            | Expr::Range(a, b)
+            | Expr::Index(a, b) => self.has_sites(c, a) | self.has_sites(c, b),
             Expr::Call(callee, args, _) => {
                 let mut found = self.call_site(c, e) | self.has_sites(c, callee);
                 for arg in args {
@@ -373,7 +379,11 @@ fn parts(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<Parts, String> {
         return Err("not a list".into());
     };
     let closure = c.fn_types(f);
-    let Lowered::List { list: out, array: out_array } = c.lower(ret) else {
+    let Lowered::List {
+        list: out,
+        array: out_array,
+    } = c.lower(ret)
+    else {
         return Err("not a list".into());
     };
     Ok(Parts {
@@ -409,41 +419,52 @@ fn at_once_in_turn(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
         Ty::List(item) => c.val(item),
         _ => return Err("not a list".into()),
     };
-    helper(c, "at_once in turn", f, vec![reference(p.fs.0)], Some(reference(p.out.0)), |_, g| {
-        let (n, i, results) = (g.local(ValType::I32), g.local(ValType::I32), g.local(reference(p.out.1)));
-        g.emit(I::LocalGet(0));
-        g.emit(I::StructGet {
-            struct_type_index: p.fs.0,
-            field_index: 0,
-        });
-        g.emit(I::LocalTee(n));
-        g.emit(I::ArrayNewDefault(p.out.1));
-        g.emit(I::LocalSet(results));
-        let done = g.open(I::Block(BlockType::Empty));
-        let next = g.open(I::Loop(BlockType::Empty));
-        g.emit(I::LocalGet(i));
-        g.emit(I::LocalGet(n));
-        g.emit(I::I32GeU);
-        g.br_if(done);
-        let value = g.local(item);
-        call_item(g, &p, 0, i);
-        g.emit(I::LocalSet(value));
-        g.emit(I::LocalGet(results));
-        g.emit(I::LocalGet(i));
-        g.emit(I::LocalGet(value));
-        g.emit(I::ArraySet(p.out.1));
-        g.emit(I::LocalGet(i));
-        g.emit(I::I32Const(1));
-        g.emit(I::I32Add);
-        g.emit(I::LocalSet(i));
-        g.br(next);
-        g.close();
-        g.close();
-        g.emit(I::LocalGet(n));
-        g.emit(I::LocalGet(results));
-        g.emit(I::StructNew(p.out.0));
-        Ok(())
-    })
+    helper(
+        c,
+        "at_once in turn",
+        f,
+        vec![reference(p.fs.0)],
+        Some(reference(p.out.0)),
+        |_, g| {
+            let (n, i, results) = (
+                g.local(ValType::I32),
+                g.local(ValType::I32),
+                g.local(reference(p.out.1)),
+            );
+            g.emit(I::LocalGet(0));
+            g.emit(I::StructGet {
+                struct_type_index: p.fs.0,
+                field_index: 0,
+            });
+            g.emit(I::LocalTee(n));
+            g.emit(I::ArrayNewDefault(p.out.1));
+            g.emit(I::LocalSet(results));
+            let done = g.open(I::Block(BlockType::Empty));
+            let next = g.open(I::Loop(BlockType::Empty));
+            g.emit(I::LocalGet(i));
+            g.emit(I::LocalGet(n));
+            g.emit(I::I32GeU);
+            g.br_if(done);
+            let value = g.local(item);
+            call_item(g, &p, 0, i);
+            g.emit(I::LocalSet(value));
+            g.emit(I::LocalGet(results));
+            g.emit(I::LocalGet(i));
+            g.emit(I::LocalGet(value));
+            g.emit(I::ArraySet(p.out.1));
+            g.emit(I::LocalGet(i));
+            g.emit(I::I32Const(1));
+            g.emit(I::I32Add);
+            g.emit(I::LocalSet(i));
+            g.br(next);
+            g.close();
+            g.close();
+            g.emit(I::LocalGet(n));
+            g.emit(I::LocalGet(results));
+            g.emit(I::StructNew(p.out.0));
+            Ok(())
+        },
+    )
 }
 
 /// `at_once` for functions that can suspend: each a task of its own,
@@ -460,140 +481,147 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
     let run = run_task(c, f, &p, item)?;
     let task = reference(rt::ty::task);
     let bytes = reference(rt::ty::bytes);
-    helper(c, "at_once tasks", f, vec![reference(p.fs.0)], Some(reference(p.out.0)), |_, g| {
-        let parent = g.local(task);
-        let results = g.local(reference(p.out.1));
-        let (n, i) = (g.local(ValType::I32), g.local(ValType::I32));
-        let t = g.local(task);
-        let value = g.local(item);
-        g.emit(I::GlobalGet(rt::global::current));
-        g.emit(I::LocalSet(parent));
-        // Resumed: all are done, or one failed.
-        g.emit(I::GlobalGet(rt::global::mode));
-        g.emit(I::I32Const(REWINDING));
-        g.emit(I::I32Eq);
-        g.open(I::If(BlockType::Empty));
-        g.emit(I::I32Const(0));
-        g.emit(I::GlobalSet(rt::global::mode));
-        failed(g, parent);
-        g.emit(I::LocalGet(parent));
-        g.emit(I::StructGet {
-            struct_type_index: rt::ty::task,
-            field_index: TASK_RESULTS,
-        });
-        g.emit(I::RefCastNullable(HeapType::Concrete(p.out.1)));
-        g.emit(I::LocalTee(results));
-        g.emit(I::ArrayLen);
-        g.emit(I::LocalGet(results));
-        g.emit(I::StructNew(p.out.0));
-        g.emit(I::Return);
-        g.close();
-        // Start each.
-        g.emit(I::LocalGet(0));
-        g.emit(I::StructGet {
-            struct_type_index: p.fs.0,
-            field_index: 0,
-        });
-        g.emit(I::LocalTee(n));
-        g.emit(I::ArrayNewDefault(p.out.1));
-        g.emit(I::LocalSet(results));
-        set_field(g, parent, TASK_RESULTS, |g| g.emit(I::LocalGet(results)));
-        set_field(g, parent, TASK_LEFT, |g| g.emit(I::I32Const(0)));
-        set_field(g, parent, TASK_FAILED, |g| {
-            g.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)))
-        });
-        let done = g.open(I::Block(BlockType::Empty));
-        let next = g.open(I::Loop(BlockType::Empty));
-        g.emit(I::LocalGet(i));
-        g.emit(I::LocalGet(n));
-        g.emit(I::I32GeU);
-        g.br_if(done);
-        g.emit(I::LocalGet(parent));
-        g.emit(I::LocalGet(i));
-        g.emit(I::LocalGet(0));
-        g.emit(I::StructGet {
-            struct_type_index: p.fs.0,
-            field_index: 1,
-        });
-        g.emit(I::LocalGet(i));
-        g.emit(I::ArrayGet(p.fs.1));
-        g.emit(I::RefFunc(run));
-        g.emit(I::Call(rt::func::task_new));
-        g.emit(I::LocalTee(t));
-        g.emit(I::Call(rt::func::switch_to));
-        // Its failure, as it starts, is the caller's: the ones started
-        // before it end, and the caller fails with it.
-        let caught = g.open(I::Block(BlockType::Result(bytes)));
-        g.open(I::TryTable(
-            BlockType::Empty,
-            vec![wasm_encoder::Catch::One {
-                tag: rt::tag::fail,
-                label: 0,
-            }]
-            .into(),
-        ));
-        call_item(g, &p, 0, i);
-        g.emit(I::LocalSet(value));
-        g.close();
-        // It returned: done, or suspended.
-        g.emit(I::GlobalGet(rt::global::mode));
-        g.emit(I::I32Const(UNWINDING));
-        g.emit(I::I32Eq);
-        g.open(I::If(BlockType::Empty));
-        g.emit(I::I32Const(0));
-        g.emit(I::GlobalSet(rt::global::mode));
-        set_field(g, parent, TASK_LEFT, |g| {
+    helper(
+        c,
+        "at_once tasks",
+        f,
+        vec![reference(p.fs.0)],
+        Some(reference(p.out.0)),
+        |_, g| {
+            let parent = g.local(task);
+            let results = g.local(reference(p.out.1));
+            let (n, i) = (g.local(ValType::I32), g.local(ValType::I32));
+            let t = g.local(task);
+            let value = g.local(item);
+            g.emit(I::GlobalGet(rt::global::current));
+            g.emit(I::LocalSet(parent));
+            // Resumed: all are done, or one failed.
+            g.emit(I::GlobalGet(rt::global::mode));
+            g.emit(I::I32Const(REWINDING));
+            g.emit(I::I32Eq);
+            g.open(I::If(BlockType::Empty));
+            g.emit(I::I32Const(0));
+            g.emit(I::GlobalSet(rt::global::mode));
+            failed(g, parent);
+            g.emit(I::LocalGet(parent));
+            g.emit(I::StructGet {
+                struct_type_index: rt::ty::task,
+                field_index: TASK_RESULTS,
+            });
+            g.emit(I::RefCastNullable(HeapType::Concrete(p.out.1)));
+            g.emit(I::LocalTee(results));
+            g.emit(I::ArrayLen);
+            g.emit(I::LocalGet(results));
+            g.emit(I::StructNew(p.out.0));
+            g.emit(I::Return);
+            g.close();
+            // Start each.
+            g.emit(I::LocalGet(0));
+            g.emit(I::StructGet {
+                struct_type_index: p.fs.0,
+                field_index: 0,
+            });
+            g.emit(I::LocalTee(n));
+            g.emit(I::ArrayNewDefault(p.out.1));
+            g.emit(I::LocalSet(results));
+            set_field(g, parent, TASK_RESULTS, |g| g.emit(I::LocalGet(results)));
+            set_field(g, parent, TASK_LEFT, |g| g.emit(I::I32Const(0)));
+            set_field(g, parent, TASK_FAILED, |g| {
+                g.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)))
+            });
+            let done = g.open(I::Block(BlockType::Empty));
+            let next = g.open(I::Loop(BlockType::Empty));
+            g.emit(I::LocalGet(i));
+            g.emit(I::LocalGet(n));
+            g.emit(I::I32GeU);
+            g.br_if(done);
+            g.emit(I::LocalGet(parent));
+            g.emit(I::LocalGet(i));
+            g.emit(I::LocalGet(0));
+            g.emit(I::StructGet {
+                struct_type_index: p.fs.0,
+                field_index: 1,
+            });
+            g.emit(I::LocalGet(i));
+            g.emit(I::ArrayGet(p.fs.1));
+            g.emit(I::RefFunc(run));
+            g.emit(I::Call(rt::func::task_new));
+            g.emit(I::LocalTee(t));
+            g.emit(I::Call(rt::func::switch_to));
+            // Its failure, as it starts, is the caller's: the ones started
+            // before it end, and the caller fails with it.
+            let caught = g.open(I::Block(BlockType::Result(bytes)));
+            g.open(I::TryTable(
+                BlockType::Empty,
+                vec![wasm_encoder::Catch::One {
+                    tag: rt::tag::fail,
+                    label: 0,
+                }]
+                .into(),
+            ));
+            call_item(g, &p, 0, i);
+            g.emit(I::LocalSet(value));
+            g.close();
+            // It returned: done, or suspended.
+            g.emit(I::GlobalGet(rt::global::mode));
+            g.emit(I::I32Const(UNWINDING));
+            g.emit(I::I32Eq);
+            g.open(I::If(BlockType::Empty));
+            g.emit(I::I32Const(0));
+            g.emit(I::GlobalSet(rt::global::mode));
+            set_field(g, parent, TASK_LEFT, |g| {
+                g.emit(I::LocalGet(parent));
+                g.emit(I::StructGet {
+                    struct_type_index: rt::ty::task,
+                    field_index: TASK_LEFT,
+                });
+                g.emit(I::I32Const(1));
+                g.emit(I::I32Add);
+            });
+            g.emit(I::Else);
+            g.emit(I::LocalGet(results));
+            g.emit(I::LocalGet(i));
+            g.emit(I::LocalGet(value));
+            g.emit(I::ArraySet(p.out.1));
+            g.close();
+            g.emit(I::LocalGet(parent));
+            g.emit(I::Call(rt::func::switch_to));
+            g.emit(I::LocalGet(i));
+            g.emit(I::I32Const(1));
+            g.emit(I::I32Add);
+            g.emit(I::LocalSet(i));
+            g.br(next);
+            g.close();
+            // Caught: the message is on the stack.
+            let _ = caught;
+            let message = g.local(bytes);
+            g.emit(I::LocalSet(message));
+            g.emit(I::LocalGet(parent));
+            g.emit(I::Call(rt::func::switch_to));
+            set_field(g, parent, TASK_FAILED, |g| g.emit(I::LocalGet(message)));
+            g.emit(I::LocalGet(message));
+            g.emit(I::Call(rt::func::fail));
+            g.emit(I::Unreachable);
+            g.close();
+            g.close();
+            // All started: wait for those not done, if any.
             g.emit(I::LocalGet(parent));
             g.emit(I::StructGet {
                 struct_type_index: rt::ty::task,
                 field_index: TASK_LEFT,
             });
-            g.emit(I::I32Const(1));
-            g.emit(I::I32Add);
-        });
-        g.emit(I::Else);
-        g.emit(I::LocalGet(results));
-        g.emit(I::LocalGet(i));
-        g.emit(I::LocalGet(value));
-        g.emit(I::ArraySet(p.out.1));
-        g.close();
-        g.emit(I::LocalGet(parent));
-        g.emit(I::Call(rt::func::switch_to));
-        g.emit(I::LocalGet(i));
-        g.emit(I::I32Const(1));
-        g.emit(I::I32Add);
-        g.emit(I::LocalSet(i));
-        g.br(next);
-        g.close();
-        // Caught: the message is on the stack.
-        let _ = caught;
-        let message = g.local(bytes);
-        g.emit(I::LocalSet(message));
-        g.emit(I::LocalGet(parent));
-        g.emit(I::Call(rt::func::switch_to));
-        set_field(g, parent, TASK_FAILED, |g| g.emit(I::LocalGet(message)));
-        g.emit(I::LocalGet(message));
-        g.emit(I::Call(rt::func::fail));
-        g.emit(I::Unreachable);
-        g.close();
-        g.close();
-        // All started: wait for those not done, if any.
-        g.emit(I::LocalGet(parent));
-        g.emit(I::StructGet {
-            struct_type_index: rt::ty::task,
-            field_index: TASK_LEFT,
-        });
-        g.open(I::If(BlockType::Empty));
-        g.emit(I::I32Const(UNWINDING));
-        g.emit(I::GlobalSet(rt::global::mode));
-        g.emit(I::RefNull(HeapType::Concrete(p.out.0)));
-        g.emit(I::Return);
-        g.close();
-        g.emit(I::LocalGet(n));
-        g.emit(I::LocalGet(results));
-        g.emit(I::StructNew(p.out.0));
-        Ok(())
-    })
+            g.open(I::If(BlockType::Empty));
+            g.emit(I::I32Const(UNWINDING));
+            g.emit(I::GlobalSet(rt::global::mode));
+            g.emit(I::RefNull(HeapType::Concrete(p.out.0)));
+            g.emit(I::Return);
+            g.close();
+            g.emit(I::LocalGet(n));
+            g.emit(I::LocalGet(results));
+            g.emit(I::StructNew(p.out.0));
+            Ok(())
+        },
+    )
 }
 
 /// How the run loop runs (or resumes) a task `at_once` started, for

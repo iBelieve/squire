@@ -161,7 +161,8 @@ impl Session {
                     .iter()
                     .filter(|(name, value)| {
                         value.resource_ptr().is_some()
-                            && saved_values.0.borrow().get(*name).and_then(Value::resource_ptr) != value.resource_ptr()
+                            && saved_values.0.borrow().get(*name).and_then(Value::resource_ptr)
+                                != value.resource_ptr()
                     })
                     .map(|(_, value)| value.clone())
                     .collect();
@@ -244,7 +245,10 @@ impl Session {
                         None => vec!["enum Result<T, E> { Ok(T), Err(E) } (built in)".into()],
                     };
                 }
-                match (self.checker.globals().get(arg), self.interp.globals.get_mut().get(arg)) {
+                match (
+                    self.checker.globals().get(arg),
+                    self.interp.globals.get_mut().get(arg),
+                ) {
                     (Some(global), Some(Value::Fn(f))) if global.kind == Kind::Fn => {
                         f.def.source.lines().map(String::from).collect()
                     }

@@ -2637,12 +2637,18 @@ fn lists_and_records_hold_resources() {
 #[test]
 fn the_checker_works_out_which_functions_suspend() {
     assert_eq!(one("fn f() { yield_now() }"), "f : fn(), suspends");
-    assert_eq!(eval(&["fn f() { yield_now() }", "fn g() { f() }"]), ["g : fn(), suspends"]);
+    assert_eq!(
+        eval(&["fn f() { yield_now() }", "fn g() { f() }"]),
+        ["g : fn(), suspends"]
+    );
     assert_eq!(one("fn h(x: Int) -> Int { x + 1 }"), "h : fn(Int) -> Int");
     // A function that calls what it is passed suspends if that does.
     let apply = "fn apply(k: fn() -> Int) -> Int { k() }";
     assert_eq!(one(apply), "apply : fn(fn() -> Int) -> Int");
-    assert_eq!(eval(&[apply, "fn a() -> Int { apply(fn() { 1 }) }"]), ["a : fn() -> Int"]);
+    assert_eq!(
+        eval(&[apply, "fn a() -> Int { apply(fn() { 1 }) }"]),
+        ["a : fn() -> Int"]
+    );
     assert_eq!(
         eval(&[apply, "fn b() -> Int { apply(fn() { yield_now(); 1 }) }"]),
         ["b : fn() -> Int, suspends"]
@@ -2663,7 +2669,10 @@ fn the_checker_works_out_which_functions_suspend() {
         one("fn m() -> List<Int> { [1, 2].map(fn(x) { yield_now(); x }) }"),
         "m : fn() -> List<Int>, suspends"
     );
-    assert_eq!(one("fn n() -> List<Int> { [1, 2].map(fn(x) { x }) }"), "n : fn() -> List<Int>");
+    assert_eq!(
+        one("fn n() -> List<Int> { [1, 2].map(fn(x) { x }) }"),
+        "n : fn() -> List<Int>"
+    );
     // Through calls that go round.
     assert_eq!(
         eval(&["fn p(n: Int) { if n > 0 { q(n - 1) } }\nfn q(n: Int) { yield_now(); p(n) }"]),
@@ -2704,11 +2713,15 @@ fn the_checker_works_out_which_functions_suspend() {
 fn some_functions_cannot_suspend() {
     assert_eq!(
         eval(&["resource R { n: Int }\nfn R.drop(self) { yield_now() }"]),
-        ["type error: line 2: R.drop runs by itself once its R is done with, so it cannot suspend, but it calls yield_now (line 2), which can suspend"]
+        [
+            "type error: line 2: R.drop runs by itself once its R is done with, so it cannot suspend, but it calls yield_now (line 2), which can suspend"
+        ]
     );
     assert_eq!(
         eval(&["trait T { fn t(self) }\nimpl T for Int { fn t(self) { yield_now() } }"]),
-        ["type error: line 2: Int.t is a trait's method, and a trait's methods cannot suspend (not yet), but it calls yield_now (line 2), which can suspend"]
+        [
+            "type error: line 2: Int.t is a trait's method, and a trait's methods cannot suspend (not yet), but it calls yield_now (line 2), which can suspend"
+        ]
     );
 }
 

@@ -56,8 +56,8 @@ mod ints;
 mod link;
 mod module;
 mod resolve;
-mod suspend;
 pub mod rt;
+mod suspend;
 mod wit;
 
 use crate::ast::{Block, FnDef, StmtKind, TypeBody};
@@ -1001,7 +1001,10 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
                 false => Eff::never(),
             },
         ),
-        Ty::Named(name, a) => Ty::Named(name.clone(), a.iter().map(|t| concrete_in(t, args, effs)).collect()),
+        Ty::Named(name, a) => Ty::Named(
+            name.clone(),
+            a.iter().map(|t| concrete_in(t, args, effs)).collect(),
+        ),
         ty => ty.clone(),
     }
 }
