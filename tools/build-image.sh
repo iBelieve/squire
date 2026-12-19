@@ -54,15 +54,14 @@ components=(
 
 # The components precompiled on the host, by their path in the image:
 # init and the services system/boot.graph starts, so that booting compiles
-# nothing on the device. The serial driver is left out on purpose: the
-# QEMU test makes it trap in Winch's code, the one way the kernel's
-# handling of Winch's faults is tested. Apps and everything else the device
-# compiles, and keeps on disk for the next boot. Native code takes room:
-# these come to about 13 MiB of the image.
+# nothing on the device. Apps and everything else the device compiles, and
+# keeps on disk for the next boot. Native code takes room: these come to
+# about 13 MiB of the image.
 precompiled=(
     system/init.wasm
     drivers/virtio-blk.wasm
     system/store.wasm
+    drivers/pl011.wasm
     drivers/virtio-rng.wasm
     system/lang.wasm
     drivers/virtio-net.wasm
