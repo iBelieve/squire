@@ -1,0 +1,324 @@
+// Resources: one owner, dropped when it is done, the last defined first.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+{
+    let a = File { name: "a" }
+    let b = File { name: "b" }
+    print("end")
+}
+print("after")
+---
+// What nothing keeps ends once it is used; drop(x) ends it early; a
+// variable assigned again drops what it held.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn make(n: Str) -> File { File { name: n } }
+make("statement")
+print(make("m").name)
+print(make("p"))
+print("{make("i").name}!")
+print("shown {make("s")}")
+{
+    let f = File { name: "x" }
+    drop(f)
+    print("after drop")
+}
+{
+    var f = File { name: "1" }
+    f = File { name: "2" }
+    print("mid")
+}
+drop(1)
+---
+// A resource's own drop runs first, then its fields', the last first. A
+// replaced field drops when the function (or statement) replacing it
+// ends: it may still be lent until then.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Pair { a: File, var b: File }
+fn Pair.drop(self) { print("pair") }
+fn swap_b(p: Pair, n: Str) {
+    p.b = File { name: n }
+    print("swapped in {n}")
+}
+{
+    let p = Pair { a: File { name: "a" }, b: File { name: "b" } }
+    p.b = File { name: "c" }
+    print("replaced b")
+    swap_b(p, "d")
+    print("back")
+}
+let q = Pair { a: File { name: "qa" }, b: File { name: "qb" } }
+q.b = File { name: "qc" }
+print("top-level replaced")
+---
+// Enums carry them; a match on an owned value takes it, and what the
+// pattern does not name ends before the arm runs.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+{
+    let o = Some(File { name: "o" })
+    print(match o { Some(_) => 1, None => 2 })
+}
+{
+    let o = Some(File { name: "kept" })
+    match o {
+        Some(f) => print("has {f.name}"),
+        None => print("none"),
+    }
+    print("after match")
+}
+fn pick(b: Bool) -> Result<File, Str> {
+    if b { Ok(File { name: "ok" }) } else { Err("no file") }
+}
+match pick(true) {
+    Ok(f) => print("got {f.name}"),
+    Err(e) => print(e),
+}
+match pick(false) {
+    Ok(f) => print("got {f.name}"),
+    Err(e) => print(e),
+}
+---
+// Matching a lent value (a parameter, a field, a global) only looks.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Holder { var o: Option<File> }
+fn peek(o: Option<File>) -> Str { match o { Some(f) => f.name, None => "" } }
+{
+    let o = Some(File { name: "p" })
+    print(peek(o) + peek(o))
+}
+{
+    let h = Holder { o: Some(File { name: "held" }) }
+    match h.o {
+        Some(f) => print("in field: {f.name}"),
+        None => print("empty"),
+    }
+    print("still held")
+}
+let g = Some(File { name: "global" })
+match g {
+    Some(f) => print("global has {f.name}"),
+    None => print("none"),
+}
+print("end")
+---
+// return, break, continue and ? drop what the code leaving owns.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn early(own f: File) -> Int {
+    for i in 0..3 {
+        let inner = File { name: "inner {i}" }
+        if i == 1 { return i }
+    }
+    0
+}
+print(early(File { name: "r" }))
+var i = 0
+while i < 4 {
+    i += 1
+    let f = File { name: "loop {i}" }
+    if i == 2 { continue }
+    if i == 3 { break }
+    print("body {i}")
+}
+fn half(n: Int) -> Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }
+fn both(a: Int, b: Int) -> Option<Int> {
+    let f = File { name: "both" }
+    let x = half(a)?
+    let y = half(b)?
+    Some(x + y)
+}
+print(both(4, 6))
+print(both(4, 5))
+fn takes(own a: File, n: Int) -> Int { n }
+fn try_args(n: Int) -> Option<Int> {
+    Some(takes(File { name: "arg" }, half(n)?))
+}
+print(try_args(2))
+print(try_args(3))
+---
+// own parameters take what they are given; plain ones lend it, and what
+// was made just to be lent ends after the call.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn take(own f: File) { print("took {f.name}") }
+fn look(f: File) -> Str { f.name }
+fn File.close(own self) { print("close {self.name}") }
+fn File.new(n: Str) -> File { File { name: n } }
+{
+    let f = File { name: "x" }
+    take(f)
+    print("after take")
+}
+{
+    let f = File { name: "y" }
+    print(look(f) + look(f))
+}
+print(look(File { name: "temp" }))
+{
+    let f = File { name: "z" }
+    f.close()
+    print("after close")
+}
+{
+    let a = File("a")
+    let b = File.new("b")
+    print("made")
+}
+let shown = fn(f: File) -> Str { "value {f.name}" }
+{
+    let f = File { name: "v" }
+    print(shown(f))
+}
+print(shown(File { name: "vt" }))
+print(str(File { name: "s" }))
+---
+// Traits work on resources, lending them.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+trait Named { fn label(self) -> Str }
+impl Named for File { fn label(self) -> Str { "file {self.name}" } }
+{
+    let f = File { name: "t" }
+    print(f.label())
+}
+print(File { name: "temp" }.label())
+---
+// A global defined again drops what it held once the program is done;
+// then what globals hold drops, by name.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+var g = File { name: "g1" }
+g = File { name: "g2" }
+fn set_g(n: Str) { g = File { name: n } }
+set_g("g3")
+let a = File { name: "a" }
+let c = Some(File { name: "c" })
+print("done")
+---
+// A failing drop does not stop the others: the first failure is the
+// program's error, once all are dropped.
+resource Fragile { name: Str }
+fn Fragile.drop(self) {
+    print("dropping {self.name}")
+    assert(self.name != "bad", "{self.name} failed to close")
+}
+{
+    let a = Fragile { name: "a" }
+    let x = Fragile { name: "bad" }
+    let c = Fragile { name: "c" }
+    print("end of block")
+}
+print("not reached")
+---
+// A resource without a drop method still drops its fields; resources
+// inside enums inside resources drop too.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Bundle { first: File, rest: Option<File>, count: Int }
+{
+    let b = Bundle { first: File { name: "1" }, rest: Some(File { name: "2" }), count: 2 }
+    print("bundle of {b.count}")
+}
+{
+    let b = Bundle { first: File { name: "only" }, rest: None, count: 1 }
+    print(b.first.name)
+}
+fn make() -> Bundle { Bundle { first: File { name: "made" }, rest: None, count: 0 } }
+print(make().count)
+---
+// A failing drop at the end of the program.
+resource Fragile { name: Str }
+fn Fragile.drop(self) { assert(false, "{self.name} would not close") }
+let a = Fragile { name: "a" }
+let b = Fragile { name: "b" }
+print("done")
+---
+// A drop that fails after replacing a field: what it replaced is
+// forgotten with it, as any failed call's; the fields still drop.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Box { var f: File }
+fn Box.drop(self) {
+    self.f = File { name: "swapped" }
+    assert(false, "the box failed")
+}
+{
+    let b = Box { f: File { name: "orig" } }
+    let c = File { name: "c" }
+    print("end")
+}
+---
+// A block's value moves out of it; closures and nested blocks own their
+// own resources.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+let kept = {
+    let t = File { name: "t" }
+    let u = File { name: "u" }
+    t
+}
+print("kept {kept.name}")
+let run = fn(n: Int) -> Int {
+    let f = File { name: "in closure {n}" }
+    if n > 1 { return n }
+    n * 10
+}
+print(run(1))
+print(run(2))
+var total = 0
+for i in 0..2 {
+    let f = File { name: "for {i}" }
+    total += i
+}
+print(total)
+let label = if total > 0 { File { name: "then" }.name } else { "else" }
+print(label)
+---
+// A resource can hold others of its own type.
+resource Node { name: Str, next: Option<Node> }
+fn Node.drop(self) { print("node {self.name}") }
+fn chain(n: Int) -> Option<Node> {
+    if n == 0 { None } else { Some(Node { name: str(n), next: chain(n - 1) }) }
+}
+{
+    let c = chain(3)
+    print("made")
+}
+---
+// What an if without an else, or a loop body, ends with drops there.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn make(n: Str) -> File { File { name: n } }
+fn f() -> Int {
+    if true { make("if") }
+    let kept = make("local")
+    if true { kept }
+    print("after the ifs")
+    var i = 0
+    while i < 2 {
+        i += 1
+        make("while {i}")
+    }
+    for j in 0..2 { make("for {j}") }
+    0
+}
+print(f())
+---
+// A long chain of resources drops without running out of stack.
+resource Node { n: Int, next: Option<Node> }
+var count = 0
+fn Node.drop(self) { count += 1 }
+fn run() {
+    var chain: Option<Node> = None
+    var i = 0
+    while i < 100000 {
+        chain = Some(Node { n: i, next: chain })
+        i += 1
+    }
+    print("built")
+}
+run()
+print("dropped {count}")

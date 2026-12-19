@@ -1,0 +1,152 @@
+end
+closing b
+closing a
+after
+---
+closing statement
+closing m
+m
+File { name: "p" }
+closing p
+closing i
+i!
+closing s
+shown File { name: "s" }
+closing x
+after drop
+closing 1
+mid
+closing 2
+---
+replaced b
+swapped in d
+closing c
+back
+pair
+closing d
+closing a
+closing b
+closing qb
+top-level replaced
+pair
+closing qc
+closing qa
+---
+closing o
+1
+has kept
+closing kept
+after match
+got ok
+closing ok
+no file
+---
+pp
+closing p
+in field: held
+still held
+closing held
+global has global
+end
+closing global
+---
+closing inner 0
+closing inner 1
+closing r
+1
+body 1
+closing loop 1
+closing loop 2
+closing loop 3
+closing both
+Some(5)
+closing both
+None
+closing arg
+Some(1)
+closing arg
+None
+---
+took x
+closing x
+after take
+yy
+closing y
+closing temp
+temp
+close z
+closing z
+after close
+made
+closing b
+closing a
+value v
+closing v
+closing vt
+value vt
+closing s
+File { name: "s" }
+---
+file t
+closing t
+closing temp
+file temp
+---
+done
+closing g1
+closing g2
+closing a
+closing c
+closing g3
+---
+end of block
+dropping c
+dropping bad
+dropping a
+error: assert: bad failed to close
+---
+bundle of 2
+closing 2
+closing 1
+only
+closing only
+closing made
+0
+---
+done
+error: assert: a would not close
+---
+end
+closing c
+closing swapped
+error: assert: the box failed
+---
+closing u
+kept t
+closing in closure 1
+10
+closing in closure 2
+2
+closing for 0
+closing for 1
+1
+closing then
+then
+closing t
+---
+made
+node 3
+node 2
+node 1
+---
+closing if
+closing local
+after the ifs
+closing while 1
+closing while 2
+closing for 0
+closing for 1
+0
+---
+built
+dropped 100000

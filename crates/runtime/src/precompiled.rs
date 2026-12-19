@@ -164,7 +164,7 @@ impl Precompiled {
 }
 
 /// The 32 bytes of a SHA-256 written in 64 lowercase hex digits.
-pub(crate) fn parse_hash(hex: &str) -> Option<[u8; 32]> {
+fn parse_hash(hex: &str) -> Option<[u8; 32]> {
     let digits = hex.as_bytes();
     if digits.len() != 64 {
         return None;

@@ -185,7 +185,8 @@ fn shared() -> Config {
     // Winch's: under QEMU, the Squire language's interpreter ran out of
     // 512 KiB after about 150 nested Squire calls in Cranelift's code,
     // before its own limit on nesting (`lang/src/interp.rs`, `MAX_DEPTH`)
-    // stopped it with an error, and trapped.
+    // stopped it with an error, and trapped. With 1 MiB, recursion through
+    // calls, matches, lets and closures all reach `MAX_DEPTH` first.
     config.max_wasm_stack(1 << 20);
     config.wasm_component_model_async(true);
 

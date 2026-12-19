@@ -2299,14 +2299,14 @@ fn ownership_holes_stay_closed() {
         ]),
         ["type error: File is a resource, so impl Me for File gives it every method itself: add me"]
     );
-    // A field replaced while it is lent drops after the call.
+    // A call is not lent a resource and a field of it at once.
     assert_eq!(
         with_file(&[
             "resource Pair { var b: File }",
             "fn Pair.reset(self, x: File) { self.b = File { name: \"c\" }; print(x.name) }",
             "{ let p = Pair { b: File { name: \"b\" } }; p.reset(p.b); 1 }"
         ]),
-        ["b", "closing b", "closing c", "1 : Int"]
+        ["type error: p is passed to Pair.reset twice: a resource is lent to one parameter at a time"]
     );
     // ? in a later argument drops what the call already took.
     assert_eq!(
@@ -2383,5 +2383,141 @@ fn ownership_holes_stay_closed() {
     assert_eq!(
         eval(&["fn id<T>(x: T) -> T { x }", "id(1) + \"a\"", "1"]),
         ["1 : Int"]
+    );
+}
+
+#[test]
+fn take_and_replace_change_a_place() {
+    let holder = "resource Holder { var file: Option<File>, var main: File }";
+    let make = "{ let h = Holder { file: Some(File { name: \"a\" }), main: File { name: \"m\" } };";
+    // take leaves None and gives back the Option, which the caller owns.
+    assert_eq!(
+        with_file(&[
+            holder,
+            &format!(
+                "{make} let f = take(h.file); print(\"taken\"); match h.file {{ None => 1, Some(_) => 2 }} }}"
+            )
+        ]),
+        ["taken", "closing a", "closing m", "1 : Int"]
+    );
+    // replace puts a new value there and gives back the old one.
+    assert_eq!(
+        with_file(&[
+            holder,
+            &format!("{make} let old = replace(h.main, File {{ name: \"n\" }}); print(old.name); 1 }}")
+        ]),
+        ["m", "closing m", "closing n", "closing a", "1 : Int"]
+    );
+    // A method that closes what it holds.
+    assert_eq!(
+        with_file(&[
+            holder,
+            "fn Holder.close(self) { match take(self.file) { Some(f) => drop(f), None => {} } }",
+            &format!("{make} h.close(); print(\"closed\"); 1 }}")
+        ]),
+        ["closing a", "closed", "closing m", "1 : Int"]
+    );
+    // Plain values too, in a var.
+    assert_eq!(
+        eval(&["{ var n = 1; let old = replace(n, 2); old * 10 + n }"]),
+        ["12 : Int"]
+    );
+    assert_eq!(
+        eval(&[FILE, holder, "fn Holder.f(self) { let x = take(self.main) }"]),
+        [
+            "type error: take works on an Option, leaving None, not on a File: replace(x, new) works on anything"
+        ]
+    );
+    assert_eq!(
+        eval(&["{ let n = 1; replace(n, 2) }"]),
+        ["type error: replace changes n, so define it with var n = ..."]
+    );
+    assert_eq!(
+        eval(&[FILE, "var g = Some(File { name: \"g\" })", "take(g)"]),
+        ["type error: g is a global, which the session keeps: define it again to change what it holds"]
+    );
+    // What a match arm is lent stays put while the arm runs.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn Holder.f(self) -> Int { match self.file { Some(x) => { take(self.file); 1 }, None => 0 } }"
+        ]),
+        ["type error: self.file is lent to this match's arm, so it cannot be changed in it"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn Holder.f(self) -> Int { match self.file { Some(x) => { self.file = None; 1 }, None => 0 } }"
+        ]),
+        ["type error: self.file is lent to this match's arm, so it cannot be changed in it"]
+    );
+    // The new value cannot move the place it goes into.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn eat(own f: File) -> File { f }",
+            "{ var x = File { name: \"x\" }; let w = replace(x, eat(x)); 1 }"
+        ]),
+        ["type error: x was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn eat(own h: Holder) -> File { File { name: \"e\" } }",
+            "fn t(own h: Holder) { let w = replace(h.main, eat(h)) }"
+        ]),
+        ["type error: h was moved on line 1, so it cannot be used after that"]
+    );
+    // A call in an arm cannot reach the place the arm is lent.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn Holder.close(self) { match take(self.file) { Some(f) => drop(f), None => {} } }",
+            "fn Holder.bad(self) -> Str { match self.file { Some(x) => { self.close(); x.name }, None => \"\" } }"
+        ]),
+        ["type error: self.file is lent to this match's arm, so self cannot be passed to Holder.close in it"]
+    );
+    // Nor a temporary's field, which nothing would drop.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn mk() -> Holder { Holder { file: None, main: File { name: \"m\" } } }",
+            "{ let f = take(mk().file); 1 }"
+        ]),
+        ["type error: the resource whose .file changes is made just for this: put it in a variable first"]
+    );
+    // A global's resources stay put inside functions.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "var g = Holder { file: None, main: File { name: \"m\" } }",
+            "take(g.file)"
+        ]),
+        ["type error: g is a global, which the session keeps: define it again to change what it holds"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "var g = Holder { file: None, main: File { name: \"m\" } }",
+            "fn f() { g.main = File { name: \"n\" } }"
+        ]),
+        ["type error: g is a global, which the session keeps: a function cannot swap the resources in it"]
+    );
+    // A call is lent one resource once, not a resource and what is in it.
+    assert_eq!(
+        eval(&[
+            FILE,
+            holder,
+            "fn Holder.swap(self, f: File) { }",
+            "fn t(h: Holder) { h.swap(h.main) }"
+        ]),
+        ["type error: h is passed to Holder.swap twice: a resource is lent to one parameter at a time"]
     );
 }
