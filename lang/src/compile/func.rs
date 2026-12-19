@@ -1243,7 +1243,12 @@ impl FnGen {
                 let (lty, rty) = (self.ty(c, left), self.ty(c, right));
                 self.expr(c, left)?;
                 self.expr(c, right)?;
-                self.binary_op(c, *op, &lty, &rty)?;
+                // A number known here can make the check for overflow simpler.
+                let known = match &**right {
+                    Expr::Int(n, _) => i64::try_from(*n).ok(),
+                    _ => None,
+                };
+                self.binary_known(c, *op, &lty, &rty, known)?;
             }
             Expr::And(left, right) => {
                 self.expr(c, left)?;
@@ -1299,8 +1304,39 @@ impl FnGen {
                 self.expr(c, index)?;
                 match ty {
                     Ty::List(_) => {
+                        // Within the list, the item; otherwise the helper,
+                        // which fails saying why.
                         let get = helpers::list_get(c, &ty);
+                        let Lowered::List { list, array } = c.lower(&ty) else {
+                            return Err("not a list".into());
+                        };
+                        let Ty::List(item) = &ty else { unreachable!() };
+                        let item = c.val(item);
+                        let (l, i) = (self.local(reference(list)), self.local(ValType::I64));
+                        self.emit(I::LocalSet(i));
+                        self.emit(I::LocalSet(l));
+                        self.emit(I::LocalGet(i));
+                        self.emit(I::LocalGet(l));
+                        self.emit(I::StructGet {
+                            struct_type_index: list,
+                            field_index: 0,
+                        });
+                        self.emit(I::I64ExtendI32U);
+                        self.emit(I::I64LtU);
+                        self.open(I::If(BlockType::Result(item)));
+                        self.emit(I::LocalGet(l));
+                        self.emit(I::StructGet {
+                            struct_type_index: list,
+                            field_index: 1,
+                        });
+                        self.emit(I::LocalGet(i));
+                        self.emit(I::I32WrapI64);
+                        self.emit(I::ArrayGet(array));
+                        self.emit(I::Else);
+                        self.emit(I::LocalGet(l));
+                        self.emit(I::LocalGet(i));
                         self.emit(I::Call(get));
+                        self.close();
                     }
                     Ty::Bytes => self.emit(I::Call(rt::func::bytes_get)),
                     Ty::Str => self.emit(I::Call(rt::func::char_at)),
@@ -2119,9 +2155,18 @@ impl FnGen {
     /// `op` on the two values on the stack, of types `ty` and (the right,
     /// which differs only for a shift) `right`.
     pub(super) fn binary_op(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, right: &Ty) -> Gen {
+        self.binary_known(c, op, ty, right, None)
+    }
+
+    /// [`Self::binary_op`], where the right operand is `known` to be that
+    /// number if it is `Some`.
+    fn binary_known(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, right: &Ty, known: Option<i64>) -> Gen {
         use BinOp::*;
         note(|| format!("binary {op} {} {}", kind(c.checker, ty), kind(c.checker, right)));
         if let (Some(width), Some(by)) = (ty.width(), right.width()) {
+            if width == Width::S64 && by == Width::S64 && ints::inline_int(self, op, known) {
+                return Ok(());
+            }
             return ints::binary(c, self, op, width, by);
         }
         match op {
