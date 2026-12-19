@@ -200,8 +200,10 @@ impl ModuleBuilder {
         self.names.globals.insert(index, name.into());
     }
 
-    /// The name section: the runtime's names and the program's.
-    fn name_section(&self) -> NameSection {
+    /// The name section: the runtime's names and the program's, for the
+    /// functions and data segments the module keeps (`live`, `live_data`:
+    /// see [`Self::reached`]); one left out is a trap, with no name.
+    fn name_section(&self, live: &[bool], live_data: &[bool]) -> NameSection {
         fn map<'a>(names: impl IntoIterator<Item = (u32, &'a str)>) -> NameMap {
             let mut map = NameMap::new();
             for (index, name) in names {
@@ -231,15 +233,21 @@ impl ModuleBuilder {
             let index = rt::count::funcs + i;
             funcs.entry(index).or_insert_with(|| format!("func.{index}"));
         }
+        // The runtime's print, an import, is always there.
+        let kept = |index: u32| index == 0 || live.get(index as usize) == Some(&true);
+        funcs.retain(|&index, _| kept(index));
+        let mut locals = self.names.locals.clone();
+        locals.retain(|&index, _| kept(index));
+        let rt_funcs = rt_names(rt::names::FUNCS).filter(|&(index, _)| kept(index));
+        let rt_datas =
+            rt_names(rt::names::DATAS).filter(|&(index, _)| live_data.get(index as usize) != Some(&false));
         let mut section = NameSection::new();
-        section.functions(&map(rt_names(rt::names::FUNCS).chain(own(&funcs))));
-        section.locals(&indirect(&self.names.locals));
+        section.functions(&map(rt_funcs.chain(own(&funcs))));
+        section.locals(&indirect(&locals));
         section.types(&map(rt_names(rt::names::TYPES).chain(own(&self.names.types))));
         section.globals(&map(own(&self.names.globals)));
         // The program's texts are named by number: `text.1`.
-        section.data(&map(
-            rt_names(rt::names::DATAS).chain(texts.iter().map(|(i, n)| (*i, n.as_str())))
-        ));
+        section.data(&map(rt_datas.chain(texts.iter().map(|(i, n)| (*i, n.as_str())))));
         section.fields(&indirect(&self.names.all_fields()));
         section.tags(&map(rt_names(rt::names::TAGS)));
         section
@@ -247,8 +255,8 @@ impl ModuleBuilder {
 
     /// The finished module.
     pub fn finish(self) -> Result<Vec<u8>, String> {
-        let names = self.name_section();
         let (live, live_data) = self.reached()?;
+        let names = self.name_section(&live, &live_data);
         let mut types = TypeSection::new();
         let group: Vec<SubType> = self
             .types
