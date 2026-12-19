@@ -968,7 +968,7 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         one("fn Nope.x(self) {}"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
 }
 
@@ -1842,7 +1842,7 @@ fn class_errors() {
     // A static function is for a type that exists.
     assert_eq!(
         one("fn Nope.make() -> Int { 1 }"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
     // A static function does not hide a built-in method of its name.
     assert_eq!(
@@ -2713,48 +2713,156 @@ fn some_functions_cannot_suspend() {
 }
 
 #[test]
-fn probe_stack_per_level() {
-    // Smallest stack (in KiB) on which the deepest recursion runs.
-    let fits = |kib: usize| {
-        std::thread::Builder::new()
-            .stack_size(kib << 10)
-            .spawn(|| {
-                let program = "fn deep(n: Int) -> Int { if n == 0 { 0 } else { 1 + deep(n - 1) } }";
-                eval(&[program, "deep(190)"])
-            })
-            .unwrap()
-            .join()
-            .is_ok()
-    };
-    let (mut lo, mut hi) = (64usize, 65536usize);
-    while lo + 16 < hi {
-        let mid = (lo + hi) / 2;
-        // A child that overflows aborts the process: run each in a subprocess instead.
-        let ok = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::probe_stack_child", "--nocapture"])
-            .env("PROBE_KIB", mid.to_string())
-            .output()
-            .unwrap()
-            .status
-            .success();
-        if ok { hi = mid } else { lo = mid }
+fn tuples_hold_several_values() {
+    assert_eq!(one("(1, \"a\")"), "(1, \"a\") : (Int, Str)");
+    assert_eq!(eval(&["let (q, r) = (7 / 2, 7 % 2)"]), ["q : Int", "r : Int"]);
+    assert_eq!(eval(&["let t = (1, (\"a\", true))", "t.1.0"]), ["\"a\" : Str"]);
+    assert_eq!(eval(&["let t = (1, \"a\")", ":type t"]), ["(Int, Str)"]);
+    assert_eq!(
+        eval(&["fn first<T, U>(t: (T, U)) -> T { t.0 }", "first((1, \"a\"))"]),
+        ["1 : Int"]
+    );
+    // A global taken apart from a call uses what the call does.
+    assert_eq!(
+        eval(&["let p = (1, 2)", "fn get() -> Int { p.0 }", "let p = (\"a\", 2)"]),
+        [
+            "type error: p would change type from (Int, Int) to (Str, Int), but get uses it: redefine it too, in the same input, after it"
+        ]
+    );
+    for (input, error) in [
+        (
+            "(1, \"a\").2",
+            "type error: a (Int, Str) has no part 2: its parts are .0 to .1",
+        ),
+        ("(1, 2) < (1, 3)", "type error: cannot order (Int, Int)s with <"),
+        (
+            "let (a, b) = (1, 2, 3)",
+            "type error: a pattern of a tuple of 2 parts cannot match a (Int, Int, Int)",
+        ),
+        (
+            "(1,)",
+            "syntax error: a tuple has two or more parts, like (1, \"a\")",
+        ),
+        (
+            "let x: (Int) = 1",
+            "syntax error: a tuple type has two or more parts, like (Int, Str)",
+        ),
+        ("let (a, a) = (1, 2)", "syntax error: a is named twice"),
+        (
+            "let (_, (_, _)) = (1, (2, 3))",
+            "syntax error: this takes a tuple apart into no names: use the value as it is (drop(x) ends a resource)",
+        ),
+        (
+            "let (a, 1) = (1, 2)",
+            "syntax error: let and for take a tuple apart into names and _, like (a, _); match on it to look at its parts",
+        ),
+        (
+            "var (a, b) = (1, 2)",
+            "syntax error: var cannot take a tuple apart: let (a, b) = ..., then var x = a",
+        ),
+    ] {
+        assert_eq!(one(input), error, "{input}");
     }
-    let _ = fits;
-    println!("PROBE: deep(190) needs about {hi} KiB");
 }
 
 #[test]
-fn probe_stack_child() {
-    let Some(kib) = std::env::var("PROBE_KIB").ok() else { return };
-    let kib: usize = kib.parse().unwrap();
-    std::thread::Builder::new()
-        .stack_size(kib << 10)
-        .spawn(|| {
-            let program = "fn deep(n: Int) -> Int { if n == 0 { 0 } else { 1 + deep(n - 1) } }";
-            let out = eval(&[program, "deep(190)"]);
-            assert_eq!(out, ["190 : Int"]);
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+fn a_match_on_tuples_covers_every_combination() {
+    for (input, missing) in [
+        (
+            "fn f(t: (Int, Bool)) -> Int { match t { (1, true) => 1, (_, false) => 2 } }",
+            "(_, true)",
+        ),
+        (
+            "fn f(t: (Bool, Bool)) -> Int { match t { (true, _) => 1, (false, true) => 2 } }",
+            "(false, false)",
+        ),
+        (
+            "fn f(t: (Option<Int>, Bool)) -> Int { match t { (Some(_), _) => 1, (None, true) => 2 } }",
+            "(None, false)",
+        ),
+        (
+            "fn f(t: Option<(Bool, Int)>) -> Int { match t { Some((true, _)) => 1, None => 2 } }",
+            "Some((false, _))",
+        ),
+        (
+            "fn f(t: (Option<Int>, Option<Int>)) -> Int { match t { (Some(a), Some(b)) => a + b, (None, _) => 0 } }",
+            "(Some(_), None)",
+        ),
+    ] {
+        assert_eq!(
+            one(input),
+            format!("type error: this match does not cover {missing}: add an arm for it"),
+            "{input}"
+        );
+    }
+    // A match that surely covers everything is not tried case by case.
+    let wide = vec!["Bool"; 40].join(", ");
+    assert_eq!(
+        one(&format!("fn f(t: ({wide})) -> Int {{ match t {{ _ => 1 }} }}")),
+        format!("f : fn(({wide})) -> Int")
+    );
+    let trues = vec!["true"; 40].join(", ");
+    assert_eq!(
+        one(&format!(
+            "fn f(t: ({wide})) -> Int {{ match t {{ ({trues}) => 1, x => 2 }} }}"
+        )),
+        format!("f : fn(({wide})) -> Int")
+    );
+    assert_eq!(
+        one(
+            "fn f(t: (Bool, Option<Int>)) -> Int { match t { (true, Some(n)) => n, (false, Some(_)) => 0, (_, None) => -1 } }"
+        ),
+        "f : fn((Bool, Option<Int>)) -> Int"
+    );
+}
+
+#[test]
+fn tuples_holding_resources_are_moved() {
+    let check = |input: &str| with_file(&["fn file(n: Str) -> File { File { name: n } }", input]);
+    assert_eq!(
+        check("fn f(t: (File, Int)) -> File { t.0 }"),
+        ["type error: a resource cannot be moved out of its field (.0): lend it, like x.0.f()"]
+    );
+    assert_eq!(
+        check("fn f(own t: (File, Int)) -> Int { let u = t; t.1 }"),
+        ["type error: t was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
+        check("(file(\"a\"), 1) == (file(\"b\"), 1)"),
+        ["type error: resources cannot be compared ((File, Int))"]
+    );
+    // Taking a lent tuple apart lends its parts.
+    assert_eq!(
+        check("fn f(t: (File, Int)) -> Int { let (g, n) = t; n }"),
+        ["f : fn((File, Int)) -> Int"]
+    );
+    assert_eq!(
+        check("fn f(t: (File, Int)) -> File { let (g, n) = t; g }"),
+        ["type error: g is lent to this function, which cannot keep it or give it away: take it with own g"]
+    );
+    // A global's resources stay in it.
+    assert_eq!(
+        with_file(&[
+            "let g = (File { name: \"a\" }, 1)",
+            "fn f() -> Int { let (h, n) = g; n }"
+        ]),
+        [
+            "type error: this would lend the resources in a global for the rest of the block: match on it to look at its parts"
+        ]
+    );
+    assert_eq!(
+        with_file(&["let g = (File { name: \"a\" }, 1)", "let (h, n) = g"]),
+        [
+            "type error: g is a global, which the session keeps: lend it to functions, or define it again to drop it"
+        ]
+    );
+    // Globals taken apart from a tuple drop what they held once defined
+    // again; a part under _ drops at once.
+    assert_eq!(
+        with_file(&[
+            "let (a, b) = (File { name: \"a\" }, File { name: \"b\" })",
+            "let (a, _) = (File { name: \"c\" }, File { name: \"d\" })"
+        ]),
+        ["closing d", "a : File", "closing a"]
+    );
 }

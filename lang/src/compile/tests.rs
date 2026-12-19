@@ -938,6 +938,7 @@ fn programs_cover_the_language() {
     samples.push(Ty::option(Ty::Int));
     samples.push(Ty::result(Ty::Int, Ty::Str));
     samples.push(Ty::func(vec![Ty::Int], Ty::Int));
+    samples.push(Ty::tuple(vec![Ty::Int, Ty::Str]));
     let kind = |c: &Checker, ty: &Ty| coverage::kind(c, ty);
     let probe = |checker: &mut Checker, source: String| match parse(&source) {
         Ok(program) => checker.check_program(&program).is_ok(),
@@ -1496,14 +1497,4 @@ fn a_world_s_resources_drop_as_in_the_repl() {
             "closing third",
         ]
     );
-}
-
-#[test]
-fn probe_async_interp() {
-    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/programs/async.sq")).unwrap();
-    for case in split_cases(&text) {
-        let c = case.clone();
-        let (out, err) = std::thread::Builder::new().stack_size(256 << 20).spawn(move || interpret(&c)).unwrap().join().unwrap();
-        println!("=====\n{}\nerror: {:?}", out.join("\n"), err);
-    }
 }

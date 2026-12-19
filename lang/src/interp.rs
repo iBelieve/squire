@@ -390,7 +390,7 @@ impl Interp {
                 Some(owner) => owner.into(),
                 None => self.types.cases.get(case)?.clone(),
             },
-            Value::Fn(_) => return None,
+            Value::Tuple(_) | Value::Fn(_) => return None,
         })
     }
 
@@ -576,6 +576,10 @@ impl Interp {
                             .filter(Value::holds_resource),
                     );
                 }
+                // Its parts, the last first, as a record's fields.
+                Value::Tuple(tuple) if tuple.owns => {
+                    stack.extend(tuple.parts.iter().filter(|v| v.holds_resource()).cloned());
+                }
                 // Its items, the first first.
                 Value::List(list) if list.owns => {
                     let items = std::mem::take(&mut *list.borrow_mut());
@@ -668,6 +672,41 @@ impl Interp {
                     self.retired.borrow_mut().push(old);
                 }
                 self.define(name, value, env);
+                Ok(Value::Nil)
+            }
+            StmtKind::Unpack(pattern, value) => {
+                // As a match: taking apart a lent variable (or a global,
+                // in a block) lends its parts; the top level takes it.
+                let lends = env.is_some()
+                    && match value {
+                        Expr::Var(name) => !is_owned(name, env),
+                        value => is_place(value),
+                    };
+                let value = match lends {
+                    true => self.expr(value, env).await?,
+                    false => self.take(value, env).await?,
+                };
+                let parts = Scope::new(None);
+                let mut unbound = Vec::new();
+                if !self.matches(pattern, &value, &parts, &mut unbound) {
+                    return self.fail(format!("{} does not fit this tuple's shape", value.repr()));
+                }
+                // What the pattern does not name ends here.
+                if !lends {
+                    self.drop_all(unbound)?;
+                }
+                drop(value);
+                for (name, part) in std::mem::take(&mut *parts.vars.borrow_mut()) {
+                    if env.is_none()
+                        && let Some(old) = self.global(&name).filter(|v| v.holds_resource())
+                    {
+                        self.retired.borrow_mut().push(old);
+                    }
+                    self.define(&name, part, env);
+                    if lends && let Some(scope) = env {
+                        scope.lent.borrow_mut().push(name);
+                    }
+                }
                 Ok(Value::Nil)
             }
             // Defined when the block started.
@@ -796,6 +835,16 @@ impl Interp {
                     }
                 }
                 Value::list_of(values, owns.get())
+            }
+            Expr::Tuple(parts) => {
+                let mut values = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match self.take(part, env).await {
+                        Ok(value) => values.push(value),
+                        Err(flow) => return Err(self.abandon(flow, values)),
+                    }
+                }
+                Value::tuple(values)
             }
             Expr::Var(name) => match self.lookup(name, env) {
                 Some(value) => value,
@@ -966,6 +1015,9 @@ impl Interp {
                 for item in items {
                     // A scope for each round, so closures keep their round's item.
                     let scope = Scope::new(env.clone());
+                    // Lent its item: a match on it, or a let taking it
+                    // apart, only looks.
+                    scope.lent.borrow_mut().push(name.clone());
                     scope.define(name, item);
                     self.steps.set(self.steps.get() + 1);
                     let ended = match self.block(body, &Some(scope)).await {
@@ -1073,6 +1125,17 @@ impl Interp {
                     }
                     value
                 }
+                Value::Tuple(tuple) => {
+                    let Some(value) = field.parse::<usize>().ok().and_then(|i| tuple.parts.get(i)) else {
+                        return self.fail(format!("this tuple has no part {field}"));
+                    };
+                    let value = value.clone();
+                    // As a record's field.
+                    if tuple.owns && !is_place(base) {
+                        self.drop_value(Value::Tuple(tuple))?;
+                    }
+                    value
+                }
                 Value::Object(object) => {
                     let Some(value) = object.get(field) else {
                         return self.fail(format!("{} has no field {field}", object.name));
@@ -1083,7 +1146,11 @@ impl Interp {
                     }
                     value
                 }
-                _ => return self.fail(format!("only records and objects have fields, like .{field}")),
+                _ => {
+                    return self.fail(format!(
+                        "only records, tuples and objects have fields, like .{field}"
+                    ));
+                }
             },
             Expr::Match(subject_expr, arms) => {
                 // A match on a field, a global or a lent variable only
@@ -1099,15 +1166,16 @@ impl Interp {
                 let line = self.line.get();
                 for arm in arms {
                     let scope = Scope::new(env.clone());
-                    if self.matches(&arm.pattern, &subject, &scope) {
+                    let mut unbound = Vec::new();
+                    if self.matches(&arm.pattern, &subject, &scope, &mut unbound) {
                         if lends {
                             let names = scope.vars.borrow().iter().map(|(n, _)| n.clone()).collect();
                             *scope.lent.borrow_mut() = names;
-                        } else if !binds(&arm.pattern) {
-                            // A resource the pattern does not name ends here.
-                            self.drop_value(subject)?;
                         } else {
+                            // Resources the pattern does not name end here;
+                            // those it names are the arm's.
                             drop(subject);
+                            self.drop_all(unbound)?;
                         }
                         self.line.set(arm.line);
                         let scope = Some(scope);
@@ -1133,10 +1201,16 @@ impl Interp {
     }
 
     /// Whether `value` fits `pattern`; if it does, its names are defined
-    /// in `scope`.
-    fn matches(&self, pattern: &Pattern, value: &Value, scope: &Env) -> bool {
+    /// in `scope`, and the parts holding resources that it does not name
+    /// are added to `unbound`, in order.
+    fn matches(&self, pattern: &Pattern, value: &Value, scope: &Env, unbound: &mut Vec<Value>) -> bool {
         match (pattern, value) {
-            (Pattern::Any, _) => true,
+            (Pattern::Any, value) => {
+                if value.holds_resource() {
+                    unbound.push(value.clone());
+                }
+                true
+            }
             (Pattern::Bind(name), value) => {
                 scope.define(name, value.clone());
                 true
@@ -1149,10 +1223,17 @@ impl Interp {
             (Pattern::Case(name, inner), Value::Case(case, holds)) => {
                 name == case
                     && match (inner, holds) {
-                        (Some(inner), Some(holds)) => self.matches(inner, &holds.0, scope),
+                        (Some(inner), Some(holds)) => self.matches(inner, &holds.0, scope, unbound),
                         (None, _) => true,
                         (Some(_), None) => false,
                     }
+            }
+            (Pattern::Tuple(patterns), Value::Tuple(tuple)) => {
+                patterns.len() == tuple.parts.len()
+                    && patterns
+                        .iter()
+                        .zip(tuple.parts.iter())
+                        .all(|(pattern, part)| self.matches(pattern, part, scope, unbound))
             }
             _ => false,
         }
@@ -1590,15 +1671,6 @@ fn is_local(name: &str, env: &Option<Env>) -> bool {
 /// field), rather than making one.
 pub fn is_place(expr: &Expr) -> bool {
     matches!(expr, Expr::Var(_) | Expr::Field(..) | Expr::Index(..))
-}
-
-/// Whether `pattern` names what it matches, or some part of it.
-pub(crate) fn binds(pattern: &Pattern) -> bool {
-    match pattern {
-        Pattern::Bind(_) => true,
-        Pattern::Case(_, Some(inner)) => binds(inner),
-        _ => false,
-    }
 }
 
 // Tasks.
