@@ -10,7 +10,7 @@
 //! var items: List<Item> = []
 //!
 //! fn add(text: Str) -> Item {
-//!     let item = Item { id: u32(len(items) + 1), text: text, done: false }
+//!     let item = Item { id: u32(items.len() + 1), text: text, done: false }
 //!     items.push(item)
 //!     Console.print("added {item.id}")
 //!     item
@@ -688,7 +688,7 @@ var items: List<Item> = []
 Console.print(\"starting\")
 
 fn add(text: Str) -> Item {
-    let item = Item { id: u32(len(items) + 1), text: text, done: false }
+    let item = Item { id: u32(items.len() + 1), text: text, done: false }
     items.push(item)
     print(\"added {item.id}\")
     item

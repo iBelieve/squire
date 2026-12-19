@@ -20,6 +20,12 @@ pub struct Builtin {
     /// Whether it walks its arguments: false for constant-time ones like
     /// `push`, which must stay cheap on a long list.
     pub walks: bool,
+    /// Whether it is a method, called on its first argument (`xs.len()`),
+    /// rather than a function (`print(x)`). Only special forms, `min` and
+    /// `max` (which treat their arguments alike) and conversions named
+    /// after the type they make (`u8(x)`, `str(x)`) are functions; a call in the other form is a type error, so each
+    /// has one way to write it.
+    pub method: bool,
     /// Its signature and what it does, for `:help`.
     pub doc: &'static str,
     /// Its type rule: the argument types to the result type.
@@ -35,6 +41,16 @@ pub struct Builtin {
 /// than being lent it: `push` its item.
 pub fn owns(name: &str, i: usize) -> bool {
     name == "push" && i == 1
+}
+
+impl Builtin {
+    /// How a call of it is written, for errors: `xs.len()`, `print(a, b, ...)`.
+    pub fn usage(&self) -> &'static str {
+        match self.doc.find(')') {
+            Some(end) => &self.doc[..=end],
+            None => self.doc,
+        }
+    }
 }
 
 pub fn find(name: &str) -> Option<&'static Builtin> {
@@ -57,6 +73,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "print",
         walks: true,
+        method: false,
         compile: compiled::print,
         doc: "print(a, b, ...)    print values, separated by spaces",
         check: |_, _| Ok(Ty::Nil),
@@ -71,6 +88,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "drop",
         walks: false,
+        method: false,
         compile: compiled::drop,
         doc: "drop(x)             end the resource x now (its drop method runs)",
         check: |_, args| {
@@ -84,6 +102,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "str",
         walks: true,
+        method: false,
         compile: compiled::str,
         doc: "str(x) -> Str       x as text",
         check: |_, args| {
@@ -99,8 +118,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "len",
         walks: false,
+        method: true,
         compile: compiled::len,
-        doc: "len(x) -> Int       the length of a list, Bytes or range (a string has byte_len and char_len)",
+        doc: "xs.len() -> Int     the length of a list, Bytes or range (a string has byte_len and char_len)",
         check: |c, args| {
             arity(args, 1)?;
             match c.resolve(&args[0]) {
@@ -122,8 +142,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "byte_len",
         walks: false,
+        method: true,
         compile: compiled::byte_len,
-        doc: "byte_len(s) -> Int  how many bytes the string s's UTF-8 takes",
+        doc: "s.byte_len() -> Int  how many bytes the string s's UTF-8 takes",
         check: |c, args| {
             arity(args, 1)?;
             c.want(&args[0], &Ty::Str, "the string")?;
@@ -137,8 +158,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "char_len",
         walks: true,
+        method: true,
         compile: compiled::char_len,
-        doc: "char_len(s) -> Int  how many characters the string s holds (walks it)",
+        doc: "s.char_len() -> Int  how many characters the string s holds (walks it)",
         check: |c, args| {
             arity(args, 1)?;
             c.want(&args[0], &Ty::Str, "the string")?;
@@ -152,8 +174,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "byte_at",
         walks: false,
+        method: true,
         compile: compiled::byte_at,
-        doc: "byte_at(s, i) -> U8 byte i of the string s's UTF-8",
+        doc: "s.byte_at(i) -> U8  byte i of the string s's UTF-8",
         check: |c, args| {
             arity(args, 2)?;
             c.want(&args[0], &Ty::Str, "the string")?;
@@ -171,8 +194,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "char_at",
         walks: true,
+        method: true,
         compile: compiled::char_at,
-        doc: "char_at(s, i) -> Char   character i of the string s (walks it)",
+        doc: "s.char_at(i) -> Char   character i of the string s (walks it)",
         check: |c, args| {
             arity(args, 2)?;
             c.want(&args[0], &Ty::Str, "the string")?;
@@ -190,8 +214,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "char_at_byte",
         walks: false,
+        method: true,
         compile: compiled::char_at_byte,
-        doc: "char_at_byte(s, i) -> Char   the character starting at byte i of the string s",
+        doc: "s.char_at_byte(i) -> Char   the character starting at byte i of the string s",
         check: |c, args| {
             arity(args, 2)?;
             c.want(&args[0], &Ty::Str, "the string")?;
@@ -211,8 +236,9 @@ pub const BUILTINS: &[Builtin] = &[
         name: "byte_slice",
         // It charges for the part it copies, not the whole string.
         walks: false,
+        method: true,
         compile: compiled::byte_slice,
-        doc: "byte_slice(s, start, end) -> Str   bytes start to end (not included) of the string s",
+        doc: "s.byte_slice(start, end) -> Str   bytes start to end (not included) of the string s",
         check: str_slice,
         run: |interp, args| {
             let (Value::Str(s), Value::Int(start), Value::Int(end)) = (&args[0], &args[1], &args[2]) else {
@@ -228,8 +254,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "substring",
         walks: true,
+        method: true,
         compile: compiled::substring,
-        doc: "substring(s, start, end) -> Str   characters start to end (not included) of the string s",
+        doc: "s.substring(start, end) -> Str   characters start to end (not included) of the string s",
         check: str_slice,
         run: |_, args| {
             let (Value::Str(s), Value::Int(start), Value::Int(end)) = (&args[0], &args[1], &args[2]) else {
@@ -244,8 +271,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "push",
         walks: false,
+        method: true,
         compile: compiled::push,
-        doc: "push(xs, x)         add x to the end of the list (or Bytes) xs",
+        doc: "xs.push(x)          add x to the end of the list (or Bytes) xs",
         check: |c, args| {
             arity(args, 2)?;
             if c.resolve(&args[0]) == Ty::Bytes {
@@ -280,8 +308,9 @@ pub const BUILTINS: &[Builtin] = &[
         // It charges for what it copies: not for the Bytes, which can be
         // long, so that building a string costs what is pushed.
         walks: false,
+        method: true,
         compile: compiled::push_str,
-        doc: "push_str(b, s)      add the UTF-8 bytes of the string s to the end of the Bytes b",
+        doc: "b.push_str(s)       add the UTF-8 bytes of the string s to the end of the Bytes b",
         check: |c, args| {
             arity(args, 2)?;
             c.want(&args[0], &Ty::Bytes, "the Bytes")?;
@@ -302,8 +331,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "pop",
         walks: false,
+        method: true,
         compile: compiled::pop,
-        doc: "pop(xs) -> T        take the last item off the list (or Bytes) xs",
+        doc: "xs.pop() -> T       take the last item off the list (or Bytes) xs",
         check: |c, args| {
             arity(args, 1)?;
             if c.resolve(&args[0]) == Ty::Bytes {
@@ -325,6 +355,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "list",
         walks: true,
+        method: false,
         compile: compiled::list,
         doc: "list(x) -> List     a new list of a range's Ints, a string's characters, a list's items or Bytes' U8s",
         check: |c, args| {
@@ -359,6 +390,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "int",
         walks: true,
+        method: false,
         compile: compiled::int,
         doc: "int(x) -> Int       an integer, a Float (rounded toward zero), a Char's code point or a Str as an Int",
         check: |c, args| {
@@ -388,6 +420,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "float",
         walks: true,
+        method: false,
         compile: compiled::float,
         doc: "float(x) -> Float   an integer or a Str as a Float",
         check: |c, args| {
@@ -413,8 +446,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "join",
         walks: true,
+        method: true,
         compile: compiled::join,
-        doc: "join(xs, sep) -> Str   the strings in xs with sep between",
+        doc: "xs.join(sep) -> Str   the strings in xs with sep between",
         check: |c, args| {
             arity(args, 2)?;
             c.want(&args[0], &Ty::list(Ty::Str), "the list")?;
@@ -439,8 +473,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "split",
         walks: true,
+        method: true,
         compile: compiled::split,
-        doc: "split(s, sep) -> List<Str>   s cut at each sep",
+        doc: "s.split(sep) -> List<Str>   s cut at each sep",
         check: |c, args| {
             arity(args, 2)?;
             c.want(&args[0], &Ty::Str, "the string")?;
@@ -460,8 +495,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "abs",
         walks: false,
+        method: true,
         compile: compiled::abs,
-        doc: "abs(x)              the size of an integer or Float",
+        doc: "x.abs()             the size of an integer or Float",
         check: |c, args| {
             arity(args, 1)?;
             number(c, &args[0])
@@ -478,6 +514,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "min",
         walks: false,
+        method: false,
         compile: compiled::min,
         doc: "min(a, b)           the smaller of two integers, Floats or Strs",
         check: |c, args| ordered_pair(c, args),
@@ -486,6 +523,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "max",
         walks: false,
+        method: false,
         compile: compiled::max,
         doc: "max(a, b)           the larger of two integers, Floats or Strs",
         check: |c, args| ordered_pair(c, args),
@@ -494,8 +532,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "sqrt",
         walks: false,
+        method: true,
         compile: compiled::sqrt,
-        doc: "sqrt(x: Float) -> Float",
+        doc: "x.sqrt() -> Float   the square root of a Float",
         check: |c, args| {
             arity(args, 1)?;
             c.want(&args[0], &Ty::Float, "the argument")?;
@@ -509,8 +548,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "sort",
         walks: true,
+        method: true,
         compile: compiled::sort,
-        doc: "sort(xs) -> List    a sorted copy of a list of integers, Floats or Strs",
+        doc: "xs.sort() -> List   a sorted copy of a list of integers, Floats or Strs",
         check: |c, args| {
             arity(args, 1)?;
             let item = c.fresh();
@@ -540,8 +580,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "slice",
         walks: true,
+        method: true,
         compile: compiled::slice,
-        doc: "slice(x, start, end)   items start to end (not included) of a list or Bytes",
+        doc: "xs.slice(start, end)   items start to end (not included) of a list or Bytes",
         check: |c, args| {
             arity(args, 3)?;
             c.want(&args[1], &Ty::Int, "the start")?;
@@ -575,6 +616,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "assert",
         walks: false,
+        method: false,
         compile: compiled::assert,
         doc: "assert(ok: Bool, why: Str)   stop with an error unless ok",
         check: |c, args| {
@@ -591,6 +633,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u8",
         walks: false,
+        method: false,
         compile: compiled::u8,
         doc: "u8(x) -> U8         an integer as a U8 (0 to 255); an error if it does not fit",
         check: |c, args| to_width(c, args, Width::U8),
@@ -599,6 +642,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u16",
         walks: false,
+        method: false,
         compile: compiled::u16,
         doc: "u16(x) -> U16       an integer as a U16; also u32, u64, s8, s16, s32 and int",
         check: |c, args| to_width(c, args, Width::U16),
@@ -607,6 +651,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u32",
         walks: false,
+        method: false,
         compile: compiled::u32,
         doc: "u32(x) -> U32       an integer as a U32",
         check: |c, args| to_width(c, args, Width::U32),
@@ -615,6 +660,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u64",
         walks: false,
+        method: false,
         compile: compiled::u64,
         doc: "u64(x) -> U64       an integer as a U64",
         check: |c, args| to_width(c, args, Width::U64),
@@ -623,6 +669,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "s8",
         walks: false,
+        method: false,
         compile: compiled::s8,
         doc: "s8(x) -> S8         an integer as an S8 (-128 to 127)",
         check: |c, args| to_width(c, args, Width::S8),
@@ -631,6 +678,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "s16",
         walks: false,
+        method: false,
         compile: compiled::s16,
         doc: "s16(x) -> S16       an integer as an S16",
         check: |c, args| to_width(c, args, Width::S16),
@@ -639,6 +687,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "s32",
         walks: false,
+        method: false,
         compile: compiled::s32,
         doc: "s32(x) -> S32       an integer as an S32",
         check: |c, args| to_width(c, args, Width::S32),
@@ -647,6 +696,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "char",
         walks: false,
+        method: false,
         compile: compiled::char,
         doc: "char(n) -> Char     the character with code point n; an error if there is none",
         check: |c, args| {
@@ -668,8 +718,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "signed",
         walks: false,
+        method: true,
         compile: compiled::reinterpret,
-        doc: "signed(x)           the same bits as a signed integer: S8 for a U8, Int for a U64",
+        doc: "x.signed()          the same bits as a signed integer: S8 for a U8, Int for a U64",
         check: |c, args| {
             arity(args, 1)?;
             match c.concrete(&args[0]).width() {
@@ -685,8 +736,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "unsigned",
         walks: false,
+        method: true,
         compile: compiled::reinterpret,
-        doc: "unsigned(x)         the same bits as an unsigned integer: U8 for an S8, U64 for an Int",
+        doc: "x.unsigned()        the same bits as an unsigned integer: U8 for an S8, U64 for an Int",
         check: |c, args| {
             arity(args, 1)?;
             match c.concrete(&args[0]).width() {
@@ -702,32 +754,36 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "wrapping_add",
         walks: false,
+        method: true,
         compile: compiled::wrapping_add,
-        doc: "wrapping_add(a, b)  a + b, wrapping around instead of overflowing",
+        doc: "a.wrapping_add(b)   a + b, wrapping around instead of overflowing",
         check: wrapping,
         run: |_, args| wrap(&args, i128::wrapping_add),
     },
     Builtin {
         name: "wrapping_sub",
         walks: false,
+        method: true,
         compile: compiled::wrapping_sub,
-        doc: "wrapping_sub(a, b)  a - b, wrapping around instead of overflowing",
+        doc: "a.wrapping_sub(b)   a - b, wrapping around instead of overflowing",
         check: wrapping,
         run: |_, args| wrap(&args, i128::wrapping_sub),
     },
     Builtin {
         name: "wrapping_mul",
         walks: false,
+        method: true,
         compile: compiled::wrapping_mul,
-        doc: "wrapping_mul(a, b)  a * b, wrapping around instead of overflowing",
+        doc: "a.wrapping_mul(b)   a * b, wrapping around instead of overflowing",
         check: wrapping,
         run: |_, args| wrap(&args, i128::wrapping_mul),
     },
     Builtin {
         name: "hex",
         walks: true,
+        method: true,
         compile: compiled::hex,
-        doc: "hex(x) -> Str       an integer's bits or Bytes in hex; a sized integer has all its digits",
+        doc: "x.hex() -> Str      an integer's bits or Bytes in hex; a sized integer has all its digits",
         check: |c, args| {
             arity(args, 1)?;
             if c.resolve(&args[0]) == Ty::Bytes {
@@ -758,6 +814,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "bytes",
         walks: true,
+        method: false,
         compile: compiled::bytes,
         doc: "bytes(x) -> Bytes   new Bytes: x zeros (an Int), a List<U8>'s, a Str's UTF-8, or a copy",
         check: |c, args| {
@@ -801,8 +858,9 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "utf8",
         walks: true,
+        method: true,
         compile: compiled::utf8,
-        doc: "utf8(b) -> Option<Str>   Bytes as text, or None if they are not UTF-8",
+        doc: "b.utf8() -> Option<Str>   Bytes as text, or None if they are not UTF-8",
         check: |c, args| {
             arity(args, 1)?;
             c.want(&args[0], &Ty::Bytes, "the argument")?;
@@ -821,69 +879,77 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "u16_be",
         walks: false,
+        method: true,
         compile: compiled::u16_be,
-        doc: "u16_be(b, at) -> U16   the big-endian U16 at byte at of b; also u32_be, u64_be",
+        doc: "b.u16_be(at) -> U16   the big-endian U16 at byte at of b; also u32_be, u64_be",
         check: |c, args| read_check(c, args, Width::U16),
         run: |_, args| read(&args, Width::U16, true),
     },
     Builtin {
         name: "u16_le",
         walks: false,
+        method: true,
         compile: compiled::u16_le,
-        doc: "u16_le(b, at) -> U16   the little-endian U16 at byte at of b; also u32_le, u64_le",
+        doc: "b.u16_le(at) -> U16   the little-endian U16 at byte at of b; also u32_le, u64_le",
         check: |c, args| read_check(c, args, Width::U16),
         run: |_, args| read(&args, Width::U16, false),
     },
     Builtin {
         name: "u32_be",
         walks: false,
+        method: true,
         compile: compiled::u32_be,
-        doc: "u32_be(b, at) -> U32",
+        doc: "b.u32_be(at) -> U32",
         check: |c, args| read_check(c, args, Width::U32),
         run: |_, args| read(&args, Width::U32, true),
     },
     Builtin {
         name: "u32_le",
         walks: false,
+        method: true,
         compile: compiled::u32_le,
-        doc: "u32_le(b, at) -> U32",
+        doc: "b.u32_le(at) -> U32",
         check: |c, args| read_check(c, args, Width::U32),
         run: |_, args| read(&args, Width::U32, false),
     },
     Builtin {
         name: "u64_be",
         walks: false,
+        method: true,
         compile: compiled::u64_be,
-        doc: "u64_be(b, at) -> U64",
+        doc: "b.u64_be(at) -> U64",
         check: |c, args| read_check(c, args, Width::U64),
         run: |_, args| read(&args, Width::U64, true),
     },
     Builtin {
         name: "u64_le",
         walks: false,
+        method: true,
         compile: compiled::u64_le,
-        doc: "u64_le(b, at) -> U64",
+        doc: "b.u64_le(at) -> U64",
         check: |c, args| read_check(c, args, Width::U64),
         run: |_, args| read(&args, Width::U64, false),
     },
     Builtin {
         name: "set_be",
         walks: false,
+        method: true,
         compile: compiled::set_be,
-        doc: "set_be(b, at, x)    write the integer x into b at byte at, big-endian, in as many bytes as its type has",
+        doc: "b.set_be(at, x)     write the integer x into b at byte at, big-endian, in as many bytes as its type has",
         check: write_check,
         run: |_, args| write(&args, true),
     },
     Builtin {
         name: "set_le",
         walks: false,
+        method: true,
         compile: compiled::set_le,
-        doc: "set_le(b, at, x)    write x little-endian, like set_be",
+        doc: "b.set_le(at, x)     write x little-endian, like set_be",
         check: write_check,
         run: |_, args| write(&args, false),
     },
 ];
-/// Why `len(s)` and `slice(s, ...)` take no string: it has two units.
+/// Why `s.len()` and `s.slice(...)` take no string: it has two units.
 const STR_UNITS: &str = "a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(a, b) or s.substring(a, b)";
 
 /// `i` as an index into something `len` long, if it is one.
@@ -1099,7 +1165,13 @@ mod tests {
     #[test]
     fn names_are_unique_and_documented() {
         for (i, b) in BUILTINS.iter().enumerate() {
-            assert!(b.doc.starts_with(b.name), "{}", b.name);
+            // Documented the way it is called: `xs.len()`, `print(...)`.
+            let usage = match b.method {
+                true => b.doc.split_once('.').map(|(_, call)| call).unwrap_or(""),
+                false => b.doc,
+            };
+            assert!(usage.starts_with(&format!("{}(", b.name)), "{}", b.name);
+            assert!(b.usage().ends_with(')'), "{}", b.name);
             assert!(BUILTINS[..i].iter().all(|other| other.name != b.name));
         }
     }

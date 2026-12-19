@@ -161,7 +161,7 @@ fn type_errors_stop_a_program_before_it_runs() {
         "type error: f should return Str, but its last line is Int"
     );
     assert_eq!(
-        one("len(1)"),
+        one("(1).len()"),
         "type error: len: takes a list, Bytes or range, not Int"
     );
     assert_eq!(
@@ -238,7 +238,7 @@ fn run_time_errors_say_where() {
     assert_eq!(one("1 / 0"), "error: division by zero");
     assert_eq!(one("9223372036854775807 + 1"), "error: Int overflow in +");
     assert_eq!(
-        one("pop([0].filter(fn(x) { x > 0 }))"),
+        one("[0].filter(fn(x) { x > 0 }).pop()"),
         "error: pop: the list is empty"
     );
     assert_eq!(
@@ -340,7 +340,7 @@ fn commands() {
     assert!(
         lines(&mut session, ":help")
             .iter()
-            .any(|l| l.contains("push(xs, x)"))
+            .any(|l| l.contains("xs.push(x)"))
     );
     assert_eq!(lines(&mut session, ":defs")[0], "nothing defined yet");
     lines(&mut session, "fn sq(x: Int) -> Int {\n  x * x\n}\nlet n = 3");
@@ -476,11 +476,11 @@ fn big_copies_count_as_many_steps() {
     );
     // Constant-time built-ins stay cheap on long lists: map pushes 100000
     // times without paying for the list's length each time.
-    let lines = eval(&["let s = join(list(0..100000).map(fn(i) { \"x\" }), \"\")"]);
+    let lines = eval(&["let s = list(0..100000).map(fn(i) { \"x\" }).join(\"\")"]);
     assert_eq!(lines, ["s : Str"]);
     // A walk of a long string pays for its length.
     let lines = eval(&[
-        "let s = join(list(0..100000).map(fn(i) { \"x\" }), \"\")",
+        "let s = list(0..100000).map(fn(i) { \"x\" }).join(\"\")",
         "while true { s.char_len() }",
     ]);
     assert_eq!(
@@ -525,10 +525,10 @@ fn functions_defined_inside_calls_do_not_leak() {
 
 #[test]
 fn ranges_are_not_limited_to_usize() {
-    assert_eq!(one("len(0..10000000000)"), "10000000000 : Int");
+    assert_eq!(one("(0..10000000000).len()"), "10000000000 : Int");
     assert_eq!(one("(0..10000000000)[5000000000]"), "5000000000 : Int");
     assert_eq!(
-        one("len(-9223372036854775807..9223372036854775807)"),
+        one("(-9223372036854775807..9223372036854775807).len()"),
         "9223372036854775807 : Int"
     );
 }
@@ -563,7 +563,7 @@ fn strings_count_bytes_and_chars_are_their_own_type() {
     assert_eq!(one("\"héllo\".find(\"l\")"), "Some(2) : Option<Int>");
     assert_eq!(one("\"héllo\".byte_find(\"l\")"), "Some(3) : Option<Int>");
     assert_eq!(
-        one("len(\"héllo\")"),
+        one("\"héllo\".len()"),
         "type error: len: a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(a, b) or s.substring(a, b)"
     );
     assert_eq!(one("list(\"hé\")"), "['h', 'é'] : List<Char>");
@@ -593,7 +593,7 @@ fn strings_can_hold_code() {
         eval(&["let name = \"Ada\"", "\"Hi, {name}! {1 + 1} {[1, 2]} {{ok}}\""]),
         ["\"Hi, Ada! 2 [1, 2] {ok}\" : Str"]
     );
-    assert_eq!(one(r#""{join(["a", "b"], ", ")}""#), r#""a, b" : Str"#);
+    assert_eq!(one(r#""{["a", "b"].join(", ")}""#), r#""a, b" : Str"#);
     assert_eq!(one(r#""{nope}""#), "type error: nope is not defined");
     assert_eq!(
         one(r#""{1 +}""#),
@@ -919,6 +919,44 @@ fn long_chains_of_records_print_compare_and_go() {
 }
 
 #[test]
+fn built_ins_are_called_one_way() {
+    // A built-in is a method or a function, never both, so each call has
+    // one way to write it; the error shows that way.
+    assert_eq!(one("len([1])"), "type error: len is a method: write xs.len()");
+    assert_eq!(
+        one("slice([1], 0, 1)"),
+        "type error: slice is a method: write xs.slice(start, end)"
+    );
+    assert_eq!(
+        one("[1].print()"),
+        "type error: print is a function, not a method: write print(a, b, ...)"
+    );
+    assert_eq!(
+        one("(5).u8()"),
+        "type error: u8 is a function, not a method: write u8(x)"
+    );
+    assert_eq!(
+        one("(1).min(2)"),
+        "type error: min is a function, not a method: write min(a, b)"
+    );
+    assert_eq!(
+        one("[[1]].map(len)"),
+        "type error: len is a built-in method: call it, or pass fn(x) { x.len() } instead"
+    );
+    assert_eq!(
+        one("[1].len"),
+        "type error: a List<Int> has no field len: call the method, like x.len()"
+    );
+    assert_eq!(one("(1).str"), "type error: a Int has no field str");
+    // Their names stay taken.
+    assert_eq!(
+        one("fn len(x: Int) -> Int { x }"),
+        "type error: len is built in: pick another name"
+    );
+    assert_eq!(one("[1, 2].len()"), "2 : Int");
+}
+
+#[test]
 fn methods_belong_to_their_type() {
     let types = "record Cat { name: Str }\nrecord Car { name: Str, year: Int }";
     let methods = "fn Cat.describe(self) -> Str { \"{self.name} the cat\" }\nfn Car.describe(self) -> Str { \"a {self.year} {self.name}\" }";
@@ -968,11 +1006,11 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         eval(&[
-            "fn show<T>(x: T) -> Str { x.str() }",
-            "fn Int.str(self) -> Int { 5 }",
-            "[show(1), str(1.str())]"
+            "fn show(x: Int) -> Str { x.hex() }",
+            "fn Int.hex(self) -> Int { 5 }",
+            "[show(255), str((255).hex())]"
         ]),
-        [r#"["1", "5"] : List<Str>"#]
+        [r#"["ff", "5"] : List<Str>"#]
     );
     // A method can be redefined live, and its callers follow.
     assert_eq!(
@@ -1075,23 +1113,23 @@ fn sized_integers() {
         "error: int: 18446744073709551615 does not fit in an Int (-9223372036854775808 to 9223372036854775807)"
     );
     assert_eq!(one("float(s16(-3))"), "-3.0 : Float");
-    assert_eq!(one("abs(s8(-5))"), "5 : S8");
-    assert_eq!(one("signed(u8(255))"), "-1 : S8");
-    assert_eq!(one("unsigned(-1)"), "18446744073709551615 : U64");
+    assert_eq!(one("s8(-5).abs()"), "5 : S8");
+    assert_eq!(one("u8(255).signed()"), "-1 : S8");
+    assert_eq!(one("(-1).unsigned()"), "18446744073709551615 : U64");
     assert_eq!(
-        one("signed(-1)"),
+        one("(-1).signed()"),
         "type error: signed: takes an unsigned integer, not Int"
     );
-    assert_eq!(one("wrapping_add(u8(250), 10)"), "4 : U8");
+    assert_eq!(one("u8(250).wrapping_add(10)"), "4 : U8");
     assert_eq!(one("u8(3).wrapping_sub(4)"), "255 : U8");
     assert_eq!(
         one("u64(0xFFFF_FFFF_FFFF_FFFF).wrapping_mul(0xFFFF_FFFF_FFFF_FFFF)"),
         "1 : U64"
     );
     assert_eq!(one("s8(127).wrapping_add(1)"), "-128 : S8");
-    assert_eq!(one("hex(u16(0xab))"), "\"00ab\" : Str");
-    assert_eq!(one("hex(255)"), "\"ff\" : Str");
-    assert_eq!(one("hex(s8(-1))"), "\"ff\" : Str");
+    assert_eq!(one("u16(0xab).hex()"), "\"00ab\" : Str");
+    assert_eq!(one("(255).hex()"), "\"ff\" : Str");
+    assert_eq!(one("s8(-1).hex()"), "\"ff\" : Str");
     // Patterns can be of any integer type, and must fit it.
     assert_eq!(
         one("match u8(3) { 0 => \"zero\", 3 => \"three\", _ => \"other\" }"),
@@ -1182,8 +1220,8 @@ fn bytes() {
         one("bytes([256])"),
         "type error: 256 does not fit in a U8 (0 to 255)"
     );
-    assert_eq!(one("utf8(bytes(\"hé\"))"), "Some(\"hé\") : Option<Str>");
-    assert_eq!(one("utf8(bytes([0xff]))"), "None : Option<Str>");
+    assert_eq!(one("bytes(\"hé\").utf8()"), "Some(\"hé\") : Option<Str>");
+    assert_eq!(one("bytes([0xff]).utf8()"), "None : Option<Str>");
     assert_eq!(
         eval(&["var b = bytes(2)", "b[0] = 0xab", "b[1] += 1", "b"]),
         ["bytes([0xab, 0x01]) : Bytes"]
@@ -1203,7 +1241,7 @@ fn bytes() {
     assert_eq!(one("bytes([1, 2, 3]).slice(1, 3)"), "bytes([0x02, 0x03]) : Bytes");
     assert_eq!(one("list(bytes([1, 2]))"), "[1, 2] : List<U8>");
     assert_eq!(one("bytes([1, 2]) == bytes([1, 2])"), "true : Bool");
-    assert_eq!(one("hex(bytes([0xde, 0xad, 1]))"), "\"dead01\" : Str");
+    assert_eq!(one("bytes([0xde, 0xad, 1]).hex()"), "\"dead01\" : Str");
     assert_eq!(
         eval(&[
             "let b = bytes(0)",
@@ -1233,12 +1271,12 @@ fn bytes() {
 fn numbers_in_bytes() {
     let b = "let b = bytes([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0])";
     assert_eq!(eval(&[b, "b.u16_be(0)"]), ["4660 : U16"]);
-    assert_eq!(eval(&[b, "hex(b.u16_le(0))"]), ["\"3412\" : Str"]);
-    assert_eq!(eval(&[b, "hex(b.u32_be(4))"]), ["\"9abcdef0\" : Str"]);
-    assert_eq!(eval(&[b, "hex(b.u32_le(4))"]), ["\"f0debc9a\" : Str"]);
-    assert_eq!(eval(&[b, "hex(b.u64_be(0))"]), ["\"123456789abcdef0\" : Str"]);
-    assert_eq!(eval(&[b, "hex(b.u64_le(0))"]), ["\"f0debc9a78563412\" : Str"]);
-    assert_eq!(eval(&[b, "signed(b.u16_be(6))"]), ["-8464 : S16"]);
+    assert_eq!(eval(&[b, "b.u16_le(0).hex()"]), ["\"3412\" : Str"]);
+    assert_eq!(eval(&[b, "b.u32_be(4).hex()"]), ["\"9abcdef0\" : Str"]);
+    assert_eq!(eval(&[b, "b.u32_le(4).hex()"]), ["\"f0debc9a\" : Str"]);
+    assert_eq!(eval(&[b, "b.u64_be(0).hex()"]), ["\"123456789abcdef0\" : Str"]);
+    assert_eq!(eval(&[b, "b.u64_le(0).hex()"]), ["\"f0debc9a78563412\" : Str"]);
+    assert_eq!(eval(&[b, "b.u16_be(6).signed()"]), ["-8464 : S16"]);
     assert_eq!(
         eval(&[b, "b.u32_be(5)"]),
         ["error: u32_be: 4 bytes at 5 are not within the 8 there are"]
@@ -1256,7 +1294,7 @@ fn numbers_in_bytes() {
             "let n = -2",
             "b.set_le(8, n)",
             "b.set_be(16, s8(-1))",
-            "hex(b)"
+            "b.hex()"
         ]),
         ["\"12343412deadbeeffeffffffffffffffff\" : Str"]
     );
@@ -1460,7 +1498,7 @@ fn bounds_let_generic_code_call_trait_methods() {
     );
     // Without a matching trait method, built-ins still work on T.
     assert_eq!(
-        eval(&[SHOW, "fn f<T: Show>(x: T) -> Str { x.str() }", "f(1)"]),
+        eval(&[SHOW, "fn f<T: Show>(x: T) -> Str { str(x) }", "f(1)"]),
         ["\"1\" : Str"]
     );
 }
@@ -2240,7 +2278,7 @@ fn resources_stay_in_one_place() {
         ["type error: generic functions cannot take a resource (File) yet"]
     );
     assert_eq!(
-        eval(&[FILE, "{ let f = File { name: \"x\" }; len(f) }"]),
+        eval(&[FILE, "{ let f = File { name: \"x\" }; f.len() }"]),
         ["type error: len cannot take a resource (File)"]
     );
     assert_eq!(
@@ -2590,7 +2628,7 @@ fn lists_and_records_hold_resources() {
     );
     // A list of resources is moved, never copied.
     assert_eq!(
-        check("{ let xs = files(); let ys = xs; len(xs) }"),
+        check("{ let xs = files(); let ys = xs; xs.len() }"),
         ["type error: xs was moved on line 1, so it cannot be used after that"]
     );
     assert_eq!(
@@ -2598,7 +2636,7 @@ fn lists_and_records_hold_resources() {
         ["type error: cannot use + on List<File>, which would copy its resources: push them one by one"]
     );
     assert_eq!(
-        check("{ let xs = files(); sort(xs) }"),
+        check("{ let xs = files(); xs.sort() }"),
         ["type error: sort cannot take a resource (List<File>)"]
     );
     assert_eq!(
@@ -2634,7 +2672,7 @@ fn lists_and_records_hold_resources() {
     let itself = "type error: n is moved into a place inside itself: a resource cannot hold itself";
     for input in [
         "{ let n = Node { name: \"a\", kids: [], next: None }; n.kids.push(n) }",
-        "{ let n = Node { name: \"a\", kids: [], next: None }; push(n.kids, n) }",
+        "{ let n = Node { name: \"a\", kids: [], next: None }; n.kids.push(n) }",
         "{ let n = Node { name: \"a\", kids: [Node { name: \"b\", kids: [], next: None }], next: None }; n.kids[0] = n }",
         "{ let n = Node { name: \"a\", kids: [], next: None }; n.next = Some(n) }",
     ] {

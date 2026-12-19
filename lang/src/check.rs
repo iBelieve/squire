@@ -1339,10 +1339,13 @@ impl Checker {
             }
             return Ok(ty);
         }
-        if builtins::find(name).is_some() {
-            return Err(format!(
-                "{name} is built in: call it, or pass fn(x) {{ {name}(x) }} instead"
-            ));
+        if let Some(builtin) = builtins::find(name) {
+            return Err(match builtin.method {
+                true => {
+                    format!("{name} is a built-in method: call it, or pass fn(x) {{ x.{name}() }} instead")
+                }
+                false => format!("{name} is built in: call it, or pass fn(x) {{ {name}(x) }} instead"),
+            });
         }
         if let Some(info) = self.type_info(name) {
             if let Some(f) = self.statics_of(name).first() {
@@ -3345,7 +3348,7 @@ impl Checker {
             ty => {
                 let method =
                     type_key(&ty).is_some_and(|key| self.globals.contains_key(&*format!("{key}.{field}")));
-                let hint = if method || builtins::find(field).is_some() {
+                let hint = if method || builtins::find(field).is_some_and(|b| b.method) {
                     format!(": call the method, like x.{field}()")
                 } else {
                     String::new()
@@ -3666,6 +3669,12 @@ impl Checker {
             }
         }
         if let Some(builtin) = builtins::find(name) {
+            if !builtin.method {
+                return Err(format!(
+                    "{name} is a function, not a method: write {}",
+                    builtin.usage()
+                ));
+            }
             *chosen.borrow_mut() = Callee::Builtin;
             let mut tys = vec![receiver_ty];
             for arg in args {
@@ -3836,6 +3845,9 @@ impl Checker {
             return Ok(ty);
         }
         if !defined && let Some(builtin) = builtins::find(name) {
+            if builtin.method {
+                return Err(format!("{name} is a method: write {}", builtin.usage()));
+            }
             // A literal converted is of the type it is converted to:
             // `u64(0xffff_ffff_ffff_ffff)`.
             let converts_to = Width::ALL
