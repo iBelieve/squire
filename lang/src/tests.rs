@@ -2702,6 +2702,10 @@ fn a_match_on_tuples_covers_every_combination() {
             "fn f(t: Option<(Bool, Int)>) -> Int { match t { Some((true, _)) => 1, None => 2 } }",
             "Some((false, _))",
         ),
+        (
+            "fn f(t: (Option<Int>, Option<Int>)) -> Int { match t { (Some(a), Some(b)) => a + b, (None, _) => 0 } }",
+            "(Some(_), None)",
+        ),
     ] {
         assert_eq!(
             one(input),
