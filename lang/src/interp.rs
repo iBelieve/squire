@@ -853,7 +853,16 @@ impl Interp {
             Expr::Block(block) => self.block(block, env)?,
             Expr::If(cond, then, otherwise) => {
                 if self.truth(cond, env)? {
-                    self.block(then, env)?
+                    let value = self.block(then, env)?;
+                    match otherwise {
+                        Some(_) => value,
+                        // Without an else, it gives Nil: a resource the
+                        // block ended with ends here, as a loop body's.
+                        None => {
+                            self.drop_value(value)?;
+                            Value::Nil
+                        }
+                    }
                 } else if let Some(otherwise) = otherwise {
                     self.expr(otherwise, env)?
                 } else {

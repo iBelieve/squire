@@ -192,7 +192,7 @@ pub struct Compiler<'a> {
     out: Option<[u32; 4]>,
     /// The globals holding what the program owes a drop to later
     /// (`helpers::Owed`): each list's array and length.
-    owed: Option<[u32; 4]>,
+    owed: Option<[u32; 7]>,
     /// Whether the program defines a resource type: only then does code
     /// keep track of what it owes a drop to later.
     pub resources: bool,
@@ -448,8 +448,10 @@ impl<'a> Compiler<'a> {
     }
 
     /// The globals of the lists of what is owed (see `helpers::Owed`),
-    /// made the first time they are asked for.
-    pub fn owed_globals(&mut self) -> [u32; 4] {
+    /// made the first time they are asked for: each list's array and
+    /// length (deferred, retired, and what a drop still has to drop), and
+    /// the first failure of the drop running.
+    pub fn owed_globals(&mut self) -> [u32; 7] {
         if let Some(globals) = self.owed {
             return globals;
         }
@@ -458,6 +460,9 @@ impl<'a> Compiler<'a> {
             ValType::I32,
             reference(rt::ty::owed_list),
             ValType::I32,
+            reference(rt::ty::owed_list),
+            ValType::I32,
+            reference(rt::ty::bytes),
         ];
         let globals = vals.map(|val| {
             self.m.add_global(

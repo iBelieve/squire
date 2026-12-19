@@ -287,3 +287,38 @@ fn chain(n: Int) -> Option<Node> {
     let c = chain(3)
     print("made")
 }
+---
+// What an if without an else, or a loop body, ends with drops there.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn make(n: Str) -> File { File { name: n } }
+fn f() -> Int {
+    if true { make("if") }
+    let kept = make("local")
+    if true { kept }
+    print("after the ifs")
+    var i = 0
+    while i < 2 {
+        i += 1
+        make("while {i}")
+    }
+    for j in 0..2 { make("for {j}") }
+    0
+}
+print(f())
+---
+// A long chain of resources drops without running out of stack.
+resource Node { n: Int, next: Option<Node> }
+var count = 0
+fn Node.drop(self) { count += 1 }
+fn run() {
+    var chain: Option<Node> = None
+    var i = 0
+    while i < 100000 {
+        chain = Some(Node { n: i, next: chain })
+        i += 1
+    }
+    print("built")
+}
+run()
+print("dropped {count}")
