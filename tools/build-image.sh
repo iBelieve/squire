@@ -2,8 +2,9 @@
 # Build the boot image: compile the compiler component, init and the
 # components the composition graph names to WebAssembly, build the
 # TypeScript apps into components (tools/js/build.mjs), then have
-# tools/mkimage precompile the compiler to Pulley and pack everything into a
-# tar archive the kernel gets as its initrd.
+# tools/mkimage precompile the compiler (to native code and to Pulley) and
+# the components in `precompiled` (to native code), and pack everything
+# into a tar archive the kernel gets as its initrd.
 #
 #   tools/build-image.sh [out.img [PATH=FILE...]]
 #
@@ -59,6 +60,25 @@ js_apps=(
     "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
 )
 
+# The components precompiled on the host, by their path in the image:
+# init and the services system/boot.graph starts, so that booting compiles
+# nothing on the device. The serial driver is left out on purpose: the
+# QEMU test makes it trap in Winch's code, the one way the kernel's
+# handling of Winch's faults is tested. Apps and everything else the device
+# compiles, and keeps on disk for the next boot. Native code takes room:
+# these come to about 13 MiB of the image.
+precompiled=(
+    system/init.wasm
+    drivers/virtio-blk.wasm
+    system/store.wasm
+    drivers/virtio-rng.wasm
+    system/lang.wasm
+    drivers/virtio-net.wasm
+    services/netstack.wasm
+    services/egress.wasm
+    system/shell.wasm
+)
+
 # What a fresh disk holds: crate (or file in the repository) and place.
 disk_files=(
     hello=user/apps/hello.wasm
@@ -94,7 +114,11 @@ for app in "${js_apps[@]}"; do
     files+=("$path=$js_out")
 done
 
-"$target_dir/release/squire-mkimage" build "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
+precompile=()
+for path in "${precompiled[@]}"; do
+    precompile+=(--precompile "$path")
+done
+"$target_dir/release/squire-mkimage" build "${precompile[@]}" "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
 
 disk=()
 for file in "${disk_files[@]}"; do

@@ -20,14 +20,17 @@
 //! - [`Code::Optimized`]: Cranelift only.
 //! - [`Code::Pulley`]: Pulley bytecode, interpreted, as before native code.
 //!
-//! What it compiles is kept in a [`cache`](crate::cache) for the rest of
-//! the boot, and a swap updates the cache too. Once init names a store
+//! Components that the boot image carries precompiled
+//! ([`precompiled`](crate::precompiled)) are not compiled at all. What it
+//! compiles is kept in a [`cache`](crate::cache) for the rest of the boot,
+//! and a swap updates the cache too. Once init names a store
 //! (`keep-compiled`), compiled code is also kept on disk, sealed, and
 //! looked up there before compiling: so a reboot skips compiling what was
 //! compiled before (the storage milestone), and gets the optimized code
 //! straight away if the background compiler got to it.
 
 use crate::cache::{self, Cache};
+use crate::precompiled::Precompiled;
 use crate::{
     BACKGROUND_COMPILER_MEMORY, COMPILER_MEMORY, COMPILER_MEMORY_KEPT, Guest, OPTIMIZE_MAX_BYTES, Platform,
     limits, log, preempt_on_tick, preemptions,
@@ -133,7 +136,7 @@ struct Current {
 }
 
 impl Compiled {
-    fn new(component: Component, tier: Tier) -> Self {
+    pub(crate) fn new(component: Component, tier: Tier) -> Self {
         Compiled(Arc::new(spin::Mutex::new(Current {
             component,
             tier,
@@ -182,6 +185,10 @@ struct Shared {
     disk: spin::Mutex<Option<Disk>>,
     /// Components found on disk.
     on_disk: AtomicU64,
+    /// The components precompiled in the boot image.
+    precompiled: Precompiled,
+    /// Components found among them.
+    in_image: AtomicU64,
     /// Code waiting to go to disk.
     saving: spin::Mutex<Saving>,
 }
@@ -216,6 +223,8 @@ pub(crate) struct Stats {
     pub in_memory: u64,
     /// Found on disk.
     pub on_disk: u64,
+    /// Found precompiled in the boot image.
+    pub in_image: u64,
 }
 
 /// The background compiler's work.
@@ -238,6 +247,14 @@ struct Job {
     compiled: Compiled,
 }
 
+/// What the compiler takes from the boot image, besides its own code.
+pub(crate) struct FromImage {
+    /// The key that signs compiled code kept on disk ([`crate::CACHE_KEY`]).
+    pub signing_key: Option<[u8; 32]>,
+    /// The components precompiled in it.
+    pub precompiled: Precompiled,
+}
+
 /// The compiler component, in a store of its own: the foreground compiler,
 /// which compiles what someone is waiting for.
 pub(crate) struct Compiler {
@@ -257,8 +274,12 @@ impl Compiler {
         compiler: Component,
         platform: &'static dyn Platform,
         scheduler: Handle,
-        signing_key: Option<[u8; 32]>,
+        image: FromImage,
     ) -> Result<Self> {
+        let FromImage {
+            signing_key,
+            precompiled,
+        } = image;
         let (store, instance) = instantiate(compiler_engine, &compiler, COMPILER_MEMORY).await?;
         let fingerprint = match code {
             Code::Tiered => format!(
@@ -280,6 +301,8 @@ impl Compiler {
             signing_key,
             disk: spin::Mutex::new(None),
             on_disk: AtomicU64::new(0),
+            precompiled,
+            in_image: AtomicU64::new(0),
             saving: spin::Mutex::default(),
         });
         Ok(Compiler {
@@ -312,6 +335,19 @@ impl Compiler {
             }
             key
         };
+        // Precompiled code is in memory for good: the cache need not keep
+        // it, nor the disk.
+        if let Some(compiled) = self.shared.precompiled.get(wasm) {
+            self.shared.in_image.fetch_add(1, Ordering::Relaxed);
+            log!(
+                platform,
+                "wasm: {name} ({} bytes) is precompiled in the boot image ({} code), found in {} us",
+                wasm.len(),
+                compiled.current().1.name(),
+                (platform.now_ns() - start) / 1_000,
+            );
+            return Ok(Ok(compiled));
+        }
         if let Some((compiled, bytes)) = self.shared.load(name, &key).await {
             self.shared.cache.lock().insert(key, compiled.clone(), bytes);
             log!(
@@ -459,10 +495,12 @@ impl Optimizer {
     pub(crate) fn stats(&self) -> Stats {
         let (hits, misses) = self.shared.cache.lock().stats();
         let on_disk = self.shared.on_disk.load(Ordering::Relaxed);
+        let in_image = self.shared.in_image.load(Ordering::Relaxed);
         Stats {
-            compiled: misses.saturating_sub(on_disk),
+            compiled: misses.saturating_sub(on_disk + in_image),
             in_memory: hits,
             on_disk,
+            in_image,
         }
     }
 
