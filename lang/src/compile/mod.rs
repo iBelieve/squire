@@ -11,17 +11,25 @@
 //!
 //! | Squire | WebAssembly |
 //! |---|---|
-//! | Int, Float | i64, f64 |
+//! | Int, U8 to S32, U64, Float | i64 (holding the value; a U64 its bits), f64 |
 //! | Bool, Nil | i32 (Nil is always 0) |
 //! | Str | a GC array of UTF-8 bytes |
-//! | List<T> | a GC struct: its length, and a GC array with room for more |
-//! | a function value | a GC struct with a typed function reference, and a subtype per closure holding what it captured |
+//! | Bytes | a GC struct: its length, and a GC array of bytes with room for more |
+//! | `List<T>` | a GC struct: its length, and a GC array with room for more |
+//! | a function value | a GC struct with a typed function reference and how it prints, and a subtype per closure holding what it captured |
 //! | a record | a GC struct |
 //! | an enum, Option, Result | a GC struct holding a tag, and a subtype for each case that holds a value |
 //!
 //! References are all nullable, so locals need no initializer; nothing
-//! the compiler makes is ever null. The interpreter stays the reference:
-//! the tests run programs both ways and compare what they print.
+//! the compiler makes is ever null.
+//!
+//! The interpreter and the compiler stay in lock step. The interpreter is
+//! the reference: the test programs in `lang/programs` run both ways and
+//! must print the same, as their `.out` files say, and together they must
+//! use every form of syntax and every operator and built-in with every
+//! kind of value the checker lets it take (`coverage`). A built-in is
+//! one entry in [`crate::builtins::BUILTINS`] holding its type rule, how
+//! the interpreter runs it and how this compiles it ([`builtins`]).
 //!
 //! What a program can get wrong at run time (an index out of range, an Int
 //! overflowing) throws the runtime's `fail` exception, which `run` returns
@@ -29,8 +37,11 @@
 //! depth limit: an endless loop runs until it is stopped, and endless
 //! recursion traps when the stack runs out.
 
+pub mod builtins;
+mod coverage;
 mod func;
 mod helpers;
+mod ints;
 mod module;
 mod resolve;
 pub mod rt;
@@ -40,7 +51,7 @@ use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::Ty;
-use func::FnGen;
+pub use func::FnGen;
 use module::{ModuleBuilder, sub};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -157,7 +168,7 @@ pub struct Compiler<'a> {
     types: HashMap<Ty, Lowered>,
     boxes: HashMap<ValType, u32>,
     envs: HashMap<(u32, Vec<ValType>), u32>,
-    /// What each closure environment struct captures, by field (from 1).
+    /// What each closure environment struct captures, by field (from 2).
     env_fields: HashMap<u32, Vec<ValType>>,
     instances: HashMap<(Rc<str>, Vec<Ty>), u32>,
     trampolines: HashMap<(Rc<str>, Vec<Ty>), u32>,
@@ -421,16 +432,24 @@ impl<'a> Compiler<'a> {
         }
         let func = self.trampoline(name, key.1.clone(), ty)?;
         let (closure, _) = self.fn_types(ty);
+        let text = fn_text(&self.fns[name]);
+        let mut init = vec![wasm_encoder::Instruction::RefFunc(func)];
+        init.extend(
+            text.bytes()
+                .map(|b| wasm_encoder::Instruction::I32Const(b.into())),
+        );
+        init.push(wasm_encoder::Instruction::ArrayNewFixed {
+            array_type_index: rt::ty::bytes,
+            array_size: text.len() as u32,
+        });
+        init.push(wasm_encoder::Instruction::StructNew(closure));
         let global = self.m.add_global(
             GlobalType {
                 val_type: reference(closure),
                 mutable: false,
                 shared: false,
             },
-            ConstExpr::extended([
-                wasm_encoder::Instruction::RefFunc(func),
-                wasm_encoder::Instruction::StructNew(closure),
-            ]),
+            ConstExpr::extended(init),
         );
         self.fn_values.insert(key, global);
         Ok(global)
@@ -468,13 +487,9 @@ impl<'a> Compiler<'a> {
     pub fn val(&mut self, ty: &Ty) -> ValType {
         match ty {
             Ty::Nil | Ty::Bool | Ty::Var(_) | Ty::Param(_) => ValType::I32,
-            Ty::Int => ValType::I64,
-            // Not compiled yet: noted, so that compiling fails.
-            Ty::Sized(_) | Ty::Bytes => {
-                self.unsupported = Some(func::SIZED);
-                ValType::I64
-            }
+            Ty::Int | Ty::Sized(_) => ValType::I64,
             Ty::Float => ValType::F64,
+            Ty::Bytes => reference(rt::ty::buf),
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),
             Ty::List(_) => match self.lower(ty) {
@@ -501,7 +516,8 @@ impl<'a> Compiler<'a> {
                     list: rt::ty::list_str,
                     array: rt::ty::arr_str,
                 },
-                Ty::Int => Lowered::List {
+                // Sized integers are i64s too.
+                Ty::Int | Ty::Sized(_) => Lowered::List {
                     list: rt::ty::list_int,
                     array: rt::ty::arr_int,
                 },
@@ -644,7 +660,11 @@ impl<'a> Compiler<'a> {
             closure,
             sub(
                 CompositeInnerType::Struct(StructType {
-                    fields: vec![field(reference(func), false)].into(),
+                    fields: vec![
+                        field(reference(func), false),
+                        field(reference(rt::ty::bytes), false),
+                    ]
+                    .into(),
                 }),
                 false,
                 None,
@@ -682,7 +702,10 @@ impl<'a> Compiler<'a> {
         if let Some(&index) = self.envs.get(&key) {
             return index;
         }
-        let mut fields = vec![field(reference(func), false)];
+        let mut fields = vec![
+            field(reference(func), false),
+            field(reference(rt::ty::bytes), false),
+        ];
         fields.extend(key.1.iter().map(|v| field(*v, false)));
         let index = self.m.struct_type(fields, true, Some(closure));
         self.env_fields.insert(index, key.1.clone());
@@ -692,7 +715,17 @@ impl<'a> Compiler<'a> {
 
     /// The type of field `field` of the closure environment `env`.
     pub fn env_field(&self, env: u32, field: u32) -> ValType {
-        self.env_fields[&env][field as usize - 1]
+        self.env_fields[&env][field as usize - 2]
+    }
+}
+
+/// How a function value prints, as in the interpreter: `fn name(a, b)`,
+/// or `fn(a, b)` for one without a name.
+pub fn fn_text(def: &crate::ast::FnDef) -> String {
+    let params: Vec<&str> = def.params.iter().map(|p| &*p.name).collect();
+    match &def.name {
+        Some(name) => format!("fn {name}({})", params.join(", ")),
+        None => format!("fn({})", params.join(", ")),
     }
 }
 
