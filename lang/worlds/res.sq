@@ -1,0 +1,91 @@
+// Resources across the component boundary, both ways: the host's tallies,
+// which the file imports, and the file's counters and files, which it
+// exports. The test (`lang/src/compile/tests.rs`) runs this file
+// interpreted and compiled and checks that both print the same: what the
+// host and the file print shows when each resource drops.
+world test:res/tester
+
+class Counter { var total: U64 }
+
+fn Counter.new(start: U64) -> Counter {
+    Counter { total: start }
+}
+
+fn Counter.add(self, n: U64) -> U64 {
+    self.total += n
+    self.total
+}
+
+fn Counter.zero() -> Counter {
+    Counter(u64(0))
+}
+
+resource File { name: Str }
+
+fn File.new(name: Str) -> File {
+    print("opening {name}")
+    File { name: name }
+}
+
+fn File.name(self) -> Str {
+    self.name
+}
+
+fn File.drop(self) {
+    print("closing {self.name}")
+}
+
+var kept: Option<Tally> = None
+
+fn run() {
+    let t = Tally(u32(5))
+    print("added: {t.add(u32(2))}")
+    let other = Tally(u32(10))
+    print("absorbed: {t.absorb(other)}")
+    print("peeked: {Tally.peek(t)}")
+    let ts = Host.tallies(u32(3))
+    for x in ts {
+        x.add(u32(1))
+    }
+    print("sum: {Host.sum(ts)}")
+    let n = Host.named("n")
+    print("{n.name}: {n.tally.add(u32(1))}")
+    for yes in [true, false] {
+        match Host.maybe(yes) {
+            Some(m) => print("maybe: {m.add(u32(0))}"),
+            None => print("none"),
+        }
+    }
+    print("run ends")
+}
+
+fn peek(t: Tally) -> U32 {
+    t.add(u32(0))
+}
+
+fn keep(own t: Tally) -> U32 {
+    let total = t.add(u32(100))
+    kept = Some(t)
+    total
+}
+
+fn make_tally(start: U32) -> Tally {
+    Tally(start)
+}
+
+fn total(c: Counter) -> U64 {
+    c.total
+}
+
+fn give_back(c: Counter) -> U64 {
+    c.add(u64(1))
+}
+
+fn close(own f: File) -> Str {
+    print("closing it now")
+    f.name()
+}
+
+fn forget() {
+    kept = None
+}

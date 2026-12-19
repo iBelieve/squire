@@ -32,11 +32,25 @@
 //! WIT names become Squire's: `wall-clock` is `wall_clock` as a value or
 //! function and `WallClock` as a type, and a WIT record `item` or variant
 //! `shape` is a Squire `record Item` or `enum Shape`, its cases
-//! capitalized too. WIT's integers are all `Int` for now, checked as they
-//! cross (see [`crate::abi`]); tuples, flags and resources are not
-//! supported yet.
+//! capitalized too. WIT's integers are Squire's sized integers, checked as
+//! they cross (see [`crate::abi`]); tuples and flags are not supported
+//! yet.
+//!
+//! Resources cross both ways. One the world imports is a Squire resource
+//! (`Tally`) holding its handle, which only generated code sees: its
+//! constructor is `Tally.new` (so `Tally(5)` makes one), its methods and
+//! static functions call the imports, and its `drop` drops the handle.
+//! One the world exports is a class or resource the file defines, with
+//! `fn Counter.new(...)` for its constructor and its methods and static
+//! functions as WIT names them; each one handed out goes in a table, its
+//! slot the handle's representation, until the host drops the handle
+//! (the file's destructor then drops it, if it is a resource) or gives it
+//! back. A parameter the world gives for good (`own<T>`, or a record or
+//! list holding one) is an `own` parameter in Squire; a `borrow<T>` is a
+//! plain one, lent, and an imported one's handle drops once the call
+//! returns.
 
-use crate::abi::{AbiType, TypeDef};
+use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef};
 use crate::ast::{Block, StmtKind};
 use crate::check::{Checker, Kind};
 use crate::interp::{Flow, HostFn, Interp, PrintFn, is_place};
@@ -73,16 +87,58 @@ pub struct Func {
     /// (`Console.print`); an export is a function of the file, whichever
     /// interface it is in.
     pub interface: Option<String>,
-    /// The function's Squire name (`wait_for`).
+    /// The function's Squire name (`wait_for`); a resource's function's
+    /// name within its type (`add` for `Counter.add`, `new` for its
+    /// constructor, `drop` for its drop).
     pub name: String,
+    /// A method's first parameter is the resource it is called on.
     pub params: Vec<AbiType>,
     pub result: Option<AbiType>,
+    pub kind: FuncKind,
+}
+
+/// What a function is to a resource of the world, if anything: by the
+/// resource's index in [`Descriptor::types`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuncKind {
+    /// A function of an interface or the world.
+    Free,
+    /// `Counter.new`, which `Counter(...)` calls.
+    Constructor(u32),
+    /// `Counter.add(self, ...)`.
+    Method(u32),
+    /// `Counter.make(...)`, a static function.
+    Static(u32),
+    /// An imported resource's `drop`: the handle's `[resource-drop]`.
+    Drop(u32),
+}
+
+impl FuncKind {
+    /// The resource it belongs to.
+    pub fn resource(self) -> Option<u32> {
+        match self {
+            FuncKind::Free => None,
+            FuncKind::Constructor(t) | FuncKind::Method(t) | FuncKind::Static(t) | FuncKind::Drop(t) => {
+                Some(t)
+            }
+        }
+    }
+}
+
+impl Func {
+    /// Its name in Squire: `wait_for`, or `Counter.add`.
+    pub fn squire_name(&self, desc: &Descriptor) -> String {
+        match self.kind.resource() {
+            Some(t) => format!("{}.{}", desc.types[t as usize].name(), self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 /// Squire's words, which a WIT name cannot become.
 const KEYWORDS: &[&str] = &[
     "let", "var", "fn", "record", "enum", "match", "if", "else", "while", "for", "in", "return", "break",
-    "continue", "true", "false", "nil", "self",
+    "continue", "true", "false", "nil", "self", "class", "resource", "own", "trait", "impl",
 ];
 
 /// A WIT name (`wall-clock`) as a Squire value or function name
@@ -164,8 +220,107 @@ impl Descriptor {
                 };
                 Ty::result(or_nil(ok), or_nil(err))
             }
-            Named(i) => Ty::named(self.types[*i as usize].name(), vec![]),
+            Named(i) | Own(i) | Borrow(i) => Ty::named(self.types[*i as usize].name(), vec![]),
         }
+    }
+
+    /// Whether a value of `ty` moves across rather than being lent: it is
+    /// or holds an owned resource that the world imports (or a
+    /// `resource` the file defines, which [`check_world`] asks the
+    /// checker about).
+    pub fn moves(&self, ty: &AbiType) -> bool {
+        self.holds(ty, &mut |t| matches!(t, AbiType::Own(_)))
+    }
+
+    /// Whether `ty` is or holds a type `is` says yes to.
+    fn holds(&self, ty: &AbiType, is: &mut dyn FnMut(&AbiType) -> bool) -> bool {
+        if is(ty) {
+            return true;
+        }
+        match ty {
+            AbiType::List(t) | AbiType::Option(t) => self.holds(t, is),
+            AbiType::Result(a, b) => [a, b].into_iter().flatten().any(|t| self.holds(t, is)),
+            AbiType::Named(i) => match &self.types[*i as usize] {
+                TypeDef::Record { fields, .. } => fields.iter().any(|(_, t)| self.holds(t, is)),
+                TypeDef::Enum { cases, .. } => cases.iter().flatten_types().any(|t| self.holds(t, is)),
+                TypeDef::Resource { .. } => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The resources the world exports, by index in [`Self::types`].
+    pub fn exported_resources(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.types.iter().enumerate().filter_map(|(i, def)| match def {
+            TypeDef::Resource {
+                name,
+                imported: false,
+            } => Some((i as u32, name.as_str())),
+            _ => None,
+        })
+    }
+
+    /// Fail if the world uses a resource in a way Squire cannot pass yet:
+    /// a borrow anywhere but as a parameter itself, or a resource the
+    /// file defines anywhere but in its exports' parameters and results.
+    fn check_resources(&self) -> Result<(), String> {
+        let exported = |t: &AbiType| match t {
+            AbiType::Own(i) | AbiType::Borrow(i) => {
+                matches!(self.types[*i as usize], TypeDef::Resource { imported: false, .. })
+            }
+            _ => false,
+        };
+        let borrow = |t: &AbiType| matches!(t, AbiType::Borrow(_));
+        let nested_borrow = |t: &AbiType| match t {
+            AbiType::Borrow(_) => false,
+            t => self.holds(t, &mut |t| matches!(t, AbiType::Borrow(_))),
+        };
+        for def in &self.types {
+            let mut held = Vec::new();
+            match def {
+                TypeDef::Record { fields, .. } => held.extend(fields.iter().map(|(_, t)| t)),
+                TypeDef::Enum { cases, .. } => held.extend(cases.iter().flatten_types()),
+                TypeDef::Resource { .. } => {}
+            }
+            for t in held {
+                if self.holds(t, &mut |t| exported(t)) {
+                    return Err(format!(
+                        "{} holds a resource the world exports: Squire passes those only as an export's parameter or result",
+                        def.name()
+                    ));
+                }
+                if self.holds(t, &mut |t| borrow(t)) {
+                    return Err(format!(
+                        "{} holds a borrow: Squire lends a resource only as a parameter",
+                        def.name()
+                    ));
+                }
+            }
+        }
+        for func in &self.imports {
+            if func
+                .params
+                .iter()
+                .chain(&func.result)
+                .any(|t| self.holds(t, &mut |t| exported(t)))
+            {
+                return Err(format!(
+                    "the import {} uses a resource the world exports: Squire cannot pass those to an import yet",
+                    func.name
+                ));
+            }
+        }
+        for func in self.imports.iter().chain(&self.exports) {
+            if func.params.iter().any(nested_borrow)
+                || func.result.iter().any(|t| self.holds(t, &mut |t| borrow(t)))
+            {
+                return Err(format!(
+                    "{} has a borrow inside another type: Squire lends a resource only as a parameter itself",
+                    func.name
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The Squire type of a function.
@@ -178,8 +333,12 @@ impl Descriptor {
     /// The Squire code that defines the world's types and imports: each
     /// imported interface is a type (a record with no fields), and each of
     /// its functions a static function of that type. The interface is not
-    /// a value a program could hold or pass on.
+    /// a value a program could hold or pass on. An imported resource is a
+    /// Squire resource holding its handle, its functions its methods and
+    /// static functions, and its drop the handle's. An exported resource
+    /// is the file's to define.
     pub fn preamble(&self) -> Result<String, String> {
+        self.check_resources()?;
         let mut out = String::new();
         let mut names = BTreeSet::new();
         let mut taken = |name: &str| -> Result<(), String> {
@@ -210,21 +369,63 @@ impl Descriptor {
                     }
                     out.push_str(" }\n");
                 }
+                TypeDef::Resource { name, imported: true } => {
+                    _ = writeln!(out, "resource {name} {{ {IMPORTED_HANDLE}: U32 }}");
+                }
+                TypeDef::Resource { imported: false, .. } => {}
             }
         }
         let mut interfaces = BTreeSet::new();
         for (index, func) in self.imports.iter().enumerate() {
             let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
-            let params: Vec<String> = (0..func.params.len()).map(|i| format!("a{i}")).collect();
+            // A method's first parameter is `self`.
+            let method = matches!(func.kind, FuncKind::Method(_) | FuncKind::Drop(_));
+            let params: Vec<String> = (0..func.params.len())
+                .map(|i| match i {
+                    0 if method => "self".to_string(),
+                    i => format!("a{i}"),
+                })
+                .collect();
             let typed: Vec<String> = func
                 .params
                 .iter()
                 .zip(&params)
-                .map(|(t, p)| format!("{p}: {}", self.squire_type(t)))
+                .skip(usize::from(method))
+                .map(|(t, p)| {
+                    let own = if self.moves(t) { "own " } else { "" };
+                    format!("{own}{p}: {}", self.squire_type(t))
+                })
                 .collect();
+            let typed = match method {
+                true => std::iter::once("self".to_string())
+                    .chain(typed)
+                    .collect::<Vec<_>>(),
+                false => typed,
+            };
+            // Which arguments `__host` takes for good, rather than borrows.
+            let mut owns = 0u64;
+            for (i, t) in func.params.iter().enumerate() {
+                if self.moves(t) {
+                    owns |= 1 << i.min(63);
+                }
+            }
+            if func.params.len() > 63 {
+                return Err(format!("{} takes too many parameters", func.name));
+            }
             let args: String = params.iter().map(|p| format!(", {p}")).collect();
-            match &func.interface {
-                Some(interface) => {
+            let call = format!("{HOST}({index}, {owns}{args})");
+            let ret = format!(" -> {ret}");
+            match (&func.interface, func.kind.resource()) {
+                (_, Some(t)) => {
+                    let ty = self.types[t as usize].name();
+                    _ = writeln!(
+                        out,
+                        "fn {ty}.{}({}){ret} {{ {call} }}",
+                        func.name,
+                        typed.join(", ")
+                    );
+                }
+                (Some(interface), None) => {
                     let ty = type_name(interface);
                     if interfaces.insert(interface.clone()) {
                         taken(&ty)?;
@@ -232,19 +433,14 @@ impl Descriptor {
                     }
                     _ = writeln!(
                         out,
-                        "fn {ty}.{}({}) -> {ret} {{ {HOST}({index}{args}) }}",
+                        "fn {ty}.{}({}){ret} {{ {call} }}",
                         func.name,
                         typed.join(", ")
                     );
                 }
-                None => {
+                (None, None) => {
                     taken(&func.name)?;
-                    _ = writeln!(
-                        out,
-                        "fn {}({}) -> {ret} {{ {HOST}({index}{args}) }}",
-                        func.name,
-                        typed.join(", ")
-                    );
+                    _ = writeln!(out, "fn {}({}){ret} {{ {call} }}", func.name, typed.join(", "));
                 }
             }
         }
@@ -253,7 +449,7 @@ impl Descriptor {
 
     /// The descriptor as bytes, to pack into the component.
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = Writer(b"SQM1".to_vec());
+        let mut w = Writer(b"SQM2".to_vec());
         w.str(&self.source);
         w.u32(self.types.len() as u32);
         for def in &self.types {
@@ -276,6 +472,11 @@ impl Descriptor {
                         w.opt_ty(ty.as_ref());
                     }
                 }
+                TypeDef::Resource { name, imported } => {
+                    w.0.push(2);
+                    w.str(name);
+                    w.0.push(u8::from(*imported));
+                }
             }
         }
         for funcs in [&self.imports, &self.exports] {
@@ -292,6 +493,15 @@ impl Descriptor {
                 w.u32(func.params.len() as u32);
                 func.params.iter().for_each(|t| w.ty(t));
                 w.opt_ty(func.result.as_ref());
+                let (tag, t) = match func.kind {
+                    FuncKind::Free => (0, 0),
+                    FuncKind::Constructor(t) => (1, t),
+                    FuncKind::Method(t) => (2, t),
+                    FuncKind::Static(t) => (3, t),
+                    FuncKind::Drop(t) => (4, t),
+                };
+                w.0.push(tag);
+                w.u32(t);
             }
         }
         w.0
@@ -301,7 +511,7 @@ impl Descriptor {
     pub fn decode(bytes: &[u8]) -> Result<Descriptor, String> {
         let mut r = Reader(
             bytes
-                .strip_prefix(b"SQM1")
+                .strip_prefix(b"SQM2")
                 .ok_or("not a Squire module descriptor")?,
         );
         let source = r.str()?;
@@ -309,6 +519,11 @@ impl Descriptor {
         for _ in 0..r.u32()? {
             let tag = r.byte()?;
             let name = r.str()?;
+            if tag == 2 {
+                let imported = r.byte()? != 0;
+                types.push(TypeDef::Resource { name, imported });
+                continue;
+            }
             let mut items = Vec::new();
             for _ in 0..r.u32()? {
                 let item = r.str()?;
@@ -335,11 +550,26 @@ impl Descriptor {
                 let name = r.str()?;
                 let params = (0..r.u32()?).map(|_| r.ty()).collect::<Result<_, _>>()?;
                 let result = r.opt_ty()?;
+                let tag = r.byte()?;
+                let t = r.u32()?;
+                let kind = match tag {
+                    0 => FuncKind::Free,
+                    1 => FuncKind::Constructor(t),
+                    2 => FuncKind::Method(t),
+                    3 => FuncKind::Static(t),
+                    4 => FuncKind::Drop(t),
+                    _ => {
+                        return Err(format!(
+                            "unknown function kind {tag} in a Squire module descriptor"
+                        ));
+                    }
+                };
                 list.push(Func {
                     interface,
                     name,
                     params,
                     result,
+                    kind,
                 });
             }
         }
@@ -354,32 +584,49 @@ impl Descriptor {
         Ok(desc)
     }
 
-    /// Check that every type index is in range, before any code indexes
-    /// with them.
+    /// Check that every type index is in range and of the right kind,
+    /// before any code indexes with them.
     fn validate(&self) -> Result<(), String> {
-        fn ok(ty: &AbiType, n: usize) -> bool {
-            match ty {
-                AbiType::List(t) | AbiType::Option(t) => ok(t, n),
-                AbiType::Result(a, b) => [a, b].iter().all(|t| t.as_deref().is_none_or(|t| ok(t, n))),
-                AbiType::Named(i) => (*i as usize) < n,
-                _ => true,
+        let resource = |i: u32| matches!(self.types.get(i as usize), Some(TypeDef::Resource { .. }));
+        let ok = |ty: &AbiType, n: usize| -> bool {
+            fn walk(ty: &AbiType, n: usize, resource: &dyn Fn(u32) -> bool) -> bool {
+                match ty {
+                    AbiType::List(t) | AbiType::Option(t) => walk(t, n, resource),
+                    AbiType::Result(a, b) => [a, b]
+                        .iter()
+                        .all(|t| t.as_deref().is_none_or(|t| walk(t, n, resource))),
+                    AbiType::Named(i) => (*i as usize) < n && !resource(*i),
+                    AbiType::Own(i) | AbiType::Borrow(i) => resource(*i),
+                    _ => true,
+                }
             }
-        }
+            walk(ty, n, &resource)
+        };
         let n = self.types.len();
         let in_types = self.types.iter().enumerate().all(|(i, def)| match def {
             // A type refers only to types before it: no cycles.
             TypeDef::Record { fields, .. } => fields.iter().all(|(_, t)| ok(t, i)),
             TypeDef::Enum { cases, .. } => cases.iter().all(|(_, t)| t.as_ref().is_none_or(|t| ok(t, i))),
+            TypeDef::Resource { .. } => true,
         });
-        let in_funcs = self
-            .imports
-            .iter()
-            .chain(&self.exports)
-            .all(|f| f.params.iter().chain(&f.result).all(|t| ok(t, n)));
+        let in_funcs = self.imports.iter().chain(&self.exports).all(|f| {
+            f.params.iter().chain(&f.result).all(|t| ok(t, n)) && f.kind.resource().is_none_or(resource)
+        });
         match in_types && in_funcs {
             true => Ok(()),
             false => Err("a Squire module descriptor refers to a type it does not have".into()),
         }
+    }
+}
+
+/// The payload types of an enum's cases.
+trait CaseTypes<'a> {
+    fn flatten_types(self) -> impl Iterator<Item = &'a AbiType>;
+}
+
+impl<'a, I: Iterator<Item = &'a (String, Option<AbiType>)>> CaseTypes<'a> for I {
+    fn flatten_types(self) -> impl Iterator<Item = &'a AbiType> {
+        self.filter_map(|(_, t)| t.as_ref())
     }
 }
 
@@ -413,6 +660,8 @@ impl Writer {
             Option(_) => 14,
             Result(..) => 15,
             Named(_) => 16,
+            Own(_) => 17,
+            Borrow(_) => 18,
         };
         self.0.push(tag);
         match ty {
@@ -421,7 +670,7 @@ impl Writer {
                 self.opt_ty(ok.as_deref());
                 self.opt_ty(err.as_deref());
             }
-            Named(i) => self.u32(*i),
+            Named(i) | Own(i) | Borrow(i) => self.u32(*i),
             _ => {}
         }
     }
@@ -487,6 +736,8 @@ impl Reader<'_> {
                 Result(ok, self.opt_ty_at(depth + 1)?.map(Box::new))
             }
             16 => Named(self.u32()?),
+            17 => Own(self.u32()?),
+            18 => Borrow(self.u32()?),
             tag => return Err(format!("unknown type {tag} in a Squire module descriptor")),
         })
     }
@@ -507,8 +758,146 @@ pub struct Module {
     /// The prelude, the code [`Descriptor::preamble`] made, and the file:
     /// checked, to run in this order.
     programs: Vec<Block>,
-    /// Each export's function name.
-    exports: Vec<Rc<str>>,
+    /// Each export's function name, and which of its arguments are
+    /// imported resources lent to it, which it drops (the borrow's
+    /// handle) once it returns.
+    exports: Vec<(Rc<str>, Vec<bool>)>,
+    /// The resources the world exports that the file handed out.
+    pub tables: Tables,
+}
+
+/// The resources of the types the world exports that the file handed
+/// out, by type: a handle's representation is the index of its slot.
+#[derive(Default)]
+pub struct Tables {
+    tables: std::collections::BTreeMap<u32, Table>,
+}
+
+#[derive(Default)]
+struct Table {
+    slots: Vec<Option<Value>>,
+    free: Vec<u32>,
+}
+
+impl Tables {
+    /// Keep `value`, of type `t`: its representation.
+    pub fn put(&mut self, t: u32, value: Value) -> u32 {
+        let table = self.tables.entry(t).or_default();
+        match table.free.pop() {
+            Some(rep) => {
+                table.slots[rep as usize] = Some(value);
+                rep
+            }
+            None => {
+                table.slots.push(Some(value));
+                table.slots.len() as u32 - 1
+            }
+        }
+    }
+
+    /// The value represented by `rep`, lent.
+    pub fn get(&self, t: u32, rep: u32) -> Result<Value, String> {
+        self.tables
+            .get(&t)
+            .and_then(|table| table.slots.get(rep as usize).cloned().flatten())
+            .ok_or_else(|| format!("no resource {rep}"))
+    }
+
+    /// The value represented by `rep`, taken out: none if it was already.
+    pub fn take(&mut self, t: u32, rep: u32) -> Option<Value> {
+        let table = self.tables.get_mut(&t)?;
+        let value = table.slots.get_mut(rep as usize)?.take()?;
+        table.free.push(rep);
+        Some(value)
+    }
+}
+
+/// What the component model gives a component for each resource it
+/// exports: its `[resource-new]`, `[resource-rep]` and `[resource-drop]`.
+pub trait Intrinsics {
+    /// A new handle owning the resource of type `t` represented by `rep`.
+    fn resource_new(&mut self, t: u32, rep: u32) -> Result<u32, String>;
+    /// The representation of the resource `handle` owns.
+    fn resource_rep(&mut self, t: u32, handle: u32) -> Result<u32, String>;
+    /// Drop `handle`, which the component owns. Its destructor then runs
+    /// for the representation (and finds it taken: see
+    /// `Boundary`'s `lift_resource`).
+    fn resource_drop(&mut self, t: u32, handle: u32) -> Result<(), String>;
+}
+
+/// A component's memory, with its resources: what lifting and lowering
+/// a module's values needs ([`crate::abi::Abi`]).
+pub struct Boundary<'a> {
+    pub mem: &'a mut dyn crate::abi::Memory,
+    pub tables: &'a mut Tables,
+    pub intrinsics: &'a mut dyn Intrinsics,
+}
+
+impl crate::abi::Memory for Boundary<'_> {
+    fn read(&self, ptr: u32, out: &mut [u8]) -> Result<(), String> {
+        self.mem.read(ptr, out)
+    }
+    fn write(&mut self, ptr: u32, data: &[u8]) -> Result<(), String> {
+        self.mem.write(ptr, data)
+    }
+    fn alloc(&mut self, size: u32, align: u32) -> Result<u32, String> {
+        self.mem.alloc(size, align)
+    }
+    fn free(&mut self, ptr: u32, size: u32, align: u32) {
+        self.mem.free(ptr, size, align)
+    }
+
+    /// An exported resource: lent, the one its representation names; owned,
+    /// the one its handle owns, taken out of the table, the handle then
+    /// dropped (its destructor finds nothing to drop).
+    fn lift_resource(
+        &mut self,
+        t: u32,
+        name: &str,
+        imported: bool,
+        own: bool,
+        bits: u32,
+    ) -> Result<Value, String> {
+        match (imported, own) {
+            (true, _) => Ok(crate::abi::imported_resource(name, bits)),
+            (false, false) => self.tables.get(t, bits),
+            (false, true) => {
+                let rep = self.intrinsics.resource_rep(t, bits)?;
+                let value = self
+                    .tables
+                    .take(t, rep)
+                    .ok_or_else(|| format!("no resource {rep}"))?;
+                self.intrinsics.resource_drop(t, bits)?;
+                Ok(value)
+            }
+        }
+    }
+
+    /// An exported resource, owned: kept in the table, and a new handle
+    /// owning it.
+    fn lower_resource(
+        &mut self,
+        t: u32,
+        name: &str,
+        imported: bool,
+        own: bool,
+        value: &Value,
+    ) -> Result<u32, String> {
+        match (imported, own) {
+            (true, _) => crate::abi::imported_handle(name, value),
+            (false, true) => {
+                let ok = matches!(value, Value::Object(o) if *o.name == *name);
+                if !ok {
+                    return Err(format!("expected a {name}, not {}", value.repr()));
+                }
+                let rep = self.tables.put(t, value.clone());
+                self.intrinsics.resource_new(t, rep)
+            }
+            (false, false) => Err(format!(
+                "Squire cannot lend its own {name} to another component yet"
+            )),
+        }
+    }
 }
 
 /// The core names of a world's functions, as `wit-component` expects
@@ -519,6 +908,21 @@ pub struct Module {
 pub struct CoreNames {
     pub imports: Vec<(String, String)>,
     pub exports: Vec<String>,
+    /// For each resource the world exports, by its index in the
+    /// descriptor's types: the core module its intrinsics come from
+    /// (`[export]squire:ping/pong@0.1.0`), its WIT name (`counter`), and
+    /// the name its destructor is exported as
+    /// (`squire:ping/pong@0.1.0#[dtor]counter`).
+    pub resources: Vec<ExportedResource>,
+}
+
+/// The core names of a resource the world exports (see [`CoreNames`]).
+#[derive(Debug, Clone)]
+pub struct ExportedResource {
+    pub index: u32,
+    pub module: String,
+    pub name: String,
+    pub dtor: String,
 }
 
 /// The import that prints a line on the console, if the world has it:
@@ -563,21 +967,52 @@ pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, 
         })?;
         blocks.push(block);
     }
+    for (_, name) in desc.exported_resources() {
+        let ok = checker.type_info(name).is_some_and(|info| info.class);
+        if !ok {
+            return Err(format!(
+                "the world exports the resource {name}, so the file needs a class or resource {name}"
+            ));
+        }
+    }
     for func in &desc.exports {
         let want = Scheme::mono(desc.fn_type(func));
-        let name = &func.name;
+        let name = func.squire_name(desc);
         let defined = checker.globals().get(name.as_str());
         let ok = defined.is_some_and(|g| {
-            g.kind == Kind::Fn && checker.zonk(&g.scheme.ty) == want.ty && g.scheme.params.is_empty()
+            g.kind == Kind::Fn
+                && checker.zonk(&g.scheme.ty) == want.ty
+                && g.scheme.params.is_empty()
+                && g.static_fn == matches!(func.kind, FuncKind::Constructor(_) | FuncKind::Static(_))
         });
         if !ok {
             let found = match defined {
                 Some(g) => format!(", not {}", g.scheme),
                 None => String::new(),
             };
+            let what = match func.kind {
+                FuncKind::Method(_) => format!("a method fn {name}(self, ...)"),
+                FuncKind::Constructor(_) | FuncKind::Static(_) => format!("a static function fn {name}(...)"),
+                _ => format!("a function {name}"),
+            };
             return Err(format!(
-                "the world exports {name}, so the file needs a function {name} : {want}{found}"
+                "the world exports {name}, so the file needs {what} : {want}{found}"
             ));
+        }
+        // What the world moves in, the function takes (`own`); what it
+        // lends, it borrows.
+        let owns = &defined.expect("checked").owns;
+        for (i, param) in func.params.iter().enumerate() {
+            let ty = desc.squire_type(param);
+            let moves = !matches!(param, AbiType::Borrow(_)) && checker.affine(&ty);
+            let own = owns.get(i).copied().unwrap_or(false);
+            if moves != own {
+                let n = i + 1;
+                return Err(match moves {
+                    true => format!("the world gives {name} its parameter {n} for good: mark it own"),
+                    false => format!("the world lends {name} its parameter {n}: it cannot be own"),
+                });
+            }
         }
     }
     Ok(Checked { blocks })
@@ -589,13 +1024,18 @@ impl Module {
     pub fn check(desc: &Descriptor) -> Result<Module, String> {
         let mut checker = Checker::default();
         let programs = check_world(desc, &mut checker)?.blocks;
-        let exports = desc.exports.iter().map(|f| Rc::from(f.name.as_str())).collect();
+        let exports = desc
+            .exports
+            .iter()
+            .map(|f| (Rc::from(f.squire_name(desc).as_str()), lent_imported(desc, f)))
+            .collect();
         let mut interp = Interp::default();
         interp.max_steps = u64::MAX;
         Ok(Module {
             interp,
             programs,
             exports,
+            tables: Tables::default(),
         })
     }
 
@@ -621,7 +1061,7 @@ impl Module {
 
     /// Call export `index` with `args`, of the types the world says.
     pub fn call(&mut self, index: usize, args: Vec<Value>) -> Result<Value, String> {
-        let name = self.exports.get(index).ok_or("no such export")?.clone();
+        let (name, lent) = self.exports.get(index).ok_or("no such export")?.clone();
         let f = self
             .interp
             .globals
@@ -629,7 +1069,18 @@ impl Module {
             .cloned()
             .ok_or_else(|| format!("{name} has no value"))?;
         self.interp.start();
-        let value = match self.interp.call(&f, args) {
+        // Imported resources lent to the call: their handles drop after.
+        let temps: Vec<Value> = args
+            .iter()
+            .zip(&lent)
+            .filter(|(_, lent)| **lent)
+            .map(|(arg, _)| arg.clone())
+            .collect();
+        let called = self
+            .interp
+            .call(&f, args)
+            .and_then(|value| self.interp.drop_all(temps).map(|()| value));
+        let value = match called {
             Ok(value) => value,
             Err(Flow::Error(e)) => return Err(format!("{name}: {}", e.report(true))),
             Err(_) => return Err(format!("{name}: break or continue outside a loop")),
@@ -638,6 +1089,33 @@ impl Module {
         self.interp.finish().map_err(|e| format!("{name}: {e}"))?;
         Ok(value)
     }
+
+    /// The destructor of the exported resource type `t` (named `name`):
+    /// the last handle to the one `rep` represents is gone, so it drops,
+    /// unless the file took it back already.
+    pub fn dtor(&mut self, t: u32, name: &str, rep: u32) -> Result<(), String> {
+        let Some(value) = self.tables.take(t, rep) else {
+            return Ok(());
+        };
+        self.interp.start();
+        match self.interp.drop_value(value) {
+            Ok(()) => {}
+            Err(Flow::Error(e)) => return Err(format!("{name}.drop: {}", e.report(true))),
+            Err(_) => return Err(format!("{name}.drop: break or continue outside a loop")),
+        }
+        self.interp.finish().map_err(|e| format!("{name}.drop: {e}"))
+    }
+}
+
+/// Which parameters of `func` are imported resources lent to it.
+pub fn lent_imported(desc: &Descriptor, func: &Func) -> Vec<bool> {
+    func.params
+        .iter()
+        .map(|t| match t {
+            AbiType::Borrow(i) => matches!(desc.types[*i as usize], TypeDef::Resource { imported: true, .. }),
+            _ => false,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -662,6 +1140,7 @@ mod tests {
                 name: "print".into(),
                 params: vec![AbiType::String],
                 result: None,
+                kind: FuncKind::Free,
             }],
             exports: vec![
                 Func {
@@ -669,12 +1148,14 @@ mod tests {
                     name: "add".into(),
                     params: vec![AbiType::String],
                     result: Some(item.clone()),
+                    kind: FuncKind::Free,
                 },
                 Func {
                     interface: Some("todos".into()),
                     name: "all".into(),
                     params: vec![],
                     result: Some(AbiType::List(Box::new(item))),
+                    kind: FuncKind::Free,
                 },
             ],
         }

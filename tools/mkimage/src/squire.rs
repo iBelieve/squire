@@ -62,9 +62,23 @@ pub fn interpreted(file: &Path, runtime: &Path, wit_dir: &Path) -> Result<Vec<u8
     let what = |e: String| Error::msg(format!("{}: {e}", file.display()));
     let (resolve, world, desc, names) = lang::wit::world(&source, wit_dir).map_err(what)?;
     Module::check(&desc).map_err(what)?;
+    interpretable(&desc).map_err(what)?;
     let runtime = fs::read(runtime).with_context(|| format!("reading {}", runtime.display()))?;
     let core = rewrite(&runtime, &desc, &names).with_context(|| format!("packing {}", file.display()))?;
     lang::wit::componentize(core, &resolve, world).map_err(what)
+}
+
+/// Fail if the interpreter's component cannot run a file of this world:
+/// it has no tables for resources, nor glue for their handles, so only a
+/// compiled file can use them.
+fn interpretable(desc: &Descriptor) -> Result<(), String> {
+    match desc.types.iter().any(|t| matches!(t, lang::abi::TypeDef::Resource { .. })) {
+        true => Err(
+            "its world has resources, which only a compiled Squire file can use (leave out --squire-interpreter)"
+                .into(),
+        ),
+        false => Ok(()),
+    }
 }
 
 fn val_type(core: Core) -> ValType {
@@ -594,12 +608,13 @@ mod tests {
     }
 
     #[test]
-    fn worlds_squire_cannot_use_yet_are_refused() {
+    fn only_compiled_files_use_resources() {
         let (resolve, packages) = load_wit(&repo().join("wit")).unwrap();
         let world = resolve
             .select_world(&packages, Some("squire:ping/ping-app"))
             .unwrap();
-        let err = describe(&resolve, world, String::new()).err().unwrap();
-        assert!(format!("{err:#}").contains("resources yet"), "{err:#}");
+        let (desc, _) = describe(&resolve, world, String::new()).unwrap();
+        let err = interpretable(&desc).unwrap_err();
+        assert!(err.contains("only a compiled Squire file"), "{err}");
     }
 }

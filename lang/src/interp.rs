@@ -1286,7 +1286,17 @@ impl Interp {
                 Ok(Value::Nil)
             }
             None => {
-                let (values, temps) = self.args_for(args, |i| builtins::owns(name, i), env)?;
+                // `__host(import, owns, args...)`: `owns` says which of the
+                // arguments the import takes for good.
+                let host_owns = match (name == crate::module::HOST, args.get(1)) {
+                    (true, Some(Expr::Int(owns, _))) => Some(*owns as u64),
+                    _ => None,
+                };
+                let owns = |i: usize| match host_owns {
+                    Some(owns) => i >= 2 && owns >> (i - 2).min(63) & 1 == 1,
+                    None => builtins::owns(name, i),
+                };
+                let (values, temps) = self.args_for(args, owns, env)?;
                 let value = self.call_builtin(name, values)?;
                 self.drop_all(temps)?;
                 Ok(value)
@@ -1317,7 +1327,7 @@ impl Interp {
     }
 
     /// Drop each of `values`, the last first.
-    fn drop_all(&mut self, values: Vec<Value>) -> Result<(), Flow> {
+    pub(crate) fn drop_all(&mut self, values: Vec<Value>) -> Result<(), Flow> {
         let mut first = Ok(());
         for value in values.into_iter().rev() {
             let dropped = self.drop_value(value);
@@ -1334,7 +1344,8 @@ impl Interp {
             && let Some(Value::Int(import)) = args.first()
         {
             let import = *import as u32;
-            args.remove(0);
+            // The import's index, and which arguments it owns.
+            args.drain(..2.min(args.len()));
             self.charge(args.iter().map(size).sum())?;
             return match host(import, args) {
                 Ok(value) => Ok(value),
