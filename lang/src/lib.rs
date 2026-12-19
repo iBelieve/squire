@@ -18,9 +18,10 @@
 //! from hanging the shell; if the component traps anyway, the kernel
 //! restarts it and the shell opens a new session.
 //!
-//! The same interpreter also runs a Squire file as a component of its own
-//! ([`module`]): `lang/runtime` builds it without the REPL (feature
-//! `repl` off), and `squire-mkimage` packs a file into it.
+//! A Squire file that names a WIT world is a component of its own:
+//! `squire-mkimage` compiles it ([`compile::world_module`]), and
+//! [`module`] runs it in the interpreter, the reference the compiled glue
+//! is tested against.
 
 pub mod abi;
 pub mod ast;
