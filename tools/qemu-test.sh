@@ -607,6 +607,8 @@ expected=(
     # Squire modules: an app written in Squire uses the to-do service,
     # also written in Squire, through records, results and lists.
     "[init] following system/tests/squire.graph"
+    # The client, compiled to WebAssembly GC code: Winch cannot compile it.
+    "wasm: Winch cannot compile todo-client ("
     "wasm: compiled todo-client ("
     "[init] started todo-list: console <- kernel"
     "[init] started todo-client: console <- kernel, todos <- todo-list"
@@ -806,7 +808,8 @@ grep -qE "^ran ${seconds}s after init \([0-9]+ timer interrupts, [1-9][0-9]* pre
 # Nothing failed but what the test graph makes fail. (That Winch cannot
 # compile the GC components was checked above.)
 failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" |
-    grep -vF -e "wasm: Winch cannot compile gc (" -e "wasm: Winch cannot compile fib" || true)
+    grep -vF -e "wasm: Winch cannot compile gc (" -e "wasm: Winch cannot compile fib" \
+        -e "wasm: Winch cannot compile todo-client (" || true)
 expected_failures="[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0
 [init] line 7: the instance hello did not start
 wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
