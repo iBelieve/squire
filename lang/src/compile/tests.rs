@@ -477,9 +477,15 @@ fn bit_operators_on_int() {
 }
 
 #[test]
-fn loops_walk_a_copy() {
-    agree("let xs = [1, 2, 3]\nfor x in xs { xs[2] = 99\nprint(x) }\nprint(xs)");
-    agree("let xs = [1, 2, 3]\nfor x in xs { if x == 1 { xs.pop()\nxs.push(7) }\nprint(x) }\nprint(xs)");
+fn loops_walk_lists_in_place() {
+    // Changing the list through another name fails as it runs.
+    let (lines, error) = agree("var xs = [1, 2, 3]\nvar ys = xs\nfor x in xs { print(x)\nys[2] = 99 }");
+    assert_eq!(lines, ["1"]);
+    assert!(error.is_some());
+    let (_, error) = agree("var xs = [1, 2, 3]\nvar ys = xs\nfor x in xs { if x == 2 { ys.pop() } }");
+    assert!(error.is_some());
+    // Once the loop ends, it can change again.
+    agree("var xs = [1, 2, 3]\nvar ys = xs\nfor x in xs { if x == 2 { break } }\nys.push(4)\nprint(xs)");
 }
 
 #[test]

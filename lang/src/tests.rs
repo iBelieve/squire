@@ -2788,3 +2788,50 @@ fn tuples_holding_resources_are_moved() {
         ["closing d", "a : File", "closing a"]
     );
 }
+
+#[test]
+fn a_list_cannot_change_while_a_loop_walks_it() {
+    // What the loop's own code does to the list is a type error.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.push(x) } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.pop() } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs[0] = x } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs = [] } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&[
+            "class Bag { var items: List<Int> }",
+            "{ let b = Bag { items: [1] }; for x in b.items { b.items.push(x) } }"
+        ]),
+        ["type error: b.items cannot change inside a loop that walks it"]
+    );
+    // Other lists can.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; var ys = []; for x in xs { ys.push(x) }; print(ys) }"]),
+        ["[1, 2]"]
+    );
+    // What other names for it do fails as it runs, and once the loop has
+    // ended (even by failing), the list can change again.
+    let inputs = [
+        "var xs = [1, 2]",
+        "var alias = xs",
+        "for x in xs { alias.push(x) }",
+        "alias.push(3)",
+        "print(xs)",
+    ];
+    assert_eq!(
+        eval(&inputs[..3]),
+        ["error: push: the list cannot change while a loop walks it"]
+    );
+    assert_eq!(eval(&inputs), ["[1, 2, 3]"]);
+}

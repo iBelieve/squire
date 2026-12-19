@@ -82,6 +82,22 @@ impl Drop for Tuple {
 pub struct List {
     pub items: RefCell<Vec<Value>>,
     pub owns: bool,
+    /// How many loops are walking the list: while any is, it cannot
+    /// change, so loops need not copy it.
+    pub walkers: std::cell::Cell<u32>,
+}
+
+/// What a list that cannot change says when something tries.
+pub const WALKED: &str = "the list cannot change while a loop walks it";
+
+impl List {
+    /// Fail if a loop is walking the list.
+    pub fn changeable(&self) -> Result<(), String> {
+        match self.walkers.get() {
+            0 => Ok(()),
+            _ => Err(WALKED.into()),
+        }
+    }
 }
 
 impl std::ops::Deref for List {
@@ -281,6 +297,7 @@ impl Value {
         Value::List(Rc::new(List {
             items: RefCell::new(items),
             owns,
+            walkers: Default::default(),
         }))
     }
 

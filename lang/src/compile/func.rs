@@ -65,6 +65,10 @@ pub struct FnGen {
     /// call whose arguments are running, what it has taken so far. Each
     /// is dropped the last first, as the interpreter's `drop_all`.
     frames: Vec<Vec<(u32, Ty)>>,
+    /// The lists loops are walking, innermost last: the frame of each
+    /// loop, and the list's local and struct type. Leaving the frame ends
+    /// the walk, so the list can change again.
+    walking: Vec<(usize, u32, u32)>,
     /// Locals lent a resource (parameters not marked `own`, and what a
     /// match that only looks binds): never moved or dropped here.
     lent: std::collections::HashSet<u32>,
@@ -96,6 +100,7 @@ impl FnGen {
             depth: 0,
             loops: Vec::new(),
             frames: Vec::new(),
+            walking: Vec::new(),
             lent: Default::default(),
             lending: false,
             unpacking: false,
@@ -642,7 +647,31 @@ impl FnGen {
     /// own, which leave what is below them alone.
     fn close_frame(&mut self, c: &mut Compiler) -> Gen {
         let owned = self.frames.pop().expect("a frame");
+        let at = self.frames.len();
+        while let Some(&(frame, l, list)) = self.walking.last()
+            && frame == at
+        {
+            self.walking.pop();
+            self.walk(l, list, -1);
+        }
         self.drop_all(c, &owned, true)
+    }
+
+    /// Add `by` to the count of loops walking the list in local `l`, of
+    /// struct type `list`.
+    fn walk(&mut self, l: u32, list: u32, by: i32) {
+        self.emit(I::LocalGet(l));
+        self.emit(I::LocalGet(l));
+        self.emit(I::StructGet {
+            struct_type_index: list,
+            field_index: helpers::WALKERS,
+        });
+        self.emit(I::I32Const(by));
+        self.emit(I::I32Add);
+        self.emit(I::StructSet {
+            struct_type_index: list,
+            field_index: helpers::WALKERS,
+        });
     }
 
     /// Return the value on the stack: what the function owns drops first,
@@ -657,8 +686,19 @@ impl FnGen {
     /// Drop what the frames from `from` up own, the innermost first, as
     /// code leaving them does (`return`, `break`, `continue`, `?`).
     fn unwind(&mut self, c: &mut Compiler, from: usize) -> Gen {
-        let frames: Vec<Vec<(u32, Ty)>> = self.frames[from..].iter().rev().cloned().collect();
-        for owned in frames {
+        let frames: Vec<(usize, Vec<(u32, Ty)>)> =
+            self.frames.iter().cloned().enumerate().skip(from).rev().collect();
+        for (at, owned) in frames {
+            let walked: Vec<(u32, u32)> = self
+                .walking
+                .iter()
+                .rev()
+                .filter(|(frame, ..)| *frame == at)
+                .map(|&(_, l, list)| (l, list))
+                .collect();
+            for (l, list) in walked {
+                self.walk(l, list, -1);
+            }
             self.drop_all(c, &owned, true)?;
         }
         Ok(())
@@ -1054,7 +1094,13 @@ impl FnGen {
                 self.emit(I::LocalSet(v));
                 let (get, set) = match list_ty {
                     Ty::Bytes => (rt::func::bytes_get, rt::func::bytes_set),
-                    _ => (helpers::list_get(c, &list_ty), helpers::list_set(c, &list_ty)),
+                    _ => {
+                        let Lowered::List { list, .. } = c.lower(&list_ty) else {
+                            return Err("not a list".into());
+                        };
+                        helpers::changeable(self, list, l, 2);
+                        (helpers::list_get(c, &list_ty), helpers::list_set(c, &list_ty))
+                    }
                 };
                 let v = match op {
                     Some(op) => {
@@ -1164,6 +1210,8 @@ impl FnGen {
                         array_size: items.len() as u32,
                     });
                 }
+                // No loop is walking it yet.
+                self.emit(I::I32Const(0));
                 self.emit(I::StructNew(list));
             }
             Expr::Var(name) => {
@@ -1963,6 +2011,7 @@ impl FnGen {
             _ => {}
         }
         let mut temp = None;
+        let mut walked = None;
         // i: the index (or for a range, the number); end: where it stops.
         let i = self.local(ValType::I64);
         let end = self.local(ValType::I64);
@@ -2004,34 +2053,30 @@ impl FnGen {
             self.emit(I::LocalTee(n));
             self.emit(I::I64ExtendI32U);
             self.emit(I::LocalSet(end));
-            if fresh {
-                self.emit(I::LocalGet(l));
-                self.emit(I::StructGet {
-                    struct_type_index: list,
-                    field_index: 1,
-                });
-                self.emit(I::LocalSet(a));
-            } else {
-                self.emit(I::LocalGet(n));
-                self.emit(I::ArrayNewDefault(array));
-                self.emit(I::LocalTee(a));
-                self.emit(I::I32Const(0));
-                self.emit(I::LocalGet(l));
-                self.emit(I::StructGet {
-                    struct_type_index: list,
-                    field_index: 1,
-                });
-                self.emit(I::I32Const(0));
-                self.emit(I::LocalGet(n));
-                self.emit(I::ArrayCopy {
-                    array_type_index_dst: array,
-                    array_type_index_src: array,
-                });
+            // The list is walked where it is: it cannot change until the
+            // loop ends (a string's or Bytes' new list cannot change at all).
+            self.emit(I::LocalGet(l));
+            self.emit(I::StructGet {
+                struct_type_index: list,
+                field_index: 1,
+            });
+            self.emit(I::LocalSet(a));
+            if !fresh {
+                self.walk(l, list, 1);
+                walked = Some((l, list));
             }
             items = Some((a, array));
         }
+        // Each time round an outer loop, this one starts again.
+        if list_ty != Ty::Range {
+            self.emit(I::I64Const(0));
+            self.emit(I::LocalSet(i));
+        }
         self.frames
             .push(temp.map(|l| (l, ty.clone())).into_iter().collect());
+        if let Some((l, list)) = walked {
+            self.walking.push((self.frames.len() - 1, l, list));
+        }
         let done = self.open(I::Block(BlockType::Empty));
         let top = self.open(I::Loop(BlockType::Empty));
         self.emit(I::LocalGet(i));

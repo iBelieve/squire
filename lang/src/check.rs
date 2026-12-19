@@ -1663,6 +1663,10 @@ impl Checker {
             return Ok(());
         };
         match self.lent_places.iter().find(|(lent, _)| overlaps(lent, &path)) {
+            Some((lent, WALKING)) => Err(format!(
+                "{} cannot change inside a loop that walks it",
+                show_path(&(lent.0.clone(), lent.1[..lent.1.len() - 1].to_vec()))
+            )),
             Some((lent, to)) => Err(format!(
                 "{} is lent to {to}, so it cannot be {how} in it",
                 show_path(lent)
@@ -2708,6 +2712,13 @@ impl Checker {
                             ty => return Err(format!("cannot assign into a {}", self.display(&ty))),
                         };
                         self.expect(index, &Ty::Int, "the index")?;
+                        if !self.affine(&item) {
+                            let path = place_path(list).map(|(root, mut fields)| {
+                                fields.push("[]".into());
+                                (root, fields)
+                            });
+                            self.not_lent_place(path, "changed")?;
+                        }
                         if self.affine(&item) {
                             if !is_place(list) {
                                 return Err(
@@ -3084,13 +3095,17 @@ impl Checker {
                 // A list of resources lends each to the body, and stays put
                 // while it does; a list made just for the loop ends after it.
                 let owns = self.affine(&item);
-                let lent_place = match owns {
+                // A list is walked where it is, so the loop's body cannot
+                // change it (nor, for resources, move what it lends).
+                let walked = matches!(self.resolve(&iter_ty), Ty::List(_));
+                let lent_place = match walked {
                     true => place_path(iter).map(|(root, mut fields)| {
                         fields.push("[]".into());
                         (root, fields)
                     }),
                     false => None,
                 };
+                let lent_to = if owns { "this loop" } else { WALKING };
                 let mut scope = HashMap::new();
                 scope.insert(
                     name.clone(),
@@ -3103,7 +3118,7 @@ impl Checker {
                 self.loop_body(|c| {
                     let pushed = lent_place.is_some();
                     if let Some(path) = lent_place {
-                        c.lent_places.push((path, "this loop"));
+                        c.lent_places.push((path, lent_to));
                     }
                     c.scopes.push(scope);
                     let body = c.in_loop(|c| c.block(body));
@@ -4064,6 +4079,10 @@ fn place_path(expr: &Expr) -> Option<Path> {
 }
 
 /// Whether one place is the other or inside it.
+/// Whom a list's place is lent to while a loop walks it (a list of
+/// resources is lent to "this loop", and says so differently).
+const WALKING: &str = "a loop walking it";
+
 fn overlaps(a: &Path, b: &Path) -> bool {
     a.0 == b.0 && a.1.iter().zip(&b.1).all(|(x, y)| x == y)
 }

@@ -732,6 +732,9 @@ impl Interp {
                 let Value::List(items) = list else {
                     return self.fail("only lists can be assigned into".into());
                 };
+                if let Err(e) = items.changeable() {
+                    return self.fail(e);
+                }
                 let i = self.index(&index, items.borrow().len())?;
                 if let Some(op) = op {
                     let old = items.borrow()[i].clone();
@@ -973,10 +976,15 @@ impl Interp {
                 // A list of resources made just to loop over ends after
                 // the loop, however it ends; its items are lent to it.
                 let temp = (!is_place(iter) && iterated.holds_resource()).then(|| iterated.clone());
+                // A list is walked where it is, and cannot change until
+                // the loop ends, however it ends.
+                let mut _walking = None;
                 let items: Box<dyn Iterator<Item = Value>> = match iterated {
-                    Value::List(items) => {
-                        self.charge(items.borrow().len())?;
-                        Box::new(items.borrow().clone().into_iter())
+                    Value::List(list) => {
+                        let len = list.borrow().len();
+                        self.charge(len)?;
+                        _walking = Some(Walking::new(list.clone()));
+                        Box::new((0..len).map(move |i| list.borrow()[i].clone()))
                     }
                     Value::Bytes(bytes) => {
                         self.charge(bytes.borrow().len())?;
@@ -1539,6 +1547,22 @@ impl Interp {
             return Err(format!("lists and strings can hold at most {MAX_LEN} items"));
         }
         Ok(())
+    }
+}
+
+/// A loop walking a list: the list cannot change until it is dropped.
+struct Walking(Rc<crate::value::List>);
+
+impl Walking {
+    fn new(list: Rc<crate::value::List>) -> Walking {
+        list.walkers.set(list.walkers.get() + 1);
+        Walking(list)
+    }
+}
+
+impl Drop for Walking {
+    fn drop(&mut self) {
+        self.0.walkers.set(self.0.walkers.get() - 1);
     }
 }
 

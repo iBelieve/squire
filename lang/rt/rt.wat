@@ -19,12 +19,14 @@
 (module
   (type $bytes (array (mut i8)))
   (type $arr_str (array (mut (ref null $bytes))))
-  (type $list_str (struct (field $len (mut i32)) (field $items (mut (ref null $arr_str)))))
+  (type $list_str (struct (field $len (mut i32)) (field $items (mut (ref null $arr_str))) (field $walkers (mut i32))))
   (type $arr_int (array (mut i64)))
-  (type $list_int (struct (field $len (mut i32)) (field $items (mut (ref null $arr_int)))))
+  (type $list_int (struct (field $len (mut i32)) (field $items (mut (ref null $arr_int))) (field $walkers (mut i32))))
   (type $arr_float (array (mut f64)))
-  (type $list_float (struct (field $len (mut i32)) (field $items (mut (ref null $arr_float)))))
+  (type $list_float (struct (field $len (mut i32)) (field $items (mut (ref null $arr_float))) (field $walkers (mut i32))))
   (type $range (struct (field $start i64) (field $end i64)))
+  ;; A list: its length, an array with room for more, and how many loops
+  ;; are walking it (while any is, it cannot change).
   ;; Bytes: like a list, its length and an array with room for more.
   (type $buf (struct (field $len (mut i32)) (field $items (mut (ref null $bytes)))))
   ;; What a program owes a drop to later: a resource (or a value holding
@@ -92,6 +94,7 @@
   (data $d_hex "0123456789abcdef")
   (data $d_hex_name "hex")
   (data $d_join "join")
+  (data $d_walked "push: pop: the list cannot change while a loop walks it")
 
   ;; Strings and linear memory.
 
@@ -161,7 +164,7 @@
           (call $from_mem (i32.load (local.get $at)) (i32.load offset=4 (local.get $at))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $next)))
-    (struct.new $list_str (local.get $len) (local.get $items)))
+    (struct.new $list_str (local.get $len) (local.get $items) (i32.const 0)))
 
 ;; The canonical ABI, for a file's world (`src/compile/wit.rs`): what its
   ;; glue copies between GC values and linear memory. Memory a call takes
@@ -296,6 +299,18 @@
             (array.new_data $bytes $d_out_of_range (i32.const 0) (i32.const 32)))
           (call $int_to_str (local.get $len)))
         (array.new_data $bytes $d_close (i32.const 0) (i32.const 1)))))
+
+;; "push: the list cannot change while a loop walks it" for `what` 0,
+  ;; "pop: ..." for 1, and without a name for 2 (`xs[i] = x`).
+  (func $fail_walked (param $what i32)
+    (if (i32.eqz (local.get $what))
+      (then (throw $fail
+        (call $concat
+          (array.new_data $bytes $d_walked (i32.const 0) (i32.const 6))
+          (array.new_data $bytes $d_walked (i32.const 11) (i32.const 44))))))
+    (if (i32.eq (local.get $what) (i32.const 1))
+      (then (throw $fail (array.new_data $bytes $d_walked (i32.const 6) (i32.const 49)))))
+    (throw $fail (array.new_data $bytes $d_walked (i32.const 11) (i32.const 44))))
 
   (func $fail_pop
     (throw $fail (array.new_data $bytes $d_pop (i32.const 0) (i32.const 22))))
@@ -532,7 +547,7 @@
     (struct.set $list_str $len (local.get $list) (i32.add (local.get $len) (i32.const 1))))
 
   (func $empty_strs (result (ref null $list_str))
-    (struct.new $list_str (i32.const 0) (array.new_default $arr_str (i32.const 4))))
+    (struct.new $list_str (i32.const 0) (array.new_default $arr_str (i32.const 4)) (i32.const 0)))
 
   ;; `list(s)`: each character as a string.
   (func $chars (param $s (ref null $bytes)) (result (ref null $list_str))
@@ -735,7 +750,7 @@
           (i64.add (local.get $start) (i64.extend_i32_u (local.get $i))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $next)))
-    (struct.new $list_int (i32.wrap_i64 (local.get $len)) (local.get $items)))
+    (struct.new $list_int (i32.wrap_i64 (local.get $len)) (local.get $items) (i32.const 0)))
 
   ;; `r[i]` for a range.
   (func $range_index (param $r (ref null $range)) (param $i i64) (result i64)
@@ -829,7 +844,7 @@
           (i64.extend_i32_u (array.get_u $bytes (struct.get $buf $items (local.get $b)) (local.get $i))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $next)))
-    (struct.new $list_int (local.get $len) (local.get $items)))
+    (struct.new $list_int (local.get $len) (local.get $items) (i32.const 0)))
 
   ;; Fail unless `0 <= i < len(b)`.
   (func $bytes_check (param $b (ref null $buf)) (param $i i64)
