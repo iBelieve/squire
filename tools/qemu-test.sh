@@ -46,9 +46,8 @@
 # background. Winch cannot compile GC code, so the GC component and the
 # Squire test client get Cranelift's code from the start.
 #
-# With init done, the kernel waits some seconds while the spinners keep running:
-# both must keep making progress, which only the timer preempting them
-# allows (milestone 6). Meanwhile the test types into the serial console:
+# With init done, the spinners keep running: both must keep making
+# progress, which only the timer preempting them allows (milestone 6). Meanwhile the test types into the serial console:
 # commands for the shell, one of which reads entropy through the virtio-rng
 # driver, one fetches from a host the shell was not granted, three use
 # the to-do service written in Squire (system/boot.graph), and a session
@@ -59,9 +58,13 @@
 # then Ctrl-\, which makes the serial driver trap. The kernel restarts
 # the driver, the shell carries on, and the next command works
 # (milestone 8). The background compiler shares the CPU with the spinners,
-# so the test runs long enough after init for it to optimize the spinner.
-# The kernel powers off by itself after that (`test-exit-after`), and on
-# panic.
+# and optimizes the spinner meanwhile.
+# Once the typing is through, the test presses the machine's power button
+# (QMP's system_powerdown), and the kernel powers off as soon as the work
+# in the background is done: what it optimized is on disk. It also powers
+# off on panic, and by itself after `test-exit-after` seconds, which is
+# only a limit now: a run that waited out a fixed time instead spent most
+# of it, on CI, waiting for nothing.
 #
 # The machine has a disk too, a fresh copy of the one tools/build-image.sh
 # makes: the virtio-blk driver and the store start first in boot.graph,
@@ -81,8 +84,9 @@
 #   tools/qemu-test.sh [--debug]
 #
 # Environment:
-#   SQUIRE_TEST_SECONDS  seconds to run after init, at least 2 (default: 240;
-#                        420 with --debug)
+#   SQUIRE_TEST_SECONDS  seconds after init before the kernel powers off,
+#                        if the power button has not been pressed by then
+#                        (default: 360; 600 with --debug)
 #   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600;
 #                        1800 with --debug)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file);
@@ -111,12 +115,14 @@ fi
 # keeps on disk is saved in the background behind the typing: with 120
 # seconds the kernel powered off before the shell's was saved, and the
 # second boot found it missing. A debug run on CI typed `run fib.wasm` 300
-# seconds after init, with the compiled fib.sq still to compile.
+# seconds after init, with the compiled fib.sq still to compile. Now that
+# the test presses the power button when the typing is through, these are
+# only limits, for a run whose typing gets stuck.
 if [[ "$profile" == debug ]]; then
-    seconds="${SQUIRE_TEST_SECONDS:-420}"
+    seconds="${SQUIRE_TEST_SECONDS:-600}"
     timeout_s="${SQUIRE_TEST_TIMEOUT:-1800}"
 else
-    seconds="${SQUIRE_TEST_SECONDS:-240}"
+    seconds="${SQUIRE_TEST_SECONDS:-360}"
     timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
 fi
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-qemu.XXXXXX)}"
@@ -264,9 +270,32 @@ wait_for_match() {
     done
 }
 
+# Press the machine's power button through QEMU's QMP socket: the kernel
+# powers off once the work in the background is done. If that fails, the
+# kernel still powers off after `test-exit-after`, only later.
+press_power_button() {
+    python3 - "$typing/qmp.sock" <<'PY' >/dev/null || echo "could not press the power button (QMP)" >&2
+import json, socket, sys
+
+qmp = socket.socket(socket.AF_UNIX)
+qmp.connect(sys.argv[1])
+replies = qmp.makefile("rw")
+replies.readline()  # QEMU's greeting
+for command in ("qmp_capabilities", "system_powerdown"):
+    replies.write(json.dumps({"execute": command}) + "\n")
+    replies.flush()
+    while True:  # skip events until the reply
+        reply = json.loads(replies.readline())
+        if "error" in reply:
+            sys.exit(f"{command}: {reply['error']}")
+        if "return" in reply:
+            break
+PY
+}
+
 # Type at the serial console: the shell's commands, and Ctrl-\ to crash
 # the driver. Each step waits for the one before to show. Writes
-# $typing/done when it is through.
+# $typing/done when it is through, and presses the power button.
 typist() {
     wait_for_line "wasm: init failed: 13 steps failed" || return 0
     printf 'help\r'
@@ -385,6 +414,7 @@ typist() {
     printf 'run fib.wasm\r'
     wait_for_line "fib finished" || return 0
     touch "$typing/done"
+    press_power_button
 }
 
 # The second boot's typing: the file saved in the first boot is there, and
@@ -397,6 +427,7 @@ second_typist() {
     printf 'run hello.wasm again\r'
     wait_for_line "hello finished" || return 0
     touch "$typing/done"
+    press_power_button
 }
 
 # Boot with the kernel command line $1, typing with the function $2 (into
@@ -416,9 +447,11 @@ boot() {
     "$typist_fn" >&3 &
     typist_pid=$!
     # The serial console is QEMU's stdin and stdout (-nographic): keys from
-    # the typist, output to the log.
+    # the typist, output to the log. The typist presses the power button
+    # through QMP.
     SQUIRE_CMDLINE="$cmdline" SQUIRE_IMAGE="$boot_image" SQUIRE_DISK="$disk" \
-        run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" "$@" <&3 >"$log" 2>"$qemu_stderr" || status=$?
+        run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" \
+        -qmp "unix:$typing/qmp.sock,server=on,wait=off" "$@" <&3 >"$log" 2>"$qemu_stderr" || status=$?
     touch "$typing/qemu-done"
     wait "$typist_pid" || true
     exec 3>&-
@@ -727,7 +760,7 @@ expected=(
     "[fib] the first 12: [0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89]"
     "fib finished"
 )
-expected+=("ran ${seconds}s after init (" "test run complete")
+expected+=("power button: powering off once the work in the background is done" "ran " "test run complete")
 line=0
 for pattern in "${expected[@]}"; do
     found=$(tr -d '\r' <"$log" | tail -n "+$((line + 1))" | grep -n -m1 -F -- "$pattern" | cut -d: -f1 || true)
@@ -842,16 +875,19 @@ dns_asked=$(sort -u "$net/dns.log" 2>/dev/null | tr '\n' ' ')
 for request_line in "GET /hello HTTP/1.1" "Host: squire.test:$https_port" "User-Agent: Squire"; do
     grep -qxF "$request_line" "$net/http.log" 2>/dev/null || fail "expected \"$request_line\" in the HTTPS server's log"
 done
+# How long the kernel ran after init: until the test pressed the power
+# button and the work in the background was done. The kernel counted
+# preemptions while it ran.
+ran=$(sed -nE 's/^ran ([0-9]+)s after init \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)$/\1/p' <<<"$serial")
+[[ -n "$ran" ]] || fail "expected how long the kernel ran after init, with preemptions, in its last line"
+((ran < seconds)) || fail "the kernel ran all ${seconds}s after init: the power button did not power it off"
 for spinner in spinner-1 spinner-2; do
     rounds=$(sed -n "s/^\[$spinner\] [0-9]* s: \([0-9]*\) rounds\$/\1/p" <<<"$after_init")
     lines=$(grep -c . <<<"$rounds" || true)
-    ((lines >= seconds - 1)) ||
-        fail "$spinner made progress $lines times in the ${seconds}s after init, expected at least $((seconds - 1))"
+    ((lines >= ran - 1)) ||
+        fail "$spinner made progress $lines times in the ${ran}s after init, expected at least $((ran - 1))"
     sort -n -c <<<"$rounds" 2>/dev/null || fail "$spinner's count went down"
 done
-# And the kernel counted preemptions while it ran.
-grep -qE "^ran ${seconds}s after init \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
-    fail "expected preemptions in the kernel's last line"
 # Nothing failed but what the test graph makes fail. (That Winch cannot
 # compile the GC components was checked above.)
 failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" |
@@ -913,12 +949,12 @@ fi
 # disk, come from the disk. When the first boot powered off before it saved
 # Cranelift's code, the second optimizes hello again in the background and
 # saves it through the store, and the shell waits its turn at the store: on
-# a slow CI runner, that can take more than 5 seconds, so the second boot
-# gets 30.
+# a slow CI runner, that can take more than 5 seconds. The typing presses
+# the power button too; 60 seconds is the limit.
 first_log=$log
 log="$log.second"
 # The same entropy devices: ts.graph's driver takes the fourth.
-boot "test-exit-after=30 -- system/boot.graph system/tests/ts.graph" second_typist \
+boot "test-exit-after=60 -- system/boot.graph system/tests/ts.graph" second_typist \
     -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device
 check_disk
 expected=(
@@ -933,6 +969,7 @@ expected=(
     "wasm: hello ("
     "[hello] hello, again!"
     "hello finished"
+    "power button: powering off once the work in the background is done"
     "test run complete"
 )
 line=0
@@ -977,4 +1014,4 @@ failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$s
 $failures"
 log=$first_log
 
-echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, ran two TypeScript apps on one SpiderMonkey engine precompiled in the boot image, one holding pong's counter with \`using\` and awaiting the timer, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners both made progress for ${seconds}s after init, and the kernel powered off. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm and the TypeScript apps came from the compile cache on the disk"
+echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, linked ping to pong both ways and timed the calls, ran beat's two timers at once, ran two TypeScript apps on one SpiderMonkey engine precompiled in the boot image, one holding pong's counter with \`using\` and awaiting the timer, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners both made progress for the ${ran}s after init until the test pressed the power button, and the kernel powered off once its work in the background was done. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm and the TypeScript apps came from the compile cache on the disk"
