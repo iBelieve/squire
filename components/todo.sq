@@ -1,5 +1,5 @@
 // A to-do list, kept in memory: the first service written in Squire.
-// squire-mkimage packs this file into a component of the world on its
+// squire-mkimage compiles this file to a component of the world on its
 // first line (wit/todo.wit), after checking it against the world, and the
 // shell's `todo` command calls it through the graph (system/boot.graph).
 // The world's exports are the functions below; its imports are static
