@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the boot image: compile the compiler component, init and the
 # components the composition graph names to WebAssembly (with the Squire
-# files among them compiled by tools/mkimage), then have
+# files among them compiled by tools/mkimage), build the TypeScript apps
+# into components (tools/js/build.mjs), then have
 # tools/mkimage precompile the compiler (to native code and to Pulley) and
 # the components in `precompiled` (to native code), and pack everything
 # into a tar archive the kernel gets as its initrd.
@@ -51,6 +52,23 @@ components=(
     rogue-driver=system/tests/rogue-driver.wasm
     virtio-blk=drivers/virtio-blk.wasm
     store=system/store.wasm
+    wasi-adapter=system/wasi.wasm
+)
+
+# The TypeScript apps (tools/js/build.mjs): path in the image, world, main
+# module, and the WIT files of the world and the packages it uses.
+js_apps=(
+    "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
+    "apps/ts-greet.wasm squire:ts-demo/greet apps/ts-greet/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
+)
+
+# The components that carry a JavaScript engine (the TypeScript apps):
+# tools/mkimage takes the engine out of each (`--share`), so the image has
+# one, precompiled, which every app imports, and each app only its own
+# snapshot (squire_runtime::shared). About 73 MiB of native code, once.
+shared=(
+    apps/ts-hello.wasm
+    apps/ts-greet.wasm
 )
 
 # The components precompiled on the host, by their path in the image:
@@ -104,9 +122,23 @@ squire_files=(
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
+if [[ ! -d tools/js/node_modules ]]; then
+    npm ci --prefix tools/js --ignore-scripts --no-audit --no-fund >&2
+fi
+for app in "${js_apps[@]}"; do
+    read -r path world main wit <<<"$app"
+    js_out="$target_dir/js/${path#apps/}"
+    # shellcheck disable=SC2086 # the WIT files are words of their own
+    node tools/js/build.mjs --world "$world" --out "$js_out" "$main" $wit >&2
+    files+=("$path=$js_out")
+done
+
 precompile=()
 for path in "${precompiled[@]}"; do
     precompile+=(--precompile "$path")
+done
+for path in "${shared[@]}"; do
+    precompile+=(--share "$path")
 done
 "$target_dir/release/squire-mkimage" build "${precompile[@]}" --squire "$root/wit" \
     "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2

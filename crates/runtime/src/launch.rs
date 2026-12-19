@@ -104,13 +104,18 @@ impl launcher::HostComponent for Guest {
             Ok(compiled) => compiled,
             Err(e) => return Ok(Err(e)),
         };
-        launcher
-            .components
-            .insert(Component(Loaded { name, wasm, compiled }))
+        launcher.components.insert(Component(Loaded {
+            name,
+            wasm,
+            compiled: Some(Ok(compiled)),
+        }))
     }
 
     async fn imports(&mut self, component: Resource<Component>) -> Result<Vec<String>> {
-        Ok(self.launcher()?.components.get(&component)?.0.imports())
+        let launcher = self.launcher()?;
+        let loaded = &mut launcher.components.get_mut(&component)?.0;
+        // Compiled already, by `compile`.
+        Ok(loaded.imports(&launcher.context).await?.unwrap_or_default())
     }
 
     async fn drop(&mut self, component: Resource<Component>) -> Result<()> {
@@ -138,11 +143,11 @@ impl launcher::HostInstance for Guest {
             };
             providers.push((link, provider.clone()));
         }
-        let loaded = &launcher.components.get(&component)?.0;
+        let loaded = &mut launcher.components.get_mut(&component)?.0;
         match launcher
             .context
             .start(name, loaded, providers, false, launcher.number)
-            .await
+            .await?
         {
             Ok(running) => launcher.instances.insert(Instance(running)),
             Err(e) => Ok(Err(e)),

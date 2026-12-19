@@ -31,8 +31,10 @@
 
 use crate::cache::{self, Cache};
 use crate::precompiled::Precompiled;
+use crate::shared::{self, Modules};
 use crate::{
-    BACKGROUND_COMPILER_MEMORY, COMPILER_MEMORY, Guest, Platform, limits, log, preempt_on_tick, preemptions,
+    BACKGROUND_COMPILER_MEMORY, COMPILER_MEMORY, Guest, OPTIMIZE_MAX_BYTES, Platform, limits, log,
+    preempt_on_tick, preemptions,
 };
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -44,7 +46,7 @@ use squire_engine::Tier;
 use squire_link::Callee;
 use squire_sched::Handle;
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Engine, Result, Store, StoreLimits};
+use wasmtime::{Engine, Module, Result, Store, StoreLimits};
 
 /// The interface a store exports for the compile cache on disk.
 const COMPILE_CACHE: &str = "squire:storage/compile-cache@0.1.0";
@@ -132,6 +134,9 @@ struct Current {
     tier: Tier,
     /// Whether it is waiting for the background compiler, or got its turn.
     queued: bool,
+    /// The shared modules it imports (`crate::shared`), by import name,
+    /// compiled to `tier`.
+    modules: Arc<[(String, Module)]>,
 }
 
 impl Compiled {
@@ -140,6 +145,20 @@ impl Compiled {
             component,
             tier,
             queued: false,
+            modules: Arc::from([]),
+        })))
+    }
+
+    /// Compiled code of a component that imports `modules` (shared
+    /// modules, by import name, compiled to `tier` too). It keeps its
+    /// code: the background compiler would have to optimize the modules
+    /// with it.
+    fn sharing(component: Component, tier: Tier, modules: Arc<[(String, Module)]>) -> Self {
+        Compiled(Arc::new(spin::Mutex::new(Current {
+            component,
+            tier,
+            queued: true,
+            modules,
         })))
     }
 
@@ -147,6 +166,12 @@ impl Compiled {
     pub fn current(&self) -> (Component, Tier) {
         let current = self.0.lock();
         (current.component.clone(), current.tier)
+    }
+
+    /// The shared modules it imports, by import name, which instantiating
+    /// it needs (`crate::shared`).
+    pub(crate) fn modules(&self) -> Arc<[(String, Module)]> {
+        self.0.lock().modules.clone()
     }
 
     /// Take `component`, of `tier`, from now on.
@@ -186,6 +211,8 @@ struct Shared {
     on_disk: AtomicU64,
     /// The components precompiled in the boot image.
     precompiled: Precompiled,
+    /// The shared modules in the boot image, and their code.
+    modules: Modules,
     /// Components found among them.
     in_image: AtomicU64,
     /// Code waiting to go to disk.
@@ -252,6 +279,8 @@ pub(crate) struct FromImage {
     pub signing_key: Option<[u8; 32]>,
     /// The components precompiled in it.
     pub precompiled: Precompiled,
+    /// Its shared modules, with the code it has of them.
+    pub modules: Modules,
 }
 
 /// The compiler component, in a store of its own: the foreground compiler,
@@ -261,6 +290,10 @@ pub(crate) struct Compiler {
     shared: Arc<Shared>,
     instance: Instance,
     store: Store<StoreLimits>,
+    /// Shared modules that did not compile, by import name and tier, with
+    /// how: each is tried once, not again for every component importing it
+    /// (a JavaScript engine takes minutes to fail).
+    failed_modules: Vec<(String, Tier, Attempt)>,
 }
 
 impl Compiler {
@@ -278,6 +311,7 @@ impl Compiler {
         let FromImage {
             signing_key,
             precompiled,
+            modules,
         } = image;
         let (store, instance) = instantiate(compiler_engine, &compiler, COMPILER_MEMORY).await?;
         let fingerprint = match code {
@@ -301,6 +335,7 @@ impl Compiler {
             disk: spin::Mutex::new(None),
             on_disk: AtomicU64::new(0),
             precompiled,
+            modules,
             in_image: AtomicU64::new(0),
             saving: spin::Mutex::default(),
         });
@@ -309,6 +344,7 @@ impl Compiler {
             shared,
             instance,
             store,
+            failed_modules: Vec::new(),
         })
     }
 
@@ -317,6 +353,10 @@ impl Compiler {
     /// for whoever asked: the compiler's own error message, or its trap
     /// (say, running out of memory on a big input).
     pub(crate) async fn compile(&mut self, name: &str, wasm: &Arc<[u8]>) -> Result<Result<Compiled, String>> {
+        let imports = shared::imports(wasm);
+        if !imports.is_empty() {
+            return self.compile_sharing(name, wasm, &imports).await;
+        }
         let platform = self.shared.platform;
         let start = platform.now_ns();
         let key = {
@@ -404,8 +444,193 @@ impl Compiler {
         let component = unsafe { Component::deserialize(self.shared.engines.get(tier), &code)? };
         let compiled = Compiled::new(component, tier);
         self.shared.cache.lock().insert(key, compiled.clone(), code.len());
-        self.shared.save(key, tier, code);
+        if code.len() > cache::MAX_BYTES {
+            // Sealing and writing it would hold the disk (and the shell's
+            // storage calls behind it) for minutes.
+            if self.shared.disk.lock().is_some() {
+                log!(
+                    platform,
+                    "wasm: {name} is too big to keep on disk ({} MiB of code)",
+                    code.len() >> 20,
+                );
+            }
+        } else {
+            self.shared.save(key, tier, code);
+        }
         Ok(Ok(compiled))
+    }
+
+    /// Compile `wasm` (a component called `name`), which imports the
+    /// shared modules `imports` (`crate::shared`): to the tier the modules'
+    /// code is, which is optimized if the boot image has all of them
+    /// precompiled, else the tier components start with. A module with no
+    /// code of that tier yet is compiled first, once for every component
+    /// that imports it. The component is looked up as any other (the
+    /// compile cache, the disk), but its code is never optimized in the
+    /// background.
+    async fn compile_sharing(
+        &mut self,
+        name: &str,
+        wasm: &Arc<[u8]>,
+        imports: &[String],
+    ) -> Result<Result<Compiled, String>> {
+        let platform = self.shared.platform;
+        if let Some(missing) = imports.iter().find(|i| !self.shared.modules.has(i)) {
+            return Ok(Err(format!(
+                "it imports the shared module {missing}, which the boot image does not have"
+            )));
+        }
+        let tier = match imports.iter().all(|i| self.shared.modules.optimized(i)) {
+            true => Tier::Optimized,
+            false => self.code.first_tier(),
+        };
+        // What Winch refuses, Cranelift compiles, modules and component
+        // alike (they share one engine), as in `compile`.
+        Ok(match self.compile_sharing_at(name, wasm, imports, tier).await? {
+            Ok(compiled) => Ok(compiled),
+            Err(Attempt::Refused(winch)) if tier == Tier::Baseline => {
+                let result = self
+                    .compile_sharing_at(name, wasm, imports, Tier::Optimized)
+                    .await?;
+                if result.is_ok() {
+                    log!(
+                        platform,
+                        "wasm: Winch cannot compile {name} ({}), so Cranelift does",
+                        root_cause(&winch),
+                    );
+                }
+                result.map_err(Attempt::message)
+            }
+            Err(e) => Err(e.message()),
+        })
+    }
+
+    /// [`Compiler::compile_sharing`] to code of `tier`. An error says
+    /// whether the compiler refused or trapped.
+    async fn compile_sharing_at(
+        &mut self,
+        name: &str,
+        wasm: &Arc<[u8]>,
+        imports: &[String],
+        tier: Tier,
+    ) -> Result<Result<Compiled, Attempt>> {
+        let platform = self.shared.platform;
+        let start = platform.now_ns();
+        let mut modules = Vec::new();
+        for import in imports {
+            let module = match self.shared.modules.code(import, tier) {
+                Some(module) => module,
+                None => match self.compile_module(import, tier).await? {
+                    Ok(module) => module,
+                    Err(e) => return Ok(Err(e)),
+                },
+            };
+            modules.push((import.clone(), module));
+        }
+        let modules: Arc<[(String, Module)]> = modules.into();
+        let key = self.shared.cache.lock().key(wasm);
+        let found = self.shared.cache.lock().get(&key);
+        if let Some(compiled) = found
+            && compiled.current().1 == tier
+        {
+            log!(
+                platform,
+                "wasm: {name} ({} bytes) is in the compile cache ({}), found in {} us",
+                wasm.len(),
+                key.short(),
+                (platform.now_ns() - start) / 1_000,
+            );
+            return Ok(Ok(compiled));
+        }
+        if let Some((compiled, bytes)) = self.shared.load(name, &key).await
+            && compiled.current().1 == tier
+        {
+            let compiled = Compiled::sharing(compiled.current().0, tier, modules);
+            self.shared.cache.lock().insert(key, compiled.clone(), bytes);
+            log!(
+                platform,
+                "wasm: {name} ({} bytes) was on disk ({} code, {}, sharing {} modules), loaded in {} ms",
+                wasm.len(),
+                tier.name(),
+                key.short(),
+                imports.len(),
+                (platform.now_ns() - start) / 1_000_000,
+            );
+            return Ok(Ok(compiled));
+        }
+        let preempted_before = preemptions();
+        let code = match self.compile_to(name, wasm, tier).await? {
+            Attempt::Compiled(code) => code,
+            failed => return Ok(Err(failed)),
+        };
+        log!(
+            platform,
+            "wasm: compiled {name} ({} bytes) to {} code on the device in {} ms ({} preemptions), sharing {} modules",
+            wasm.len(),
+            tier.name(),
+            (platform.now_ns() - start) / 1_000_000,
+            preemptions() - preempted_before,
+            imports.len(),
+        );
+        // SAFETY: as in `compile`.
+        let component = unsafe { Component::deserialize(self.shared.engines.get(tier), &code)? };
+        let compiled = Compiled::sharing(component, tier, modules);
+        self.shared.cache.lock().insert(key, compiled.clone(), code.len());
+        if code.len() <= cache::MAX_BYTES {
+            self.shared.save(key, tier, code);
+        }
+        Ok(Ok(compiled))
+    }
+
+    /// Compile the shared module components import as `name` to code of
+    /// `tier`, and keep it for every component that imports it. It is not
+    /// kept on disk: a shared module is the size of a JavaScript engine,
+    /// and the boot image has it precompiled where it matters.
+    async fn compile_module(&mut self, name: &str, tier: Tier) -> Result<Result<Module, Attempt>> {
+        if let Some((.., failed)) = self
+            .failed_modules
+            .iter()
+            .find(|(n, t, _)| n == name && *t == tier)
+        {
+            return Ok(Err(failed.clone()));
+        }
+        let platform = self.shared.platform;
+        let start = platform.now_ns();
+        let wasm = self.shared.modules.wasm(name).expect("the caller checked");
+        let short = name.strip_prefix(shared::IMPORT_PREFIX).unwrap_or(name);
+        let short = &short[..short.len().min(12)];
+        let what = format!("the shared module {short}");
+        self.shared.background.lock().foreground = true;
+        let result = self
+            .instance
+            .call_compile_module(&mut self.store, &wasm, tier.into(), &self.shared.engines.target)
+            .await;
+        self.foreground_done();
+        let trapped = result.is_err();
+        let code = match self.result(&format!("compile {what}"), result).await? {
+            Ok(code) => code,
+            Err(e) => {
+                let e = format!("compiling {what}: {e}");
+                let failed = match trapped {
+                    true => Attempt::Trapped(e),
+                    false => Attempt::Refused(e),
+                };
+                self.failed_modules.push((name.into(), tier, failed.clone()));
+                return Ok(Err(failed));
+            }
+        };
+        log!(
+            platform,
+            "wasm: compiled {what} ({} bytes) to {} code on the device in {} ms",
+            wasm.len(),
+            tier.name(),
+            (platform.now_ns() - start) / 1_000_000,
+        );
+        // SAFETY: as in `compile`: the compiler component's output for
+        // this tier's engine.
+        let module = unsafe { Module::deserialize(self.shared.engines.get(tier), &code)? };
+        self.shared.modules.add(&wasm, tier, module.clone());
+        Ok(Ok(module))
     }
 
     /// Have the foreground compiler compile `wasm` (a component called
@@ -416,11 +641,7 @@ impl Compiler {
             .instance
             .call_compile_component(&mut self.store, wasm, tier.into(), &self.shared.engines.target)
             .await;
-        {
-            let mut background = self.shared.background.lock();
-            background.foreground = false;
-            background.foreground_done_ns = self.shared.platform.now_ns();
-        }
+        self.foreground_done();
         let trapped = result.is_err();
         Ok(match self.result(&format!("compile {name}"), result).await? {
             Ok(code) => Attempt::Compiled(code),
@@ -454,6 +675,14 @@ impl Optimizer {
     /// foreground compiler is idle.
     pub(crate) fn started(&self, name: &str, wasm: &Arc<[u8]>, compiled: &Compiled) {
         if self.code != Code::Tiered || !compiled.queue() {
+            return;
+        }
+        if wasm.len() > OPTIMIZE_MAX_BYTES {
+            log!(
+                self.shared.platform,
+                "wasm: {name} ({} bytes) is too big to optimize in the background, so it keeps its baseline code",
+                wasm.len(),
+            );
             return;
         }
         let key = self.shared.cache.lock().key(wasm);
@@ -508,6 +737,14 @@ impl Optimizer {
 }
 
 impl Compiler {
+    /// The foreground compiler is done for now: the background compiler
+    /// may start once it has been idle for [`OPTIMIZE_WHEN_IDLE_NS`].
+    fn foreground_done(&self) {
+        let mut background = self.shared.background.lock();
+        background.foreground = false;
+        background.foreground_done_ns = self.shared.platform.now_ns();
+    }
+
     /// Compose `socket` with `plugs` (see `wit/compiler.wit`).
     pub(crate) async fn compose(
         &mut self,
@@ -515,7 +752,10 @@ impl Compiler {
         socket: &[u8],
         plugs: &[Vec<u8>],
     ) -> Result<Result<Vec<u8>, String>> {
+        // Foreground work, like compiling: the background compiler waits.
+        self.shared.background.lock().foreground = true;
         let result = self.instance.call_compose(&mut self.store, socket, plugs).await;
+        self.foreground_done();
         self.result(&format!("compose {name}"), result).await
     }
 
@@ -720,10 +960,21 @@ where
 
 /// How a compile went: the code, the compiler's error message, or its trap
 /// (as a message; the compiler instance was replaced).
+#[derive(Clone)]
 enum Attempt {
     Compiled(Vec<u8>),
     Refused(String),
     Trapped(String),
+}
+
+impl Attempt {
+    /// What went wrong, for whoever asked.
+    fn message(self) -> String {
+        match self {
+            Attempt::Compiled(code) => format!("compiled to {} bytes", code.len()),
+            Attempt::Refused(e) | Attempt::Trapped(e) => e,
+        }
+    }
 }
 
 /// The root cause in an error message from the compiler component, which

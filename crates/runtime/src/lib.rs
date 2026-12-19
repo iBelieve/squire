@@ -57,6 +57,7 @@ mod init;
 mod instances;
 mod launch;
 pub mod precompiled;
+pub mod shared;
 mod table;
 pub mod virtio;
 
@@ -234,11 +235,15 @@ pub const APP_MEMORY: usize = 64 << 20;
 /// The memory all component instances share, init's included (not the
 /// compilers'). Sized for QEMU's 1 GiB: the kernel heap is about 870 MiB.
 /// The rest goes to the two compilers (256 + 128 MiB), the compile cache
-/// (64 MiB), the compilers' own code (about 50 MiB), and growing memories,
-/// which briefly need their old and new size at once.
+/// (64 MiB), the compilers' own code (about 50 MiB), precompiled code (the
+/// shared JavaScript engine's is about 75 MiB), and growing memories, which
+/// briefly need their old and new size at once.
 pub const INSTANCES_MEMORY: usize = 256 << 20;
 
 /// The compiler's memory limit. It is trusted code, but its input is not.
+/// A JavaScript engine (SpiderMonkey, about 14 MiB of code) would need
+/// about 1 GiB even with Winch, so it is precompiled on the host and shared
+/// by every TypeScript app instead.
 pub const COMPILER_MEMORY: usize = 256 << 20;
 
 /// The background compiler's memory limit, which runs alongside the
@@ -246,6 +251,12 @@ pub const COMPILER_MEMORY: usize = 256 << 20;
 /// the heap together. A component too big to optimize within it keeps its
 /// baseline code.
 pub const BACKGROUND_COMPILER_MEMORY: usize = 128 << 20;
+
+/// The biggest component the background compiler optimizes: what is bigger
+/// keeps its baseline code. Something as big as a JavaScript engine would
+/// take Cranelift over 12 minutes under QEMU, and more memory than the
+/// background compiler gets.
+pub const OPTIMIZE_MAX_BYTES: usize = 4 << 20;
 
 /// Times a guest was preempted: the timer advanced the epoch while it ran,
 /// and it yielded to the scheduler.
@@ -301,8 +312,10 @@ pub unsafe fn boot(
         .iter()
         .find(|f| f.name == CACHE_KEY)
         .and_then(|f| <[u8; 32]>::try_from(f.data).ok());
+    let modules = shared::Modules::new(all_files);
     // SAFETY: the caller vouches for the boot image (see above).
-    let precompiled = unsafe { precompiled::Precompiled::load(&engines, options.code, platform, all_files) };
+    let precompiled =
+        unsafe { precompiled::Precompiled::load(&engines, options.code, platform, all_files, &modules) };
     let args: Vec<String> = options.args.iter().map(ToString::to_string).collect();
     let code = options.code;
     let compiler_engine = compiler.engine.clone();
@@ -317,6 +330,7 @@ pub unsafe fn boot(
             compiler::FromImage {
                 signing_key: cache_key,
                 precompiled,
+                modules,
             },
         )
         .await?;
