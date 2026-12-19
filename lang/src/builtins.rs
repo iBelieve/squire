@@ -31,6 +31,12 @@ pub struct Builtin {
     pub compile: compiled::Compile,
 }
 
+/// Whether the built-in `name` takes its argument `i` for good, rather
+/// than being lent it: `push` its item.
+pub fn owns(name: &str, i: usize) -> bool {
+    name == "push" && i == 1
+}
+
 pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }

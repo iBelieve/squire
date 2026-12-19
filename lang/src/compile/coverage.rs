@@ -145,7 +145,7 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Int(..) => "expr integer",
         Expr::Float(_) => "expr Float",
         Expr::Str(_) => "expr Str",
-        Expr::List(_) => "expr list",
+        Expr::List(..) => "expr list",
         Expr::Var(_) => "expr name",
         Expr::Unary(..) => "expr unary",
         Expr::Binary(..) => "expr binary",
