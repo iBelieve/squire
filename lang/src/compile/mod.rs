@@ -65,12 +65,12 @@ use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::Ty;
 pub use func::FnGen;
-use module::{ModuleBuilder, sub};
+use module::{FuncBody, ModuleBuilder, sub};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use wasm_encoder::{
-    ArrayType, CompositeInnerType, ConstExpr, FieldType, Function, GlobalType, HeapType, RefType,
-    StorageType, StructType, ValType,
+    ArrayType, CompositeInnerType, ConstExpr, FieldType, GlobalType, HeapType, RefType, StorageType,
+    StructType, ValType,
 };
 
 /// Compile `source` to a component in the `squire:console/app` world: its
@@ -104,7 +104,7 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
     let rec = checker.recorded().expect("recording");
     let mut c = Compiler::new(&checker, rec, &[&prelude, &program]);
     c.program(&program)?;
-    link::prune(&c.m.finish()?)
+    c.m.finish()
 }
 
 /// Compile the file of a world (see [`crate::module`]) to a core module:
@@ -163,7 +163,7 @@ pub fn world_module(
             console,
         },
     )?;
-    link::prune(&linked)
+    Ok(linked)
 }
 
 /// Wrap a compiled core module in a component (see [`component`]). The
@@ -404,12 +404,8 @@ impl<'a> Compiler<'a> {
             parts.push(part);
         }
         let main = self.m.add_func(main_ty);
-        let mut f = Function::new([]);
-        for part in parts {
-            f.instruction(&wasm_encoder::Instruction::Call(part));
-        }
-        f.instruction(&wasm_encoder::Instruction::End);
-        self.m.define_func(main, f);
+        let calls: Vec<_> = parts.into_iter().map(wasm_encoder::Instruction::Call).collect();
+        self.m.define_func(main, FuncBody::new([], &calls));
         Ok(main)
     }
 
@@ -419,28 +415,28 @@ impl<'a> Compiler<'a> {
     fn run_export(&mut self, main: u32) {
         use wasm_encoder::{BlockType, Catch, Instruction as I};
         let run = self.m.add_func(rt::ty::run);
-        let mut f = Function::new([]);
         let bytes = ValType::Ref(RefType {
             nullable: true,
             heap_type: HeapType::Concrete(rt::ty::bytes),
         });
-        f.instruction(&I::Block(BlockType::Result(bytes)));
-        f.instruction(&I::TryTable(
-            BlockType::Empty,
-            vec![Catch::One {
-                tag: rt::tag::fail,
-                label: 0,
-            }]
-            .into(),
-        ));
-        f.instruction(&I::Call(main));
-        f.instruction(&I::End);
-        f.instruction(&I::Call(rt::func::ok_result));
-        f.instruction(&I::Return);
-        f.instruction(&I::End);
-        f.instruction(&I::Call(rt::func::err_result));
-        f.instruction(&I::End);
-        self.m.define_func(run, f);
+        let code = [
+            I::Block(BlockType::Result(bytes)),
+            I::TryTable(
+                BlockType::Empty,
+                vec![Catch::One {
+                    tag: rt::tag::fail,
+                    label: 0,
+                }]
+                .into(),
+            ),
+            I::Call(main),
+            I::End,
+            I::Call(rt::func::ok_result),
+            I::Return,
+            I::End,
+            I::Call(rt::func::err_result),
+        ];
+        self.m.define_func(run, FuncBody::new([], &code));
         self.m.export_func("run", run);
     }
 
@@ -566,6 +562,8 @@ impl<'a> Compiler<'a> {
         let func = self.trampoline(name, key.1.clone(), ty)?;
         let (closure, _) = self.fn_types(ty);
         let text = fn_text(&self.fns[name]);
+        // The global names it: it is kept even if no code calls it.
+        self.m.keep(func);
         let mut init = vec![wasm_encoder::Instruction::RefFunc(func)];
         init.extend(
             text.bytes()
@@ -603,13 +601,11 @@ impl<'a> Compiler<'a> {
         let Ty::Fn(params, _) = ty else {
             return Err("not a function".into());
         };
-        let mut f = Function::new([]);
-        for i in 0..params.len() {
-            f.instruction(&wasm_encoder::Instruction::LocalGet(i as u32 + 1));
-        }
-        f.instruction(&wasm_encoder::Instruction::Call(target));
-        f.instruction(&wasm_encoder::Instruction::End);
-        self.m.define_func(index, f);
+        let mut code: Vec<_> = (0..params.len())
+            .map(|i| wasm_encoder::Instruction::LocalGet(i as u32 + 1))
+            .collect();
+        code.push(wasm_encoder::Instruction::Call(target));
+        self.m.define_func(index, FuncBody::new([], &code));
         self.m.declare(index);
         Ok(index)
     }
