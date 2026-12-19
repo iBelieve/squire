@@ -32,8 +32,9 @@
 //! world's async export may suspend; its sync exports and its top-level
 //! code may not.
 //!
-//! A Squire file that names a WIT world, or that starts with `use` lines
-//! naming the interfaces it imports, is a component of its own:
+//! A Squire file that names a WIT world, that starts with `use` lines
+//! naming the interfaces it imports, or that is a service defining its
+//! exports in Squire ([`export`]), is a component of its own:
 //! `squire-mkimage` compiles it ([`compile::world_module`]), and
 //! [`module`] runs it in the interpreter, the reference the compiled glue
 //! is tested against.
@@ -44,6 +45,7 @@ pub mod builtins;
 pub mod check;
 pub mod compile;
 pub mod effects;
+pub mod export;
 pub mod interp;
 pub mod lexer;
 pub mod module;

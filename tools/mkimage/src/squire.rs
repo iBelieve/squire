@@ -8,9 +8,9 @@
 //! code and the compiler's runtime, with no interpreter in it.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use wasmtime::error::Context;
-use wasmtime::{Error, Result};
+use wasmtime::{Error, Result, bail};
 
 /// The component for the Squire file `file`, compiled, with the WIT files
 /// in `wit_dir`.
@@ -19,11 +19,82 @@ pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
     lang::wit::component(&source, wit_dir).map_err(|e| Error::msg(format!("{}: {e}", file.display())))
 }
 
+/// Write the WIT package of each service among `files` to
+/// `<wit_dir>/gen/NAME.wit`, or with `check`, fail if a file there is not
+/// what would be written, or is generated for no service of `files`.
+pub fn wit(wit_dir: &Path, files: &[PathBuf], check: bool) -> Result<()> {
+    wit_in(Path::new("."), wit_dir, files, check)
+}
+
+/// [`wit`], with the paths relative to `root` (and shown as given).
+fn wit_in(root: &Path, wit_dir: &Path, files: &[PathBuf], check: bool) -> Result<()> {
+    let wit_dir = &match root == Path::new(".") {
+        true => wit_dir.to_path_buf(),
+        false => root.join(wit_dir),
+    };
+    let gen_dir = wit_dir.join("gen");
+    let mut wanted = Vec::new();
+    for file in files {
+        let source =
+            fs::read_to_string(root.join(file)).with_context(|| format!("reading {}", file.display()))?;
+        let at = |e: String| Error::msg(format!("{}: {e}", file.display()));
+        let (header, _) = lang::module::header(&source).map_err(at)?;
+        let lang::module::Header::Service(package, uses) = header else {
+            continue;
+        };
+        let (resolve, _) = lang::wit::load_wits_for(&[wit_dir], Some(&package.name)).map_err(at)?;
+        let shown = file.display().to_string();
+        let service = lang::wit::service(&source, &shown, resolve, &package, &uses).map_err(at)?;
+        let name = package
+            .name
+            .split_once(':')
+            .map_or(package.name.as_str(), |(_, n)| n);
+        wanted.push((gen_dir.join(format!("{name}.wit")), service.wit));
+    }
+    let mut stale = Vec::new();
+    for (path, text) in &wanted {
+        if fs::read_to_string(path).ok().as_deref() == Some(text.as_str()) {
+            continue;
+        }
+        match check {
+            true => stale.push(format!("{} is out of date", path.display())),
+            false => {
+                fs::create_dir_all(&gen_dir).with_context(|| format!("making {}", gen_dir.display()))?;
+                fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+                println!("wrote {}", path.display());
+            }
+        }
+    }
+    // Generated files no service makes any more.
+    if let Ok(entries) = fs::read_dir(&gen_dir) {
+        for entry in entries {
+            let path = entry?.path();
+            if wanted.iter().any(|(p, _)| *p == path) {
+                continue;
+            }
+            match check {
+                true => stale.push(format!("{} is made by no service", path.display())),
+                false => {
+                    fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+                    println!("removed {}", path.display());
+                }
+            }
+        }
+    }
+    if !stale.is_empty() {
+        bail!(
+            "generated WIT is out of date:\n  {}\nrun tools/gen-wit.sh to write it again",
+            stale.join("\n  ")
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lang::module::Module;
-    use lang::wit::{describe, load_wit, world_in};
+    use lang::wit::{describe, load_wit};
 
     fn repo() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
@@ -33,15 +104,50 @@ mod tests {
     /// and compiled, as `build` does.
     #[test]
     fn squire_files_check_against_their_worlds() {
-        let (resolve, packages) = load_wit(&repo().join("wit")).unwrap();
         for file in ["components/todo.sq", "system/tests/todo-client.sq"] {
             let source = fs::read_to_string(repo().join(file)).unwrap();
             let (_, _, desc, names) =
-                world_in(&source, resolve.clone(), &packages).unwrap_or_else(|e| panic!("{file}: {e}"));
+                lang::wit::world(&source, &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e}"));
             Module::check(&desc).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert_eq!(names.exports.len(), desc.exports.len());
             compile(&repo().join(file), &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e:#}"));
         }
+    }
+
+    /// The Squire files in these folders of the repository.
+    fn squire_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                squire_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "sq") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The WIT in wit/gen is what the services make: tools/gen-wit.sh
+    /// writes it again.
+    #[test]
+    fn generated_wit_is_up_to_date() {
+        let mut files = Vec::new();
+        for dir in ["components", "apps", "drivers", "system"] {
+            squire_files(&repo().join(dir), &mut files);
+        }
+        files.sort();
+        // Paths as tools/gen-wit.sh gives them, for the files' headers.
+        let root = repo().canonicalize().unwrap();
+        let files: Vec<PathBuf> = files
+            .iter()
+            .map(|f| {
+                f.canonicalize()
+                    .unwrap()
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_path_buf()
+            })
+            .collect();
+        wit_in(&root, Path::new("wit"), &files, true).unwrap();
     }
 
     /// Async functions are lifted and lowered without the async ABI: a

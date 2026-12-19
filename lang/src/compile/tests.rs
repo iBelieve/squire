@@ -1374,6 +1374,7 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
     // With an async import, the store runs async, as the kernel's do.
     let instance = ready(linker.instantiate_async(&mut store, &component)).expect("it instantiates");
     // A file with `use` lines is an app: its `run` is the world's own.
+    // A service's harness calls its first interface.
     let api = match crate::module::header(source).unwrap().0 {
         crate::module::Header::World(world) => Some(match world.as_str() {
             "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
@@ -1381,6 +1382,7 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
             "test:abi/tasks" => "test:abi/tasker@0.1.0",
             other => panic!("no harness for {other}"),
         }),
+        crate::module::Header::Service(..) => Some("test:svc/points@0.1.0"),
         _ => None,
     };
     let api = api.map(|api| instance.get_export_index(&mut store, None, api).expect("the api"));
@@ -1535,6 +1537,146 @@ fn a_file_s_use_lines_make_its_world() {
             .iter()
             .any(|f| f.interface.as_deref() == Some("Later"))
     );
+}
+
+/// A service defines its exports in Squire: the WIT is generated from
+/// them, and both engines run the file alike.
+#[test]
+fn a_service_s_exports_make_its_wit() {
+    use Arg::*;
+    let source = std::fs::read_to_string(world_dir().join("service.sq")).unwrap();
+    let (resolve, _) = world_wit();
+    let crate::module::Header::Service(package, uses) = crate::module::header(&source).unwrap().0 else {
+        panic!("a service")
+    };
+    let service = crate::wit::service(&source, "service.sq", resolve, &package, &uses).unwrap();
+    let want = "\
+// Generated from service.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change service.sq and run it again.
+package test:svc@0.1.0;
+
+/// The types more than one interface uses.
+interface types {
+  /// A shape to draw.
+  variant form {
+    blank,
+    /// Its side.
+    tile(u32),
+    text(string),
+  }
+}
+
+/// Points, and what the host gives back.
+interface points {
+  use types.{form};
+
+  enum hue {
+    warm,
+    cool,
+  }
+
+  /// A point with a color.
+  record point {
+    x: s32,
+    y: s32,
+    label: option<string>,
+    hue: hue,
+  }
+
+  /// A new point.
+  make: func(x: s32, y: s32) -> point;
+
+  shift: func(p: point, by: s32) -> point;
+
+  names: func(xs: list<string>) -> list<string>;
+
+  later: async func(n: u32) -> u32;
+
+  form-of: func(i: u8) -> form;
+
+  area: func(f: form) -> u32;
+}
+
+/// Shapes.
+interface shapes {
+  use types.{form};
+
+  area: func(f: form) -> u32;
+}
+";
+    assert_eq!(service.wit, want, "{}", service.wit);
+    let printed = worlds_agree(
+        &source,
+        &[
+            ("make", vec![S32(1), S32(2)]),
+            ("shift", vec![Prev(0), S32(5)]),
+            ("names", vec![Strs(vec!["a", "b"])]),
+            ("later", vec![U32(41)]),
+            ("form-of", vec![U8(1)]),
+            ("area", vec![Prev(4)]),
+            ("make", vec![S32(0), S32(0)]),
+        ],
+    );
+    assert_eq!(printed, ["made 1", "made 2"]);
+}
+
+/// What a service's exports can get wrong.
+#[test]
+fn a_service_s_exports_are_checked() {
+    let (resolve, packages) = world_wit();
+    let head = "package test:svc@0.1.0\n";
+    let cases = [
+        (
+            "export interface Points {\n    let x = 1\n}\n",
+            "line 3: an interface holds only functions",
+        ),
+        (
+            "record P { x: Int }\nexport interface Points {\n    fn f() -> P { P { x: 1 } }\n}\n",
+            "P is part of the contract, so the file must export it",
+        ),
+        (
+            "export record P { x: Int }\nexport interface Points {\n    fn f() -> Int { 1 }\n}\n",
+            "line 2: P is exported but no interface's functions use it",
+        ),
+        (
+            "export interface Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",
+            "an exported function cannot be generic",
+        ),
+        (
+            "export interface Points {\n    fn f(g: fn(Int) -> Int) -> Int { 1 }\n}\n",
+            "a function value cannot cross a component boundary",
+        ),
+        (
+            "export interface Points {\n    fn f() -> Int { \"no\" }\n}\n",
+            "type error",
+        ),
+        (
+            "export interface points {\n    fn f() -> Int { 1 }\n}\n",
+            "an interface is a type, so Capitalized",
+        ),
+        (
+            "fn f() {\n    export record P { x: Int }\n}\n",
+            "export goes before a top-level record",
+        ),
+        ("export class C { x: Int }\n", "exporting a class or resource"),
+        (
+            "export enum Shape { Dot }\nexport interface Points {\n    fn shape() -> Shape { Dot }\n}\n",
+            "Points.shape and the type Shape would have the same WIT name, shape",
+        ),
+        ("let x = 1\n", "exports no interface"),
+    ];
+    for (body, want) in cases {
+        let source = format!("{head}{body}");
+        let err = crate::wit::world_in(&source, resolve.clone(), &packages)
+            .and_then(|(_, _, desc, _)| crate::module::Module::check(&desc).map(|_| ()))
+            .err()
+            .unwrap_or_else(|| panic!("{body:?} is refused"));
+        assert!(err.contains(want), "{body:?}: {err}");
+    }
+    let err = super::module("package test:svc@0.1.0\nexport interface P {\n    fn f() -> Int { 1 }\n}\n")
+        .err()
+        .unwrap();
+    assert!(err.contains("squire-mkimage"), "{err}");
 }
 
 /// What a file's `use` lines can get wrong, each with a message that

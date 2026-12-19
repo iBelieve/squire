@@ -35,6 +35,13 @@
 //! }
 //! ```
 //!
+//! A service defines what it offers in Squire too: a `package` line, and
+//! `export interface` blocks holding its exported functions, which are
+//! static functions of the interface's type (`Todos.add`). The build
+//! generates the WIT package from them ([`crate::export`]), checked in
+//! under `wit/gen` for other components, and makes its world: those
+//! exports, its `use` lines' imports, and the console if it prints.
+//!
 //! The host tool (`squire-mkimage`) turns the WIT world into a
 //! [`Descriptor`] (the world's types and functions in Squire's terms,
 //! `crate::wit`) and checks the file against it, so a file that does not
@@ -79,6 +86,14 @@ pub struct Descriptor {
     pub types: Vec<TypeDef>,
     pub imports: Vec<Func>,
     pub exports: Vec<Func>,
+    /// Whether the file defines its exports in `export interface` blocks
+    /// ([`crate::export`]): then an interface's export `add` is the
+    /// static function `Todos.add`, and the file defines the types its
+    /// exports use itself.
+    pub service: bool,
+    /// In a service, the types of [`Descriptor::types`] the file defines:
+    /// those of its exported interfaces.
+    pub defined: Vec<String>,
 }
 
 /// A function the world imports or exports.
@@ -102,7 +117,7 @@ pub struct Func {
 /// Squire's words, which a WIT name cannot become.
 const KEYWORDS: &[&str] = &[
     "let", "var", "fn", "record", "enum", "match", "if", "else", "while", "for", "in", "return", "break",
-    "continue", "true", "false", "nil", "self", "use",
+    "continue", "true", "false", "nil", "self", "use", "export",
 ];
 
 /// A WIT name (`wall-clock`) as a Squire value or function name
@@ -143,6 +158,58 @@ pub enum Header {
     /// world) that also imports each interface they name. Only those
     /// interfaces: a file cannot reach a service it does not `use`.
     Uses(Vec<Use>),
+    /// `package squire:todo@0.1.0`, and any `use` lines: a service, which
+    /// exports the interfaces it defines (`export interface Todos { ... }`,
+    /// see [`crate::export`]) and imports what the lines name.
+    Service(Package, Vec<Use>),
+}
+
+/// A service's `package squire:todo@0.1.0` line: the WIT package its
+/// exported interfaces are in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Package {
+    /// The namespace and name (`squire:todo`).
+    pub name: String,
+    /// Its version (`0.1.0`).
+    pub version: String,
+    /// Its line, from 1.
+    pub line: usize,
+}
+
+impl std::fmt::Display for Package {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@{}", self.name, self.version)
+    }
+}
+
+/// A `package` line's text after `package `.
+fn parse_package(text: &str, line: usize) -> Result<Package, String> {
+    let bad = |why: String| {
+        Err(format!(
+            "syntax error: line {line}: {why}: a package line names the service's WIT package and its version, like `package squire:todo@0.1.0`"
+        ))
+    };
+    let text = text.trim();
+    let Some((name, version)) = text.split_once('@') else {
+        return bad(format!("`{text}` has no version"));
+    };
+    match name.split_once(':') {
+        Some((ns, n)) if wit_word(ns) && wit_word(n) => {}
+        _ => return bad(format!("`{name}` is not a package name")),
+    }
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3
+        || !parts
+            .iter()
+            .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    {
+        return bad(format!("`{version}` is not a version of three numbers"));
+    }
+    Ok(Package {
+        name: name.to_string(),
+        version: version.to_string(),
+        line,
+    })
 }
 
 /// One `use` line: `use squire:todo/todos`, `use squire:todo/todos@0.1`,
@@ -284,7 +351,7 @@ pub fn header(source: &str) -> Result<(Header, String), String> {
                         index + 1
                     ));
                 }
-                Header::Uses(_) => {
+                Header::Uses(_) | Header::Service(..) => {
                     return Err(format!(
                         "syntax error: line {}: a file names a world or uses interfaces, not both: the world says what it imports",
                         index + 1
@@ -292,11 +359,30 @@ pub fn header(source: &str) -> Result<(Header, String), String> {
                 }
             }
             blank(&mut out);
+        } else if let Some(text) = trimmed.strip_prefix("package ") {
+            let package = parse_package(text, index + 1)?;
+            header = match header {
+                Header::Program => Header::Service(package, Vec::new()),
+                Header::Uses(uses) => Header::Service(package, uses),
+                Header::Service(..) => {
+                    return Err(format!(
+                        "syntax error: line {}: a file is in one package",
+                        index + 1
+                    ));
+                }
+                Header::World(_) => {
+                    return Err(format!(
+                        "syntax error: line {}: a file names a world or a package, not both",
+                        index + 1
+                    ));
+                }
+            };
+            blank(&mut out);
         } else if let Some(text) = trimmed.strip_prefix("use ") {
             let one = parse_use(text, index + 1)?;
             match &mut header {
                 Header::Program => header = Header::Uses(vec![one]),
-                Header::Uses(uses) => uses.push(one),
+                Header::Uses(uses) | Header::Service(_, uses) => uses.push(one),
                 Header::World(_) => {
                     return Err(format!(
                         "syntax error: line {}: a file names a world or uses interfaces, not both: the world says what it imports",
@@ -328,6 +414,15 @@ pub fn world_of(source: &str) -> Result<(String, String), String> {
 }
 
 impl Descriptor {
+    /// The global name of the function of the file an export calls:
+    /// `add`, or in a service, `Todos.add`.
+    pub fn export_name(&self, func: &Func) -> String {
+        match (&func.interface, self.service) {
+            (Some(interface), true) => format!("{}.{}", type_name(interface), func.name),
+            _ => func.name.clone(),
+        }
+    }
+
     /// The Squire type a WIT type is.
     pub fn squire_type(&self, ty: &AbiType) -> Ty {
         use AbiType::*;
@@ -379,6 +474,10 @@ impl Descriptor {
         };
         for def in &self.types {
             taken(def.name())?;
+            // A service defines its exports' types itself.
+            if self.defined.iter().any(|d| d == def.name()) {
+                continue;
+            }
             match def {
                 TypeDef::Record { name, fields } => {
                     _ = write!(out, "record {name} {{");
@@ -483,7 +582,67 @@ pub struct Checked {
 /// Parse and check `desc`'s file with `checker`, and check that it
 /// defines every export with the type the world gives it.
 pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, String> {
-    let (head, source) = header(&desc.source)?;
+    let blocks = check_file(desc, checker)?;
+    for func in &desc.exports {
+        let want = Scheme::mono(desc.fn_type(func));
+        let name = desc.export_name(func);
+        let defined = checker.globals().get(name.as_str());
+        let ok = defined.is_some_and(|g| {
+            g.kind == Kind::Fn
+                && checker.zonk(&g.scheme.ty).erased() == want.ty.erased()
+                && g.scheme.params.is_empty()
+        });
+        if !ok {
+            let found = match defined {
+                Some(g) => format!(", not {}", g.scheme),
+                None => String::new(),
+            };
+            return Err(format!(
+                "the world exports {name}, so the file needs a function {name} : {want}{found}"
+            ));
+        }
+        if !func.is_async
+            && let Some(g) = defined
+            && g.scheme.suspends()
+        {
+            return Err(format!(
+                "type error: {name} suspends, but the world exports it as a func, not an async func: only an async func can wait"
+            ));
+        }
+    }
+    Ok(Checked { blocks })
+}
+
+/// A file's code, without its header lines (blanked) and, in a service,
+/// with its exports taken out ([`crate::export::rewrite`]).
+pub fn body(source: &str) -> Result<(Header, String), String> {
+    let (head, body) = header(source)?;
+    match head {
+        Header::Service(..) => Ok((head, crate::export::rewrite(&body)?.0)),
+        _ => Ok((head, body)),
+    }
+}
+
+/// Which of the functions of these global names (`Todos.add`) can
+/// suspend, once `desc`'s file is checked (its exports are not).
+pub fn suspends(desc: &Descriptor, names: &[String]) -> Result<Vec<bool>, String> {
+    let mut checker = Checker::default();
+    check_file(desc, &mut checker)?;
+    Ok(names
+        .iter()
+        .map(|name| {
+            checker
+                .globals()
+                .get(name.as_str())
+                .is_some_and(|g| g.scheme.suspends())
+        })
+        .collect())
+}
+
+/// Parse and check the prelude, the code for `desc`'s imports and its
+/// file, with `checker`.
+fn check_file(desc: &Descriptor, checker: &mut Checker) -> Result<Vec<Block>, String> {
+    let (head, source) = body(&desc.source)?;
     if head == Header::Program {
         return Err("a Squire module starts with the world it implements, like `world squire:todo/service`, or with use lines naming the interfaces it uses, like `use squire:todo/todos`".into());
     }
@@ -514,34 +673,7 @@ pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, 
         })?;
         blocks.push(block);
     }
-    for func in &desc.exports {
-        let want = Scheme::mono(desc.fn_type(func));
-        let name = &func.name;
-        let defined = checker.globals().get(name.as_str());
-        let ok = defined.is_some_and(|g| {
-            g.kind == Kind::Fn
-                && checker.zonk(&g.scheme.ty).erased() == want.ty.erased()
-                && g.scheme.params.is_empty()
-        });
-        if !ok {
-            let found = match defined {
-                Some(g) => format!(", not {}", g.scheme),
-                None => String::new(),
-            };
-            return Err(format!(
-                "the world exports {name}, so the file needs a function {name} : {want}{found}"
-            ));
-        }
-        if !func.is_async
-            && let Some(g) = defined
-            && g.scheme.suspends()
-        {
-            return Err(format!(
-                "type error: {name} suspends, but the world exports it as a func, not an async func: only an async func can wait"
-            ));
-        }
-    }
-    Ok(Checked { blocks })
+    Ok(blocks)
 }
 
 impl Module {
@@ -550,7 +682,11 @@ impl Module {
     pub fn check(desc: &Descriptor) -> Result<Module, String> {
         let mut checker = Checker::default();
         let programs = check_world(desc, &mut checker)?.blocks;
-        let exports = desc.exports.iter().map(|f| Rc::from(f.name.as_str())).collect();
+        let exports = desc
+            .exports
+            .iter()
+            .map(|f| Rc::from(desc.export_name(f).as_str()))
+            .collect();
         let mut interp = Interp::default();
         interp.max_steps = u64::MAX;
         Ok(Module {
@@ -642,6 +778,7 @@ mod tests {
                     is_async: false,
                 },
             ],
+            ..Descriptor::default()
         }
     }
 

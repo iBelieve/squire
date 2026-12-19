@@ -102,6 +102,11 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
                     .into(),
             );
         }
+        crate::module::Header::Service(package, _) => {
+            return Err(format!(
+                "this file is a service in package {package}: squire build compiles programs for now, and squire-mkimage compiles a service"
+            ));
+        }
     }
     let prelude = parse(PRELUDE).map_err(|e| format!("the prelude: {}", e.message))?;
     let program = parse(source).map_err(|e| format!("syntax error: {e}"))?;
@@ -159,7 +164,7 @@ pub fn world_module(
     }
     let start = wit::start(&mut c, main);
     for (func, name) in desc.exports.iter().zip(&names.exports) {
-        let fn_name = Rc::from(func.name.as_str());
+        let fn_name = Rc::from(desc.export_name(func).as_str());
         let target = c.instance(&fn_name, vec![], vec![])?;
         // An async export that can suspend runs as tasks, to the end.
         let target = match checker.globals()[&fn_name].scheme.suspends() {
