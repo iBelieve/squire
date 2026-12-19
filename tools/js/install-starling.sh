@@ -73,6 +73,9 @@ rustup toolchain install "$STARLING_BETA" --profile minimal --target wasm32-wasi
 
 src="$dir/src"
 if [[ ! -d "$src/.git" ]]; then
+    # A checkout without its .git (a CI cache of target/ keeps files, not
+    # repositories) is no use: clone afresh.
+    rm -rf "$src"
     git clone --quiet "$STARLING_REPO" "$src"
 fi
 git -C "$src" fetch --quiet origin "$STARLING_COMMIT"
