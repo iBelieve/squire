@@ -28,6 +28,7 @@ pub enum Value {
     /// as many as it has, with the rest zero.
     Sized(Width, u64),
     Float(f64),
+    Char(char),
     Str(Rc<str>),
     /// Bytes are shared and can change, like lists.
     Bytes(Rc<RefCell<Vec<u8>>>),
@@ -318,6 +319,7 @@ impl Value {
     pub fn display(&self) -> String {
         match self {
             Value::Str(s) => s.to_string(),
+            Value::Char(c) => c.to_string(),
             _ => self.repr(),
         }
     }
@@ -362,6 +364,7 @@ impl Value {
                 }
                 out.push_str("])");
             }
+            Value::Char(c) => _ = write!(out, "{c:?}"),
             Value::Str(s) => _ = write!(out, "{:?}", &**s),
             Value::List(items) => {
                 // A list may hold itself.
@@ -499,6 +502,7 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
         }
         (Value::Float(a), Value::Float(b)) => a == b,
         (Value::Int(a), Value::Float(b)) | (Value::Float(b), Value::Int(a)) => *a as f64 == *b,
+        (Value::Char(a), Value::Char(b)) => a == b,
         (Value::Str(a), Value::Str(b)) => a == b,
         (Value::Range(a, b), Value::Range(c, d)) => (a, b) == (c, d),
         (Value::List(a), Value::List(b)) => {

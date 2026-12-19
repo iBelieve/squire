@@ -26,7 +26,7 @@ fn parsed(ys: List<Str>) -> Result<Int, Str> {
     Ok(sum)
 }
 fn parse(s: Str) -> Result<Int, Str> {
-    if s == "x" { Err("not a number") } else { Ok(len(s)) }
+    if s == "x" { Err("not a number") } else { Ok(s.byte_len()) }
 }
 var words = ["a", "x", "bb"]
 print("? left", parsed(words))

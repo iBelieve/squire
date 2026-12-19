@@ -25,71 +25,71 @@ let a_int: Int = -9000000000000000000
 let b_int: Int = 7
 let n_int: Int = 3
 print("U8", a_u8 + b_u8, a_u8 - b_u8, b_u8 * b_u8, a_u8 / b_u8, a_u8 % b_u8, a_u8 == b_u8, a_u8 != b_u8, a_u8 < b_u8, a_u8 <= b_u8, a_u8 > b_u8, a_u8 >= b_u8, a_u8 & b_u8, a_u8 | b_u8, a_u8 ^ b_u8, !a_u8)
-print("U8 built-ins", min(a_u8, b_u8), max(a_u8, b_u8), abs(a_u8), hex(a_u8), float(a_u8), int(b_u8), str(a_u8), wrapping_add(a_u8, a_u8), wrapping_sub(b_u8, a_u8), wrapping_mul(a_u8, a_u8), signed(a_u8))
+print("U8 built-ins", min(a_u8, b_u8), max(a_u8, b_u8), a_u8.abs(), a_u8.hex(), float(a_u8), int(b_u8), str(a_u8), a_u8.wrapping_add(a_u8), b_u8.wrapping_sub(a_u8), a_u8.wrapping_mul(a_u8), a_u8.signed())
 print("U8 to", u8(b_u8), u16(b_u8), u32(b_u8), u64(b_u8), s8(b_u8), s16(b_u8), s32(b_u8), int(b_u8))
 print("U8 shifts", a_u8 << n_u8, a_u8 << n_u16, a_u8 << n_u32, a_u8 << n_u64, a_u8 << n_s8, a_u8 << n_s16, a_u8 << n_s32, a_u8 << n_int)
 print("U8 shifts", a_u8 >> n_u8, a_u8 >> n_u16, a_u8 >> n_u32, a_u8 >> n_u64, a_u8 >> n_s8, a_u8 >> n_s16, a_u8 >> n_s32, a_u8 >> n_int)
 print(match a_u8 { 7 => "seven", 200 => "a", _ => "other" }, match b_u8 { 7 => "seven", _ => "other" })
 drop(a_u8)
-print([a_u8, b_u8], sort([a_u8, b_u8, n_u8]), "{a_u8}")
+print([a_u8, b_u8], [a_u8, b_u8, n_u8].sort(), "{a_u8}")
 print("U16", a_u16 + b_u16, a_u16 - b_u16, b_u16 * b_u16, a_u16 / b_u16, a_u16 % b_u16, a_u16 == b_u16, a_u16 != b_u16, a_u16 < b_u16, a_u16 <= b_u16, a_u16 > b_u16, a_u16 >= b_u16, a_u16 & b_u16, a_u16 | b_u16, a_u16 ^ b_u16, !a_u16)
-print("U16 built-ins", min(a_u16, b_u16), max(a_u16, b_u16), abs(a_u16), hex(a_u16), float(a_u16), int(b_u16), str(a_u16), wrapping_add(a_u16, a_u16), wrapping_sub(b_u16, a_u16), wrapping_mul(a_u16, a_u16), signed(a_u16))
+print("U16 built-ins", min(a_u16, b_u16), max(a_u16, b_u16), a_u16.abs(), a_u16.hex(), float(a_u16), int(b_u16), str(a_u16), a_u16.wrapping_add(a_u16), b_u16.wrapping_sub(a_u16), a_u16.wrapping_mul(a_u16), a_u16.signed())
 print("U16 to", u8(b_u16), u16(b_u16), u32(b_u16), u64(b_u16), s8(b_u16), s16(b_u16), s32(b_u16), int(b_u16))
 print("U16 shifts", a_u16 << n_u8, a_u16 << n_u16, a_u16 << n_u32, a_u16 << n_u64, a_u16 << n_s8, a_u16 << n_s16, a_u16 << n_s32, a_u16 << n_int)
 print("U16 shifts", a_u16 >> n_u8, a_u16 >> n_u16, a_u16 >> n_u32, a_u16 >> n_u64, a_u16 >> n_s8, a_u16 >> n_s16, a_u16 >> n_s32, a_u16 >> n_int)
 print(match a_u16 { 7 => "seven", 60000 => "a", _ => "other" }, match b_u16 { 7 => "seven", _ => "other" })
 drop(a_u16)
-print([a_u16, b_u16], sort([a_u16, b_u16, n_u16]), "{a_u16}")
+print([a_u16, b_u16], [a_u16, b_u16, n_u16].sort(), "{a_u16}")
 print("U32", a_u32 + b_u32, a_u32 - b_u32, b_u32 * b_u32, a_u32 / b_u32, a_u32 % b_u32, a_u32 == b_u32, a_u32 != b_u32, a_u32 < b_u32, a_u32 <= b_u32, a_u32 > b_u32, a_u32 >= b_u32, a_u32 & b_u32, a_u32 | b_u32, a_u32 ^ b_u32, !a_u32)
-print("U32 built-ins", min(a_u32, b_u32), max(a_u32, b_u32), abs(a_u32), hex(a_u32), float(a_u32), int(b_u32), str(a_u32), wrapping_add(a_u32, a_u32), wrapping_sub(b_u32, a_u32), wrapping_mul(a_u32, a_u32), signed(a_u32))
+print("U32 built-ins", min(a_u32, b_u32), max(a_u32, b_u32), a_u32.abs(), a_u32.hex(), float(a_u32), int(b_u32), str(a_u32), a_u32.wrapping_add(a_u32), b_u32.wrapping_sub(a_u32), a_u32.wrapping_mul(a_u32), a_u32.signed())
 print("U32 to", u8(b_u32), u16(b_u32), u32(b_u32), u64(b_u32), s8(b_u32), s16(b_u32), s32(b_u32), int(b_u32))
 print("U32 shifts", a_u32 << n_u8, a_u32 << n_u16, a_u32 << n_u32, a_u32 << n_u64, a_u32 << n_s8, a_u32 << n_s16, a_u32 << n_s32, a_u32 << n_int)
 print("U32 shifts", a_u32 >> n_u8, a_u32 >> n_u16, a_u32 >> n_u32, a_u32 >> n_u64, a_u32 >> n_s8, a_u32 >> n_s16, a_u32 >> n_s32, a_u32 >> n_int)
 print(match a_u32 { 7 => "seven", 4000000000 => "a", _ => "other" }, match b_u32 { 7 => "seven", _ => "other" })
 drop(a_u32)
-print([a_u32, b_u32], sort([a_u32, b_u32, n_u32]), "{a_u32}")
+print([a_u32, b_u32], [a_u32, b_u32, n_u32].sort(), "{a_u32}")
 print("U64", a_u64 + b_u64, a_u64 - b_u64, b_u64 * b_u64, a_u64 / b_u64, a_u64 % b_u64, a_u64 == b_u64, a_u64 != b_u64, a_u64 < b_u64, a_u64 <= b_u64, a_u64 > b_u64, a_u64 >= b_u64, a_u64 & b_u64, a_u64 | b_u64, a_u64 ^ b_u64, !a_u64)
-print("U64 built-ins", min(a_u64, b_u64), max(a_u64, b_u64), abs(a_u64), hex(a_u64), float(a_u64), int(b_u64), str(a_u64), wrapping_add(a_u64, a_u64), wrapping_sub(b_u64, a_u64), wrapping_mul(a_u64, a_u64), signed(a_u64))
+print("U64 built-ins", min(a_u64, b_u64), max(a_u64, b_u64), a_u64.abs(), a_u64.hex(), float(a_u64), int(b_u64), str(a_u64), a_u64.wrapping_add(a_u64), b_u64.wrapping_sub(a_u64), a_u64.wrapping_mul(a_u64), a_u64.signed())
 print("U64 to", u8(b_u64), u16(b_u64), u32(b_u64), u64(b_u64), s8(b_u64), s16(b_u64), s32(b_u64), int(b_u64))
 print("U64 shifts", a_u64 << n_u8, a_u64 << n_u16, a_u64 << n_u32, a_u64 << n_u64, a_u64 << n_s8, a_u64 << n_s16, a_u64 << n_s32, a_u64 << n_int)
 print("U64 shifts", a_u64 >> n_u8, a_u64 >> n_u16, a_u64 >> n_u32, a_u64 >> n_u64, a_u64 >> n_s8, a_u64 >> n_s16, a_u64 >> n_s32, a_u64 >> n_int)
 print(match a_u64 { 7 => "seven", 18000000000000000000 => "a", _ => "other" }, match b_u64 { 7 => "seven", _ => "other" })
 drop(a_u64)
-print([a_u64, b_u64], sort([a_u64, b_u64, n_u64]), "{a_u64}")
+print([a_u64, b_u64], [a_u64, b_u64, n_u64].sort(), "{a_u64}")
 print("S8", a_s8 + b_s8, a_s8 - b_s8, b_s8 * b_s8, a_s8 / b_s8, a_s8 % b_s8, a_s8 == b_s8, a_s8 != b_s8, a_s8 < b_s8, a_s8 <= b_s8, a_s8 > b_s8, a_s8 >= b_s8, a_s8 & b_s8, a_s8 | b_s8, a_s8 ^ b_s8, !a_s8, -a_s8)
-print("S8 built-ins", min(a_s8, b_s8), max(a_s8, b_s8), abs(a_s8), hex(a_s8), float(a_s8), int(b_s8), str(a_s8), wrapping_add(a_s8, a_s8), wrapping_sub(b_s8, a_s8), wrapping_mul(a_s8, a_s8), unsigned(a_s8))
+print("S8 built-ins", min(a_s8, b_s8), max(a_s8, b_s8), a_s8.abs(), a_s8.hex(), float(a_s8), int(b_s8), str(a_s8), a_s8.wrapping_add(a_s8), b_s8.wrapping_sub(a_s8), a_s8.wrapping_mul(a_s8), a_s8.unsigned())
 print("S8 to", u8(b_s8), u16(b_s8), u32(b_s8), u64(b_s8), s8(b_s8), s16(b_s8), s32(b_s8), int(b_s8))
 print("S8 shifts", a_s8 << n_u8, a_s8 << n_u16, a_s8 << n_u32, a_s8 << n_u64, a_s8 << n_s8, a_s8 << n_s16, a_s8 << n_s32, a_s8 << n_int)
 print("S8 shifts", a_s8 >> n_u8, a_s8 >> n_u16, a_s8 >> n_u32, a_s8 >> n_u64, a_s8 >> n_s8, a_s8 >> n_s16, a_s8 >> n_s32, a_s8 >> n_int)
 print(match a_s8 { 7 => "seven", -100 => "a", _ => "other" }, match b_s8 { 7 => "seven", _ => "other" })
 drop(a_s8)
-print([a_s8, b_s8], sort([a_s8, b_s8, n_s8]), "{a_s8}")
+print([a_s8, b_s8], [a_s8, b_s8, n_s8].sort(), "{a_s8}")
 print("S16", a_s16 + b_s16, a_s16 - b_s16, b_s16 * b_s16, a_s16 / b_s16, a_s16 % b_s16, a_s16 == b_s16, a_s16 != b_s16, a_s16 < b_s16, a_s16 <= b_s16, a_s16 > b_s16, a_s16 >= b_s16, a_s16 & b_s16, a_s16 | b_s16, a_s16 ^ b_s16, !a_s16, -a_s16)
-print("S16 built-ins", min(a_s16, b_s16), max(a_s16, b_s16), abs(a_s16), hex(a_s16), float(a_s16), int(b_s16), str(a_s16), wrapping_add(a_s16, a_s16), wrapping_sub(b_s16, a_s16), wrapping_mul(a_s16, a_s16), unsigned(a_s16))
+print("S16 built-ins", min(a_s16, b_s16), max(a_s16, b_s16), a_s16.abs(), a_s16.hex(), float(a_s16), int(b_s16), str(a_s16), a_s16.wrapping_add(a_s16), b_s16.wrapping_sub(a_s16), a_s16.wrapping_mul(a_s16), a_s16.unsigned())
 print("S16 to", u8(b_s16), u16(b_s16), u32(b_s16), u64(b_s16), s8(b_s16), s16(b_s16), s32(b_s16), int(b_s16))
 print("S16 shifts", a_s16 << n_u8, a_s16 << n_u16, a_s16 << n_u32, a_s16 << n_u64, a_s16 << n_s8, a_s16 << n_s16, a_s16 << n_s32, a_s16 << n_int)
 print("S16 shifts", a_s16 >> n_u8, a_s16 >> n_u16, a_s16 >> n_u32, a_s16 >> n_u64, a_s16 >> n_s8, a_s16 >> n_s16, a_s16 >> n_s32, a_s16 >> n_int)
 print(match a_s16 { 7 => "seven", -30000 => "a", _ => "other" }, match b_s16 { 7 => "seven", _ => "other" })
 drop(a_s16)
-print([a_s16, b_s16], sort([a_s16, b_s16, n_s16]), "{a_s16}")
+print([a_s16, b_s16], [a_s16, b_s16, n_s16].sort(), "{a_s16}")
 print("S32", a_s32 + b_s32, a_s32 - b_s32, b_s32 * b_s32, a_s32 / b_s32, a_s32 % b_s32, a_s32 == b_s32, a_s32 != b_s32, a_s32 < b_s32, a_s32 <= b_s32, a_s32 > b_s32, a_s32 >= b_s32, a_s32 & b_s32, a_s32 | b_s32, a_s32 ^ b_s32, !a_s32, -a_s32)
-print("S32 built-ins", min(a_s32, b_s32), max(a_s32, b_s32), abs(a_s32), hex(a_s32), float(a_s32), int(b_s32), str(a_s32), wrapping_add(a_s32, a_s32), wrapping_sub(b_s32, a_s32), wrapping_mul(a_s32, a_s32), unsigned(a_s32))
+print("S32 built-ins", min(a_s32, b_s32), max(a_s32, b_s32), a_s32.abs(), a_s32.hex(), float(a_s32), int(b_s32), str(a_s32), a_s32.wrapping_add(a_s32), b_s32.wrapping_sub(a_s32), a_s32.wrapping_mul(a_s32), a_s32.unsigned())
 print("S32 to", u8(b_s32), u16(b_s32), u32(b_s32), u64(b_s32), s8(b_s32), s16(b_s32), s32(b_s32), int(b_s32))
 print("S32 shifts", a_s32 << n_u8, a_s32 << n_u16, a_s32 << n_u32, a_s32 << n_u64, a_s32 << n_s8, a_s32 << n_s16, a_s32 << n_s32, a_s32 << n_int)
 print("S32 shifts", a_s32 >> n_u8, a_s32 >> n_u16, a_s32 >> n_u32, a_s32 >> n_u64, a_s32 >> n_s8, a_s32 >> n_s16, a_s32 >> n_s32, a_s32 >> n_int)
 print(match a_s32 { 7 => "seven", -2000000000 => "a", _ => "other" }, match b_s32 { 7 => "seven", _ => "other" })
 drop(a_s32)
-print([a_s32, b_s32], sort([a_s32, b_s32, n_s32]), "{a_s32}")
+print([a_s32, b_s32], [a_s32, b_s32, n_s32].sort(), "{a_s32}")
 print("Int", a_int + b_int, a_int - b_int, b_int * b_int, a_int / b_int, a_int % b_int, a_int == b_int, a_int != b_int, a_int < b_int, a_int <= b_int, a_int > b_int, a_int >= b_int, a_int & b_int, a_int | b_int, a_int ^ b_int, !a_int, -a_int)
-print("Int built-ins", min(a_int, b_int), max(a_int, b_int), abs(a_int), hex(a_int), float(a_int), int(b_int), str(a_int), wrapping_add(a_int, a_int), wrapping_sub(b_int, a_int), wrapping_mul(a_int, a_int), unsigned(a_int))
+print("Int built-ins", min(a_int, b_int), max(a_int, b_int), a_int.abs(), a_int.hex(), float(a_int), int(b_int), str(a_int), a_int.wrapping_add(a_int), b_int.wrapping_sub(a_int), a_int.wrapping_mul(a_int), a_int.unsigned())
 print("Int to", u8(b_int), u16(b_int), u32(b_int), u64(b_int), s8(b_int), s16(b_int), s32(b_int), int(b_int))
 print("Int shifts", a_int << n_u8, a_int << n_u16, a_int << n_u32, a_int << n_u64, a_int << n_s8, a_int << n_s16, a_int << n_s32, a_int << n_int)
 print("Int shifts", a_int >> n_u8, a_int >> n_u16, a_int >> n_u32, a_int >> n_u64, a_int >> n_s8, a_int >> n_s16, a_int >> n_s32, a_int >> n_int)
 print(match a_int { 7 => "seven", -9000000000000000000 => "a", _ => "other" }, match b_int { 7 => "seven", _ => "other" })
 drop(a_int)
-print([a_int, b_int], sort([a_int, b_int, n_int]), "{a_int}")
-print(hex(255), hex(-1), hex(u8(10)), hex(s16(-2)), hex(u64(1)), wrapping_add(255, 1))
-print(int(u64(9223372036854775807)), float(u64(18446744073709551615)), signed(u64(18446744073709551615)), unsigned(-1))
+print([a_int, b_int], [a_int, b_int, n_int].sort(), "{a_int}")
+print((255).hex(), (-1).hex(), u8(10).hex(), s16(-2).hex(), u64(1).hex(), (255).wrapping_add(1))
+print(int(u64(9223372036854775807)), float(u64(18446744073709551615)), u64(18446744073709551615).signed(), (-1).unsigned())
 let int_min: Int = -9223372036854775808
 let s8_min: S8 = -128
 print(int_min % -1, s8_min % -1, int_min / 1)
@@ -487,7 +487,7 @@ let m: S8 = 127
 let z: S8 = -128
 let o: S8 = 1
 let zero: S8 = 0
-print(abs(z))
+print(z.abs())
 ---
 let m: S8 = 127
 let z: S8 = -128
@@ -589,7 +589,7 @@ let m: S16 = 32767
 let z: S16 = -32768
 let o: S16 = 1
 let zero: S16 = 0
-print(abs(z))
+print(z.abs())
 ---
 let m: S16 = 32767
 let z: S16 = -32768
@@ -691,7 +691,7 @@ let m: S32 = 2147483647
 let z: S32 = -2147483648
 let o: S32 = 1
 let zero: S32 = 0
-print(abs(z))
+print(z.abs())
 ---
 let m: S32 = 2147483647
 let z: S32 = -2147483648
@@ -793,7 +793,7 @@ let m: Int = 9223372036854775807
 let z: Int = -9223372036854775808
 let o: Int = 1
 let zero: Int = 0
-print(abs(z))
+print(z.abs())
 ---
 let m: Int = 9223372036854775807
 let z: Int = -9223372036854775808

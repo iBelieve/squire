@@ -328,7 +328,7 @@ pub fn not(f: &mut FnGen, width: Width) {
     normalize(f, width);
 }
 
-/// `abs(a)`.
+/// `a.abs()`.
 pub fn abs(c: &mut Compiler, f: &mut FnGen, width: Width) -> Gen {
     if width == Width::S64 {
         f.emit(I::Call(rt::func::abs));
@@ -413,12 +413,12 @@ pub fn convert(c: &mut Compiler, f: &mut FnGen, from: Width, to: Width, who: &'s
     Ok(())
 }
 
-/// `signed(x)` and `unsigned(x)`: the same bits, as `to`.
+/// `x.signed()` and `x.unsigned()`: the same bits, as `to`.
 pub fn reinterpret(f: &mut FnGen, to: Width) {
     normalize(f, to);
 }
 
-/// `wrapping_add(a, b)` and the like: `op` on the i64s, cut to `width`.
+/// `a.wrapping_add(b)` and the like: `op` on the i64s, cut to `width`.
 pub fn wrapping(f: &mut FnGen, op: BinOp, width: Width) {
     f.emit(match op {
         BinOp::Add => I::I64Add,
@@ -437,7 +437,7 @@ pub fn to_float(f: &mut FnGen, width: Width) {
     });
 }
 
-/// `hex(x)`: an Int's bits in hex (two's complement), a sized integer's
+/// `x.hex()`: an Int's bits in hex (two's complement), a sized integer's
 /// with all its digits.
 pub fn hex(f: &mut FnGen, width: Width) {
     if width == Width::S64 {
