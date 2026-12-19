@@ -51,7 +51,11 @@ os=linux
 
 if [[ -z "${WASI_SDK_PATH:-}" ]]; then
     WASI_SDK_PATH="$dir/wasi-sdk-$WASI_SDK_VERSION.0-$arch-$os"
-    if [[ ! -d "$WASI_SDK_PATH" ]]; then
+    # Whole, or not at all: a CI cache of target/ can bring back a
+    # WASI-SDK without its C++ headers, and the build then falls back to
+    # the system's clang.
+    if [[ ! -x "$WASI_SDK_PATH/bin/clang++" || ! -f "$WASI_SDK_PATH/share/wasi-sysroot/include/wasm32-wasip2/eh/c++/v1/optional" ]]; then
+        rm -rf "$WASI_SDK_PATH"
         echo "downloading WASI-SDK $WASI_SDK_VERSION" >&2
         curl -fsSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-$WASI_SDK_VERSION/wasi-sdk-$WASI_SDK_VERSION.0-$arch-$os.tar.gz" |
             tar xz -C "$dir"
