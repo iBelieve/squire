@@ -1,0 +1,904 @@
+;; The runtime of compiled Squire programs: what every program needs that is
+;; the same for every program. The compiler (`src/compile`) puts its own
+;; types, functions and globals after these, and calls these by the indices
+;; `build.rs` finds for their names (`rt::func::concat` and so on).
+;;
+;; Strings are GC arrays of UTF-8 bytes ($bytes), never changed once made.
+;; Bytes ($buf) are a struct of their length and such an array, like lists.
+;; Sized integers are i64s holding their value (a U64 its bits).
+;; A list is a struct of its length and a GC array with room for more; the
+;; lists of Str, Int and Float are defined here because the runtime makes
+;; them (split, ranges, sorting), and the compiler uses these types for them.
+;;
+;; Errors a program can hit at run time (an index out of range, an Int
+;; overflowing) throw $fail with the message the interpreter would give.
+;; `run` catches it and returns it as its error.
+;;
+;; Number formatting and parsing are `fmt.rs`, in linear memory: these
+;; functions copy bytes there and back.
+(module
+  (type $bytes (array (mut i8)))
+  (type $arr_str (array (mut (ref null $bytes))))
+  (type $list_str (struct (field $len (mut i32)) (field $items (mut (ref null $arr_str)))))
+  (type $arr_int (array (mut i64)))
+  (type $list_int (struct (field $len (mut i32)) (field $items (mut (ref null $arr_int)))))
+  (type $arr_float (array (mut f64)))
+  (type $list_float (struct (field $len (mut i32)) (field $items (mut (ref null $arr_float)))))
+  (type $range (struct (field $start i64) (field $end i64)))
+  ;; Bytes: like a list, its length and an array with room for more.
+  (type $buf (struct (field $len (mut i32)) (field $items (mut (ref null $bytes)))))
+  ;; The type of the `run` export, which the component model lifts: it must
+  ;; be in a recursion group of its own (the program's types share one).
+  (type $run (func (param i32 i32) (result i32)))
+
+  (import "squire:console/console@0.1.0" "print" (func $console_print (param i32 i32)))
+  (import "fmt" "memory" (memory 0))
+  (import "fmt" "sq_scratch" (func $scratch (param i32) (result i32)))
+  (import "fmt" "sq_fmt_float" (func $sq_fmt_float (param f64 i32) (result i32)))
+  (import "fmt" "sq_fmt_float_plain" (func $sq_fmt_float_plain (param f64 i32) (result i32)))
+  (import "fmt" "sq_fmt_int" (func $sq_fmt_int (param i64 i32) (result i32)))
+  (import "fmt" "sq_fmt_u64" (func $sq_fmt_u64 (param i64 i32) (result i32)))
+  (import "fmt" "sq_fmt_hex" (func $sq_fmt_hex (param i64 i32 i32) (result i32)))
+  (import "fmt" "sq_utf8" (func $sq_utf8 (param i32 i32) (result i32)))
+  (import "fmt" "sq_debug_str" (func $sq_debug_str (param i32 i32 i32) (result i32)))
+  (import "fmt" "sq_parse_int" (func $sq_parse_int (param i32 i32 i32) (result i32)))
+  (import "fmt" "sq_parse_float" (func $sq_parse_float (param i32 i32 i32) (result i32)))
+  (import "fmt" "sq_fmod" (func $fmod (param f64 f64) (result f64)))
+
+  ;; A run-time error, and its message.
+  (tag $fail (param (ref null $bytes)))
+
+  (data $d_overflow "Int overflow")
+  (data $d_in " in ")
+  (data $d_div0 "division by zero")
+  (data $d_index "index ")
+  (data $d_out_of_range " is out of range (the length is ")
+  (data $d_close ")")
+  (data $d_pop "pop: the list is empty")
+  (data $d_push_long "push: lists and strings can hold at most 1048576 items")
+  (data $d_list_long "lists can hold at most 1048576 items")
+  (data $d_str_long "strings can be at most 1 MiB")
+  (data $d_not_int " is not an Int")
+  (data $d_not_float " is not a Float")
+  (data $d_int "int: ")
+  (data $d_float "float: ")
+  (data $d_no_fit " does not fit in an Int")
+  (data $d_split "split: the separator is empty")
+  (data $d_abs "abs: Int overflow")
+  (data $d_slice "slice: ")
+  (data $d_dots "..")
+  (data $d_within " is not within 0..")
+  (data $d_assert "assert: ")
+  (data $d_ops "+-*/%")
+  (data $d_colon ": ")
+  (data $d_make "cannot make ")
+  (data $d_bytes " bytes")
+  (data $d_bytes_empty "pop: the Bytes are empty")
+  (data $d_bytes_long "Bytes can hold at most 1 MiB")
+  (data $d_bytes_at " bytes at ")
+  (data $d_not_within " are not within the ")
+  (data $d_there_are " there are")
+  (data $d_hex "0123456789abcdef")
+  (data $d_hex_name "hex")
+
+  ;; Strings and linear memory.
+
+  ;; A string of the `len` bytes at `ptr`.
+  (func $from_mem (param $ptr i32) (param $len i32) (result (ref null $bytes))
+    (local $s (ref null $bytes)) (local $i i32)
+    (local.set $s (array.new_default $bytes (local.get $len)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (array.set $bytes (local.get $s) (local.get $i)
+          (i32.load8_u (i32.add (local.get $ptr) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (local.get $s))
+
+  ;; Copy the bytes of `s` to `ptr`.
+  (func $to_mem (param $s (ref null $bytes)) (param $ptr i32)
+    (local $i i32) (local $len i32)
+    (local.set $len (array.len (local.get $s)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (i32.store8 (i32.add (local.get $ptr) (local.get $i))
+          (array.get_u $bytes (local.get $s) (local.get $i)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next))))
+
+  ;; Copy `s` into scratch memory, for its address (its length is its own).
+  (func $scratch_str (param $s (ref null $bytes)) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (call $scratch (array.len (local.get $s))))
+    (call $to_mem (local.get $s) (local.get $ptr))
+    (local.get $ptr))
+
+  ;; Print a line.
+  (func $print (param $s (ref null $bytes))
+    (call $console_print (call $scratch_str (local.get $s)) (array.len (local.get $s))))
+
+  ;; `run`'s result, `result<_, string>`, in memory: Ok.
+  (func $ok_result (result i32)
+    (local $ptr i32)
+    (local.set $ptr (call $scratch (i32.const 12)))
+    (i32.store8 (local.get $ptr) (i32.const 0))
+    (local.get $ptr))
+
+  ;; `run`'s result: Err(message).
+  (func $err_result (param $message (ref null $bytes)) (result i32)
+    (local $ptr i32) (local $text i32)
+    (local.set $ptr (call $scratch (i32.add (array.len (local.get $message)) (i32.const 16))))
+    (local.set $text (i32.add (local.get $ptr) (i32.const 16)))
+    (call $to_mem (local.get $message) (local.get $text))
+    (i32.store8 (local.get $ptr) (i32.const 1))
+    (i32.store offset=4 (local.get $ptr) (local.get $text))
+    (i32.store offset=8 (local.get $ptr) (array.len (local.get $message)))
+    (local.get $ptr))
+
+  ;; `run`'s arguments, `list<string>` at `ptr`, as a List<Str>.
+  (func $args (param $ptr i32) (param $len i32) (result (ref null $list_str))
+    (local $items (ref null $arr_str)) (local $i i32) (local $at i32)
+    (local.set $items (array.new_default $arr_str (local.get $len)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (local.set $at (i32.add (local.get $ptr) (i32.mul (local.get $i) (i32.const 8))))
+        (array.set $arr_str (local.get $items) (local.get $i)
+          (call $from_mem (i32.load (local.get $at)) (i32.load offset=4 (local.get $at))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (struct.new $list_str (local.get $len) (local.get $items)))
+
+  ;; Failing.
+
+  (func $fail (param $message (ref null $bytes))
+    (throw $fail (local.get $message)))
+
+  (func $fail_assert (param $why (ref null $bytes))
+    (throw $fail (call $concat (array.new_data $bytes $d_assert (i32.const 0) (i32.const 8)) (local.get $why))))
+
+  ;; "Int overflow in +": `op` is the operator's place in "+-*/%", or -1
+  ;; for none (negation).
+  (func $fail_overflow (param $op i32)
+    (local $message (ref null $bytes))
+    (local.set $message (array.new_data $bytes $d_overflow (i32.const 0) (i32.const 12)))
+    (if (i32.ge_s (local.get $op) (i32.const 0))
+      (then
+        (local.set $message
+          (call $concat
+            (call $concat (local.get $message) (array.new_data $bytes $d_in (i32.const 0) (i32.const 4)))
+            (array.new_data $bytes $d_ops (local.get $op) (i32.const 1))))))
+    (throw $fail (local.get $message)))
+
+  (func $fail_div0
+    (throw $fail (array.new_data $bytes $d_div0 (i32.const 0) (i32.const 16))))
+
+  ;; "index 5 is out of range (the length is 3)".
+  (func $fail_index (param $i i64) (param $len i64)
+    (throw $fail
+      (call $concat
+        (call $concat
+          (call $concat
+            (call $concat
+              (array.new_data $bytes $d_index (i32.const 0) (i32.const 6))
+              (call $int_to_str (local.get $i)))
+            (array.new_data $bytes $d_out_of_range (i32.const 0) (i32.const 32)))
+          (call $int_to_str (local.get $len)))
+        (array.new_data $bytes $d_close (i32.const 0) (i32.const 1)))))
+
+  (func $fail_pop
+    (throw $fail (array.new_data $bytes $d_pop (i32.const 0) (i32.const 22))))
+
+  ;; A list or string grew too long: 0 for push, 1 for joining lists, 2
+  ;; for joining strings.
+  (func $fail_too_long (param $what i32)
+    (if (i32.eqz (local.get $what))
+      (then (throw $fail (array.new_data $bytes $d_push_long (i32.const 0) (i32.const 54)))))
+    (if (i32.eq (local.get $what) (i32.const 1))
+      (then (throw $fail (array.new_data $bytes $d_list_long (i32.const 0) (i32.const 36)))))
+    (throw $fail (array.new_data $bytes $d_str_long (i32.const 0) (i32.const 28))))
+
+  ;; "{who}: lists and strings can hold at most 1048576 items", as the
+  ;; interpreter's built-ins say it.
+  (func $fail_too_long_in (param $who (ref null $bytes))
+    (throw $fail
+      (call $concat
+        (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
+        (array.new_data $bytes $d_push_long (i32.const 6) (i32.const 48)))))
+
+  ;; "slice: 2..9 is not within 0..4".
+  (func $fail_slice (param $start i64) (param $end i64) (param $len i64)
+    (throw $fail
+      (call $concat
+        (call $concat
+          (call $concat
+            (call $concat
+              (call $concat
+                (array.new_data $bytes $d_slice (i32.const 0) (i32.const 7))
+                (call $int_to_str (local.get $start)))
+              (array.new_data $bytes $d_dots (i32.const 0) (i32.const 2)))
+            (call $int_to_str (local.get $end)))
+          (array.new_data $bytes $d_within (i32.const 0) (i32.const 18)))
+        (call $int_to_str (local.get $len)))))
+
+  ;; Checked Int arithmetic.
+
+  (func $add (param $a i64) (param $b i64) (result i64)
+    (local $sum i64)
+    (local.set $sum (i64.add (local.get $a) (local.get $b)))
+    ;; Overflow: both operands' signs differ from the sum's.
+    (if (i64.lt_s
+          (i64.and
+            (i64.xor (local.get $a) (local.get $sum))
+            (i64.xor (local.get $b) (local.get $sum)))
+          (i64.const 0))
+      (then (call $fail_overflow (i32.const 0))))
+    (local.get $sum))
+
+  (func $sub (param $a i64) (param $b i64) (result i64)
+    (local $diff i64)
+    (local.set $diff (i64.sub (local.get $a) (local.get $b)))
+    ;; Overflow: the operands' signs differ, and the result's is b's.
+    (if (i64.lt_s
+          (i64.and
+            (i64.xor (local.get $a) (local.get $b))
+            (i64.xor (local.get $a) (local.get $diff)))
+          (i64.const 0))
+      (then (call $fail_overflow (i32.const 1))))
+    (local.get $diff))
+
+  (func $mul (param $a i64) (param $b i64) (result i64)
+    (local $product i64)
+    (local.set $product (i64.mul (local.get $a) (local.get $b)))
+    ;; -1 * MIN overflows, and dividing by -1 below would trap on it.
+    (if (i32.and
+          (i64.eq (local.get $a) (i64.const -1))
+          (i64.eq (local.get $b) (i64.const 0x8000000000000000)))
+      (then (call $fail_overflow (i32.const 2))))
+    (if (i64.ne (local.get $a) (i64.const 0))
+      (then
+        (if (i64.ne (i64.div_s (local.get $product) (local.get $a)) (local.get $b))
+          (then (call $fail_overflow (i32.const 2))))))
+    (local.get $product))
+
+  (func $div (param $a i64) (param $b i64) (result i64)
+    (if (i64.eqz (local.get $b)) (then (call $fail_div0)))
+    (if (i32.and
+          (i64.eq (local.get $a) (i64.const 0x8000000000000000))
+          (i64.eq (local.get $b) (i64.const -1)))
+      (then (call $fail_overflow (i32.const 3))))
+    (i64.div_s (local.get $a) (local.get $b)))
+
+  (func $rem (param $a i64) (param $b i64) (result i64)
+    (if (i64.eqz (local.get $b)) (then (call $fail_div0)))
+    ;; MIN % -1 is 0 (and i64.rem_s gives it).
+    (i64.rem_s (local.get $a) (local.get $b)))
+
+  (func $neg (param $a i64) (result i64)
+    (if (i64.eq (local.get $a) (i64.const 0x8000000000000000))
+      (then (call $fail_overflow (i32.const -1))))
+    (i64.sub (i64.const 0) (local.get $a)))
+
+  (func $abs (param $a i64) (result i64)
+    (if (i64.eq (local.get $a) (i64.const 0x8000000000000000))
+      (then (throw $fail (array.new_data $bytes $d_abs (i32.const 0) (i32.const 17)))))
+    (select
+      (i64.sub (i64.const 0) (local.get $a))
+      (local.get $a)
+      (i64.lt_s (local.get $a) (i64.const 0))))
+
+  ;; Strings.
+
+  (func $concat (param $a (ref null $bytes)) (param $b (ref null $bytes)) (result (ref null $bytes))
+    (local $out (ref null $bytes)) (local $len i32)
+    (local.set $len (i32.add (array.len (local.get $a)) (array.len (local.get $b))))
+    (if (i32.gt_u (local.get $len) (i32.const 1048576))
+      (then (call $fail_too_long (i32.const 2))))
+    (local.set $out (array.new_default $bytes (local.get $len)))
+    (array.copy $bytes $bytes (local.get $out) (i32.const 0)
+      (local.get $a) (i32.const 0) (array.len (local.get $a)))
+    (array.copy $bytes $bytes (local.get $out) (array.len (local.get $a))
+      (local.get $b) (i32.const 0) (array.len (local.get $b)))
+    (local.get $out))
+
+  ;; Whether `a` and `b` hold the same bytes.
+  (func $str_eq (param $a (ref null $bytes)) (param $b (ref null $bytes)) (result i32)
+    (local $i i32) (local $len i32)
+    (if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
+    (local.set $len (array.len (local.get $a)))
+    (if (i32.ne (local.get $len) (array.len (local.get $b))) (then (return (i32.const 0))))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (if (i32.ne
+              (array.get_u $bytes (local.get $a) (local.get $i))
+              (array.get_u $bytes (local.get $b) (local.get $i)))
+          (then (return (i32.const 0))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (i32.const 1))
+
+  ;; -1, 0 or 1 as `a` sorts before, with or after `b`: byte by byte, as
+  ;; Rust compares strings.
+  (func $str_cmp (param $a (ref null $bytes)) (param $b (ref null $bytes)) (result i32)
+    (local $i i32) (local $len i32) (local $x i32) (local $y i32)
+    (local.set $len (array.len (local.get $a)))
+    (if (i32.lt_u (array.len (local.get $b)) (local.get $len))
+      (then (local.set $len (array.len (local.get $b)))))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (local.set $x (array.get_u $bytes (local.get $a) (local.get $i)))
+        (local.set $y (array.get_u $bytes (local.get $b) (local.get $i)))
+        (if (i32.lt_u (local.get $x) (local.get $y)) (then (return (i32.const -1))))
+        (if (i32.gt_u (local.get $x) (local.get $y)) (then (return (i32.const 1))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (i32.sub
+      (i32.gt_u (array.len (local.get $a)) (array.len (local.get $b)))
+      (i32.lt_u (array.len (local.get $a)) (array.len (local.get $b)))))
+
+  ;; How many characters (Unicode scalar values) `s` holds.
+  (func $str_len (param $s (ref null $bytes)) (result i64)
+    (local $i i32) (local $count i32) (local $len i32)
+    (local.set $len (array.len (local.get $s)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        ;; Every byte but a continuation byte (10xxxxxx) starts one.
+        (if (i32.ne
+              (i32.and (array.get_u $bytes (local.get $s) (local.get $i)) (i32.const 0xc0))
+              (i32.const 0x80))
+          (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (i64.extend_i32_u (local.get $count)))
+
+  ;; Where the `n`th character of `s` starts, in bytes (its length if `n`
+  ;; is its number of characters).
+  (func $char_offset (param $s (ref null $bytes)) (param $n i32) (result i32)
+    (local $i i32) (local $len i32)
+    (local.set $len (array.len (local.get $s)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (if (i32.ne
+              (i32.and (array.get_u $bytes (local.get $s) (local.get $i)) (i32.const 0xc0))
+              (i32.const 0x80))
+          (then
+            (br_if $done (i32.eqz (local.get $n)))
+            (local.set $n (i32.sub (local.get $n) (i32.const 1)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (local.get $i))
+
+  ;; The bytes from `start` to `end` of `s`.
+  (func $substr (param $s (ref null $bytes)) (param $start i32) (param $end i32) (result (ref null $bytes))
+    (local $out (ref null $bytes))
+    (local.set $out (array.new_default $bytes (i32.sub (local.get $end) (local.get $start))))
+    (array.copy $bytes $bytes (local.get $out) (i32.const 0)
+      (local.get $s) (local.get $start) (i32.sub (local.get $end) (local.get $start)))
+    (local.get $out))
+
+  ;; `s[i]`: the `i`th character, as a string.
+  (func $char_at (param $s (ref null $bytes)) (param $i i64) (result (ref null $bytes))
+    (local $len i64) (local $start i32)
+    (local.set $len (call $str_len (local.get $s)))
+    (if (i32.or (i64.lt_s (local.get $i) (i64.const 0)) (i64.ge_s (local.get $i) (local.get $len)))
+      (then (call $fail_index (local.get $i) (local.get $len))))
+    (local.set $start (call $char_offset (local.get $s) (i32.wrap_i64 (local.get $i))))
+    (call $substr (local.get $s) (local.get $start)
+      (call $char_offset (local.get $s) (i32.add (i32.wrap_i64 (local.get $i)) (i32.const 1)))))
+
+  ;; `slice(s, start, end)`, in characters.
+  (func $str_slice (param $s (ref null $bytes)) (param $start i64) (param $end i64) (result (ref null $bytes))
+    (local $len i64)
+    (local.set $len (call $str_len (local.get $s)))
+    (if (i32.or
+          (i64.lt_s (local.get $start) (i64.const 0))
+          (i32.or
+            (i64.gt_s (local.get $start) (local.get $end))
+            (i64.gt_s (local.get $end) (local.get $len))))
+      (then (call $fail_slice (local.get $start) (local.get $end) (local.get $len))))
+    (call $substr (local.get $s)
+      (call $char_offset (local.get $s) (i32.wrap_i64 (local.get $start)))
+      (call $char_offset (local.get $s) (i32.wrap_i64 (local.get $end)))))
+
+  ;; Add `item` to the end of `list`.
+  (func $push_str (param $list (ref null $list_str)) (param $item (ref null $bytes))
+    (local $items (ref null $arr_str)) (local $len i32) (local $grown (ref null $arr_str))
+    (local.set $items (struct.get $list_str $items (local.get $list)))
+    (local.set $len (struct.get $list_str $len (local.get $list)))
+    (if (i32.ge_u (local.get $len) (array.len (local.get $items)))
+      (then
+        (local.set $grown (array.new_default $arr_str
+          (i32.add (i32.mul (local.get $len) (i32.const 2)) (i32.const 4))))
+        (array.copy $arr_str $arr_str (local.get $grown) (i32.const 0)
+          (local.get $items) (i32.const 0) (local.get $len))
+        (local.set $items (local.get $grown))
+        (struct.set $list_str $items (local.get $list) (local.get $items))))
+    (array.set $arr_str (local.get $items) (local.get $len) (local.get $item))
+    (struct.set $list_str $len (local.get $list) (i32.add (local.get $len) (i32.const 1))))
+
+  (func $empty_strs (result (ref null $list_str))
+    (struct.new $list_str (i32.const 0) (array.new_default $arr_str (i32.const 4))))
+
+  ;; `list(s)`: each character as a string.
+  (func $chars (param $s (ref null $bytes)) (result (ref null $list_str))
+    (local $out (ref null $list_str)) (local $i i32) (local $start i32) (local $len i32)
+    (local.set $out (call $empty_strs))
+    (local.set $len (array.len (local.get $s)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $start) (local.get $len)))
+        ;; The character ends before the next byte that starts one.
+        (local.set $i (i32.add (local.get $start) (i32.const 1)))
+        (block $end
+          (loop $more
+            (br_if $end (i32.ge_u (local.get $i) (local.get $len)))
+            (br_if $end (i32.ne
+              (i32.and (array.get_u $bytes (local.get $s) (local.get $i)) (i32.const 0xc0))
+              (i32.const 0x80)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $more)))
+        (call $push_str (local.get $out)
+          (call $substr (local.get $s) (local.get $start) (local.get $i)))
+        (local.set $start (local.get $i))
+        (br $next)))
+    (local.get $out))
+
+  ;; Whether `s` holds `sep` at byte `at`.
+  (func $holds_at (param $s (ref null $bytes)) (param $at i32) (param $sep (ref null $bytes)) (result i32)
+    (local $i i32)
+    (if (i32.gt_u (i32.add (local.get $at) (array.len (local.get $sep))) (array.len (local.get $s)))
+      (then (return (i32.const 0))))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (array.len (local.get $sep))))
+        (if (i32.ne
+              (array.get_u $bytes (local.get $s) (i32.add (local.get $at) (local.get $i)))
+              (array.get_u $bytes (local.get $sep) (local.get $i)))
+          (then (return (i32.const 0))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (i32.const 1))
+
+  ;; `split(s, sep)`, as Rust's `str::split` does it.
+  (func $split (param $s (ref null $bytes)) (param $sep (ref null $bytes)) (result (ref null $list_str))
+    (local $out (ref null $list_str)) (local $at i32) (local $start i32)
+    (if (i32.eqz (array.len (local.get $sep)))
+      (then (throw $fail (array.new_data $bytes $d_split (i32.const 0) (i32.const 29)))))
+    (local.set $out (call $empty_strs))
+    (block $done
+      (loop $next
+        (br_if $done (i32.gt_u
+          (i32.add (local.get $at) (array.len (local.get $sep)))
+          (array.len (local.get $s))))
+        (if (call $holds_at (local.get $s) (local.get $at) (local.get $sep))
+          (then
+            (call $push_str (local.get $out)
+              (call $substr (local.get $s) (local.get $start) (local.get $at)))
+            (local.set $at (i32.add (local.get $at) (array.len (local.get $sep))))
+            (local.set $start (local.get $at)))
+          (else (local.set $at (i32.add (local.get $at) (i32.const 1)))))
+        (br $next)))
+    (call $push_str (local.get $out)
+      (call $substr (local.get $s) (local.get $start) (array.len (local.get $s))))
+    (local.get $out))
+
+  ;; `join(xs, sep)`.
+  (func $join (param $list (ref null $list_str)) (param $sep (ref null $bytes)) (result (ref null $bytes))
+    (local $out (ref null $bytes)) (local $i i32) (local $len i32) (local $items (ref null $arr_str))
+    (local.set $out (array.new_default $bytes (i32.const 0)))
+    (local.set $len (struct.get $list_str $len (local.get $list)))
+    (local.set $items (struct.get $list_str $items (local.get $list)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (if (i32.gt_u (local.get $i) (i32.const 0))
+          (then (local.set $out (call $concat (local.get $out) (local.get $sep)))))
+        (local.set $out
+          (call $concat (local.get $out) (array.get $arr_str (local.get $items) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (local.get $out))
+
+  ;; Numbers as text, and text as numbers.
+
+  (func $int_to_str (param $n i64) (result (ref null $bytes))
+    (local $ptr i32)
+    (local.set $ptr (call $scratch (i32.const 24)))
+    (call $from_mem (local.get $ptr) (call $sq_fmt_int (local.get $n) (local.get $ptr))))
+
+  (func $u64_to_str (param $n i64) (result (ref null $bytes))
+    (local $ptr i32)
+    (local.set $ptr (call $scratch (i32.const 24)))
+    (call $from_mem (local.get $ptr) (call $sq_fmt_u64 (local.get $n) (local.get $ptr))))
+
+  ;; `bits` in hex, with at least `digits` digits.
+  (func $hex_str (param $bits i64) (param $digits i32) (result (ref null $bytes))
+    (local $ptr i32)
+    (local.set $ptr (call $scratch (i32.const 24)))
+    (call $from_mem (local.get $ptr)
+      (call $sq_fmt_hex (local.get $bits) (local.get $digits) (local.get $ptr))))
+
+  (func $float_to_str (param $x f64) (result (ref null $bytes))
+    (local $ptr i32)
+    (local.set $ptr (call $scratch (i32.const 32)))
+    (call $from_mem (local.get $ptr) (call $sq_fmt_float (local.get $x) (local.get $ptr))))
+
+  ;; A string as source text: quoted, with escapes.
+  (func $debug_str (param $s (ref null $bytes)) (result (ref null $bytes))
+    (local $ptr i32) (local $len i32)
+    (local.set $len (array.len (local.get $s)))
+    (local.set $ptr (call $scratch
+      (i32.add (i32.mul (local.get $len) (i32.const 7)) (i32.const 2))))
+    (call $to_mem (local.get $s) (local.get $ptr))
+    (call $from_mem
+      (i32.add (local.get $ptr) (local.get $len))
+      (call $sq_debug_str (local.get $ptr) (local.get $len) (i32.add (local.get $ptr) (local.get $len)))))
+
+  ;; `int(s)`.
+  (func $parse_int (param $s (ref null $bytes)) (result i64)
+    (local $ptr i32) (local $len i32)
+    (local.set $len (array.len (local.get $s)))
+    (local.set $ptr (call $scratch (i32.add (local.get $len) (i32.const 8))))
+    (call $to_mem (local.get $s) (i32.add (local.get $ptr) (i32.const 8)))
+    (if (i32.eqz (call $sq_parse_int
+          (i32.add (local.get $ptr) (i32.const 8)) (local.get $len) (local.get $ptr)))
+      (then
+        (throw $fail
+          (call $concat
+            (call $concat
+              (array.new_data $bytes $d_int (i32.const 0) (i32.const 5))
+              (call $debug_str (local.get $s)))
+            (array.new_data $bytes $d_not_int (i32.const 0) (i32.const 14))))))
+    (i64.load (local.get $ptr)))
+
+  ;; `float(s)`.
+  (func $parse_float (param $s (ref null $bytes)) (result f64)
+    (local $ptr i32) (local $len i32)
+    (local.set $len (array.len (local.get $s)))
+    (local.set $ptr (call $scratch (i32.add (local.get $len) (i32.const 8))))
+    (call $to_mem (local.get $s) (i32.add (local.get $ptr) (i32.const 8)))
+    (if (i32.eqz (call $sq_parse_float
+          (i32.add (local.get $ptr) (i32.const 8)) (local.get $len) (local.get $ptr)))
+      (then
+        (throw $fail
+          (call $concat
+            (call $concat
+              (array.new_data $bytes $d_float (i32.const 0) (i32.const 7))
+              (call $debug_str (local.get $s)))
+            (array.new_data $bytes $d_not_float (i32.const 0) (i32.const 15))))))
+    (f64.load (local.get $ptr)))
+
+  ;; `int(x)` for a Float: rounded toward zero.
+  (func $float_to_int (param $x f64) (result i64)
+    (local $ptr i32)
+    (if (i32.eqz (f64.lt (f64.abs (local.get $x)) (f64.const 9.2e18)))
+      (then
+        (local.set $ptr (call $scratch (i32.const 336)))
+        (throw $fail
+          (call $concat
+            (call $concat
+              (array.new_data $bytes $d_int (i32.const 0) (i32.const 5))
+              (call $from_mem (local.get $ptr)
+                (call $sq_fmt_float_plain (local.get $x) (local.get $ptr))))
+            (array.new_data $bytes $d_no_fit (i32.const 0) (i32.const 23))))))
+    (i64.trunc_f64_s (local.get $x)))
+
+  ;; Lists the runtime makes.
+
+  ;; `list(start..end)`.
+  (func $range_list (param $start i64) (param $end i64) (result (ref null $list_int))
+    (local $len i64) (local $items (ref null $arr_int)) (local $i i32)
+    (local.set $len (call $range_len (local.get $start) (local.get $end)))
+    (if (i64.gt_u (local.get $len) (i64.const 1048576))
+      (then (call $fail_too_long_in (array.new_data $bytes $d_list_long (i32.const 0) (i32.const 4)))))
+    (local.set $items (array.new_default $arr_int (i32.wrap_i64 (local.get $len))))
+    (block $done
+      (loop $next
+        (br_if $done (i64.ge_u (i64.extend_i32_u (local.get $i)) (local.get $len)))
+        (array.set $arr_int (local.get $items) (local.get $i)
+          (i64.add (local.get $start) (i64.extend_i32_u (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (struct.new $list_int (i32.wrap_i64 (local.get $len)) (local.get $items)))
+
+  ;; `r[i]` for a range.
+  (func $range_index (param $r (ref null $range)) (param $i i64) (result i64)
+    (local $len i64)
+    (local.set $len (call $range_len
+      (struct.get $range $start (local.get $r)) (struct.get $range $end (local.get $r))))
+    (if (i32.or (i64.lt_s (local.get $i) (i64.const 0)) (i64.ge_s (local.get $i) (local.get $len)))
+      (then (call $fail_index (local.get $i) (local.get $len))))
+    (i64.add (struct.get $range $start (local.get $r)) (local.get $i)))
+
+  ;; How many Ints `start..end` holds (at most the largest Int).
+  (func $range_len (param $start i64) (param $end i64) (result i64)
+    (local $len i64)
+    (if (i64.le_s (local.get $end) (local.get $start)) (then (return (i64.const 0))))
+    (local.set $len (i64.sub (local.get $end) (local.get $start)))
+    (if (i64.lt_s (local.get $len) (i64.const 0))
+      (then (return (i64.const 0x7fffffffffffffff))))
+    (local.get $len))
+
+  ;; A Float's place in Rust's `total_cmp` order, as an Int to compare.
+  (func $total_key (param $x f64) (result i64)
+    (local $bits i64)
+    (local.set $bits (i64.reinterpret_f64 (local.get $x)))
+    (i64.xor (local.get $bits)
+      (i64.shr_u (i64.shr_s (local.get $bits) (i64.const 63)) (i64.const 1))))
+
+  ;; Bytes.
+
+  ;; Bytes `len` long, all zeros.
+  (func $buf_new (param $len i32) (result (ref null $buf))
+    (struct.new $buf (local.get $len) (array.new_default $bytes (local.get $len))))
+
+  ;; `bytes(n)`: n zeros.
+  (func $bytes_zeros (param $n i64) (result (ref null $buf))
+    (local $who (ref null $bytes))
+    ;; "bytes", from " bytes".
+    (local.set $who (array.new_data $bytes $d_bytes (i32.const 1) (i32.const 5)))
+    (if (i64.lt_s (local.get $n) (i64.const 0))
+      (then
+        (throw $fail
+          (call $concat
+            (call $concat
+              (call $concat
+                (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
+                (array.new_data $bytes $d_make (i32.const 0) (i32.const 12)))
+              (call $int_to_str (local.get $n)))
+            (array.new_data $bytes $d_bytes (i32.const 0) (i32.const 6))))))
+    (if (i64.gt_s (local.get $n) (i64.const 1048576))
+      (then (call $fail_too_long_in (local.get $who))))
+    (call $buf_new (i32.wrap_i64 (local.get $n))))
+
+  ;; `bytes(s)`: a string's UTF-8.
+  (func $bytes_of_str (param $s (ref null $bytes)) (result (ref null $buf))
+    (local $out (ref null $buf))
+    (local.set $out (call $buf_new (array.len (local.get $s))))
+    (array.copy $bytes $bytes (struct.get $buf $items (local.get $out)) (i32.const 0)
+      (local.get $s) (i32.const 0) (array.len (local.get $s)))
+    (local.get $out))
+
+  ;; `bytes(b)`: a copy.
+  (func $bytes_copy (param $b (ref null $buf)) (result (ref null $buf))
+    (local $out (ref null $buf))
+    (local.set $out (call $buf_new (struct.get $buf $len (local.get $b))))
+    (array.copy $bytes $bytes (struct.get $buf $items (local.get $out)) (i32.const 0)
+      (struct.get $buf $items (local.get $b)) (i32.const 0) (struct.get $buf $len (local.get $b)))
+    (local.get $out))
+
+  ;; `bytes(xs)` for a List<U8> (held as Ints).
+  (func $bytes_of_list (param $list (ref null $list_int)) (result (ref null $buf))
+    (local $out (ref null $buf)) (local $i i32) (local $len i32)
+    (local.set $len (struct.get $list_int $len (local.get $list)))
+    (local.set $out (call $buf_new (local.get $len)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (array.set $bytes (struct.get $buf $items (local.get $out)) (local.get $i)
+          (i32.wrap_i64 (array.get $arr_int (struct.get $list_int $items (local.get $list)) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (local.get $out))
+
+  ;; `list(b)`: a List<U8>.
+  (func $bytes_list (param $b (ref null $buf)) (result (ref null $list_int))
+    (local $items (ref null $arr_int)) (local $i i32) (local $len i32)
+    (local.set $len (struct.get $buf $len (local.get $b)))
+    (local.set $items (array.new_default $arr_int (local.get $len)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (array.set $arr_int (local.get $items) (local.get $i)
+          (i64.extend_i32_u (array.get_u $bytes (struct.get $buf $items (local.get $b)) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (struct.new $list_int (local.get $len) (local.get $items)))
+
+  ;; Fail unless `0 <= i < len(b)`.
+  (func $bytes_check (param $b (ref null $buf)) (param $i i64)
+    (if (i32.or
+          (i64.lt_s (local.get $i) (i64.const 0))
+          (i64.ge_s (local.get $i) (i64.extend_i32_u (struct.get $buf $len (local.get $b)))))
+      (then (call $fail_index (local.get $i) (i64.extend_i32_u (struct.get $buf $len (local.get $b)))))))
+
+  ;; `b[i]`.
+  (func $bytes_get (param $b (ref null $buf)) (param $i i64) (result i64)
+    (call $bytes_check (local.get $b) (local.get $i))
+    (i64.extend_i32_u
+      (array.get_u $bytes (struct.get $buf $items (local.get $b)) (i32.wrap_i64 (local.get $i)))))
+
+  ;; `b[i] = x`.
+  (func $bytes_set (param $b (ref null $buf)) (param $i i64) (param $x i64)
+    (call $bytes_check (local.get $b) (local.get $i))
+    (array.set $bytes (struct.get $buf $items (local.get $b)) (i32.wrap_i64 (local.get $i))
+      (i32.wrap_i64 (local.get $x))))
+
+  ;; `push(b, x)`: in place, growing the array when it is full.
+  (func $bytes_push (param $b (ref null $buf)) (param $x i64)
+    (local $len i32) (local $grown (ref null $bytes))
+    (local.set $len (struct.get $buf $len (local.get $b)))
+    (if (i32.ge_u (local.get $len) (i32.const 1048576))
+      (then (call $fail_too_long (i32.const 0))))
+    (if (i32.ge_u (local.get $len) (array.len (struct.get $buf $items (local.get $b))))
+      (then
+        (local.set $grown (array.new_default $bytes
+          (select
+            (i32.mul (local.get $len) (i32.const 2))
+            (i32.const 8)
+            (i32.gt_u (local.get $len) (i32.const 4)))))
+        (array.copy $bytes $bytes (local.get $grown) (i32.const 0)
+          (struct.get $buf $items (local.get $b)) (i32.const 0) (local.get $len))
+        (struct.set $buf $items (local.get $b) (local.get $grown))))
+    (array.set $bytes (struct.get $buf $items (local.get $b)) (local.get $len) (i32.wrap_i64 (local.get $x)))
+    (struct.set $buf $len (local.get $b) (i32.add (local.get $len) (i32.const 1))))
+
+  ;; `pop(b)`.
+  (func $bytes_pop (param $b (ref null $buf)) (result i64)
+    (local $len i32)
+    (local.set $len (struct.get $buf $len (local.get $b)))
+    (if (i32.eqz (local.get $len))
+      (then (throw $fail (array.new_data $bytes $d_bytes_empty (i32.const 0) (i32.const 24)))))
+    (local.set $len (i32.sub (local.get $len) (i32.const 1)))
+    (struct.set $buf $len (local.get $b) (local.get $len))
+    (i64.extend_i32_u (array.get_u $bytes (struct.get $buf $items (local.get $b)) (local.get $len))))
+
+  ;; `slice(b, start, end)`.
+  (func $bytes_slice (param $b (ref null $buf)) (param $start i64) (param $end i64) (result (ref null $buf))
+    (local $len i64) (local $out (ref null $buf))
+    (local.set $len (i64.extend_i32_u (struct.get $buf $len (local.get $b))))
+    (if (i32.or
+          (i64.lt_s (local.get $start) (i64.const 0))
+          (i32.or
+            (i64.gt_s (local.get $start) (local.get $end))
+            (i64.gt_s (local.get $end) (local.get $len))))
+      (then (call $fail_slice (local.get $start) (local.get $end) (local.get $len))))
+    (local.set $out (call $buf_new (i32.wrap_i64 (i64.sub (local.get $end) (local.get $start)))))
+    (array.copy $bytes $bytes (struct.get $buf $items (local.get $out)) (i32.const 0)
+      (struct.get $buf $items (local.get $b)) (i32.wrap_i64 (local.get $start))
+      (i32.wrap_i64 (i64.sub (local.get $end) (local.get $start))))
+    (local.get $out))
+
+  ;; `a + b`.
+  (func $bytes_concat (param $a (ref null $buf)) (param $b (ref null $buf)) (result (ref null $buf))
+    (local $la i32) (local $lb i32) (local $out (ref null $buf))
+    (local.set $la (struct.get $buf $len (local.get $a)))
+    (local.set $lb (struct.get $buf $len (local.get $b)))
+    (if (i32.gt_u (i32.add (local.get $la) (local.get $lb)) (i32.const 1048576))
+      (then (throw $fail (array.new_data $bytes $d_bytes_long (i32.const 0) (i32.const 28)))))
+    (local.set $out (call $buf_new (i32.add (local.get $la) (local.get $lb))))
+    (array.copy $bytes $bytes (struct.get $buf $items (local.get $out)) (i32.const 0)
+      (struct.get $buf $items (local.get $a)) (i32.const 0) (local.get $la))
+    (array.copy $bytes $bytes (struct.get $buf $items (local.get $out)) (local.get $la)
+      (struct.get $buf $items (local.get $b)) (i32.const 0) (local.get $lb))
+    (local.get $out))
+
+  ;; `a == b`: the same bytes.
+  (func $bytes_eq (param $a (ref null $buf)) (param $b (ref null $buf)) (result i32)
+    (local $i i32) (local $len i32)
+    (if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
+    (local.set $len (struct.get $buf $len (local.get $a)))
+    (if (i32.ne (local.get $len) (struct.get $buf $len (local.get $b)))
+      (then (return (i32.const 0))))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (if (i32.ne
+              (array.get_u $bytes (struct.get $buf $items (local.get $a)) (local.get $i))
+              (array.get_u $bytes (struct.get $buf $items (local.get $b)) (local.get $i)))
+          (then (return (i32.const 0))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (i32.const 1))
+
+  ;; Put the two hex digits of `byte` at `at` of `s`.
+  (func $put_hex (param $s (ref null $bytes)) (param $at i32) (param $byte i32)
+    (array.set $bytes (local.get $s) (local.get $at)
+      (array.get_u $bytes (array.new_data $bytes $d_hex (i32.shr_u (local.get $byte) (i32.const 4)) (i32.const 1)) (i32.const 0)))
+    (array.set $bytes (local.get $s) (i32.add (local.get $at) (i32.const 1))
+      (array.get_u $bytes (array.new_data $bytes $d_hex (i32.and (local.get $byte) (i32.const 15)) (i32.const 1)) (i32.const 0))))
+
+  ;; `hex(b)`: two digits a byte.
+  (func $bytes_hex (param $b (ref null $buf)) (result (ref null $bytes))
+    (local $i i32) (local $len i32) (local $out (ref null $bytes))
+    (local.set $len (struct.get $buf $len (local.get $b)))
+    (if (i32.gt_u (local.get $len) (i32.const 524288))
+      (then (call $fail_too_long_in (array.new_data $bytes $d_hex_name (i32.const 0) (i32.const 3)))))
+    (local.set $out (array.new_default $bytes (i32.mul (local.get $len) (i32.const 2))))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (call $put_hex (local.get $out) (i32.mul (local.get $i) (i32.const 2))
+          (array.get_u $bytes (struct.get $buf $items (local.get $b)) (local.get $i)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (local.get $out))
+
+  ;; A byte as Bytes show it: "0x1f".
+  (func $byte_text (param $byte i32) (result (ref null $bytes))
+    (local $out (ref null $bytes))
+    (local.set $out (array.new_fixed $bytes 4 (i32.const 48) (i32.const 120) (i32.const 0) (i32.const 0)))
+    (call $put_hex (local.get $out) (i32.const 2) (local.get $byte))
+    (local.get $out))
+
+  ;; `utf8(b)`: the text, or null if it is not UTF-8.
+  (func $bytes_utf8 (param $b (ref null $buf)) (result (ref null $bytes))
+    (local $s (ref null $bytes))
+    (local.set $s (array.new_default $bytes (struct.get $buf $len (local.get $b))))
+    (array.copy $bytes $bytes (local.get $s) (i32.const 0)
+      (struct.get $buf $items (local.get $b)) (i32.const 0) (struct.get $buf $len (local.get $b)))
+    (if (i32.eqz (call $sq_utf8 (call $scratch_str (local.get $s)) (array.len (local.get $s))))
+      (then (return (ref.null $bytes))))
+    (local.get $s))
+
+  ;; Where in `b` the `size` bytes at `at` start, failing as `who` if they
+  ;; are not all there: "u16_be: 2 bytes at 7 are not within the 8 there are".
+  (func $bytes_place (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $who (ref null $bytes)) (result i32)
+    (local $len i64)
+    (local.set $len (i64.extend_i32_u (struct.get $buf $len (local.get $b))))
+    (if (i32.or
+          (i32.or
+            (i64.lt_s (local.get $at) (i64.const 0))
+            (i64.gt_s (local.get $at) (local.get $len)))
+          (i64.lt_s (i64.sub (local.get $len) (local.get $at)) (i64.extend_i32_u (local.get $size))))
+      (then
+        (throw $fail
+          (call $concat
+            (call $concat
+              (call $concat
+                (call $concat
+                  (call $concat
+                    (call $concat
+                      (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
+                      (call $int_to_str (i64.extend_i32_u (local.get $size))))
+                    (array.new_data $bytes $d_bytes_at (i32.const 0) (i32.const 10)))
+                  (call $int_to_str (local.get $at)))
+                (array.new_data $bytes $d_not_within (i32.const 0) (i32.const 20)))
+              (call $int_to_str (local.get $len)))
+            (array.new_data $bytes $d_there_are (i32.const 0) (i32.const 10))))))
+    (i32.wrap_i64 (local.get $at)))
+
+  ;; `u16_be(b, at)` and the like: the `size` bytes at `at`, big-endian
+  ;; (`big`) or little-endian.
+  (func $bytes_read (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $big i32) (param $who (ref null $bytes)) (result i64)
+    (local $start i32) (local $k i32) (local $n i64) (local $byte i64)
+    (local.set $start (call $bytes_place (local.get $b) (local.get $at) (local.get $size) (local.get $who)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $k) (local.get $size)))
+        (local.set $byte (i64.extend_i32_u (array.get_u $bytes (struct.get $buf $items (local.get $b))
+          (i32.add (local.get $start) (local.get $k)))))
+        (if (local.get $big)
+          (then (local.set $n (i64.or (i64.shl (local.get $n) (i64.const 8)) (local.get $byte))))
+          (else (local.set $n (i64.or (local.get $n)
+            (i64.shl (local.get $byte) (i64.extend_i32_u (i32.mul (local.get $k) (i32.const 8))))))))
+        (local.set $k (i32.add (local.get $k) (i32.const 1)))
+        (br $next)))
+    (local.get $n))
+
+  ;; `set_be(b, at, x)` and `set_le`: the low `size` bytes of `bits`.
+  (func $bytes_write (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $big i32) (param $bits i64) (param $who (ref null $bytes))
+    (local $start i32) (local $k i32) (local $shift i32)
+    (local.set $start (call $bytes_place (local.get $b) (local.get $at) (local.get $size) (local.get $who)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $k) (local.get $size)))
+        (local.set $shift (i32.mul (i32.const 8)
+          (select
+            (i32.sub (i32.sub (local.get $size) (i32.const 1)) (local.get $k))
+            (local.get $k)
+            (local.get $big))))
+        (array.set $bytes (struct.get $buf $items (local.get $b)) (i32.add (local.get $start) (local.get $k))
+          (i32.wrap_i64 (i64.shr_u (local.get $bits) (i64.extend_i32_u (local.get $shift)))))
+        (local.set $k (i32.add (local.get $k) (i32.const 1)))
+        (br $next)))
+    )
+
+  ;; @sorts: build.rs puts the sort functions here, from rt_sort.wat.
+)
