@@ -33,8 +33,8 @@ use crate::cache::{self, Cache};
 use crate::precompiled::Precompiled;
 use crate::shared::{self, Modules};
 use crate::{
-    BACKGROUND_COMPILER_MEMORY, COMPILER_MEMORY, COMPILER_MEMORY_KEPT, Guest, OPTIMIZE_MAX_BYTES, Platform,
-    limits, log, preempt_on_tick, preemptions,
+    BACKGROUND_COMPILER_MEMORY, COMPILER_MEMORY, Guest, OPTIMIZE_MAX_BYTES, Platform, limits, log,
+    preempt_on_tick, preemptions,
 };
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -46,7 +46,7 @@ use squire_engine::Tier;
 use squire_link::Callee;
 use squire_sched::Handle;
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Engine, Module, ResourceLimiter, Result, Store, StoreLimits};
+use wasmtime::{Engine, Module, Result, Store, StoreLimits};
 
 /// The interface a store exports for the compile cache on disk.
 const COMPILE_CACHE: &str = "squire:storage/compile-cache@0.1.0";
@@ -289,7 +289,7 @@ pub(crate) struct Compiler {
     code: Code,
     shared: Arc<Shared>,
     instance: Instance,
-    store: Store<CompilerLimits>,
+    store: Store<StoreLimits>,
 }
 
 impl Compiler {
@@ -563,9 +563,6 @@ impl Compiler {
             .call_compile_module(&mut self.store, &wasm, tier.into(), &self.shared.engines.target)
             .await;
         self.foreground_done();
-        if result.is_ok() {
-            self.free_memory(&format!("compiling {what}")).await?;
-        }
         let code = match self.result(&format!("compile {what}"), result).await? {
             Ok(code) => code,
             Err(e) => return Ok(Err(format!("compiling {what}: {e}"))),
@@ -594,9 +591,6 @@ impl Compiler {
             .await;
         self.foreground_done();
         let trapped = result.is_err();
-        if !trapped {
-            self.free_memory(&format!("compiling {name}")).await?;
-        }
         Ok(match self.result(&format!("compile {name}"), result).await? {
             Ok(code) => Attempt::Compiled(code),
             Err(e) if trapped => Attempt::Trapped(e),
@@ -691,28 +685,6 @@ impl Optimizer {
 }
 
 impl Compiler {
-    /// A compiler's memory only grows, so after a big job (a JavaScript
-    /// engine needs about 1 GiB) a fresh compiler takes the place of one
-    /// that holds more than [`COMPILER_MEMORY_KEPT`], and the memory goes
-    /// back to the heap. `what` is the job, for the log ("compiling x").
-    async fn free_memory(&mut self, what: &str) -> Result<()> {
-        let memory = self.store.data().memory;
-        if memory > COMPILER_MEMORY_KEPT {
-            log!(
-                self.shared.platform,
-                "wasm: {what} took {} MiB of compiler memory; starting a fresh compiler to free it",
-                memory >> 20,
-            );
-            (self.store, self.instance) = instantiate(
-                &self.shared.compiler_engine,
-                &self.shared.compiler,
-                COMPILER_MEMORY,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
     /// The foreground compiler is done for now: the background compiler
     /// may start once it has been idle for [`OPTIMIZE_WHEN_IDLE_NS`].
     fn foreground_done(&self) {
@@ -732,9 +704,6 @@ impl Compiler {
         self.shared.background.lock().foreground = true;
         let result = self.instance.call_compose(&mut self.store, socket, plugs).await;
         self.foreground_done();
-        if result.is_ok() {
-            self.free_memory(&format!("composing {name}")).await?;
-        }
         self.result(&format!("compose {name}"), result).await
     }
 
@@ -978,51 +947,12 @@ async fn instantiate(
     compiler_engine: &Engine,
     compiler: &Component,
     memory: usize,
-) -> Result<(Store<CompilerLimits>, Instance)> {
-    let mut store = Store::new(
-        compiler_engine,
-        CompilerLimits {
-            limits: limits(memory),
-            memory: 0,
-        },
-    );
+) -> Result<(Store<StoreLimits>, Instance)> {
+    let mut store = Store::new(compiler_engine, limits(memory));
     store.limiter(|limits| limits);
     preempt_on_tick(&mut store);
     let instance = Instance::instantiate_async(&mut store, compiler, &Linker::new(compiler_engine)).await?;
     Ok((store, instance))
-}
-
-/// A compiler instance's limits, and how much memory it has: a memory
-/// only grows, so this is the most it needed so far.
-pub(crate) struct CompilerLimits {
-    limits: StoreLimits,
-    memory: usize,
-}
-
-impl ResourceLimiter for CompilerLimits {
-    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool> {
-        let allowed = self.limits.memory_growing(current, desired, maximum)?;
-        if allowed {
-            self.memory = self.memory.max(desired);
-        }
-        Ok(allowed)
-    }
-
-    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool> {
-        self.limits.table_growing(current, desired, maximum)
-    }
-
-    fn instances(&self) -> usize {
-        self.limits.instances()
-    }
-
-    fn tables(&self) -> usize {
-        self.limits.tables()
-    }
-
-    fn memories(&self) -> usize {
-        self.limits.memories()
-    }
 }
 
 /// The background compiler: a task with an instance of the compiler

@@ -60,11 +60,7 @@ fi
 args=(
     -machine "virt,gic-version=2"
     -cpu cortex-a72
-    # 4 GiB: compiling a JavaScript engine on the device takes about 1 GiB
-    # of compiler memory, and linear memories are plain heap allocations
-    # that double and are copied as they grow, so for a moment the heap
-    # holds the old one and the new one, twice as big.
-    -m 4G
+    -m 1G
     -global virtio-mmio.force-legacy=false
     -device virtio-rng-device
     -nic none

@@ -36,7 +36,7 @@ A JavaScript engine is a big thing to compile on the device, so the device does 
 | load an app from the disk cache (second boot) | too big to keep | 2.3 s |
 | instantiate (from the snapshot) | 0.4 s, 17.5 MiB of memory | 22-111 ms, 17.5 MiB of memory |
 
-The kernel compiles a component only when something starts it (one that is only composed into others never is), and still allows the compiler up to 1.5 GiB, sized for per-app engines, with a fresh instance after a job over 256 MiB. QEMU still gets 4 GiB of RAM: linear memories are plain heap allocations that double and are copied as they grow.
+The kernel compiles a component only when something starts it (one that is only composed into others never is), so an app is compiled once, with its adapter. With the engine precompiled, the TypeScript apps fit in the memory everything else does: the compiler's 256 MiB and QEMU's 1 GiB. (Compiling an engine per app on the device needed 1.1 GiB of compiler memory and a 4 GiB machine.)
 
 A tiny shell and storage: Squire has a disk. A **virtio-blk driver** ([`drivers/virtio-blk`](drivers/virtio-blk)), an untrusted component on the kernel's virtqueues like the entropy driver, serves sectors ([`wit/block.wit`](wit/block.wit)) to the **store** ([`system/store`](system/store), on [`crates/store`](crates/store)), the one component that reads and writes the disk. The disk is **ext4** with a journal, so Linux and e2fsprogs can check it; on it the store keeps Squire's own layout under `/squire`, served as capability handles ([`wit/storage.wit`](wit/storage.wit)):
 

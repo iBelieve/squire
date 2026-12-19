@@ -233,33 +233,29 @@ pub const INIT: &str = "system/init.wasm";
 pub const APP_MEMORY: usize = 64 << 20;
 
 /// The memory all component instances share, init's included (not the
-/// compilers'). The rest of the kernel heap (about 3.8 GiB with QEMU's 4
-/// GiB) goes to the compilers (see [`COMPILER_MEMORY`]), the compile cache
-/// (64 MiB), the compilers' own code (about 50 MiB), compiled code (a
-/// JavaScript engine's is over 100 MiB), and growing memories, which
+/// compilers'). Sized for QEMU's 1 GiB: the kernel heap is about 870 MiB.
+/// The rest goes to the two compilers (256 + 128 MiB), the compile cache
+/// (64 MiB), the compilers' own code (about 50 MiB), precompiled code (the
+/// shared JavaScript engine's is about 75 MiB), and growing memories, which
 /// briefly need their old and new size at once.
 pub const INSTANCES_MEMORY: usize = 256 << 20;
 
 /// The compiler's memory limit. It is trusted code, but its input is not.
-/// Most components need a few MiB to compile, but a JavaScript engine
-/// (SpiderMonkey, about 20 MiB of WebAssembly) needs about 1 GiB, even with
-/// Winch.
-pub const COMPILER_MEMORY: usize = 1536 << 20;
-
-/// The most memory the foreground compiler keeps between compiles: after
-/// a compile that needed more, a fresh compiler takes its place, and the
-/// memory goes back to the heap.
-pub const COMPILER_MEMORY_KEPT: usize = 256 << 20;
+/// A JavaScript engine (SpiderMonkey, about 14 MiB of code) would need
+/// about 1 GiB even with Winch, so it is precompiled on the host and shared
+/// by every TypeScript app instead.
+pub const COMPILER_MEMORY: usize = 256 << 20;
 
 /// The background compiler's memory limit, which runs alongside the
-/// foreground compiler. A component too big to optimize within it keeps its
+/// foreground compiler: less than [`COMPILER_MEMORY`], so that the two fit in
+/// the heap together. A component too big to optimize within it keeps its
 /// baseline code.
-pub const BACKGROUND_COMPILER_MEMORY: usize = 256 << 20;
+pub const BACKGROUND_COMPILER_MEMORY: usize = 128 << 20;
 
 /// The biggest component the background compiler optimizes: what is bigger
-/// keeps its baseline code. A JavaScript engine would take Cranelift over
-/// 12 minutes under QEMU, and about 1 GiB, which the background compiler
-/// does not get, so that both compilers fit in the heap.
+/// keeps its baseline code. Something as big as a JavaScript engine would
+/// take Cranelift over 12 minutes under QEMU, and more memory than the
+/// background compiler gets.
 pub const OPTIMIZE_MAX_BYTES: usize = 4 << 20;
 
 /// Times a guest was preempted: the timer advanced the epoch while it ran,
