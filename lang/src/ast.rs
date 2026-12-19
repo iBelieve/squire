@@ -20,6 +20,9 @@ pub enum Expr {
     List(Vec<Expr>, Rc<Cell<bool>>),
     Var(Rc<str>),
     Unary(UnOp, Box<Expr>),
+    /// `await f(x)`: the calls in it may suspend. The checker requires it
+    /// exactly where they can; it changes nothing when the code runs.
+    Await(Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),

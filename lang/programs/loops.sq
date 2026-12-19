@@ -85,3 +85,41 @@ for x in evens(10) {
     seen += x
 }
 print(seen)
+---
+// A loop that waits keeps its list locked: another task that changes the
+// list meanwhile fails.
+var xs = [1, 2]
+fn walk() -> Int {
+    for x in xs {
+        print("walk {x}")
+        await yield_now()
+    }
+    0
+}
+fn grow() -> Int {
+    await yield_now()
+    print("grow")
+    xs.push(3)
+    xs.len()
+}
+await at_once([fn() { await walk() }, fn() { await grow() }])
+---
+// Once the waiting loop is done, the list can change again.
+var xs = [1, 2]
+fn walk() -> Int {
+    for x in xs {
+        print("walk {x}")
+        await yield_now()
+    }
+    0
+}
+fn grow() -> Int {
+    await yield_now()
+    await yield_now()
+    await yield_now()
+    print("grow")
+    xs.push(3)
+    xs.len()
+}
+let n = await at_once([fn() { await walk() }, fn() { await grow() }])
+print("{n} {xs}")
