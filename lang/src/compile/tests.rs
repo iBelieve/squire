@@ -1312,6 +1312,7 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
     let (world, _) = crate::module::world_of(source).unwrap();
     let api = match world {
         "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
+        "test:abi/drops" => "test:abi/swapper@0.1.0",
         other => panic!("no harness for {other}"),
     };
     let api = instance.get_export_index(&mut store, None, api).expect("the api");
@@ -1455,4 +1456,24 @@ fn calls() -> U32 {
     let source = format!("{source}\nvar count: U32 = u32(0)\n{}", rest.replace("Console.print", "print"));
     let printed = worlds_agree(&source, &[("calls", vec![]), ("fail", vec![Arg::S32(9)])]);
     assert_eq!(printed, ["trap"]);
+}
+
+#[test]
+fn a_world_s_resources_drop_as_in_the_repl() {
+    let source = std::fs::read_to_string(world_dir().join("drops.sq")).unwrap();
+    let printed = worlds_agree(&source, &[("swap", vec![]), ("swap", vec![])]);
+    assert_eq!(
+        printed,
+        [
+            "closing made",
+            "started",
+            "closing first",
+            "swapped",
+            "closing second",
+            "closing third",
+            "swapped",
+            "closing fourth",
+            "closing third",
+        ]
+    );
 }

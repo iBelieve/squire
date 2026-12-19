@@ -923,6 +923,11 @@ impl<'d> Glue<'d> {
         }
         f.emit(I::Call(target));
         f.emit(I::LocalSet(value));
+        // Globals the call gave new values drop what they held, as in
+        // the interpreter.
+        if let Some(settle) = settle_retired(c) {
+            f.emit(I::Call(settle));
+        }
         f.close();
         f.br(ok);
         f.close();
@@ -1019,6 +1024,10 @@ pub(super) fn start(c: &mut Compiler, main: u32) -> u32 {
         .into(),
     ));
     f.emit(I::Call(main));
+    // Globals given new values drop what they held.
+    if let Some(settle) = settle_retired(c) {
+        f.emit(I::Call(settle));
+    }
     f.close();
     f.br(ok);
     f.close();
@@ -1026,6 +1035,33 @@ pub(super) fn start(c: &mut Compiler, main: u32) -> u32 {
     f.close();
     c.m.define_func(index, f.finish().expect("few locals"));
     index
+}
+
+/// If the file has resources, the function dropping what globals held
+/// before they were given new values (`helpers::Owed::Retired`), throwing
+/// the first failure: as the interpreter's module does after its
+/// top-level code and after each export call. A world's file never ends,
+/// so what its globals hold now never drops.
+fn settle_retired(c: &mut Compiler) -> Option<u32> {
+    if !c.resources {
+        return None;
+    }
+    let key = ("settle retired", String::new());
+    if let Some(&index) = c.wit_helpers.get(&key) {
+        return Some(index);
+    }
+    let settle = super::helpers::settle(c, super::helpers::Owed::Retired);
+    let ty = c.m.func_type(vec![], vec![]);
+    let index = c.m.add_func(ty);
+    c.wit_helpers.insert(key, index);
+    let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, false);
+    let first = f.local(reference(rt::ty::bytes));
+    f.emit(I::I32Const(0));
+    f.emit(I::Call(settle));
+    f.emit(I::LocalSet(first));
+    f.throw_first(first);
+    c.m.define_func(index, f.finish().expect("few locals"));
+    Some(index)
 }
 
 /// A stand-in for an import, of its lowered core signature: [`super::link`]

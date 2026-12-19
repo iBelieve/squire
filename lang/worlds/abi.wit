@@ -90,6 +90,16 @@ world tester {
   export api;
 }
 
+interface swapper {
+  swap: func();
+}
+
+/// Resources a file makes and drops (`drops.sq`).
+world drops {
+  import console;
+  export swapper;
+}
+
 /// No console: `print` prints nowhere.
 world quiet {
   import host;
