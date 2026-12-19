@@ -162,7 +162,7 @@ fn type_errors_stop_a_program_before_it_runs() {
     );
     assert_eq!(
         one("len(1)"),
-        "type error: len: takes a list, string or range, not Int"
+        "type error: len: takes a list, string, Bytes or range, not Int"
     );
     assert_eq!(
         one("let print = 1"),
@@ -968,7 +968,282 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         one("fn Nope.x(self) {}"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, Float, Str, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+    );
+}
+
+#[test]
+fn sized_integers() {
+    assert_eq!(one("let b: U8 = 200"), "b : U8");
+    assert_eq!(eval(&["let b: U8 = 200", "b + 55"]), ["255 : U8"]);
+    assert_eq!(eval(&["let b: U8 = 200", "b + 56"]), ["error: U8 overflow in +"]);
+    assert_eq!(
+        one("let b: U8 = 256"),
+        "type error: 256 does not fit in a U8 (0 to 255)"
+    );
+    assert_eq!(
+        one("let b: U8 = -1"),
+        "type error: -1 does not fit in a U8 (0 to 255)"
+    );
+    assert_eq!(eval(&["let s: S8 = -128", "s"]), ["-128 : S8"]);
+    assert_eq!(eval(&["let s: S8 = -128", "-s"]), ["error: S8 overflow in -"]);
+    assert_eq!(
+        one("10000000000000000000"),
+        "type error: 10000000000000000000 does not fit in an Int (-9223372036854775808 to 9223372036854775807): a U64 holds it"
+    );
+    assert_eq!(one("u64(0xFFFF_FFFF_FFFF_FFFF)"), "18446744073709551615 : U64");
+    assert_eq!(one("-9223372036854775808"), "-9223372036854775808 : Int");
+    // A literal takes the type it is used as; with nothing to say, Int.
+    assert_eq!(one("u8(1) + 1"), "2 : U8");
+    assert_eq!(one("1 + u16(2)"), "3 : U16");
+    assert_eq!(one("let xs: List<U8> = [1, 2]"), "xs : List<U8>");
+    assert_eq!(one("let xss: List<List<U8>> = [[1]]"), "xss : List<List<U8>>");
+    assert_eq!(one("fn f() -> U32 { 7 }"), "f : fn() -> U32");
+    assert_eq!(one("[u8(3), 1, 2].sort()"), "[1, 2, 3] : List<U8>");
+    assert_eq!(one("min(u8(3), 2)"), "2 : U8");
+    assert_eq!(one("u8(7) / 2 < 4"), "true : Bool");
+    // No implicit conversions.
+    assert_eq!(
+        eval(&["let a: U8 = 1", "let b: U16 = 2", "a + b"]),
+        ["type error: cannot use + on U8 and U16: int(x), u8(x), s32(x) and the like convert"]
+    );
+    assert_eq!(
+        one("u8(1) + 1.0"),
+        "type error: cannot use + on U8 and Float: float(x) converts"
+    );
+    assert_eq!(one("let s: Str = 1"), "type error: s should be Str, not Int");
+    assert_eq!(one("-u8(1)"), "type error: cannot negate a U8: it has no sign");
+    // Conversions check that the number fits.
+    assert_eq!(one("u8(300)"), "type error: 300 does not fit in a U8 (0 to 255)");
+    assert_eq!(
+        eval(&["let n = 300", "u8(n)"]),
+        ["error: u8: 300 does not fit in a U8 (0 to 255)"]
+    );
+    assert_eq!(one("int(u64(5)) + 1"), "6 : Int");
+    // A conversion leaves the type of what it converts alone.
+    assert_eq!(
+        eval(&["fn z() -> S8 { let a = 100; let b = a + a; s8(b) }", "z()"]),
+        ["error: s8: 200 does not fit in an S8 (-128 to 127) (in z line 1)"]
+    );
+    assert_eq!(
+        eval(&["fn g() -> Int { var n = 7; let b = u8(n); n + int(b) }", "g()"]),
+        ["14 : Int"]
+    );
+    // Negating an integer whose type is inferred later still needs a sign.
+    assert_eq!(
+        one("fn h() -> U8 { var a = 1; -a }"),
+        "type error: cannot negate a U8: it has no sign"
+    );
+    assert_eq!(one("fn k() -> S8 { var a = 1; -a }"), "k : fn() -> S8");
+    assert_eq!(
+        one("int(u64(0xFFFF_FFFF_FFFF_FFFF))"),
+        "error: int: 18446744073709551615 does not fit in an Int (-9223372036854775808 to 9223372036854775807)"
+    );
+    assert_eq!(one("float(s16(-3))"), "-3.0 : Float");
+    assert_eq!(one("abs(s8(-5))"), "5 : S8");
+    assert_eq!(one("signed(u8(255))"), "-1 : S8");
+    assert_eq!(one("unsigned(-1)"), "18446744073709551615 : U64");
+    assert_eq!(
+        one("signed(-1)"),
+        "type error: signed: takes an unsigned integer, not Int"
+    );
+    assert_eq!(one("wrapping_add(u8(250), 10)"), "4 : U8");
+    assert_eq!(one("u8(3).wrapping_sub(4)"), "255 : U8");
+    assert_eq!(
+        one("u64(0xFFFF_FFFF_FFFF_FFFF).wrapping_mul(0xFFFF_FFFF_FFFF_FFFF)"),
+        "1 : U64"
+    );
+    assert_eq!(one("s8(127).wrapping_add(1)"), "-128 : S8");
+    assert_eq!(one("hex(u16(0xab))"), "\"00ab\" : Str");
+    assert_eq!(one("hex(255)"), "\"ff\" : Str");
+    assert_eq!(one("hex(s8(-1))"), "\"ff\" : Str");
+    // Patterns can be of any integer type, and must fit it.
+    assert_eq!(
+        one("match u8(3) { 0 => \"zero\", 3 => \"three\", _ => \"other\" }"),
+        "\"three\" : Str"
+    );
+    assert_eq!(
+        one("match u8(3) { 300 => 1, _ => 2 }"),
+        "type error: 300 does not fit in a U8 (0 to 255)"
+    );
+    assert_eq!(
+        one("match \"a\" { 1 => 1, _ => 2 }"),
+        "type error: the pattern 1 is an Int, but this matches a Str"
+    );
+    // Traits on sized types and Bytes.
+    assert_eq!(
+        eval(&[
+            "trait Size { fn size(self) -> Int }",
+            "impl Size for U16 { fn size(self) -> Int { 2 } }",
+            "impl Size for Bytes { fn size(self) -> Int { self.len() } }",
+            "fn total<T: Size>(xs: List<T>) -> Int { xs.map(fn(x) { x.size() }).sum() }",
+            "[total([u16(1), 2]), total([bytes(3)])]"
+        ]),
+        ["[4, 3] : List<Int>"]
+    );
+    // Methods on sized types and Bytes.
+    assert_eq!(
+        eval(&[
+            "fn U8.is_digit(self) -> Bool { self >= 0x30 && self <= 0x39 }",
+            "fn Bytes.digits(self) -> Int { var n = 0; for b in self { if b.is_digit() { n += 1 } }; n }",
+            "bytes(\"a1b22\").digits()"
+        ]),
+        ["3 : Int"]
+    );
+    assert_eq!(
+        eval(&[
+            "fn total(xs: List<U8>) -> U32 {\n  var t: U32 = 0\n  for x in xs { t += u32(x) }\n  t\n}",
+            "total([1, 2, 255])"
+        ]),
+        ["258 : U32"]
+    );
+}
+
+#[test]
+fn bit_operators() {
+    assert_eq!(one("0xf0 | 0x0f"), "255 : Int");
+    assert_eq!(one("0xff & 0b1010"), "10 : Int");
+    assert_eq!(one("0xff ^ 0x0f"), "240 : Int");
+    assert_eq!(one("1 << 4"), "16 : Int");
+    assert_eq!(one("-16 >> 2"), "-4 : Int");
+    assert_eq!(one("!0"), "-1 : Int");
+    assert_eq!(one("!u8(0x0f)"), "240 : U8");
+    // Shifts drop the bits shifted out; >> keeps a signed number's sign.
+    assert_eq!(one("u8(0x81) << 1"), "2 : U8");
+    assert_eq!(one("u8(0xf0) >> 4"), "15 : U8");
+    assert_eq!(one("s8(-16) >> 2"), "-4 : S8");
+    assert_eq!(one("u16(1) << u8(15)"), "32768 : U16");
+    assert_eq!(one("u8(1) << 8"), "error: cannot shift a U8 by 8: it has 8 bits");
+    assert_eq!(one("1 << -1"), "error: cannot shift an Int by -1: it has 64 bits");
+    // They bind tighter than comparisons, as in Rust.
+    assert_eq!(one("6 & 4 == 4"), "true : Bool");
+    assert_eq!(one("1 | 2 ^ 3 & 4 << 1"), "3 : Int");
+    assert_eq!(
+        eval(&[
+            "var f: U8 = 1",
+            "f <<= 3",
+            "f |= 1",
+            "f ^= 0xff",
+            "f &= 0x7f",
+            "f >>= 1",
+            "f"
+        ]),
+        ["59 : U8"]
+    );
+    assert_eq!(one("1.5 & 1.0"), "type error: & works on integers, not Float");
+    assert_eq!(
+        one("1 << 1.0"),
+        "type error: << shifts by an integer, not a Float"
+    );
+}
+
+#[test]
+fn bytes() {
+    assert_eq!(one("let b = bytes(4)"), "b : Bytes");
+    assert_eq!(one("bytes(2)"), "bytes([0x00, 0x00]) : Bytes");
+    assert_eq!(one("bytes(\"hi\")"), "bytes([0x68, 0x69]) : Bytes");
+    assert_eq!(one("bytes([1, 0xff])"), "bytes([0x01, 0xff]) : Bytes");
+    assert_eq!(
+        one("bytes([256])"),
+        "type error: 256 does not fit in a U8 (0 to 255)"
+    );
+    assert_eq!(one("utf8(bytes(\"hé\"))"), "Some(\"hé\") : Option<Str>");
+    assert_eq!(one("utf8(bytes([0xff]))"), "None : Option<Str>");
+    assert_eq!(
+        eval(&["var b = bytes(2)", "b[0] = 0xab", "b[1] += 1", "b"]),
+        ["bytes([0xab, 0x01]) : Bytes"]
+    );
+    assert_eq!(
+        eval(&["let b = bytes(2)", "b[1] = 256"]),
+        ["type error: 256 does not fit in a U8 (0 to 255)"]
+    );
+    assert_eq!(
+        eval(&["let b = bytes(2)", "b[2]"]),
+        ["error: index 2 is out of range (the length is 2)"]
+    );
+    assert_eq!(
+        one("bytes([1, 2]) + bytes([3])"),
+        "bytes([0x01, 0x02, 0x03]) : Bytes"
+    );
+    assert_eq!(one("bytes([1, 2, 3]).slice(1, 3)"), "bytes([0x02, 0x03]) : Bytes");
+    assert_eq!(one("list(bytes([1, 2]))"), "[1, 2] : List<U8>");
+    assert_eq!(one("bytes([1, 2]) == bytes([1, 2])"), "true : Bool");
+    assert_eq!(one("hex(bytes([0xde, 0xad, 1]))"), "\"dead01\" : Str");
+    assert_eq!(
+        eval(&[
+            "let b = bytes(0)",
+            "b.push(7)",
+            "b.push(9)",
+            "[b.len(), int(b.pop()), b.len()]"
+        ]),
+        ["[2, 9, 1] : List<Int>"]
+    );
+    assert_eq!(
+        eval(&["var t = 0", "for x in bytes([1, 2, 3]) { t += int(x) }", "t"]),
+        ["6 : Int"]
+    );
+    // Bytes are shared and can change, like lists.
+    assert_eq!(
+        eval(&["let a = bytes(1)", "let b = a", "b[0] = 1", "a"]),
+        ["bytes([0x01]) : Bytes"]
+    );
+    assert_eq!(
+        eval(&["let a = bytes(1)", "let b = bytes(a)", "b[0] = 1", "a"]),
+        ["bytes([0x00]) : Bytes"]
+    );
+    assert_eq!(one("bytes(-1)"), "error: bytes: cannot make -1 bytes");
+}
+
+#[test]
+fn numbers_in_bytes() {
+    let b = "let b = bytes([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0])";
+    assert_eq!(eval(&[b, "b.u16_be(0)"]), ["4660 : U16"]);
+    assert_eq!(eval(&[b, "hex(b.u16_le(0))"]), ["\"3412\" : Str"]);
+    assert_eq!(eval(&[b, "hex(b.u32_be(4))"]), ["\"9abcdef0\" : Str"]);
+    assert_eq!(eval(&[b, "hex(b.u32_le(4))"]), ["\"f0debc9a\" : Str"]);
+    assert_eq!(eval(&[b, "hex(b.u64_be(0))"]), ["\"123456789abcdef0\" : Str"]);
+    assert_eq!(eval(&[b, "hex(b.u64_le(0))"]), ["\"f0debc9a78563412\" : Str"]);
+    assert_eq!(eval(&[b, "signed(b.u16_be(6))"]), ["-8464 : S16"]);
+    assert_eq!(
+        eval(&[b, "b.u32_be(5)"]),
+        ["error: u32_be: 4 bytes at 5 are not within the 8 there are"]
+    );
+    assert_eq!(
+        eval(&[b, "b.u16_be(-1)"]),
+        ["error: u16_be: 2 bytes at -1 are not within the 8 there are"]
+    );
+    assert_eq!(
+        eval(&[
+            "let b = bytes(17)",
+            "b.set_be(0, u16(0x1234))",
+            "b.set_le(2, u16(0x1234))",
+            "b.set_be(4, u32(0xdeadbeef))",
+            "let n = -2",
+            "b.set_le(8, n)",
+            "b.set_be(16, s8(-1))",
+            "hex(b)"
+        ]),
+        ["\"12343412deadbeeffeffffffffffffffff\" : Str"]
+    );
+    assert_eq!(
+        eval(&["let b = bytes(4)", "b.set_be(0, 1)"]),
+        ["type error: set_be: cannot tell how many bytes to write: give the value a type, like u16(x)"]
+    );
+    assert_eq!(
+        eval(&["let b = bytes(4)", "b.set_be(2, u32(1))"]),
+        ["error: set_be: 4 bytes at 2 are not within the 4 there are"]
+    );
+}
+
+#[test]
+fn a_binary_packet_decodes_into_a_record() {
+    assert_eq!(
+        eval(&[
+            "record Udp { src: U16, dst: U16, len: U16, sum: U16 }",
+            "fn udp(b: Bytes) -> Option<Udp> {\n  if b.len() < 8 { return None }\n  Some(Udp { src: b.u16_be(0), dst: b.u16_be(2), len: b.u16_be(4), sum: b.u16_be(6) })\n}",
+            "udp(bytes([0x30, 0x39, 0x00, 0x35, 0x00, 0x08, 0x00, 0x00]))"
+        ]),
+        ["Some(Udp { src: 12345, dst: 53, len: 8, sum: 0 }) : Option<Udp>"]
     );
 }
 
@@ -1567,7 +1842,7 @@ fn class_errors() {
     // A static function is for a type that exists.
     assert_eq!(
         one("fn Nope.make() -> Int { 1 }"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, Float, Str, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
     );
     // A static function does not hide a built-in method of its name.
     assert_eq!(
@@ -1661,5 +1936,452 @@ fn static_functions() {
             "let Point = 3",
         ]),
         ["Point : Int"]
+    );
+}
+
+const FILE: &str = "resource File { name: Str }";
+const CLOSE: &str = "fn File.drop(self) { print(\"closing {self.name}\") }";
+
+/// Evaluate `inputs` after defining File and its drop method.
+fn with_file(inputs: &[&str]) -> Vec<String> {
+    let mut all = vec![FILE, CLOSE];
+    all.extend(inputs);
+    eval(&all)
+}
+
+#[test]
+fn resources_drop_when_their_owner_is_done() {
+    assert_eq!(one(FILE), "resource File");
+    assert_eq!(eval(&[FILE, CLOSE]), ["File.drop : fn(File)"]);
+    // The last defined first.
+    assert_eq!(
+        with_file(&["{ let a = File { name: \"a\" }; let b = File { name: \"b\" }; print(\"end\") }"]),
+        ["end", "closing b", "closing a"]
+    );
+    // A value nothing keeps ends once it is shown, or once it is used.
+    assert_eq!(
+        with_file(&["File { name: \"t\" }"]),
+        ["File { name: \"t\" } : File", "closing t"]
+    );
+    let make = "fn make(n: Str) -> File { File { name: n } }";
+    assert_eq!(
+        with_file(&[make, "make(\"m\").name"]),
+        ["closing m", "\"m\" : Str"]
+    );
+    assert_eq!(
+        with_file(&[make, "print(make(\"p\"))"]),
+        ["File { name: \"p\" }", "closing p"]
+    );
+    assert_eq!(
+        with_file(&[make, "\"{make(\"i\").name}!\""]),
+        ["closing i", "\"i!\" : Str"]
+    );
+    // drop(x) ends it early; a variable assigned again drops the old one.
+    assert_eq!(
+        with_file(&["{ let f = File { name: \"x\" }; drop(f); print(\"after\") }"]),
+        ["closing x", "after"]
+    );
+    assert_eq!(
+        with_file(&["{ var f = File { name: \"1\" }; f = File { name: \"2\" }; print(\"mid\") }"]),
+        ["closing 1", "mid", "closing 2"]
+    );
+    // A resource's own drop runs first, then its fields', the last first.
+    assert_eq!(
+        with_file(&[
+            "resource Pair { a: File, var b: File }",
+            "fn Pair.drop(self) { print(\"pair\") }",
+            "{ let p = Pair { a: File { name: \"a\" }, b: File { name: \"b\" } }; p.b = File { name: \"c\" }; 1 }"
+        ]),
+        // The replaced b drops when the statement ends: it may still be lent.
+        ["pair", "closing c", "closing a", "closing b", "1 : Int"]
+    );
+    // Enums carry them, and return early drops what the function owns.
+    assert_eq!(
+        with_file(&["{ let o = Some(File { name: \"o\" }); match o { Some(_) => 1, None => 2 } }"]),
+        ["closing o", "1 : Int"]
+    );
+    assert_eq!(
+        with_file(&[
+            "fn early(own f: File) -> Int { for i in 0..3 { if i == 1 { return i } }; 0 }",
+            "early(File { name: \"r\" })"
+        ]),
+        ["closing r", "1 : Int"]
+    );
+    // Globals drop when defined again, once the input succeeds, or on :reset.
+    let global = "let f = File { name: \"g\" }";
+    assert_eq!(
+        with_file(&[global, "let f = File { name: \"h\" }"]),
+        ["f : File", "closing g"]
+    );
+    assert_eq!(
+        with_file(&[global, "var n = 1; let f = File { name: \"h\" }; 1 / 0", "f.name"]),
+        ["\"g\" : Str"]
+    );
+    assert_eq!(
+        with_file(&[global, ":reset"]),
+        ["closing g", "forgot your definitions"]
+    );
+    assert!(eval(&[FILE, ":defs"]).contains(&"resource File".to_string()));
+}
+
+#[test]
+fn own_parameters_take_resources_and_plain_ones_lend() {
+    let take = "fn take(own f: File) { print(\"took {f.name}\") }";
+    assert_eq!(
+        with_file(&[
+            take,
+            "{ let f = File { name: \"x\" }; take(f); print(\"after\") }"
+        ]),
+        ["took x", "closing x", "after"]
+    );
+    let look = "fn look(f: File) -> Str { f.name }";
+    assert_eq!(
+        with_file(&[look, "{ let f = File { name: \"x\" }; look(f) + look(f) }"]),
+        ["closing x", "\"xx\" : Str"]
+    );
+    // own self takes the receiver; Counter(...) style constructors work.
+    assert_eq!(
+        with_file(&[
+            "fn File.close(own self) { print(\"close\") }",
+            "{ let f = File { name: \"x\" }; f.close(); print(\"after\") }"
+        ]),
+        ["close", "closing x", "after"]
+    );
+    assert_eq!(
+        with_file(&[
+            "fn File.new(n: Str) -> File { File { name: n } }",
+            "{ let a = File(\"a\"); let b = File.new(\"b\"); 1 }"
+        ]),
+        ["closing b", "closing a", "1 : Int"]
+    );
+    // Matching a lent value only looks.
+    assert_eq!(
+        with_file(&[
+            "fn peek(o: Option<File>) -> Str { match o { Some(f) => f.name, None => \"\" } }",
+            "{ let o = Some(File { name: \"p\" }); peek(o) + peek(o) }"
+        ]),
+        ["closing p", "\"pp\" : Str"]
+    );
+    let lent =
+        "type error: f is lent to this function, which cannot keep it or give it away: take it with own f";
+    assert_eq!(eval(&[FILE, "fn keep(f: File) -> File { f }"]), [lent]);
+    assert_eq!(eval(&[FILE, "fn keep(f: File) { let g = f }"]), [lent]);
+    assert_eq!(eval(&[FILE, "fn keep(f: File) { drop(f) }"]), [lent]);
+    assert_eq!(
+        eval(&[FILE, "fn h(own a: File) { }", "let k = h"]),
+        ["type error: h takes own parameters, so it is only called, never passed as a value"]
+    );
+    assert_eq!(
+        eval(&[FILE, "fn h() { fn inner(own a: File) { } }"]),
+        ["type error: only top-level functions take own parameters"]
+    );
+    assert_eq!(
+        eval(&["let k = fn(own a: Int) { }"]),
+        ["syntax error: only named functions take own parameters"]
+    );
+    assert_eq!(
+        eval(&[FILE, "fn File.drop(own self) { }"]),
+        [
+            "type error: File.drop runs by itself when a File is done with, so it is fn File.drop(self), taking nothing else and giving back nothing"
+        ]
+    );
+    assert_eq!(
+        eval(&[FILE, "{ let f = File { name: \"x\" }; f.drop() }"]),
+        ["type error: drop runs by itself when the owner is done with it: drop(x) ends it early"]
+    );
+    // Traits work on resources, lending them.
+    assert_eq!(
+        with_file(&[
+            "trait Named { fn label(self) -> Str }",
+            "impl Named for File { fn label(self) -> Str { \"file {self.name}\" } }",
+            "{ let f = File { name: \"t\" }; f.label() }"
+        ]),
+        ["closing t", "\"file t\" : Str"]
+    );
+    assert_eq!(
+        eval(&["trait Close { fn close(own self) }"]),
+        ["syntax error: a trait's methods lend their parameters: own is not for them yet"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "trait Done { fn drop(self) }",
+            "impl Done for File { fn drop(self) { } }"
+        ]),
+        ["type error: a resource's drop is its own: fn File.drop(self), not one from a trait"]
+    );
+    let global = "type error: f is a global, which the session keeps: lend it to functions, or define it again to drop it";
+    assert_eq!(with_file(&["let f = File { name: \"x\" }", "drop(f)"]), [global]);
+}
+
+#[test]
+fn a_moved_resource_cannot_be_used() {
+    let moved = ["type error: f was moved on line 1, so it cannot be used after that"];
+    assert_eq!(
+        eval(&[FILE, "{ let f = File { name: \"x\" }; let g = f; f.name }"]),
+        moved
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn take(own f: File) { }",
+            "{ let f = File { name: \"x\" }; take(f); f.name }"
+        ]),
+        moved
+    );
+    // After an if, moved in any branch that goes on counts as moved.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "{ let f = File { name: \"x\" }; if true { drop(f) } else { }; f.name }"
+        ]),
+        moved
+    );
+    assert_eq!(
+        with_file(&[
+            "fn g(b: Bool) { let f = File { name: \"x\" }; if b { drop(f) } else { return }; print(\"end\") }",
+            "g(false)"
+        ]),
+        ["closing x"]
+    );
+    // Assigning a moved variable fills it again, also inside a loop.
+    assert_eq!(
+        with_file(&[
+            "{ var f = File { name: \"1\" }; for i in 0..2 { drop(f); f = File { name: \"{i}\" } }; print(\"end\") }"
+        ]),
+        ["closing 1", "closing 0", "end", "closing 1"]
+    );
+    let again = "type error: f is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after";
+    assert_eq!(
+        eval(&[
+            FILE,
+            "{ let f = File { name: \"x\" }; for i in 0..3 { drop(f) } }"
+        ]),
+        [again]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "{ let f = File { name: \"x\" }; while true { drop(f); break } }"
+        ]),
+        [again]
+    );
+    // One resource cannot be given away and lent in the same call.
+    let twice =
+        "type error: f is given away to h and passed to it again: a resource is in one place at a time";
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn h(a: File, own b: File) { }",
+            "{ let f = File { name: \"x\" }; h(f, f) }"
+        ]),
+        [twice]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "{ let f = File { name: \"x\" }; let g = fn() { f.name }; 1 }"
+        ]),
+        ["type error: a function cannot capture the resource f: pass it in as a parameter"]
+    );
+}
+
+#[test]
+fn resources_stay_in_one_place() {
+    assert_eq!(
+        eval(&[FILE, "record Box { f: File }"]),
+        ["type error: a record cannot hold a resource (f: File): make Box a resource too"]
+    );
+    assert_eq!(
+        eval(&[FILE, "class Box { f: Option<File> }"]),
+        ["type error: a class cannot hold a resource (f: Option<File>): make Box a resource too"]
+    );
+    let list = "type error: a list cannot hold resources (File) yet: a list is shared, so it has no one moment to drop them";
+    assert_eq!(eval(&[FILE, "fn f(xs: List<File>) { }"]), [list]);
+    assert_eq!(eval(&[FILE, "{ let f = File { name: \"x\" }; [f] }"]), [list]);
+    assert_eq!(
+        eval(&[FILE, "fn id<T>(x: T) -> T { x }", "id(File { name: \"x\" })"]),
+        ["type error: generic functions cannot take a resource (File) yet"]
+    );
+    assert_eq!(
+        eval(&[FILE, "{ let f = File { name: \"x\" }; len(f) }"]),
+        ["type error: len cannot take a resource (File)"]
+    );
+    assert_eq!(
+        eval(&[FILE, "{ let f = File { name: \"x\" }; f == f }"]),
+        ["type error: resources cannot be compared (File)"]
+    );
+    assert_eq!(
+        eval(&[FILE, "{ let f = File { name: \"x\" }; let g = File { ..f } }"]),
+        [
+            "type error: ..x copies the rest of x's fields, and a resource is not copied: give File every field"
+        ]
+    );
+    assert_eq!(
+        eval(&[FILE, "resource R { f: File }", "fn R.f2(self) -> File { self.f }"]),
+        ["type error: a resource cannot be moved out of its field (.f): lend it, like x.f.f()"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "resource R { f: File }",
+            "fn r() -> R { R { f: File { name: \"x\" } } }",
+            "r().f.name"
+        ]),
+        ["type error: the resource in .f would end with the one holding it: put that in a variable first"]
+    );
+}
+
+#[test]
+fn ownership_holes_stay_closed() {
+    let moved = "type error: f was moved on line 1, so it cannot be used after that";
+    // An own argument moves before the next argument is checked.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn h(own a: File, n: Str) { }",
+            "{ let f = File { name: \"x\" }; h(f, f.name) }"
+        ]),
+        [moved]
+    );
+    assert_eq!(
+        with_file(&[
+            "fn h(n: Str, own a: File) { }",
+            "{ let f = File { name: \"x\" }; h(f.name, f); 1 }"
+        ]),
+        ["closing x", "1 : Int"]
+    );
+    // f = step(f) fills f again.
+    assert_eq!(
+        with_file(&[
+            "fn step(own f: File) -> File { File { name: f.name + \"!\" } }",
+            "{ var f = File { name: \"a\" }; f = step(f); f.name }"
+        ]),
+        ["closing a", "closing a!", "\"a!\" : Str"]
+    );
+    // A while condition runs each time round.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn done(own f: File) -> Bool { false }",
+            "{ let f = File { name: \"x\" }; while !done(f) { } }"
+        ]),
+        [
+            "type error: f is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
+        ]
+    );
+    // A lent value of a type found out later still cannot escape.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "{ let f = File { name: \"x\" }; let k = fn(x) { x }; let g = k(f); 1 }"
+        ]),
+        ["type error: x is lent to this function, which cannot keep it or give it away: take it with own x"]
+    );
+    let generic = ["type error: generic functions cannot take a resource (File) yet"];
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn id<T>(x: T) -> T { x }",
+            "{ let g = id; let f = File { name: \"x\" }; let h = g(f); 1 }"
+        ]),
+        generic
+    );
+    assert_eq!(
+        eval(&[FILE, "fn id<T>(x: T) -> T { x }", "id({ File { name: \"x\" } })"]),
+        generic
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "trait Me { fn me(self) -> Self { self } }",
+            "impl Me for File { }"
+        ]),
+        ["type error: File is a resource, so impl Me for File gives it every method itself: add me"]
+    );
+    // A field replaced while it is lent drops after the call.
+    assert_eq!(
+        with_file(&[
+            "resource Pair { var b: File }",
+            "fn Pair.reset(self, x: File) { self.b = File { name: \"c\" }; print(x.name) }",
+            "{ let p = Pair { b: File { name: \"b\" } }; p.reset(p.b); 1 }"
+        ]),
+        ["b", "closing b", "closing c", "1 : Int"]
+    );
+    // ? in a later argument drops what the call already took.
+    assert_eq!(
+        with_file(&[
+            "fn h(own f: File, n: Int) { }",
+            "fn g(own f: File) -> Option<Int> { h(f, None?); Some(1) }",
+            "g(File { name: \"q\" })"
+        ]),
+        ["closing q", "None : Option<Int>"]
+    );
+    // A failed input's new globals drop; a failing drop stops nothing else.
+    assert_eq!(
+        with_file(&[
+            "let f = File { name: \"g\" }",
+            "let f = File { name: \"h\" }; 1 / 0",
+            "f.name"
+        ]),
+        ["\"g\" : Str"]
+    );
+    assert_eq!(
+        with_file(&["let f = File { name: \"h\" }; 1 / 0"]),
+        ["f : File", "error: division by zero", "closing h"]
+    );
+    let bad = "resource Bad { n: Int }";
+    let bad_drop = "fn Bad.drop(self) { print(1 / self.n) }";
+    assert_eq!(
+        with_file(&[
+            bad,
+            bad_drop,
+            "{ let a = File { name: \"a\" }; let b = Bad { n: 0 }; 1 }"
+        ]),
+        ["closing a", "error: division by zero (in Bad.drop line 1)"]
+    );
+    assert_eq!(
+        with_file(&[
+            bad,
+            bad_drop,
+            "let a = File { name: \"a\" }",
+            "let b = Bad { n: 0 }",
+            "let a = File { name: \"x\" }; let b = Bad { n: 1 }",
+            "a.name"
+        ]),
+        ["\"x\" : Str"]
+    );
+    // A global function in place of a resource drops it.
+    assert_eq!(
+        with_file(&["let f = File { name: \"g\" }", "fn f() { }"]),
+        ["f : fn()", "closing g"]
+    );
+    // A type that becomes a resource takes the types holding it along.
+    assert_eq!(
+        eval(&[
+            "class File { name: Str }",
+            "record Box { f: File }",
+            "resource File { name: Str }"
+        ]),
+        [
+            "type error: Box holds f: File, which would be a resource: make Box a resource too, in the same input"
+        ]
+    );
+    // Taking a parameter with own changes the function for its callers.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn take(f: File) { }",
+            "fn user(f: File) { take(f) }",
+            "fn take(own f: File) { }"
+        ]),
+        [
+            "type error: take would take its own parameters differently, but user uses it: redefine it too, in the same input"
+        ]
+    );
+    // A type error leaves nothing behind for the next input.
+    assert_eq!(
+        eval(&["fn id<T>(x: T) -> T { x }", "id(1) + \"a\"", "1"]),
+        ["1 : Int"]
     );
 }

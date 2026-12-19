@@ -88,7 +88,7 @@ run shell-egress allow example.com *.example.com wikipedia.org *.wikipedia.org
 # The shell reads what is typed through the serial driver, and runs
 # commands. Its random command reads from the entropy driver, its fetch
 # command goes out through its egress, and its squire command talks to the
-# language's REPL; its storage commands go to the store, and it starts
+# language's REPL (and squire build to its compiler); its storage commands go to the store, and it starts
 # components from storage with the launcher.
 component shell = system/shell.wasm
 instance shell = shell
@@ -97,6 +97,7 @@ instance shell = shell
     entropy <- rng
     egress <- shell-egress
     repl <- lang
+    compiler <- lang
     clock <- kernel
     files <- store
     zones <- store

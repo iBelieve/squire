@@ -1,6 +1,7 @@
 //! The syntax tree the parser builds and the interpreter walks.
 
-use std::cell::RefCell;
+use crate::types::Width;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
@@ -8,7 +9,9 @@ use std::rc::Rc;
 pub enum Expr {
     Nil,
     Bool(bool),
-    Int(i64),
+    /// An integer: `-1`, `0xff`. Its type comes from where it is used, so
+    /// the checker notes it (`Int` unless something says otherwise).
+    Int(i128, Rc<Cell<Width>>),
     Float(f64),
     Str(Rc<str>),
     List(Vec<Expr>),
@@ -81,7 +84,8 @@ pub enum Pattern {
     Any,
     /// `name`: anything, named.
     Bind(Rc<str>),
-    Int(i64),
+    /// An integer, of whatever integer type is matched.
+    Int(i128),
     Str(Rc<str>),
     Bool(bool),
     /// `Case` or `Case(pattern)`.
@@ -107,6 +111,21 @@ pub enum BinOp {
     Le,
     Gt,
     Ge,
+    /// `&`, `|`, `^`: on integers, bit by bit.
+    BitAnd,
+    BitOr,
+    BitXor,
+    /// `<<`, `>>`: bits shifted out are dropped; `>>` keeps the sign of a
+    /// signed integer.
+    Shl,
+    Shr,
+}
+
+impl Expr {
+    /// An integer literal, of a type to be inferred.
+    pub fn int(n: i128) -> Expr {
+        Expr::Int(n, Rc::new(Cell::new(Width::S64)))
+    }
 }
 
 impl fmt::Display for BinOp {
@@ -123,6 +142,11 @@ impl fmt::Display for BinOp {
             BinOp::Le => "<=",
             BinOp::Gt => ">",
             BinOp::Ge => ">=",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
         })
     }
 }
@@ -146,7 +170,7 @@ pub enum StmtKind {
     /// `let name = value`, or `var name = value` (`mutable`), which can
     /// be assigned again.
     Let(Rc<str>, Option<TypeExpr>, Expr, Mutable),
-    /// `record`, `class` or `enum`.
+    /// `record`, `class`, `resource` or `enum`.
     Type(Rc<TypeDef>),
     /// `trait Name { ... }`.
     Trait(Rc<TraitDef>),
@@ -167,7 +191,8 @@ pub enum StmtKind {
 pub struct Mutable(pub bool);
 
 /// A type definition: `record Point { x: Int, y: Int }`,
-/// `class Counter { name: Str, var count: Int }`, or
+/// `class Counter { name: Str, var count: Int }`,
+/// `resource Log { conn: Conn, var lines: Int }`, or
 /// `enum Shape { Circle(Float), Empty }`.
 #[derive(Debug)]
 pub struct TypeDef {
@@ -183,6 +208,8 @@ pub enum TypeBody {
     Record(Vec<(Rc<str>, TypeExpr)>),
     /// A class's fields, their types, and whether each is a `var`.
     Class(Vec<(Rc<str>, TypeExpr, Mutable)>),
+    /// A resource's fields, as a class's.
+    Resource(Vec<(Rc<str>, TypeExpr, Mutable)>),
     /// Its cases, and the type of the value each holds, if any.
     Enum(Vec<(Rc<str>, Option<TypeExpr>)>),
 }
@@ -282,6 +309,9 @@ impl FnDef {
 pub struct Param {
     pub name: Rc<str>,
     pub ty: Option<TypeExpr>,
+    /// `own name: T`: the function takes the resource for good, rather
+    /// than borrowing it for the call.
+    pub own: bool,
 }
 
 /// A type as written: `Int`, `List<Str>`, `fn(Int) -> Bool`.

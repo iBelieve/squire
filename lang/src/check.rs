@@ -31,8 +31,9 @@ use crate::ast::{
     TypeDef, TypeExpr, UnOp,
 };
 use crate::builtins;
-use crate::types::{Bounds, Scheme, Ty};
-use std::cell::RefCell;
+use crate::interp::is_place;
+use crate::types::{Bounds, Scheme, Ty, Width};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
@@ -73,6 +74,9 @@ pub struct Global {
     /// Whether it is a static function, `fn Counter.new(...)`, called on
     /// the type rather than on a value.
     pub static_fn: bool,
+    /// For a function, which parameters are `own`: it takes those
+    /// resources for good.
+    pub owns: Rc<[bool]>,
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -116,8 +120,12 @@ pub struct TypeInfo {
     /// Result take any, for now).
     pub params: usize,
     pub body: Body,
-    /// Whether it is a class: an object that can change, not a value.
+    /// Whether it is a class (or a resource): an object that can change,
+    /// not a value.
     pub class: bool,
+    /// Whether it is a resource: one owner, and dropped when that owner is
+    /// done with it.
+    pub resource: bool,
     /// A class's `var` fields, which can be assigned.
     pub vars: Rc<[Rc<str>]>,
     /// Its definition, for `:show`; none for built-in types.
@@ -190,7 +198,8 @@ fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
 
 /// Names of built-in types, which cannot be defined again.
 const BUILT_IN_TYPES: &[&str] = &[
-    "Nil", "Bool", "Int", "Float", "Str", "Range", "List", "Option", "Result",
+    "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Str", "Bytes", "Range",
+    "List", "Option", "Result",
 ];
 
 /// The built-in enums: `Option<T>` and `Result<T, E>`.
@@ -205,6 +214,7 @@ fn built_in_type(name: &str) -> Option<TypeInfo> {
         params: if name == "Option" { 1 } else { 2 },
         body,
         class: false,
+        resource: false,
         vars: Rc::new([]),
         source: None,
     })
@@ -222,18 +232,70 @@ pub fn built_in_case(name: &str) -> Option<&'static str> {
 struct Local {
     ty: Ty,
     kind: Kind,
+    /// A parameter that borrows a resource for the call: it can be used
+    /// and lent on, but not kept, returned or given away.
+    lent: bool,
+}
+
+/// An integer literal (or pattern), whose type is known only once the
+/// whole input is checked: then it must fit that type, and the
+/// interpreter is told which it is.
+struct Literal {
+    ty: Ty,
+    value: i128,
+    /// Where the interpreter learns its type; none for a pattern.
+    slot: Option<Rc<Cell<Width>>>,
+    line: u32,
 }
 
 /// The function being checked.
 struct FnCtx {
     ret: Ty,
     loops: u32,
+    /// How many scopes were open around it: variables in those are
+    /// captured, not its own.
+    base: usize,
+}
+
+/// The types the compiler needs, which the checker notes as it checks
+/// when asked to ([`Checker::recording`]): each expression's, the type
+/// each named function or method call instantiated, and each function's.
+/// Keyed by the address of the syntax node, which the compiler holds too.
+/// Types inside a generic function hold its [`Ty::Param`]s.
+#[derive(Debug, Default)]
+pub struct Recorded {
+    pub exprs: HashMap<*const Expr, Ty>,
+    /// For `f(x)` and `x.f()` calling a function by name: the type of `f`
+    /// at this call, keyed by the call.
+    pub callees: HashMap<*const Expr, Ty>,
+    pub fns: HashMap<*const FnDef, Ty>,
+    /// For `x op= value`: the type of `x`, keyed by the value (a shift's
+    /// may differ).
+    pub targets: HashMap<*const Expr, Ty>,
+}
+
+impl Recorded {
+    /// The type of `expr`.
+    pub fn expr(&self, expr: &Expr) -> &Ty {
+        &self.exprs[&(expr as *const Expr)]
+    }
 }
 
 #[derive(Default)]
 pub struct Checker {
+    /// Types recorded for the compiler, if it asked: what this input
+    /// recorded is solved and added to `recorded` when the input checks.
+    recording: Option<(Recorded, Recorded)>,
     /// What each type variable was solved as.
     subst: Vec<Option<Ty>>,
+    /// Which type variables must be integer types: an integer literal's
+    /// type. Left unsolved, they are `Int`.
+    ints: Vec<bool>,
+    /// The integer literals checked so far, to settle once all is checked.
+    literals: Vec<Literal>,
+    /// Integers negated before their type was known, and the line: each
+    /// must turn out signed.
+    negated: Vec<(Ty, u32)>,
     /// Local scopes, innermost last; none at the top level.
     scopes: Vec<HashMap<Rc<str>, Local>>,
     globals: BTreeMap<Rc<str>, Global>,
@@ -252,6 +314,20 @@ pub struct Checker {
     top_loops: u32,
     /// The type parameters of the generic function being checked.
     generics: Rc<[Rc<str>]>,
+    /// Local resources moved away, by scope depth and name, with the line
+    /// they moved on: they cannot be used again.
+    moved: HashMap<(usize, Rc<str>), u32>,
+    /// Whether the code checked last never goes on to the next statement
+    /// (it returned, broke out or continued), so what it moved does not
+    /// count after it.
+    diverges: bool,
+    /// The type arguments chosen for generic functions in the current
+    /// statement: none may be a resource, since a generic function can
+    /// copy its values.
+    instances: Vec<Ty>,
+    /// Lent variables moved while their type was still unknown, with the
+    /// line: once the statement is checked, none may be a resource.
+    lent_moves: Vec<(Ty, Rc<str>, u32)>,
     /// The traits each of them must have.
     bounds: Bounds,
     /// What `Self` is, in an impl.
@@ -289,6 +365,59 @@ pub struct Saved {
 }
 
 impl Checker {
+    /// A checker that records types for the compiler.
+    pub fn recording() -> Checker {
+        Checker {
+            recording: Some(Default::default()),
+            ..Checker::default()
+        }
+    }
+
+    /// The types recorded so far, if recording.
+    pub fn recorded(&self) -> Option<&Recorded> {
+        self.recording.as_ref().map(|(done, _)| done)
+    }
+
+    fn note_expr(&mut self, expr: &Expr, ty: &Ty) {
+        if let Some((_, now)) = &mut self.recording {
+            now.exprs.insert(expr, ty.clone());
+        }
+    }
+
+    fn note_callee(&mut self, call: &Expr, ty: &Ty) {
+        if let Some((_, now)) = &mut self.recording {
+            now.callees.insert(call, ty.clone());
+        }
+    }
+
+    fn note_target(&mut self, value: &Expr, ty: &Ty) {
+        if let Some((_, now)) = &mut self.recording {
+            now.targets.insert(value, ty.clone());
+        }
+    }
+
+    fn note_fn(&mut self, def: &FnDef, ty: &Ty) {
+        if let Some((_, now)) = &mut self.recording {
+            now.fns.insert(def, ty.clone());
+        }
+    }
+
+    /// Solve what this input recorded, and keep it.
+    fn keep_recorded(&mut self) {
+        let Some((mut done, now)) = self.recording.take() else {
+            return;
+        };
+        done.exprs
+            .extend(now.exprs.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+        done.callees
+            .extend(now.callees.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+        done.fns
+            .extend(now.fns.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+        done.targets
+            .extend(now.targets.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+        self.recording = Some((done, Recorded::default()));
+    }
+
     pub fn globals(&self) -> &BTreeMap<Rc<str>, Global> {
         &self.globals
     }
@@ -348,22 +477,38 @@ impl Checker {
     /// on failure nothing changes.
     pub fn check_program(&mut self, program: &Block) -> Result<Vec<Shown>, TypeError> {
         let saved = self.save();
-        self.subst.clear();
+        if let Some((_, now)) = &mut self.recording {
+            *now = Recorded::default();
+        }
+        self.clear_vars();
         self.scopes.clear();
         self.fns.clear();
         self.top_loops = 0;
         self.clear_generics();
         self.obligations.clear();
         self.removed.clear();
+        self.moved.clear();
+        self.diverges = false;
+        self.instances.clear();
+        self.lent_moves.clear();
         self.user = User::Now;
         self.line = program.stmts.first().map_or(1, |s| s.line);
         let result = match self.top(program) {
-            Ok((shown, used_at)) => self.commit(program, &saved, &used_at).map(|()| shown),
+            Ok((shown, used_at)) => self
+                .settle_ints()
+                .and_then(|()| self.commit(program, &saved, &used_at))
+                .map(|()| shown),
             Err(e) => Err(e),
         };
         match result {
-            Ok(shown) => Ok(shown.iter().map(|s| self.shown(s)).collect()),
+            Ok(shown) => {
+                self.keep_recorded();
+                Ok(shown.iter().map(|s| self.shown(s)).collect())
+            }
             Err(message) => {
+                if let Some((_, now)) = &mut self.recording {
+                    *now = Recorded::default();
+                }
                 self.restore(saved);
                 Err(TypeError {
                     line: self.line,
@@ -416,6 +561,7 @@ impl Checker {
                     let kind = match def.body {
                         TypeBody::Record(_) => "record",
                         TypeBody::Class(_) => "class",
+                        TypeBody::Resource(_) => "resource",
                         TypeBody::Enum(_) => "enum",
                     };
                     (Shown::Note(format!("{kind} {}", def.name)), None)
@@ -461,6 +607,7 @@ impl Checker {
                     }
                 }
             }
+            self.check_instances()?;
             shown.push(show);
         }
         self.user = User::Now;
@@ -557,7 +704,7 @@ impl Checker {
                 ty,
             };
             if let Some(old) = saved.globals.get(name)
-                && old.scheme != scheme
+                && (old.scheme != scheme || old.owns != global.owns)
             {
                 let def = program
                     .stmts
@@ -588,9 +735,13 @@ impl Checker {
                 }
                 if !users.is_empty() {
                     self.line = program.stmts[def].line;
+                    let change = if old.scheme == scheme {
+                        "would take its own parameters differently".to_string()
+                    } else {
+                        format!("would change type from {} to {scheme}", old.scheme)
+                    };
                     return Err(format!(
-                        "{name} would change type from {} to {scheme}, but {} {} it: redefine {} too, in the same input{}",
-                        old.scheme,
+                        "{name} {change}, but {} {} it: redefine {} too, in the same input{}",
                         users.join(", "),
                         if users.len() == 1 { "uses" } else { "use" },
                         if users.len() == 1 { "it" } else { "them" },
@@ -611,7 +762,11 @@ impl Checker {
                 continue;
             };
             let new = &self.types[name];
-            if old.body == new.body && old.class == new.class && old.vars == new.vars {
+            if old.body == new.body
+                && old.class == new.class
+                && old.resource == new.resource
+                && old.vars == new.vars
+            {
                 continue;
             }
             // The types that hold it, as they were, change with it: a
@@ -793,10 +948,12 @@ impl Checker {
     /// The type of an expression, without running it (`:type`).
     pub fn type_of(&mut self, expr: &Expr) -> Result<String, TypeError> {
         let saved = self.save();
-        self.subst.clear();
+        self.clear_vars();
         self.scopes.clear();
         self.fns.clear();
-        let result = self.expr(expr).map(|ty| self.zonk(&ty).to_string());
+        let result = self
+            .expr(expr)
+            .and_then(|ty| self.settle_ints().map(|()| self.zonk(&ty).to_string()));
         self.restore(saved);
         result.map_err(|message| TypeError {
             line: self.line,
@@ -806,9 +963,104 @@ impl Checker {
 
     // Unification.
 
+    fn clear_vars(&mut self) {
+        self.subst.clear();
+        self.ints.clear();
+        self.literals.clear();
+        self.negated.clear();
+    }
+
     pub fn fresh(&mut self) -> Ty {
         self.subst.push(None);
+        self.ints.push(false);
         Ty::Var(self.subst.len() as u32 - 1)
+    }
+
+    /// An unknown that must be an integer type.
+    pub fn fresh_int(&mut self) -> Ty {
+        let ty = self.fresh();
+        if let Ty::Var(v) = ty {
+            self.ints[v as usize] = true;
+        }
+        ty
+    }
+
+    /// Whether `ty` is an integer type, or an unknown that must be one.
+    pub fn is_integer(&self, ty: &Ty) -> bool {
+        match self.resolve(ty) {
+            Ty::Int | Ty::Sized(_) => true,
+            Ty::Var(v) => self.ints[v as usize],
+            _ => false,
+        }
+    }
+
+    /// `ty` with its outermost variable solved, where an integer unknown
+    /// must be decided now (for its methods, say): it is `Int`.
+    pub fn concrete(&mut self, ty: &Ty) -> Ty {
+        if let Ty::Var(v) = self.resolve(ty)
+            && self.ints[v as usize]
+        {
+            self.subst[v as usize] = Some(Ty::Int);
+        }
+        self.resolve(ty)
+    }
+
+    /// Whether `ty` is an unknown that must be an integer type.
+    pub fn is_int_var(&self, ty: &Ty) -> bool {
+        matches!(self.resolve(ty), Ty::Var(v) if self.ints[v as usize])
+    }
+
+    /// An integer literal `value`, of a type to be inferred.
+    fn literal(&mut self, value: i128, slot: Option<&Rc<Cell<Width>>>) -> Ty {
+        let ty = self.fresh_int();
+        self.literals.push(Literal {
+            ty: ty.clone(),
+            value,
+            slot: slot.cloned(),
+            line: self.line,
+        });
+        ty
+    }
+
+    /// Once everything is checked: integer unknowns left unsolved are
+    /// `Int`, and each literal must fit its type.
+    fn settle_ints(&mut self) -> Checked<()> {
+        for v in 0..self.subst.len() {
+            if self.ints[v] && self.subst[v].is_none() {
+                self.subst[v] = Some(Ty::Int);
+            }
+        }
+        for literal in &self.literals {
+            let Some(width) = self.resolve(&literal.ty).width() else {
+                continue;
+            };
+            if !width.fits(literal.value) {
+                self.line = literal.line;
+                let hint = match Width::ALL.into_iter().find(|w| w.fits(literal.value)) {
+                    Some(w) if width == Width::S64 => format!(": a {} holds it", w.name()),
+                    _ => String::new(),
+                };
+                return Err(format!(
+                    "{} does not fit in {} ({} to {}){hint}",
+                    literal.value,
+                    width.a_name(),
+                    width.min(),
+                    width.max()
+                ));
+            }
+            if let Some(slot) = &literal.slot {
+                slot.set(width);
+            }
+        }
+        for (ty, line) in &self.negated {
+            if let Some(width) = self.resolve(ty).width()
+                && !width.signed()
+            {
+                self.line = *line;
+                return Err(format!("cannot negate a {}: it has no sign", width.name()));
+            }
+        }
+        Ok(())
     }
 
     /// `ty` with its outermost variable solved, if it is.
@@ -823,9 +1075,11 @@ impl Checker {
         ty
     }
 
-    /// `ty` with every solved variable replaced.
+    /// `ty` with every solved variable replaced, and integer unknowns
+    /// shown as the `Int` they will be if nothing says otherwise.
     pub fn zonk(&self, ty: &Ty) -> Ty {
         match self.resolve(ty) {
+            Ty::Var(v) if self.ints[v as usize] => Ty::Int,
             Ty::List(item) => Ty::list(self.zonk(&item)),
             Ty::Fn(params, ret) => Ty::func(params.iter().map(|p| self.zonk(p)).collect(), self.zonk(&ret)),
             Ty::Named(name, args) => Ty::Named(name, args.iter().map(|a| self.zonk(a)).collect()),
@@ -851,6 +1105,14 @@ impl Checker {
             (Ty::Var(v), ty) | (ty, Ty::Var(v)) => {
                 if self.occurs(*v, ty) {
                     return false;
+                }
+                if self.ints[*v as usize] {
+                    match ty {
+                        // The other unknown must be an integer too.
+                        Ty::Var(w) => self.ints[*w as usize] = true,
+                        Ty::Int | Ty::Sized(_) => {}
+                        _ => return false,
+                    }
                 }
                 self.subst[*v as usize] = Some(ty.clone());
                 true
@@ -918,6 +1180,7 @@ impl Checker {
             return scheme.ty.clone();
         }
         let vars: Vec<Ty> = scheme.params.iter().map(|_| self.fresh()).collect();
+        self.instances.extend(vars.iter().cloned());
         for (var, bounds) in vars.iter().zip(scheme.bounds.iter()) {
             for bound in bounds.iter() {
                 self.obligations.push(Obligation {
@@ -1014,6 +1277,18 @@ impl Checker {
     }
 
     fn var(&mut self, name: &str) -> Checked<Ty> {
+        if let Some((depth, local)) = self.local_at(name) {
+            if let Some(line) = self.moved.get(&(depth, Rc::from(name))) {
+                return Err(format!(
+                    "{name} was moved on line {line}, so it cannot be used after that"
+                ));
+            }
+            if self.fns.last().is_some_and(|f| depth < f.base) && self.affine(&local.ty) {
+                return Err(format!(
+                    "a function cannot capture the resource {name}: pass it in as a parameter"
+                ));
+            }
+        }
         if let Some(scheme) = self.scheme_of(name) {
             return Ok(self.instantiate(&scheme));
         }
@@ -1073,7 +1348,14 @@ impl Checker {
                         "{name} is already defined here: assign it with {name} = ..., or pick another name"
                     ));
                 }
-                scope.insert(name.clone(), Local { ty, kind });
+                scope.insert(
+                    name.clone(),
+                    Local {
+                        ty,
+                        kind,
+                        lent: false,
+                    },
+                );
             }
             None => {
                 let (params, bounds) = if self.generics.is_empty() {
@@ -1088,6 +1370,7 @@ impl Checker {
                         kind,
                         uses: BTreeSet::new(),
                         static_fn: false,
+                        owns: Rc::new([]),
                     },
                 );
             }
@@ -1145,18 +1428,23 @@ impl Checker {
                 let ty = match &**name {
                     "Nil" => Ty::Nil,
                     "Bool" => Ty::Bool,
-                    "Int" => Ty::Int,
                     "Float" => Ty::Float,
                     "Str" => Ty::Str,
+                    "Bytes" => Ty::Bytes,
                     "Range" => Ty::Range,
+                    name if Width::named(name).is_some() => Width::named(name).expect("named").ty(),
                     "List" => {
                         arity(1)?;
-                        return Ok(Ty::list(self.type_expr(&args[0])?));
+                        let item = self.type_expr(&args[0])?;
+                        if self.affine(&item) {
+                            return Err(no_resource_lists(&self.display(&item)));
+                        }
+                        return Ok(Ty::list(item));
                     }
                     _ => {
                         let Some(info) = self.type_info(name) else {
                             return Err(format!(
-                                "unknown type {name} (the types: Nil, Bool, Int, Float, Str, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
+                                "unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, fn(T) -> U, and records and enums)"
                             ));
                         };
                         arity(info.params)?;
@@ -1255,9 +1543,37 @@ impl Checker {
                 }
                 ty?;
                 if top {
-                    self.globals.get_mut(name).expect("defined").static_fn = def.is_static();
+                    self.drop_method(name, def)?;
+                    let global = self.globals.get_mut(name).expect("defined");
+                    global.static_fn = def.is_static();
+                    global.owns = def.params.iter().map(|p| p.own).collect();
+                } else if def.params.iter().any(|p| p.own) {
+                    return Err("only top-level functions take own parameters".into());
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// A resource's drop method runs by itself as its owner finishes, so
+    /// it takes self alone, lent, and gives back nothing.
+    fn drop_method(&mut self, name: &str, def: &FnDef) -> Checked<()> {
+        let Some((ty, "drop")) = name.split_once('.') else {
+            return Ok(());
+        };
+        if !self.types.get(ty).is_some_and(|info| info.resource) {
+            return Ok(());
+        }
+        let only_self = def.params.len() == 1 && &*def.params[0].name == "self";
+        let ret_nil = match &def.ret {
+            None => true,
+            Some(TypeExpr::Named(n, args)) => &**n == "Nil" && args.is_empty(),
+            Some(_) => false,
+        };
+        if !only_self || def.params[0].own || !ret_nil {
+            return Err(format!(
+                "{ty}.drop runs by itself when a {ty} is done with, so it is fn {ty}.drop(self), taking nothing else and giving back nothing"
+            ));
         }
         Ok(())
     }
@@ -1348,7 +1664,7 @@ impl Checker {
     }
 
     /// The type an impl is for, with its type parameters: `List<T>`.
-    fn impl_target(&self, def: &ImplDef) -> Checked<Ty> {
+    pub fn impl_target(&self, def: &ImplDef) -> Checked<Ty> {
         let args: Vec<Ty> = def
             .args
             .iter()
@@ -1375,10 +1691,11 @@ impl Checker {
         let ty = match &*def.target {
             "Nil" => Ty::Nil,
             "Bool" => Ty::Bool,
-            "Int" => Ty::Int,
             "Float" => Ty::Float,
             "Str" => Ty::Str,
+            "Bytes" => Ty::Bytes,
             "Range" => Ty::Range,
+            name if Width::named(name).is_some() => Width::named(name).expect("named").ty(),
             "List" => {
                 arity(1)?;
                 return Ok(Ty::list(args[0].clone()));
@@ -1458,6 +1775,20 @@ impl Checker {
             .collect();
         if !missing.is_empty() {
             return Err(format!("impl {title} needs {}", missing.join(", ")));
+        }
+        if self.types.get(key).is_some_and(|t| t.resource) {
+            if info.methods.iter().any(|m| &*m.name == "drop") {
+                return Err(format!(
+                    "a resource's drop is its own: fn {key}.drop(self), not one from a trait"
+                ));
+            }
+            // A default could keep or give away the self it is lent.
+            if let Some(m) = info.methods.iter().find(|m| !provided.contains(&*m.name)) {
+                return Err(format!(
+                    "{key} is a resource, so impl {title} gives it every method itself: add {}",
+                    m.name
+                ));
+            }
         }
         for m in &info.methods {
             let global = format!("{key}.{}", m.name);
@@ -1569,6 +1900,7 @@ impl Checker {
                     kind: Kind::Fn,
                     uses,
                     static_fn: false,
+                    owns: Rc::new([]),
                 },
             );
         }
@@ -1681,9 +2013,10 @@ impl Checker {
                 TypeInfo {
                     params: 0,
                     body: Body::Record(Vec::new()),
-                    class: matches!(def.body, TypeBody::Class(_)),
+                    class: matches!(def.body, TypeBody::Class(_) | TypeBody::Resource(_)),
+                    resource: matches!(def.body, TypeBody::Resource(_)),
                     vars: match &def.body {
-                        TypeBody::Class(fields) => fields
+                        TypeBody::Class(fields) | TypeBody::Resource(fields) => fields
                             .iter()
                             .filter(|(_, _, mutable)| mutable.0)
                             .map(|(f, ..)| f.clone())
@@ -1706,7 +2039,7 @@ impl Checker {
                         .map(|(field, te)| Ok((field.clone(), self.type_expr(te)?)))
                         .collect::<Checked<_>>()?,
                 ),
-                TypeBody::Class(fields) => Body::Record(
+                TypeBody::Class(fields) | TypeBody::Resource(fields) => Body::Record(
                     fields
                         .iter()
                         .map(|(field, te, _)| Ok((field.clone(), self.type_expr(te)?)))
@@ -1739,6 +2072,236 @@ impl Checker {
             };
             self.types.get_mut(&def.name).expect("defined").body = body;
         }
+        // Only a resource or an enum holds a resource: a record or a class
+        // can be shared, and a shared holder has no one moment to drop it.
+        for (stmt, def) in &defs {
+            self.line = stmt.line;
+            let kind = match def.body {
+                TypeBody::Record(_) => "record",
+                TypeBody::Class(_) => "class",
+                _ => continue,
+            };
+            let Body::Record(fields) = self.types[&def.name].body.clone() else {
+                continue;
+            };
+            for (field, ty) in &fields {
+                if self.affine(ty) {
+                    return Err(format!(
+                        "a {kind} cannot hold a resource ({field}: {}): make {} a resource too",
+                        self.display(ty),
+                        def.name
+                    ));
+                }
+            }
+        }
+        // Nor one defined earlier, whose field's type just became one.
+        if !defs.is_empty() {
+            let mut names: Vec<&Rc<str>> = self.types.keys().collect();
+            names.sort();
+            for name in names {
+                let info = &self.types[name];
+                let Body::Record(fields) = &info.body else {
+                    continue;
+                };
+                if info.resource {
+                    continue;
+                }
+                if let Some((field, ty)) = fields.iter().find(|(_, ty)| self.affine(ty)) {
+                    self.line = defs[0].0.line;
+                    return Err(format!(
+                        "{name} holds {field}: {}, which would be a resource: make {name} a resource too, in the same input",
+                        self.display(ty)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether values of `ty` are resources or hold one (an Option of one,
+    /// an enum with a case that holds one): moved, never copied.
+    pub fn affine(&self, ty: &Ty) -> bool {
+        self.affine_in(ty, &mut Vec::new())
+    }
+
+    fn affine_in(&self, ty: &Ty, seen: &mut Vec<Rc<str>>) -> bool {
+        let Ty::Named(name, args) = self.resolve(ty) else {
+            return false;
+        };
+        if args.iter().any(|a| self.affine_in(a, seen)) {
+            return true;
+        }
+        if seen.contains(&name) {
+            return false;
+        }
+        let Some(info) = self.types.get(&name) else {
+            return false;
+        };
+        if info.resource {
+            return true;
+        }
+        seen.push(name);
+        match &info.body {
+            Body::Enum(cases) => cases
+                .iter()
+                .any(|(_, ty)| ty.as_ref().is_some_and(|ty| self.affine_in(ty, seen))),
+            Body::Record(_) => false,
+        }
+    }
+
+    /// The local variable `name`, innermost first, and the depth of its
+    /// scope.
+    fn local_at(&self, name: &str) -> Option<(usize, &Local)> {
+        self.scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(depth, scope)| scope.get(name).map(|local| (depth, local)))
+    }
+
+    /// Close the innermost scope: what moved in it is gone with it.
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+        let depth = self.scopes.len();
+        self.moved.retain(|(d, _), _| *d != depth);
+    }
+
+    /// `expr`, of type `ty`, is moved: into a variable, a field, an own
+    /// parameter or a case, or out of its block. If it is a resource in a
+    /// variable, the variable is done with.
+    fn consume(&mut self, expr: &Expr, ty: &Ty) -> Checked<()> {
+        if !self.affine(ty) {
+            // A lent variable of a type not known yet may turn out to be
+            // a resource: check it again once the statement is done.
+            if let Expr::Var(name) = expr
+                && let Some((_, local)) = self.local_at(name)
+                && local.lent
+                && matches!(self.resolve(ty), Ty::Var(_))
+            {
+                self.lent_moves.push((ty.clone(), name.clone(), self.line));
+            }
+            return Ok(());
+        }
+        match expr {
+            Expr::Var(name) => {
+                let Some((depth, local)) = self.local_at(name) else {
+                    if !self.globals.contains_key(&**name) {
+                        // A case, like None.
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "{name} is a global, which the session keeps: lend it to functions, or define it again to drop it"
+                    ));
+                };
+                if local.lent {
+                    return Err(lent_error(name));
+                }
+                self.moved.insert((depth, name.clone()), self.line);
+                Ok(())
+            }
+            Expr::Field(_, field) => Err(format!(
+                "a resource cannot be moved out of its field (.{field}): lend it, like x.{field}.f()"
+            )),
+            Expr::Index(..) => Err("a resource cannot be moved out of a list".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Which parameters of the global function `f` take what they are
+    /// given (`own`); none for a local function or a function value.
+    fn owns_of(&self, f: &str) -> Rc<[bool]> {
+        match (self.local_at(f), self.globals.get(f)) {
+            (None, Some(global)) => global.owns.clone(),
+            _ => Rc::new([]),
+        }
+    }
+
+    /// Argument `i` of a call of `f` goes to an own parameter: move it,
+    /// now, so later arguments cannot use it, and fail if an earlier
+    /// argument lends the same resource.
+    fn give(&mut self, f: &str, i: usize, args: &[&Expr], params: &[Ty]) -> Checked<()> {
+        self.consume(args[i], &params[i])?;
+        let Expr::Var(name) = args[i] else {
+            return Ok(());
+        };
+        let lent = (0..i).any(|j| self.affine(&params[j]) && root_var(args[j]) == Some(name));
+        if lent {
+            return Err(format!(
+                "{name} is given away to {f} and passed to it again: a resource is in one place at a time"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fail if a generic function was given a resource for a type
+    /// parameter in the statement just checked.
+    fn check_instances(&mut self) -> Checked<()> {
+        for (ty, name, line) in std::mem::take(&mut self.lent_moves) {
+            if self.affine(&ty) {
+                self.line = line;
+                return Err(lent_error(&name));
+            }
+        }
+        for ty in std::mem::take(&mut self.instances) {
+            if self.affine(&ty) {
+                return Err(format!(
+                    "generic functions cannot take a resource ({}) yet",
+                    self.display(&ty)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check `branches` (an if's, a match's arms) one after another, each
+    /// starting from what was moved before them; afterwards, anything that
+    /// any branch that goes on moved counts as moved.
+    fn branches<T>(
+        &mut self,
+        count: usize,
+        mut branch: impl FnMut(&mut Self, usize) -> Checked<T>,
+    ) -> Checked<Vec<T>> {
+        let before = self.moved.clone();
+        let mut after: Option<HashMap<(usize, Rc<str>), u32>> = None;
+        let mut all_diverge = count > 0;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            self.moved = before.clone();
+            self.diverges = false;
+            out.push(branch(self, i)?);
+            if self.diverges {
+                continue;
+            }
+            all_diverge = false;
+            let moved = std::mem::take(&mut self.moved);
+            match &mut after {
+                None => after = Some(moved),
+                Some(after) => after.extend(moved),
+            }
+        }
+        self.moved = after.unwrap_or(before);
+        self.diverges = all_diverge;
+        Ok(out)
+    }
+
+    /// Check a loop's body: it must not move what was defined outside it,
+    /// which it would move again the next time round.
+    fn loop_body(&mut self, body: impl FnOnce(&mut Self) -> Checked<()>) -> Checked<()> {
+        let before = self.moved.clone();
+        let outside = self.scopes.len();
+        body(self)?;
+        let again = self
+            .moved
+            .iter()
+            .find(|(key, _)| key.0 < outside && !before.contains_key(*key))
+            .map(|((_, name), line)| (name.clone(), *line));
+        if let Some((name, line)) = again {
+            self.line = line;
+            return Err(format!(
+                "{name} is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
+            ));
+        }
+        self.diverges = false;
         Ok(())
     }
 
@@ -1840,16 +2403,22 @@ impl Checker {
     fn block(&mut self, block: &Block) -> Checked<Ty> {
         self.scopes.push(HashMap::new());
         let ty = self.block_in_scope(block);
-        self.scopes.pop();
+        self.pop_scope();
         ty
     }
 
     fn block_in_scope(&mut self, block: &Block) -> Checked<Ty> {
         self.hoist(block)?;
         let mut ty = Ty::Nil;
-        for stmt in &block.stmts {
+        for (i, stmt) in block.stmts.iter().enumerate() {
             self.line = stmt.line;
             ty = self.stmt(&stmt.kind)?;
+            // The block's value moves out of it.
+            if i + 1 == block.stmts.len()
+                && let StmtKind::Expr(expr) = &stmt.kind
+            {
+                self.consume(expr, &ty)?;
+            }
         }
         Ok(ty)
     }
@@ -1867,6 +2436,7 @@ impl Checker {
                     }
                     None => self.expr(value)?,
                 };
+                self.consume(value, &ty)?;
                 self.define(name, ty, if mutable.0 { Kind::Var } else { Kind::Let })?;
                 Ok(Ty::Nil)
             }
@@ -1879,6 +2449,7 @@ impl Checker {
                     Some(local) => local.ty.clone(),
                     None => self.globals[name].scheme.ty.clone(),
                 };
+                self.note_fn(def, &ty);
                 let result = if top {
                     self.set_generics(def).and_then(|()| self.function(def, &ty))
                 } else {
@@ -1907,13 +2478,28 @@ impl Checker {
                                 return Err(format!("{name} is not defined: var {name} = ... defines it"));
                             }
                         }
+                        // Assigning a variable that was moved fills it again,
+                        // also with what it moved into: f = step(f).
+                        let slot = match op {
+                            None => self.local_at(name).map(|(depth, _)| (depth, name.clone())),
+                            Some(_) => None,
+                        };
+                        if let Some(slot) = &slot {
+                            self.moved.remove(slot);
+                        }
                         let ty = self.var(name)?;
+                        self.note_target(value, &ty);
                         self.assign(&ty, *op, value, name)?;
+                        self.consume(value, &ty)?;
+                        if let Some(slot) = &slot {
+                            self.moved.remove(slot);
+                        }
                     }
                     Target::Index(list, index) => {
                         let list_ty = self.expr(list)?;
                         let item = match self.resolve(&list_ty) {
                             Ty::List(item) => (*item).clone(),
+                            Ty::Bytes => Ty::Sized(Width::U8),
                             Ty::Str => return Err("strings cannot change: build a new one".into()),
                             Ty::Var(_) => return Err("cannot tell what this is a list of: add a type".into()),
                             ty => return Err(format!("cannot assign into a {}", self.display(&ty))),
@@ -1943,6 +2529,7 @@ impl Checker {
                             ));
                         }
                         self.assign(&field_ty, *op, value, &format!("the field {field}"))?;
+                        self.consume(value, &field_ty)?;
                     }
                 }
                 Ok(Ty::Nil)
@@ -1952,9 +2539,13 @@ impl Checker {
                     return Err("return outside a function".into());
                 };
                 match value {
-                    Some(value) => self.expect(value, &ret, "the returned value")?,
+                    Some(value) => {
+                        self.expect(value, &ret, "the returned value")?;
+                        self.consume(value, &ret)?;
+                    }
                     None => self.want(&Ty::Nil, &ret, "the returned value")?,
                 }
+                self.diverges = true;
                 // Nothing after it runs: it fits any type.
                 Ok(self.fresh())
             }
@@ -1970,6 +2561,9 @@ impl Checker {
                         }
                     ));
                 }
+                // Unlike return, what a branch moved before break or
+                // continue stays moved: the loop goes on, or what follows
+                // it does.
                 Ok(self.fresh())
             }
         }
@@ -1998,6 +2592,7 @@ impl Checker {
         self.fns.push(FnCtx {
             ret: (*ret).clone(),
             loops: 0,
+            base: self.scopes.len(),
         });
         let mut scope = HashMap::new();
         for (param, ty) in def.params.iter().zip(params.iter()) {
@@ -2006,12 +2601,15 @@ impl Checker {
                 Local {
                     ty: ty.clone(),
                     kind: Kind::Let,
+                    lent: !param.own,
                 },
             );
         }
         self.scopes.push(scope);
+        let diverges = std::mem::take(&mut self.diverges);
         let body = self.block_in_scope(&def.body);
-        self.scopes.pop();
+        self.diverges = diverges;
+        self.pop_scope();
         self.fns.pop();
         let body = body?;
         if !self.unify(&body, &ret) {
@@ -2034,6 +2632,8 @@ impl Checker {
         if let Expr::Fn(def) = expr {
             let ty = self.signature(def)?;
             self.want(&ty, expected, what)?;
+            self.note_expr(expr, &ty);
+            self.note_fn(def, &ty);
             return self.function(def, &ty);
         }
         let ty = self.expr(expr)?;
@@ -2042,6 +2642,7 @@ impl Checker {
 
     pub fn expr(&mut self, expr: &Expr) -> Checked<Ty> {
         let ty = self.expr_type(expr)?;
+        self.note_expr(expr, &ty);
         if self.too_big(&ty) {
             return Err(format!(
                 "this expression's type is too big (more than {MAX_TYPE_SIZE} parts)"
@@ -2073,7 +2674,7 @@ impl Checker {
         Ok(match expr {
             Expr::Nil => Ty::Nil,
             Expr::Bool(_) => Ty::Bool,
-            Expr::Int(_) => Ty::Int,
+            Expr::Int(n, slot) => self.literal(*n, Some(slot)),
             Expr::Float(_) => Ty::Float,
             Expr::Str(_) => Ty::Str,
             Expr::List(items) => {
@@ -2081,17 +2682,50 @@ impl Checker {
                 for (i, expr) in items.iter().enumerate() {
                     self.expect(expr, &item, &format!("item {i} of the list"))?;
                 }
+                if self.affine(&item) {
+                    return Err(no_resource_lists(&self.display(&item)));
+                }
                 Ty::list(item)
             }
-            Expr::Var(name) => self.var(name)?,
+            Expr::Var(name) => {
+                if self.local_at(name).is_none()
+                    && self
+                        .globals
+                        .get(&**name)
+                        .is_some_and(|g| g.owns.iter().any(|o| *o))
+                {
+                    return Err(format!(
+                        "{name} takes own parameters, so it is only called, never passed as a value"
+                    ));
+                }
+                self.var(name)?
+            }
             Expr::Unary(op, operand) => {
                 let ty = self.expr(operand)?;
+                if self.is_int_var(&ty) {
+                    // Its type is not known yet: it must turn out signed.
+                    if *op == UnOp::Neg {
+                        self.negated.push((ty.clone(), self.line));
+                    }
+                    return Ok(ty);
+                }
                 match (op, self.resolve(&ty)) {
                     (UnOp::Neg, ty @ (Ty::Int | Ty::Float)) => ty,
+                    (UnOp::Neg, ty @ Ty::Sized(w)) if w.signed() => ty,
+                    (UnOp::Neg, Ty::Sized(w)) => {
+                        return Err(format!("cannot negate a {}: it has no sign", w.name()));
+                    }
                     (UnOp::Not, Ty::Bool) => Ty::Bool,
+                    // On an integer, ! flips every bit.
+                    (UnOp::Not, ty @ (Ty::Int | Ty::Sized(_))) => ty,
                     (_, Ty::Var(_)) => return Err("cannot tell the type of this operand: add a type".into()),
                     (UnOp::Neg, ty) => return Err(format!("cannot negate a {}", self.display(&ty))),
-                    (UnOp::Not, ty) => return Err(format!("! takes a Bool, not a {}", self.display(&ty))),
+                    (UnOp::Not, ty) => {
+                        return Err(format!(
+                            "! takes a Bool or an integer, not a {}",
+                            self.display(&ty)
+                        ));
+                    }
                 }
             }
             Expr::Binary(op, left, right) => {
@@ -2100,6 +2734,9 @@ impl Checker {
                 match op {
                     BinOp::Eq | BinOp::Ne => {
                         self.same(*op, &l, &r)?;
+                        if self.affine(&l) {
+                            return Err(format!("resources cannot be compared ({})", self.display(&l)));
+                        }
                         if let Ty::Fn(..) = self.resolve(&l) {
                             return Err("functions cannot be compared".into());
                         }
@@ -2108,7 +2745,8 @@ impl Checker {
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         self.same(*op, &l, &r)?;
                         match self.resolve(&l) {
-                            Ty::Int | Ty::Float | Ty::Str => Ty::Bool,
+                            _ if self.is_integer(&l) => Ty::Bool,
+                            Ty::Float | Ty::Str => Ty::Bool,
                             Ty::Var(_) => {
                                 return Err("cannot tell the type of the operands: add a type".into());
                             }
@@ -2146,7 +2784,7 @@ impl Checker {
                         ));
                     }
                     let chosen = RefCell::new(Callee::Builtin);
-                    let ty = self.static_call(ty_name, &"new".into(), args, &chosen)?;
+                    let ty = self.static_call(expr, ty_name, &"new".into(), args, &chosen)?;
                     if let Callee::Static(f) = chosen.into_inner() {
                         *new.borrow_mut() = Some(f);
                     }
@@ -2154,19 +2792,22 @@ impl Checker {
                 }
                 let args: Vec<&Expr> = args.iter().collect();
                 match &**callee {
-                    Expr::Var(name) => self.call_named(name, &args)?,
+                    Expr::Var(name) => self.call_named(expr, name, &args)?,
                     callee => {
                         let ty = self.expr(callee)?;
-                        self.call(None, &ty, &args)?
+                        self.call(None, &ty, &args, &[])?
                     }
                 }
             }
-            Expr::Method(receiver, name, args, chosen) => self.method_call(receiver, name, args, chosen)?,
+            Expr::Method(receiver, name, args, chosen) => {
+                self.method_call(expr, receiver, name, args, chosen)?
+            }
             Expr::Index(base, index) => {
                 let base_ty = self.expr(base)?;
                 self.expect(index, &Ty::Int, "the index")?;
                 match self.resolve(&base_ty) {
                     Ty::List(item) => (*item).clone(),
+                    Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Str => Ty::Str,
                     Ty::Range => Ty::Int,
                     Ty::Var(_) => return Err("cannot tell what is being indexed: add a type".into()),
@@ -2176,11 +2817,16 @@ impl Checker {
             Expr::Block(block) => self.block(block)?,
             Expr::If(cond, then, otherwise) => {
                 self.expect(cond, &Ty::Bool, "the condition")?;
-                let then_ty = self.block(then)?;
+                let mut tys = self.branches(2, |c, i| match (i, otherwise) {
+                    (0, _) => c.block(then),
+                    (_, Some(otherwise)) => c.expr(otherwise),
+                    (_, None) => Ok(Ty::Nil),
+                })?;
+                let else_ty = tys.pop().expect("two");
+                let then_ty = tys.pop().expect("two");
                 match otherwise {
                     None => Ty::Nil,
-                    Some(otherwise) => {
-                        let else_ty = self.expr(otherwise)?;
+                    Some(_) => {
                         if !self.unify(&then_ty, &else_ty) {
                             return Err(format!(
                                 "the branches of this if give different types, {} and {}: end both with the same type",
@@ -2193,14 +2839,18 @@ impl Checker {
                 }
             }
             Expr::While(cond, body) => {
-                self.expect(cond, &Ty::Bool, "the condition")?;
-                self.in_loop(|c| c.block(body))?;
+                // The condition runs again each time round, like the body.
+                self.loop_body(|c| {
+                    c.expect(cond, &Ty::Bool, "the condition")?;
+                    c.in_loop(|c| c.block(body)).map(drop)
+                })?;
                 Ty::Nil
             }
             Expr::For(name, iter, body) => {
                 let iter_ty = self.expr(iter)?;
                 let item = match self.resolve(&iter_ty) {
                     Ty::List(item) => (*item).clone(),
+                    Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Range => Ty::Int,
                     Ty::Str => Ty::Str,
                     Ty::Var(_) => return Err("cannot tell what this loops over: add a type".into()),
@@ -2212,16 +2862,20 @@ impl Checker {
                     Local {
                         ty: item,
                         kind: Kind::Let,
+                        lent: false,
                     },
                 );
-                self.scopes.push(scope);
-                let body = self.in_loop(|c| c.block(body));
-                self.scopes.pop();
-                body?;
+                self.loop_body(|c| {
+                    c.scopes.push(scope);
+                    let body = c.in_loop(|c| c.block(body));
+                    c.pop_scope();
+                    body.map(drop)
+                })?;
                 Ty::Nil
             }
             Expr::Fn(def) => {
                 let ty = self.signature(def)?;
+                self.note_fn(def, &ty);
                 self.function(def, &ty)?;
                 ty
             }
@@ -2237,15 +2891,35 @@ impl Checker {
             Expr::Field(base, field) => self.field(base, field)?,
             Expr::Match(subject, arms) => {
                 let subject_ty = self.expr(subject)?;
+                // A match on a field, a global or a lent variable only
+                // looks: what it names is lent to the arm. Otherwise it
+                // takes the subject.
+                let lends = match &**subject {
+                    Expr::Var(name) => self.local_at(name).is_none_or(|(_, local)| local.lent),
+                    expr => is_place(expr),
+                };
+                if !lends {
+                    self.consume(subject, &subject_ty)?;
+                }
                 let result = self.fresh();
-                for arm in arms {
+                let tys = self.branches(arms.len(), |c, i| {
+                    let arm = &arms[i];
+                    c.line = arm.line;
+                    c.scopes.push(HashMap::new());
+                    let ty = c.pattern(&arm.pattern, &subject_ty).and_then(|()| {
+                        if lends {
+                            let scope = c.scopes.last_mut().expect("the arm's");
+                            scope.values_mut().for_each(|local| local.lent = true);
+                        }
+                        let ty = c.expr(&arm.body)?;
+                        c.consume(&arm.body, &ty)?;
+                        Ok(ty)
+                    });
+                    c.pop_scope();
+                    ty
+                })?;
+                for (arm, ty) in arms.iter().zip(tys) {
                     self.line = arm.line;
-                    self.scopes.push(HashMap::new());
-                    let ty = self
-                        .pattern(&arm.pattern, &subject_ty)
-                        .and_then(|()| self.expr(&arm.body));
-                    self.scopes.pop();
-                    let ty = ty?;
                     if !self.unify(&ty, &result) {
                         return Err(format!(
                             "the arms of this match give different types, {} and {}: end them all with the same type",
@@ -2271,10 +2945,11 @@ impl Checker {
             }
             Expr::Try(inner) => {
                 let ty = self.expr(inner)?;
+                self.consume(inner, &ty)?;
                 let Some(ret) = self.fns.last().map(|f| f.ret.clone()) else {
                     return Err("? returns early, so it works only inside a function".into());
                 };
-                match self.resolve(&ty) {
+                match self.concrete(&ty) {
                     Ty::Named(name, args) if &*name == "Option" => {
                         let returns = Ty::option(self.fresh());
                         if !self.unify(&ret, &returns) {
@@ -2325,8 +3000,14 @@ impl Checker {
                 return Err(no_field(name, field, def));
             };
             self.expect(value, field_ty, &format!("the field {field}"))?;
+            self.consume(value, field_ty)?;
         }
         match base {
+            Some(_) if info.resource => {
+                return Err(format!(
+                    "..x copies the rest of x's fields, and a resource is not copied: give {name} every field"
+                ));
+            }
             Some(base) => self.expect(base, &ty, "the record after ..")?,
             None => {
                 let missing: Vec<&str> = def
@@ -2348,13 +3029,20 @@ impl Checker {
     /// `base.field`.
     fn field(&mut self, base: &Expr, field: &Rc<str>) -> Checked<Ty> {
         let ty = self.expr(base)?;
-        self.field_of(&ty, field)
+        let field_ty = self.field_of(&ty, field)?;
+        // A resource made just for this ends as soon as its field is read.
+        if !is_place(base) && self.affine(&field_ty) {
+            return Err(format!(
+                "the resource in .{field} would end with the one holding it: put that in a variable first"
+            ));
+        }
+        Ok(field_ty)
     }
 
     /// The type of `.field` of a `ty`.
     fn field_of(&mut self, ty: &Ty, field: &Rc<str>) -> Checked<Ty> {
         let ty = ty.clone();
-        match self.resolve(&ty) {
+        match self.concrete(&ty) {
             Ty::Named(name, args) => {
                 let info = self.type_info(&name).expect("a known type");
                 match &info.body {
@@ -2394,7 +3082,9 @@ impl Checker {
                 Ok(())
             } else {
                 Err(format!(
-                    "the pattern {text} is a {lit}, but this matches a {}",
+                    "the pattern {text} is a{} {}, but this matches a {}",
+                    if c.is_int_var(&lit) { "n" } else { "" },
+                    c.display(&lit),
                     c.display(ty)
                 ))
             }
@@ -2402,7 +3092,10 @@ impl Checker {
         match pattern {
             Pattern::Any => Ok(()),
             Pattern::Bind(name) => self.define(name, ty.clone(), Kind::Let),
-            Pattern::Int(n) => literal(self, Ty::Int, n.to_string()),
+            Pattern::Int(n) => {
+                let int = self.literal(*n, None);
+                literal(self, int, n.to_string())
+            }
             Pattern::Str(s) => literal(self, Ty::Str, format!("{s:?}")),
             Pattern::Bool(b) => literal(self, Ty::Bool, b.to_string()),
             Pattern::Case(name, inner) => {
@@ -2499,6 +3192,10 @@ impl Checker {
         let (l, r) = (self.zonk(l), self.zonk(r));
         let hint = match (&l, &r) {
             (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => ": float(x) and int(x) convert",
+            (Ty::Float, Ty::Sized(_)) | (Ty::Sized(_), Ty::Float) => ": float(x) converts",
+            (Ty::Int | Ty::Sized(_), Ty::Int | Ty::Sized(_)) => {
+                ": int(x), u8(x), s32(x) and the like convert"
+            }
             (Ty::Str, _) | (_, Ty::Str) if op == BinOp::Add => ": str(x) makes a string",
             _ => "",
         };
@@ -2510,11 +3207,28 @@ impl Checker {
     }
 
     fn arithmetic(&mut self, op: BinOp, l: &Ty, r: &Ty) -> Checked<Ty> {
-        self.same(op, l, r)?;
+        let bits = matches!(
+            op,
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+        );
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            // How far to shift can be any integer.
+            if !self.is_integer(r) && !matches!(self.resolve(r), Ty::Var(_)) {
+                return Err(format!("{op} shifts by an integer, not a {}", self.display(r)));
+            }
+            let int = self.fresh_int();
+            self.unify(r, &int);
+        } else {
+            self.same(op, l, r)?;
+        }
+        if self.is_integer(l) {
+            return Ok(self.resolve(l));
+        }
         match (op, self.resolve(l)) {
-            (_, ty @ (Ty::Int | Ty::Float)) => Ok(ty),
-            (BinOp::Add, ty @ (Ty::Str | Ty::List(_))) => Ok(ty),
             (_, Ty::Var(_)) => Err("cannot tell the type of the operands: add a type".into()),
+            (_, ty) if bits => Err(format!("{op} works on integers, not {}", self.display(&ty))),
+            (_, ty @ Ty::Float) => Ok(ty),
+            (BinOp::Add, ty @ (Ty::Str | Ty::List(_) | Ty::Bytes)) => Ok(ty),
             (_, ty) => Err(format!("cannot use {op} on {}", self.display(&ty))),
         }
     }
@@ -2524,6 +3238,7 @@ impl Checker {
     /// type is a type parameter, the method of a trait it must have.
     fn method_call(
         &mut self,
+        call: &Expr,
         receiver: &Expr,
         name: &Rc<str>,
         args: &[Expr],
@@ -2535,10 +3250,13 @@ impl Checker {
             && self.case_type(ty_name).is_none()
             && (self.types.contains_key(ty_name) || BUILT_IN_TYPES.contains(&&**ty_name))
         {
-            return self.static_call(ty_name, name, args, chosen);
+            return self.static_call(call, ty_name, name, args, chosen);
         }
         let receiver_ty = self.expr(receiver)?;
-        let resolved = self.resolve(&receiver_ty);
+        let resolved = self.concrete(&receiver_ty);
+        if &**name == "drop" && self.affine(&receiver_ty) {
+            return Err("drop runs by itself when the owner is done with it: drop(x) ends it early".into());
+        }
         if let Some(key) = type_key(&resolved) {
             let method: Rc<str> = format!("{key}.{name}").into();
             // A static function is not a method: a built-in of its name
@@ -2551,7 +3269,9 @@ impl Checker {
             }
             if !static_fn && let Some(scheme) = self.scheme_of(&method) {
                 let ty = self.instantiate(&scheme);
-                let ret = self.apply_method(&method, &ty, &receiver_ty, args)?;
+                self.note_callee(call, &ty);
+                let owns = self.owns_of(&method);
+                let ret = self.apply_method(&method, &ty, receiver, &receiver_ty, args, &owns)?;
                 *chosen.borrow_mut() = Callee::Method(method);
                 return Ok(ret);
             }
@@ -2574,7 +3294,15 @@ impl Checker {
                 [(trait_name, scheme)] => {
                     self.use_type(trait_name);
                     let ty = self.instantiate(scheme);
-                    let ret = self.apply_method(&format!("{trait_name}.{name}"), &ty, &receiver_ty, args)?;
+                    self.note_callee(call, &ty);
+                    let ret = self.apply_method(
+                        &format!("{trait_name}.{name}"),
+                        &ty,
+                        receiver,
+                        &receiver_ty,
+                        args,
+                        &[],
+                    )?;
                     *chosen.borrow_mut() = Callee::Trait(name.clone());
                     return Ok(ret);
                 }
@@ -2592,6 +3320,7 @@ impl Checker {
             for arg in args {
                 tys.push(self.expr(arg)?);
             }
+            self.builtin_takes(name, &tys)?;
             return (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"));
         }
         if let Ty::Var(_) = resolved {
@@ -2623,7 +3352,15 @@ impl Checker {
 
     /// Check a call of the method `method`, of type `ty`, on a
     /// `receiver_ty`, for its result.
-    fn apply_method(&mut self, method: &str, ty: &Ty, receiver_ty: &Ty, args: &[Expr]) -> Checked<Ty> {
+    fn apply_method(
+        &mut self,
+        method: &str,
+        ty: &Ty,
+        receiver: &Expr,
+        receiver_ty: &Ty,
+        args: &[Expr],
+        owns: &[bool],
+    ) -> Checked<Ty> {
         let Ty::Fn(params, ret) = ty else {
             return Err(format!("{method} is not a function"));
         };
@@ -2642,8 +3379,16 @@ impl Checker {
                 self.display(receiver_ty)
             ));
         }
+        let mut all = vec![receiver];
+        all.extend(args.iter());
+        if owns.first() == Some(&true) {
+            self.give(method, 0, &all, params)?;
+        }
         for (i, (arg, param)) in args.iter().zip(params[1..].iter()).enumerate() {
             self.expect(arg, param, &format!("argument {} of {method}", i + 1))?;
+            if owns.get(i + 1) == Some(&true) {
+                self.give(method, i + 1, &all, params)?;
+            }
         }
         Ok((**ret).clone())
     }
@@ -2651,6 +3396,7 @@ impl Checker {
     /// `ty_name.name(args)`: the static function `fn Type.name(...)`.
     fn static_call(
         &mut self,
+        call: &Expr,
         ty_name: &Rc<str>,
         name: &Rc<str>,
         args: &[Expr],
@@ -2672,8 +3418,10 @@ impl Checker {
         }
         let scheme = self.scheme_of(&f).expect("defined");
         let ty = self.instantiate(&scheme);
+        self.note_callee(call, &ty);
         let args: Vec<&Expr> = args.iter().collect();
-        let ret = self.call(Some(&f), &ty, &args)?;
+        let owns = self.owns_of(&f);
+        let ret = self.call(Some(&f), &ty, &args, &owns)?;
         *chosen.borrow_mut() = Callee::Static(f);
         Ok(ret)
     }
@@ -2685,7 +3433,7 @@ impl Checker {
 
     /// A call of the function named `name`: a variable, a global or a
     /// built-in.
-    fn call_named(&mut self, name: &Rc<str>, args: &[&Expr]) -> Checked<Ty> {
+    fn call_named(&mut self, call: &Expr, name: &Rc<str>, args: &[&Expr]) -> Checked<Ty> {
         let defined = self.scheme_of(name).is_some();
         if !defined && let Some((ty, holds)) = self.case(name) {
             let Some(holds) = holds else {
@@ -2695,14 +3443,31 @@ impl Checker {
                 return Err(format!("{name} holds one value, not {}", args.len()));
             }
             self.expect(args[0], &holds, &format!("the value in {name}"))?;
+            self.consume(args[0], &holds)?;
             return Ok(ty);
         }
         if !defined && let Some(builtin) = builtins::find(name) {
+            // A literal converted is of the type it is converted to:
+            // `u64(0xffff_ffff_ffff_ffff)`.
+            let converts_to = Width::ALL
+                .into_iter()
+                .find(|w| w.name().eq_ignore_ascii_case(name));
             let mut tys = Vec::new();
             for arg in args {
-                tys.push(self.expr(arg)?);
+                tys.push(match (converts_to, arg) {
+                    (Some(width), Expr::Int(..)) => {
+                        self.expect(arg, &width.ty(), "the argument")?;
+                        width.ty()
+                    }
+                    _ => self.expr(arg)?,
+                });
             }
-            return (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"));
+            self.builtin_takes(name, &tys)?;
+            let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
+            if &**name == "drop" {
+                self.consume(args[0], &tys[0])?;
+            }
+            return Ok(ty);
         }
         let ty = self.var(name).map_err(|e| {
             if self.kind_of(name).is_none() && builtins::find(name).is_none() {
@@ -2711,10 +3476,24 @@ impl Checker {
                 e
             }
         })?;
-        self.call(Some(name), &ty, args)
+        self.note_callee(call, &ty);
+        let owns = self.owns_of(name);
+        self.call(Some(name), &ty, args, &owns)
     }
 
-    fn call(&mut self, name: Option<&str>, ty: &Ty, args: &[&Expr]) -> Checked<Ty> {
+    /// Fail if a resource is passed to a built-in that would keep or copy
+    /// it: only print, str and drop take one.
+    fn builtin_takes(&self, name: &str, tys: &[Ty]) -> Checked<()> {
+        if matches!(name, "print" | "str" | "drop") {
+            return Ok(());
+        }
+        match tys.iter().find(|ty| self.affine(ty)) {
+            Some(ty) => Err(format!("{name} cannot take a resource ({})", self.display(ty))),
+            None => Ok(()),
+        }
+    }
+
+    fn call(&mut self, name: Option<&str>, ty: &Ty, args: &[&Expr], owns: &[bool]) -> Checked<Ty> {
         let ty = match self.resolve(ty) {
             Ty::Var(v) => {
                 let params: Vec<Ty> = args.iter().map(|_| self.fresh()).collect();
@@ -2739,13 +3518,16 @@ impl Checker {
         }
         for (i, (arg, param)) in args.iter().zip(params.iter()).enumerate() {
             self.expect(arg, param, &format!("argument {} of {name}", i + 1))?;
+            if owns.get(i) == Some(&true) {
+                self.give(name, i, args, &params)?;
+            }
         }
         Ok((*ret).clone())
     }
 }
 
 /// `ty` with each type parameter replaced by its type in `with`.
-fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
+pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
     match ty {
         Ty::Param(i) => with[*i as usize].clone(),
         Ty::List(item) => Ty::list(replace_params(item, with)),
@@ -2768,6 +3550,8 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Nil => "Nil",
         Ty::Bool => "Bool",
         Ty::Int => "Int",
+        Ty::Sized(width) => width.name(),
+        Ty::Bytes => "Bytes",
         Ty::Float => "Float",
         Ty::Str => "Str",
         Ty::Range => "Range",
@@ -2775,6 +3559,12 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Named(name, _) => name,
         Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return None,
     })
+}
+
+fn no_resource_lists(item: &str) -> String {
+    format!(
+        "a list cannot hold resources ({item}) yet: a list is shared, so it has no one moment to drop them"
+    )
 }
 
 fn no_field(name: &str, field: &str, fields: &[(Rc<str>, Ty)]) -> String {
@@ -2797,4 +3587,17 @@ fn defined_name(stmt: &StmtKind) -> Option<&Rc<str>> {
         StmtKind::Fn(def) => def.name.as_ref(),
         _ => None,
     }
+}
+
+/// The variable that `expr` reads from: `f` in `f`, `f.a` and `f.a.b`.
+fn root_var(expr: &Expr) -> Option<&Rc<str>> {
+    match expr {
+        Expr::Var(name) => Some(name),
+        Expr::Field(base, _) => root_var(base),
+        _ => None,
+    }
+}
+
+fn lent_error(name: &str) -> String {
+    format!("{name} is lent to this function, which cannot keep it or give it away: take it with own {name}")
 }
