@@ -2671,6 +2671,10 @@ fn tuples_hold_several_values() {
         ),
         ("let (a, a) = (1, 2)", "syntax error: a is named twice"),
         (
+            "let (_, (_, _)) = (1, (2, 3))",
+            "syntax error: this takes a tuple apart into no names: use the value as it is (drop(x) ends a resource)",
+        ),
+        (
             "let (a, 1) = (1, 2)",
             "syntax error: let and for take a tuple apart into names and _, like (a, _); match on it to look at its parts",
         ),
@@ -2713,6 +2717,19 @@ fn a_match_on_tuples_covers_every_combination() {
             "{input}"
         );
     }
+    // A match that surely covers everything is not tried case by case.
+    let wide = vec!["Bool"; 40].join(", ");
+    assert_eq!(
+        one(&format!("fn f(t: ({wide})) -> Int {{ match t {{ _ => 1 }} }}")),
+        format!("f : fn(({wide})) -> Int")
+    );
+    let trues = vec!["true"; 40].join(", ");
+    assert_eq!(
+        one(&format!(
+            "fn f(t: ({wide})) -> Int {{ match t {{ ({trues}) => 1, x => 2 }} }}"
+        )),
+        format!("f : fn(({wide})) -> Int")
+    );
     assert_eq!(
         one(
             "fn f(t: (Bool, Option<Int>)) -> Int { match t { (true, Some(n)) => n, (false, Some(_)) => 0, (_, None) => -1 } }"

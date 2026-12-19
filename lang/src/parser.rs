@@ -1128,6 +1128,12 @@ impl Parser<'_> {
         if let Some(twice) = names.windows(2).find(|w| w[0] == w[1]) {
             return Err(self.wrong(format!("{} is named twice", twice[0])));
         }
+        if names.is_empty() {
+            return Err(self.wrong(
+                "this takes a tuple apart into no names: use the value as it is (drop(x) ends a resource)"
+                    .into(),
+            ));
+        }
         if !matches!(pattern, Pattern::Tuple(_)) || !check(&pattern) {
             return Err(self.wrong(
                 "let and for take a tuple apart into names and _, like (a, _); match on it to look at its parts".into(),

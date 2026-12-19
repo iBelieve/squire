@@ -3430,6 +3430,10 @@ impl Checker {
             return Some(vec!["_".into(); tys.len()]);
         }
         let wild = |p: &Pattern| matches!(p, Pattern::Any | Pattern::Bind(_));
+        // A row of names and _ matches everything.
+        if rows.iter().any(|row| row.iter().all(|p| wild(p))) {
+            return None;
+        }
         // The rows a value fits whose head `head` takes apart into `parts`
         // patterns, each row's head replaced by those (`_`s for a wild one).
         let specialize = |parts: usize, head: &dyn Fn(&Pattern) -> Option<Vec<&Pattern>>| {
@@ -3452,7 +3456,14 @@ impl Checker {
             found.insert(0, first);
             found
         };
+        // No row looks into this value: only the rows' other parts can
+        // leave something out, so try those, not every case of this one.
+        let looks = rows.iter().any(|row| !wild(row[0]));
         match self.resolve(ty) {
+            _ if !looks => {
+                let rows = specialize(0, &|_| None);
+                self.missing_in(&rows, rest).map(|found| with("_".into(), found))
+            }
             Ty::Bool => [true, false].into_iter().find_map(|b| {
                 let rows = specialize(0, &|p| matches!(p, Pattern::Bool(c) if *c == b).then(Vec::new));
                 self.missing_in(&rows, rest)
