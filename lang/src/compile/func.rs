@@ -2031,9 +2031,7 @@ impl FnGen {
             });
             self.emit(I::LocalSet(end));
         } else {
-            // A copy of the items as the loop starts, as the interpreter
-            // walks a copy: what the body does to the list does not
-            // change what it walks.
+            // The list's items, walked by index.
             let Lowered::List { list, array } = c.lower(&list_ty) else {
                 return Err("not a list".into());
             };
