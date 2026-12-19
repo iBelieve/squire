@@ -19,15 +19,7 @@ fn interpret(source: &str) -> Run {
     checker.check_program(&program).expect("the program checks");
     let mut interp = Interp::default();
     interp.hoist_globals(&prelude);
-    interp.start();
-    interp.hoist_globals(&program);
-    let mut error = None;
-    for stmt in &program.stmts {
-        if let Err(e) = interp.run_top(stmt) {
-            error = Some(e.message);
-            break;
-        }
-    }
+    let error = interp.run_program(&program).err();
     (std::mem::take(&mut interp.output), error)
 }
 
@@ -485,12 +477,6 @@ fn bit_operators_on_int() {
 }
 
 #[test]
-fn resources_are_not_compiled_yet() {
-    let error = super::module("resource Log { var n: Int }\nlet l = Log { n: 1 }\nprint(l.n)").unwrap_err();
-    assert!(error.contains("resources are not compiled yet"), "{error}");
-}
-
-#[test]
 fn loops_walk_a_copy() {
     agree("let xs = [1, 2, 3]\nfor x in xs { xs[2] = 99\nprint(x) }\nprint(xs)");
     agree("let xs = [1, 2, 3]\nfor x in xs { if x == 1 { xs.pop()\nxs.push(7) }\nprint(x) }\nprint(xs)");
@@ -886,7 +872,7 @@ fn programs_run_the_same_both_ways() {
 
 /// What the language has that coverage counts, but the compiler does not
 /// compile yet, so the test programs cannot cover it.
-const NOT_YET: &[&str] = &["resource"];
+const NOT_YET: &[&str] = &[];
 
 /// The test programs together use every form of syntax, and every
 /// operator and built-in on every kind of type the checker lets it take
@@ -910,6 +896,10 @@ fn programs_cover_the_language() {
         coverage::FORMS.iter().map(|f| f.to_string()).collect();
     for width in Width::ALL {
         wanted.insert(format!("integer {}", width.name()));
+    }
+    for (name, _) in crate::builtins::PLACE_FORMS {
+        wanted.insert(format!("call {name} var"));
+        wanted.insert(format!("call {name} field"));
     }
     // ...and each operator, indexing, loop and integer pattern on each
     // kind of type the checker takes, trying one of each.

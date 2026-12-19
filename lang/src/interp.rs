@@ -24,8 +24,8 @@ pub const MAX_STEPS: u64 = 10_000_000;
 /// within calls), so the interpreter stays within its stack: a Squire call
 /// takes 3 to 5 levels. The tightest stack is not the component's own
 /// (`STACK_SIZE`) but Wasmtime's limit on the native stack that WebAssembly
-/// frames take (512 KiB by default), with Winch's big frames: under QEMU,
-/// 1,500 levels fit and 2,000 did not.
+/// frames take (1 MiB in Squire's engines, `crates/engine`). With 512 KiB,
+/// under QEMU, Winch's code fit 1,500 levels and Cranelift's not 1,000.
 pub const MAX_DEPTH: u32 = 1_000;
 
 /// The most output one input may print, in bytes.
@@ -209,6 +209,42 @@ impl Interp {
             Some(Err(Flow::Error(e))) => Err(e.report(false)),
             Some(Err(_)) => Err("return, break or continue outside where it belongs".into()),
         }
+    }
+
+    /// Run a whole program as compiled code runs it: each top-level
+    /// statement in turn, then what one makes and does not keep drops;
+    /// once all ran, what globals held before they were defined again
+    /// drops, then what they hold, by name. Stops at the first error,
+    /// which it returns (its message, without where it happened).
+    pub fn run_program(&mut self, program: &Block) -> Result<(), String> {
+        self.start();
+        self.hoist_globals(program);
+        let message = |flow: Flow| match flow {
+            Flow::Error(e) => e.message,
+            _ => "return, break or continue outside where it belongs".into(),
+        };
+        for stmt in &program.stmts {
+            let value = self.run_top(stmt).map_err(|e| e.message)?;
+            if matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr)) {
+                self.drop_value(value).map_err(message)?;
+            }
+        }
+        let mut held: Vec<(&Rc<str>, &Value)> = self
+            .globals
+            .iter()
+            .filter(|(_, value)| value.holds_resource())
+            .collect();
+        held.sort_by_key(|(name, _)| *name);
+        let mut values = std::mem::take(&mut self.retired);
+        values.extend(held.into_iter().map(|(_, value)| value.clone()));
+        let mut first = Ok(());
+        for value in values {
+            let dropped = self.drop_value(value).map_err(message);
+            if first.is_ok() {
+                first = dropped;
+            }
+        }
+        first
     }
 
     /// Drop every global's resources, as the session forgets them.
@@ -835,7 +871,16 @@ impl Interp {
             Expr::Block(block) => self.block(block, env)?,
             Expr::If(cond, then, otherwise) => {
                 if self.truth(cond, env)? {
-                    self.block(then, env)?
+                    let value = self.block(then, env)?;
+                    match otherwise {
+                        Some(_) => value,
+                        // Without an else, it gives Nil: a resource the
+                        // block ended with ends here, as a loop body's.
+                        None => {
+                            self.drop_value(value)?;
+                            Value::Nil
+                        }
+                    }
                 } else if let Some(otherwise) = otherwise {
                     self.expr(otherwise, env)?
                 } else {
@@ -1078,6 +1123,40 @@ impl Interp {
                     None => None,
                 };
                 Ok(Value::Case(name.into(), value))
+            }
+            // `take(x.f)`, `replace(x.f, new)`: change the place, for what
+            // it held.
+            None if builtins::is_place_form(name, args.len()) => {
+                // The place's object first, then the new value, as for an
+                // assignment: nothing is taken until both are known.
+                let object = match args[0] {
+                    Expr::Field(base, field) => match self.expr(base, env)? {
+                        Value::Object(object) => Some(object),
+                        _ => return self.fail(format!("only an object's fields can change, not .{field}")),
+                    },
+                    _ => None,
+                };
+                let new = match args.get(1) {
+                    Some(value) => self.take(value, env)?,
+                    None => Value::Case("None".into(), None),
+                };
+                match args[0] {
+                    Expr::Var(var) => {
+                        let Some(old) = self.lookup(var, env) else {
+                            return self.fail(format!("{var} has no value yet"));
+                        };
+                        self.set(var, new, env);
+                        Ok(old)
+                    }
+                    Expr::Field(_, field) => {
+                        let object = object.expect("an object");
+                        match object.set(field, new) {
+                            Some(old) => Ok(old),
+                            None => self.fail(format!("{} has no field {field}", object.name)),
+                        }
+                    }
+                    _ => self.fail(format!("{name} changes a variable or a field")),
+                }
             }
             // `drop(x)`: end the resource now.
             None if name == "drop" && args.len() == 1 => {
@@ -1426,7 +1505,7 @@ pub fn is_place(expr: &Expr) -> bool {
 }
 
 /// Whether `pattern` names what it matches, or some part of it.
-fn binds(pattern: &Pattern) -> bool {
+pub(crate) fn binds(pattern: &Pattern) -> bool {
     match pattern {
         Pattern::Bind(_) => true,
         Pattern::Case(_, Some(inner)) => binds(inner),

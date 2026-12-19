@@ -128,10 +128,11 @@ pub(crate) async fn run(
     let stats = store.data().context.optimizer.stats();
     crate::log!(
         platform,
-        "wasm: compiled {} components, found {} in the compile cache and {} on disk",
+        "wasm: compiled {} components, found {} in the compile cache, {} on disk and {} precompiled in the boot image",
         stats.compiled,
         stats.in_memory,
-        stats.on_disk
+        stats.on_disk,
+        stats.in_image
     );
     Ok(())
 }

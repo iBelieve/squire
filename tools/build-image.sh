@@ -2,8 +2,9 @@
 # Build the boot image: compile the compiler component, init and the
 # components the composition graph names to WebAssembly (with the Squire
 # files among them packed into the language's interpreter), then have
-# tools/mkimage precompile the compiler to Pulley and pack everything into a
-# tar archive the kernel gets as its initrd.
+# tools/mkimage precompile the compiler (to native code and to Pulley) and
+# the components in `precompiled` (to native code), and pack everything
+# into a tar archive the kernel gets as its initrd.
 #
 #   tools/build-image.sh [out.img [PATH=FILE...]]
 #
@@ -52,6 +53,25 @@ components=(
     store=system/store.wasm
 )
 
+# The components precompiled on the host, by their path in the image:
+# init and the services system/boot.graph starts, so that booting compiles
+# nothing on the device. Apps and everything else the device compiles, and
+# keeps on disk for the next boot. Native code takes room: these come to
+# about 13 MiB of the image.
+precompiled=(
+    system/init.wasm
+    drivers/virtio-blk.wasm
+    system/store.wasm
+    drivers/pl011.wasm
+    drivers/virtio-rng.wasm
+    system/lang.wasm
+    services/todo.wasm
+    drivers/virtio-net.wasm
+    services/netstack.wasm
+    services/egress.wasm
+    system/shell.wasm
+)
+
 # What a fresh disk holds: crate (or file in the repository) and place.
 disk_files=(
     hello=user/apps/hello.wasm
@@ -87,7 +107,11 @@ squire_files=(
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
-"$target_dir/release/squire-mkimage" build --squire "$wasm_dir/lang_runtime.wasm" "$root/wit" \
+precompile=()
+for path in "${precompiled[@]}"; do
+    precompile+=(--precompile "$path")
+done
+"$target_dir/release/squire-mkimage" build "${precompile[@]}" --squire "$wasm_dir/lang_runtime.wasm" "$root/wit" \
     "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
 
 disk=()
