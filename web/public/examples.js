@@ -14,7 +14,7 @@ export const EXAMPLES = {
   lists: [
     "let squares = list(1..11).map(fn(x) { x * x })",
     "squares.filter(fn(x) { x % 2 == 0 }).sum()",
-    `join(sort(split("pear apple fig", " ")), ", ")`,
+    `"pear apple fig".split(" ").sort().join(", ")`,
   ],
 
   records: [
@@ -38,7 +38,7 @@ export const EXAMPLES = {
 }`,
     `fn average(xs: List<Int>) -> Result<Int, Str> {
   let total = xs.sum()
-  divide(total, len(xs))
+  divide(total, xs.len())
 }`,
     `fn report(xs: List<Int>) -> Result<Str, Str> {
   let avg = average(xs)?
@@ -67,8 +67,8 @@ fn fib(n: Int) -> Int {
 
 fn fibs(count: Int) -> List<Int> {
     var xs = [0, 1]
-    while len(xs) < count {
-        xs.push(xs[len(xs) - 1] + xs[len(xs) - 2])
+    while xs.len() < count {
+        xs.push(xs[xs.len() - 1] + xs[xs.len() - 2])
     }
     xs
 }
