@@ -94,6 +94,7 @@ impl FnGen {
     fn sites_in(&mut self, c: &mut Compiler, e: &Expr) -> bool {
         match e {
             Expr::Nil
+            | Expr::Char(_)
             | Expr::Bool(_)
             | Expr::Int(..)
             | Expr::Float(_)

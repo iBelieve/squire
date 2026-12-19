@@ -17,6 +17,8 @@ pub enum Tok {
     /// unless something says otherwise), so it can be as big as a `U64`.
     Int(u64),
     Float(f64),
+    /// A character literal: `'a'`, `'\n'`.
+    Char(char),
     Str(Rc<str>),
     Ident(Rc<str>),
     /// A string with code in it: `"hello, {name}"`.
@@ -98,6 +100,7 @@ impl fmt::Display for Tok {
         let s = match self {
             Tok::Int(n) => return write!(f, "{n}"),
             Tok::Float(x) => return write!(f, "{x}"),
+            Tok::Char(_) => "a character",
             Tok::Str(_) => "a string",
             Tok::Ident(name) => return write!(f, "{name}"),
             Tok::Interp(_) => "a string",
@@ -339,19 +342,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                             i = end + 1;
                         }
                         '\\' => {
-                            let escaped = match bytes.get(i) {
-                                Some(b'n') => '\n',
-                                Some(b't') => '\t',
-                                Some(b'"') => '"',
-                                Some(b'\\') => '\\',
-                                Some(b'0') => '\0',
-                                _ => {
-                                    return Err(error(
-                                        line,
-                                        "unknown escape (\\n, \\t, \\\", \\\\ or \\0)".into(),
-                                    ));
-                                }
-                            };
+                            let escaped =
+                                escape(bytes.get(i)).ok_or_else(|| error(line, UNKNOWN_ESCAPE.into()))?;
                             i += 1;
                             s.push(escaped);
                         }
@@ -366,6 +358,35 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                     }
                     push(&mut tokens, Tok::Interp(pieces.into()));
                 }
+            }
+            b'\'' => {
+                // A character: `'a'`, `'\n'`, `'é'`.
+                i += 1;
+                let bad = |line| {
+                    error(
+                        line,
+                        "a character is one character between quotes: 'a', '\\n' or '\\''".into(),
+                    )
+                };
+                let ch = match source[i..].chars().next() {
+                    Some('\\') => {
+                        i += 1;
+                        let escaped =
+                            escape(bytes.get(i)).ok_or_else(|| error(line, UNKNOWN_ESCAPE.into()))?;
+                        i += 1;
+                        escaped
+                    }
+                    Some(ch) if ch != '\'' && ch != '\n' => {
+                        i += ch.len_utf8();
+                        ch
+                    }
+                    _ => return Err(bad(line)),
+                };
+                if bytes.get(i) != Some(&b'\'') {
+                    return Err(bad(line));
+                }
+                i += 1;
+                push(&mut tokens, Tok::Char(ch));
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -484,6 +505,23 @@ fn too_big(text: &str) -> String {
     format!("{text} is too big: integers go up to {} (a U64)", u64::MAX)
 }
 
+const UNKNOWN_ESCAPE: &str = "unknown escape (\\n, \\r, \\t, \\\", \\', \\\\ or \\0)";
+
+/// The character an escape (the byte after a backslash) stands for, in a
+/// string or a character.
+fn escape(byte: Option<&u8>) -> Option<char> {
+    Some(match byte? {
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'"' => '"',
+        b'\'' => '\'',
+        b'\\' => '\\',
+        b'0' => '\0',
+        _ => return None,
+    })
+}
+
 /// Where the code that starts at `start`, inside a string's braces, ends:
 /// the offset of its closing brace. Strings inside it are skipped whole.
 /// None if the line ends first.
@@ -497,6 +535,9 @@ fn code_end(source: &str, start: usize) -> Option<usize> {
             b'{' => depth += 1,
             b'}' if depth == 0 => return Some(i),
             b'}' => depth -= 1,
+            // A character: `'}'` or `'\''`.
+            b'\'' if bytes.get(i + 1) == Some(&b'\\') => i += 3,
+            b'\'' => i += source[i + 1..].chars().next().map_or(0, char::len_utf8) + 1,
             b'"' => {
                 i += 1;
                 while i < bytes.len() && bytes[i] != b'"' {
@@ -520,6 +561,24 @@ mod tests {
 
     fn toks(source: &str) -> Vec<Tok> {
         lex(source).unwrap().into_iter().map(|t| t.tok).collect()
+    }
+
+    #[test]
+    fn characters() {
+        assert_eq!(
+            toks("'a' '\\n' '\\'' 'é' \"{'}'}\""),
+            [
+                Tok::Char('a'),
+                Tok::Char('\n'),
+                Tok::Char('\''),
+                Tok::Char('é'),
+                Tok::Interp(vec![Piece::Code("'}'".into(), 1)].into()),
+                Tok::Eof
+            ]
+        );
+        for bad in ["''", "'ab'", "'a", "'\\q'", "'\n'"] {
+            assert!(lex(bad).is_err(), "{bad} should not lex");
+        }
     }
 
     #[test]

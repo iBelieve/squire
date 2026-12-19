@@ -61,7 +61,8 @@ fn describe(b: Bool, s: Str, n: Int) -> Str {
     let a = match b { true => "yes", false => "no" }
     let c = match s { "hi" => "greeting", other => "said {other}" }
     let d = match Some(n) { Some(0) => "zero", Some(_) => "some", None => "none" }
-    "{a} {c} {d}"
+    let e = match s.char_at(0) { 'h' => "aitch", '\'' => "quote", other => "starts with {other}" }
+    "{a} {c} {d} {e}"
 }
 
 let p = Point { x: 3, y: 4 }

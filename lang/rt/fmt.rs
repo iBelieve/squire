@@ -200,6 +200,18 @@ pub unsafe extern "C" fn sq_debug_str(ptr: *const u8, len: usize, out: *mut u8) 
     write(out, 6 * len + 2, format_args!("{s:?}"))
 }
 
+/// A character quoted as source text (Rust's `{:?}`): at most 16 bytes.
+///
+/// # Safety
+///
+/// `out` has room for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sq_debug_char(c: u32, out: *mut u8) -> usize {
+    // Squire's Chars are scalar values.
+    let c = char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER);
+    write(out, 16, format_args!("{c:?}"))
+}
+
 /// Parse an Int as `int(s)` does (around spaces); 1 if it is one.
 ///
 /// # Safety

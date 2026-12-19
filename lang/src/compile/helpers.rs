@@ -485,6 +485,7 @@ pub fn repr(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
         Ty::Int => return Ok(rt::func::int_to_str),
         Ty::Sized(width) => return Ok(ints::to_str(*width)),
         Ty::Float => return Ok(rt::func::float_to_str),
+        Ty::Char => return Ok(rt::func::debug_char),
         _ => {}
     }
     let write = write(c, ty)?;
@@ -763,7 +764,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     let out = out(c);
     helper(c, "write", ty, vec![val], None, |c, f| {
         match ty {
-            Ty::Str | Ty::Int | Ty::Sized(_) | Ty::Float => {
+            Ty::Str | Ty::Char | Ty::Int | Ty::Sized(_) | Ty::Float => {
                 let text = repr(c, ty)?;
                 f.emit(I::LocalGet(0));
                 f.emit(I::Call(text));
