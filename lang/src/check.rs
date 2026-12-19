@@ -317,6 +317,9 @@ pub struct Checker {
     /// For a module's generated code: whether each import is async (its
     /// call suspends).
     pub host_async: Vec<bool>,
+    /// Why the top-level code being checked must not suspend, if it must
+    /// not: a module's.
+    pub top_never: Option<String>,
     /// Why the last unification failed, if an effect made it.
     eff_error: Option<String>,
     /// Trait methods (impls' and defaults') of this input, by their names
@@ -1038,6 +1041,9 @@ impl Checker {
         self.negated.clear();
         self.effects.clear();
         self.top_own = self.effects.fresh();
+        if let Some(why) = &self.top_never {
+            let _ = self.effects.pin_never(self.top_own, why.as_str().into());
+        }
         self.eff_error = None;
         self.trait_methods.clear();
     }
@@ -4106,6 +4112,12 @@ impl Checker {
             self.expect(index, &Ty::Int, "the import's index")?;
             for arg in &args[1..] {
                 self.expr(arg)?;
+            }
+            // An async import's call waits for it.
+            if let Expr::Int(i, _) = index
+                && self.host_async.get(*i as usize) == Some(&true)
+            {
+                self.suspends_here("an async import")?;
             }
             return Ok(self.fresh());
         }
