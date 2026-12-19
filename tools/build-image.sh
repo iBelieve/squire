@@ -36,8 +36,6 @@ mkdir -p "$(dirname "$out")"
 # The components that go into the image: crate name and path in the image.
 components=(
     init=system/init.wasm
-    ping=apps/ping.wasm
-    pong=services/pong.wasm
     beat=apps/beat.wasm
     pl011=drivers/pl011.wasm
     virtio-rng=drivers/virtio-rng.wasm
@@ -120,6 +118,8 @@ squire_files=(
     services/todo.wasm=components/todo.sq
     apps/hello.wasm=apps/hello.sq
     apps/spinner.wasm=apps/spinner.sq
+    apps/ping.wasm=apps/ping.sq
+    services/pong.wasm=components/pong.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")

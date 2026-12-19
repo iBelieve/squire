@@ -1,0 +1,29 @@
+// The pong service, written in Squire: the callee in cross-component calls
+// (milestone 4). A component in the `squire:ping/pong-service` world
+// (wit/ping.wit): it imports nothing, so all it can do is answer calls,
+// `nop`, `echo` and a `counter` resource. The `ping` app (apps/ping.sq)
+// calls it, through a kernel link or a fused link, as init's graph
+// (system/demos.graph) says.
+world squire:ping/pong-service
+
+// Do nothing: the cost of a call and nothing else.
+fn nop() {}
+
+// `s` unchanged: the cost of copying a string in and back out.
+fn echo(s: Str) -> Str {
+    s
+}
+
+// A running total, handed out as a WIT resource: a class, so ping's
+// handle and pong's table share it.
+class Counter { var total: U64 }
+
+fn Counter.new(start: U64) -> Counter {
+    Counter { total: start }
+}
+
+// Add `n` (wrapping around) and return the new total.
+fn Counter.add(self, n: U64) -> U64 {
+    self.total = self.total.wrapping_add(n)
+    self.total
+}

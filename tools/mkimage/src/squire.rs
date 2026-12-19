@@ -37,6 +37,8 @@ mod tests {
             "system/tests/todo-client.sq",
             "apps/hello.sq",
             "apps/spinner.sq",
+            "apps/ping.sq",
+            "components/pong.sq",
         ] {
             let source = fs::read_to_string(repo().join(file)).unwrap();
             let (world, _) = world_of(&source).unwrap();
