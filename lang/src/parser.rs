@@ -905,7 +905,7 @@ impl Parser<'_> {
             }
             Tok::LBracket => {
                 self.next();
-                return Ok(Expr::List(self.args(&Tok::RBracket)?));
+                return Ok(Expr::List(self.args(&Tok::RBracket)?, Rc::default()));
             }
             Tok::LBrace => return Ok(Expr::Block(self.block()?)),
             Tok::Fn => return Ok(Expr::Fn(self.function()?)),

@@ -1084,7 +1084,8 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     return Err(format!("{ty} is not a resource"));
                 };
                 let method: std::rc::Rc<str> = format!("{name}.drop").into();
-                if c.fns.contains_key(&method) {
+                let resource = c.checker.type_info(name).is_some_and(|info| info.resource);
+                if resource && c.fns.contains_key(&method) {
                     let func = c.instance(&method, vec![])?;
                     let first = f.local(reference(rt::ty::bytes));
                     f.guarded(c, first, |f| {
@@ -1140,6 +1141,41 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     f.emit(I::Call(push));
                     f.close();
                 }
+            }
+            // Its items, the first first: pushed the last first.
+            Lowered::List { list, array } => {
+                let Ty::List(item) = ty else {
+                    return Err(format!("{ty} is not a list"));
+                };
+                let step = drop_step(c, item)?;
+                let i = f.local(ValType::I32);
+                f.emit(I::LocalGet(v));
+                f.emit(I::StructGet {
+                    struct_type_index: list,
+                    field_index: 0,
+                });
+                f.emit(I::LocalSet(i));
+                let done = f.open(I::Block(BlockType::Empty));
+                let top = f.open(I::Loop(BlockType::Empty));
+                f.emit(I::LocalGet(i));
+                f.emit(I::I32Eqz);
+                f.br_if(done);
+                f.emit(I::LocalGet(i));
+                f.emit(I::I32Const(1));
+                f.emit(I::I32Sub);
+                f.emit(I::LocalSet(i));
+                f.emit(I::LocalGet(v));
+                f.emit(I::StructGet {
+                    struct_type_index: list,
+                    field_index: 1,
+                });
+                f.emit(I::LocalGet(i));
+                f.emit(I::ArrayGet(array));
+                f.emit(I::RefFunc(step));
+                f.emit(I::Call(push));
+                f.br(top);
+                f.close();
+                f.close();
             }
             _ => return Err(format!("a {ty} holds no resource")),
         }

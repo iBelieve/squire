@@ -2189,16 +2189,17 @@ fn a_moved_resource_cannot_be_used() {
 #[test]
 fn resources_stay_in_one_place() {
     assert_eq!(
-        eval(&[FILE, "record Box { f: File }"]),
-        ["type error: a record cannot hold a resource (f: File): make Box a resource too"]
+        eval(&[FILE, "class Box { f: File }"]),
+        ["type error: a class cannot hold a resource (f: File): make Box a resource too"]
     );
     assert_eq!(
         eval(&[FILE, "class Box { f: Option<File> }"]),
         ["type error: a class cannot hold a resource (f: Option<File>): make Box a resource too"]
     );
-    let list = "type error: a list cannot hold resources (File) yet: a list is shared, so it has no one moment to drop them";
-    assert_eq!(eval(&[FILE, "fn f(xs: List<File>) { }"]), [list]);
-    assert_eq!(eval(&[FILE, "{ let f = File { name: \"x\" }; [f] }"]), [list]);
+    assert_eq!(
+        eval(&[FILE, "class Box { fs: List<File> }"]),
+        ["type error: a class cannot hold a resource (fs: List<File>): make Box a resource too"]
+    );
     assert_eq!(
         eval(&[FILE, "fn id<T>(x: T) -> T { x }", "id(File { name: \"x\" })"]),
         ["type error: generic functions cannot take a resource (File) yet"]
@@ -2360,7 +2361,7 @@ fn ownership_holes_stay_closed() {
     assert_eq!(
         eval(&[
             "class File { name: Str }",
-            "record Box { f: File }",
+            "class Box { f: File }",
             "resource File { name: Str }"
         ]),
         [
@@ -2519,5 +2520,78 @@ fn take_and_replace_change_a_place() {
             "fn t(h: Holder) { h.swap(h.main) }"
         ]),
         ["type error: h is passed to Holder.swap twice: a resource is lent to one parameter at a time"]
+    );
+}
+
+#[test]
+fn lists_and_records_hold_resources() {
+    const FILES: &str = "fn files() -> List<File> { [File { name: \"x\" }, File { name: \"y\" }] }";
+    let check = |input: &str| with_file(&[FILES, input]);
+    // A list is lent to a loop over it, so nothing changes it in the loop.
+    assert_eq!(
+        check("{ var xs = files(); for f in xs { xs.push(File { name: \"q\" }) } }"),
+        ["type error: xs[_] is lent to this loop, so it cannot be changed in it"]
+    );
+    assert_eq!(
+        check("{ var xs = files(); for f in xs { drop(xs) } }"),
+        ["type error: xs[_] is lent to this loop, so it cannot be moved in it"]
+    );
+    assert_eq!(
+        check("{ var xs = files(); for f in xs { xs[0] = File { name: \"q\" } } }"),
+        ["type error: xs[_] is lent to this loop, so it cannot be changed in it"]
+    );
+    assert_eq!(
+        check("{ var xs = files(); match xs[0] { f => xs.pop() } }"),
+        ["type error: xs[_] is lent to this match's arm, so it cannot be changed in it"]
+    );
+    // Items stay in their list: lend them.
+    assert_eq!(
+        check("{ let xs = files(); let y = xs[0] }"),
+        ["type error: a resource cannot be moved out of a list"]
+    );
+    assert_eq!(
+        check("files()[0].name"),
+        ["type error: the resources in this list would end with it: put the list in a variable first"]
+    );
+    // A list of resources is moved, never copied.
+    assert_eq!(
+        check("{ let xs = files(); let ys = xs; len(xs) }"),
+        ["type error: xs was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
+        check("{ let xs = files(); xs + xs }"),
+        ["type error: cannot use + on List<File>, which would copy its resources: push them one by one"]
+    );
+    assert_eq!(
+        check("{ let xs = files(); sort(xs) }"),
+        ["type error: sort cannot take a resource (List<File>)"]
+    );
+    assert_eq!(
+        check("{ let f = File { name: \"f\" }; let xs = [f]; f.name }"),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
+        check("{ var xs = files(); let f = File { name: \"f\" }; xs.push(f); f.name }"),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
+    // A record holding one is moved too, and cannot be copied with ..base.
+    assert_eq!(
+        with_file(&[
+            "record Pair { f: File, n: Int }",
+            "{ let p = Pair { f: File { name: \"a\" }, n: 1 }; let q = Pair { n: 2, ..p } }"
+        ]),
+        [
+            "type error: ..x copies the rest of x's fields, and a resource is not copied: give Pair every field"
+        ]
+    );
+    // What a global list holds drops when the global is defined again.
+    assert_eq!(
+        with_file(&[
+            FILES,
+            "let g = files()",
+            "g.push(File { name: \"z\" })",
+            "let g = 1"
+        ]),
+        ["g : Int", "closing x", "closing y", "closing z"]
     );
 }

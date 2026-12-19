@@ -14,7 +14,8 @@ pub enum Expr {
     Int(i128, Rc<Cell<Width>>),
     Float(f64),
     Str(Rc<str>),
-    List(Vec<Expr>),
+    /// `[a, b]`, and whether its items are resources (the checker says).
+    List(Vec<Expr>, Rc<Cell<bool>>),
     Var(Rc<str>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
