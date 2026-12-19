@@ -14,6 +14,8 @@ pub enum Ty {
     /// An integer of a given size, as WIT has them: `U8`, `S16`.
     Sized(Width),
     Float,
+    /// A Unicode scalar value (WIT's `char`): `'a'`.
+    Char,
     Str,
     /// A buffer of bytes (WIT's `list<u8>`), which can change.
     Bytes,
@@ -245,6 +247,7 @@ impl fmt::Display for Show<'_> {
             Ty::Sized(width) => f.write_str(width.name()),
             Ty::Bytes => f.write_str("Bytes"),
             Ty::Float => f.write_str("Float"),
+            Ty::Char => f.write_str("Char"),
             Ty::Str => f.write_str("Str"),
             Ty::Range => f.write_str("Range"),
             Ty::List(item) => write!(f, "List<{}>", show(item)),

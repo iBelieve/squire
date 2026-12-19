@@ -24,7 +24,7 @@ pub enum Outcome {
 pub struct Session {
     checker: Checker,
     interp: Interp,
-    /// The globals the prelude defined.
+    /// The globals and types the prelude defined.
     prelude: BTreeSet<Rc<str>>,
 }
 
@@ -42,6 +42,7 @@ impl Default for Session {
             "the prelude failed: {out:?}"
         );
         session.prelude = session.checker.globals().keys().cloned().collect();
+        session.prelude.extend(session.checker.types().keys().cloned());
         session
     }
 }
@@ -75,11 +76,16 @@ const HELP: &[&str] = &[
     "                                  u8(x), int(x) and the like convert, overflow is an error",
     "  a & b  a | b  a ^ b  !a  a << n  a >> n    bits; wrapping_add(a, b) wraps around",
     "  let p = bytes(8)  p[0]  p.u16_be(2)  p.set_le(4, u32(x))    Bytes, for binary data",
+    "  'a'  '\\n'  for c in s { ... }  c.is_ascii_digit()    Char: one character (a code point)",
+    "  s.byte_len()  s.byte_at(i)  s.byte_slice(i, j)  s.byte_find(t)    a Str's UTF-8 bytes (fast)",
+    "  s.char_len()  s.char_at(i)  s.substring(i, j)  s.find(t)    its characters (walk it)",
+    "  s.trim()  s.lines()  s.replace(a, b)  s.parse_int()  s.starts_with(t)  s.contains(t)",
+    "  let b = StrBuilder(); b.push(s); b.push_char(c); b.to_str()    build a string in a loop",
     "  trait Show { fn show(self) -> Str }    methods a type can have (a body is a default)",
     "  impl Show for Point { fn show(self) -> Str { ... } }    gives Point the trait",
     "  impl<T: Show> Show for List<T> { ... }    for every List whose items have Show",
     "  fn show_all<T: Show>(xs: List<T>) -> Str { ... }    T must have Show: x.show()",
-    "  types: Nil Bool Int U8..S32 Float Str Bytes Range List<T> Option<T> Result<T, E> fn(T) -> U",
+    "  types: Nil Bool Int U8..S32 Float Char Str Bytes Range List<T> Option<T> Result<T, E> fn(T) -> U",
     "Redefine a function and every caller uses the new one; a global may change",
     "its type only while nothing else uses it.",
     "Built in:",
@@ -209,15 +215,20 @@ impl Session {
                     .filter(|(name, _)| !self.prelude.contains(*name))
                     .map(|(name, global)| format!("{name} : {}", global.scheme))
                     .collect();
-                lines.extend(self.checker.types().iter().map(|(name, info)| {
-                    let kind = match info.body {
-                        Body::Record(_) if info.resource => "resource",
-                        Body::Record(_) if info.class => "class",
-                        Body::Record(_) => "record",
-                        Body::Enum(_) => "enum",
-                    };
-                    format!("{kind} {name}")
-                }));
+                let types = self.checker.types().iter();
+                lines.extend(
+                    types
+                        .filter(|(name, _)| !self.prelude.contains(*name))
+                        .map(|(name, info)| {
+                            let kind = match info.body {
+                                Body::Record(_) if info.resource => "resource",
+                                Body::Record(_) if info.class => "class",
+                                Body::Record(_) => "record",
+                                Body::Enum(_) => "enum",
+                            };
+                            format!("{kind} {name}")
+                        }),
+                );
                 lines.extend(self.checker.traits().keys().map(|name| format!("trait {name}")));
                 lines.extend(self.checker.impls().map(|info| format!("impl {}", info.title)));
                 if lines.is_empty() {

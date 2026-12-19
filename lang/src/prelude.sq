@@ -73,3 +73,282 @@ fn Option<T>.unwrap_or(self, default: T) -> T {
         None => default
     }
 }
+
+// Characters. The ascii tests are true only for ASCII characters, as in
+// Rust: a lexer or a protocol wants exactly these.
+
+fn Char.is_ascii(self) -> Bool {
+    u32(self) < 128
+}
+
+fn Char.is_ascii_digit(self) -> Bool {
+    self >= '0' && self <= '9'
+}
+
+fn Char.is_ascii_hexdigit(self) -> Bool {
+    self.is_ascii_digit() || (self >= 'a' && self <= 'f') || (self >= 'A' && self <= 'F')
+}
+
+fn Char.is_ascii_uppercase(self) -> Bool {
+    self >= 'A' && self <= 'Z'
+}
+
+fn Char.is_ascii_lowercase(self) -> Bool {
+    self >= 'a' && self <= 'z'
+}
+
+fn Char.is_ascii_alphabetic(self) -> Bool {
+    self.is_ascii_uppercase() || self.is_ascii_lowercase()
+}
+
+fn Char.is_ascii_alphanumeric(self) -> Bool {
+    self.is_ascii_alphabetic() || self.is_ascii_digit()
+}
+
+// Space, tab, newline, form feed and carriage return.
+fn Char.is_ascii_whitespace(self) -> Bool {
+    self == ' ' || self == '\t' || self == '\n' || self == '\r' || u32(self) == 12
+}
+
+fn Char.to_ascii_uppercase(self) -> Char {
+    if self.is_ascii_lowercase() { char(u32(self) - 32) } else { self }
+}
+
+fn Char.to_ascii_lowercase(self) -> Char {
+    if self.is_ascii_uppercase() { char(u32(self) + 32) } else { self }
+}
+
+// Bytes, as ASCII: for code that reads text a byte at a time.
+
+fn U8.is_ascii_digit(self) -> Bool {
+    self >= u8('0') && self <= u8('9')
+}
+
+fn U8.is_ascii_alphabetic(self) -> Bool {
+    (self >= u8('a') && self <= u8('z')) || (self >= u8('A') && self <= u8('Z'))
+}
+
+fn U8.is_ascii_alphanumeric(self) -> Bool {
+    self.is_ascii_alphabetic() || self.is_ascii_digit()
+}
+
+fn U8.is_ascii_whitespace(self) -> Bool {
+    self == u8(' ') || self == u8('\t') || self == u8('\n') || self == u8('\r') || self == 12
+}
+
+// How many bytes the character takes in UTF-8: 1 to 4.
+fn Char.len_utf8(self) -> Int {
+    let n = u32(self)
+    if n < 0x80 { 1 } else if n < 0x800 { 2 } else if n < 0x10000 { 3 } else { 4 }
+}
+
+// Building strings: pushing onto a StrBuilder costs only what is pushed,
+// where `s = s + t` in a loop copies all of s each time.
+//
+//     let b = StrBuilder()
+//     b.push("x = ")
+//     b.push(str(x))
+//     b.to_str()
+
+record StrBuilder {
+    bytes: Bytes,
+}
+
+fn StrBuilder.new() -> StrBuilder {
+    StrBuilder { bytes: bytes(0) }
+}
+
+fn StrBuilder.push(self, s: Str) {
+    self.bytes.push_str(s)
+}
+
+fn StrBuilder.push_char(self, c: Char) {
+    self.bytes.push_str(str(c))
+}
+
+// How many bytes it holds so far.
+fn StrBuilder.byte_len(self) -> Int {
+    len(self.bytes)
+}
+
+fn StrBuilder.to_str(self) -> Str {
+    // Only strings went in, so the bytes are UTF-8.
+    match utf8(self.bytes) {
+        Some(s) => s
+        None => ""
+    }
+}
+
+// Strings. A string's methods say what they count: byte_len, byte_at,
+// byte_slice and byte_find count its UTF-8 bytes, and take constant time
+// (but byte_find, which searches); char_len, char_at, substring and find
+// count characters, walking the string. for c in s goes through its
+// characters.
+
+// Whether part's bytes are at byte at of the string.
+fn Str.holds_at_byte(self, at: Int, part: Str) -> Bool {
+    if at < 0 || at + part.byte_len() > self.byte_len() {
+        return false
+    }
+    var i = 0
+    while i < part.byte_len() {
+        if self.byte_at(at + i) != part.byte_at(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn Str.starts_with(self, part: Str) -> Bool {
+    self.holds_at_byte(0, part)
+}
+
+fn Str.ends_with(self, part: Str) -> Bool {
+    self.holds_at_byte(self.byte_len() - part.byte_len(), part)
+}
+
+// Where part first starts in the string, from byte from on, in bytes.
+fn Str.byte_find_from(self, part: Str, from: Int) -> Option<Int> {
+    var at = from
+    while at + part.byte_len() <= self.byte_len() {
+        if self.holds_at_byte(at, part) {
+            return Some(at)
+        }
+        at += 1
+    }
+    None
+}
+
+// Where part first starts in the string, in bytes: for byte_slice and
+// byte_at.
+fn Str.byte_find(self, part: Str) -> Option<Int> {
+    self.byte_find_from(part, 0)
+}
+
+// Where part first starts in the string, in characters: for substring
+// and char_at.
+fn Str.find(self, part: Str) -> Option<Int> {
+    match self.byte_find(part) {
+        Some(at) => Some(self.byte_slice(0, at).char_len())
+        None => None
+    }
+}
+
+fn Str.contains(self, part: Str) -> Bool {
+    match self.byte_find(part) {
+        Some(_) => true
+        None => false
+    }
+}
+
+// The string with each `from` (which must not be empty) replaced by `to`.
+fn Str.replace(self, from: Str, to: Str) -> Str {
+    assert(from.byte_len() > 0, "replace: the text to replace is empty")
+    let out = StrBuilder()
+    var at = 0
+    var done = false
+    while !done {
+        match self.byte_find_from(from, at) {
+            Some(found) => {
+                out.push(self.byte_slice(at, found))
+                out.push(to)
+                at = found + from.byte_len()
+            }
+            None => {
+                done = true
+            }
+        }
+    }
+    out.push(self.byte_slice(at, self.byte_len()))
+    out.to_str()
+}
+
+// The string without ASCII whitespace (space, tab, newline, carriage
+// return, form feed) at its start.
+fn Str.trim_start(self) -> Str {
+    var start = 0
+    while start < self.byte_len() && self.byte_at(start).is_ascii_whitespace() {
+        start += 1
+    }
+    self.byte_slice(start, self.byte_len())
+}
+
+// The string without ASCII whitespace at its end.
+fn Str.trim_end(self) -> Str {
+    var end = self.byte_len()
+    while end > 0 && self.byte_at(end - 1).is_ascii_whitespace() {
+        end -= 1
+    }
+    self.byte_slice(0, end)
+}
+
+// The string without ASCII whitespace at either end.
+fn Str.trim(self) -> Str {
+    self.trim_start().trim_end()
+}
+
+// The string's lines: cut at each \n, without a \r before it, and with
+// no empty last line after a final \n.
+fn Str.lines(self) -> List<Str> {
+    let out = []
+    var start = 0
+    var i = 0
+    while i < self.byte_len() {
+        if self.byte_at(i) == u8('\n') {
+            var end = i
+            if end > start && self.byte_at(end - 1) == u8('\r') {
+                end -= 1
+            }
+            out.push(self.byte_slice(start, end))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < self.byte_len() {
+        var end = self.byte_len()
+        if self.byte_at(end - 1) == u8('\r') {
+            end -= 1
+        }
+        out.push(self.byte_slice(start, end))
+    }
+    out
+}
+
+// The Int the string is: decimal digits, with a - or + before them if
+// any. Err if it is not one (spaces included) or does not fit in an Int.
+fn Str.parse_int(self) -> Result<Int, Str> {
+    let bad = Err("\"{self}\" is not an Int")
+    var i = 0
+    var negative = false
+    if self.byte_len() > 0 && (self.byte_at(0) == u8('-') || self.byte_at(0) == u8('+')) {
+        negative = self.byte_at(0) == u8('-')
+        i = 1
+    }
+    if i == self.byte_len() {
+        return bad
+    }
+    // Counting down from 0 reaches the smallest Int, which has no
+    // positive twin.
+    var n = 0
+    let smallest = -9223372036854775807 - 1
+    while i < self.byte_len() {
+        let b = self.byte_at(i)
+        if b < u8('0') || b > u8('9') {
+            return bad
+        }
+        let digit = int(b - u8('0'))
+        if n < (smallest + digit) / 10 {
+            return bad
+        }
+        n = n * 10 - digit
+        i += 1
+    }
+    if negative {
+        Ok(n)
+    } else if n == smallest {
+        bad
+    } else {
+        Ok(-n)
+    }
+}

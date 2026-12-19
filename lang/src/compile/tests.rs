@@ -165,7 +165,7 @@ fn strings() {
     agree(
         r#"
 let s = "héllo, wörld"
-print(s, len(s), s[1], slice(s, 1, 4), s + "!", "{s} has {len(s)} letters")
+print(s, s.byte_len(), s.char_at(1), s.byte_slice(1, 4), s + "!", "{s} has {s.char_len()} characters")
 print(split("a,b,,c", ","), join(["x", "y", "z"], "-"), list("añb"), str(42) + str(1.5))
 print(["quote\"d", "new\nline", "tab\t"], "a" == "a", "a" != "b", "b" > "a")
 for c in "hé!" { print(c) }
@@ -178,9 +178,12 @@ print(sort(["b", "a", "c"]), min("x", "y"))
 #[test]
 fn string_errors() {
     for program in [
-        "print(\"abc\"[3])",
-        "print(\"abc\"[-1])",
-        "print(slice(\"abc\", 2, 1))",
+        "print(\"abc\".byte_at(3))",
+        "print(\"abc\".char_at(-1))",
+        "print(\"é\".char_at(1))",
+        "print(\"é\".byte_slice(0, 1))",
+        "print(\"é\".char_at_byte(1))",
+        "print(\"abc\".substring(2, 1))",
         "print(split(\"abc\", \"\"))",
     ] {
         let (_, error) = agree(program);
@@ -207,7 +210,7 @@ for x in xs { total += x }
 print(total, xs.sum(), xs.filter(fn(x) { x > 2 }), xs.contains(10), xs.reverse())
 print(xs.reduce(0, fn(a, b) { a * 10 + b }), xs.find(fn(x) { x > 100 }), xs.get(1), xs.get(9))
 let words = ["pear", "fig", "apple"]
-print(words.map(fn(w) { len(w) }), sort(words), [1, 2] == [1, 2], [1] != [1, 2])
+print(words.map(fn(w) { w.byte_len() }), sort(words), [1, 2] == [1, 2], [1] != [1, 2])
 print(len(0..10), (2..5)[1], list(5..2))
 "#,
     );
@@ -383,7 +386,7 @@ fn errors_as_values() {
         r#"
 fn parse(s: Str) -> Result<Int, Str> {
     if s == "" { return Err("empty") }
-    Ok(len(s))
+    Ok(s.byte_len())
 }
 fn both(a: Str, b: Str) -> Result<Int, Str> {
     let x = parse(a)?
@@ -495,11 +498,13 @@ fn globals_before_their_definition_fail() {
 #[test]
 fn printing_has_the_interpreters_limits() {
     // Long text is cut at 64 KiB, quickly.
-    agree("let s = str(list(0..200000))\nprint(len(s), slice(s, len(s) - 10, len(s)))");
-    agree("let s = str(list(0..30000).map(fn(i) { \"ü\" }))\nprint(len(s), slice(s, len(s) - 5, len(s)))");
+    agree("let s = str(list(0..200000))\nprint(s.byte_len(), s.byte_slice(s.byte_len() - 10, s.byte_len()))");
+    agree(
+        "let s = str(list(0..30000).map(fn(i) { \"ü\" }))\nprint(s.char_len(), s.substring(s.char_len() - 5, s.char_len()))",
+    );
     // Deep records and cases are cut at depth 100.
     agree(
-        "record N { v: Int, next: Option<N> }\nvar n = N { v: 0, next: None }\nfor i in 1..150 { n = N { v: i, next: Some(n) } }\nlet s = str(n)\nprint(len(s), slice(s, len(s) - 40, len(s)))",
+        "record N { v: Int, next: Option<N> }\nvar n = N { v: 0, next: None }\nfor i in 1..150 { n = N { v: i, next: Some(n) } }\nlet s = str(n)\nprint(s.byte_len(), s.byte_slice(s.byte_len() - 40, s.byte_len()))",
     );
 }
 
@@ -688,7 +693,7 @@ let sorted = sort(xs)
 print(len(xs), sorted[0], sorted[99999], xs.sum())
 var s = ""
 for i in 0..300 { s = s + str(i % 10) }
-print(len(s), slice(s, 290, 300))
+print(s.byte_len(), s.byte_slice(290, 300))
 "#,
     );
 }
@@ -912,6 +917,7 @@ fn programs_cover_the_language() {
         Ty::Bool,
         Ty::Int,
         Ty::Float,
+        Ty::Char,
         Ty::Str,
         Ty::Bytes,
         Ty::Range,
@@ -927,6 +933,7 @@ fn programs_cover_the_language() {
         Ty::Sized(Width::U8),
         Ty::Sized(Width::U64),
         Ty::Float,
+        Ty::Char,
         Ty::Str,
         Ty::named("Rec", vec![]),
     ] {
@@ -1080,7 +1087,7 @@ impl Arg {
             Arg::U8(n) => Value::of_bits(Width::U8, (*n).into()),
             Arg::F32(x) => Value::Float((*x).into()),
             Arg::F64(x) => Value::Float(*x),
-            Arg::Char(c) => Value::str(&c.to_string()),
+            Arg::Char(c) => Value::Char(*c),
             Arg::Str(s) => Value::str(s),
             Arg::Opt(None) => Value::Case("None".into(), None),
             Arg::Opt(Some(a)) => Value::Case("Some".into(), Some(Held::new(a.value(results)))),
@@ -1427,7 +1434,7 @@ fn a_world_s_errors_print_and_trap() {
     use Arg::*;
     let source = abi_source();
     let load_fails = source.replace("Host.nothing()", "Host.nothing()\nlet boom = [1][3]");
-    let cases: [(&str, Vec<Step>, &str); 4] = [
+    let cases: [(&str, Vec<Step>, &str); 3] = [
         (
             &source,
             vec![("calls", vec![]), ("fail", vec![S32(5)]), ("calls", vec![])],
@@ -1436,12 +1443,7 @@ fn a_world_s_errors_print_and_trap() {
         (
             &source,
             vec![("bad-char", vec![])],
-            "bad_char: error: echo_char: expected one character, not \"ab\"",
-        ),
-        (
-            &source,
-            vec![("bad-result", vec![])],
-            "bad_result: its result: expected one character, not \"\"",
+            "bad_char: error: char: 55296 is not a character's code point",
         ),
         (
             &load_fails,
@@ -1464,7 +1466,7 @@ print(\"nowhere\")
 
 fn calls() -> U32 {
     print(\"still nowhere\")
-    u32(Host.many(u8(1), 0.0, None, Dot, \"x\", true))
+    u32(Host.many(u8(1), 0.0, None, Dot, 'x', true))
 }
 ";
     // The world exports more: the file needs them all.

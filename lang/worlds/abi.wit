@@ -81,7 +81,6 @@ interface api {
   calls: func() -> u32;
   fail: func(i: s32) -> s32;
   bad-char: func() -> char;
-  bad-result: func() -> char;
 }
 
 world tester {

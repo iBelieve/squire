@@ -33,7 +33,7 @@ pub enum AbiType {
     U64,
     F32,
     F64,
-    /// A Unicode scalar value: a Squire `Str` of one character.
+    /// A Unicode scalar value: a Squire `Char`.
     Char,
     String,
     List(Box<AbiType>),
@@ -628,7 +628,7 @@ fn width(ty: &AbiType) -> Width {
 
 fn char_value(c: u32) -> Result<Value, String> {
     let c = char::from_u32(c).ok_or_else(|| format!("{c:#x} is not a character"))?;
-    Ok(Value::str(c.encode_utf8(&mut [0; 4])))
+    Ok(Value::Char(c))
 }
 
 fn record(name: &str, fields: Vec<(Rc<str>, Value)>) -> Value {
@@ -653,7 +653,8 @@ fn type_word(ty: &AbiType) -> &'static str {
     match ty {
         AbiType::Bool => "Bool",
         AbiType::F32 | AbiType::F64 => "Float",
-        AbiType::Char | AbiType::String => "Str",
+        AbiType::Char => "Char",
+        AbiType::String => "Str",
         AbiType::List(item) if **item == AbiType::U8 => "Bytes",
         AbiType::List(_) => "List",
         AbiType::Option(_) | AbiType::Result(..) | AbiType::Named(_) => "case or record",
@@ -676,13 +677,10 @@ fn as_float(value: &Value) -> Result<f64, String> {
 }
 
 fn as_char(value: &Value) -> Result<u32, String> {
-    if let Value::Str(s) = value {
-        let mut chars = s.chars();
-        if let (Some(c), None) = (chars.next(), chars.next()) {
-            return Ok(c as u32);
-        }
+    match value {
+        Value::Char(c) => Ok(*c as u32),
+        v => Err(format!("expected a Char, not {}", v.repr())),
     }
-    Err(format!("expected one character, not {}", value.repr()))
 }
 
 /// The bits of an integer of the type `ty`.
@@ -836,8 +834,8 @@ mod tests {
         round_trip(
             abi,
             &opt,
-            "Some(\"é\")",
-            Value::Case("Some".into(), Some(Held::new(Value::str("é")))),
+            "Some('é')",
+            Value::Case("Some".into(), Some(Held::new(Value::Char('é')))),
         );
         let s8 = |n| Value::of_int(Width::S8, n).unwrap();
         round_trip(abi, &AbiType::S8, "-128", s8(-128));

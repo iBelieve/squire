@@ -162,7 +162,7 @@ fn type_errors_stop_a_program_before_it_runs() {
     );
     assert_eq!(
         one("len(1)"),
-        "type error: len: takes a list, string, Bytes or range, not Int"
+        "type error: len: takes a list, Bytes or range, not Int"
     );
     assert_eq!(
         one("let print = 1"),
@@ -478,13 +478,14 @@ fn big_copies_count_as_many_steps() {
     // times without paying for the list's length each time.
     let lines = eval(&["let s = join(list(0..100000).map(fn(i) { \"x\" }), \"\")"]);
     assert_eq!(lines, ["s : Str"]);
+    // A walk of a long string pays for its length.
     let lines = eval(&[
         "let s = join(list(0..100000).map(fn(i) { \"x\" }), \"\")",
-        "while true { len(s) }",
+        "while true { s.char_len() }",
     ]);
     assert_eq!(
         lines,
-        ["error: len: stopped after 10000000 steps: is there an endless loop?"]
+        ["error: stopped after 10000000 steps: is there an endless loop?"]
     );
 }
 
@@ -550,6 +551,40 @@ fn let_names_a_value_and_var_a_variable() {
     // A list named by let can still change inside.
     assert_eq!(eval(&["let xs = [1]", "xs.push(2); xs"]), ["[1, 2] : List<Int>"]);
     assert_eq!(eval(&["var n = 1", ":show n"]), ["var n: Int = 1"]);
+}
+
+#[test]
+fn strings_count_bytes_and_chars_are_their_own_type() {
+    assert_eq!(one("'é'"), "'é' : Char");
+    assert_eq!(one("\"héllo\".byte_len()"), "6 : Int");
+    assert_eq!(one("\"héllo\".char_len()"), "5 : Int");
+    assert_eq!(one("\"héllo\".char_at(1)"), "'é' : Char");
+    assert_eq!(one("\"héllo\".substring(1, 3)"), "\"él\" : Str");
+    assert_eq!(one("\"héllo\".find(\"l\")"), "Some(2) : Option<Int>");
+    assert_eq!(one("\"héllo\".byte_find(\"l\")"), "Some(3) : Option<Int>");
+    assert_eq!(
+        one("len(\"héllo\")"),
+        "type error: len: a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(a, b) or s.substring(a, b)"
+    );
+    assert_eq!(one("list(\"hé\")"), "['h', 'é'] : List<Char>");
+    assert_eq!(
+        one("\"abc\"[0]"),
+        "type error: a string counts in bytes or in characters: say which, with s.byte_at(i) or s.char_at(i) (or for c in s)"
+    );
+    assert_eq!(one("'a' + 'b'").split(':').next(), Some("type error"));
+    assert_eq!(one("'a' == \"a\"").split(':').next(), Some("type error"));
+    assert_eq!(one("\" 12 \".trim().parse_int()"), "Ok(12) : Result<Int, Str>");
+    assert!(one("record Char { code: Int }").starts_with("type error"));
+    // Building and cutting up a long string costs what is pushed and cut,
+    // not the whole string each time.
+    assert_eq!(
+        eval(&[
+            "let b = StrBuilder()",
+            "for i in 0..200000 { b.push_char('x'); b.push(\"\\n\") }",
+            "[b.byte_len(), b.to_str().lines().len()]"
+        ]),
+        ["[400000, 200000] : List<Int>"]
+    );
 }
 
 #[test]
@@ -927,7 +962,7 @@ fn methods_belong_to_their_type() {
         eval(&[
             "fn f(xs: List<Int>) -> Int { xs.len() }",
             "fn List<T>.len(self) -> Str { \"x\" }",
-            "[f([1]) + 1, [1].len().len()]"
+            "[f([1]) + 1, [1].len().byte_len()]"
         ]),
         ["[2, 1] : List<Int>"]
     );
@@ -968,7 +1003,7 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         one("fn Nope.x(self) {}"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
 }
 
@@ -1723,7 +1758,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: List.contains, List.filter, List.find, List.get, List.map, List.reduce, List.reverse, List.sum, Option.unwrap_or"
+            "and the prelude's: Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, List.contains, List.filter, List.find, List.get, List.map, List.reduce, List.reverse, List.sum, Option.unwrap_or, Str.byte_find, Str.byte_find_from, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
         ]
     );
 }
@@ -1842,7 +1877,7 @@ fn class_errors() {
     // A static function is for a type that exists.
     assert_eq!(
         one("fn Nope.make() -> Int { 1 }"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
     // A static function does not hide a built-in method of its name.
     assert_eq!(

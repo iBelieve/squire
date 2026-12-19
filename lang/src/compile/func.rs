@@ -1119,6 +1119,7 @@ impl FnGen {
                 self.emit(I::I64Const(ints::repr(*n)));
             }
             Expr::Float(x) => self.emit(I::F64Const((*x).into())),
+            Expr::Char(ch) => self.emit(I::I32Const(*ch as i32)),
             Expr::Str(s) => self.text(c, s),
             Expr::List(items, _) => {
                 let ty = self.ty(c, e);
@@ -1255,7 +1256,6 @@ impl FnGen {
                         self.emit(I::Call(get));
                     }
                     Ty::Bytes => self.emit(I::Call(rt::func::bytes_get)),
-                    Ty::Str => self.emit(I::Call(rt::func::char_at)),
                     Ty::Range => self.emit(I::Call(rt::func::range_index)),
                     ty => return Err(format!("cannot index a {ty}")),
                 }
@@ -1897,6 +1897,12 @@ impl FnGen {
                     self.br_if(fail);
                 }
             },
+            Pattern::Char(ch) => {
+                self.emit(I::LocalGet(s));
+                self.emit(I::I32Const(*ch as i32));
+                self.emit(I::I32Ne);
+                self.br_if(fail);
+            }
             Pattern::Bool(b) => {
                 self.emit(I::LocalGet(s));
                 self.emit(I::I32Const(i32::from(*b)));
@@ -1949,7 +1955,7 @@ impl FnGen {
         // A list to walk (a range is walked as numbers).
         let (list_ty, item_ty) = match &ty {
             Ty::List(item) => (ty.clone(), (**item).clone()),
-            Ty::Str => (Ty::list(Ty::Str), Ty::Str),
+            Ty::Str => (Ty::list(Ty::Char), Ty::Char),
             Ty::Bytes => (Ty::list(Ty::Sized(Width::U8)), Ty::Sized(Width::U8)),
             Ty::Range => (Ty::Range, Ty::Int),
             ty => return Err(format!("cannot loop over a {ty}")),
@@ -2114,6 +2120,13 @@ impl FnGen {
                     Gt => I::F64Gt,
                     _ => I::F64Ge,
                 }),
+                // Characters order by their code points.
+                Ty::Char => self.emit(match op {
+                    Lt => I::I32LtU,
+                    Le => I::I32LeU,
+                    Gt => I::I32GtU,
+                    _ => I::I32GeU,
+                }),
                 Ty::Str => {
                     self.emit(I::Call(rt::func::str_cmp));
                     self.emit(I::I32Const(0));
@@ -2137,7 +2150,7 @@ impl FnGen {
             Ty::Int | Ty::Sized(_) => self.emit(I::I64Eq),
             Ty::Float => self.emit(I::F64Eq),
             Ty::Bytes => self.emit(I::Call(rt::func::bytes_eq)),
-            Ty::Nil | Ty::Bool | Ty::Var(_) | Ty::Param(_) => self.emit(I::I32Eq),
+            Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => self.emit(I::I32Eq),
             Ty::Str => self.emit(I::Call(rt::func::str_eq)),
             Ty::Fn(..) => self.emit(I::RefEq),
             ty => {
@@ -2150,8 +2163,13 @@ impl FnGen {
 
     /// The value of type `ty` on the stack as `print` and `str` show it.
     pub fn display(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
-        if *ty == Ty::Str {
-            return Ok(());
+        match ty {
+            Ty::Str => return Ok(()),
+            Ty::Char => {
+                self.emit(I::Call(rt::func::char_str));
+                return Ok(());
+            }
+            _ => {}
         }
         let show = helpers::show(c, ty)?;
         self.emit(I::Call(show));
