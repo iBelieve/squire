@@ -6,7 +6,7 @@
 fn List<T>.map<U>(self, f: fn(T) -> U) -> List<U> {
     let out = []
     for x in self {
-        out.push(f(x))
+        out.push(await f(x))
     }
     out
 }
@@ -14,7 +14,7 @@ fn List<T>.map<U>(self, f: fn(T) -> U) -> List<U> {
 fn List<T>.filter(self, keep: fn(T) -> Bool) -> List<T> {
     let out = []
     for x in self {
-        if keep(x) {
+        if await keep(x) {
             out.push(x)
         }
     }
@@ -24,7 +24,7 @@ fn List<T>.filter(self, keep: fn(T) -> Bool) -> List<T> {
 fn List<T>.reduce<A>(self, start: A, f: fn(A, T) -> A) -> A {
     var acc = start
     for x in self {
-        acc = f(acc, x)
+        acc = await f(acc, x)
     }
     acc
 }
@@ -54,7 +54,7 @@ fn List<T>.reverse(self) -> List<T> {
 
 fn List<T>.find(self, test: fn(T) -> Bool) -> Option<T> {
     for x in self {
-        if test(x) {
+        if await test(x) {
             return Some(x)
         }
     }

@@ -104,6 +104,14 @@ fn align_to(n: u32, align: u32) -> u32 {
     n.div_ceil(align) * align
 }
 
+/// What an export's glue calls.
+pub(super) enum Target {
+    /// The function, directly.
+    Call(u32),
+    /// The function, as tasks: it can suspend.
+    Tasks(super::AsTask),
+}
+
 /// Generating glue: the world, and its types in Squire's and the ABI's
 /// terms.
 pub(super) struct Glue<'d> {
@@ -856,7 +864,7 @@ impl<'d> Glue<'d> {
         &self,
         c: &mut Compiler,
         func: &Func,
-        target: u32,
+        target: Target,
         start: u32,
     ) -> Result<(u32, u32), String> {
         let abi = self.abi();
@@ -923,10 +931,23 @@ impl<'d> Glue<'d> {
             }]
             .into(),
         ));
-        for arg in &args {
-            f.emit(I::LocalGet(*arg));
+        match &target {
+            Target::Call(target) => {
+                for arg in &args {
+                    f.emit(I::LocalGet(*arg));
+                }
+                f.emit(I::Call(*target));
+            }
+            Target::Tasks(task) => {
+                for (arg, global) in args.iter().zip(&task.args) {
+                    f.emit(I::LocalGet(*arg));
+                    f.emit(I::GlobalSet(*global));
+                }
+                f.emit(I::RefFunc(task.run));
+                f.emit(I::Call(rt::func::run_program));
+                f.emit(I::GlobalGet(task.result));
+            }
         }
-        f.emit(I::Call(target));
         f.emit(I::LocalSet(value));
         // Globals the call gave new values drop what they held, as in
         // the interpreter.

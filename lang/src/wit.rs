@@ -162,6 +162,7 @@ pub fn describe(
                         .map(|p| types.abi(&p.ty))
                         .collect::<Result<_, _>>()?,
                     result: f.result.as_ref().map(|t| types.abi(t)).transpose()?,
+                    is_async: matches!(f.kind, FunctionKind::AsyncFreestanding),
                 };
                 if imports {
                     desc.imports.push(func);
