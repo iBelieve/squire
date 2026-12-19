@@ -49,10 +49,16 @@
   (import "fmt" "sq_parse_int" (func $sq_parse_int (param i32 i32 i32) (result i32)))
   (import "fmt" "sq_parse_float" (func $sq_parse_float (param i32 i32 i32) (result i32)))
   (import "fmt" "sq_fmod" (func $fmod (param f64 f64) (result f64)))
+  (import "fmt" "cabi_realloc" (func $cabi_realloc (param i32 i32 i32 i32) (result i32)))
+  (import "fmt" "sq_heap_mark" (func $heap_mark (result i32)))
+  (import "fmt" "sq_heap_release" (func $heap_release (param i32)))
 
   ;; A run-time error, and its message.
   (tag $fail (param (ref null $bytes)))
 
+  (data $d_hex_prefix "0x")
+  (data $d_not_char " is not a character")
+  (data $d_one_char "expected one character, not ")
   (data $d_overflow "Int overflow")
   (data $d_in " in ")
   (data $d_div0 "division by zero")
@@ -155,6 +161,103 @@
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $next)))
     (struct.new $list_str (local.get $len) (local.get $items)))
+
+;; The canonical ABI, for a file's world (`src/compile/wit.rs`): what its
+  ;; glue copies between GC values and linear memory. Memory a call takes
+  ;; is released when the call ends (`heap_mark`, `heap_release`): nothing
+  ;; a program keeps lives there.
+
+  ;; `size` bytes of memory, aligned to `align`.
+  (func $alloc (param $size i32) (param $align i32) (result i32)
+    (call $cabi_realloc (i32.const 0) (i32.const 0) (local.get $align) (local.get $size)))
+
+  ;; A copy of `s` in memory, for its address (its length is its own).
+  (func $str_to_mem (param $s (ref null $bytes)) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (call $alloc (array.len (local.get $s)) (i32.const 1)))
+    (call $to_mem (local.get $s) (local.get $ptr))
+    (local.get $ptr))
+
+  ;; Bytes of the `len` bytes at `ptr`.
+  (func $bytes_from_mem (param $ptr i32) (param $len i32) (result (ref null $buf))
+    (struct.new $buf (local.get $len) (call $from_mem (local.get $ptr) (local.get $len))))
+
+  ;; A copy of `b` in memory, for its address (its length is its own).
+  (func $bytes_to_mem (param $b (ref null $buf)) (result i32)
+    (local $ptr i32) (local $i i32) (local $len i32) (local $items (ref null $bytes))
+    (local.set $len (struct.get $buf $len (local.get $b)))
+    (local.set $items (struct.get $buf $items (local.get $b)))
+    (local.set $ptr (call $alloc (local.get $len) (i32.const 1)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (i32.store8 (i32.add (local.get $ptr) (local.get $i))
+          (array.get_u $bytes (local.get $items) (local.get $i)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (local.get $ptr))
+
+  ;; A `char`: the string of the character `c`, as UTF-8; or fail, as the
+  ;; interpreter: "0xd800 is not a character".
+  (func $char_str (param $c i32) (result (ref null $bytes))
+    (if (i32.or
+          (i32.gt_u (local.get $c) (i32.const 0x10ffff))
+          (i32.and (i32.ge_u (local.get $c) (i32.const 0xd800))
+                   (i32.le_u (local.get $c) (i32.const 0xdfff))))
+      (then
+        (throw $fail
+          (call $concat
+            (call $concat (array.new_data $bytes $d_hex_prefix (i32.const 0) (i32.const 2))
+              (call $hex_str (i64.extend_i32_u (local.get $c)) (i32.const 1)))
+            (array.new_data $bytes $d_not_char (i32.const 0) (i32.const 19))))))
+    (if (i32.lt_u (local.get $c) (i32.const 0x80))
+      (then (return (array.new_fixed $bytes 1 (local.get $c)))))
+    (if (i32.lt_u (local.get $c) (i32.const 0x800))
+      (then
+        (return (array.new_fixed $bytes 2
+          (i32.or (i32.const 0xc0) (i32.shr_u (local.get $c) (i32.const 6)))
+          (i32.or (i32.const 0x80) (i32.and (local.get $c) (i32.const 0x3f)))))))
+    (if (i32.lt_u (local.get $c) (i32.const 0x10000))
+      (then
+        (return (array.new_fixed $bytes 3
+          (i32.or (i32.const 0xe0) (i32.shr_u (local.get $c) (i32.const 12)))
+          (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $c) (i32.const 6)) (i32.const 0x3f)))
+          (i32.or (i32.const 0x80) (i32.and (local.get $c) (i32.const 0x3f)))))))
+    (array.new_fixed $bytes 4
+      (i32.or (i32.const 0xf0) (i32.shr_u (local.get $c) (i32.const 18)))
+      (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $c) (i32.const 12)) (i32.const 0x3f)))
+      (i32.or (i32.const 0x80) (i32.and (i32.shr_u (local.get $c) (i32.const 6)) (i32.const 0x3f)))
+      (i32.or (i32.const 0x80) (i32.and (local.get $c) (i32.const 0x3f)))))
+
+  ;; The character a string of one character holds, for a `char`; or
+  ;; fail, as the interpreter: "expected one character, not \"ab\"".
+  (func $str_char (param $s (ref null $bytes)) (result i32)
+    (local $len i32) (local $b0 i32) (local $n i32) (local $c i32) (local $i i32)
+    (local.set $len (array.len (local.get $s)))
+    (block $bad
+      (br_if $bad (i32.eqz (local.get $len)))
+      (local.set $b0 (array.get_u $bytes (local.get $s) (i32.const 0)))
+      ;; How many bytes the first character takes, and its first bits.
+      (if (i32.lt_u (local.get $b0) (i32.const 0x80))
+        (then (local.set $n (i32.const 1)) (local.set $c (local.get $b0)))
+        (else (if (i32.lt_u (local.get $b0) (i32.const 0xe0))
+          (then (local.set $n (i32.const 2)) (local.set $c (i32.and (local.get $b0) (i32.const 0x1f))))
+          (else (if (i32.lt_u (local.get $b0) (i32.const 0xf0))
+            (then (local.set $n (i32.const 3)) (local.set $c (i32.and (local.get $b0) (i32.const 0x0f))))
+            (else (local.set $n (i32.const 4)) (local.set $c (i32.and (local.get $b0) (i32.const 0x07)))))))))
+      (br_if $bad (i32.ne (local.get $len) (local.get $n)))
+      (local.set $i (i32.const 1))
+      (block $done
+        (loop $next
+          (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $c (i32.or (i32.shl (local.get $c) (i32.const 6))
+            (i32.and (array.get_u $bytes (local.get $s) (local.get $i)) (i32.const 0x3f))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $next)))
+      (return (local.get $c)))
+    (throw $fail
+      (call $concat (array.new_data $bytes $d_one_char (i32.const 0) (i32.const 28))
+        (call $debug_str (local.get $s)))))
 
   ;; Failing.
 

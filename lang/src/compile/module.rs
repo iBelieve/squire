@@ -30,7 +30,15 @@ pub struct ModuleBuilder {
     /// Functions that `ref.func` names: they must be declared.
     declared: BTreeSet<u32>,
     exports: Vec<(String, u32)>,
+    /// Function types each in a recursion group of their own, after the
+    /// program's group: those of the functions the component model lifts
+    /// and lowers (a file's exports and imports), whose types must be
+    /// the plain ones it makes. Numbered from [`PLAIN`] until `finish`.
+    plain: Vec<(Vec<ValType>, Vec<ValType>)>,
 }
+
+/// Where [`ModuleBuilder::plain_func_type`]'s stand-in indices start.
+const PLAIN: u32 = 0x4000_0000;
 
 impl ModuleBuilder {
     /// Reserve a type's index, to [`define_type`](Self::define_type) later.
@@ -73,6 +81,21 @@ impl ModuleBuilder {
         ));
         self.func_types.insert(key, index);
         index
+    }
+
+    /// A function type in a recursion group of its own (see
+    /// [`plain`](Self::plain)), for a function's type only: its index is a
+    /// stand-in until [`finish`](Self::finish).
+    pub fn plain_func_type(&mut self, params: Vec<ValType>, results: Vec<ValType>) -> u32 {
+        let key = (params, results);
+        let index = match self.plain.iter().position(|t| *t == key) {
+            Some(i) => i,
+            None => {
+                self.plain.push(key);
+                self.plain.len() - 1
+            }
+        };
+        PLAIN + index as u32
     }
 
     /// Add a function of type `ty`, for its index; its body comes later.
@@ -118,13 +141,22 @@ impl ModuleBuilder {
             .into_iter()
             .map(|ty| ty.ok_or_else(|| "a type was never defined".to_string()))
             .collect::<Result<_, _>>()?;
+        let plain_base = rt::count::types + group.len() as u32;
         if !group.is_empty() {
             types.ty().rec(group);
+        }
+        for (params, results) in &self.plain {
+            types
+                .ty()
+                .function(params.iter().copied(), results.iter().copied());
         }
         let mut functions = FunctionSection::new();
         let mut code = CodeSection::new();
         for (ty, body) in &self.funcs {
-            functions.function(*ty);
+            functions.function(match ty.checked_sub(PLAIN) {
+                Some(plain) => plain_base + plain,
+                None => *ty,
+            });
             let Some(body) = body else {
                 return Err("a function was never generated".into());
             };

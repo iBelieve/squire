@@ -1041,3 +1041,459 @@ fn a_file_that_names_a_world_is_not_a_program() {
         "{err}"
     );
 }
+
+// Files of a world (`crate::module`): interpreted, as `lang/runtime` runs
+// them, and compiled to a component (`super::world_module`), they must
+// print the same and give the same results. `lang/worlds/abi.sq` passes
+// every WIT type both ways.
+
+/// An argument for an export: the same value for both.
+#[derive(Clone)]
+enum Arg {
+    Bool(bool),
+    S8(i8),
+    S32(i32),
+    U8(u8),
+    F32(f32),
+    F64(f64),
+    Char(char),
+    Str(&'static str),
+    /// `option`: none or some.
+    Opt(Option<Box<Arg>>),
+    /// A WIT `enum`'s case.
+    Enum(&'static str),
+    /// A WIT `variant`'s case.
+    Case(&'static str, Option<Box<Arg>>),
+    /// What an earlier call returned.
+    Prev(usize),
+}
+
+impl Arg {
+    fn value(&self, results: &[crate::value::Value]) -> crate::value::Value {
+        use crate::types::Width;
+        use crate::value::{Held, Value};
+        match self {
+            Arg::Bool(b) => Value::Bool(*b),
+            Arg::S8(n) => Value::of_bits(Width::S8, *n as u8 as u64),
+            Arg::S32(n) => Value::of_bits(Width::S32, *n as u32 as u64),
+            Arg::U8(n) => Value::of_bits(Width::U8, (*n).into()),
+            Arg::F32(x) => Value::Float((*x).into()),
+            Arg::F64(x) => Value::Float(*x),
+            Arg::Char(c) => Value::str(&c.to_string()),
+            Arg::Str(s) => Value::str(s),
+            Arg::Opt(None) => Value::Case("None".into(), None),
+            Arg::Opt(Some(a)) => Value::Case("Some".into(), Some(Held::new(a.value(results)))),
+            Arg::Enum(name) => Value::Case(crate::module::type_name(name).into(), None),
+            Arg::Case(name, held) => Value::Case(
+                crate::module::type_name(name).into(),
+                held.as_ref().map(|a| Held::new(a.value(results))),
+            ),
+            Arg::Prev(i) => results[*i].clone(),
+        }
+    }
+
+    fn val(&self, results: &[wasmtime::component::Val]) -> wasmtime::component::Val {
+        use wasmtime::component::Val;
+        match self {
+            Arg::Bool(b) => Val::Bool(*b),
+            Arg::S8(n) => Val::S8(*n),
+            Arg::S32(n) => Val::S32(*n),
+            Arg::U8(n) => Val::U8(*n),
+            Arg::F32(x) => Val::Float32(*x),
+            Arg::F64(x) => Val::Float64(*x),
+            Arg::Char(c) => Val::Char(*c),
+            Arg::Str(s) => Val::String(s.to_string()),
+            Arg::Opt(a) => Val::Option(a.as_ref().map(|a| Box::new(a.val(results)))),
+            Arg::Enum(name) => Val::Enum(name.to_string()),
+            Arg::Case(name, held) => {
+                Val::Variant(name.to_string(), held.as_ref().map(|a| Box::new(a.val(results))))
+            }
+            Arg::Prev(i) => results[*i].clone(),
+        }
+    }
+}
+
+/// A call of the export of this (WIT) name with these arguments.
+type Step = (&'static str, Vec<Arg>);
+
+/// Memory for lowering values in the interpreter's harness: it checks,
+/// as `lang/runtime` does, that a value fits its WIT type.
+#[derive(Default)]
+struct Scratch(Vec<u8>);
+
+impl crate::abi::Memory for Scratch {
+    fn read(&self, ptr: u32, out: &mut [u8]) -> Result<(), String> {
+        out.copy_from_slice(&self.0[ptr as usize..ptr as usize + out.len()]);
+        Ok(())
+    }
+    fn write(&mut self, ptr: u32, data: &[u8]) -> Result<(), String> {
+        self.0[ptr as usize..ptr as usize + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+    fn alloc(&mut self, size: u32, align: u32) -> Result<u32, String> {
+        let ptr = self.0.len().next_multiple_of(align.max(1) as usize);
+        self.0.resize(ptr + size as usize, 0);
+        Ok(ptr as u32)
+    }
+    fn free(&mut self, _: u32, _: u32, _: u32) {}
+}
+
+/// `value` across the component boundary as `ty`, as `lang/runtime`
+/// lowers and lifts it (an `f32` is rounded): or the error lowering it.
+fn through(
+    desc: &crate::module::Descriptor,
+    ty: &crate::abi::AbiType,
+    value: &crate::value::Value,
+) -> Result<crate::value::Value, String> {
+    let abi = crate::abi::Abi { defs: &desc.types };
+    let mut mem = Scratch::default();
+    let (size, align) = abi.layout(ty);
+    let ptr = crate::abi::Memory::alloc(&mut mem, size, align)?;
+    abi.store(&mut mem, ty, value, ptr, &mut Vec::new())?;
+    abi.load(&mut mem, ty, ptr, false)
+}
+
+/// What a host import does with its arguments: the same for both.
+fn host_result(name: &str, args: &[i128], first_is_true: bool) -> Option<i128> {
+    match name {
+        "many" => Some(args[0] + if first_is_true { 1000 } else { 0 }),
+        _ => None,
+    }
+}
+
+/// An interpreter's error report without where it happened, which a
+/// compiled file does not know.
+fn without_place(line: &str) -> String {
+    match line.rfind(" (line ").or_else(|| line.rfind(" (in ")) {
+        Some(at) if line.ends_with(')') => line[..at].to_string(),
+        _ => line.to_string(),
+    }
+}
+
+fn world_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds")
+}
+
+/// Run a world's file in the interpreter, as `lang/runtime` does: what it
+/// prints, and "trap" where the component would trap.
+fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
+    use crate::value::Value;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (_, _, desc, _) = crate::wit::world(source, &world_dir()).expect("the world");
+    let desc = Rc::new(desc);
+    let console = crate::module::console(&desc);
+    let lines = Rc::new(RefCell::new(Vec::<String>::new()));
+    let say = {
+        let lines = lines.clone();
+        move |text: &str| {
+            if console.is_some() {
+                lines.borrow_mut().extend(text.lines().map(without_place));
+            }
+        }
+    };
+    let mut module = crate::module::Module::check(&desc).expect("it checks");
+    let host: Rc<crate::interp::HostFn> = {
+        let desc = desc.clone();
+        let say = say.clone();
+        Rc::new(move |import, args: Vec<Value>| {
+            let func = &desc.imports[import as usize];
+            let args: Vec<Value> = func
+                .params
+                .iter()
+                .zip(&args)
+                .map(|(ty, arg)| through(&desc, ty, arg))
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("{}: {e}", func.name))?;
+            if Some(import as usize) == console {
+                say(&args[0].display());
+                return Ok(Value::Nil);
+            }
+            let ints: Vec<i128> = args.iter().filter_map(|a| a.int().map(|(_, n)| n)).collect();
+            let yes = matches!(args.last(), Some(Value::Bool(true)));
+            Ok(match host_result(&func.name, &ints, yes) {
+                Some(n) => Value::of_int(crate::types::Width::U32, n).expect("a u32"),
+                None => args.into_iter().next().unwrap_or(Value::Nil),
+            })
+        })
+    };
+    let print: Rc<dyn Fn(&str)> = {
+        let say = say.clone();
+        Rc::new(move |line: &str| say(line))
+    };
+    let mut results = Vec::new();
+    // The file loads on the first call.
+    let mut started = None;
+    for (name, args) in steps {
+        let started = started.get_or_insert_with(|| module.start(host.clone(), print.clone()));
+        if let Err(e) = started {
+            say(e);
+            lines.borrow_mut().push("trap".into());
+            break;
+        }
+        let index = desc
+            .exports
+            .iter()
+            .position(|f| f.name == name.replace('-', "_"))
+            .expect("an export");
+        let func = &desc.exports[index];
+        let args = func
+            .params
+            .iter()
+            .zip(args)
+            .map(|(ty, a)| through(&desc, ty, &a.value(&results)).expect("an argument of its type"))
+            .collect();
+        let outcome = module.call(index, args).and_then(|value| match &func.result {
+            Some(ty) => through(&desc, ty, &value).map_err(|e| format!("{}: its result: {e}", func.name)),
+            None => Ok(value),
+        });
+        match outcome {
+            Ok(value) => results.push(value),
+            Err(e) => {
+                say(&e);
+                lines.borrow_mut().push("trap".into());
+                break;
+            }
+        }
+    }
+    lines.borrow().clone()
+}
+
+/// Run a world's file compiled, as a component in Wasmtime.
+fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
+    use wasmtime::component::{Component, Linker as ComponentLinker, Val};
+    let wasm = crate::wit::component(source, &world_dir()).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let engine = engine();
+    let component = Component::new(&engine, &wasm).expect("the component compiles");
+    let mut linker = ComponentLinker::<Vec<String>>::new(&engine);
+    linker
+        .instance("test:abi/console@0.1.0")
+        .unwrap()
+        .func_new("print", |mut store, _, params, _| {
+            let Val::String(line) = &params[0] else {
+                panic!("a string")
+            };
+            store.data_mut().push(line.clone());
+            Ok(())
+        })
+        .unwrap();
+    let mut host = linker.instance("test:abi/host@0.1.0").unwrap();
+    for name in [
+        "echo-all",
+        "echo-shape",
+        "many",
+        "echo-color",
+        "echo-char",
+        "echo-f32",
+        "echo-s8",
+        "echo-names",
+        "maybe",
+        "nothing",
+    ] {
+        host.func_new(name, move |_, _, params, results| {
+            let ints: Vec<i128> = params
+                .iter()
+                .filter_map(|p| match p {
+                    Val::U8(n) => Some((*n).into()),
+                    _ => None,
+                })
+                .collect();
+            let yes = matches!(params.last(), Some(Val::Bool(true)));
+            if let Some(out) = results.first_mut() {
+                *out = match host_result(name, &ints, yes) {
+                    Some(n) => Val::U32(n as u32),
+                    None => params[0].clone(),
+                };
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let mut store = wasmtime::Store::new(&engine, Vec::new());
+    let instance = linker
+        .instantiate(&mut store, &component)
+        .expect("it instantiates");
+    let (world, _) = crate::module::world_of(source).unwrap();
+    let api = match world {
+        "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
+        "test:abi/drops" => "test:abi/swapper@0.1.0",
+        other => panic!("no harness for {other}"),
+    };
+    let api = instance.get_export_index(&mut store, None, api).expect("the api");
+    let mut results: Vec<Val> = Vec::new();
+    for (name, args) in steps {
+        let index = instance
+            .get_export_index(&mut store, Some(&api), name)
+            .expect("an export");
+        let func = instance.get_func(&mut store, index).expect("a function");
+        let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
+        let mut out = vec![Val::Bool(false); func.ty(&store).results().len()];
+        match func.call(&mut store, &args, &mut out) {
+            Ok(()) => results.push(out.pop().unwrap_or(Val::Bool(false))),
+            Err(_) => {
+                store.data_mut().push("trap".into());
+                break;
+            }
+        }
+    }
+    store.data().clone()
+}
+
+/// Run a world's file both ways, on a thread with room for the
+/// interpreter: what it printed.
+fn worlds_agree(source: &str, steps: &[Step]) -> Vec<String> {
+    let interpreted = {
+        let source = source.to_string();
+        let steps = steps.to_vec();
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || world_interpreted(&source, &steps))
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let compiled = world_compiled(source, steps);
+    assert_eq!(
+        interpreted, compiled,
+        "interpreted (left) and compiled (right) differ"
+    );
+    compiled
+}
+
+fn abi_source() -> String {
+    std::fs::read_to_string(world_dir().join("abi.sq")).unwrap()
+}
+
+#[test]
+fn a_world_passes_every_wit_type_both_ways() {
+    use Arg::*;
+    let steps: Vec<Step> = vec![
+        ("make-all", vec![]),
+        ("take-all", vec![Prev(0)]),
+        ("make-shape", vec![U8(0)]),
+        ("make-shape", vec![U8(1)]),
+        ("make-shape", vec![U8(2)]),
+        ("make-shape", vec![U8(3)]),
+        ("take-shape", vec![Prev(2)]),
+        ("take-shape", vec![Prev(3)]),
+        ("take-shape", vec![Prev(4)]),
+        ("take-shape", vec![Prev(5)]),
+        ("take-shape", vec![Case("circle", Some(Box::new(F32(0.1))))]),
+        (
+            "take-many",
+            vec![
+                U8(255),
+                F32(-0.0),
+                Opt(Some(Box::new(F64(2.25)))),
+                Case("named", Some(Box::new(Str("ünï")))),
+                Char('ß'),
+                Bool(true),
+            ],
+        ),
+        (
+            "take-many",
+            vec![
+                U8(7),
+                F32(1e30),
+                Opt(None),
+                Case("dot", None),
+                Char('𝄞'),
+                Bool(false),
+            ],
+        ),
+        ("take-color", vec![Enum("blue")]),
+        ("take-color", vec![Prev(13)]),
+        ("take-char", vec![Char('\u{10ffff}')]),
+        ("take-char", vec![Prev(15)]),
+        ("take-f32", vec![F32(f32::MAX)]),
+        ("take-f32", vec![Prev(17)]),
+        ("take-s8", vec![S8(-128)]),
+        ("take-s8", vec![Prev(19)]),
+        ("take-all", vec![Prev(1)]),
+        ("calls", vec![]),
+        (
+            "take-many",
+            vec![U8(1), F32(0.0), Opt(None), Prev(7), Char('x'), Bool(true)],
+        ),
+    ];
+    let printed = worlds_agree(&abi_source(), &steps);
+    assert_eq!(printed[0], "started");
+    assert!(printed.iter().all(|l| l != "trap"), "{printed:#?}");
+}
+
+#[test]
+fn a_world_s_errors_print_and_trap() {
+    use Arg::*;
+    let source = abi_source();
+    let load_fails = source.replace("Host.nothing()", "Host.nothing()\nlet boom = [1][3]");
+    let cases: [(&str, Vec<Step>, &str); 4] = [
+        (
+            &source,
+            vec![("calls", vec![]), ("fail", vec![S32(5)]), ("calls", vec![])],
+            "fail: error: index 5 is out of range (the length is 2)",
+        ),
+        (
+            &source,
+            vec![("bad-char", vec![])],
+            "bad_char: error: echo_char: expected one character, not \"ab\"",
+        ),
+        (
+            &source,
+            vec![("bad-result", vec![])],
+            "bad_result: its result: expected one character, not \"\"",
+        ),
+        (
+            &load_fails,
+            vec![("calls", vec![])],
+            "error: index 3 is out of range (the length is 1)",
+        ),
+    ];
+    for (source, steps, error) in cases {
+        let printed = worlds_agree(source, &steps);
+        let n = printed.len();
+        assert_eq!(printed[n - 2..], [error, "trap"], "{printed:#?}");
+    }
+}
+
+#[test]
+fn without_a_console_print_prints_nowhere() {
+    let source = "world test:abi/quiet
+
+print(\"nowhere\")
+
+fn calls() -> U32 {
+    print(\"still nowhere\")
+    u32(Host.many(u8(1), 0.0, None, Dot, \"x\", true))
+}
+";
+    // The world exports more: the file needs them all.
+    let rest = abi_source();
+    let rest = &rest[rest.find("fn make_all").unwrap()..];
+    let rest = rest.replace("fn calls() -> U32 {\n    count\n}", "");
+    let source = format!(
+        "{source}\nvar count: U32 = u32(0)\n{}",
+        rest.replace("Console.print", "print")
+    );
+    let printed = worlds_agree(&source, &[("calls", vec![]), ("fail", vec![Arg::S32(9)])]);
+    assert_eq!(printed, ["trap"]);
+}
+
+#[test]
+fn a_world_s_resources_drop_as_in_the_repl() {
+    let source = std::fs::read_to_string(world_dir().join("drops.sq")).unwrap();
+    let printed = worlds_agree(&source, &[("swap", vec![]), ("swap", vec![])]);
+    assert_eq!(
+        printed,
+        [
+            "closing made",
+            "started",
+            "closing first",
+            "swapped",
+            "closing second",
+            "closing third",
+            "swapped",
+            "closing fourth",
+            "closing third",
+        ]
+    );
+}

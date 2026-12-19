@@ -20,8 +20,8 @@
 
 #![cfg(target_arch = "wasm32")]
 
-use lang::abi::{Abi, AbiType, Allocs, Memory};
-use lang::module::{Descriptor, Module};
+use lang::abi::{Abi, Allocs, Memory};
+use lang::module::{Descriptor, Module, console};
 use lang::value::Value;
 use std::alloc::{Layout, alloc, dealloc, realloc};
 use std::cell::RefCell;
@@ -226,16 +226,6 @@ fn load() -> Result<State, String> {
         module,
         desc,
         post: Vec::new(),
-    })
-}
-
-/// The import that prints a line on the console, if the world has it.
-fn console(desc: &Descriptor) -> Option<usize> {
-    desc.imports.iter().position(|f| {
-        f.interface.as_deref() == Some("console")
-            && f.name == "print"
-            && f.params == [AbiType::String]
-            && f.result.is_none()
     })
 }
 

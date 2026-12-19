@@ -145,6 +145,13 @@ impl FnGen {
         self.emit(I::Br(self.depth - label));
     }
 
+    /// Branch to `labels[i]` for the i32 `i` on the stack, or to
+    /// `default`.
+    pub(super) fn br_table(&mut self, labels: &[u32], default: u32) {
+        let targets: Vec<u32> = labels.iter().map(|l| self.depth - l).collect();
+        self.emit(I::BrTable(targets.into(), self.depth - default));
+    }
+
     pub(super) fn br_if(&mut self, label: u32) {
         self.emit(I::BrIf(self.depth - label));
     }
@@ -1587,6 +1594,9 @@ impl FnGen {
                     self.emit(I::I32Const(0));
                     return Ok(());
                 }
+                if **name == *crate::module::HOST {
+                    return self.host(c, args);
+                }
                 let args: Vec<&Expr> = args.iter().collect();
                 return self.builtin(c, e, name, &args);
             }
@@ -1617,6 +1627,22 @@ impl FnGen {
             field_index: 0,
         });
         self.emit(I::CallRef(func));
+        self.drop_all(c, &temps, true)
+    }
+
+    /// `__host(i, args...)`, in the preamble of a world's file: call
+    /// import `i` (see `wit`).
+    fn host(&mut self, c: &mut Compiler, args: &[Expr]) -> Gen {
+        let Some((Expr::Int(i, _), args)) = args.split_first() else {
+            return Err("__host takes an import's index first".into());
+        };
+        let glue = usize::try_from(*i)
+            .ok()
+            .and_then(|i| c.host_imports.get(i).copied())
+            .ok_or_else(|| format!("the world has no import {i}"))?;
+        let args: Vec<&Expr> = args.iter().collect();
+        let temps = self.args(c, &args, &[])?;
+        self.emit(I::Call(glue));
         self.drop_all(c, &temps, true)
     }
 

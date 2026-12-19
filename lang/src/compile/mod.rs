@@ -53,9 +53,11 @@ mod coverage;
 mod func;
 mod helpers;
 mod ints;
+mod link;
 mod module;
 mod resolve;
 pub mod rt;
+mod wit;
 
 use crate::ast::{Block, FnDef, StmtKind, TypeBody};
 use crate::check::{Body, Checker, Recorded, replace_params};
@@ -87,7 +89,7 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
     // the interpreter for now. Compiled, a program is its top-level code.
     if let Ok((world, _)) = crate::module::world_of(source) {
         return Err(format!(
-            "this file is a component of the world {world}: squire build compiles programs (top-level code, no world line) for now, and squire-mkimage runs a world's file with the interpreter"
+            "this file is a component of the world {world}: squire build compiles programs (top-level code, no world line) for now, and squire-mkimage compiles a world's file with the world"
         ));
     }
     let prelude = parse(PRELUDE).map_err(|e| format!("the prelude: {}", e.message))?;
@@ -103,6 +105,64 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
     let mut c = Compiler::new(&checker, rec, &[&prelude, &program]);
     c.program(&program)?;
     c.m.finish()
+}
+
+/// Compile the file of a world (see [`crate::module`]) to a core module:
+/// the runtime and the file, importing and exporting what the world does
+/// under the core names `names` gives (`wit` has the glue). `wit-component`
+/// makes it a component with the world, as for any core module.
+pub fn world_module(
+    desc: &crate::module::Descriptor,
+    names: &crate::module::CoreNames,
+) -> Result<Vec<u8>, String> {
+    if names.imports.len() != desc.imports.len() || names.exports.len() != desc.exports.len() {
+        return Err("the world's core names do not match its functions".into());
+    }
+    let mut checker = Checker::recording();
+    let checked = crate::module::check_world(desc, &mut checker)?;
+    let rec = checker.recorded().expect("recording");
+    let blocks: Vec<&Block> = checked.blocks.iter().collect();
+    let mut c = Compiler::new(&checker, rec, &blocks);
+    let glue = wit::Glue { desc };
+    // The imports first: the file's top-level code may call them.
+    let mut stubs = Vec::new();
+    let mut glue_fns = Vec::new();
+    for func in &desc.imports {
+        let (params, results) = glue.core_signature(func, true);
+        stubs.push(wit::stub(&mut c, &params, &results));
+        let squire: Vec<ValType> = func.params.iter().map(|t| c.val(&desc.squire_type(t))).collect();
+        let ret = func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t));
+        let ret = c.val(&ret);
+        let ty = c.m.func_type(squire, vec![ret]);
+        let index = c.m.add_func(ty);
+        c.host_imports.push(index);
+        glue_fns.push(index);
+    }
+    for ((func, stub), index) in desc.imports.iter().zip(&stubs).zip(&glue_fns) {
+        glue.import(&mut c, func, *stub, *index)?;
+    }
+    let file = checked.blocks.last().expect("the file");
+    let main = c.main(file, false)?;
+    let start = wit::start(&mut c, main);
+    for (func, name) in desc.exports.iter().zip(&names.exports) {
+        let target = c.instance(&Rc::from(func.name.as_str()), vec![])?;
+        let (export, post) = glue.export(&mut c, func, target, start)?;
+        c.m.export_func(name, export);
+        c.m.export_func(&format!("cabi_post_{name}"), post);
+    }
+    while let Some(job) = c.jobs.pop() {
+        c.generate(job)?;
+    }
+    let module = c.m.finish()?;
+    let console = crate::module::console(desc);
+    link::link(
+        &module,
+        &link::Imports {
+            names: &names.imports,
+            stubs: &stubs,
+            console,
+        },
+    )
 }
 
 /// Wrap a compiled core module in a component (see [`component`]). The
@@ -204,6 +264,11 @@ pub struct Compiler<'a> {
     /// Whether the program defines a resource type: only then does code
     /// keep track of what it owes a drop to later.
     pub resources: bool,
+    /// For a world's file, the function calling each import, which
+    /// `__host(i, ...)` calls (see `wit`).
+    pub host_imports: Vec<u32>,
+    /// The functions `wit` generates for each type that needs one.
+    pub wit_helpers: HashMap<(&'static str, String), u32>,
 }
 
 impl<'a> Compiler<'a> {
@@ -271,12 +336,26 @@ impl<'a> Compiler<'a> {
             out: None,
             owed: None,
             resources,
+            host_imports: Vec::new(),
+            wit_helpers: HashMap::new(),
         }
     }
 
     /// Compile the program: `main` runs its top-level statements, and the
     /// `run` export calls it, returning what it threw as its error.
     fn program(&mut self, program: &Block) -> Result<(), String> {
+        let main = self.main(program, true)?;
+        self.run_export(main);
+        while let Some(job) = self.jobs.pop() {
+            self.generate(job)?;
+        }
+        Ok(())
+    }
+
+    /// `main`, running the program's top-level statements, and then, if
+    /// `drop_globals` (the program ends there), dropping what its globals
+    /// hold.
+    fn main(&mut self, program: &Block, drop_globals: bool) -> Result<u32, String> {
         for stmt in &program.stmts {
             if let StmtKind::Let(name, ..) = &stmt.kind {
                 let ty = self.checker.globals()[name].scheme.ty.clone();
@@ -322,7 +401,7 @@ impl<'a> Compiler<'a> {
             parts.push(part);
         }
         // Then what the globals hold drops.
-        if self.resources {
+        if self.resources && drop_globals {
             let part = self.m.add_func(main_ty);
             let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
             f.drop_globals(self)?;
@@ -336,11 +415,7 @@ impl<'a> Compiler<'a> {
         }
         f.instruction(&wasm_encoder::Instruction::End);
         self.m.define_func(main, f);
-        self.run_export(main);
-        while let Some(job) = self.jobs.pop() {
-            self.generate(job)?;
-        }
-        Ok(())
+        Ok(main)
     }
 
     /// `run(args: list<string>) -> result<_, string>`, as the canonical ABI

@@ -53,8 +53,9 @@ pub extern "C" fn sq_scratch(len: usize) -> *mut u8 {
     start as *mut u8
 }
 
-/// The canonical ABI's allocator, for the arguments of `run`: a bump
-/// allocator that never frees (a program gets its arguments once).
+/// The canonical ABI's allocator: a bump allocator. A program gets its
+/// arguments once; a file's glue releases what each call took
+/// ([`sq_heap_release`]).
 ///
 /// # Safety
 ///
@@ -72,6 +73,23 @@ pub unsafe extern "C" fn cabi_realloc(old: *mut u8, old_len: usize, align: usize
         unsafe { core::ptr::copy_nonoverlapping(old, start as *mut u8, old_len.min(len)) };
     }
     start as *mut u8
+}
+
+/// Where the next allocation goes: a mark to release back to.
+#[unsafe(no_mangle)]
+pub extern "C" fn sq_heap_mark() -> usize {
+    // SAFETY: one thread.
+    unsafe { NEXT }
+}
+
+/// Free everything allocated since `mark` (from [`sq_heap_mark`]): a
+/// file's glue releases what a call of an import or export took once it
+/// has copied it into GC values (nothing a program keeps lives in linear
+/// memory).
+#[unsafe(no_mangle)]
+pub extern "C" fn sq_heap_release(mark: usize) {
+    // SAFETY: one thread.
+    unsafe { NEXT = mark };
 }
 
 /// Text written into a buffer, failing when it is full.
