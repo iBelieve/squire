@@ -452,7 +452,7 @@ record Op { name: Str, run: fn(Int) -> Int }
 let ops = [Op { name: "double", run: fn(x) { x * 2 } }, Op { name: "neg", run: fn(x) { -x } }]
 for op in ops {
     let run = op.run
-    print(op.name, await run(21))
+    print(op.name, run(21))
 }
 fn fact(n: Int) -> Int {
     fn go(k: Int, acc: Int) -> Int { if k <= 1 { acc } else { go(k - 1, acc * k) } }
@@ -1566,5 +1566,18 @@ fn an_async_export_runs_its_tasks_to_the_end() {
             "fails: error: index 0 is out of range (the length is 0)",
             "trap",
         ]
+    );
+}
+
+#[test]
+fn a_function_that_suspends_saves_at_most_so_many_locals() {
+    let lets: String = (0..10_001).map(|i| format!("    let a{i} = {i}\n")).collect();
+    let source = format!("fn big() -> Int {{\n    await yield_now()\n{lets}    a0\n}}\nprint(await big())\n");
+    let Err(e) = super::module(&source) else {
+        panic!("it compiled")
+    };
+    assert!(
+        e.contains("its saved frame can hold: split it into smaller functions"),
+        "{e}"
     );
 }

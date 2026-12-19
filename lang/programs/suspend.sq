@@ -183,3 +183,11 @@ fn fails() -> Int {
     xs[0]
 }
 print("{await at_once([fn() { await inner() }, fn() { await fails() }])}")
+---
+// A function passed one that suspends, through another it is passed.
+fn twice(f: fn(fn())) { await f(fn() { print("in"); await yield_now(); print("back") }) }
+fn user(g: fn()) { await g() }
+fn feed(a: fn(fn()), b: fn()) { await a(b) }
+fn slow() { await yield_now(); print("slow done") }
+await at_once([fn() { await twice(user) }, fn() { print("other") }])
+await at_once([fn() { await feed(user, slow) }, fn() { print("other 2") }])

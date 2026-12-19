@@ -286,6 +286,31 @@ impl Recorded {
     }
 }
 
+/// What [`Checker::generalize`] works with: the function, its
+/// provisional nodes, its own effect, and for each effect parameter the
+/// first one of its class.
+struct Generalizing {
+    name: Rc<str>,
+    prov: effects::Provisional,
+    own: Eff,
+    canon: Vec<u32>,
+}
+
+impl Generalizing {
+    /// `eff` with each effect parameter replaced by the first of its class.
+    fn canonical(&self, eff: &Eff) -> Eff {
+        match eff {
+            Eff::Params(ps) => {
+                let mut ps: Vec<u32> = ps.iter().map(|p| self.canon[*p as usize]).collect();
+                ps.sort_unstable();
+                ps.dedup();
+                Eff::Params(ps.into())
+            }
+            eff => eff.clone(),
+        }
+    }
+}
+
 /// A call, for [`Checker::check_awaits`].
 #[derive(Clone)]
 struct Site {
@@ -341,6 +366,9 @@ pub struct Checker {
     sites: Vec<Site>,
     /// The `await`s of this input: their lines.
     awaits: Vec<u32>,
+    /// Results of functions of this input called before their bodies
+    /// were checked, unknown then, with the callee and the line.
+    unknown_results: Vec<(Ty, Rc<str>, u32)>,
     /// The `await`s the code being checked is under, innermost last
     /// (none in a function's body until it has its own).
     under: Vec<usize>,
@@ -421,8 +449,12 @@ enum FnEffs {
     /// A fresh node: inside a function, or a closure's parameters.
     #[default]
     Fresh,
-    /// It can suspend: in a type definition, which outlives this input.
+    /// It can suspend: in a trait method's result.
     Suspends,
+    /// It never suspends: in a type definition, which outlives this input.
+    /// A record or enum holds only functions that cannot suspend (not yet),
+    /// so code can call what it holds anywhere.
+    Never,
     /// Each one an effect parameter of the top-level function `name`: in
     /// its parameters' types. The nodes made so far.
     Params(Rc<str>, Vec<u32>),
@@ -568,6 +600,7 @@ impl Checker {
         self.fns.clear();
         self.sites.clear();
         self.awaits.clear();
+        self.unknown_results.clear();
         self.under.clear();
         self.top_loops = 0;
         self.clear_generics();
@@ -1112,7 +1145,7 @@ impl Checker {
         let mut errors: Vec<(u32, String)> = Vec::new();
         for site in &self.sites {
             let suspends = match &site.eff {
-                Eff::Node(n) => !self.effects.zonk(*n, true).is_never(),
+                Eff::Node(n) => self.effects.may_suspend(*n),
                 eff => !eff.is_never(),
             };
             match (suspends, site.under) {
@@ -1132,6 +1165,14 @@ impl Checker {
                 errors.push((
                     *line,
                     "nothing after this `await` can suspend: remove the `await`".into(),
+                ));
+            }
+        }
+        for (ty, callee, line) in &self.unknown_results {
+            if self.holds_fn(ty) {
+                errors.push((
+                    *line,
+                    format!("{callee} gives back a function, and this call comes before its body: write its result type (-> fn(...)) so the call knows whether that function suspends"),
                 ));
             }
         }
@@ -1288,7 +1329,26 @@ impl Checker {
                 None => Eff::Params(solved.deps.into()),
             };
             let ty = global.scheme.ty.clone();
-            let ty = self.generalize(&ty, &prov, &own);
+            // Effect parameters in one class (one is passed to the other)
+            // become one: each call's are then one too.
+            let canon = prov
+                .params
+                .iter()
+                .map(|p| {
+                    let root = self.effects.find(*p);
+                    prov.params
+                        .iter()
+                        .position(|q| self.effects.find(*q) == root)
+                        .expect("itself") as u32
+                })
+                .collect();
+            let g = Generalizing {
+                name: name.clone(),
+                prov: prov.clone(),
+                own,
+                canon,
+            };
+            let ty = self.generalize(&ty, &g);
             let global = self.globals.get_mut(&name).expect("defined");
             global.scheme.ty = ty;
             global.scheme.effects = prov.params.len() as u32;
@@ -1409,6 +1469,32 @@ impl Checker {
         ty
     }
 
+    /// Whether `ty`, as solved now, holds a function type.
+    fn holds_fn(&self, ty: &Ty) -> bool {
+        match self.resolve(ty) {
+            Ty::Fn(..) => true,
+            Ty::List(item) => self.holds_fn(&item),
+            Ty::Tuple(parts) => parts.iter().any(|p| self.holds_fn(p)),
+            Ty::Named(_, args) => args.iter().any(|a| self.holds_fn(a)),
+            _ => false,
+        }
+    }
+
+    /// `ty` with every solved variable replaced, its effects as they are.
+    fn resolve_deep(&self, ty: &Ty) -> Ty {
+        match self.resolve(ty) {
+            Ty::List(item) => Ty::list(self.resolve_deep(&item)),
+            Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.resolve_deep(p)).collect()),
+            Ty::Fn(params, ret, eff) => Ty::func_eff(
+                params.iter().map(|p| self.resolve_deep(p)).collect(),
+                self.resolve_deep(&ret),
+                eff,
+            ),
+            Ty::Named(name, args) => Ty::Named(name, args.iter().map(|a| self.resolve_deep(a)).collect()),
+            ty => ty,
+        }
+    }
+
     /// `ty` with every solved variable replaced, and integer unknowns
     /// shown as the `Int` they will be if nothing says otherwise.
     pub fn zonk(&self, ty: &Ty) -> Ty {
@@ -1431,26 +1517,28 @@ impl Checker {
 
     /// A top-level function's type `ty`, zonked, with its effect
     /// parameters' nodes as those parameters and its own effect's as `own`.
-    fn generalize(&self, ty: &Ty, prov: &effects::Provisional, own: &Eff) -> Ty {
+    fn generalize(&self, ty: &Ty, g: &Generalizing) -> Ty {
         match self.resolve(ty) {
             Ty::Var(v) if self.ints[v as usize] => Ty::Int,
-            Ty::List(item) => Ty::list(self.generalize(&item, prov, own)),
-            Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.generalize(p, prov, own)).collect()),
+            Ty::List(item) => Ty::list(self.generalize(&item, g)),
+            Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.generalize(p, g)).collect()),
             Ty::Fn(params, ret, eff) => Ty::func_eff(
-                params.iter().map(|p| self.generalize(p, prov, own)).collect(),
-                self.generalize(&ret, prov, own),
+                params.iter().map(|p| self.generalize(p, g)).collect(),
+                self.generalize(&ret, g),
                 match eff {
-                    Eff::Node(n) if n == prov.own => own.clone(),
-                    Eff::Node(n) => match prov.params.iter().position(|p| *p == n) {
-                        Some(i) => Eff::Params(Rc::new([i as u32])),
-                        None => self.effects.zonk(n, true),
+                    Eff::Node(n) if n == g.prov.own => g.canonical(&g.own),
+                    // A parameter's: itself, unless the function makes it
+                    // suspend (passing it one that does), or it is one
+                    // with another parameter (one is passed to the other).
+                    Eff::Node(n) => match g.prov.params.iter().position(|p| *p == n) {
+                        Some(_) if self.effects.why(n).is_some() => Eff::Suspends,
+                        Some(i) => Eff::Params(Rc::new([g.canon[i]])),
+                        None => g.canonical(&self.effects.zonk_for(n, &g.name)),
                     },
                     eff => eff,
                 },
             ),
-            Ty::Named(name, args) => {
-                Ty::Named(name, args.iter().map(|a| self.generalize(a, prov, own)).collect())
-            }
+            Ty::Named(name, args) => Ty::Named(name, args.iter().map(|a| self.generalize(a, g)).collect()),
             ty => ty,
         }
     }
@@ -1556,23 +1644,46 @@ impl Checker {
     /// its effect parameters (see [`crate::effects`]).
     fn instantiate(&mut self, scheme: &Scheme, name: &str) -> Ty {
         let ty = self.instantiate_types(scheme);
-        self.instantiate_effects(&ty, scheme, name)
+        self.instantiate_effects(&ty, scheme, name, true)
     }
 
-    fn instantiate_effects(&mut self, ty: &Ty, scheme: &Scheme, name: &str) -> Ty {
+    /// [`Checker::instantiate`] for a trait's method, whichever impl's
+    /// runs: its scheme, not a default method of the same name.
+    fn instantiate_trait_method(&mut self, scheme: &Scheme, name: &str) -> Ty {
+        let ty = self.instantiate_types(scheme);
+        self.instantiate_effects(&ty, scheme, name, false)
+    }
+
+    fn instantiate_effects(&mut self, ty: &Ty, scheme: &Scheme, name: &str, provisional: bool) -> Ty {
         let why = |line| Why {
             line,
             what: name.into(),
         };
         // A function of this input: its effect is known at the end.
-        if let Some(prov) = self.effects.provisional.get(name).cloned() {
+        if let Some(prov) = self
+            .effects
+            .provisional
+            .get(name)
+            .filter(|_| provisional)
+            .cloned()
+        {
             // Its parameters' nodes are the call's; every other node of
             // its type (its own effect, and those of functions it gives
             // back) gets a copy, which the call's arguments reach as the
             // function's own parameters reach it.
             let params: Vec<u32> = prov.params.iter().map(|_| self.effects.fresh()).collect();
             let mut outs: Vec<(u32, u32)> = Vec::new();
-            let ty = map_effects_with(ty, &mut |eff| match eff {
+            // What its body has worked out of its type so far: a result
+            // not known yet must not turn out to hold a function, whose
+            // effect this call could not copy.
+            let ty = self.resolve_deep(ty);
+            if let Ty::Fn(_, ret, _) = self.resolve_deep(&scheme.ty)
+                && ret.has_vars()
+            {
+                self.unknown_results
+                    .push(((*ret).clone(), name.into(), self.line));
+            }
+            let ty = map_effects_with(&ty, &mut |eff| match eff {
                 Eff::Node(n) => match prov.params.iter().position(|p| p == n) {
                     Some(i) => Eff::Node(params[i]),
                     None => match outs.iter().find(|(orig, _)| orig == n) {
@@ -1873,6 +1984,7 @@ impl Checker {
                 let eff = match &mut self.fn_effs {
                     FnEffs::Fresh => Eff::Node(self.effects.fresh()),
                     FnEffs::Suspends => Eff::Suspends,
+                    FnEffs::Never => Eff::never(),
                     FnEffs::Params(f, nodes) => {
                         let f = f.clone();
                         let i = nodes.len() as u32;
@@ -2594,7 +2706,7 @@ impl Checker {
     /// they can refer to each other (and themselves) in any order.
     fn define_types(&mut self, block: &Block) -> Checked<()> {
         // A function type in a type definition can hold any function.
-        let effs = std::mem::replace(&mut self.fn_effs, FnEffs::Suspends);
+        let effs = std::mem::replace(&mut self.fn_effs, FnEffs::Never);
         let result = self.define_types_in(block);
         self.fn_effs = effs;
         result
@@ -4222,7 +4334,7 @@ impl Checker {
                 [] => {}
                 [(trait_name, scheme)] => {
                     self.use_type(trait_name);
-                    let ty = self.instantiate(scheme, &format!("{trait_name}.{name}"));
+                    let ty = self.instantiate_trait_method(scheme, &format!("{trait_name}.{name}"));
                     self.note_callee(call, &ty);
                     let ret = self.apply_method(
                         &format!("{trait_name}.{name}"),

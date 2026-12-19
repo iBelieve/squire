@@ -35,6 +35,10 @@ use crate::types::{Eff, Ty};
 use std::collections::HashMap;
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
+/// The most fields a struct type may have (engines' limit), so the most
+/// locals a function that can suspend may save.
+const MAX_FRAME: usize = 10_000;
+
 /// The modes, as in `rt.wat`.
 const UNWINDING: i32 = 1;
 const REWINDING: i32 = 2;
@@ -212,12 +216,18 @@ impl FnGen {
     /// the code has left its result (if `result`) on the stack: return it;
     /// or, unwinding, save the frame and return a zero. And as the
     /// function starts, rewinding, take the frame back.
-    pub(super) fn end_suspending(&mut self, c: &mut Compiler, result: Option<ValType>) {
+    pub(super) fn end_suspending(&mut self, c: &mut Compiler, result: Option<ValType>) -> Result<(), String> {
         self.emit(I::Return);
         self.close();
         // All the locals but the one holding the frame as it is taken back.
         let frame_local = self.local(ValType::Ref(wasm_encoder::RefType::ANYREF));
         let vals: Vec<ValType> = (0..frame_local).map(|l| self.local_type(l)).collect();
+        if vals.len() > MAX_FRAME {
+            return Err(format!(
+                "a function that can suspend keeps {} WebAssembly locals, more than the {MAX_FRAME} its saved frame can hold: split it into smaller functions",
+                vals.len()
+            ));
+        }
         let frame = c.frame_type(vals.clone());
         for l in 0..frame_local {
             self.emit(I::LocalGet(l));
@@ -246,6 +256,7 @@ impl FnGen {
         }
         restore.push(I::End);
         self.prepend(restore);
+        Ok(())
     }
 
     /// `code`, which leaves a value of type `result` (if any), as one piece

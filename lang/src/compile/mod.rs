@@ -432,7 +432,7 @@ impl<'a> Compiler<'a> {
             }
             stmts = &stmts[n..];
             if f.can_suspend() {
-                f.end_suspending(self, None);
+                f.end_suspending(self, None)?;
                 suspends = true;
             }
             self.m.define_func(part, f.finish()?);

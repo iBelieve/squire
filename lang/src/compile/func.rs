@@ -519,7 +519,7 @@ impl FnGen {
         self.settle_deferred(c);
         if self.can_suspend() {
             let ret = c.val(&self.ret);
-            self.end_suspending(c, Some(ret));
+            self.end_suspending(c, Some(ret))?;
         }
         Ok(())
     }

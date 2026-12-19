@@ -42,3 +42,9 @@ close b2
 done
 ---
 error: index 0 is out of range (the length is 0)
+---
+in
+other
+back
+other 2
+slow done

@@ -3028,3 +3028,98 @@ fn tuples_holding_resources_are_moved() {
         ["closing d", "a : File", "closing a"]
     );
 }
+
+#[test]
+fn what_a_function_passes_on_or_gives_back_keeps_its_effect() {
+    let need = |f: &str| {
+        format!(
+            "type error: line 3: {f} can suspend, so its call needs `await` before it: other tasks may run while it waits"
+        )
+    };
+    // A function passed one that it makes suspend: by passing it one that
+    // does, or another parameter. In one input, and in several.
+    let twice = "fn twice(f: fn(fn())) { await f(fn() { await yield_now() }) }";
+    let user = "fn user(g: fn()) { await g() }";
+    assert_eq!(
+        eval(&[&format!("{twice}\n{user}\nfn t() {{ twice(user) }}")]),
+        [need("twice")]
+    );
+    assert_eq!(
+        eval(&[twice, user, "fn t() { await twice(user) }"]),
+        ["t : fn(), suspends"]
+    );
+    let feed = "fn feed(a: fn(fn()), b: fn()) { await a(b) }";
+    let slow = "fn slow() { await yield_now() }";
+    assert_eq!(
+        eval(&[&format!(
+            "{feed}\n{user}\n{slow}\nfn t() {{ await feed(user, slow) }}\nfn u() {{ feed(user, fn() {{}}) }}"
+        )]),
+        [
+            "feed : fn(fn(fn()), fn())",
+            "user : fn(fn())",
+            "slow : fn(), suspends",
+            "t : fn(), suspends",
+            "u : fn()"
+        ]
+    );
+    assert_eq!(
+        eval(&[
+            feed,
+            user,
+            slow,
+            "fn t() { await feed(user, slow) }\nfn u() { feed(user, fn() {}) }"
+        ]),
+        ["t : fn(), suspends", "u : fn()"]
+    );
+    // A function given back, whose result type is not written: known
+    // once its body is checked, so a call before that is an error.
+    let wrap = "fn wrap(f: fn()) { fn() { await f() } }";
+    assert_eq!(
+        eval(&[&format!(
+            "{wrap}\n{slow}\nfn a() {{ await wrap(slow)() }}\nfn b() {{ await a() }}"
+        )]),
+        [
+            "wrap : fn(fn()) -> fn()",
+            "slow : fn(), suspends",
+            "a : fn(), suspends",
+            "b : fn(), suspends"
+        ]
+    );
+    assert_eq!(
+        eval(&[&format!("fn a() {{ await wrap(slow)() }}\n{wrap}\n{slow}")]),
+        [
+            "type error: line 1: wrap gives back a function, and this call comes before its body: write its result type (-> fn(...)) so the call knows whether that function suspends"
+        ]
+    );
+    // One given back by a function of an earlier input.
+    assert_eq!(
+        eval(&[
+            "fn mk(f: fn()) { fn() { await f() } }\nfn slow() { await yield_now() }\nfn use2() -> fn() { mk(slow) }",
+            "fn z() { await use2()() }"
+        ]),
+        ["z : fn(), suspends"]
+    );
+    // A trait's method called through a bound, in the input that gives
+    // it a default: it suspends as the impl's method does.
+    assert_eq!(
+        eval(&[
+            "trait Each { fn each(self, f: fn(Int)) -> Nil {} }\nimpl Each for Int { fn each(self, f: fn(Int)) -> Nil { await f(self) } }\nfn go<T: Each>(x: T) -> Nil { x.each(fn(i) { print(i) }) }"
+        ]),
+        ["trait Each", "impl Each for Int", "go : fn<T: Each>(T)"]
+    );
+    // A record holds only functions that cannot suspend, so calling one
+    // needs no `await`.
+    assert_eq!(
+        eval(&["record Op { run: fn(Int) -> Int }\nfn f(o: Op) -> Int { let r = o.run\n r(1) }"]),
+        ["record Op", "f : fn(Op) -> Int"]
+    );
+    assert_eq!(
+        eval(&[
+            "record Op { run: fn(Int) -> Int }",
+            "Op { run: fn(x) { await yield_now(); x } }"
+        ]),
+        [
+            "type error: it goes where a function that cannot suspend goes, but it calls yield_now (line 1), which can suspend"
+        ]
+    );
+}

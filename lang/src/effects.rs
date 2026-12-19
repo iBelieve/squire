@@ -208,13 +208,37 @@ impl Effects {
             let mut changed = false;
             let pending = std::mem::take(&mut self.pending);
             for p in &pending {
-                if !self.provisional.contains_key(&p.callee) {
+                let Some(prov) = self.provisional.get(&p.callee).cloned() else {
                     continue;
-                }
+                };
                 let why = Why {
                     line: p.line,
                     what: p.callee.clone(),
                 };
+                // The call's parameters: one that the function makes
+                // suspend (passing it one that does) suspends at the call
+                // too, and two of one class (one passed to the other) are
+                // one class at the call too.
+                for (i, &orig) in prov.params.iter().enumerate() {
+                    let Some(&copy) = p.params.get(i) else { continue };
+                    let root = self.find(copy) as usize;
+                    if reach[self.find(orig) as usize].0.is_some()
+                        && reach[root].0.is_none()
+                        && self.nodes[root].suspends.is_none()
+                    {
+                        self.nodes[root].suspends = Some(why.clone());
+                        changed = true;
+                    }
+                    for (j, &other) in prov.params.iter().enumerate().skip(i + 1) {
+                        if self.find(orig) == self.find(other)
+                            && let Some(&copy2) = p.params.get(j)
+                            && self.find(copy) != self.find(copy2)
+                        {
+                            self.union(copy, copy2).map_err(|e| (e, p.line))?;
+                            changed = true;
+                        }
+                    }
+                }
                 for &(orig, copy) in &p.outs {
                     let (always, labels) = &reach[self.find(orig) as usize];
                     let root = self.find(copy) as usize;
@@ -332,6 +356,28 @@ impl Effects {
             }
             Some(_) => Eff::Suspends,
         }
+    }
+
+    /// [`Effects::zonk`] for a node of `owner`'s type: in terms of its
+    /// effect parameters, or [`Eff::Suspends`] if another function's
+    /// reach it too.
+    pub fn zonk_for(&self, n: u32, owner: &str) -> Eff {
+        match self.zonk(n, true) {
+            Eff::Params(ps) if !ps.is_empty() => {
+                let (_, found) = &self.solved.as_ref().expect("solved")[self.find(n) as usize];
+                match found.iter().all(|(f, _)| **f == *owner) {
+                    true => Eff::Params(ps),
+                    false => Eff::Suspends,
+                }
+            }
+            eff => eff,
+        }
+    }
+
+    /// Once solved: whether `n` can suspend in some call of the function
+    /// whose code it is in (it suspends, or an effect parameter reaches it).
+    pub fn may_suspend(&self, n: u32) -> bool {
+        !self.zonk(n, false).is_never()
     }
 
     /// Whether `n` is known to suspend now, before solving: flagged, or
