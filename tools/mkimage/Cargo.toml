@@ -23,9 +23,8 @@ target-lexicon = "0.13.5"
 # host is.
 wasmtime = { workspace = true, features = ["cranelift", "winch", "all-arch", "runtime", "component-model-async", "pulley", "std"] }
 wit-component.workspace = true
-# Squire files, compiled with their WIT worlds (or packed into the
-# interpreter's core module; src/squire.rs), and `--share`: taking a
-# JavaScript engine out of the apps that carry it.
+# Squire files, compiled with their WIT worlds (src/squire.rs), and
+# `--share`: taking a JavaScript engine out of the apps that carry it.
 lang = { path = "../../lang", default-features = false, features = ["wit"] }
 wasm-encoder = { workspace = true, features = ["wasmparser", "component-model"] }
 wasmparser.workspace = true

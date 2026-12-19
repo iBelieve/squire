@@ -26,14 +26,16 @@
 //! what it is passed (`await f(x)` in `map`), which suspend only when
 //! that does. `yield_now()` suspends; `at_once(fs)` runs a list of
 //! closures as tasks, each until it is done or suspends, in turn, and
-//! gives their results in order; so does a world's async import. The interpreter
-//! evaluates with Rust futures, and the compiler makes only the functions
-//! that can suspend resumable ([`compile`]'s `suspend`). A world's async
-//! export may suspend; its sync exports and its top-level code may not.
+//! gives their results in order; a world's async import suspends too. The
+//! interpreter evaluates with Rust futures, and the compiler makes only
+//! the functions that can suspend resumable ([`compile`]'s `suspend`). A
+//! world's async export may suspend; its sync exports and its top-level
+//! code may not.
 //!
-//! The same interpreter also runs a Squire file as a component of its own
-//! ([`module`]): `lang/runtime` builds it without the REPL (feature
-//! `repl` off), and `squire-mkimage` packs a file into it.
+//! A Squire file that names a WIT world is a component of its own:
+//! `squire-mkimage` compiles it ([`compile::world_module`]), and
+//! [`module`] runs it in the interpreter, the reference the compiled glue
+//! is tested against.
 
 pub mod abi;
 pub mod ast;
