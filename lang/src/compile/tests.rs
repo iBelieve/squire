@@ -131,7 +131,7 @@ fn numbers() {
         r#"
 print(1 + 2 * 3, 7 / 2, -7 % 3, 7 % -3, -(5))
 print(1.5 * 2.0, 0.1 + 0.2, 1.0 / 3.0, 100000000000000000000.0, 0.0000000025, -0.0, 7.5 % 2.0, 1.0 / 0.0, 0.0 / 0.0)
-print(abs(-4), abs(-2.5), min(3, 4), max(3, 4), min(2.5, 1.5), max("a", "b"), sqrt(2.0))
+print((-4).abs(), (-2.5).abs(), min(3, 4), max(3, 4), min(2.5, 1.5), max("a", "b"), (2.0).sqrt())
 print(int(3.9), int(-3.9), int(" 42 "), float(3), float("2.5"), 1 < 2, 2.0 >= 3.0, "a" < "b")
 print(9223372036854775807, -9223372036854775807 - 1)
 "#,
@@ -150,7 +150,7 @@ fn overflow_and_division_fail() {
         "let m = -9223372036854775807 - 1\nprint(-m)",
         "let m = -9223372036854775807 - 1\nprint(-1 * m)",
         "let m = -9223372036854775807 - 1\nprint(m * -1)",
-        "let m = -9223372036854775807 - 1\nprint(abs(m))",
+        "let m = -9223372036854775807 - 1\nprint(m.abs())",
         "print(int(100000000000000000000.0))",
         "print(int(\"x1\"))",
         "print(float(\"pi\"))",
@@ -166,11 +166,11 @@ fn strings() {
         r#"
 let s = "héllo, wörld"
 print(s, s.byte_len(), s.char_at(1), s.byte_slice(1, 4), s + "!", "{s} has {s.char_len()} characters")
-print(split("a,b,,c", ","), join(["x", "y", "z"], "-"), list("añb"), str(42) + str(1.5))
+print("a,b,,c".split(","), ["x", "y", "z"].join("-"), list("añb"), str(42) + str(1.5))
 print(["quote\"d", "new\nline", "tab\t"], "a" == "a", "a" != "b", "b" > "a")
 for c in "hé!" { print(c) }
 print("{{braces}}", str(true), str(nil), str([1, 2]))
-print(sort(["b", "a", "c"]), min("x", "y"))
+print(["b", "a", "c"].sort(), min("x", "y"))
 "#,
     );
 }
@@ -184,7 +184,7 @@ fn string_errors() {
         "print(\"é\".byte_slice(0, 1))",
         "print(\"é\".char_at_byte(1))",
         "print(\"abc\".substring(2, 1))",
-        "print(split(\"abc\", \"\"))",
+        "print(\"abc\".split(\"\"))",
     ] {
         let (_, error) = agree(program);
         assert!(error.is_some(), "{program} should fail");
@@ -197,21 +197,21 @@ fn lists() {
         r#"
 let xs = [3, 1, 2]
 xs.push(5)
-print(xs, len(xs), xs[0], xs.pop(), xs)
+print(xs, xs.len(), xs[0], xs.pop(), xs)
 xs[1] = 10
 xs[2] += 5
-print(xs, xs + [7], sort(xs), slice(xs, 1, 3), list(0..4), list(xs) == xs)
+print(xs, xs + [7], xs.sort(), xs.slice(1, 3), list(0..4), list(xs) == xs)
 let ys: List<Float> = []
 ys.push(2.5)
 ys.push(-1.0)
-print(sort(ys), ys.map(fn(y) { y * 2.0 }), [[1], [2, 3]], [true, false], [nil])
+print(ys.sort(), ys.map(fn(y) { y * 2.0 }), [[1], [2, 3]], [true, false], [nil])
 var total = 0
 for x in xs { total += x }
 print(total, xs.sum(), xs.filter(fn(x) { x > 2 }), xs.contains(10), xs.reverse())
 print(xs.reduce(0, fn(a, b) { a * 10 + b }), xs.find(fn(x) { x > 100 }), xs.get(1), xs.get(9))
 let words = ["pear", "fig", "apple"]
-print(words.map(fn(w) { w.byte_len() }), sort(words), [1, 2] == [1, 2], [1] != [1, 2])
-print(len(0..10), (2..5)[1], list(5..2))
+print(words.map(fn(w) { w.byte_len() }), words.sort(), [1, 2] == [1, 2], [1] != [1, 2])
+print((0..10).len(), (2..5)[1], list(5..2))
 "#,
     );
 }
@@ -222,7 +222,7 @@ fn list_errors() {
         "print([1, 2][2])",
         "let xs = [1]\nxs[-1] = 3",
         "let xs: List<Int> = []\nprint(xs.pop())",
-        "print(slice([1, 2], 0, 3))",
+        "print([1, 2].slice(0, 3))",
         "print((0..3)[3])",
         "assert(1 > 2, \"one is not more than two\")",
     ] {
@@ -314,7 +314,7 @@ fn pair<A, B>(a: A, b: B) -> List<Str> { [str(a), str(b)] }
 print(first([1, 2]), first(["a"]), first([[true]]), pair(1, "x"), pair([1.5], nil))
 fn twice<T>(f: fn(T) -> T, x: T) -> T { f(f(x)) }
 print(twice(fn(n) { n * 3 }, 2), twice(fn(s) { s + "!" }, "hi"))
-fn List<T>.last(self) -> Option<T> { if len(self) > 0 { Some(self[len(self) - 1]) } else { None } }
+fn List<T>.last(self) -> Option<T> { if self.len() > 0 { Some(self[self.len() - 1]) } else { None } }
 print([1, 2, 3].last(), ["a"].last(), [0.5].last().unwrap_or(1.0))
 let empty: List<Int> = []
 print(empty.last(), empty.last().unwrap_or(-1))
@@ -327,7 +327,7 @@ fn records_and_enums() {
     agree(
         r#"
 record Point { x: Int, y: Int }
-fn Point.norm(self) -> Int { abs(self.x) + abs(self.y) }
+fn Point.norm(self) -> Int { self.x.abs() + self.y.abs() }
 let p = Point { x: 3, y: -4 }
 let q = Point { y: 9, ..p }
 print(p, q, p.norm(), q.x, p == Point { x: 3, y: -4 }, p == q)
@@ -394,7 +394,7 @@ fn both(a: Str, b: Str) -> Result<Int, Str> {
     Ok(x + y)
 }
 print(both("ab", "c"), both("", "c"), both("a", ""))
-fn head(xs: List<Int>) -> Option<Int> { if len(xs) > 0 { Some(xs[0]) } else { None } }
+fn head(xs: List<Int>) -> Option<Int> { if xs.len() > 0 { Some(xs[0]) } else { None } }
 fn heads(a: List<Int>, b: List<Int>) -> Option<Int> { Some(head(a)? + head(b)?) }
 print(heads([1], [2]), heads([], [2]))
 "#,
@@ -490,7 +490,7 @@ fn globals_before_their_definition_fail() {
     let (lines, error) = agree("print(1)\nprint(f())\nlet y = 5\nfn f() -> Int { y }");
     assert_eq!(lines, ["1"]);
     assert!(error.is_some());
-    let (_, error) = agree("print(f())\nlet ys = [1]\nfn f() -> Int { len(ys) }");
+    let (_, error) = agree("print(f())\nlet ys = [1]\nfn f() -> Int { ys.len() }");
     assert!(error.is_some());
     agree("var n = 1\nfn bump() { n += 1 }\nbump()\nprint(n)");
 }
@@ -633,15 +633,15 @@ fn primes(n: Int) -> List<Int> {
     out
 }
 let ps = primes(2000)
-print(len(ps), ps[len(ps) - 1], slice(ps, 0, 10))
+print(ps.len(), ps[ps.len() - 1], ps.slice(0, 10))
 
 // Words.
 let text = "the quick brown fox jumps over the lazy dog the end"
 let counts: List<Str> = []
-for w in sort(split(text, " ")) {
+for w in text.split(" ").sort() {
     if !counts.contains(w) { counts.push(w) }
 }
-print(counts, len(counts))
+print(counts, counts.len())
 
 // A binary tree.
 enum Tree { Leaf, Node(Branch) }
@@ -676,7 +676,7 @@ print(insert(Leaf, 1))
 // Floats.
 var x = 1.0
 for i in 0..20 { x = x * 1.5 + 0.25 }
-print(x, sqrt(x), float(int(x)), x / 3.0, sort([2.5, -0.0, 0.0, -1.5]))
+print(x, x.sqrt(), float(int(x)), x / 3.0, [2.5, -0.0, 0.0, -1.5].sort())
 "#,
     );
 }
@@ -689,8 +689,8 @@ fn depth(n: Int) -> Int { if n == 0 { 0 } else { 1 + depth(n - 1) } }
 print(depth(150))
 let xs = []
 for i in 0..100000 { xs.push(i * 7 % 1000) }
-let sorted = sort(xs)
-print(len(xs), sorted[0], sorted[99999], xs.sum())
+let sorted = xs.sort()
+print(xs.len(), sorted[0], sorted[99999], xs.sum())
 var s = ""
 for i in 0..300 { s = s + str(i % 10) }
 print(s.byte_len(), s.byte_slice(290, 300))
@@ -1050,8 +1050,8 @@ fn a_file_that_names_a_world_is_not_a_program() {
     );
 }
 
-// Files of a world (`crate::module`): interpreted, as `lang/runtime` runs
-// them, and compiled to a component (`super::world_module`), they must
+// Files of a world (`crate::module`): interpreted, by `Module` with the
+// canonical ABI of `crate::abi`, and compiled to a component (`super::world_module`), they must
 // print the same and give the same results. `lang/worlds/abi.sq` passes
 // every WIT type both ways.
 
@@ -1125,7 +1125,7 @@ impl Arg {
 type Step = (&'static str, Vec<Arg>);
 
 /// Memory for lowering values in the interpreter's harness: it checks,
-/// as `lang/runtime` does, that a value fits its WIT type.
+/// as a component boundary would, that a value fits its WIT type.
 #[derive(Default)]
 struct Scratch(Vec<u8>);
 
@@ -1146,7 +1146,7 @@ impl crate::abi::Memory for Scratch {
     fn free(&mut self, _: u32, _: u32, _: u32) {}
 }
 
-/// `value` across the component boundary as `ty`, as `lang/runtime`
+/// `value` across the component boundary as `ty`, as `crate::abi`
 /// lowers and lifts it (an `f32` is rounded): or the error lowering it.
 fn through(
     desc: &crate::module::Descriptor,
@@ -1182,7 +1182,7 @@ fn world_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds")
 }
 
-/// Run a world's file in the interpreter, as `lang/runtime` does: what it
+/// Run a world's file in the interpreter, as a component would: what it
 /// prints, and "trap" where the component would trap.
 fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
     use crate::value::Value;

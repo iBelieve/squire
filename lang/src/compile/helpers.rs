@@ -121,7 +121,7 @@ pub fn list_set(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
-/// `push(xs, x)`: in place, growing the array when it is full.
+/// `xs.push(x)`: in place, growing the array when it is full.
 pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
     helper(c, "push", ty, vec![reference(list), item], None, |_, f| {
@@ -180,7 +180,7 @@ pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
-/// `pop(xs)`.
+/// `xs.pop()`.
 pub fn list_pop(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
     helper(c, "pop", ty, vec![reference(list)], Some(item), |_, f| {
@@ -258,7 +258,7 @@ pub fn list_concat(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
-/// `slice(xs, start, end)`: a new list (`list(xs)` copies it whole).
+/// `xs.slice(start, end)`: a new list (`list(xs)` copies it whole).
 pub fn list_slice(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, _) = list_parts(c, ty);
     helper(
@@ -952,7 +952,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     })
 }
 
-/// `sort(xs)` for a `List<U64>`: as Ints with the top bit flipped, which
+/// `xs.sort()` for a `List<U64>`: as Ints with the top bit flipped, which
 /// orders them as U64s.
 pub fn sort_u64(c: &mut Compiler) -> u32 {
     let ty = Ty::list(Ty::Sized(Width::U64));

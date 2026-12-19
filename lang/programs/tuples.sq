@@ -8,7 +8,7 @@ print(nested.0.1, nested.1.0, nested.1.1)
 print(pair == (1, "one"), pair != (1, "two"), nested == ((2, true), ("x", 1.5)))
 print("pair is {pair}", str(nested))
 let pairs = [(1, "a"), (2, "b")]
-print(pairs, pairs[1].1, len(pairs))
+print(pairs, pairs[1].1, pairs.len())
 let maybe: Option<(Int, Int)> = Some((3, 4))
 print(maybe)
 ---
@@ -27,7 +27,7 @@ print(pairs.map(fn(p) { p.1 }))
 print(pairs.filter(fn(p) { p.0 % 2 == 1 }))
 print(pairs.contains((2, "two")), pairs.contains((2, "dos")))
 print(pairs.reduce(0, fn(total, p) { total + p.0 }))
-print(slice(pairs, 1, 3))
+print(pairs.slice(1, 3))
 ---
 // let takes a tuple apart into names; _ skips a part. At the top level
 // the names are globals.

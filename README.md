@@ -86,17 +86,17 @@ world squire:todo/service
 var items: List<Item> = []
 
 fn add(text: Str) -> Result<Item, Str> {
-    if len(text) == 0 {
+    if text.len() == 0 {
         return Err("say what to do: todo add TEXT")
     }
-    let item = Item { id: u32(len(items) + 1), text: text, done: false }
+    let item = Item { id: u32(items.len() + 1), text: text, done: false }
     items.push(item)
     Console.print("added item {item.id}")
     Ok(item)
 }
 ```
 
-`tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and compiles it with the WebAssembly GC compiler, with glue for each import and export that copies Squire's GC values to and from the component model's canonical ABI ([`lang/src/compile/wit.rs`](lang/src/compile/wit.rs)), to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`), `char` is `Char` and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. The file's top-level code runs on the first call; a run-time error prints on the console and traps the component, so the kernel restarts it if its graph says so. The interpreter runs the same files the same way ([`lang/runtime`](lang/runtime), with `squire-mkimage build --squire-interpreter`), and a test passes every WIT type both ways through each ([`lang/worlds`](lang/worlds)).
+`tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and compiles it with the WebAssembly GC compiler, with glue for each import and export that copies Squire's GC values to and from the component model's canonical ABI ([`lang/src/compile/wit.rs`](lang/src/compile/wit.rs)), to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`), `char` is `Char` and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. The file's top-level code runs on the first call; a run-time error prints on the console and traps the component, so the kernel restarts it if its graph says so. The interpreter runs the same files the same way ([`lang/src/module.rs`](lang/src/module.rs)) as the reference the compiler is tested against: a test passes every WIT type both ways through each ([`lang/worlds`](lang/worlds)).
 
 The network ([`wit/net.wit`](wit/net.wit)): three untrusted components, and only the last one reaches anything outside.
 
@@ -237,7 +237,7 @@ drivers/     Drivers, as components: the PL011 UART, virtio entropy, virtio netw
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers, the store, HTTP)
 system/      Higher-level OS: init, the composition graphs, the shell, the store and test components (today); file browser, providers (planned)
 apps/        Built-in apps (today: hello, ping, spinner, beat and fetch, squire:console components, and ts-hello and ts-greet, in TypeScript)
-lang/        The Squire language: its REPL component (parser, type checker, interpreter, compiler), and lang/runtime, the interpreter as a component for a Squire file
+lang/        The Squire language: its REPL component (parser, type checker, interpreter, compiler)
 tools/       Boot image builder (mkimage), TypeScript app builder (tools/js), QEMU runner, dev scripts
 docs/        Design notes (planned)
 ```

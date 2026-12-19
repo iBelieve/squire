@@ -1,5 +1,5 @@
 // A to-do list, kept in memory: the first service written in Squire.
-// squire-mkimage packs this file into a component of the world on its
+// squire-mkimage compiles this file to a component of the world on its
 // first line (wit/todo.wit), after checking it against the world, and the
 // shell's `todo` command calls it through the graph (system/boot.graph).
 // The world's exports are the functions below; its imports are static
@@ -12,7 +12,7 @@ fn add(text: Str) -> Result<Item, Str> {
     if text.byte_len() == 0 {
         return Err("say what to do: todo add TEXT")
     }
-    let item = Item { id: u32(len(items) + 1), text: text, done: false }
+    let item = Item { id: u32(items.len() + 1), text: text, done: false }
     items.push(item)
     Console.print("added item {item.id}")
     Ok(item)
@@ -20,7 +20,7 @@ fn add(text: Str) -> Result<Item, Str> {
 
 fn finish(id: U32) -> Result<Item, Str> {
     let i = int(id)
-    if i < 1 || i > len(items) {
+    if i < 1 || i > items.len() {
         return Err("there is no item {id}")
     }
     let item = Item { done: true, ..items[i - 1] }
