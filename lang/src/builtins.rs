@@ -35,6 +35,18 @@ pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
 
+/// Built-in functions that change the place their first argument names
+/// (a `var`, or a `var` field), with how many arguments each takes:
+/// `take(x.f)` gives back an Option's value and leaves None, and
+/// `replace(x.f, v)` gives back the old value and puts `v` there. They
+/// are not in [`BUILTINS`], so a program may define its own.
+pub const PLACE_FORMS: &[(&str, usize)] = &[("take", 1), ("replace", 2)];
+
+/// Whether a call of `name` with `args` arguments is one of [`PLACE_FORMS`].
+pub fn is_place_form(name: &str, args: usize) -> bool {
+    PLACE_FORMS.contains(&(name, args))
+}
+
 pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "print",

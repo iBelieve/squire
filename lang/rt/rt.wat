@@ -27,6 +27,11 @@
   (type $range (struct (field $start i64) (field $end i64)))
   ;; Bytes: like a list, its length and an array with room for more.
   (type $buf (struct (field $len (mut i32)) (field $items (mut (ref null $bytes)))))
+  ;; What a program owes a drop to later: a resource (or a value holding
+  ;; one) and the function that drops it. Kept in lists the compiler makes.
+  (type $drop_fn (func (param anyref)))
+  (type $owed (struct (field $value anyref) (field $drop (ref $drop_fn))))
+  (type $owed_list (array (mut (ref null $owed))))
   ;; The type of the `run` export, which the component model lifts: it must
   ;; be in a recursion group of its own (the program's types share one).
   (type $run (func (param i32 i32) (result i32)))

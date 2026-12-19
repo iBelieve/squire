@@ -33,7 +33,7 @@ pub struct ModuleBuilder {
 }
 
 impl ModuleBuilder {
-    /// Reserve a type's index, to [`define`](Self::define) later.
+    /// Reserve a type's index, to [`define_type`](Self::define_type) later.
     pub fn reserve_type(&mut self) -> u32 {
         self.types.push(None);
         rt::count::types + self.types.len() as u32 - 1
