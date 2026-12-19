@@ -12,7 +12,7 @@ use super::coverage::{self, kind, note};
 use super::helpers::{self, Owed};
 use super::ints;
 use super::resolve::{self, key};
-use super::{Compiler, Lowered, concrete, reference, rt};
+use super::{Compiler, Lowered, concrete_in, reference, rt};
 use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
 use crate::check::{built_in_case, type_key};
 use crate::interp::{binds, is_place};
@@ -48,6 +48,8 @@ const MAX_LOCALS: usize = 50_000;
 pub struct FnGen {
     /// What each type parameter stands for in this copy of the function.
     subst: Rc<[Ty]>,
+    /// Whether each of its effect parameters suspends, in this copy.
+    pub(super) effs: Rc<[bool]>,
     params: u32,
     param_types: Vec<ValType>,
     locals: Vec<ValType>,
@@ -81,6 +83,7 @@ impl FnGen {
     pub fn new(subst: Rc<[Ty]>, params: Vec<ValType>, ret: Ty, top: bool) -> FnGen {
         FnGen {
             subst,
+            effs: Rc::new([]),
             params: params.len() as u32,
             param_types: params,
             locals: Vec::new(),
@@ -157,11 +160,11 @@ impl FnGen {
     }
 
     fn ty(&self, c: &Compiler, e: &Expr) -> Ty {
-        concrete(c.rec.expr(e), &self.subst)
+        concrete_in(c.rec.expr(e), &self.subst, &self.effs)
     }
 
     fn concrete(&self, ty: &Ty) -> Ty {
-        concrete(ty, &self.subst)
+        concrete_in(ty, &self.subst, &self.effs)
     }
 
     fn lookup(&self, name: &str) -> Option<Binding> {
@@ -478,6 +481,7 @@ impl FnGen {
         let mut param_vals = vec![reference(closure)];
         param_vals.extend(params.iter().map(|p| c.val(p)));
         let mut inner = FnGen::new(self.subst.clone(), param_vals, (**ret).clone(), false);
+        inner.effs = self.effs.clone();
         let env_local = inner.local(reference(env));
         inner.emit(I::LocalGet(0));
         inner.emit(I::RefCastNullable(HeapType::Concrete(env)));
@@ -1470,7 +1474,8 @@ impl FnGen {
             return Err(format!("{name} is not a function the compiler knows"));
         }
         let type_args = c.type_args(name, &callee_ty);
-        let func = c.instance(name, type_args)?;
+        let effs = c.effect_args(name, &callee_ty);
+        let func = c.instance(name, type_args, effs)?;
         let mut all: Vec<&Expr> = receiver.into_iter().collect();
         all.extend(args);
         let own = owns(&c.fns[name]);
@@ -1563,7 +1568,8 @@ impl FnGen {
                             .ok_or("a call without a type")?,
                     );
                     let type_args = c.type_args(name, &callee_ty);
-                    let func = c.instance(name, type_args)?;
+                    let effs = c.effect_args(name, &callee_ty);
+                    let func = c.instance(name, type_args, effs)?;
                     let own = owns(&c.fns[name]);
                     let all: Vec<&Expr> = args.iter().collect();
                     let temps = self.args(c, &all, &own)?;

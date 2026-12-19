@@ -32,6 +32,32 @@
   (type $drop_fn (func (param anyref)))
   (type $owed (struct (field $value anyref) (field $drop (ref $drop_fn))))
   (type $owed_list (array (mut (ref null $owed))))
+  ;; Tasks (see `src/compile/suspend.rs`): the program, and each call
+  ;; `at_once` starts. Each keeps the frames of its functions while it is
+  ;; suspended, the last saved (the outermost) on top.
+  (type $frames (array (mut anyref)))
+  (type $task (struct
+    (field $frames (mut (ref null $frames)))
+    (field $n (mut i32))
+    ;; The next task in the run queue.
+    (field $next (mut (ref null $task)))
+    ;; The task whose `at_once` started it (none: the program), the place
+    ;; of its result there, its function, and how to run it (a $task_fn,
+    ;; made for each type of result).
+    (field $parent (mut (ref null $task)))
+    (field $index (mut i32))
+    (field $f (mut anyref))
+    (field $run (mut funcref))
+    ;; As it waits in `at_once`: how many of its tasks are still running,
+    ;; their results (an array), and the first one's failure.
+    (field $left (mut i32))
+    (field $results (mut anyref))
+    (field $failed (mut (ref null $bytes)))
+    ;; Its fields replaced ($owed_deferred), while another task runs.
+    (field $owed (mut (ref null $owed_list)))
+    (field $owed_len (mut i32))))
+  (type $task_fn (func (param (ref null $task))))
+  (type $main_fn (func))
   ;; The type of the `run` export, which the component model lifts: it must
   ;; be in a recursion group of its own (the program's types share one).
   (type $run (func (param i32 i32) (result i32)))
@@ -56,10 +82,23 @@
   ;; A run-time error, and its message.
   (tag $fail (param (ref null $bytes)))
 
+  ;; What the program owes a drop to later (`src/compile/helpers.rs`,
+  ;; `Owed`): each list and its length. Fields a call replaced (the running
+  ;; task's: each task keeps its own), globals a `let` replaced, and what
+  ;; a drop has left to drop; and the first failure of that drop.
+  (global $owed_deferred (mut (ref null $owed_list)) (ref.null $owed_list))
+  (global $owed_deferred_len (mut i32) (i32.const 0))
+  (global $owed_retired (mut (ref null $owed_list)) (ref.null $owed_list))
+  (global $owed_retired_len (mut i32) (i32.const 0))
+  (global $owed_work (mut (ref null $owed_list)) (ref.null $owed_list))
+  (global $owed_work_len (mut i32) (i32.const 0))
+  (global $drop_error (mut (ref null $bytes)) (ref.null $bytes))
+
   (data $d_hex_prefix "0x")
   (data $d_not_char " is not a character")
   (data $d_one_char "expected one character, not ")
   (data $d_overflow "Int overflow")
+  (data $d_waiting "every task is waiting, and nothing will wake them")
   (data $d_in " in ")
   (data $d_div0 "division by zero")
   (data $d_index "index ")
@@ -1007,6 +1046,156 @@
         (local.set $k (i32.add (local.get $k) (i32.const 1)))
         (br $next)))
     )
+
+
+  ;; Tasks. A function that can suspend runs in one of three modes:
+  ;; running (0); unwinding (1), as its task suspends: it saves its locals
+  ;; in a frame on the task's stack and returns at once, as its callers
+  ;; do; or rewinding (2), as its task resumes: it takes its frame back
+  ;; and goes straight to the call it suspended in, which rewinds too,
+  ;; until the place that suspended sees mode 2 and goes on running.
+  (global $mode (mut i32) (i32.const 0))
+  ;; The running task, and the run queue.
+  (global $current (mut (ref null $task)) (ref.null $task))
+  (global $head (mut (ref null $task)) (ref.null $task))
+  (global $tail (mut (ref null $task)) (ref.null $task))
+  ;; Which part of `main` runs (see `Compiler::main`).
+  (global $main_part (mut i32) (i32.const 0))
+
+  (func $task_new (param $parent (ref null $task)) (param $index i32) (param $f anyref) (param $run funcref)
+    (result (ref $task))
+    (struct.new $task
+      (ref.null $frames) (i32.const 0) (ref.null $task)
+      (local.get $parent) (local.get $index) (local.get $f) (local.get $run)
+      (i32.const 0) (ref.null any) (ref.null $bytes)
+      (ref.null $owed_list) (i32.const 0)))
+
+  ;; Make `task` the running one: the one running keeps its owed list.
+  (func $switch_to (param $task (ref null $task))
+    (struct.set $task $owed (global.get $current) (global.get $owed_deferred))
+    (struct.set $task $owed_len (global.get $current) (global.get $owed_deferred_len))
+    (global.set $owed_deferred (struct.get $task $owed (local.get $task)))
+    (global.set $owed_deferred_len (struct.get $task $owed_len (local.get $task)))
+    (global.set $current (local.get $task)))
+
+  (func $push_frame (param $frame anyref)
+    (local $t (ref null $task)) (local $a (ref null $frames)) (local $b (ref null $frames)) (local $n i32)
+    (local.set $t (global.get $current))
+    (local.set $a (struct.get $task $frames (local.get $t)))
+    (local.set $n (struct.get $task $n (local.get $t)))
+    (if (if (result i32) (ref.is_null (local.get $a))
+          (then (i32.const 1))
+          (else (i32.eq (local.get $n) (array.len (local.get $a)))))
+      (then
+        (local.set $b (array.new_default $frames (i32.add (i32.mul (local.get $n) (i32.const 2)) (i32.const 8))))
+        (if (i32.eqz (ref.is_null (local.get $a)))
+          (then (array.copy $frames $frames (local.get $b) (i32.const 0) (local.get $a) (i32.const 0) (local.get $n))))
+        (struct.set $task $frames (local.get $t) (local.get $b))
+        (local.set $a (local.get $b))))
+    (array.set $frames (local.get $a) (local.get $n) (local.get $frame))
+    (struct.set $task $n (local.get $t) (i32.add (local.get $n) (i32.const 1))))
+
+  (func $pop_frame (result anyref)
+    (local $t (ref null $task)) (local $a (ref null $frames)) (local $n i32) (local $frame anyref)
+    (local.set $t (global.get $current))
+    (local.set $a (struct.get $task $frames (local.get $t)))
+    (local.set $n (i32.sub (struct.get $task $n (local.get $t)) (i32.const 1)))
+    (struct.set $task $n (local.get $t) (local.get $n))
+    (local.set $frame (array.get $frames (local.get $a) (local.get $n)))
+    (array.set $frames (local.get $a) (local.get $n) (ref.null any))
+    (local.get $frame))
+
+  (func $enqueue (param $t (ref null $task))
+    (struct.set $task $next (local.get $t) (ref.null $task))
+    (if (ref.is_null (global.get $tail))
+      (then (global.set $head (local.get $t)))
+      (else (struct.set $task $next (global.get $tail) (local.get $t))))
+    (global.set $tail (local.get $t)))
+
+  (func $dequeue (result (ref null $task))
+    (local $t (ref null $task))
+    (local.set $t (global.get $head))
+    (if (i32.eqz (ref.is_null (local.get $t)))
+      (then
+        (global.set $head (struct.get $task $next (local.get $t)))
+        (if (ref.is_null (global.get $head)) (then (global.set $tail (ref.null $task))))
+        (struct.set $task $next (local.get $t) (ref.null $task))))
+    (local.get $t))
+
+  ;; `yield_now()`: as it resumes, go on; else let the tasks queued run
+  ;; first (it always suspends: in `at_once`, the next function starts).
+  (func $yield_now
+    (if (i32.eq (global.get $mode) (i32.const 2))
+      (then (global.set $mode (i32.const 0)) (return)))
+    (call $enqueue (global.get $current))
+    (global.set $mode (i32.const 1)))
+
+  ;; Whether a task failed that `t` runs for: then `t` never runs again.
+  (func $dead (param $t (ref null $task)) (result i32)
+    (local $p (ref null $task))
+    (loop $up
+      (local.set $p (struct.get $task $parent (local.get $t)))
+      (if (ref.is_null (local.get $p)) (then (return (i32.const 0))))
+      (if (i32.eqz (ref.is_null (struct.get $task $failed (local.get $p))))
+        (then (return (i32.const 1))))
+      (local.set $t (local.get $p))
+      (br $up))
+    (unreachable))
+
+  ;; A task `at_once` started is done (its result is in place): the last
+  ;; one queues the task waiting for them.
+  (func $child_done (param $t (ref null $task))
+    (local $p (ref null $task))
+    (local.set $p (struct.get $task $parent (local.get $t)))
+    (struct.set $task $left (local.get $p) (i32.sub (struct.get $task $left (local.get $p)) (i32.const 1)))
+    (if (i32.eqz (struct.get $task $left (local.get $p)))
+      (then (call $enqueue (local.get $p)))))
+
+  ;; A task `at_once` started failed with `message`: the rest end, and
+  ;; the task waiting for them fails with it.
+  (func $child_failed (param $t (ref null $task)) (param $message (ref null $bytes))
+    (local $p (ref null $task))
+    (local.set $p (struct.get $task $parent (local.get $t)))
+    (if (ref.is_null (struct.get $task $failed (local.get $p)))
+      (then
+        (struct.set $task $failed (local.get $p) (local.get $message))
+        (call $enqueue (local.get $p)))))
+
+  ;; Run `main` as the program's task, then, while any task is suspended,
+  ;; the tasks queued, in turn, until `main` is done.
+  (func $run_program (param $main (ref null $main_fn))
+    (local $program (ref null $task)) (local $t (ref null $task)) (local $message (ref null $bytes))
+    (global.set $mode (i32.const 0))
+    (global.set $head (ref.null $task))
+    (global.set $tail (ref.null $task))
+    (global.set $main_part (i32.const 0))
+    (local.set $program (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (ref.null func)))
+    (global.set $current (local.get $program))
+    (call_ref $main_fn (local.get $main))
+    (if (i32.ne (global.get $mode) (i32.const 1)) (then (return)))
+    (loop $next
+      (global.set $mode (i32.const 0))
+      (loop $find
+        (local.set $t (call $dequeue))
+        (if (ref.is_null (local.get $t))
+          (then (throw $fail (array.new_data $bytes $d_waiting (i32.const 0) (i32.const 49)))))
+        (br_if $find (call $dead (local.get $t))))
+      (call $switch_to (local.get $t))
+      (global.set $mode (i32.const 2))
+      (if (ref.eq (local.get $t) (local.get $program))
+        (then
+          (call_ref $main_fn (local.get $main))
+          (if (i32.ne (global.get $mode) (i32.const 1)) (then (return)))
+          (br $next)))
+      ;; A task `at_once` started: it ends done, suspended or failed.
+      (block $failed (result (ref null $bytes))
+        (try_table (catch $fail $failed)
+          (call_ref $task_fn (local.get $t)
+            (ref.cast (ref $task_fn) (struct.get $task $run (local.get $t)))))
+        (br $next))
+      (local.set $message)
+      (call $child_failed (local.get $t) (local.get $message))
+      (br $next)))
 
   ;; @sorts: build.rs puts the sort functions here, from rt_sort.wat.
 )

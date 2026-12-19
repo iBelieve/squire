@@ -1086,7 +1086,7 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 let method: std::rc::Rc<str> = format!("{name}.drop").into();
                 let resource = c.checker.type_info(name).is_some_and(|info| info.resource);
                 if resource && c.fns.contains_key(&method) {
-                    let func = c.instance(&method, vec![])?;
+                    let func = c.instance(&method, vec![], vec![])?;
                     let first = f.local(reference(rt::ty::bytes));
                     f.guarded(c, first, |f| {
                         f.emit(I::LocalGet(v));
