@@ -647,6 +647,7 @@ impl Module {
         let f = self
             .interp
             .globals
+            .get_mut()
             .get(&name)
             .cloned()
             .ok_or_else(|| format!("{name} has no value"))?;

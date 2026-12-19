@@ -2711,3 +2711,50 @@ fn some_functions_cannot_suspend() {
         ["type error: line 2: Int.t is a trait's method, and a trait's methods cannot suspend (not yet), but it calls yield_now (line 2), which can suspend"]
     );
 }
+
+#[test]
+fn probe_stack_per_level() {
+    // Smallest stack (in KiB) on which the deepest recursion runs.
+    let fits = |kib: usize| {
+        std::thread::Builder::new()
+            .stack_size(kib << 10)
+            .spawn(|| {
+                let program = "fn deep(n: Int) -> Int { if n == 0 { 0 } else { 1 + deep(n - 1) } }";
+                eval(&[program, "deep(190)"])
+            })
+            .unwrap()
+            .join()
+            .is_ok()
+    };
+    let (mut lo, mut hi) = (64usize, 65536usize);
+    while lo + 16 < hi {
+        let mid = (lo + hi) / 2;
+        // A child that overflows aborts the process: run each in a subprocess instead.
+        let ok = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::probe_stack_child", "--nocapture"])
+            .env("PROBE_KIB", mid.to_string())
+            .output()
+            .unwrap()
+            .status
+            .success();
+        if ok { hi = mid } else { lo = mid }
+    }
+    let _ = fits;
+    println!("PROBE: deep(190) needs about {hi} KiB");
+}
+
+#[test]
+fn probe_stack_child() {
+    let Some(kib) = std::env::var("PROBE_KIB").ok() else { return };
+    let kib: usize = kib.parse().unwrap();
+    std::thread::Builder::new()
+        .stack_size(kib << 10)
+        .spawn(|| {
+            let program = "fn deep(n: Int) -> Int { if n == 0 { 0 } else { 1 + deep(n - 1) } }";
+            let out = eval(&[program, "deep(190)"]);
+            assert_eq!(out, ["190 : Int"]);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

@@ -20,7 +20,7 @@ fn interpret(source: &str) -> Run {
     let mut interp = Interp::default();
     interp.hoist_globals(&prelude);
     let error = interp.run_program(&program).err();
-    (std::mem::take(&mut interp.output), error)
+    (interp.output.take(), error)
 }
 
 fn engine() -> Engine {
@@ -1496,4 +1496,14 @@ fn a_world_s_resources_drop_as_in_the_repl() {
             "closing third",
         ]
     );
+}
+
+#[test]
+fn probe_async_interp() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/programs/async.sq")).unwrap();
+    for case in split_cases(&text) {
+        let c = case.clone();
+        let (out, err) = std::thread::Builder::new().stack_size(256 << 20).spawn(move || interpret(&c)).unwrap().join().unwrap();
+        println!("=====\n{}\nerror: {:?}", out.join("\n"), err);
+    }
 }

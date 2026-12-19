@@ -24,7 +24,7 @@ pub struct Builtin {
     pub doc: &'static str,
     /// Its type rule: the argument types to the result type.
     pub check: fn(&mut Checker, &[Ty]) -> Result<Ty, String>,
-    pub run: fn(&mut Interp, Vec<Value>) -> Result<Value, String>,
+    pub run: fn(&Interp, Vec<Value>) -> Result<Value, String>,
     /// How the compiler compiles a call of it (`compile::builtins`): every
     /// built-in has all three, so the interpreter and the compiler cannot
     /// differ in which there are.
