@@ -1435,6 +1435,77 @@ impl FnGen {
         self.drop_all(c, &temps, true)
     }
 
+    /// `take(place)` or `replace(place, new)`: put the new value (None for
+    /// take) in the place, leaving what it held on the stack.
+    fn change_place(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[Expr]) -> Gen {
+        let ty = self.ty(c, e);
+        let val = c.val(&ty);
+        // The place's object first, then the new value, as for an
+        // assignment: nothing is taken until both are known.
+        let field = match &args[0] {
+            Expr::Var(_) => None,
+            Expr::Field(object, field) => {
+                let object_ty = self.ty(c, object);
+                let Lowered::Record { ty: st, fields } = c.lower(&object_ty) else {
+                    return Err(format!("a {object_ty} has no fields"));
+                };
+                let index = fields
+                    .iter()
+                    .position(|(f, _)| f == field)
+                    .ok_or_else(|| format!("{object_ty} has no field {field}"))?
+                    as u32;
+                self.expr(c, object)?;
+                let o = self.local(reference(st));
+                self.emit(I::LocalSet(o));
+                Some((o, st, index))
+            }
+            _ => return Err(format!("{name} changes a variable or a field")),
+        };
+        match args.get(1) {
+            Some(new) => self.take(c, new)?,
+            None => self.case(c, "None", &ty, None)?,
+        }
+        let new = self.local(val);
+        self.emit(I::LocalSet(new));
+        let old = self.local(val);
+        match (&args[0], field) {
+            (_, Some((o, st, index))) => {
+                note(|| format!("call {name} field"));
+                self.emit(I::LocalGet(o));
+                self.emit(I::StructGet {
+                    struct_type_index: st,
+                    field_index: index,
+                });
+                self.emit(I::LocalSet(old));
+                self.emit(I::LocalGet(o));
+                self.emit(I::LocalGet(new));
+                self.emit(I::StructSet {
+                    struct_type_index: st,
+                    field_index: index,
+                });
+            }
+            (Expr::Var(var), None) => {
+                note(|| format!("call {name} var"));
+                match self.lookup(var) {
+                    Some(binding) => {
+                        self.get(&binding);
+                        self.emit(I::LocalSet(old));
+                        self.set(&binding, new);
+                    }
+                    None => {
+                        self.get_global(c, var, &format!("{var} has no value yet"));
+                        self.emit(I::LocalSet(old));
+                        self.emit(I::LocalGet(new));
+                        self.set_global(c, var);
+                    }
+                }
+            }
+            _ => return Err(format!("{name} changes a variable or a field")),
+        }
+        self.emit(I::LocalGet(old));
+        Ok(())
+    }
+
     fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[Expr]) -> Gen {
         if let Expr::Var(name) = callee {
             let is_local = self.lookup(name).is_some();
@@ -1458,6 +1529,9 @@ impl FnGen {
                 if c.checker.case_type(name).is_some() || built_in_case(name).is_some() {
                     let ty = self.ty(c, e);
                     return self.case(c, name, &ty, args.first());
+                }
+                if crate::builtins::is_place_form(name, args.len()) {
+                    return self.change_place(c, e, name, args);
                 }
                 // `drop(x)`: end it now.
                 if &**name == "drop"

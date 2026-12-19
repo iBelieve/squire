@@ -1106,6 +1106,40 @@ impl Interp {
                 };
                 Ok(Value::Case(name.into(), value))
             }
+            // `take(x.f)`, `replace(x.f, new)`: change the place, for what
+            // it held.
+            None if builtins::is_place_form(name, args.len()) => {
+                // The place's object first, then the new value, as for an
+                // assignment: nothing is taken until both are known.
+                let object = match args[0] {
+                    Expr::Field(base, field) => match self.expr(base, env)? {
+                        Value::Object(object) => Some(object),
+                        _ => return self.fail(format!("only an object's fields can change, not .{field}")),
+                    },
+                    _ => None,
+                };
+                let new = match args.get(1) {
+                    Some(value) => self.take(value, env)?,
+                    None => Value::Case("None".into(), None),
+                };
+                match args[0] {
+                    Expr::Var(var) => {
+                        let Some(old) = self.lookup(var, env) else {
+                            return self.fail(format!("{var} has no value yet"));
+                        };
+                        self.set(var, new, env);
+                        Ok(old)
+                    }
+                    Expr::Field(_, field) => {
+                        let object = object.expect("an object");
+                        match object.set(field, new) {
+                            Some(old) => Ok(old),
+                            None => self.fail(format!("{} has no field {field}", object.name)),
+                        }
+                    }
+                    _ => self.fail(format!("{name} changes a variable or a field")),
+                }
+            }
             // `drop(x)`: end the resource now.
             None if name == "drop" && args.len() == 1 => {
                 let value = self.take(args[0], env)?;

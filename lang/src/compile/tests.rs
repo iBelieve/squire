@@ -897,6 +897,10 @@ fn programs_cover_the_language() {
     for width in Width::ALL {
         wanted.insert(format!("integer {}", width.name()));
     }
+    for (name, _) in crate::builtins::PLACE_FORMS {
+        wanted.insert(format!("call {name} var"));
+        wanted.insert(format!("call {name} field"));
+    }
     // ...and each operator, indexing, loop and integer pattern on each
     // kind of type the checker takes, trying one of each.
     let mut checker = Checker::default();
