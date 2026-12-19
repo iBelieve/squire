@@ -9,6 +9,8 @@ Float: 1.5 1.5
 1.5
 Str: text text
 text
+Char: é é ['\'', '"', '\\', '\0', '\r', '\t']
+é
 Bytes: bytes([0x61, 0x62]) bytes([0x61, 0x62])
 bytes([0x61, 0x62])
 Range: 1..4 1..4
@@ -37,6 +39,8 @@ List<Float>: [2.5, -1.0, 0.1] [2.5, -1.0, 0.1]
 [2.5, -1.0, 0.1]
 List<Str>: ["b", "a", "c"] ["b", "a", "c"]
 ["b", "a", "c"]
+List<Char>: ['b', 'é', '\n'] ['b', 'é', '\n']
+['b', 'é', '\n']
 List<record>: [Rec { a: 1, b: "one" }, Rec { a: 2, b: "two" }] [Rec { a: 1, b: "one" }, Rec { a: 2, b: "two" }]
 [Rec { a: 1, b: "one" }, Rec { a: 2, b: "two" }]
 record: Rec { a: 1, b: "one" } Rec { a: 1, b: "one" }
@@ -55,6 +59,8 @@ Nil == true false true
 Bool == false true true
 Float == true false true
 Str == false true true
+Char == false true true
+List<Char> == false true true
 Bytes == true false true
 Range == true false true
 List<Int> == true false true
@@ -71,9 +77,14 @@ Result == false true true
 Float 3.5 -0.5 3.0 0.75 1.5 true true false false -1.5
 Float built-ins 1.5 2.0 1.5 1.4142135623730951 1.5 -2 1 3.0 2.5 42
 Str ab true true true false a b
-Str built-ins ["a", "b", "", "c"] x-y 5 ["h", "é"] él é
+Str built-ins ["a", "b", "", "c"] x-y 6 5 ['h', 'é'] é 195 é
 h
 é
+Char true true false false 233 a b 𝄞
+char c d e f g
+Char conversions 97 233 119070 97 97 233 119070 97
+StrBuilder xé 3 StrBuilder { bytes: bytes([0x78, 0xc3, 0xa9]) }
+bytes([0x68, 0xc3, 0xa9])
 Range 3 0 [2, 3, 4] 13
 0
 1
@@ -103,6 +114,12 @@ z ["z", "a", "c"]
 z
 a
 c
+List<Char> 3 b ['b', 'é', '\n', 'b', 'é', '\n'] ['é']
+z ['z', 'é', '\n']
+z
+é
+
+
 List<record> 2 Rec { a: 1, b: "one" } [Rec { a: 1, b: "one" }, Rec { a: 2, b: "two" }, Rec { a: 1, b: "one" }, Rec { a: 2, b: "two" }] [Rec { a: 2, b: "two" }]
 Rec { a: 9, b: "nine" } [Rec { a: 9, b: "nine" }, Rec { a: 2, b: "two" }]
 Rec { a: 9, b: "nine" }

@@ -1,0 +1,50 @@
+14 12 195 é hé Some(8) None true
+0 h 1
+1 é 2
+3 l 1
+4 l 1
+5 o 1
+6 , 1
+7   1
+8 w 1
+9 ö 2
+11 r 1
+12 l 1
+13 d 1
+true true true false false Some(5)
+[a b] [x ] [ x] []
+["a", "b", "", "c"] [] ["x"] [""] ["a"]
+a--b--c ba hello x
+Ok(42) Ok(-9223372036854775808) Ok(9223372036854775807) Ok(7) Ok(7)
+Err("\"9223372036854775808\" is not an Int") Err("\"-9223372036854775809\" is not an Int") Err("\"\" is not an Int") Err("\"-\" is not an Int") Err("\" 1\" is not an Int") Err("\"12a\" is not an Int") Err("\"1_000\" is not an Int")
+01234é 7 
+helloworld##
+true false true false true true
+true false true false é a
+1 2 3 4
+true true false true
+["let", "x1", "=", "42", "+", "y", "→", "z"]
+---
+error: slice: byte 2 is inside a character
+---
+error: slice: 2..9 is not within 0..6
+---
+error: char_at: byte 2 is inside a character
+---
+error: char_at: index 3 is out of range (the length is 3)
+---
+error: byte: index 3 is out of range (the length is 3)
+---
+error: byte: index -1 is out of range (the length is 3)
+---
+error: assert: replace: the text to replace is empty
+---
+error: char: -1 is not a character's code point
+---
+error: char: 1114112 is not a character's code point
+---
+error: char: 18446744073709551615 does not fit in an Int (-9223372036854775808 to 9223372036854775807)
+---
+error: u8: 8364 does not fit in a U8 (0 to 255)
+---
+error: push_str: lists and strings can hold at most 1048576 items

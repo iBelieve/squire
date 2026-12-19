@@ -100,7 +100,7 @@ pub const BUILTINS: &[Builtin] = &[
         name: "len",
         walks: false,
         compile: compiled::len,
-        doc: "len(x) -> Int       the length of a list, string, Bytes or range",
+        doc: "len(x) -> Int       the length of a list, Bytes or range, or of a string in bytes",
         check: |c, args| {
             arity(args, 1)?;
             match c.resolve(&args[0]) {
@@ -111,18 +111,69 @@ pub const BUILTINS: &[Builtin] = &[
                 )),
             }
         },
-        run: |interp, args| {
+        run: |_, args| {
             let len = match &args[0] {
                 Value::List(items) => items.borrow().len() as i64,
                 Value::Bytes(bytes) => bytes.borrow().len() as i64,
-                Value::Str(s) => {
-                    interp.charge_builtin(s.len())?;
-                    s.chars().count() as i64
-                }
+                Value::Str(s) => s.len() as i64,
                 Value::Range(start, end) => range_len(*start, *end),
                 _ => return Err("bad argument".into()),
             };
             Ok(Value::Int(len))
+        },
+    },
+    Builtin {
+        name: "byte",
+        walks: false,
+        compile: compiled::byte,
+        doc: "byte(s, i) -> U8    the byte at i of the string s's UTF-8",
+        check: |c, args| {
+            arity(args, 2)?;
+            c.want(&args[0], &Ty::Str, "the string")?;
+            c.want(&args[1], &Ty::Int, "the index")?;
+            Ok(Ty::Sized(Width::U8))
+        },
+        run: |_, args| {
+            let (Value::Str(s), Value::Int(i)) = (&args[0], &args[1]) else {
+                return Err("bad arguments".into());
+            };
+            let i = str_index(s, *i)?;
+            Ok(Value::of_bits(Width::U8, s.as_bytes()[i].into()))
+        },
+    },
+    Builtin {
+        name: "char_at",
+        walks: false,
+        compile: compiled::char_at,
+        doc: "char_at(s, i) -> Char   the character starting at byte i of the string s",
+        check: |c, args| {
+            arity(args, 2)?;
+            c.want(&args[0], &Ty::Str, "the string")?;
+            c.want(&args[1], &Ty::Int, "the index")?;
+            Ok(Ty::Char)
+        },
+        run: |_, args| {
+            let (Value::Str(s), Value::Int(i)) = (&args[0], &args[1]) else {
+                return Err("bad arguments".into());
+            };
+            let i = str_index(s, *i)?;
+            at_char(s, i)?;
+            Ok(Value::Char(s[i..].chars().next().expect("a character")))
+        },
+    },
+    Builtin {
+        name: "char_count",
+        walks: true,
+        compile: compiled::char_count,
+        doc: "char_count(s) -> Int   how many characters the string s holds (len(s) is its bytes)",
+        check: |c, args| {
+            arity(args, 1)?;
+            c.want(&args[0], &Ty::Str, "the string")?;
+            Ok(Ty::Int)
+        },
+        run: |_, args| match &args[0] {
+            Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
+            _ => Err("bad argument".into()),
         },
     },
     Builtin {
@@ -160,6 +211,27 @@ pub const BUILTINS: &[Builtin] = &[
         },
     },
     Builtin {
+        name: "push_str",
+        walks: true,
+        compile: compiled::push_str,
+        doc: "push_str(b, s)      add the UTF-8 bytes of the string s to the end of the Bytes b",
+        check: |c, args| {
+            arity(args, 2)?;
+            c.want(&args[0], &Ty::Bytes, "the Bytes")?;
+            c.want(&args[1], &Ty::Str, "the string")?;
+            Ok(Ty::Nil)
+        },
+        run: |_, args| {
+            let (Value::Bytes(bytes), Value::Str(s)) = (&args[0], &args[1]) else {
+                return Err("bad arguments".into());
+            };
+            let mut bytes = bytes.borrow_mut();
+            Interp::check_len(bytes.len() + s.len())?;
+            bytes.extend_from_slice(s.as_bytes());
+            Ok(Value::Nil)
+        },
+    },
+    Builtin {
         name: "pop",
         walks: false,
         compile: compiled::pop,
@@ -192,7 +264,7 @@ pub const BUILTINS: &[Builtin] = &[
             match c.resolve(&args[0]) {
                 Ty::Range => Ok(Ty::list(Ty::Int)),
                 Ty::Bytes => Ok(Ty::list(Ty::Sized(Width::U8))),
-                Ty::Str => Ok(Ty::list(Ty::Str)),
+                Ty::Str => Ok(Ty::list(Ty::Char)),
                 ty @ Ty::List(_) => Ok(ty),
                 ty => Err(format!("takes a range, string or list, not {}", c.display(&ty))),
             }
@@ -205,7 +277,7 @@ pub const BUILTINS: &[Builtin] = &[
                     interp.charge_builtin(len as usize)?;
                     (*start..*end).map(Value::Int).collect()
                 }
-                Value::Str(s) => s.chars().map(|c| Value::str(&c.to_string())).collect(),
+                Value::Str(s) => s.chars().map(Value::Char).collect(),
                 Value::List(items) => items.borrow().clone(),
                 Value::Bytes(bytes) => bytes
                     .borrow()
@@ -220,18 +292,21 @@ pub const BUILTINS: &[Builtin] = &[
         name: "int",
         walks: true,
         compile: compiled::int,
-        doc: "int(x) -> Int       an integer, a Float (rounded toward zero) or a Str as an Int",
+        doc: "int(x) -> Int       an integer, a Float (rounded toward zero), a Char's code point or a Str as an Int",
         check: |c, args| {
             arity(args, 1)?;
             match c.resolve(&args[0]) {
                 _ if c.is_integer(&args[0]) => Ok(Ty::Int),
-                Ty::Float | Ty::Str => Ok(Ty::Int),
-                ty => Err(format!("takes an integer, Float or Str, not {}", c.display(&ty))),
+                Ty::Float | Ty::Char | Ty::Str => Ok(Ty::Int),
+                ty => Err(format!(
+                    "takes an integer, Float, Char or Str, not {}",
+                    c.display(&ty)
+                )),
             }
         },
         run: |_, args| match &args[0] {
             Value::Int(n) => Ok(Value::Int(*n)),
-            Value::Sized(..) => convert(&args[0], Width::S64),
+            Value::Sized(..) | Value::Char(_) => convert(&args[0], Width::S64),
             Value::Float(x) if x.is_finite() && x.abs() < 9.2e18 => Ok(Value::Int(*x as i64)),
             Value::Float(x) => Err(format!("{x} does not fit in an Int")),
             Value::Str(s) => s
@@ -398,7 +473,7 @@ pub const BUILTINS: &[Builtin] = &[
         name: "slice",
         walks: true,
         compile: compiled::slice,
-        doc: "slice(x, start, end)   items start to end (not included) of a list, string or Bytes",
+        doc: "slice(x, start, end)   items start to end (not included) of a list, string (in bytes) or Bytes",
         check: |c, args| {
             arity(args, 3)?;
             c.want(&args[1], &Ty::Int, "the start")?;
@@ -431,10 +506,10 @@ pub const BUILTINS: &[Builtin] = &[
                     Ok(Value::bytes(bytes[start..end].to_vec()))
                 }
                 Value::Str(s) => {
-                    let (start, end) = bounds(s.chars().count())?;
-                    Ok(Value::str(
-                        &s.chars().skip(start).take(end - start).collect::<String>(),
-                    ))
+                    let (start, end) = bounds(s.len())?;
+                    at_char(s, start)?;
+                    at_char(s, end)?;
+                    Ok(Value::str(&s[start..end]))
                 }
                 _ => Err("bad argument".into()),
             }
@@ -511,6 +586,27 @@ pub const BUILTINS: &[Builtin] = &[
         doc: "s32(x) -> S32       an integer as an S32",
         check: |c, args| to_width(c, args, Width::S32),
         run: |_, args| convert(&args[0], Width::S32),
+    },
+    Builtin {
+        name: "char",
+        walks: false,
+        compile: compiled::char,
+        doc: "char(n) -> Char     the character with code point n; an error if there is none",
+        check: |c, args| {
+            arity(args, 1)?;
+            integer(c, &args[0], "the code point")?;
+            Ok(Ty::Char)
+        },
+        run: |_, args| {
+            let Value::Int(n) = convert(&args[0], Width::S64)? else {
+                return Err("bad argument".into());
+            };
+            u32::try_from(n)
+                .ok()
+                .and_then(char::from_u32)
+                .map(Value::Char)
+                .ok_or_else(|| format!("{n} is not a character's code point"))
+        },
     },
     Builtin {
         name: "signed",
@@ -730,6 +826,22 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, args| write(&args, false),
     },
 ];
+/// Byte `i` of `s`, if it has one.
+fn str_index(s: &str, i: i64) -> Result<usize, String> {
+    match usize::try_from(i) {
+        Ok(i) if i < s.len() => Ok(i),
+        _ => Err(format!("index {i} is out of range (the length is {})", s.len())),
+    }
+}
+
+/// That byte `i` of `s` starts a character (or is its end).
+fn at_char(s: &str, i: usize) -> Result<(), String> {
+    match s.is_char_boundary(i) {
+        true => Ok(()),
+        false => Err(format!("byte {i} is inside a character")),
+    }
+}
+
 fn arity(args: &[Ty], n: usize) -> Result<(), String> {
     if args.len() == n {
         return Ok(());
@@ -761,18 +873,26 @@ fn integer(c: &mut Checker, ty: &Ty, what: &str) -> Result<Ty, String> {
     Err(format!("{what} should be an integer, not {}", c.display(ty)))
 }
 
-/// The type rule of a conversion to `width`: from any integer.
+/// The type rule of a conversion to `width`: from any integer, or a
+/// Char (its code point).
 fn to_width(c: &mut Checker, args: &[Ty], width: Width) -> Result<Ty, String> {
     arity(args, 1)?;
+    if c.resolve(&args[0]) == Ty::Char {
+        return Ok(width.ty());
+    }
     // (A literal argument was checked as a `width` already.)
-    integer(c, &args[0], "the argument")?;
+    integer(c, &args[0], "the argument or a Char")?;
     Ok(width.ty())
 }
 
-/// The integer `value` as a `width`, if it fits.
+/// The integer `value` (or a Char's code point) as a `width`, if it fits.
 fn convert(value: &Value, width: Width) -> Result<Value, String> {
-    let Some((_, n)) = value.int() else {
-        return Err("bad argument".into());
+    let n = match value {
+        Value::Char(c) => i128::from(u32::from(*c)),
+        value => match value.int() {
+            Some((_, n)) => n,
+            None => return Err("bad argument".into()),
+        },
     };
     Value::of_int(width, n).ok_or_else(|| {
         format!(

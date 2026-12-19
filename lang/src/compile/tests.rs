@@ -165,7 +165,7 @@ fn strings() {
     agree(
         r#"
 let s = "héllo, wörld"
-print(s, len(s), s[1], slice(s, 1, 4), s + "!", "{s} has {len(s)} letters")
+print(s, len(s), s.char_at(1), slice(s, 1, 4), s + "!", "{s} has {len(s)} bytes")
 print(split("a,b,,c", ","), join(["x", "y", "z"], "-"), list("añb"), str(42) + str(1.5))
 print(["quote\"d", "new\nline", "tab\t"], "a" == "a", "a" != "b", "b" > "a")
 for c in "hé!" { print(c) }
@@ -178,8 +178,10 @@ print(sort(["b", "a", "c"]), min("x", "y"))
 #[test]
 fn string_errors() {
     for program in [
-        "print(\"abc\"[3])",
-        "print(\"abc\"[-1])",
+        "print(\"abc\".byte(3))",
+        "print(\"abc\".char_at(-1))",
+        "print(\"é\".char_at(1))",
+        "print(slice(\"é\", 0, 1))",
         "print(slice(\"abc\", 2, 1))",
         "print(split(\"abc\", \"\"))",
     ] {
@@ -912,6 +914,7 @@ fn programs_cover_the_language() {
         Ty::Bool,
         Ty::Int,
         Ty::Float,
+        Ty::Char,
         Ty::Str,
         Ty::Bytes,
         Ty::Range,
@@ -927,6 +930,7 @@ fn programs_cover_the_language() {
         Ty::Sized(Width::U8),
         Ty::Sized(Width::U64),
         Ty::Float,
+        Ty::Char,
         Ty::Str,
         Ty::named("Rec", vec![]),
     ] {
@@ -1080,7 +1084,7 @@ impl Arg {
             Arg::U8(n) => Value::of_bits(Width::U8, (*n).into()),
             Arg::F32(x) => Value::Float((*x).into()),
             Arg::F64(x) => Value::Float(*x),
-            Arg::Char(c) => Value::str(&c.to_string()),
+            Arg::Char(c) => Value::Char(*c),
             Arg::Str(s) => Value::str(s),
             Arg::Opt(None) => Value::Case("None".into(), None),
             Arg::Opt(Some(a)) => Value::Case("Some".into(), Some(Held::new(a.value(results)))),
@@ -1427,7 +1431,7 @@ fn a_world_s_errors_print_and_trap() {
     use Arg::*;
     let source = abi_source();
     let load_fails = source.replace("Host.nothing()", "Host.nothing()\nlet boom = [1][3]");
-    let cases: [(&str, Vec<Step>, &str); 4] = [
+    let cases: [(&str, Vec<Step>, &str); 3] = [
         (
             &source,
             vec![("calls", vec![]), ("fail", vec![S32(5)]), ("calls", vec![])],
@@ -1436,12 +1440,7 @@ fn a_world_s_errors_print_and_trap() {
         (
             &source,
             vec![("bad-char", vec![])],
-            "bad_char: error: echo_char: expected one character, not \"ab\"",
-        ),
-        (
-            &source,
-            vec![("bad-result", vec![])],
-            "bad_result: its result: expected one character, not \"\"",
+            "bad_char: error: char: 55296 is not a character's code point",
         ),
         (
             &load_fails,
@@ -1464,7 +1463,7 @@ print(\"nowhere\")
 
 fn calls() -> U32 {
     print(\"still nowhere\")
-    u32(Host.many(u8(1), 0.0, None, Dot, \"x\", true))
+    u32(Host.many(u8(1), 0.0, None, Dot, 'x', true))
 }
 ";
     // The world exports more: the file needs them all.
