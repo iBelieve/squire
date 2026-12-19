@@ -76,6 +76,9 @@ pub struct Func {
     pub name: String,
     pub params: Vec<AbiType>,
     pub result: Option<AbiType>,
+    /// Whether WIT says it is an `async func`: calling an async import
+    /// suspends, and only an async export can suspend.
+    pub is_async: bool,
 }
 
 /// Squire's words, which a WIT name cannot become.
@@ -223,6 +226,8 @@ impl Descriptor {
                 .map(|(t, p)| format!("{p}: {}", self.squire_type(t)))
                 .collect();
             let args: String = params.iter().map(|p| format!(", {p}")).collect();
+            // An async import's call can suspend.
+            let wait = if func.is_async { "await " } else { "" };
             match &func.interface {
                 Some(interface) => {
                     let ty = type_name(interface);
@@ -232,7 +237,7 @@ impl Descriptor {
                     }
                     _ = writeln!(
                         out,
-                        "fn {ty}.{}({}) -> {ret} {{ {HOST}({index}{args}) }}",
+                        "fn {ty}.{}({}) -> {ret} {{ {wait}{HOST}({index}{args}) }}",
                         func.name,
                         typed.join(", ")
                     );
@@ -241,7 +246,7 @@ impl Descriptor {
                     taken(&func.name)?;
                     _ = writeln!(
                         out,
-                        "fn {}({}) -> {ret} {{ {HOST}({index}{args}) }}",
+                        "fn {}({}) -> {ret} {{ {wait}{HOST}({index}{args}) }}",
                         func.name,
                         typed.join(", ")
                     );
@@ -306,8 +311,14 @@ pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, 
             what => format!("syntax error in {what}: {e}\n{text}"),
         })?;
         checker.allow_host = !what.is_empty();
+        checker.host_async = desc.imports.iter().map(|f| f.is_async).collect();
+        // The file's top-level code runs as the first export call starts.
+        checker.top_never = what.is_empty().then(|| {
+            "a module's top-level code runs when its first export is called, so it cannot suspend (not yet): move this into a function the export calls".to_string()
+        });
         let checked = checker.check_program(&block);
         checker.allow_host = false;
+        checker.top_never = None;
         checked.map_err(|e| match what {
             "" => format!("type error: {e}"),
             what => format!("type error in {what}: {e}\n{text}"),
@@ -319,7 +330,9 @@ pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, 
         let name = &func.name;
         let defined = checker.globals().get(name.as_str());
         let ok = defined.is_some_and(|g| {
-            g.kind == Kind::Fn && checker.zonk(&g.scheme.ty) == want.ty && g.scheme.params.is_empty()
+            g.kind == Kind::Fn
+                && checker.zonk(&g.scheme.ty).erased() == want.ty.erased()
+                && g.scheme.params.is_empty()
         });
         if !ok {
             let found = match defined {
@@ -328,6 +341,14 @@ pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, 
             };
             return Err(format!(
                 "the world exports {name}, so the file needs a function {name} : {want}{found}"
+            ));
+        }
+        if !func.is_async
+            && let Some(g) = defined
+            && g.scheme.suspends()
+        {
+            return Err(format!(
+                "type error: {name} suspends, but the world exports it as a func, not an async func: only an async func can wait"
             ));
         }
     }
@@ -376,6 +397,7 @@ impl Module {
         let f = self
             .interp
             .globals
+            .get_mut()
             .get(&name)
             .cloned()
             .ok_or_else(|| format!("{name} has no value"))?;
@@ -413,6 +435,7 @@ mod tests {
                 name: "print".into(),
                 params: vec![AbiType::String],
                 result: None,
+                is_async: false,
             }],
             exports: vec![
                 Func {
@@ -420,12 +443,14 @@ mod tests {
                     name: "add".into(),
                     params: vec![AbiType::String],
                     result: Some(item.clone()),
+                    is_async: false,
                 },
                 Func {
                     interface: Some("todos".into()),
                     name: "all".into(),
                     params: vec![],
                     result: Some(AbiType::List(Box::new(item))),
+                    is_async: false,
                 },
             ],
         }

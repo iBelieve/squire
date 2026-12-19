@@ -832,6 +832,13 @@ impl Parser<'_> {
         let op = match self.peek() {
             Tok::Minus => UnOp::Neg,
             Tok::Bang => UnOp::Not,
+            Tok::Await => {
+                self.next();
+                self.nest()?;
+                let operand = self.unary()?;
+                self.nesting -= 1;
+                return Ok(Expr::Await(Box::new(operand)));
+            }
             _ => return self.postfix(),
         };
         self.next();

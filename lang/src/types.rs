@@ -24,8 +24,9 @@ pub enum Ty {
     List(Rc<Ty>),
     /// `(Int, Str)`: two or more values, together.
     Tuple(Rc<[Ty]>),
-    /// Parameters and result.
-    Fn(Rc<[Ty]>, Rc<Ty>),
+    /// Parameters, result, and whether calling it can suspend the caller
+    /// (see [`Eff`]).
+    Fn(Rc<[Ty]>, Rc<Ty>, Eff),
     /// A record or enum, by name, with its type arguments:
     /// `Option<Int>`, `Contact`.
     Named(Rc<str>, Rc<[Ty]>),
@@ -34,6 +35,45 @@ pub enum Ty {
     /// A generic function's type parameter, by its index: inside the
     /// function a type of its own, and at each call whatever fits.
     Param(u32),
+}
+
+/// Whether calling a function can suspend: wait (for a timer, another
+/// component, another task) while other tasks run. Nothing in the source
+/// says so: the checker works it out (`crate::effects`), from what each
+/// function calls. A function that calls one it was passed suspends if
+/// that one does, so a function type in a top-level function's parameters
+/// is one of its effect parameters, chosen at each call like a type
+/// parameter: `List<T>.map` with a function that suspends suspends, and
+/// with one that does not, does not.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Eff {
+    /// Not known yet: a node of the checker's effect graph.
+    Node(u32),
+    /// It can suspend.
+    Suspends,
+    /// It suspends if any of these effect parameters (of the function
+    /// whose type or code this is) does; never, if there are none.
+    Params(Rc<[u32]>),
+}
+
+impl Eff {
+    /// It never suspends.
+    pub fn never() -> Eff {
+        Eff::Params(Rc::new([]))
+    }
+
+    pub fn is_never(&self) -> bool {
+        matches!(self, Eff::Params(p) if p.is_empty())
+    }
+
+    /// Whether it suspends, given whether each effect parameter does.
+    pub fn suspends_with(&self, effs: &[bool]) -> bool {
+        match self {
+            Eff::Suspends => true,
+            Eff::Params(ps) => ps.iter().any(|p| effs.get(*p as usize).copied().unwrap_or(true)),
+            Eff::Node(_) => true,
+        }
+    }
 }
 
 /// The size of an integer type, and whether it is signed. [`Width::S64`]
@@ -183,8 +223,35 @@ impl Ty {
         Ty::Tuple(parts.into())
     }
 
+    /// A function type that never suspends.
     pub fn func(params: Vec<Ty>, ret: Ty) -> Ty {
-        Ty::Fn(params.into(), Rc::new(ret))
+        Ty::Fn(params.into(), Rc::new(ret), Eff::never())
+    }
+
+    /// A function type with the effect `eff`.
+    pub fn func_eff(params: Vec<Ty>, ret: Ty, eff: Eff) -> Ty {
+        Ty::Fn(params.into(), Rc::new(ret), eff)
+    }
+
+    /// The type with every function's effect taken out (as never): what
+    /// it is as data, since a function value is the same whether it
+    /// suspends or not.
+    pub fn erased(&self) -> Ty {
+        match self {
+            Ty::List(item) => Ty::list(item.erased()),
+            Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(Ty::erased).collect()),
+            Ty::Fn(params, ret, _) => Ty::func(params.iter().map(Ty::erased).collect(), ret.erased()),
+            Ty::Named(name, args) => Ty::Named(name.clone(), args.iter().map(Ty::erased).collect()),
+            ty => ty.clone(),
+        }
+    }
+
+    /// The effect of calling it, if it is a function.
+    pub fn eff(&self) -> Option<&Eff> {
+        match self {
+            Ty::Fn(_, _, eff) => Some(eff),
+            _ => None,
+        }
     }
 
     pub fn named(name: &str, args: Vec<Ty>) -> Ty {
@@ -205,7 +272,7 @@ impl Ty {
             Ty::Var(_) => true,
             Ty::List(item) => item.has_vars(),
             Ty::Tuple(parts) => parts.iter().any(Ty::has_vars),
-            Ty::Fn(params, ret) => ret.has_vars() || params.iter().any(Ty::has_vars),
+            Ty::Fn(params, ret, _) => ret.has_vars() || params.iter().any(Ty::has_vars),
             Ty::Named(_, args) => args.iter().any(Ty::has_vars),
             _ => false,
         }
@@ -216,7 +283,7 @@ impl Ty {
         match self {
             Ty::List(item) => item.mentions(name),
             Ty::Tuple(parts) => parts.iter().any(|p| p.mentions(name)),
-            Ty::Fn(params, ret) => ret.mentions(name) || params.iter().any(|p| p.mentions(name)),
+            Ty::Fn(params, ret, _) => ret.mentions(name) || params.iter().any(|p| p.mentions(name)),
             Ty::Named(n, args) => **n == *name || args.iter().any(|a| a.mentions(name)),
             _ => false,
         }
@@ -261,7 +328,7 @@ impl fmt::Display for Show<'_> {
                 }
                 f.write_str(")")
             }
-            Ty::Fn(params, ret) => {
+            Ty::Fn(params, ret, _) => {
                 f.write_str("fn(")?;
                 for (i, param) in params.iter().enumerate() {
                     if i > 0 {
@@ -312,6 +379,8 @@ pub struct Scheme {
     /// The traits each type parameter must have: `fn<T: Show>`.
     pub bounds: Bounds,
     pub ty: Ty,
+    /// How many effect parameters it has: [`Eff::Params`] indexes them.
+    pub effects: u32,
 }
 
 /// The traits each of a function's type parameters must have, by index.
@@ -323,7 +392,14 @@ impl Scheme {
             params: Rc::new([]),
             bounds: Rc::new([]),
             ty,
+            effects: 0,
         }
+    }
+
+    /// Whether calling it suspends whatever it is passed: its effect is
+    /// [`Eff::Suspends`].
+    pub fn suspends(&self) -> bool {
+        matches!(self.ty.eff(), Some(Eff::Suspends))
     }
 
     /// Whether its type or its bounds mention the type or trait `name`.
@@ -334,8 +410,18 @@ impl Scheme {
 
 impl fmt::Display for Scheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.show_type(f)?;
+        if self.suspends() {
+            f.write_str(", suspends")?;
+        }
+        Ok(())
+    }
+}
+
+impl Scheme {
+    fn show_type(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.params.is_empty() {
-            return self.ty.fmt(f);
+            return fmt::Display::fmt(&self.ty, f);
         }
         // `fn<T: Show, U>(...)`
         let text = self.ty.show(&self.params).to_string();
@@ -368,14 +454,18 @@ mod tests {
             params: Rc::new(["T".into()]),
             bounds: Rc::new([Rc::new([])]),
             ty: Ty::func(vec![Ty::list(Ty::Param(0))], Ty::Param(0)),
+            effects: 0,
         };
         assert_eq!(scheme.to_string(), "fn<T>(List<T>) -> T");
         let scheme = Scheme {
             params: Rc::new(["T".into(), "U".into()]),
             bounds: Rc::new([Rc::new(["Show".into(), "Eq".into()]), Rc::new([])]),
             ty: Ty::func(vec![Ty::Param(0), Ty::Param(1)], Ty::Str),
+            effects: 0,
         };
         assert_eq!(scheme.to_string(), "fn<T: Show + Eq, U>(T, U) -> Str");
+        let waits = Scheme::mono(Ty::func_eff(vec![Ty::Int], Ty::Nil, Eff::Suspends));
+        assert_eq!(waits.to_string(), "fn(Int), suspends");
         assert_eq!(
             Ty::result(Ty::option(Ty::Int), Ty::Str).to_string(),
             "Result<Option<Int>, Str>"
