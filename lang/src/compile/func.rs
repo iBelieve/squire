@@ -47,6 +47,21 @@ pub(super) enum Binding {
 /// (wasmparser's limit, which Wasmtime uses).
 const MAX_LOCALS: usize = 50_000;
 
+/// The runtime's functions that always fail (throw `$fail`).
+const NEVER_RETURN: [u32; 11] = [
+    rt::func::fail,
+    rt::func::fail_assert,
+    rt::func::fail_overflow,
+    rt::func::fail_div0,
+    rt::func::fail_index,
+    rt::func::fail_walked,
+    rt::func::fail_pop,
+    rt::func::fail_too_long,
+    rt::func::fail_too_long_in,
+    rt::func::fail_slice,
+    rt::func::fail_slice_in,
+];
+
 /// A list a loop walks: its local and struct type, and the local that is
 /// 1 until the walk ends.
 #[derive(Clone, Copy)]
@@ -148,7 +163,14 @@ impl FnGen {
     }
 
     pub(super) fn emit(&mut self, i: I<'static>) {
+        // A call that always fails does not come back: saying so keeps
+        // values the code around it uses out of the stack (Cranelift keeps
+        // what lives across a call in memory, even on a path rarely taken).
+        let fails = matches!(i, I::Call(func) if NEVER_RETURN.contains(&func));
         self.code.push(i);
+        if fails {
+            self.code.push(I::Unreachable);
+        }
     }
 
     /// How many instructions so far.
@@ -1366,7 +1388,9 @@ impl FnGen {
                 self.expr(c, right)?;
                 // A number known here can make the check for overflow simpler.
                 let known = match &**right {
-                    Expr::Int(n, _) => i64::try_from(*n).ok(),
+                    // As the i64 it is held as (a U64's bits).
+                    Expr::Int(n, _) => Some(*n as i64),
+                    Expr::Var(name) if self.lookup(name).is_none() => c.consts.get(name).copied(),
                     _ => None,
                 };
                 self.binary_known(c, *op, &lty, &rty, known)?;
@@ -1708,6 +1732,11 @@ impl FnGen {
     fn var(&mut self, c: &mut Compiler, name: &Rc<str>, ty: &Ty) -> Gen {
         if let Some(binding) = self.lookup(name) {
             self.get(&binding);
+            return Ok(());
+        }
+        // A constant is its value: it has one before any code can run.
+        if let Some(&n) = c.consts.get(name) {
+            self.emit(I::I64Const(n));
             return Ok(());
         }
         if c.globals.contains_key(name) {
@@ -2334,6 +2363,10 @@ impl FnGen {
         note(|| format!("binary {op} {} {}", kind(c.checker, ty), kind(c.checker, right)));
         if let (Some(width), Some(by)) = (ty.width(), right.width()) {
             if width == Width::S64 && by == Width::S64 && ints::inline_int(self, op, known) {
+                return Ok(());
+            }
+            if width != Width::S64 && matches!(op, Add | Sub | Mul | Div | Rem) {
+                ints::inline_sized(c, self, op, width, known);
                 return Ok(());
             }
             return ints::binary(c, self, op, width, by);
