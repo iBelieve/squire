@@ -19,7 +19,9 @@
 //! egress instance was granted, and nothing else.
 //!
 //! Its `squire` command starts the Squire language's REPL, a component the
-//! graph links to the shell (`squire:lang/repl`, see `repl.rs`).
+//! graph links to the shell (`squire:lang/repl`, see `repl.rs`), and
+//! `squire build` compiles a Squire program in storage, through the same
+//! component (`squire:lang/compiler`), to a component that `run` starts.
 //!
 //! For the storage milestone it imports the clock, for `uptime`; storage,
 //! through the store component: the zones, and folder and file handles
@@ -65,6 +67,7 @@ use editor::{Edit, Editor};
 use repl::{Entered, Repl};
 use squire::clock::clock;
 use squire::console::console::print;
+use squire::lang::compiler;
 use squire::launch::launcher::{self, Component, Instance};
 use squire::random::entropy;
 use squire::serial::port;
@@ -90,8 +93,8 @@ const GIVES: [&str; 3] = [
 
 /// The commands that use the shell's folder: when one fails, the store may
 /// have restarted.
-const STORAGE_COMMANDS: [&str; 12] = [
-    "ls", "cd", "cat", "write", "mkdir", "rm", "mv", "versions", "revert", "run", "spawn", "zone",
+const STORAGE_COMMANDS: [&str; 13] = [
+    "ls", "cd", "cat", "write", "mkdir", "rm", "mv", "versions", "revert", "run", "spawn", "zone", "squire",
 ];
 
 /// The most bytes `cat` prints.
@@ -183,13 +186,14 @@ fn write(text: &str) {
 }
 
 /// The help text.
-const HELP: [&str; 25] = [
+const HELP: [&str; 26] = [
     "commands:",
     "  help              this list",
     "  echo TEXT         print TEXT",
     "  random [N]        N random bytes from the entropy device (16; at most 256)",
     "  fetch URL         GET an https:// URL, if the shell was granted its host",
     "  squire            the Squire language's REPL (:quit to come back)",
+    "  squire build FILE.sq [OUT.wasm]   compile a Squire program, for run",
     "  uptime            time since boot",
     "storage (paths are relative to the folder you are in):",
     "  ls [PATH]         what is in a folder",
@@ -291,12 +295,18 @@ impl State {
             "run" => self.start(args, false),
             "spawn" => self.start(args, true),
             "stop" => self.stop(args),
+            "squire" => match args {
+                ["build", source] => self.build(source, &wasm_name(source)),
+                ["build", source, out] => self.build(source, out),
+                _ => Err("squire takes nothing (for the REPL), or build FILE.sq [OUT.wasm]".into()),
+            },
             other => return vec![format!("unknown command: {other} (try help)")],
         };
         match result {
             Ok(lines) => lines,
             Err(e) => {
-                let mut lines = vec![format!("{verb}: {e}")];
+                // A compile error can take more than one line.
+                let mut lines: Vec<String> = format!("{verb}: {e}").lines().map(String::from).collect();
                 if STORAGE_COMMANDS.contains(&verb) {
                     lines.extend(self.check_storage());
                 }
@@ -468,6 +478,24 @@ impl State {
         Ok(lines)
     }
 
+    /// Compile the Squire program in the file `source` to a component, and
+    /// save it as the file `out`.
+    fn build(&self, source: &str, out: &str) -> Result<Vec<String>, String> {
+        let here = self.here()?;
+        let file = here.open_file(source, false)?;
+        let text = String::from_utf8(file.read()?).map_err(|_| format!("{source} is not UTF-8 text"))?;
+        let start = clock::now();
+        let wasm = compiler::build(&text)?;
+        let ms = (clock::now() - start) / 1_000_000;
+        let file = here.open_file(out, true)?;
+        let version = file.write(&wasm)?;
+        Ok(vec![format!(
+            "built {} version {version} ({} KiB) in {ms} ms: run {out} runs it",
+            name_of(&file, out),
+            wasm.len().div_ceil(1024)
+        )])
+    }
+
     fn stop(&mut self, args: &[&str]) -> Result<Vec<String>, String> {
         let name = one(args, "stop takes an instance's name")?;
         self.forget_done();
@@ -494,6 +522,12 @@ fn one<'a>(args: &[&'a str], usage: &str) -> Result<&'a str, String> {
         [arg] => Ok(arg),
         _ => Err(usage.into()),
     }
+}
+
+/// `fib.wasm` for `fib.sq`, and `notes.wasm` for `notes`: where `squire
+/// build` saves the component, unless told.
+fn wasm_name(source: &str) -> String {
+    format!("{}.wasm", source.strip_suffix(".sq").unwrap_or(source))
 }
 
 /// The links to give a component with `imports`: those of [`GIVES`] it
@@ -663,5 +697,7 @@ mod tests {
         assert_eq!(long.last().unwrap(), "(10 more bytes)");
         assert_eq!(one(&["a"], "usage"), Ok("a"));
         assert_eq!(one(&[], "usage"), Err("usage".into()));
+        assert_eq!(wasm_name("fib.sq"), "fib.wasm");
+        assert_eq!(wasm_name("dir/notes"), "dir/notes.wasm");
     }
 }

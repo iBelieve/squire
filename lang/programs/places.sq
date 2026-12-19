@@ -1,0 +1,17 @@
+// take and replace: a var's or a var field's value, swapped for another.
+class Slot { var item: Option<Str>, var count: Int }
+fn swap_in(s: Slot, new: Str) -> Option<Str> { replace(s.item, Some(new)) }
+let s = Slot { item: Some("first"), count: 1 }
+print(take(s.item), s.item)
+print(swap_in(s, "second"), s.item)
+print(replace(s.count, 5), s.count)
+var maybe: Option<Int> = Some(7)
+print(take(maybe), maybe)
+var n = 1
+print(replace(n, 2) * 10 + n)
+fn local() -> Int {
+    var x: Option<Int> = Some(4)
+    let got = take(x)
+    match (got) { Some(v) => v + match x { Some(_) => 100, None => 0 }, None => -1 }
+}
+print(local())

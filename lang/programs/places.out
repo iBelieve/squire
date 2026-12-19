@@ -1,0 +1,6 @@
+Some("first") None
+None Some("second")
+1 5
+Some(7) None
+12
+4

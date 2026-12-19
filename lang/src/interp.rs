@@ -1063,7 +1063,7 @@ impl Interp {
             }
             // `take(x.f)`, `replace(x.f, new)`: change the place, for what
             // it held.
-            None if matches!((name, args.len()), ("take", 1) | ("replace", 2)) => {
+            None if builtins::is_place_form(name, args.len()) => {
                 let new = match args.get(1) {
                     Some(value) => self.take(value, env)?,
                     None => Value::Case("None".into(), None),

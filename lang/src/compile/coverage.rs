@@ -1,0 +1,224 @@
+//! What the compiler compiled, for the test that the shared test programs
+//! (`lang/programs`) cover the whole language: every form of syntax, and
+//! every operator and built-in with every kind of type the checker lets
+//! it take. Those programs run through the interpreter and the compiler
+//! both, so a feature one of them lacks fails the tests.
+//!
+//! The compiler notes each thing it compiles here; outside tests that
+//! does nothing.
+
+use crate::ast::{Callee, Expr, Pattern, Piece, StmtKind, Target};
+use crate::check::{Body, Checker};
+use crate::types::Ty;
+
+#[cfg(test)]
+thread_local! {
+    static SEEN: std::cell::RefCell<Option<std::collections::BTreeSet<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Note that the compiler compiled `what`, if a test is watching.
+#[cfg(test)]
+pub fn note(what: impl FnOnce() -> String) {
+    SEEN.with(|seen| {
+        if let Some(seen) = &mut *seen.borrow_mut() {
+            seen.insert(what());
+        }
+    });
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub fn note(_: impl FnOnce() -> String) {}
+
+/// Watch what the compiler compiles (on this thread) from now on.
+#[cfg(test)]
+pub fn watch() {
+    SEEN.with(|seen| *seen.borrow_mut() = Some(Default::default()));
+}
+
+/// What it compiled since [`watch`].
+#[cfg(test)]
+pub fn seen() -> std::collections::BTreeSet<String> {
+    SEEN.with(|seen| seen.borrow_mut().take().unwrap_or_default())
+}
+
+/// The kind of a type, as coverage counts them: each type, but a list by
+/// what it holds, a function as any function, and a named type by what
+/// kind of type it is.
+pub fn kind(checker: &Checker, ty: &Ty) -> String {
+    match ty {
+        Ty::Nil => "Nil".into(),
+        Ty::Bool => "Bool".into(),
+        Ty::Int => "Int".into(),
+        Ty::Sized(width) => width.name().into(),
+        Ty::Float => "Float".into(),
+        Ty::Str => "Str".into(),
+        Ty::Bytes => "Bytes".into(),
+        Ty::Range => "Range".into(),
+        Ty::List(item) => format!("List<{}>", kind(checker, item)),
+        Ty::Fn(..) => "fn".into(),
+        Ty::Named(name, _) if matches!(&**name, "Option" | "Result") => name.to_string(),
+        Ty::Named(name, _) => match checker.type_info(name) {
+            Some(info) if info.resource => "resource".into(),
+            Some(info) if info.class => "class".into(),
+            Some(info) => match info.body {
+                Body::Record(_) => "record".into(),
+                Body::Enum(_) => "enum".into(),
+            },
+            None => format!("unknown type {name}"),
+        },
+        Ty::Var(_) | Ty::Param(_) => "unknown".into(),
+    }
+}
+
+/// Every form of expression, statement, pattern and call: what
+/// [`expr`], [`stmt`], [`pattern`], [`callee`] and [`piece`] name. Each of
+/// those matches without a catch-all, so syntax added to the language
+/// does not build until it is named, and listed here.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const FORMS: &[&str] = &[
+    "expr nil",
+    "expr Bool",
+    "expr integer",
+    "expr Float",
+    "expr Str",
+    "expr list",
+    "expr name",
+    "expr unary",
+    "expr binary",
+    "expr and",
+    "expr or",
+    "expr range",
+    "expr call",
+    "expr constructor call",
+    "expr method call",
+    "expr index",
+    "expr block",
+    "expr if",
+    "expr if else",
+    "expr while",
+    "expr for",
+    "expr fn",
+    "expr interpolation",
+    "expr record",
+    "expr record with base",
+    "expr field",
+    "expr match",
+    "expr ?",
+    "stmt let",
+    "stmt var",
+    "stmt type",
+    "stmt trait",
+    "stmt impl",
+    "stmt fn",
+    "stmt assign name",
+    "stmt assign name op",
+    "stmt assign index",
+    "stmt assign index op",
+    "stmt assign field",
+    "stmt assign field op",
+    "stmt return",
+    "stmt return value",
+    "stmt break",
+    "stmt continue",
+    "stmt expr",
+    "pattern _",
+    "pattern name",
+    "pattern integer",
+    "pattern Str",
+    "pattern Bool",
+    "pattern case",
+    "pattern case holding",
+    "callee built-in",
+    "callee method",
+    "callee static",
+    "callee trait",
+    "piece text",
+    "piece code",
+];
+
+pub fn expr(e: &Expr) -> &'static str {
+    match e {
+        Expr::Nil => "expr nil",
+        Expr::Bool(_) => "expr Bool",
+        Expr::Int(..) => "expr integer",
+        Expr::Float(_) => "expr Float",
+        Expr::Str(_) => "expr Str",
+        Expr::List(_) => "expr list",
+        Expr::Var(_) => "expr name",
+        Expr::Unary(..) => "expr unary",
+        Expr::Binary(..) => "expr binary",
+        Expr::And(..) => "expr and",
+        Expr::Or(..) => "expr or",
+        Expr::Range(..) => "expr range",
+        Expr::Call(_, _, new) if new.borrow().is_some() => "expr constructor call",
+        Expr::Call(..) => "expr call",
+        Expr::Method(..) => "expr method call",
+        Expr::Index(..) => "expr index",
+        Expr::Block(_) => "expr block",
+        Expr::If(_, _, None) => "expr if",
+        Expr::If(_, _, Some(_)) => "expr if else",
+        Expr::While(..) => "expr while",
+        Expr::For(..) => "expr for",
+        Expr::Fn(_) => "expr fn",
+        Expr::Interp(_) => "expr interpolation",
+        Expr::Record(_, _, None) => "expr record",
+        Expr::Record(_, _, Some(_)) => "expr record with base",
+        Expr::Field(..) => "expr field",
+        Expr::Match(..) => "expr match",
+        Expr::Try(_) => "expr ?",
+    }
+}
+
+pub fn stmt(kind: &StmtKind) -> &'static str {
+    match kind {
+        StmtKind::Let(_, _, _, mutable) if mutable.0 => "stmt var",
+        StmtKind::Let(..) => "stmt let",
+        StmtKind::Type(_) => "stmt type",
+        StmtKind::Trait(_) => "stmt trait",
+        StmtKind::Impl(_) => "stmt impl",
+        StmtKind::Fn(_) => "stmt fn",
+        StmtKind::Assign(target, op, _) => match (target, op.is_some()) {
+            (Target::Var(_), false) => "stmt assign name",
+            (Target::Var(_), true) => "stmt assign name op",
+            (Target::Index(..), false) => "stmt assign index",
+            (Target::Index(..), true) => "stmt assign index op",
+            (Target::Field(..), false) => "stmt assign field",
+            (Target::Field(..), true) => "stmt assign field op",
+        },
+        StmtKind::Return(None) => "stmt return",
+        StmtKind::Return(Some(_)) => "stmt return value",
+        StmtKind::Break => "stmt break",
+        StmtKind::Continue => "stmt continue",
+        StmtKind::Expr(_) => "stmt expr",
+    }
+}
+
+pub fn pattern(p: &Pattern) -> &'static str {
+    match p {
+        Pattern::Any => "pattern _",
+        Pattern::Bind(_) => "pattern name",
+        Pattern::Int(_) => "pattern integer",
+        Pattern::Str(_) => "pattern Str",
+        Pattern::Bool(_) => "pattern Bool",
+        Pattern::Case(_, None) => "pattern case",
+        Pattern::Case(_, Some(_)) => "pattern case holding",
+    }
+}
+
+pub fn callee(callee: &Callee) -> &'static str {
+    match callee {
+        Callee::Builtin => "callee built-in",
+        Callee::Method(_) => "callee method",
+        Callee::Static(_) => "callee static",
+        Callee::Trait(_) => "callee trait",
+    }
+}
+
+pub fn piece(piece: &Piece) -> &'static str {
+    match piece {
+        Piece::Text(_) => "piece text",
+        Piece::Code(_) => "piece code",
+    }
+}
