@@ -167,7 +167,7 @@ fn StrBuilder.push_char(self, c: Char) {
 }
 
 // How many bytes it holds so far.
-fn StrBuilder.len(self) -> Int {
+fn StrBuilder.byte_len(self) -> Int {
     len(self.bytes)
 }
 
@@ -179,18 +179,20 @@ fn StrBuilder.to_str(self) -> Str {
     }
 }
 
-// Strings. Positions in a string count its UTF-8 bytes, as len(s),
-// slice and s.byte(i) do: s.char_at(i) is the character starting at
-// byte i, and for c in s goes through its characters.
+// Strings. A string's methods say what they count: byte_len, byte_at,
+// byte_slice and byte_find count its UTF-8 bytes, and take constant time
+// (but byte_find, which searches); char_len, char_at, substring and find
+// count characters, walking the string. for c in s goes through its
+// characters.
 
 // Whether part's bytes are at byte at of the string.
-fn Str.holds_at(self, at: Int, part: Str) -> Bool {
-    if at < 0 || at + len(part) > len(self) {
+fn Str.holds_at_byte(self, at: Int, part: Str) -> Bool {
+    if at < 0 || at + part.byte_len() > self.byte_len() {
         return false
     }
     var i = 0
-    while i < len(part) {
-        if self.byte(at + i) != part.byte(i) {
+    while i < part.byte_len() {
+        if self.byte_at(at + i) != part.byte_at(i) {
             return false
         }
         i += 1
@@ -199,18 +201,18 @@ fn Str.holds_at(self, at: Int, part: Str) -> Bool {
 }
 
 fn Str.starts_with(self, part: Str) -> Bool {
-    self.holds_at(0, part)
+    self.holds_at_byte(0, part)
 }
 
 fn Str.ends_with(self, part: Str) -> Bool {
-    self.holds_at(len(self) - len(part), part)
+    self.holds_at_byte(self.byte_len() - part.byte_len(), part)
 }
 
 // Where part first starts in the string, from byte from on, in bytes.
-fn Str.find_from(self, part: Str, from: Int) -> Option<Int> {
+fn Str.byte_find_from(self, part: Str, from: Int) -> Option<Int> {
     var at = from
-    while at + len(part) <= len(self) {
-        if self.holds_at(at, part) {
+    while at + part.byte_len() <= self.byte_len() {
+        if self.holds_at_byte(at, part) {
             return Some(at)
         }
         at += 1
@@ -218,13 +220,23 @@ fn Str.find_from(self, part: Str, from: Int) -> Option<Int> {
     None
 }
 
-// Where part first starts in the string, in bytes.
+// Where part first starts in the string, in bytes: for byte_slice and
+// byte_at.
+fn Str.byte_find(self, part: Str) -> Option<Int> {
+    self.byte_find_from(part, 0)
+}
+
+// Where part first starts in the string, in characters: for substring
+// and char_at.
 fn Str.find(self, part: Str) -> Option<Int> {
-    self.find_from(part, 0)
+    match self.byte_find(part) {
+        Some(at) => Some(self.byte_slice(0, at).char_len())
+        None => None
+    }
 }
 
 fn Str.contains(self, part: Str) -> Bool {
-    match self.find(part) {
+    match self.byte_find(part) {
         Some(_) => true
         None => false
     }
@@ -232,23 +244,23 @@ fn Str.contains(self, part: Str) -> Bool {
 
 // The string with each `from` (which must not be empty) replaced by `to`.
 fn Str.replace(self, from: Str, to: Str) -> Str {
-    assert(len(from) > 0, "replace: the text to replace is empty")
+    assert(from.byte_len() > 0, "replace: the text to replace is empty")
     let out = StrBuilder()
     var at = 0
     var done = false
     while !done {
-        match self.find_from(from, at) {
+        match self.byte_find_from(from, at) {
             Some(found) => {
-                out.push(slice(self, at, found))
+                out.push(self.byte_slice(at, found))
                 out.push(to)
-                at = found + len(from)
+                at = found + from.byte_len()
             }
             None => {
                 done = true
             }
         }
     }
-    out.push(slice(self, at, len(self)))
+    out.push(self.byte_slice(at, self.byte_len()))
     out.to_str()
 }
 
@@ -256,19 +268,19 @@ fn Str.replace(self, from: Str, to: Str) -> Str {
 // return, form feed) at its start.
 fn Str.trim_start(self) -> Str {
     var start = 0
-    while start < len(self) && self.byte(start).is_ascii_whitespace() {
+    while start < self.byte_len() && self.byte_at(start).is_ascii_whitespace() {
         start += 1
     }
-    slice(self, start, len(self))
+    self.byte_slice(start, self.byte_len())
 }
 
 // The string without ASCII whitespace at its end.
 fn Str.trim_end(self) -> Str {
-    var end = len(self)
-    while end > 0 && self.byte(end - 1).is_ascii_whitespace() {
+    var end = self.byte_len()
+    while end > 0 && self.byte_at(end - 1).is_ascii_whitespace() {
         end -= 1
     }
-    slice(self, 0, end)
+    self.byte_slice(0, end)
 }
 
 // The string without ASCII whitespace at either end.
@@ -282,23 +294,23 @@ fn Str.lines(self) -> List<Str> {
     let out = []
     var start = 0
     var i = 0
-    while i < len(self) {
-        if self.byte(i) == u8('\n') {
+    while i < self.byte_len() {
+        if self.byte_at(i) == u8('\n') {
             var end = i
-            if end > start && self.byte(end - 1) == u8('\r') {
+            if end > start && self.byte_at(end - 1) == u8('\r') {
                 end -= 1
             }
-            out.push(slice(self, start, end))
+            out.push(self.byte_slice(start, end))
             start = i + 1
         }
         i += 1
     }
-    if start < len(self) {
-        var end = len(self)
-        if self.byte(end - 1) == u8('\r') {
+    if start < self.byte_len() {
+        var end = self.byte_len()
+        if self.byte_at(end - 1) == u8('\r') {
             end -= 1
         }
-        out.push(slice(self, start, end))
+        out.push(self.byte_slice(start, end))
     }
     out
 }
@@ -309,19 +321,19 @@ fn Str.parse_int(self) -> Result<Int, Str> {
     let bad = Err("\"{self}\" is not an Int")
     var i = 0
     var negative = false
-    if len(self) > 0 && (self.byte(0) == u8('-') || self.byte(0) == u8('+')) {
-        negative = self.byte(0) == u8('-')
+    if self.byte_len() > 0 && (self.byte_at(0) == u8('-') || self.byte_at(0) == u8('+')) {
+        negative = self.byte_at(0) == u8('-')
         i = 1
     }
-    if i == len(self) {
+    if i == self.byte_len() {
         return bad
     }
     // Counting down from 0 reaches the smallest Int, which has no
     // positive twin.
     var n = 0
     let smallest = -9223372036854775807 - 1
-    while i < len(self) {
-        let b = self.byte(i)
+    while i < self.byte_len() {
+        let b = self.byte_at(i)
         if b < u8('0') || b > u8('9') {
             return bad
         }

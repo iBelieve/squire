@@ -132,10 +132,6 @@ pub fn len(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
             len_field(f, list);
         }
         Ty::Bytes => len_field(f, rt::ty::buf),
-        Ty::Str => {
-            f.emit(I::ArrayLen);
-            f.emit(I::I64ExtendI32U);
-        }
         Ty::Range => {
             range_ends(f);
             f.emit(I::Call(rt::func::range_len));
@@ -145,8 +141,19 @@ pub fn len(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     Ok(())
 }
 
-pub fn byte(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
-    f.emit(I::Call(rt::func::str_byte));
+pub fn byte_len(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::ArrayLen);
+    f.emit(I::I64ExtendI32U);
+    Ok(())
+}
+
+pub fn char_len(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::char_len));
+    Ok(())
+}
+
+pub fn byte_at(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_byte_at));
     Ok(())
 }
 
@@ -155,8 +162,18 @@ pub fn char_at(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
     Ok(())
 }
 
-pub fn char_count(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
-    f.emit(I::Call(rt::func::char_count));
+pub fn char_at_byte(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_char_at_byte));
+    Ok(())
+}
+
+pub fn byte_slice(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_byte_slice));
+    Ok(())
+}
+
+pub fn substring(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_substring));
     Ok(())
 }
 
@@ -304,7 +321,6 @@ pub fn sort(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
 
 pub fn slice(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &tys[0] {
-        Ty::Str => f.emit(I::Call(rt::func::str_slice)),
         Ty::Bytes => f.emit(I::Call(rt::func::bytes_slice)),
         list @ Ty::List(_) => {
             let slice = helpers::list_slice(c, list);

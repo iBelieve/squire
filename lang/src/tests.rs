@@ -162,7 +162,7 @@ fn type_errors_stop_a_program_before_it_runs() {
     );
     assert_eq!(
         one("len(1)"),
-        "type error: len: takes a list, string, Bytes or range, not Int"
+        "type error: len: takes a list, Bytes or range, not Int"
     );
     assert_eq!(
         one("let print = 1"),
@@ -481,7 +481,7 @@ fn big_copies_count_as_many_steps() {
     // A walk of a long string pays for its length.
     let lines = eval(&[
         "let s = join(list(0..100000).map(fn(i) { \"x\" }), \"\")",
-        "while true { s.char_count() }",
+        "while true { s.char_len() }",
     ]);
     assert_eq!(
         lines,
@@ -556,13 +556,20 @@ fn let_names_a_value_and_var_a_variable() {
 #[test]
 fn strings_count_bytes_and_chars_are_their_own_type() {
     assert_eq!(one("'é'"), "'é' : Char");
-    assert_eq!(one("len(\"héllo\")"), "6 : Int");
-    assert_eq!(one("\"héllo\".char_count()"), "5 : Int");
+    assert_eq!(one("\"héllo\".byte_len()"), "6 : Int");
+    assert_eq!(one("\"héllo\".char_len()"), "5 : Int");
     assert_eq!(one("\"héllo\".char_at(1)"), "'é' : Char");
+    assert_eq!(one("\"héllo\".substring(1, 3)"), "\"él\" : Str");
+    assert_eq!(one("\"héllo\".find(\"l\")"), "Some(2) : Option<Int>");
+    assert_eq!(one("\"héllo\".byte_find(\"l\")"), "Some(3) : Option<Int>");
+    assert_eq!(
+        one("len(\"héllo\")"),
+        "type error: len: a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(a, b) or s.substring(a, b)"
+    );
     assert_eq!(one("list(\"hé\")"), "['h', 'é'] : List<Char>");
     assert_eq!(
         one("\"abc\"[0]"),
-        "type error: a string has no [i]: s.byte(i) is its byte i, s.char_at(i) the character starting there, and for c in s goes through its characters"
+        "type error: a string counts in bytes or in characters: say which, with s.byte_at(i) or s.char_at(i) (or for c in s)"
     );
     assert_eq!(one("'a' + 'b'").split(':').next(), Some("type error"));
     assert_eq!(one("'a' == \"a\"").split(':').next(), Some("type error"));
@@ -944,7 +951,7 @@ fn methods_belong_to_their_type() {
         eval(&[
             "fn f(xs: List<Int>) -> Int { xs.len() }",
             "fn List<T>.len(self) -> Str { \"x\" }",
-            "[f([1]) + 1, [1].len().len()]"
+            "[f([1]) + 1, [1].len().byte_len()]"
         ]),
         ["[2, 1] : List<Int>"]
     );
@@ -1740,7 +1747,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, List.contains, List.filter, List.find, List.get, List.map, List.reduce, List.reverse, List.sum, Option.unwrap_or, Str.contains, Str.ends_with, Str.find, Str.find_from, Str.holds_at, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
+            "and the prelude's: Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, List.contains, List.filter, List.find, List.get, List.map, List.reduce, List.reverse, List.sum, Option.unwrap_or, Str.byte_find, Str.byte_find_from, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
         ]
     );
 }

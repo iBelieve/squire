@@ -3038,7 +3038,7 @@ impl Checker {
                     Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Str => {
                         return Err(
-                            "a string has no [i]: s.byte(i) is its byte i, s.char_at(i) the character starting there, and for c in s goes through its characters"
+                            "a string counts in bytes or in characters: say which, with s.byte_at(i) or s.char_at(i) (or for c in s)"
                                 .into(),
                         );
                     }

@@ -1,4 +1,5 @@
-14 12 195 é hé Some(8) None true
+14 12 195 é l hé hél
+Some(7) Some(8) None None true é l
 0 h 1
 1 é 2
 3 l 1
@@ -11,7 +12,7 @@
 11 r 1
 12 l 1
 13 d 1
-true true true false false Some(5)
+true true true false false Some(5) true
 [a b] [x ] [ x] []
 ["a", "b", "", "c"] [] ["x"] [""] ["a"]
 a--b--c ba hello x
@@ -25,17 +26,23 @@ true false true false é a
 true true false true
 ["let", "x1", "=", "42", "+", "y", "→", "z"]
 ---
-error: slice: byte 2 is inside a character
+error: byte_slice: byte 2 is inside a character
 ---
-error: slice: 2..9 is not within 0..6
+error: byte_slice: 2..9 is not within 0..6
 ---
-error: char_at: byte 2 is inside a character
+error: substring: 2..9 is not within 0..5
 ---
-error: char_at: index 3 is out of range (the length is 3)
+error: substring: -1..2 is not within 0..5
 ---
-error: byte: index 3 is out of range (the length is 3)
+error: char_at_byte: byte 2 is inside a character
 ---
-error: byte: index -1 is out of range (the length is 3)
+error: char_at: index 5 is out of range (the length is 5)
+---
+error: char_at_byte: index 3 is out of range (the length is 3)
+---
+error: byte_at: index 3 is out of range (the length is 3)
+---
+error: byte_at: index -1 is out of range (the length is 3)
 ---
 error: assert: replace: the text to replace is empty
 ---

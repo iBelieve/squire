@@ -1,14 +1,15 @@
-// Strings: positions count UTF-8 bytes, characters, building, searching,
-// trimming, lines and parsing.
+// Strings: each method says whether it counts UTF-8 bytes or characters.
+// Characters, building, searching, trimming, lines and parsing.
 let s = "héllo, wörld"
-print(len(s), s.char_count(), s.byte(1), s.char_at(1), slice(s, 0, 3), s.find("wö"), s.find("x"), s.contains("llo"))
+print(s.byte_len(), s.char_len(), s.byte_at(1), s.char_at(1), s.char_at(2), s.byte_slice(0, 3), s.substring(0, 3))
+print(s.find("wö"), s.byte_find("wö"), s.find("x"), s.byte_find("x"), s.contains("llo"), s.char_at_byte(1), s.char_at_byte(3))
 var at = 0
-while at < len(s) {
-    let c = s.char_at(at)
+while at < s.byte_len() {
+    let c = s.char_at_byte(at)
     print(at, c, c.len_utf8())
     at += c.len_utf8()
 }
-print(s.starts_with("hé"), s.starts_with(""), s.ends_with("rld"), s.ends_with("x"), "ab".ends_with("abc"), s.find_from("o", 5))
+print(s.starts_with("hé"), s.starts_with(""), s.ends_with("rld"), s.ends_with("x"), "ab".ends_with("abc"), s.byte_find_from("o", 5), s.holds_at_byte(1, "é"))
 print("[" + "  a b \n".trim() + "]", "[" + " x ".trim_start() + "]", "[" + " x ".trim_end() + "]", "[" + " \t\r\n".trim() + "]")
 print("a\r\nb\n\nc\n".lines(), "".lines(), "x".lines(), "\n".lines(), "a\r".lines())
 print("a-b-c".replace("-", "--"), "aaa".replace("aa", "b"), "héllo".replace("é", "e"), "x".replace("y", "z"))
@@ -20,7 +21,7 @@ for i in 0..5 {
 }
 b.push_char('é')
 b.push("")
-print(b.to_str(), b.len(), StrBuilder().to_str())
+print(b.to_str(), b.byte_len(), StrBuilder().to_str())
 let word = StrBuilder()
 for c in "Hello, World 42" {
     if c.is_ascii_alphabetic() {
@@ -38,39 +39,46 @@ print(u8('7').is_ascii_digit(), u8('z').is_ascii_alphabetic(), u8('_').is_ascii_
 fn tokens(src: Str) -> List<Str> {
     let out = []
     var i = 0
-    while i < len(src) {
+    while i < src.byte_len() {
         let start = i
-        if src.byte(i).is_ascii_digit() {
-            while i < len(src) && src.byte(i).is_ascii_digit() {
+        if src.byte_at(i).is_ascii_digit() {
+            while i < src.byte_len() && src.byte_at(i).is_ascii_digit() {
                 i += 1
             }
-        } else if src.byte(i).is_ascii_alphabetic() {
-            while i < len(src) && src.byte(i).is_ascii_alphanumeric() {
+        } else if src.byte_at(i).is_ascii_alphabetic() {
+            while i < src.byte_len() && src.byte_at(i).is_ascii_alphanumeric() {
                 i += 1
             }
         } else {
-            i += src.char_at(i).len_utf8()
-            if src.char_at(start).is_ascii_whitespace() {
+            let c = src.char_at_byte(i)
+            i += c.len_utf8()
+            if c.is_ascii_whitespace() {
                 continue
             }
         }
-        out.push(slice(src, start, i))
+        out.push(src.byte_slice(start, i))
     }
     out
 }
 print(tokens("let x1 = 42 + y → z"))
 ---
-print(slice("héllo", 0, 2))
+print("héllo".byte_slice(0, 2))
 ---
-print(slice("héllo", 2, 9))
+print("héllo".byte_slice(2, 9))
 ---
-print("héllo".char_at(2))
+print("héllo".substring(2, 9))
 ---
-print("abc".char_at(3))
+print("héllo".substring(-1, 2))
 ---
-print("abc".byte(3))
+print("héllo".char_at_byte(2))
 ---
-print("abc".byte(-1))
+print("héllo".char_at(5))
+---
+print("abc".char_at_byte(3))
+---
+print("abc".byte_at(3))
+---
+print("abc".byte_at(-1))
 ---
 print("abc".replace("", "x"))
 ---

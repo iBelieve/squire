@@ -66,7 +66,10 @@
   (data $d_char "char: ")
   (data $d_push_str "push_str")
   (data $d_byte "byte ")
-  (data $d_byte_name "byte")
+  (data $d_byte_at "byte_at")
+  (data $d_byte_slice "byte_slice")
+  (data $d_substring "substring")
+  (data $d_char_at_byte "char_at_byte")
   (data $d_char_at "char_at")
   (data $d_inside " is inside a character")
   (data $d_overflow "Int overflow")
@@ -317,13 +320,18 @@
 
   ;; "slice: 2..9 is not within 0..4".
   (func $fail_slice (param $start i64) (param $end i64) (param $len i64)
+    (call $fail_slice_in (array.new_data $bytes $d_slice (i32.const 0) (i32.const 5))
+      (local.get $start) (local.get $end) (local.get $len)))
+
+  ;; "{who}: 2..9 is not within 0..4".
+  (func $fail_slice_in (param $who (ref null $bytes)) (param $start i64) (param $end i64) (param $len i64)
     (throw $fail
       (call $concat
         (call $concat
           (call $concat
             (call $concat
               (call $concat
-                (array.new_data $bytes $d_slice (i32.const 0) (i32.const 7))
+                (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
                 (call $int_to_str (local.get $start)))
               (array.new_data $bytes $d_dots (i32.const 0) (i32.const 2)))
             (call $int_to_str (local.get $end)))
@@ -447,8 +455,8 @@
       (i32.gt_u (array.len (local.get $a)) (array.len (local.get $b)))
       (i32.lt_u (array.len (local.get $a)) (array.len (local.get $b)))))
 
-;; `char_count(s)`: how many characters `s` holds.
-  (func $char_count (param $s (ref null $bytes)) (result i64)
+;; `char_len(s)`: how many characters `s` holds.
+  (func $char_len (param $s (ref null $bytes)) (result i64)
     (local $i i32) (local $count i32) (local $len i32)
     (local.set $len (array.len (local.get $s)))
     (block $done
@@ -463,31 +471,28 @@
         (br $next)))
     (i64.extend_i32_u (local.get $count)))
 
-  ;; Whether byte `at` of `s` is inside a character: a continuation byte
-  ;; (10xxxxxx). Its end is not.
-  (func $inside_char (param $s (ref null $bytes)) (param $at i32) (result i32)
-    (if (i32.ge_u (local.get $at) (array.len (local.get $s)))
-      (then (return (i32.const 0))))
-    (i32.eq
-      (i32.and (array.get_u $bytes (local.get $s) (local.get $at)) (i32.const 0xc0))
-      (i32.const 0x80)))
+  ;; Where the `n`th character of `s` starts, in bytes (its length if `n`
+  ;; is its number of characters).
+  (func $char_offset (param $s (ref null $bytes)) (param $n i32) (result i32)
+    (local $i i32) (local $len i32)
+    (local.set $len (array.len (local.get $s)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (if (i32.ne
+              (i32.and (array.get_u $bytes (local.get $s) (local.get $i)) (i32.const 0xc0))
+              (i32.const 0x80))
+          (then
+            (br_if $done (i32.eqz (local.get $n)))
+            (local.set $n (i32.sub (local.get $n) (i32.const 1)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (local.get $i))
 
-  ;; "{who}: byte 2 is inside a character", if it is.
-  (func $check_at_char (param $s (ref null $bytes)) (param $at i32) (param $who (ref null $bytes))
-    (if (call $inside_char (local.get $s) (local.get $at))
-      (then
-        (throw $fail
-          (call $concat
-            (call $concat
-              (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
-              (call $concat (array.new_data $bytes $d_byte (i32.const 0) (i32.const 5))
-                (call $int_to_str (i64.extend_i32_u (local.get $at)))))
-            (array.new_data $bytes $d_inside (i32.const 0) (i32.const 22)))))))
-
-  ;; "{who}: index 5 is out of range (the length is 2)", unless `i` is a
-  ;; byte of `s`.
-  (func $check_str_index (param $s (ref null $bytes)) (param $i i64) (param $who (ref null $bytes))
-    (if (i64.ge_u (local.get $i) (i64.extend_i32_u (array.len (local.get $s))))
+  ;; "{who}: index 5 is out of range (the length is 2)", unless `i` is
+  ;; within `len`.
+  (func $check_index_in (param $i i64) (param $len i64) (param $who (ref null $bytes))
+    (if (i64.ge_u (local.get $i) (local.get $len))
       (then
         (throw $fail
           (call $concat
@@ -499,7 +504,7 @@
                   (call $int_to_str (local.get $i)))
                 (array.new_data $bytes $d_out_of_range (i32.const 0) (i32.const 32)))
               (call $concat
-                (call $int_to_str (i64.extend_i32_u (array.len (local.get $s))))
+                (call $int_to_str (local.get $len))
                 (array.new_data $bytes $d_close (i32.const 0) (i32.const 1)))))))))
 
   ;; The bytes from `start` to `end` of `s`.
@@ -510,34 +515,71 @@
       (local.get $s) (local.get $start) (i32.sub (local.get $end) (local.get $start)))
     (local.get $out))
 
-  ;; `byte(s, i)`.
-  (func $str_byte (param $s (ref null $bytes)) (param $i i64) (result i64)
-    (call $check_str_index (local.get $s) (local.get $i)
-      (array.new_data $bytes $d_byte_name (i32.const 0) (i32.const 4)))
+  ;; `byte_at(s, i)`.
+  (func $str_byte_at (param $s (ref null $bytes)) (param $i i64) (result i64)
+    (call $check_index_in (local.get $i) (i64.extend_i32_u (array.len (local.get $s)))
+      (array.new_data $bytes $d_byte_at (i32.const 0) (i32.const 7)))
     (i64.extend_i32_u (array.get_u $bytes (local.get $s) (i32.wrap_i64 (local.get $i)))))
 
-  ;; `char_at(s, i)`: the character that starts at byte `i`.
+  ;; `char_at(s, i)`: character `i`.
   (func $str_char_at (param $s (ref null $bytes)) (param $i i64) (result i32)
+    (call $check_index_in (local.get $i) (call $char_len (local.get $s))
+      (array.new_data $bytes $d_char_at (i32.const 0) (i32.const 7)))
+    (i32.shr_u
+      (call $decode (local.get $s) (call $char_offset (local.get $s) (i32.wrap_i64 (local.get $i))))
+      (i32.const 3)))
+
+  ;; `char_at_byte(s, i)`: the character that starts at byte `i`.
+  (func $str_char_at_byte (param $s (ref null $bytes)) (param $i i64) (result i32)
     (local $who (ref null $bytes))
-    (local.set $who (array.new_data $bytes $d_char_at (i32.const 0) (i32.const 7)))
-    (call $check_str_index (local.get $s) (local.get $i) (local.get $who))
+    (local.set $who (array.new_data $bytes $d_char_at_byte (i32.const 0) (i32.const 12)))
+    (call $check_index_in (local.get $i) (i64.extend_i32_u (array.len (local.get $s))) (local.get $who))
     (call $check_at_char (local.get $s) (i32.wrap_i64 (local.get $i)) (local.get $who))
     (i32.shr_u (call $decode (local.get $s) (i32.wrap_i64 (local.get $i))) (i32.const 3)))
 
-  ;; `slice(s, start, end)`, in bytes, which must not cut a character.
-  (func $str_slice (param $s (ref null $bytes)) (param $start i64) (param $end i64) (result (ref null $bytes))
-    (local $len i64) (local $who (ref null $bytes))
-    (local.set $len (i64.extend_i32_u (array.len (local.get $s))))
+  ;; Fail unless `start..end` is within `0..len`, as `who`.
+  (func $check_within (param $start i64) (param $end i64) (param $len i64) (param $who (ref null $bytes))
     (if (i32.or
           (i64.lt_s (local.get $start) (i64.const 0))
           (i32.or
             (i64.gt_s (local.get $start) (local.get $end))
             (i64.gt_s (local.get $end) (local.get $len))))
-      (then (call $fail_slice (local.get $start) (local.get $end) (local.get $len))))
-    (local.set $who (array.new_data $bytes $d_slice (i32.const 0) (i32.const 5)))
+      (then (call $fail_slice_in (local.get $who) (local.get $start) (local.get $end) (local.get $len)))))
+
+  ;; "{who}: byte 2 is inside a character" if byte `at` of `s` is a
+  ;; continuation byte (10xxxxxx). Its end is not.
+  (func $check_at_char (param $s (ref null $bytes)) (param $at i32) (param $who (ref null $bytes))
+    (if (i32.ge_u (local.get $at) (array.len (local.get $s)))
+      (then (return)))
+    (if (i32.eq
+          (i32.and (array.get_u $bytes (local.get $s) (local.get $at)) (i32.const 0xc0))
+          (i32.const 0x80))
+      (then
+        (throw $fail
+          (call $concat
+            (call $concat
+              (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
+              (call $concat (array.new_data $bytes $d_byte (i32.const 0) (i32.const 5))
+                (call $int_to_str (i64.extend_i32_u (local.get $at)))))
+            (array.new_data $bytes $d_inside (i32.const 0) (i32.const 22)))))))
+
+  ;; `byte_slice(s, start, end)`, which must not cut a character.
+  (func $str_byte_slice (param $s (ref null $bytes)) (param $start i64) (param $end i64) (result (ref null $bytes))
+    (local $who (ref null $bytes))
+    (local.set $who (array.new_data $bytes $d_byte_slice (i32.const 0) (i32.const 10)))
+    (call $check_within (local.get $start) (local.get $end)
+      (i64.extend_i32_u (array.len (local.get $s))) (local.get $who))
     (call $check_at_char (local.get $s) (i32.wrap_i64 (local.get $start)) (local.get $who))
     (call $check_at_char (local.get $s) (i32.wrap_i64 (local.get $end)) (local.get $who))
     (call $substr (local.get $s) (i32.wrap_i64 (local.get $start)) (i32.wrap_i64 (local.get $end))))
+
+  ;; `substring(s, start, end)`, in characters.
+  (func $str_substring (param $s (ref null $bytes)) (param $start i64) (param $end i64) (result (ref null $bytes))
+    (call $check_within (local.get $start) (local.get $end) (call $char_len (local.get $s))
+      (array.new_data $bytes $d_substring (i32.const 0) (i32.const 9)))
+    (call $substr (local.get $s)
+      (call $char_offset (local.get $s) (i32.wrap_i64 (local.get $start)))
+      (call $char_offset (local.get $s) (i32.wrap_i64 (local.get $end)))))
 
   ;; Add `item` to the end of `list`.
   (func $push_str (param $list (ref null $list_str)) (param $item (ref null $bytes))

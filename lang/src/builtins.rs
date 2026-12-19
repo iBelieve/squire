@@ -100,22 +100,19 @@ pub const BUILTINS: &[Builtin] = &[
         name: "len",
         walks: false,
         compile: compiled::len,
-        doc: "len(x) -> Int       the length of a list, Bytes or range, or of a string in bytes",
+        doc: "len(x) -> Int       the length of a list, Bytes or range (a string has byte_len and char_len)",
         check: |c, args| {
             arity(args, 1)?;
             match c.resolve(&args[0]) {
-                Ty::List(_) | Ty::Str | Ty::Bytes | Ty::Range => Ok(Ty::Int),
-                ty => Err(format!(
-                    "takes a list, string, Bytes or range, not {}",
-                    c.display(&ty)
-                )),
+                Ty::List(_) | Ty::Bytes | Ty::Range => Ok(Ty::Int),
+                Ty::Str => Err(STR_UNITS.into()),
+                ty => Err(format!("takes a list, Bytes or range, not {}", c.display(&ty))),
             }
         },
         run: |_, args| {
             let len = match &args[0] {
                 Value::List(items) => items.borrow().len() as i64,
                 Value::Bytes(bytes) => bytes.borrow().len() as i64,
-                Value::Str(s) => s.len() as i64,
                 Value::Range(start, end) => range_len(*start, *end),
                 _ => return Err("bad argument".into()),
             };
@@ -123,10 +120,40 @@ pub const BUILTINS: &[Builtin] = &[
         },
     },
     Builtin {
-        name: "byte",
+        name: "byte_len",
         walks: false,
-        compile: compiled::byte,
-        doc: "byte(s, i) -> U8    the byte at i of the string s's UTF-8",
+        compile: compiled::byte_len,
+        doc: "byte_len(s) -> Int  how many bytes the string s's UTF-8 takes",
+        check: |c, args| {
+            arity(args, 1)?;
+            c.want(&args[0], &Ty::Str, "the string")?;
+            Ok(Ty::Int)
+        },
+        run: |_, args| match &args[0] {
+            Value::Str(s) => Ok(Value::Int(s.len() as i64)),
+            _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "char_len",
+        walks: true,
+        compile: compiled::char_len,
+        doc: "char_len(s) -> Int  how many characters the string s holds (walks it)",
+        check: |c, args| {
+            arity(args, 1)?;
+            c.want(&args[0], &Ty::Str, "the string")?;
+            Ok(Ty::Int)
+        },
+        run: |_, args| match &args[0] {
+            Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
+            _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "byte_at",
+        walks: false,
+        compile: compiled::byte_at,
+        doc: "byte_at(s, i) -> U8 byte i of the string s's UTF-8",
         check: |c, args| {
             arity(args, 2)?;
             c.want(&args[0], &Ty::Str, "the string")?;
@@ -137,15 +164,15 @@ pub const BUILTINS: &[Builtin] = &[
             let (Value::Str(s), Value::Int(i)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
             };
-            let i = str_index(s, *i)?;
+            let i = in_range(*i, s.len())?;
             Ok(Value::of_bits(Width::U8, s.as_bytes()[i].into()))
         },
     },
     Builtin {
         name: "char_at",
-        walks: false,
+        walks: true,
         compile: compiled::char_at,
-        doc: "char_at(s, i) -> Char   the character starting at byte i of the string s",
+        doc: "char_at(s, i) -> Char   character i of the string s (walks it)",
         check: |c, args| {
             arity(args, 2)?;
             c.want(&args[0], &Ty::Str, "the string")?;
@@ -156,24 +183,60 @@ pub const BUILTINS: &[Builtin] = &[
             let (Value::Str(s), Value::Int(i)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
             };
-            let i = str_index(s, *i)?;
+            let i = in_range(*i, s.chars().count())?;
+            Ok(Value::Char(s.chars().nth(i).expect("in range")))
+        },
+    },
+    Builtin {
+        name: "char_at_byte",
+        walks: false,
+        compile: compiled::char_at_byte,
+        doc: "char_at_byte(s, i) -> Char   the character starting at byte i of the string s",
+        check: |c, args| {
+            arity(args, 2)?;
+            c.want(&args[0], &Ty::Str, "the string")?;
+            c.want(&args[1], &Ty::Int, "the index")?;
+            Ok(Ty::Char)
+        },
+        run: |_, args| {
+            let (Value::Str(s), Value::Int(i)) = (&args[0], &args[1]) else {
+                return Err("bad arguments".into());
+            };
+            let i = in_range(*i, s.len())?;
             at_char(s, i)?;
             Ok(Value::Char(s[i..].chars().next().expect("a character")))
         },
     },
     Builtin {
-        name: "char_count",
+        name: "byte_slice",
         walks: true,
-        compile: compiled::char_count,
-        doc: "char_count(s) -> Int   how many characters the string s holds (len(s) is its bytes)",
-        check: |c, args| {
-            arity(args, 1)?;
-            c.want(&args[0], &Ty::Str, "the string")?;
-            Ok(Ty::Int)
+        compile: compiled::byte_slice,
+        doc: "byte_slice(s, start, end) -> Str   bytes start to end (not included) of the string s",
+        check: str_slice,
+        run: |_, args| {
+            let (Value::Str(s), Value::Int(start), Value::Int(end)) = (&args[0], &args[1], &args[2]) else {
+                return Err("bad arguments".into());
+            };
+            let (start, end) = within(*start, *end, s.len())?;
+            at_char(s, start)?;
+            at_char(s, end)?;
+            Ok(Value::str(&s[start..end]))
         },
-        run: |_, args| match &args[0] {
-            Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
-            _ => Err("bad argument".into()),
+    },
+    Builtin {
+        name: "substring",
+        walks: true,
+        compile: compiled::substring,
+        doc: "substring(s, start, end) -> Str   characters start to end (not included) of the string s",
+        check: str_slice,
+        run: |_, args| {
+            let (Value::Str(s), Value::Int(start), Value::Int(end)) = (&args[0], &args[1], &args[2]) else {
+                return Err("bad arguments".into());
+            };
+            let (start, end) = within(*start, *end, s.chars().count())?;
+            Ok(Value::str(
+                &s.chars().skip(start).take(end - start).collect::<String>(),
+            ))
         },
     },
     Builtin {
@@ -473,27 +536,22 @@ pub const BUILTINS: &[Builtin] = &[
         name: "slice",
         walks: true,
         compile: compiled::slice,
-        doc: "slice(x, start, end)   items start to end (not included) of a list, string (in bytes) or Bytes",
+        doc: "slice(x, start, end)   items start to end (not included) of a list or Bytes",
         check: |c, args| {
             arity(args, 3)?;
             c.want(&args[1], &Ty::Int, "the start")?;
             c.want(&args[2], &Ty::Int, "the end")?;
             match c.resolve(&args[0]) {
-                ty @ (Ty::List(_) | Ty::Str | Ty::Bytes) => Ok(ty),
-                ty => Err(format!("takes a list, string or Bytes, not {}", c.display(&ty))),
+                ty @ (Ty::List(_) | Ty::Bytes) => Ok(ty),
+                Ty::Str => Err(STR_UNITS.into()),
+                ty => Err(format!("takes a list or Bytes, not {}", c.display(&ty))),
             }
         },
         run: |_, args| {
             let (Value::Int(start), Value::Int(end)) = (&args[1], &args[2]) else {
                 return Err("bad arguments".into());
             };
-            let bounds = |len: usize| -> Result<(usize, usize), String> {
-                if 0 <= *start && start <= end && *end as u64 <= len as u64 {
-                    Ok((*start as usize, *end as usize))
-                } else {
-                    Err(format!("{start}..{end} is not within 0..{len}"))
-                }
-            };
+            let bounds = |len: usize| within(*start, *end, len);
             match &args[0] {
                 Value::List(items) => {
                     let items = items.borrow();
@@ -504,12 +562,6 @@ pub const BUILTINS: &[Builtin] = &[
                     let bytes = bytes.borrow();
                     let (start, end) = bounds(bytes.len())?;
                     Ok(Value::bytes(bytes[start..end].to_vec()))
-                }
-                Value::Str(s) => {
-                    let (start, end) = bounds(s.len())?;
-                    at_char(s, start)?;
-                    at_char(s, end)?;
-                    Ok(Value::str(&s[start..end]))
                 }
                 _ => Err("bad argument".into()),
             }
@@ -826,11 +878,23 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, args| write(&args, false),
     },
 ];
-/// Byte `i` of `s`, if it has one.
-fn str_index(s: &str, i: i64) -> Result<usize, String> {
+/// Why `len(s)` and `slice(s, ...)` take no string: it has two units.
+const STR_UNITS: &str = "a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(a, b) or s.substring(a, b)";
+
+/// `i` as an index into something `len` long, if it is one.
+fn in_range(i: i64, len: usize) -> Result<usize, String> {
     match usize::try_from(i) {
-        Ok(i) if i < s.len() => Ok(i),
-        _ => Err(format!("index {i} is out of range (the length is {})", s.len())),
+        Ok(i) if i < len => Ok(i),
+        _ => Err(format!("index {i} is out of range (the length is {len})")),
+    }
+}
+
+/// `start..end` within `0..len`, if it is.
+fn within(start: i64, end: i64, len: usize) -> Result<(usize, usize), String> {
+    if 0 <= start && start <= end && end as u64 <= len as u64 {
+        Ok((start as usize, end as usize))
+    } else {
+        Err(format!("{start}..{end} is not within 0..{len}"))
     }
 }
 
@@ -840,6 +904,15 @@ fn at_char(s: &str, i: usize) -> Result<(), String> {
         true => Ok(()),
         false => Err(format!("byte {i} is inside a character")),
     }
+}
+
+/// The type rule of `byte_slice` and `substring`.
+fn str_slice(c: &mut Checker, args: &[Ty]) -> Result<Ty, String> {
+    arity(args, 3)?;
+    c.want(&args[0], &Ty::Str, "the string")?;
+    c.want(&args[1], &Ty::Int, "the start")?;
+    c.want(&args[2], &Ty::Int, "the end")?;
+    Ok(Ty::Str)
 }
 
 fn arity(args: &[Ty], n: usize) -> Result<(), String> {
