@@ -687,6 +687,13 @@ impl<'a> Contract<'a> {
     /// An exported type's WIT definition.
     fn type_def(&self, out: &mut String, name: &str, indent: &str) -> Result<(), String> {
         let def = self.types[name];
+        if !def.generics.is_empty() {
+            return Err(format!(
+                "line {}: {name}<{}>: a generic type cannot cross a component boundary (WIT has no type parameters): define it for the types it holds",
+                def.line,
+                def.generics.join(", ")
+            ));
+        }
         self.doc(out, name, indent);
         let member = |m: &str| format!("{name}.{m}");
         let inner = format!("{indent}  ");
