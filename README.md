@@ -133,7 +133,7 @@ The virtio foundation: safe DMA for driver components. Every device after the UA
 - The kernel drives the **virtio-mmio transport** itself: reset, feature negotiation (the driver picks the device's own feature bits, the kernel the transport's, so no indirect descriptors), queue setup. When a driver traps or goes away, the kernel **resets the device before it frees** any buffer the device still had.
 - Devices come from the device tree's `virtio,mmio` nodes, named by type (`virtio-rng`, `virtio-rng-2`), and the graph hands one to a driver like the UART: `device <- kernel virtio-rng`. Only device types whose requests carry no addresses of their own are handed out (not a GPU or a balloon, yet). Each driver gets at most 1 MiB of buffers.
 
-The first virtio driver is **virtio-rng** ([`drivers/virtio-rng.sq`](drivers/virtio-rng.sq), now written in Squire), which serves `squire:random/entropy` ([`wit/random.wit`](wit/random.wit)); the shell's new `random` command reads from it. It starts its device as it starts (its top-level code), so a device it cannot set up fails its graph step:
+The first virtio driver is **virtio-rng** ([`drivers/virtio-rng.sq`](drivers/virtio-rng.sq), now written in Squire), which serves `squire:random/entropy` ([`system/random.sq`](system/random.sq)); the shell's new `random` command reads from it. It starts its device as it starts (its top-level code), so a device it cannot set up fails its graph step:
 
 ```
 component virtio-rng = drivers/virtio-rng.wasm
