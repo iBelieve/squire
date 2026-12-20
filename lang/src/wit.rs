@@ -150,12 +150,21 @@ fn package(resolve: &Resolve, name: &str, version: Option<&str>) -> Result<Packa
     Ok(found.last().expect("one at least").0)
 }
 
+/// The lifecycle's WIT, for a WIT folder without it.
+const LIFECYCLE_WIT: &str = include_str!("../../wit/lifecycle.wit");
+
 /// The full name of the interface whose `start` runs a file's top-level
 /// code ([`crate::module::LIFECYCLE`]), which every file's component
-/// exports: `squire:lifecycle/lifecycle@0.1.0`.
-fn lifecycle(resolve: &Resolve) -> Result<String, String> {
+/// exports: `squire:lifecycle/lifecycle@0.1.0`. A WIT folder need not have
+/// it: `resolve` gets Squire's own then.
+fn lifecycle(resolve: &mut Resolve) -> Result<String, String> {
     let (package_name, iface) = crate::module::LIFECYCLE.split_once('/').expect("a path");
-    let id = package(resolve, package_name, None)?;
+    let id = match package(resolve, package_name, None) {
+        Ok(id) => id,
+        Err(_) => resolve
+            .push_str("wit/lifecycle.wit", LIFECYCLE_WIT)
+            .map_err(|e| format!("{e:#}"))?,
+    };
     let name = &resolve.packages[id].name;
     if !resolve.packages[id].interfaces.contains_key(iface) {
         return Err(format!("{} has no interface {iface}", name));
@@ -169,6 +178,7 @@ fn lifecycle(resolve: &Resolve) -> Result<String, String> {
 /// The world `named`, which a file names, and the export that runs its
 /// top-level code: a world of its own that includes it.
 fn with_lifecycle(resolve: &mut Resolve, named: wit_parser::WorldId) -> Result<wit_parser::WorldId, String> {
+    let lifecycle = lifecycle(resolve)?;
     let world = &resolve.worlds[named];
     let package = world.package.ok_or("a world with no package")?;
     let name = &resolve.packages[package].name;
@@ -177,8 +187,7 @@ fn with_lifecycle(resolve: &mut Resolve, named: wit_parser::WorldId) -> Result<w
         None => format!("{}:{}/{}", name.namespace, name.name, world.name),
     };
     let text = format!(
-        "package squire-build:named;\n\nworld file {{\n  include {path};\n  export {};\n}}\n",
-        lifecycle(resolve)?
+        "package squire-build:named;\n\nworld file {{\n  include {path};\n  export {lifecycle};\n}}\n"
     );
     let package = resolve
         .push_str("the file's world.wit", &text)

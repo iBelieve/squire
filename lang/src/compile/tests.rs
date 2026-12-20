@@ -1988,6 +1988,14 @@ fn a_world_s_top_level_code_runs_as_it_starts() {
         .check_program(&crate::parser::parse("let _x = Ok(1)?").unwrap())
         .unwrap_err();
     assert!(err.to_string().contains("works only inside a function"), "{err}");
+    // A WIT folder without the lifecycle (lang/worlds has none) gets
+    // Squire's own.
+    let (_, _, _, names) = crate::wit::world(&source, &world_dir()).unwrap();
+    assert_eq!(
+        names.lifecycle.as_deref(),
+        Some("squire:lifecycle/lifecycle@0.1.0#start")
+    );
+    crate::wit::component(&source, &world_dir()).unwrap();
     // Every file's component exports it: a named world's, an app's and
     // a service's.
     for file in ["uses.sq", "service.sq", "ressvc.sq"] {
