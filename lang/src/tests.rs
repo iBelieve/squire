@@ -3346,6 +3346,40 @@ fn functions_making_iterators_have_limits() {
         one("fn slow() -> Int { await yield_now(); 1 }\nfn f() -> Iter<Int> { yield await slow() }")
             .starts_with("type error: line 2: f takes or makes an Iter, which cannot suspend (not yet)")
     );
+    // Resources, and places that would keep an Iter (not yet).
+    let file = "resource File { name: Str }\nfn File.drop(self) { print(\"closing {self.name}\") }";
+    assert_eq!(
+        eval(&[file, "fn File.words(self) -> Iter<Str> { yield self.name }"]),
+        [
+            "type error: File.words takes or makes an Iter, so it cannot take a resource (File) (not yet): pass it what it needs from the resource"
+        ]
+    );
+    assert_eq!(
+        eval(&[file, "fn tag(own f: File, it: Iter<Int>) -> Int { it.count() }"]),
+        [
+            "type error: tag takes or makes an Iter, so it cannot take a resource (File) (not yet): pass it what it needs from the resource"
+        ]
+    );
+    assert_eq!(
+        one("fn outer() -> Int { fn inner(it: Iter<Int>) -> Int { it.sum() }; inner([1, 2].iter()) }"),
+        "type error: inner is defined inside a block, so it cannot take or make an Iter (not yet): define it at the top level"
+    );
+    assert_eq!(
+        one("print(\"{[1].iter()}\")"),
+        "type error: a string cannot show an Iter: use its items, like it.to_list()"
+    );
+    assert_eq!(
+        one("enum E { A(Iter<Int>), B }"),
+        "type error: E cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()"
+    );
+    assert_eq!(
+        one("record R { it: Iter<Int> }"),
+        "type error: R cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()"
+    );
+    assert_eq!(
+        one("trait T { fn t(self) -> Iter<Int> }"),
+        "type error: a trait's method cannot take or make an Iter (not yet)"
+    );
     // map, filter and the rest moved from List to Iter: the error says how.
     assert_eq!(
         one("[1, 2].map(fn(x) { x })"),

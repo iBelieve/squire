@@ -2850,6 +2850,19 @@ impl Checker {
             .retain(|_, owner| !defs.iter().any(|(_, def)| def.name == *owner));
         for (stmt, def) in &defs {
             self.line = stmt.line;
+            let field_types: Vec<&TypeExpr> = match &def.body {
+                TypeBody::Record(fields) => fields.iter().map(|(_, te)| te).collect(),
+                TypeBody::Class(fields) | TypeBody::Resource(fields) => {
+                    fields.iter().map(|(_, te, _)| te).collect()
+                }
+                TypeBody::Enum(cases) => cases.iter().filter_map(|(_, te)| te.as_ref()).collect(),
+            };
+            if field_types.into_iter().any(names_iter) {
+                return Err(format!(
+                    "{} cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()",
+                    def.name
+                ));
+            }
             let body = match &def.body {
                 TypeBody::Record(fields) => Body::Record(
                     fields
@@ -3293,8 +3306,17 @@ impl Checker {
     fn signature_as(&mut self, def: &FnDef, sig: Sig) -> Checked<Ty> {
         let saved = self.fn_effs.clone();
         let iter_fn = mentions_iter(def);
-        if let (Sig::Top(name), true) = (&sig, iter_fn) {
-            self.iter_fns.push(name.clone());
+        match (&sig, iter_fn, &def.name) {
+            (Sig::Top(name), true, _) => self.iter_fns.push(name.clone()),
+            (Sig::Local, true, Some(name)) => {
+                return Err(format!(
+                    "{name} is defined inside a block, so it cannot take or make an Iter (not yet): define it at the top level"
+                ));
+            }
+            (Sig::Trait, true, _) => {
+                return Err("a trait's method cannot take or make an Iter (not yet)".into());
+            }
+            _ => {}
         }
         self.fn_effs = match &sig {
             // The functions an Iter's code is passed cannot suspend.
@@ -3663,6 +3685,14 @@ impl Checker {
         };
         let line = self.line;
         let name = def.name.as_deref().unwrap_or("this function");
+        if mentions_iter(def)
+            && let Some(ty) = params.iter().find(|ty| self.affine(ty))
+        {
+            return Err(format!(
+                "{name} takes or makes an Iter, so it cannot take a resource ({}) (not yet): pass it what it needs from the resource",
+                self.display(ty)
+            ));
+        }
         for ty in params.iter().chain([&*ret]) {
             let ty = self.resolve_deep(ty);
             if iter_inside(&ty) {
@@ -4076,7 +4106,12 @@ impl Checker {
             Expr::Interp(pieces) => {
                 for piece in pieces {
                     if let Piece::Code(expr) = piece {
-                        self.expr(expr)?;
+                        let ty = self.expr(expr)?;
+                        if iter_in(&self.resolve_deep(&ty)) {
+                            return Err(
+                                "a string cannot show an Iter: use its items, like it.to_list()".into()
+                            );
+                        }
                     }
                 }
                 Ty::Str
@@ -5132,15 +5167,18 @@ fn iter_inside(ty: &Ty) -> bool {
     }
 }
 
+/// Whether the type `te` names `Iter`.
+fn names_iter(te: &TypeExpr) -> bool {
+    match te {
+        TypeExpr::Named(name, args) => &**name == "Iter" || args.iter().any(names_iter),
+        TypeExpr::Fn(params, ret) => params.iter().any(names_iter) || ret.as_deref().is_some_and(names_iter),
+        TypeExpr::Tuple(parts) => parts.iter().any(names_iter),
+    }
+}
+
 /// Whether `def`'s signature names `Iter`.
 pub fn mentions_iter(def: &FnDef) -> bool {
-    fn names(te: &TypeExpr) -> bool {
-        match te {
-            TypeExpr::Named(name, args) => &**name == "Iter" || args.iter().any(names),
-            TypeExpr::Fn(params, ret) => params.iter().any(names) || ret.as_deref().is_some_and(names),
-            TypeExpr::Tuple(parts) => parts.iter().any(names),
-        }
-    }
+    let names = names_iter;
     def.receiver.as_ref().is_some_and(names)
         || def.params.iter().any(|p| p.ty.as_ref().is_some_and(names))
         || def.ret.as_ref().is_some_and(names)
