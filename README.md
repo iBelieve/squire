@@ -76,7 +76,15 @@ sq> book.iter().map(fn(c) { match c.email { Some(e) => e, None => "{c.name} has 
 ["ada@example.com", "Alan has none"] : List<Str>
 ```
 
-Redefining a function changes it for every caller at once, the malleable-system way; a global may change its *type* only while no other global uses it, so callers stay checked. Limits on steps, nesting and output stop a runaway program with an error rather than hanging the shell; if the component traps anyway, the kernel restarts it (`restart` in [`system/boot.graph`](system/boot.graph)) and the shell opens a new session. The interpreter is 335 KB of WebAssembly and compiles with Winch in about 3 s under QEMU. `:help`, `:defs`, `:show NAME`, `:type EXPR` and `:reset` are REPL commands; `:quit` goes back to the shell.
+Redefining a function changes it for every caller at once, the malleable-system way; a global may change its *type* only while no other global uses it, so callers stay checked. Limits on steps, nesting and output stop a runaway program with an error rather than hanging the shell; if the component traps anyway, the kernel restarts it (`restart` in [`system/boot.graph`](system/boot.graph)) and the shell opens a new session. The interpreter is 335 KB of WebAssembly and compiles with Winch in about 3 s under QEMU. `:help`, `:defs`, `:show NAME`, `:type EXPR`, `:explain` and `:reset` are REPL commands; `:quit` goes back to the shell.
+
+The checker is strict enough that no linter is needed, since Squire is written mostly by agents. A local nothing uses, a `var` that never changes, a name hiding another, a value nothing takes (a dropped `Result`), code after `return`, a list changed through a `let`, and two changeable names for one list are all errors, never warnings. Every error has a stable code (`unused-name`, `frozen-list`, ...) with an explanation and a fix: `:explain` in the REPL explains the last error. On the host, `squire check` reports the errors in every definition of a file at once (the checks over the whole file, such as which calls need `await`, run once those are fixed), and `--json` prints one JSON object per error for tools:
+
+```sh
+cargo run -p squire-cli -- check app.sq            # app.sq:3: type error[unused-name]: x is never used: ...
+cargo run -p squire-cli -- check --json app.sq     # {"file":"app.sq","line":3,"kind":"type","code":"unused-name",...}
+cargo run -p squire-cli -- explain unused-name     # why it is an error, and how to fix it
+```
 
 A **Squire file can be a component** too: its first line names the WIT world it implements, it defines a function for each function the world exports, and it calls the world's imports as static functions of a type per interface (`Console.print(...)`); an imported interface is not a value. The shell's `todo` command talks to a to-do service written that way ([`components/todo.sq`](components/todo.sq), world `squire:todo/service` in [`wit/todo.wit`](wit/todo.wit)), which `system/boot.graph` starts like any other component:
 

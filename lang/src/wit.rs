@@ -67,6 +67,31 @@ pub fn world_in(
     }
 }
 
+/// Every error in a component's file `source` (one with a `world`, `use`
+/// or `package` line), with the WIT files in `wit_dir`, for `squire
+/// check`: every type error in its code, or else the one error there is
+/// (in its header lines, or with the world). An error only if the WIT
+/// files cannot be read.
+pub fn diagnostics(source: &str, wit_dir: &Path) -> Result<Vec<crate::diag::Diagnostic>, String> {
+    let (resolve, packages) = load_wits_for(&[wit_dir], own_package(source).ok().flatten().as_deref())?;
+    let desc = match header(source) {
+        // Which exports suspend comes from checking the code, which stops
+        // at its first error: if it has one, check it for every error
+        // with no export taken to suspend.
+        Ok((Header::Service(package, uses), _)) => {
+            match service_in(source, "the file", resolve.clone(), &package, &uses, true) {
+                Ok(service) => Ok(service.desc),
+                Err(_) => service_in(source, "the file", resolve, &package, &uses, false).map(|s| s.desc),
+            }
+        }
+        _ => world_in(source, resolve, &packages).map(|(_, _, desc, _)| desc),
+    };
+    Ok(match desc {
+        Ok(desc) => crate::module::diagnostics(&desc),
+        Err(message) => vec![crate::diag::Diagnostic::from_message(&message)],
+    })
+}
+
 /// The world a file with `use` lines builds on: an app on the console,
 /// which exports `run`.
 pub const APP_WORLD: (&str, &str) = ("squire:console", "app");
@@ -225,6 +250,20 @@ pub fn service(
     package: &crate::module::Package,
     uses: &[Use],
 ) -> Result<Service, String> {
+    service_in(source, path, resolve, package, uses, true)
+}
+
+/// [`service`]; without `check`, the file's code is not checked to see
+/// which exports suspend (they are taken not to), so that
+/// [`diagnostics`] finds every error in it.
+fn service_in(
+    source: &str,
+    path: &str,
+    resolve: Resolve,
+    package: &crate::module::Package,
+    uses: &[Use],
+    check: bool,
+) -> Result<Service, String> {
     use crate::lexer::{Tok, lex};
     let (code, exports) = crate::export::rewrite(&header(source)?.1)?;
     let program = crate::parser::parse(&code).map_err(|e| format!("syntax error: {e}"))?;
@@ -332,7 +371,10 @@ pub fn service(
         .iter()
         .map(|f| first.desc.export_name(f))
         .collect();
-    let suspending = crate::module::suspends(&first.desc, &globals)?;
+    let suspending = match check {
+        true => crate::module::suspends(&first.desc, &globals)?,
+        false => vec![false; globals.len()],
+    };
     let service = match suspending.iter().any(|s| *s) {
         false => first,
         true => make(&|name| globals.iter().zip(&suspending).any(|(g, s)| *s && g == name))?.0,

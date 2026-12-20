@@ -80,6 +80,7 @@
 use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef};
 use crate::ast::{Block, StmtKind};
 use crate::check::{Checker, Kind};
+use crate::diag::{Diagnostic, Kind as DiagKind};
 use crate::interp::{Flow, HostFn, Interp, PrintFn, is_place};
 use crate::parser::parse;
 use crate::session::PRELUDE;
@@ -999,13 +1000,49 @@ pub struct Checked {
 /// Parse and check `desc`'s file with `checker`, and check that it
 /// defines every export with the type the world gives it.
 pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, String> {
-    let blocks = check_file(desc, checker)?;
+    check_world_in(desc, checker, false).map_err(Found::text)
+}
+
+/// Every error in `desc`'s file, for `squire check`: a syntax error alone,
+/// or every type error, in line order. An error about the world's exports
+/// is on line 1, where the file names the world.
+pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
+    match check_world_in(desc, &mut Checker::default(), true) {
+        Ok(_) => Vec::new(),
+        Err(Found::All(diagnostics)) => diagnostics,
+        Err(Found::Message(message)) => {
+            let message = message.strip_prefix("type error: ").unwrap_or(&message);
+            vec![Diagnostic::new(DiagKind::Type, 1, message.to_string())]
+        }
+    }
+}
+
+/// What checking a world's file found.
+enum Found {
+    /// An error, as a message.
+    Message(String),
+    /// When checking for every error: the file's own errors.
+    All(Vec<Diagnostic>),
+}
+
+impl Found {
+    /// The error, as a message.
+    fn text(self) -> String {
+        match self {
+            Found::Message(message) => message,
+            Found::All(diagnostics) => diagnostics[0].message.clone(),
+        }
+    }
+}
+
+fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<Checked, Found> {
+    let blocks = check_file_in(desc, checker, all)?;
     for (_, name) in desc.exported_resources() {
         let ok = checker.type_info(name).is_some_and(|info| info.class);
         if !ok {
-            return Err(format!(
+            return Err(Found::Message(format!(
                 "the world exports the resource {name}, so the file needs a class or resource {name}"
-            ));
+            )));
         }
     }
     for func in &desc.exports {
@@ -1028,9 +1065,9 @@ pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, 
                 _ if desc.export_is_static(func) => format!("a static function fn {name}(...)"),
                 _ => format!("a function {name}"),
             };
-            return Err(format!(
+            return Err(Found::Message(format!(
                 "the world exports {name}, so the file needs {what} : {want}{found}"
-            ));
+            )));
         }
         // What the world moves in, the function takes (`own`); what it
         // lends, it borrows.
@@ -1041,19 +1078,19 @@ pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, 
             let own = owns.get(i).copied().unwrap_or(false);
             if moves != own {
                 let n = i + 1;
-                return Err(match moves {
+                return Err(Found::Message(match moves {
                     true => format!("the world gives {name} its parameter {n} for good: mark it own"),
                     false => format!("the world lends {name} its parameter {n}: it cannot be own"),
-                });
+                }));
             }
         }
         if !func.is_async
             && let Some(g) = defined
             && g.scheme.suspends()
         {
-            return Err(format!(
+            return Err(Found::Message(format!(
                 "type error: {name} suspends, but the world exports it as a func, not an async func: only an async func can wait"
-            ));
+            )));
         }
     }
     Ok(Checked { blocks })
@@ -1088,11 +1125,16 @@ pub fn suspends(desc: &Descriptor, names: &[String]) -> Result<Vec<bool>, String
 /// Parse and check the prelude, the code for `desc`'s imports and its
 /// file, with `checker`.
 fn check_file(desc: &Descriptor, checker: &mut Checker) -> Result<Vec<Block>, String> {
-    let (head, source) = body(&desc.source)?;
+    check_file_in(desc, checker, false).map_err(Found::text)
+}
+
+/// [`check_file`], and with `all`, every error in the file itself.
+fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<Vec<Block>, Found> {
+    let (head, source) = body(&desc.source).map_err(Found::Message)?;
     if head == Header::Program {
-        return Err("a Squire module starts with the world it implements, like `world squire:todo/service`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into());
+        return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:todo/service`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
     }
-    let preamble = desc.preamble()?;
+    let preamble = desc.preamble().map_err(Found::Message)?;
     let mut blocks = Vec::new();
     let parts = [
         (PRELUDE, "the prelude"),
@@ -1101,8 +1143,9 @@ fn check_file(desc: &Descriptor, checker: &mut Checker) -> Result<Vec<Block>, St
     ];
     for (text, what) in parts {
         let block = parse(text).map_err(|e| match what {
-            "" => format!("syntax error: {e}"),
-            what => format!("syntax error in {what}: {e}\n{text}"),
+            "" if all => Found::All(vec![Diagnostic::syntax(&e)]),
+            "" => Found::Message(format!("syntax error: {e}")),
+            what => Found::Message(format!("syntax error in {what}: {e}\n{text}")),
         })?;
         checker.allow_host = !what.is_empty();
         checker.host_async = desc.imports.iter().map(|f| f.is_async).collect();
@@ -1110,13 +1153,20 @@ fn check_file(desc: &Descriptor, checker: &mut Checker) -> Result<Vec<Block>, St
         checker.top_never = what.is_empty().then(|| {
             "a module's top-level code runs when its first export is called, so it cannot suspend (not yet): move this into a function the export calls".to_string()
         });
-        let checked = checker.check_program(&block);
+        let checked = match what {
+            "" if all => checker
+                .check_program_all(&block)
+                .map_err(|errors| Found::All(errors.iter().map(Diagnostic::type_error).collect())),
+            "" => checker
+                .check_program(&block)
+                .map_err(|e| Found::Message(format!("type error: {e}"))),
+            what => checker
+                .check_program(&block)
+                .map_err(|e| Found::Message(format!("type error in {what}: {e}\n{text}"))),
+        };
         checker.allow_host = false;
         checker.top_never = None;
-        checked.map_err(|e| match what {
-            "" => format!("type error: {e}"),
-            what => format!("type error in {what}: {e}\n{text}"),
-        })?;
+        checked?;
         blocks.push(block);
     }
     Ok(blocks)

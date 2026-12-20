@@ -8,11 +8,28 @@ fn eval(inputs: &[&str]) -> Vec<String> {
     let mut last = Vec::new();
     for input in inputs {
         match session.eval(input) {
-            Outcome::Done(lines) => last = lines,
+            Outcome::Done(lines) => {
+                for line in &lines {
+                    has_a_code(line);
+                }
+                last = lines
+            }
             Outcome::Incomplete => panic!("{input:?} is incomplete"),
         }
     }
     last
+}
+
+/// Every type error has a code of its own (see `crate::diag`).
+fn has_a_code(line: &str) {
+    let Some(message) = line.strip_prefix("type error: ") else {
+        return;
+    };
+    let code = crate::diag::classify(crate::diag::Kind::Type, message);
+    assert!(
+        !std::ptr::eq(code, &crate::diag::OTHER),
+        "no code for this error: add one in diag.rs: {message}"
+    );
 }
 
 fn one(input: &str) -> String {
@@ -3855,5 +3872,32 @@ fn a_generic_type_asks_traits_of_its_arguments() {
             "record Map<K, V> { keys: List<K>, values: List<V> }"
         ]),
         ["type error: Map would change, but f uses it: redefine it too, in the same input"]
+    );
+}
+
+#[test]
+fn explain_says_why_an_error_is_one() {
+    assert_eq!(
+        eval(&[":explain"]),
+        ["no error to explain yet: :explain CODE explains one (:explain all lists them)"]
+    );
+    let lines = eval(&["fn f() -> Int { let x = 1; 2 }", ":explain"]);
+    assert_eq!(
+        lines[0],
+        "unused-name: a local name (or type parameter) nothing uses"
+    );
+    assert!(lines.iter().any(|l| l.contains("start its name")), "{lines:?}");
+    assert_eq!(
+        eval(&["fn f( {", ":explain"])[0],
+        "syntax: the text is not Squire"
+    );
+    assert_eq!(
+        eval(&[":explain frozen-list"])[0],
+        "frozen-list: a list changed through a name that cannot change it"
+    );
+    assert!(eval(&[":explain all"]).iter().any(|l| l.contains("shared-list")));
+    assert_eq!(
+        eval(&[":explain nope"]),
+        ["no code named nope: :explain all lists them"]
     );
 }
