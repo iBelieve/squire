@@ -46,7 +46,7 @@ fn fib() -> Iter<Int> {
     }
 }
 fn upto(it: Iter<Int>, limit: Int) -> Iter<Int> {
-    for x in it {
+    for await x in it {
         if x > limit {
             return
         }
@@ -201,6 +201,48 @@ fn work(tag: Str) -> Int {
     total
 }
 print(await at_once([fn() { await work("a") }, fn() { await work("b") }]))
+---
+// An Iter's code may suspend as it makes its items: a loop over it says
+// `for await`, and functions taking it suspend only if it does.
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n
+}
+fn rows(tag: Str, n: Int) -> Iter<Str> {
+    for i in 0..n {
+        let x = await slow(i)
+        print("{tag} made {x}")
+        yield "{tag}{x}"
+    }
+}
+fn small(it: Iter<Int>) -> Iter<Int> {
+    for await x in it {
+        if x < 3 {
+            yield x
+        }
+    }
+}
+fn work(tag: Str) -> Int {
+    var got = []
+    for await row in rows(tag, 3).map(fn(r) { r + "!" }) {
+        got.push(row)
+        print(tag, row)
+    }
+    print(got)
+    let total = small((0..9).iter()).sum()
+    total + await rows(tag, 2).count()
+}
+print(await at_once([fn() { await work("a") }, fn() { await work("b") }]))
+print(small((0..9).iter()).to_list())
+fn early() -> Str {
+    for await row in rows("e", 5) {
+        if row == "e1" {
+            return row
+        }
+    }
+    ""
+}
+print(await early())
 ---
 // A list cannot change while an Iter walks it.
 let xs = [1, 2, 3]

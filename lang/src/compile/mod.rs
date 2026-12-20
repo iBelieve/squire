@@ -743,7 +743,7 @@ impl<'a> Compiler<'a> {
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),
             // An Iter is no value: its code is compiled where it is used.
-            Ty::Iter(_) => ValType::I32,
+            Ty::Iter(..) => ValType::I32,
             Ty::List(_) => match self.lower(ty) {
                 Lowered::List { list, .. } => reference(list),
                 _ => unreachable!(),
@@ -1065,7 +1065,13 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
         Ty::Param(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Nil),
         Ty::Var(_) => Ty::Nil,
         Ty::List(item) => Ty::list(concrete_in(item, args, effs)),
-        Ty::Iter(item) => Ty::iter(concrete_in(item, args, effs)),
+        Ty::Iter(item, eff) => Ty::iter_eff(
+            concrete_in(item, args, effs),
+            match eff.suspends_with(effs) {
+                true => Eff::Suspends,
+                false => Eff::never(),
+            },
+        ),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| concrete_in(t, args, effs)).collect()),
         Ty::Fn(params, ret, eff) => Ty::func_eff(
             params.iter().map(|p| concrete_in(p, args, effs)).collect(),
@@ -1088,7 +1094,18 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
 fn bind_effects(pattern: &Ty, actual: &Ty, out: &mut [bool]) {
     match (pattern, actual) {
         (Ty::List(a), Ty::List(b)) => bind_effects(a, b, out),
-        (Ty::Iter(a), Ty::Iter(b)) => bind_effects(a, b, out),
+        (Ty::Iter(a, ae), Ty::Iter(b, be)) => {
+            if let Eff::Params(ps) = ae
+                && be.suspends_with(&[])
+            {
+                for p in ps.iter() {
+                    if let Some(slot) = out.get_mut(*p as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            bind_effects(a, b, out)
+        }
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             for (a, b) in a.iter().zip(b.iter()) {
                 bind_effects(a, b, out);
@@ -1130,7 +1147,7 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
             }
         }
         (Ty::List(a), Ty::List(b)) => bind(a, b, out),
-        (Ty::Iter(a), Ty::Iter(b)) => bind(a, b, out),
+        (Ty::Iter(a, _), Ty::Iter(b, _)) => bind(a, b, out),
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             for (a, b) in a.iter().zip(b.iter()) {
                 bind(a, b, out);

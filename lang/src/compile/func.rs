@@ -1093,7 +1093,7 @@ impl FnGen {
         match kind {
             StmtKind::Expr(e) => self.expr(c, e)?,
             StmtKind::Yield(value) => self.yield_item(c, value)?,
-            StmtKind::Let(name, _, value, _) if matches!(self.ty(c, value), Ty::Iter(_)) => {
+            StmtKind::Let(name, _, value, _) if matches!(self.ty(c, value), Ty::Iter(..)) => {
                 let call = self.iter_of(c, value)?;
                 self.bind(name, Binding::Iter(call));
                 self.emit(I::I32Const(0));
@@ -2244,7 +2244,7 @@ impl FnGen {
 
     fn for_loop(&mut self, c: &mut Compiler, e: &Expr, name: &Rc<str>, iter: &Expr, body: &Rc<Block>) -> Gen {
         let ty = self.ty(c, iter);
-        if let Ty::Iter(_) = ty {
+        if let Ty::Iter(..) = ty {
             note(|| "for Iter".into());
             return self.for_iter(c, e, name, iter, body);
         }

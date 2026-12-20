@@ -3342,10 +3342,6 @@ fn functions_making_iterators_have_limits() {
         one("fn a(it: Iter<Int>) -> Int { b(it) }\nfn b(it: Iter<Int>) -> Int { a(it) }"),
         "type error: line 1: a takes or makes an Iter and calls itself (through b), which its code cannot do (not yet): have it take a function to call for each item"
     );
-    assert!(
-        one("fn slow() -> Int { await yield_now(); 1 }\nfn f() -> Iter<Int> { yield await slow() }")
-            .starts_with("type error: line 2: f takes or makes an Iter, which cannot suspend (not yet)")
-    );
     // Resources, and places that would keep an Iter (not yet).
     let file = "resource File { name: Str }\nfn File.drop(self) { print(\"closing {self.name}\") }";
     assert_eq!(
@@ -3392,5 +3388,65 @@ fn functions_making_iterators_have_limits() {
     assert_eq!(
         one("\"ab\".count()"),
         "type error: Str has no method count: count is a method of Iter, so write s.chars().count(...)"
+    );
+}
+
+#[test]
+fn iterators_can_suspend_as_they_make_items() {
+    let rows = "fn slow(n: Int) -> Int { await yield_now(); n }\nfn rows(n: Int) -> Iter<Int> { for i in 0..n { yield await slow(i) } }";
+    let run = |input: &str| eval(&[rows, input]);
+    // Its type says so; making one runs nothing, so it needs no await.
+    assert_eq!(
+        eval(&[rows]),
+        [
+            "slow : fn(Int) -> Int, suspends",
+            "rows : fn(Int) -> Iter<Int>, its items suspend"
+        ]
+    );
+    assert_eq!(
+        run("fn total() -> Int { var t = 0; for await x in rows(4) { t += x }; t }\nprint(await total())"),
+        ["total : fn() -> Int, suspends", "6"]
+    );
+    assert_eq!(run("print(await rows(4).map(fn(x) { x * 2 }).sum())"), ["12"]);
+    assert_eq!(
+        run("fn wrap(n: Int) -> Iter<Int> { rows(n).map(fn(x) { x + 1 }) }\nprint(await wrap(3).to_list())"),
+        ["wrap : fn(Int) -> Iter<Int>, its items suspend", "[1, 2, 3]"]
+    );
+    // A function taking an Iter suspends only if the Iter it is given does.
+    assert_eq!(
+        run(
+            "fn first(it: Iter<Int>) -> Int { for await x in it { return x }; -1 }\nprint(first([5].iter()), await first(rows(3)))"
+        ),
+        ["first : fn(Iter<Int>) -> Int", "5 0"]
+    );
+    assert_eq!(
+        run("print(await at_once([fn() { await rows(3).sum() }, fn() { await rows(4).sum() }]))"),
+        ["[3, 6]"]
+    );
+    // await exactly where it can suspend.
+    assert_eq!(
+        run("for x in rows(3) { print(x) }"),
+        [
+            "type error: this loop's Iter can suspend as it makes its items, so the loop needs `await`: for await x in ..."
+        ]
+    );
+    assert_eq!(
+        run("for await x in [1, 2] { print(x) }"),
+        ["type error: nothing after this `await` can suspend: remove the `await`"]
+    );
+    assert_eq!(
+        run("print(rows(2).sum())"),
+        [
+            "type error: Iter.sum can suspend, so its call needs `await` before it: other tasks may run while it waits"
+        ]
+    );
+    assert_eq!(
+        run("print(await [1, 2].iter().sum())")[0],
+        "type error: nothing after this `await` can suspend: remove the `await`"
+    );
+    // The functions passed to a chain still cannot suspend (not yet).
+    assert!(
+        run("print([1].iter().map(fn(x) { await slow(x) }).to_list())")[0]
+            .starts_with("type error: it goes where a function that cannot suspend goes")
     );
 }
