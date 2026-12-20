@@ -3320,12 +3320,6 @@ fn iterators_are_used_once_where_they_are_made() {
         check("{ let it = evens(3); let f = fn() { it.sum() }; f() }"),
         "type error: a function cannot capture the Iter it: use it where it is made"
     );
-    // The functions a chain is given are compiled into its loop: they
-    // cannot suspend (not yet).
-    assert!(
-        check("[1, 2].iter().map(fn(x) { await yield_now(); x }).to_list()")
-            .starts_with("type error: it goes where a function that cannot suspend goes")
-    );
     assert_eq!(
         check("fn(x: Int) -> Iter<Int> { evens(x) }"),
         "type error: a closure cannot take or make an Iter yet: use a named function"
@@ -3644,9 +3638,27 @@ fn iterators_can_suspend_as_they_make_items() {
         run("print(await [1, 2].iter().sum())")[0],
         "type error: nothing after this `await` can suspend: remove the `await`"
     );
-    // The functions passed to a chain still cannot suspend (not yet).
-    assert!(
-        run("print([1].iter().map(fn(x) { await slow(x) }).to_list())")[0]
-            .starts_with("type error: it goes where a function that cannot suspend goes")
+    // The functions passed to a chain may suspend too: then its Iter does.
+    assert_eq!(
+        run("print(await [1, 2].iter().map(fn(x) { await slow(x * 10) }).to_list())"),
+        ["[10, 20]"]
+    );
+    assert_eq!(
+        run("print([1].iter().map(fn(x) { await slow(x) }).to_list())"),
+        [
+            "type error: Iter.to_list can suspend, so its call needs `await` before it: other tasks may run while it waits"
+        ]
+    );
+    assert_eq!(
+        run(
+            "print(await (0..9).iter().filter(fn(x) { await slow(x) % 3 == 0 }).find(fn(x) { await slow(x) > 2 }))"
+        ),
+        ["Some(3)"]
+    );
+    assert_eq!(
+        run(
+            "fn f(it: Iter<Int>, g: fn(Int) -> Int) -> Iter<Int> { it.map(g) }\nprint(f([1].iter(), fn(x) { x }).to_list(), await f([2].iter(), fn(x) { await slow(x) }).to_list())"
+        ),
+        ["f : fn(Iter<Int>, fn(Int) -> Int) -> Iter<Int>", "[1] [2]"]
     );
 }
