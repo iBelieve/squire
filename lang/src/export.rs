@@ -52,10 +52,10 @@ pub struct Exports {
     /// The types defined in blocks, in the file's order, each with the
     /// index of its block in `interfaces`.
     pub types: Vec<(String, usize)>,
-    /// Each `///` comment's text, by the line of what it documents.
-    docs: HashMap<u32, String>,
-    /// The line of each block's record's field and enum's case.
-    members: HashMap<(String, String), u32>,
+    /// Each `///` comment's text, by what it documents: a block
+    /// (`Todos`), a function (`Todos.add`), a type (`Item`) or a field or
+    /// case (`Item.id`).
+    docs: HashMap<String, String>,
     /// The line of each block's type and each block.
     lines: HashMap<String, u32>,
 }
@@ -120,6 +120,28 @@ fn doc_above(lines: &[&str], line: u32) -> Option<String> {
     (!doc.is_empty()).then(|| doc.join("\n"))
 }
 
+/// The tokens of `body`, with the code in each interpolated string's
+/// braces lexed in its place (at its lines), or none if it does not lex.
+pub(crate) fn code_tokens(body: &str) -> Option<Vec<Token>> {
+    let mut out = Vec::new();
+    for token in lex(body).ok()? {
+        match &token.tok {
+            Tok::Interp(pieces) => {
+                for piece in pieces.iter() {
+                    if let crate::lexer::Piece::Code(code, line) = piece {
+                        for mut inner in code_tokens(code)? {
+                            inner.line += line - 1;
+                            out.push(inner);
+                        }
+                    }
+                }
+            }
+            _ => out.push(token),
+        }
+    }
+    Some(out)
+}
+
 /// The index of the token that closes the bracket opening at `open`.
 fn closing(tokens: &[Token], open: usize) -> Option<usize> {
     let mut depth = 0;
@@ -147,11 +169,17 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
     // Byte ranges of `body` to replace, in order.
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let err = |line: u32, message: &str| Err(format!("syntax error: line {line}: {message}"));
-    let doc = |exports: &mut Exports, line: u32| {
-        if let Some(text) = doc_above(&lines, line) {
-            exports.docs.insert(line, text);
+    // A comment documents the first thing on the line below it.
+    let mut claimed = std::collections::HashSet::new();
+    let mut doc = |exports: &mut Exports, key: String, line: u32| {
+        if claimed.insert(line)
+            && let Some(text) = doc_above(&lines, line)
+        {
+            exports.docs.insert(key, text);
         }
     };
+    // The functions of `interface` blocks, which nothing here serves.
+    let mut contracts: Vec<(String, String)> = Vec::new();
     let mut depth = 0;
     let mut i = 0;
     while i < tokens.len() {
@@ -232,7 +260,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             return err(line, &format!("the file has two blocks named {name}"));
         }
         exports.lines.insert(name.clone(), line);
-        doc(&mut exports, line);
+        doc(&mut exports, name.clone(), line);
         let Some(close) = closing(&tokens, open) else {
             return err(line, &format!("{word} {head} has no closing }}"));
         };
@@ -243,7 +271,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
         edits.push((
             tokens[i].pos,
             tokens[open].pos + 1,
-            format!("record {name} {{}}{breaks}"),
+            format!("record {name} {{}};{breaks}"),
         ));
         let index = exports.interfaces.len();
         let mut block = Interface {
@@ -276,7 +304,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                         return err(token.line, &format!("{name} has two functions named {f}"));
                     }
                     block.fns.push((f.to_string(), token.line));
-                    doc(&mut exports, token.line);
+                    doc(&mut exports, format!("{name}.{f}"), token.line);
                     edits.push((tokens[j + 1].pos, tokens[j + 1].pos, format!("{name}.")));
                     let Some(params_open) = (j + 2..close).find(|&k| tokens[k].tok == Tok::LParen) else {
                         return err(token.line, "expected the parameters");
@@ -320,11 +348,18 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                                     args.push(a.to_string());
                                 }
                             }
+                            // With no result, it returns Nil, not what the
+                            // call of itself would make it.
+                            let result = match (params_end..k).any(|p| tokens[p].tok == Tok::Arrow) {
+                                true => "",
+                                false => " -> Nil",
+                            };
                             edits.push((
                                 tokens[k].pos,
                                 tokens[k].pos,
-                                format!(" {{ {name}.{f}({}) }}", args.join(", ")),
+                                format!("{result} {{ {name}.{f}({}) }}", args.join(", ")),
                             ));
+                            contracts.push((name.clone(), f.to_string()));
                             j = k;
                         }
                         (_, false) => {
@@ -355,7 +390,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     let ty = ty.to_string();
                     exports.types.push((ty.clone(), index));
                     exports.lines.insert(ty.clone(), token.line);
-                    doc(&mut exports, token.line);
+                    doc(&mut exports, ty.clone(), token.line);
                     // Its fields' or cases' lines, for their docs.
                     let Some(type_open) = (j + 2..close).find(|&k| tokens[k].tok == Tok::LBrace) else {
                         return err(token.line, &format!("expected {{ after {ty}"));
@@ -375,10 +410,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                                     }
                                 };
                                 if is_member {
-                                    exports
-                                        .members
-                                        .insert((ty.clone(), member.to_string()), tokens[k].line);
-                                    doc(&mut exports, tokens[k].line);
+                                    doc(&mut exports, format!("{ty}.{member}"), tokens[k].line);
                                 }
                             }
                             _ => {}
@@ -409,6 +441,23 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
         }
         exports.interfaces.push(block);
         i = close + 1;
+    }
+    // A contract's function has no code here, so the file cannot call it.
+    if !contracts.is_empty()
+        && let Some(all) = code_tokens(body)
+    {
+        for w in all.windows(3) {
+            if let (Tok::Ident(ty), Tok::Dot, Tok::Ident(f)) = (&w[0].tok, &w[1].tok, &w[2].tok)
+                && contracts.iter().any(|(c, g)| **c == **ty && **g == **f)
+            {
+                return err(
+                    w[0].line,
+                    &format!(
+                        "{ty}.{f} is a contract only (interface {ty}): nothing here serves it, so the file cannot call it"
+                    ),
+                );
+            }
+        }
     }
     let mut out = body.to_string();
     edits.sort_by_key(|(start, end, _)| (*start, *end));
@@ -622,9 +671,10 @@ impl<'a> Contract<'a> {
         }
     }
 
-    /// The doc comment at `line`, as WIT lines indented by `indent`.
-    fn doc(&self, out: &mut String, line: Option<u32>, indent: &str) {
-        if let Some(text) = line.and_then(|l| self.exports.docs.get(&l)) {
+    /// The doc comment of `key` (as [`Exports::docs`] names it), as WIT
+    /// lines indented by `indent`.
+    fn doc(&self, out: &mut String, key: &str, indent: &str) {
+        if let Some(text) = self.exports.docs.get(key) {
             for line in text.lines() {
                 match line.is_empty() {
                     true => _ = writeln!(out, "{indent}///"),
@@ -637,13 +687,8 @@ impl<'a> Contract<'a> {
     /// An exported type's WIT definition.
     fn type_def(&self, out: &mut String, name: &str, indent: &str) -> Result<(), String> {
         let def = self.types[name];
-        self.doc(out, self.exports.lines.get(name).copied(), indent);
-        let member = |m: &str| {
-            self.exports
-                .members
-                .get(&(name.to_string(), m.to_string()))
-                .copied()
-        };
+        self.doc(out, name, indent);
+        let member = |m: &str| format!("{name}.{m}");
         let inner = format!("{indent}  ");
         match &def.body {
             TypeBody::Record(fields) => {
@@ -652,7 +697,7 @@ impl<'a> Contract<'a> {
                 }
                 _ = writeln!(out, "{indent}record {} {{", wit_name(name)?);
                 for (field, ty) in fields {
-                    self.doc(out, member(field), &inner);
+                    self.doc(out, &member(field), &inner);
                     let ty = self.wit_type(ty, &format!("{name}.{field}"))?;
                     _ = writeln!(out, "{inner}{}: {ty},", wit_name(field)?);
                 }
@@ -662,7 +707,7 @@ impl<'a> Contract<'a> {
                 let kind = if plain { "enum" } else { "variant" };
                 _ = writeln!(out, "{indent}{kind} {} {{", wit_name(name)?);
                 for (case, ty) in cases {
-                    self.doc(out, member(case), &inner);
+                    self.doc(out, &member(case), &inner);
                     match ty {
                         Some(ty) => {
                             let ty = self.wit_type(ty, &format!("{name}.{case}"))?;
@@ -722,7 +767,7 @@ impl<'a> Contract<'a> {
                 self.wit_type(ty, &format!("line {line}: {full}'s result"))?
             ),
         };
-        self.doc(out, Some(line), "  ");
+        self.doc(out, &full, "  ");
         let kind = if suspends { "async func" } else { "func" };
         _ = writeln!(
             out,
@@ -818,7 +863,7 @@ pub fn wit(
             }
         }
         out.push('\n');
-        contract.doc(&mut out, Some(iface.line), "");
+        contract.doc(&mut out, &iface.name, "");
         _ = writeln!(out, "interface {} {{", wit_name(&iface.name)?);
         let mut first = true;
         for (o, types) in &uses {

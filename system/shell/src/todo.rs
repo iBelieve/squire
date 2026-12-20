@@ -1,6 +1,6 @@
 //! The `todo` command: the to-do list, a service written in Squire
 //! (`components/todo.sq`), which the graph links to the shell as
-//! `squire:todo/todos` (`wit/gen/todo.wit`, generated from `components/todo.sq`).
+//! `squire:todo/todos` (`wit/gen/squire-todo.wit`, generated from `components/todo.sq`).
 //!
 //! ```text
 //! todo              the list

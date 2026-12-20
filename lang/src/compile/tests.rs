@@ -1729,6 +1729,10 @@ fn a_service_s_exports_are_checked() {
             "service Points {\n    fn f() -> Int { 1 }\n}\nservice Points {\n    fn g() -> Int { 1 }\n}\n",
             "the file has two blocks named Points",
         ),
+        (
+            "interface Archive {\n    fn keep(n: U32) -> Bool\n}\nservice P {\n    fn f(n: U32) -> Str { \"{Archive.keep(n)}\" }\n}\n",
+            "line 6: Archive.keep is a contract only (interface Archive): nothing here serves it",
+        ),
     ];
     for (body, want) in cases {
         let source = format!("{head}{body}");
@@ -1738,6 +1742,26 @@ fn a_service_s_exports_are_checked() {
             .unwrap_or_else(|| panic!("{body:?} is refused"));
         assert!(err.contains(want), "{body:?}: {err}");
     }
+    // A service may name a used interface its own way, call it only in a
+    // string, and have a contract function with no result; a comment
+    // above a one-line type documents the type alone.
+    let source = format!(
+        "{head}use test:abi/Host as H\n/// One.\ninterface Archive {{ fn clear() }}\nservice P {{\n    /// A point.\n    record Pt {{ x: U32, y: U32 }}\n    fn f(p: Pt) -> Str {{ \"{{H.echo_char('q')}}\" }}\n}}\n"
+    );
+    let crate::module::Header::Service(package, uses) = crate::module::header(&source).unwrap().0 else {
+        panic!("a service")
+    };
+    let service = crate::wit::service(&source, "p.sq", resolve.clone(), &package, &uses).unwrap();
+    crate::module::Module::check(&service.desc).unwrap();
+    let wit = service.wit.unwrap();
+    assert!(
+        wit.contains("/// One.\ninterface archive {\n  clear: func();"),
+        "{wit}"
+    );
+    assert!(
+        wit.contains("  /// A point.\n  record pt {\n    x: u32,\n    y: u32,\n  }"),
+        "{wit}"
+    );
     let err = super::module("package test:svc@0.1.0\nservice P {\n    fn f() -> Int { 1 }\n}\n")
         .err()
         .unwrap();
@@ -1801,6 +1825,9 @@ fn use_lines_are_checked() {
             .unwrap_or_else(|| panic!("{head:?} is refused"));
         assert!(err.contains(want), "{head:?}: {err}");
     }
+    // `@0` is any 0.x version, as in Cargo.
+    let source = format!("use test:abi/Host@0\n{run}");
+    crate::wit::world_in(&source, resolve.clone(), &packages).unwrap();
     // Several interfaces of a package on one line, with a version.
     let source = format!(
         "use test:abi/{{Host, Waiter}}@0.1.0\n{}",

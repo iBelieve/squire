@@ -4,7 +4,7 @@
 //
 // The file defines what it offers: its package line names the WIT
 // package, and `service Todos` is the interface, with its types and its
-// code. squire-mkimage generates the WIT from it (wit/gen/todo.wit, which
+// code. squire-mkimage generates the WIT from it (wit/gen/squire-todo.wit, which
 // tools/gen-wit.sh writes and CI checks), so a component in any language
 // can import it, and compiles the file to a component that exports it.
 package squire:todo@0.1.0

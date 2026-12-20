@@ -104,10 +104,11 @@ fn package(resolve: &Resolve, name: &str, version: Option<&str>) -> Result<Packa
         found.retain(|(_, v)| {
             v.as_ref().is_some_and(|v| {
                 // Cargo's caret: the first number that is not 0 stays.
-                let same = match (low.major, low.minor) {
-                    (0, 0) if parts.len() > 2 => v.major == 0 && v.minor == 0 && v.patch == low.patch,
-                    (0, 0) if parts.len() > 1 => v.major == 0 && v.minor == 0,
-                    (0, _) => v.major == 0 && v.minor == low.minor,
+                let same = match (parts.len(), low.major, low.minor) {
+                    (1, 0, _) => v.major == 0,
+                    (2, 0, 0) => v.major == 0 && v.minor == 0,
+                    (3.., 0, 0) => v.major == 0 && v.minor == 0 && v.patch == low.patch,
+                    (_, 0, _) => v.major == 0 && v.minor == low.minor,
                     _ => v.major == low.major,
                 };
                 same && *v >= low
@@ -262,7 +263,7 @@ pub fn service(
             format!("{}:{}/{wit}{version}", name.namespace, name.name),
         );
     }
-    let make = |suspends: &dyn Fn(&str) -> bool| -> Result<Service, String> {
+    let make = |suspends: &dyn Fn(&str) -> bool| -> Result<(Service, HashMap<InterfaceId, String>), String> {
         let mut resolve = resolve.clone();
         let wit = crate::export::wit(package, &exports, &program, suspends, path)?;
         if let Some(wit) = &wit {
@@ -310,15 +311,18 @@ pub fn service(
                 }
             }
         }
-        Ok(Service {
-            resolve,
-            world,
-            desc,
-            names,
-            wit,
-        })
+        Ok((
+            Service {
+                resolve,
+                world,
+                desc,
+                names,
+                wit,
+            },
+            aliases,
+        ))
     };
-    let first = make(&|_| false)?;
+    let (first, aliases) = make(&|_| false)?;
     // An exported function that can suspend is an `async func`.
     let globals: Vec<String> = first
         .desc
@@ -329,9 +333,8 @@ pub fn service(
     let suspending = crate::module::suspends(&first.desc, &globals)?;
     let service = match suspending.iter().any(|s| *s) {
         false => first,
-        true => make(&|name| globals.iter().zip(&suspending).any(|(g, s)| *s && g == name))?,
+        true => make(&|name| globals.iter().zip(&suspending).any(|(g, s)| *s && g == name))?.0,
     };
-    let aliases = HashMap::new();
     unused(&code, &service.resolve, uses, &aliases, &service.desc)?;
     Ok(service)
 }
@@ -362,9 +365,11 @@ fn unused(
     aliases: &HashMap<InterfaceId, String>,
     desc: &Descriptor,
 ) -> Result<(), String> {
-    use crate::lexer::{Tok, lex};
+    use crate::lexer::Tok;
     // A file that does not lex fails to check, with a better message.
-    let Ok(tokens) = lex(body) else { return Ok(()) };
+    let Some(tokens) = crate::export::code_tokens(body) else {
+        return Ok(());
+    };
     let called = |ty: &str| {
         tokens
             .windows(2)

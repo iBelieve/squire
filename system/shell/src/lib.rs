@@ -56,7 +56,7 @@ wit_bindgen::generate!({
         "../../wit/block.wit",
         "../../wit/storage.wit",
         "../../wit/launch.wit",
-        "../../wit/gen/todo.wit",
+        "../../wit/gen/squire-todo.wit",
         "../../wit/shell.wit",
     ],
     world: "squire:shell/shell",

@@ -21,7 +21,7 @@ pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
 
 /// Write the WIT package of each service among `files` that defines a
 /// contract (an `interface` or `service Name` block) to
-/// `<wit_dir>/gen/NAME.wit`, or with `check`, fail if a file there is not
+/// `<wit_dir>/gen/NAMESPACE-NAME.wit`, or with `check`, fail if a file there is not
 /// what would be written, or is generated for no service of `files`.
 pub fn wit(wit_dir: &Path, files: &[PathBuf], check: bool) -> Result<()> {
     wit_in(Path::new("."), wit_dir, files, check)
@@ -46,16 +46,21 @@ fn wit_in(root: &Path, wit_dir: &Path, files: &[PathBuf], check: bool) -> Result
         let (resolve, _) = lang::wit::load_wits_for(&[wit_dir], Some(&package.name)).map_err(at)?;
         let shown = file.display().to_string();
         let service = lang::wit::service(&source, &shown, resolve, &package, &uses).map_err(at)?;
-        let name = package
-            .name
-            .split_once(':')
-            .map_or(package.name.as_str(), |(_, n)| n);
+        // `squire:todo` -> `squire-todo.wit`: one file per package.
+        let path = gen_dir.join(format!("{}.wit", package.name.replace(':', "-")));
         if let Some(wit) = service.wit {
-            wanted.push((gen_dir.join(format!("{name}.wit")), wit));
+            if let Some((_, _, other)) = wanted.iter().find(|(p, _, _)| *p == path) {
+                bail!(
+                    "{} and {other} are both in package {}: a package's contracts are in one file for now",
+                    file.display(),
+                    package.name
+                );
+            }
+            wanted.push((path, wit, file.display().to_string()));
         }
     }
     let mut stale = Vec::new();
-    for (path, text) in &wanted {
+    for (path, text, _) in &wanted {
         if fs::read_to_string(path).ok().as_deref() == Some(text.as_str()) {
             continue;
         }
@@ -72,7 +77,7 @@ fn wit_in(root: &Path, wit_dir: &Path, files: &[PathBuf], check: bool) -> Result
     if let Ok(entries) = fs::read_dir(&gen_dir) {
         for entry in entries {
             let path = entry?.path();
-            if wanted.iter().any(|(p, _)| *p == path) {
+            if wanted.iter().any(|(p, _, _)| *p == path) {
                 continue;
             }
             match check {
@@ -151,6 +156,23 @@ mod tests {
             })
             .collect();
         wit_in(&root, Path::new("wit"), &files, true).unwrap();
+    }
+
+    /// Two files of one package would write one generated file.
+    #[test]
+    fn a_package_s_contracts_are_in_one_file() {
+        let dir = std::env::temp_dir().join(format!("squire-wit-{}", std::process::id()));
+        fs::create_dir_all(dir.join("wit")).unwrap();
+        fs::copy(repo().join("wit/console.wit"), dir.join("wit/console.wit")).unwrap();
+        let service = "package test:one@0.1.0\nservice P {\n    fn f() -> U32 { u32(1) }\n}\n";
+        fs::write(dir.join("a.sq"), service).unwrap();
+        fs::write(dir.join("b.sq"), service.replace("service P", "service Q")).unwrap();
+        let files = [PathBuf::from("a.sq"), PathBuf::from("b.sq")];
+        let err = wit_in(&dir, Path::new("wit"), &files, true)
+            .unwrap_err()
+            .to_string();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(err.contains("are both in package test:one"), "{err}");
     }
 
     /// Async functions are lifted and lowered without the async ABI: a
