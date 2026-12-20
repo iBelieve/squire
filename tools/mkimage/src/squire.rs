@@ -165,6 +165,7 @@ mod tests {
             "apps/spinner.sq",
             "apps/ping.sq",
             "components/pong.sq",
+            "drivers/virtio-rng.sq",
         ] {
             let source = fs::read_to_string(repo().join(file)).unwrap();
             let (_, _, desc, names) =
