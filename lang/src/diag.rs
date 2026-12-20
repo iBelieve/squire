@@ -61,6 +61,24 @@ impl Diagnostic {
         }
     }
 
+    /// An error that came as text: `type error: line 3: ...`, `syntax
+    /// error: ...` or any other (a type error on line 1, where a
+    /// component's file names what it is).
+    pub fn from_message(text: &str) -> Diagnostic {
+        let (kind, rest) = match text.strip_prefix("syntax error: ") {
+            Some(rest) => (Kind::Syntax, rest),
+            None => (Kind::Type, text.strip_prefix("type error: ").unwrap_or(text)),
+        };
+        let numbered = rest
+            .strip_prefix("line ")
+            .and_then(|r| r.split_once(": "))
+            .and_then(|(n, message)| Some((n.parse().ok()?, message)));
+        match numbered {
+            Some((line, message)) => Diagnostic::new(kind, line, message.to_string()),
+            None => Diagnostic::new(kind, 1, rest.to_string()),
+        }
+    }
+
     pub fn syntax(error: &SyntaxError) -> Diagnostic {
         Diagnostic::new(Kind::Syntax, error.line, error.message.clone())
     }
@@ -189,12 +207,16 @@ static CODES: &[Code] = &[
     },
     Code {
         name: "unused-name",
-        title: "a local name nothing uses",
+        title: "a local name (or type parameter) nothing uses",
         explain: "A local variable, parameter or nested function that nothing reads is an error: the code\n\
                   meant to use it is missing, or the name is left over. Use it, delete it, or start its name\n\
                   with _ to say it is unused on purpose.\n\n\
                   fn f(a: Int, _b: Int) -> Int { a }   // _b is unused on purpose",
-        patterns: &["is never used", "is never called"],
+        patterns: &[
+            "never uses its type parameter",
+            "is never used",
+            "is never called",
+        ],
     },
     Code {
         name: "var-never-changes",
@@ -446,6 +468,13 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "type-recursion",
+        title: "a type that holds itself with other type arguments",
+        explain: "A generic type that holds itself passes its type parameters on as they are (Tree<T>\n\
+                  holds Tree<T>, not Tree<List<T>>), so every use of it has a type of known size.",
+        patterns: &["passes its type parameters on"],
+    },
+    Code {
         name: "int-range",
         title: "an integer that does not fit its type",
         explain: "Each integer type has a range (U8 is 0 to 255); a literal must fit, and unsigned types\n\
@@ -633,6 +662,15 @@ mod tests {
             r#"{"file":"a.sq","line":3,"kind":"type","code":"type","message":"say \"hi\"\n\tand go"}"#
         );
         assert_eq!(json_str("\u{1}é"), "\"\\u0001é\"");
+        let d = Diagnostic::from_message("type error: line 4: x is never used: use it");
+        assert_eq!((d.kind, d.line, d.code), (Kind::Type, 4, "unused-name"));
+        let d = Diagnostic::from_message("syntax error: line 2: expected )");
+        assert_eq!(
+            (d.kind, d.line, d.code, d.message.as_str()),
+            (Kind::Syntax, 2, "syntax", "expected )")
+        );
+        let d = Diagnostic::from_message("the world exports run, so the file needs a function run");
+        assert_eq!((d.line, d.code), (1, "world-export"));
     }
 
     #[test]

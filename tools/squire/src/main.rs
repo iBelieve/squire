@@ -6,9 +6,10 @@
 //! squire explain                              every code
 //! ```
 //!
-//! `check` reads a program (top-level code) or, if its first line names
-//! a world (`world squire:todo/service`), a component of that world,
-//! checked against the WIT files in `--wit` (default `wit`). It prints
+//! `check` reads a program (top-level code) or a component: a file whose
+//! first lines name a world (`world squire:todo/service`), the interfaces
+//! it uses (`use squire:todo/Todos`) or the package it serves, checked
+//! against the WIT files in `--wit` (default `wit`). It prints
 //! every error, a line each (`file:3: type error[unused-name]: ...`), or
 //! with `--json` one JSON object a line, and exits with 1 if there were
 //! any (2 if a file could not be read).
@@ -86,11 +87,13 @@ fn check(args: &[String]) -> ExitCode {
 /// Every error in `source`; an error of its own if its world cannot be
 /// found in `wit`.
 fn check_source(source: &str, wit: &std::path::Path) -> Result<Vec<Diagnostic>, String> {
-    if lang::module::world_of(source).is_err() {
+    if matches!(
+        lang::module::header(source),
+        Ok((lang::module::Header::Program, _))
+    ) {
         return Ok(diag::check_program(source));
     }
-    let (_, _, desc, _) = lang::wit::world(source, wit)?;
-    Ok(lang::module::diagnostics(&desc))
+    lang::wit::diagnostics(source, wit)
 }
 
 fn explain(name: Option<&str>) -> ExitCode {
@@ -133,19 +136,39 @@ mod tests {
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/todo.sq"))
                 .unwrap();
         assert_eq!(check_source(&todo, &wit()).unwrap(), []);
-        // Errors in the file, by their lines in it, and a missing export.
-        let broken = todo.replace("fn all()", "fn every()").replace(
-            "    let i = int(id)\n",
-            "    let i = int(id)\n    let unused = 1\n",
-        );
+        // Every error in a service's code, by its line in the file.
+        // (one in each function: a function's first error ends its check)
+        let broken = todo
+            .replace(
+                "    let i = int(id)\n",
+                "    let i = int(id)\n    let s: Str = 2\n",
+            )
+            .replace(
+                "    fn add(text: Str) -> Result<Item, Str> {\n",
+                "    fn add(text: Str) -> Result<Item, Str> {\n        let unused = 1\n",
+            );
         let found = check_source(&broken, &wit()).unwrap();
         let lines: Vec<&str> = broken.lines().collect();
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].code, "unused-name");
-        assert_eq!(lines[found[0].line as usize - 1].trim(), "let unused = 1");
-        let missing = todo.replace("fn all()", "fn every()");
-        let found = check_source(&missing, &wit()).unwrap();
-        assert_eq!((found[0].line, found[0].code), (1, "world-export"), "{found:?}");
-        assert!(check_source("world squire:nope/none\n", &wit()).is_err());
+        let codes: Vec<(&str, &str)> = found
+            .iter()
+            .map(|d| (lines[d.line as usize - 1].trim(), d.code))
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                ("let unused = 1", "unused-name"),
+                ("let s: Str = 2", "type-mismatch")
+            ]
+        );
+        // A world's export missing, on the line that names the world.
+        let found = check_source("world squire:console/app\nfn helper() -> Int { 1 }\n", &wit()).unwrap();
+        assert_eq!(
+            (found.len(), found[0].line, found[0].code),
+            (1, 1, "world-export"),
+            "{found:?}"
+        );
+        // A world that is not there.
+        let found = check_source("world squire:nope/none\n", &wit()).unwrap();
+        assert_eq!((found.len(), found[0].line), (1, 1), "{found:?}");
     }
 }

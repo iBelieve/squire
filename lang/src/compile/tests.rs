@@ -1074,6 +1074,10 @@ fn a_file_that_names_a_world_is_not_a_program() {
         err.starts_with("this file is a component of the world squire:todo/service:"),
         "{err}"
     );
+    let err = super::module("use squire:todo/Todos\n\nTodos.all()")
+        .err()
+        .unwrap();
+    assert!(err.starts_with("this file uses interfaces"), "{err}");
 }
 
 // Files of a world (`crate::module`): interpreted, by `Module` with the
@@ -1093,6 +1097,8 @@ enum Arg {
     F64(f64),
     Char(char),
     Str(&'static str),
+    /// A `list<string>`.
+    Strs(Vec<&'static str>),
     /// `option`: none or some.
     Opt(Option<Box<Arg>>),
     /// A WIT `enum`'s case.
@@ -1117,6 +1123,7 @@ impl Arg {
             Arg::F64(x) => Value::Float(*x),
             Arg::Char(c) => Value::Char(*c),
             Arg::Str(s) => Value::str(s),
+            Arg::Strs(xs) => Value::list(xs.iter().map(|s| Value::str(s)).collect()),
             Arg::Opt(None) => Value::Case("None".into(), None),
             Arg::Opt(Some(a)) => Value::Case("Some".into(), Some(Held::new(a.value(results)))),
             Arg::Enum(name) => Value::Case(crate::module::type_name(name).into(), None),
@@ -1140,6 +1147,7 @@ impl Arg {
             Arg::F64(x) => Val::Float64(*x),
             Arg::Char(c) => Val::Char(*c),
             Arg::Str(s) => Val::String(s.to_string()),
+            Arg::Strs(xs) => Val::List(xs.iter().map(|s| Val::String(s.to_string())).collect()),
             Arg::Opt(a) => Val::Option(a.as_ref().map(|a| Box::new(a.val(results)))),
             Arg::Enum(name) => Val::Enum(name.to_string()),
             Arg::Case(name, held) => {
@@ -1211,13 +1219,21 @@ fn world_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds")
 }
 
+/// The WIT the worlds' files use: the test worlds, and the console's,
+/// which a file with `use` lines builds on.
+fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
+    let console = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit/console.wit");
+    crate::wit::load_wits(&[&world_dir(), &console]).expect("the WIT")
+}
+
 /// Run a world's file in the interpreter, as a component would: what it
 /// prints, and "trap" where the component would trap.
 fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
     use crate::value::Value;
     use std::cell::RefCell;
     use std::rc::Rc;
-    let (_, _, desc, _) = crate::wit::world(source, &world_dir()).expect("the world");
+    let (resolve, packages) = world_wit();
+    let (_, _, desc, _) = crate::wit::world_in(source, resolve, &packages).expect("the world");
     let desc = Rc::new(desc);
     let console = crate::module::console(&desc);
     let lines = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -1299,21 +1315,25 @@ fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
 /// Run a world's file compiled, as a component in Wasmtime.
 fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
     use wasmtime::component::{Component, Linker as ComponentLinker, Val};
-    let wasm = crate::wit::component(source, &world_dir()).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let (resolve, packages) = world_wit();
+    let wasm =
+        crate::wit::component_in(source, resolve, &packages).unwrap_or_else(|e| panic!("it compiles: {e}"));
     let engine = engine();
     let component = Component::new(&engine, &wasm).expect("the component compiles");
     let mut linker = ComponentLinker::<Vec<String>>::new(&engine);
-    linker
-        .instance("test:abi/console@0.1.0")
-        .unwrap()
-        .func_new("print", |mut store, _, params, _| {
-            let Val::String(line) = &params[0] else {
-                panic!("a string")
-            };
-            store.data_mut().push(line.clone());
-            Ok(())
-        })
-        .unwrap();
+    for console in ["test:abi/console@0.1.0", "squire:console/console@0.1.0"] {
+        linker
+            .instance(console)
+            .unwrap()
+            .func_new("print", |mut store, _, params, _| {
+                let Val::String(line) = &params[0] else {
+                    panic!("a string")
+                };
+                store.data_mut().push(line.clone());
+                Ok(())
+            })
+            .unwrap();
+    }
     let mut host = linker.instance("test:abi/host@0.1.0").unwrap();
     for name in [
         "echo-all",
@@ -1359,18 +1379,23 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
     let mut store = wasmtime::Store::new(&engine, Vec::new());
     // With an async import, the store runs async, as the kernel's do.
     let instance = ready(linker.instantiate_async(&mut store, &component)).expect("it instantiates");
-    let (world, _) = crate::module::world_of(source).unwrap();
-    let api = match world {
-        "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
-        "test:abi/drops" => "test:abi/swapper@0.1.0",
-        "test:abi/tasks" => "test:abi/tasker@0.1.0",
-        other => panic!("no harness for {other}"),
+    // A file with `use` lines is an app: its `run` is the world's own.
+    // A service's harness calls its first interface.
+    let api = match crate::module::header(source).unwrap().0 {
+        crate::module::Header::World(world) => Some(match world.as_str() {
+            "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
+            "test:abi/drops" => "test:abi/swapper@0.1.0",
+            "test:abi/tasks" => "test:abi/tasker@0.1.0",
+            other => panic!("no harness for {other}"),
+        }),
+        crate::module::Header::Service(..) => Some("test:svc/points@0.1.0"),
+        _ => None,
     };
-    let api = instance.get_export_index(&mut store, None, api).expect("the api");
+    let api = api.map(|api| instance.get_export_index(&mut store, None, api).expect("the api"));
     let mut results: Vec<Val> = Vec::new();
     for (name, args) in steps {
         let index = instance
-            .get_export_index(&mut store, Some(&api), name)
+            .get_export_index(&mut store, api.as_ref(), name)
             .expect("an export");
         let func = instance.get_func(&mut store, index).expect("a function");
         let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
@@ -1480,6 +1505,343 @@ fn a_world_passes_every_wit_type_both_ways() {
     let printed = worlds_agree(&abi_source(), &steps);
     assert_eq!(printed[0], "started");
     assert!(printed.iter().all(|l| l != "trap"), "{printed:#?}");
+}
+
+/// A file with `use` lines is an app: its world is the console app's and
+/// the interfaces it names, and both engines run it alike.
+#[test]
+fn a_file_s_use_lines_make_its_world() {
+    use Arg::*;
+    let source = std::fs::read_to_string(world_dir().join("uses.sq")).unwrap();
+    let printed = worlds_agree(
+        &source,
+        &[
+            ("run", vec![Strs(vec!["uses", "ada", "grace"])]),
+            ("run", vec![Strs(vec!["uses"])]),
+        ],
+    );
+    assert_eq!(
+        printed,
+        [
+            "names: ada, grace",
+            "char: q",
+            "waited for 2",
+            "names: ",
+            "char: q",
+            "waited for 0"
+        ]
+    );
+    let (resolve, packages) = world_wit();
+    let (_, _, desc, names) = crate::wit::world_in(&source, resolve, &packages).unwrap();
+    assert_eq!(names.exports, ["run"]);
+    let imports: Vec<&str> = names.imports.iter().map(|(module, _)| module.as_str()).collect();
+    assert!(imports.contains(&"squire:console/console@0.1.0"), "{imports:?}");
+    assert!(imports.contains(&"test:abi/host@0.1.0"), "{imports:?}");
+    assert!(imports.contains(&"test:abi/waiter@0.1.0"), "{imports:?}");
+    assert!(
+        desc.imports
+            .iter()
+            .any(|f| f.interface.as_deref() == Some("Later"))
+    );
+}
+
+/// A service defines its exports in Squire: the WIT is generated from
+/// them, and both engines run the file alike.
+#[test]
+fn a_service_s_exports_make_its_wit() {
+    use Arg::*;
+    let source = std::fs::read_to_string(world_dir().join("service.sq")).unwrap();
+    let (resolve, _) = world_wit();
+    let crate::module::Header::Service(package, uses) = crate::module::header(&source).unwrap().0 else {
+        panic!("a service")
+    };
+    let service = crate::wit::service(&source, "service.sq", resolve, &package, &uses).unwrap();
+    let want = "\
+// Generated from service.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change service.sq and run it again.
+package test:svc@0.1.0;
+
+/// The forms of a shape: types only.
+interface forms {
+  /// A shape to draw.
+  variant form {
+    blank,
+    /// Its side.
+    tile(u32),
+    text(string),
+  }
+}
+
+/// Points, and what the host gives back.
+interface points {
+  use forms.{form};
+
+  enum hue {
+    warm,
+    cool,
+  }
+
+  /// A point with a color.
+  record point {
+    x: s32,
+    y: s32,
+    label: option<string>,
+    hue: hue,
+  }
+
+  /// A new point.
+  make: func(x: s32, y: s32) -> point;
+
+  shift: func(p: point, by: s32) -> point;
+
+  names: func(xs: list<string>) -> list<string>;
+
+  later: async func(n: u32) -> u32;
+
+  form-of: func(i: u8) -> form;
+
+  area: func(f: form) -> u32;
+}
+
+/// Shapes.
+interface shapes {
+  use forms.{form};
+
+  area: func(f: form) -> u32;
+}
+
+/// Somewhere to keep points, for another component to serve.
+interface archive {
+  use points.{point};
+
+  /// Keep `p`; whether there was room.
+  keep: func(p: point, why: option<string>) -> bool;
+}
+";
+    let wit = service.wit.unwrap();
+    assert_eq!(wit, want, "{wit}");
+    // It exports its services, its own and test:abi's, not its contracts.
+    let mut exported: Vec<&str> = service
+        .desc
+        .exports
+        .iter()
+        .filter_map(|f| f.interface.as_deref())
+        .collect();
+    exported.dedup();
+    assert_eq!(exported, ["points", "shapes", "swapper"]);
+    let printed = worlds_agree(
+        &source,
+        &[
+            ("make", vec![S32(1), S32(2)]),
+            ("shift", vec![Prev(0), S32(5)]),
+            ("names", vec![Strs(vec!["a", "b"])]),
+            ("later", vec![U32(41)]),
+            ("form-of", vec![U8(1)]),
+            ("area", vec![Prev(4)]),
+            ("make", vec![S32(0), S32(0)]),
+        ],
+    );
+    assert_eq!(printed, ["made 1", "made 2"]);
+}
+
+/// What a service's exports can get wrong.
+#[test]
+fn a_service_s_exports_are_checked() {
+    let (resolve, packages) = world_wit();
+    let head = "package test:svc@0.1.0\n";
+    let cases = [
+        (
+            "service Points {\n    let x = 1\n}\n",
+            "line 3: service Points holds only its types and functions",
+        ),
+        (
+            "record P { x: Int }\nservice Points {\n    fn f() -> P { P { x: 1 } }\n}\n",
+            "P is the file's own type, outside every block",
+        ),
+        (
+            "service Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",
+            "an exported function cannot be generic",
+        ),
+        (
+            "service Points {\n    record Box<T> { value: T }\n    fn f() -> Box<Int> { Box { value: 1 } }\n}\n",
+            "Box<T>: a generic type cannot cross a component boundary",
+        ),
+        (
+            "service Points {\n    fn f(g: fn(Int) -> Int) -> Int { 1 }\n}\n",
+            "a function value cannot cross a component boundary",
+        ),
+        (
+            "service Points {\n    fn f() -> Int { \"no\" }\n}\n",
+            "type error",
+        ),
+        (
+            "service points {\n    fn f() -> Int { 1 }\n}\n",
+            "a service is a type, so Capitalized",
+        ),
+        (
+            "fn f() {\n    service P {}\n}\n",
+            "a service block goes at the top level",
+        ),
+        (
+            "service P {\n    class C { x: Int }\n}\n",
+            "a class or resource in a contract",
+        ),
+        (
+            "service Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { Dot }\n}\n",
+            "Points.shape and the type Shape would have the same WIT name, shape",
+        ),
+        ("let x = 1\n", "defines and serves nothing"),
+        (
+            "interface Rng {\n    fn read(n: U32) -> Bytes { Bytes() }\n}\n",
+            "an interface is a contract, so read has no body here",
+        ),
+        (
+            "service Rng {\n    fn read(n: U32) -> Bytes\n}\n",
+            "Rng.read has no body",
+        ),
+        ("service Rng {\n}\n", "service Rng has no functions to serve"),
+        ("interface Rng {\n}\n", "interface Rng is empty"),
+        (
+            "interface test:abi/Swapper {\n    fn swap()\n}\n",
+            "an interface block defines a contract, so it has a name",
+        ),
+        (
+            "service test:abi/Swapper {\n    fn swap() {}\n    fn twice() {}\n}\n",
+            "line 4: Swapper has no function twice",
+        ),
+        (
+            "service test:abi/Swapper {\n    record R { x: Int }\n    fn swap() {}\n}\n",
+            "Swapper's types come with its contract",
+        ),
+        (
+            "service test:abi/Swapper {\n    fn swap(_n: Int) {}\n}\n",
+            "the world exports Swapper.swap, so the file needs a static function fn Swapper.swap(...)",
+        ),
+        (
+            "service test:abi/Swapping {\n    fn swap() {}\n}\n",
+            "line 2: test:abi@0.1.0 has no interface Swapping",
+        ),
+        (
+            "service test:abi/swapper {\n    fn swap() {}\n}\n",
+            "`swapper` is how WIT writes it",
+        ),
+        (
+            "service test:svc/Points {\n    fn swap() {}\n}\n",
+            "test:svc/Points is this package's own: serve it with service Points",
+        ),
+        (
+            "service Points {\n    fn f() -> Int { 1 }\n}\nservice Points {\n    fn g() -> Int { 1 }\n}\n",
+            "the file has two blocks named Points",
+        ),
+        (
+            "interface Archive {\n    fn keep(n: U32) -> Bool\n}\nservice P {\n    fn f(n: U32) -> Str { \"{Archive.keep(n)}\" }\n}\n",
+            "line 6: Archive.keep is a contract only (interface Archive): nothing here serves it",
+        ),
+    ];
+    for (body, want) in cases {
+        let source = format!("{head}{body}");
+        let err = crate::wit::world_in(&source, resolve.clone(), &packages)
+            .and_then(|(_, _, desc, _)| crate::module::Module::check(&desc).map(|_| ()))
+            .err()
+            .unwrap_or_else(|| panic!("{body:?} is refused"));
+        assert!(err.contains(want), "{body:?}: {err}");
+    }
+    // A service may name a used interface its own way, call it only in a
+    // string, and have a contract function with no result; a comment
+    // above a one-line type documents the type alone.
+    let source = format!(
+        "{head}use test:abi/Host as H\n/// One.\ninterface Archive {{ fn clear() }}\nservice P {{\n    /// A point.\n    record Pt {{ x: U32, y: U32 }}\n    fn f(p: Pt) -> Str {{ \"{{p.x}}{{H.echo_char('q')}}\" }}\n}}\n"
+    );
+    let crate::module::Header::Service(package, uses) = crate::module::header(&source).unwrap().0 else {
+        panic!("a service")
+    };
+    let service = crate::wit::service(&source, "p.sq", resolve.clone(), &package, &uses).unwrap();
+    crate::module::Module::check(&service.desc).unwrap();
+    let wit = service.wit.unwrap();
+    assert!(
+        wit.contains("/// One.\ninterface archive {\n  clear: func();"),
+        "{wit}"
+    );
+    assert!(
+        wit.contains("  /// A point.\n  record pt {\n    x: u32,\n    y: u32,\n  }"),
+        "{wit}"
+    );
+    let err = super::module("package test:svc@0.1.0\nservice P {\n    fn f() -> Int { 1 }\n}\n")
+        .err()
+        .unwrap();
+    assert!(err.contains("squire-mkimage"), "{err}");
+}
+
+/// What a file's `use` lines can get wrong, each with a message that
+/// says what to do.
+#[test]
+fn use_lines_are_checked() {
+    let (resolve, packages) = world_wit();
+    let run = "fn run(_args: List<Str>) -> Result<Nil, Str> {\n    Host.nothing()\n    Ok(nil)\n}\n";
+    let cases = [
+        (
+            "use test:abi/Host\nuse test:abi/Waiter\n",
+            "line 2: the file uses test:abi/Waiter but never calls it",
+        ),
+        (
+            "use test:nope/Host\n",
+            "line 1: there is no WIT package test:nope; test has test:abi",
+        ),
+        (
+            "use test:abi/Hostess\n",
+            "line 1: test:abi@0.1.0 has no interface Hostess; it has",
+        ),
+        (
+            "use test:abi/Host@0.2\n",
+            "line 1: no version of WIT package test:abi fits @0.2",
+        ),
+        (
+            "use test:abi/Host\nuse test:abi/Host\n",
+            "line 2: test:abi/Host is used on line 1 already",
+        ),
+        (
+            "use test:abi/Waiter\nfn f() -> U32 { await Waiter.wait(u32(1)) }\n",
+            "line 4: Host is an interface the file does not use: add `use test:abi/Host` or `use test:res/Host` at the top of the file",
+        ),
+        (
+            "use test:abi/Host as host\n",
+            "cannot name the interface: it is a type, so Capitalized",
+        ),
+        (
+            "use test:abi/host\n",
+            "`host` is how WIT writes it: name the interface as Squire code calls it, Host",
+        ),
+        (
+            "world test:abi/tester\nuse test:abi/Host\n",
+            "a file names a world or uses interfaces, not both",
+        ),
+        (
+            "use test:abi/Host\nfn x() -> Int { 1 }\nuse test:abi/Waiter\n",
+            "a use line goes at the top of a file",
+        ),
+        ("", "this file is a program"),
+    ];
+    for (head, want) in cases {
+        let source = format!("{head}{run}");
+        let err = crate::wit::world_in(&source, resolve.clone(), &packages)
+            .and_then(|(_, _, desc, _)| crate::module::Module::check(&desc).map(|_| ()))
+            .err()
+            .unwrap_or_else(|| panic!("{head:?} is refused"));
+        assert!(err.contains(want), "{head:?}: {err}");
+    }
+    // `@0` is any 0.x version, as in Cargo.
+    let source = format!("use test:abi/Host@0\n{run}");
+    crate::wit::world_in(&source, resolve.clone(), &packages).unwrap();
+    // Several interfaces of a package on one line, with a version.
+    let source = format!(
+        "use test:abi/{{Host, Waiter}}@0.1.0\n{}",
+        run.replace(
+            "Host.nothing()",
+            "Host.nothing()\n    let _ = await Waiter.wait(u32(1))"
+        )
+    );
+    let (_, _, desc, _) = crate::wit::world_in(&source, resolve.clone(), &packages).unwrap();
+    crate::module::Module::check(&desc).unwrap();
 }
 
 #[test]
