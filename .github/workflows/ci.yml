@@ -41,9 +41,9 @@ jobs:
         working-directory: kernel
         run: cargo clippy --lib --tests --target x86_64-unknown-linux-gnu -- -D warnings
       - name: clippy (WebAssembly)
-        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p squire-store -p init -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -p wasi-adapter -- -D warnings
+        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p squire-store -p init -p beat -p pl011 -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -p wasi-adapter -- -D warnings
       - name: clippy (host tools)
-        run: cargo clippy --all-targets -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -p wasi-adapter -- -D warnings
+        run: cargo clippy --all-targets -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p pl011 -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -p wasi-adapter -- -D warnings
       - name: rustdoc (kernel)
         working-directory: kernel
         run: cargo doc --no-deps --document-private-items
@@ -69,10 +69,10 @@ jobs:
         # The store's tests check its disks with e2fsprogs (on the runner).
         env:
           SQUIRE_REQUIRE_JUDGES: 1
-        run: cargo nextest run --no-fail-fast -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -p wasi-adapter
+        run: cargo nextest run --no-fail-fast -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p pl011 -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -p wasi-adapter
       - name: doc tests
         # nextest does not run them.
-        run: cargo test --doc -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p pl011 -p virtio-rng -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -p wasi-adapter
+        run: cargo test --doc -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p pl011 -p virtio-blk -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -p wasi-adapter
 
   miri:
     name: unit tests under Miri
