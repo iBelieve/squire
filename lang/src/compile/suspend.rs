@@ -71,6 +71,13 @@ pub(super) struct Suspending {
     expansions: Vec<(bool, HashMap<*const Expr, bool>)>,
 }
 
+/// What [`FnGen::enter_consumer`] set aside.
+pub(super) struct Consumed {
+    sites: bool,
+    inner_memo: HashMap<*const Expr, bool>,
+    others: Vec<(bool, HashMap<*const Expr, bool>)>,
+}
+
 /// Whether calling something of type `ty` (concrete) can suspend.
 pub(super) fn suspends(ty: &Ty) -> bool {
     matches!(ty, Ty::Fn(_, _, Eff::Suspends))
@@ -103,7 +110,7 @@ impl FnGen {
 
     fn sites_in(&mut self, c: &mut Compiler, e: &Expr) -> bool {
         // An Iter a function hands on runs the loop's body too.
-        if self.yield_sites() && matches!(c.rec.exprs.get(&(e as *const Expr)), Some(Ty::Iter(_))) {
+        if self.yield_sites() && matches!(c.rec.exprs.get(&(e as *const Expr)), Some(Ty::Iter(..))) {
             return true;
         }
         match e {
@@ -143,7 +150,13 @@ impl FnGen {
                     | otherwise.as_ref().is_some_and(|o| self.has_sites(c, o))
             }
             Expr::While(cond, body) => self.has_sites(c, cond) | self.block_has_sites(c, body),
-            Expr::For(_, iter, body) => self.has_sites(c, iter) | self.block_has_sites(c, body),
+            // A loop asking an Iter that suspends for items: its code is
+            // compiled in the loop.
+            Expr::For(_, iter, body) => {
+                matches!(self.ty(c, iter), Ty::Iter(_, Eff::Suspends))
+                    | self.has_sites(c, iter)
+                    | self.block_has_sites(c, body)
+            }
             Expr::Interp(pieces) => pieces.iter().any(|piece| match piece {
                 Piece::Code(e) => self.has_sites(c, e),
                 Piece::Text(_) => false,
@@ -202,9 +215,48 @@ impl FnGen {
         }
     }
 
+    /// At a `yield`, back to the code of the loop of the innermost
+    /// expansion (`level` expansions in), to compile its body there; as
+    /// [`FnGen::yield_item`] does with the rest.
+    pub(super) fn enter_consumer(&mut self, level: usize) -> Consumed {
+        let top = self.suspending.expansions.pop();
+        let (sites, memo) = top.unwrap_or_default();
+        let inner_memo = std::mem::replace(&mut self.suspending.memo, memo);
+        let others = self
+            .suspending
+            .expansions
+            .split_off(level.min(self.suspending.expansions.len()));
+        Consumed {
+            sites,
+            inner_memo,
+            others,
+        }
+    }
+
+    /// Back from what [`enter_consumer`](Self::enter_consumer) did.
+    pub(super) fn leave_consumer(&mut self, consumed: Consumed) {
+        self.suspending.expansions.extend(consumed.others);
+        let memo = std::mem::replace(&mut self.suspending.memo, consumed.inner_memo);
+        self.suspending.expansions.push((consumed.sites, memo));
+    }
+
+    /// Compile a function taking an Iter into its caller, with its own
+    /// memo (whether its code holds sites depends on what it is given).
+    pub(super) fn begin_inlined(&mut self) -> HashMap<*const Expr, bool> {
+        std::mem::take(&mut self.suspending.memo)
+    }
+
+    pub(super) fn end_inlined(&mut self, memo: HashMap<*const Expr, bool>) {
+        self.suspending.memo = memo;
+    }
+
     /// Whether the call `e` (a `Call` or a `Method`) can suspend: by the
     /// type of what it calls, or for a built-in, by which it is.
     pub(super) fn call_site(&mut self, c: &mut Compiler, e: &Expr) -> bool {
+        // A call making an Iter runs nothing yet.
+        if matches!(self.ty(c, e), Ty::Iter(..)) {
+            return false;
+        }
         if let Some(ty) = c.rec.callees.get(&(e as *const Expr)) {
             return suspends(&self.concrete(ty));
         }

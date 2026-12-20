@@ -24,7 +24,7 @@ pub enum Ty {
     List(Rc<Ty>),
     /// `Iter<T>`: items made one at a time, as code asks for them, by a
     /// function that yields them. It is used once, where it was made.
-    Iter(Rc<Ty>),
+    Iter(Rc<Ty>, Eff),
     /// `(Int, Str)`: two or more values, together.
     Tuple(Rc<[Ty]>),
     /// Parameters, result, and whether calling it can suspend the caller
@@ -222,8 +222,14 @@ impl Ty {
         Ty::List(Rc::new(item))
     }
 
+    /// An Iter whose items never suspend as they are made.
     pub fn iter(item: Ty) -> Ty {
-        Ty::Iter(Rc::new(item))
+        Ty::Iter(Rc::new(item), Eff::never())
+    }
+
+    /// An Iter that may suspend as it makes its items: `eff` says.
+    pub fn iter_eff(item: Ty, eff: Eff) -> Ty {
+        Ty::Iter(Rc::new(item), eff)
     }
 
     pub fn tuple(parts: Vec<Ty>) -> Ty {
@@ -246,7 +252,7 @@ impl Ty {
     pub fn erased(&self) -> Ty {
         match self {
             Ty::List(item) => Ty::list(item.erased()),
-            Ty::Iter(item) => Ty::iter(item.erased()),
+            Ty::Iter(item, _) => Ty::iter(item.erased()),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(Ty::erased).collect()),
             Ty::Fn(params, ret, _) => Ty::func(params.iter().map(Ty::erased).collect(), ret.erased()),
             Ty::Named(name, args) => Ty::Named(name.clone(), args.iter().map(Ty::erased).collect()),
@@ -279,7 +285,7 @@ impl Ty {
         match self {
             Ty::Var(_) => true,
             Ty::List(item) => item.has_vars(),
-            Ty::Iter(item) => item.has_vars(),
+            Ty::Iter(item, _) => item.has_vars(),
             Ty::Tuple(parts) => parts.iter().any(Ty::has_vars),
             Ty::Fn(params, ret, _) => ret.has_vars() || params.iter().any(Ty::has_vars),
             Ty::Named(_, args) => args.iter().any(Ty::has_vars),
@@ -291,7 +297,7 @@ impl Ty {
     pub fn mentions(&self, name: &str) -> bool {
         match self {
             Ty::List(item) => item.mentions(name),
-            Ty::Iter(item) => item.mentions(name),
+            Ty::Iter(item, _) => item.mentions(name),
             Ty::Tuple(parts) => parts.iter().any(|p| p.mentions(name)),
             Ty::Fn(params, ret, _) => ret.mentions(name) || params.iter().any(|p| p.mentions(name)),
             Ty::Named(n, args) => **n == *name || args.iter().any(|a| a.mentions(name)),
@@ -328,7 +334,7 @@ impl fmt::Display for Show<'_> {
             Ty::Str => f.write_str("Str"),
             Ty::Range => f.write_str("Range"),
             Ty::List(item) => write!(f, "List<{}>", show(item)),
-            Ty::Iter(item) => write!(f, "Iter<{}>", show(item)),
+            Ty::Iter(item, _) => write!(f, "Iter<{}>", show(item)),
             Ty::Tuple(parts) => {
                 f.write_str("(")?;
                 for (i, part) in parts.iter().enumerate() {
@@ -423,7 +429,11 @@ impl fmt::Display for Scheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.show_type(f)?;
         if self.suspends() {
-            f.write_str(", suspends")?;
+            // Calling one making an Iter runs nothing: using the Iter does.
+            match &self.ty {
+                Ty::Fn(_, ret, _) if matches!(**ret, Ty::Iter(..)) => f.write_str(", its items suspend")?,
+                _ => f.write_str(", suspends")?,
+            }
         }
         Ok(())
     }

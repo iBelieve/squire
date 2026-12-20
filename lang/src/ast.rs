@@ -358,6 +358,15 @@ impl Pattern {
     }
 }
 
+/// What a `for` loop walks: with `for await`, what the [`Expr::Await`]
+/// around it holds.
+pub fn loop_head(iter: &Expr) -> &Expr {
+    match iter {
+        Expr::Await(inner) => inner,
+        iter => iter,
+    }
+}
+
 /// Whether `block` yields: has a `yield` of its own (not one in a
 /// function inside it).
 pub fn yields(block: &Block) -> bool {
