@@ -387,7 +387,7 @@ fn read() {
     let mine = File { name: "mine" }
     let a = lines("a").cursor()
     let b = lines("b").cursor()
-    let unused = lines("c").cursor()
+    let _unused = lines("c").cursor()
     print(a.next(), b.next())
     print(b.next(), b.next(), b.next())
     print("end of block")
@@ -418,7 +418,8 @@ fn go() {
 go()
 ---
 // A list a cursor walks is locked until the cursor's block ends.
-fn walk(xs: List<Int>) {
+fn walk() {
+    var xs = [1, 2]
     {
         let c = xs.iter().cursor()
         print(c.next())
@@ -429,7 +430,7 @@ fn walk(xs: List<Int>) {
     print(d.next())
     xs.push(10)
 }
-walk([1, 2])
+walk()
 ---
 // Cursors in loops, in blocks of the program, over Iters that hand on
 // another or use a cursor themselves, and failing.
