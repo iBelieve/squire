@@ -254,6 +254,9 @@ pub struct Compiler<'a> {
     /// The top-level functions, by name (methods as `Type.name`, an
     /// impl's too).
     pub fns: HashMap<Rc<str>, Rc<FnDef>>,
+    /// The prelude's own functions (the first block's), which code may
+    /// redefine: those the compiler knows the meaning of.
+    pub prelude: std::collections::HashSet<*const FnDef>,
     /// The methods a type gets from a trait's default: the type the impl
     /// is for (with the impl's type parameters) and how many type
     /// parameters the impl has. The default's body was checked with
@@ -343,11 +346,21 @@ impl<'a> Compiler<'a> {
             .iter()
             .flat_map(|b| &b.stmts)
             .any(|s| matches!(&s.kind, StmtKind::Type(def) if matches!(def.body, TypeBody::Resource(_))));
+        let prelude = blocks
+            .first()
+            .into_iter()
+            .flat_map(|block| &block.stmts)
+            .filter_map(|stmt| match &stmt.kind {
+                StmtKind::Fn(def) => Some(Rc::as_ptr(def)),
+                _ => None,
+            })
+            .collect();
         Compiler {
             checker,
             rec,
             m: ModuleBuilder::default(),
             fns,
+            prelude,
             defaults,
             globals: HashMap::new(),
             global_set: HashMap::new(),
@@ -743,7 +756,7 @@ impl<'a> Compiler<'a> {
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),
             // An Iter is no value: its code is compiled where it is used.
-            Ty::Iter(_) => ValType::I32,
+            Ty::Iter(..) => ValType::I32,
             Ty::List(_) => match self.lower(ty) {
                 Lowered::List { list, .. } => reference(list),
                 _ => unreachable!(),
@@ -1065,7 +1078,13 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
         Ty::Param(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Nil),
         Ty::Var(_) => Ty::Nil,
         Ty::List(item) => Ty::list(concrete_in(item, args, effs)),
-        Ty::Iter(item) => Ty::iter(concrete_in(item, args, effs)),
+        Ty::Iter(item, eff) => Ty::iter_eff(
+            concrete_in(item, args, effs),
+            match eff.suspends_with(effs) {
+                true => Eff::Suspends,
+                false => Eff::never(),
+            },
+        ),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| concrete_in(t, args, effs)).collect()),
         Ty::Fn(params, ret, eff) => Ty::func_eff(
             params.iter().map(|p| concrete_in(p, args, effs)).collect(),
@@ -1088,7 +1107,18 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
 fn bind_effects(pattern: &Ty, actual: &Ty, out: &mut [bool]) {
     match (pattern, actual) {
         (Ty::List(a), Ty::List(b)) => bind_effects(a, b, out),
-        (Ty::Iter(a), Ty::Iter(b)) => bind_effects(a, b, out),
+        (Ty::Iter(a, ae), Ty::Iter(b, be)) => {
+            if let Eff::Params(ps) = ae
+                && be.suspends_with(&[])
+            {
+                for p in ps.iter() {
+                    if let Some(slot) = out.get_mut(*p as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            bind_effects(a, b, out)
+        }
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             for (a, b) in a.iter().zip(b.iter()) {
                 bind_effects(a, b, out);
@@ -1130,7 +1160,7 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
             }
         }
         (Ty::List(a), Ty::List(b)) => bind(a, b, out),
-        (Ty::Iter(a), Ty::Iter(b)) => bind(a, b, out),
+        (Ty::Iter(a, _), Ty::Iter(b, _)) => bind(a, b, out),
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             for (a, b) in a.iter().zip(b.iter()) {
                 bind(a, b, out);

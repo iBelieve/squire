@@ -49,14 +49,32 @@ fn Str.chars(self) -> Iter<Char> {
     }
 }
 
+// The items backwards.
+fn List<T>.rev(self) -> Iter<T> {
+    var i = self.len()
+    // Walking it (forwards, once per item) locks it, as iter does.
+    for _ in self {
+        i -= 1
+        yield self[i]
+    }
+}
+
+fn Range.rev(self) -> Iter<Int> {
+    var i = self.len()
+    while i > 0 {
+        i -= 1
+        yield self[i]
+    }
+}
+
 fn Iter<T>.map<U>(self, f: fn(T) -> U) -> Iter<U> {
-    for x in self {
+    for await x in self {
         yield f(x)
     }
 }
 
 fn Iter<T>.filter(self, keep: fn(T) -> Bool) -> Iter<T> {
-    for x in self {
+    for await x in self {
         if keep(x) {
             yield x
         }
@@ -69,7 +87,7 @@ fn Iter<T>.take(self, n: Int) -> Iter<T> {
         return
     }
     var left = n
-    for x in self {
+    for await x in self {
         yield x
         left -= 1
         if left == 0 {
@@ -81,7 +99,7 @@ fn Iter<T>.take(self, n: Int) -> Iter<T> {
 // All but the first n items.
 fn Iter<T>.skip(self, n: Int) -> Iter<T> {
     var left = n
-    for x in self {
+    for await x in self {
         if left > 0 {
             left -= 1
         } else {
@@ -93,15 +111,29 @@ fn Iter<T>.skip(self, n: Int) -> Iter<T> {
 // Each item with its place: (0, a), (1, b), ...
 fn Iter<T>.enumerate(self) -> Iter<(Int, T)> {
     var i = 0
-    for x in self {
+    for await x in self {
         yield (i, x)
+        i += 1
+    }
+}
+
+// Each item with the item at the same place in other, as long as both
+// have one: (a0, b0), (a1, b1), ... It reads other by place, so other
+// may change meanwhile (it ends once other has no item there).
+fn Iter<T>.zip<U>(self, other: List<U>) -> Iter<(T, U)> {
+    var i = 0
+    for await x in self {
+        if i >= other.len() {
+            return
+        }
+        yield (x, other[i])
         i += 1
     }
 }
 
 fn Iter<T>.reduce<A>(self, start: A, f: fn(A, T) -> A) -> A {
     var acc = start
-    for x in self {
+    for await x in self {
         acc = f(acc, x)
     }
     acc
@@ -109,7 +141,7 @@ fn Iter<T>.reduce<A>(self, start: A, f: fn(A, T) -> A) -> A {
 
 fn Iter<Int>.sum(self) -> Int {
     var total = 0
-    for x in self {
+    for await x in self {
         total += x
     }
     total
@@ -117,14 +149,14 @@ fn Iter<Int>.sum(self) -> Int {
 
 fn Iter<T>.count(self) -> Int {
     var n = 0
-    for _ in self {
+    for await _ in self {
         n += 1
     }
     n
 }
 
 fn Iter<T>.find(self, test: fn(T) -> Bool) -> Option<T> {
-    for x in self {
+    for await x in self {
         if test(x) {
             return Some(x)
         }
@@ -133,7 +165,7 @@ fn Iter<T>.find(self, test: fn(T) -> Bool) -> Option<T> {
 }
 
 fn Iter<T>.any(self, test: fn(T) -> Bool) -> Bool {
-    for x in self {
+    for await x in self {
         if test(x) {
             return true
         }
@@ -142,7 +174,7 @@ fn Iter<T>.any(self, test: fn(T) -> Bool) -> Bool {
 }
 
 fn Iter<T>.all(self, test: fn(T) -> Bool) -> Bool {
-    for x in self {
+    for await x in self {
         if !test(x) {
             return false
         }
@@ -152,7 +184,7 @@ fn Iter<T>.all(self, test: fn(T) -> Bool) -> Bool {
 
 fn Iter<T>.to_list(self) -> List<T> {
     var out = []
-    for x in self {
+    for await x in self {
         out.push(x)
     }
     out
