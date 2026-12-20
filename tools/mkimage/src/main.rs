@@ -29,7 +29,7 @@
 //!
 //! ```text
 //! squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
-//! squire-mkimage disk [--size MIB] <disk.img> [PLACE=FILE...]
+//! squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
 //! squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
 //! ```
 //!
@@ -55,8 +55,10 @@
 //! for the virtio-blk driver: ext4, made by `mke2fs` from e2fsprogs, with
 //! Squire's store on it (`crates/store`) holding each `FILE` at `PLACE`:
 //! `user/PATH`, `system/PATH` or `apps/NAME/PATH`, turning `.wasm` files
-//! into components as `build` does. Like `build`, it does nothing if the
-//! image is up to date.
+//! into components as `build` does, and compiling a `.sq` file placed at a
+//! `.wasm` path as `build` does (with `--squire`); a `.sq` file placed at a
+//! `.sq` path stays source, for the shell's `squire build`. Like `build`,
+//! it does nothing if the image is up to date.
 //! `run` does on the host what the kernel does at boot, with the same code
 //! (`squire-runtime`, on the `squire-sched` scheduler): have the compiler
 //! compile init and start it with `arg...`. The compiler runs as native
@@ -92,7 +94,7 @@ use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
 const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
-       squire-mkimage disk [--size MIB] <disk.img> [PLACE=FILE...]
+       squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
        squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]";
 
 fn main() -> Result<()> {
@@ -128,11 +130,15 @@ fn main() -> Result<()> {
                 mib = value.to_str().and_then(|v| v.parse().ok()).context(USAGE)?;
                 args = rest;
             }
+            let (wit, args) = match args {
+                [flag, wit, rest @ ..] if flag == "--squire" => (Some(wit.as_path()), rest),
+                args => (None, args),
+            };
             let [out, files @ ..] = args else {
                 bail!("{USAGE}");
             };
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
-            make_disk(out, mib, &files)
+            make_disk(out, mib, &files, wit)
         }
         Some((cmd, mut args)) if cmd == "run" => {
             let mut kind = Kind::Native;
@@ -339,16 +345,36 @@ fn cache_key() -> Result<Vec<u8>> {
 
 /// `disk`: make the disk image `out`, `mib` MiB, with `inputs` in its
 /// zones.
-fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)]) -> Result<()> {
-    let Some(manifest) = manifest(out, &format!("disk {mib} MiB"), inputs, &[])? else {
+fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)], wit: Option<&Path>) -> Result<()> {
+    let mut first = format!("disk {mib} MiB");
+    let mut extra = Vec::new();
+    if let Some(wit) = wit {
+        first += &format!("\nsquire {}", wit.display());
+        for entry in fs::read_dir(wit).with_context(|| format!("reading {}", wit.display()))? {
+            extra.push(entry?.path());
+        }
+    }
+    let Some(manifest) = manifest(out, &first, inputs, &extra)? else {
         return Ok(());
     };
     let mut files = Vec::new();
     for (place, file) in inputs {
         disk::parse_place(place)?;
-        let data = match file.extension().is_some_and(|e| e == "wasm") {
-            true => componentize(file)?,
-            false => fs::read(file).with_context(|| format!("reading {}", file.display()))?,
+        let extension = |p: &Path, e: &str| p.extension().is_some_and(|x| x == e);
+        let data = if extension(file, "wasm") {
+            componentize(file)?
+        } else if extension(file, "sq") && extension(Path::new(place), "wasm") {
+            // A Squire file placed as a component is compiled; placed as a
+            // `.sq` file, it is source for the shell's `squire build`.
+            let Some(wit) = wit else {
+                bail!(
+                    "{}: compiling a Squire file needs --squire\n{USAGE}",
+                    file.display()
+                );
+            };
+            squire::compile(file, wit)?
+        } else {
+            fs::read(file).with_context(|| format!("reading {}", file.display()))?
         };
         files.push((place.clone(), data));
     }

@@ -32,7 +32,12 @@ mod tests {
     #[test]
     fn squire_files_check_against_their_worlds() {
         let (resolve, packages) = load_wit(&repo().join("wit")).unwrap();
-        for file in ["components/todo.sq", "system/tests/todo-client.sq"] {
+        for file in [
+            "components/todo.sq",
+            "system/tests/todo-client.sq",
+            "apps/hello.sq",
+            "apps/spinner.sq",
+        ] {
             let source = fs::read_to_string(repo().join(file)).unwrap();
             let (world, _) = world_of(&source).unwrap();
             let world = resolve.select_world(&packages, Some(world)).unwrap();
