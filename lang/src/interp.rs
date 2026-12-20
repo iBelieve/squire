@@ -1245,7 +1245,8 @@ impl Interp {
                 let iterated = self.expr(iter, env).await?;
                 // A list of resources made just to loop over ends after
                 // the loop, however it ends; its items are lent to it.
-                let temp = (!is_place(iter) && iterated.holds_resource()).then(|| iterated.clone());
+                let temp = (!is_place(crate::ast::loop_head(iter)) && iterated.holds_resource())
+                    .then(|| iterated.clone());
                 // A list is walked where it is, and cannot change until
                 // the loop ends, however it ends.
                 let mut _walking = None;

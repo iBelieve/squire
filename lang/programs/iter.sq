@@ -46,7 +46,7 @@ fn fib() -> Iter<Int> {
     }
 }
 fn upto(it: Iter<Int>, limit: Int) -> Iter<Int> {
-    for x in it {
+    for await x in it {
         if x > limit {
             return
         }
@@ -202,6 +202,48 @@ fn work(tag: Str) -> Int {
 }
 print(await at_once([fn() { await work("a") }, fn() { await work("b") }]))
 ---
+// An Iter's code may suspend as it makes its items: a loop over it says
+// `for await`, and functions taking it suspend only if it does.
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n
+}
+fn rows(tag: Str, n: Int) -> Iter<Str> {
+    for i in 0..n {
+        let x = await slow(i)
+        print("{tag} made {x}")
+        yield "{tag}{x}"
+    }
+}
+fn small(it: Iter<Int>) -> Iter<Int> {
+    for await x in it {
+        if x < 3 {
+            yield x
+        }
+    }
+}
+fn work(tag: Str) -> Int {
+    var got = []
+    for await row in rows(tag, 3).map(fn(r) { r + "!" }) {
+        got.push(row)
+        print(tag, row)
+    }
+    print(got)
+    let total = small((0..9).iter()).sum()
+    total + await rows(tag, 2).count()
+}
+print(await at_once([fn() { await work("a") }, fn() { await work("b") }]))
+print(small((0..9).iter()).to_list())
+fn early() -> Str {
+    for await row in rows("e", 5) {
+        if row == "e1" {
+            return row
+        }
+    }
+    ""
+}
+print(await early())
+---
 // A list cannot change while an Iter walks it.
 let xs = [1, 2, 3]
 print(xs.iter().map(fn(x) { x + 1 }).to_list())
@@ -213,3 +255,55 @@ for x in xs.iter() {
 let xs = [1, 2, 0, 4]
 print(xs.iter().map(fn(x) { 12 / x }).take(2).to_list())
 print(xs.iter().map(fn(x) { 12 / x }).sum())
+---
+// rev walks a list or range backwards; zip pairs items with a list's.
+let xs = [1, 2, 3]
+print(xs.rev().to_list(), (0..4).rev().to_list(), (3..1).rev().to_list(), [].rev().count())
+print(xs.iter().zip(["a", "b"]).to_list(), (0..2).iter().zip(xs).to_list())
+print(xs.rev().zip(xs).map(fn(p) { p.0 * p.1 }).sum())
+print(xs.iter().count(), (2..9).iter().count(), (9..2).iter().count(), "héllo".chars().count())
+for (i, s) in (1..10).rev().zip(["x", "y"]) {
+    print(i, s)
+}
+---
+// rev walks a list where it is: it cannot change meanwhile.
+let xs = [1, 2, 3]
+for x in xs.rev() {
+    print(x)
+    xs.pop()
+}
+---
+// The prelude's functions can be redefined: count uses this iter.
+fn List<T>.iter(self) -> Iter<T> {
+    var i = 0
+    for x in self {
+        if i % 2 == 0 {
+            yield x
+        }
+        i += 1
+    }
+}
+print([1, 2, 3, 4].iter().count(), [1, 2, 3, 4].iter().to_list())
+---
+// for await over a list of resources kept in another list lends them.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n
+}
+fn delayed(it: Iter<Int>) -> Iter<Int> {
+    await yield_now()
+    it
+}
+fn go() {
+    let holder = [[File { name: "a" }]]
+    for await f in holder[slow(0)] {
+        print(f.name)
+    }
+    print("after", holder[0][0].name)
+    for await x in delayed([1, 2].iter()) {
+        print(x)
+    }
+}
+await go()
