@@ -170,7 +170,9 @@ mod tests {
     fn a_package_s_contracts_are_in_one_file() {
         let dir = std::env::temp_dir().join(format!("squire-wit-{}", std::process::id()));
         fs::create_dir_all(dir.join("wit")).unwrap();
-        fs::copy(repo().join("wit/console.wit"), dir.join("wit/console.wit")).unwrap();
+        for wit in ["console.wit", "lifecycle.wit"] {
+            fs::copy(repo().join("wit").join(wit), dir.join("wit").join(wit)).unwrap();
+        }
         let service = "package test:one@0.1.0\nservice P {\n    fn f() -> U32 { u32(1) }\n}\n";
         fs::write(dir.join("a.sq"), service).unwrap();
         fs::write(dir.join("b.sq"), service.replace("service P", "service Q")).unwrap();

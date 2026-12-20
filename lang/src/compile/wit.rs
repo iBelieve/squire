@@ -26,7 +26,9 @@
 //! with no conversion. Linear memory is scratch: what a call took is
 //! released when it ends (`rt.wat`'s `heap_mark` and `heap_release`).
 //!
-//! As in the interpreter, a run-time error in the top-level code or an
+//! The top-level code runs as the instance starts: the kernel calls the
+//! [`crate::module::LIFECYCLE`] export, whose error (the top-level code's)
+//! fails the instance. As in the interpreter, a run-time error in an
 //! export prints on the console, if the world imports it, and traps: a
 //! Squire error is a bug, and the kernel restarts the component if its
 //! graph says so.
@@ -38,7 +40,7 @@ use crate::module::{Descriptor, Func};
 use crate::types::Ty;
 use std::collections::HashMap;
 use std::rc::Rc;
-use wasm_encoder::{BlockType, Catch, HeapType, Instruction as I, MemArg, ValType};
+use wasm_encoder::{BlockType, Catch, HeapType, Instruction as I, MemArg, RefType, ValType};
 
 type Gen = Result<(), String>;
 
@@ -1356,10 +1358,11 @@ fn report(c: &mut Compiler, f: &mut FnGen, prefix: &str) {
     f.emit(I::Unreachable);
 }
 
-/// `start`: run the file's top-level code (`main`) the first time an
-/// export is called, as the interpreter loads the file then. An error
-/// prints and traps, as there.
-pub(super) fn start(c: &mut Compiler, main: u32) -> u32 {
+/// `try_start`: run the file's top-level code (`main`) the first time
+/// it is called: the message it fails with, or null (as on every later
+/// call). [`lifecycle`] calls it as the instance starts, and [`start`]
+/// on each export call, in case nothing did.
+fn try_start(c: &mut Compiler, main: u32) -> u32 {
     let started = c.m.add_global(
         wasm_encoder::GlobalType {
             val_type: ValType::I32,
@@ -1368,16 +1371,20 @@ pub(super) fn start(c: &mut Compiler, main: u32) -> u32 {
         },
         wasm_encoder::ConstExpr::i32_const(0),
     );
-    let ty = c.m.func_type(vec![], vec![]);
+    let message = ValType::Ref(RefType {
+        nullable: true,
+        heap_type: HeapType::Concrete(rt::ty::bytes),
+    });
+    let ty = c.m.func_type(vec![], vec![message]);
     let index = c.m.add_func(ty);
     let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, false);
     f.emit(I::GlobalGet(started));
     f.open(I::If(BlockType::Empty));
+    f.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)));
     f.emit(I::Return);
     f.close();
     f.emit(I::I32Const(1));
     f.emit(I::GlobalSet(started));
-    let ok = f.open(I::Block(BlockType::Empty));
     f.open(I::Block(BlockType::Result(reference(rt::ty::bytes))));
     f.open(I::TryTable(
         BlockType::Empty,
@@ -1393,12 +1400,86 @@ pub(super) fn start(c: &mut Compiler, main: u32) -> u32 {
         f.emit(I::Call(settle));
     }
     f.close();
-    f.br(ok);
-    f.close();
-    report(c, &mut f, "error: ");
+    f.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)));
+    f.emit(I::Return);
     f.close();
     c.m.define_func(index, f.finish().expect("few locals"));
     index
+}
+
+/// `start`, which each export calls first: run the file's top-level code
+/// ([`try_start`]) if nothing did yet. An error prints and traps, as the
+/// interpreter's module fails then.
+pub(super) fn start(c: &mut Compiler, main: u32) -> (u32, u32) {
+    let try_start = try_start(c, main);
+    let ty = c.m.func_type(vec![], vec![]);
+    let index = c.m.add_func(ty);
+    let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, false);
+    let message = f.local(ValType::Ref(RefType {
+        nullable: true,
+        heap_type: HeapType::Concrete(rt::ty::bytes),
+    }));
+    f.emit(I::Call(try_start));
+    f.emit(I::LocalTee(message));
+    f.emit(I::RefIsNull);
+    f.open(I::If(BlockType::Empty));
+    f.emit(I::Return);
+    f.close();
+    f.emit(I::LocalGet(message));
+    f.emit(I::RefAsNonNull);
+    report(c, &mut f, "error: ");
+    c.m.define_func(index, f.finish().expect("few locals"));
+    (index, try_start)
+}
+
+impl Glue<'_> {
+    /// The export of [`crate::module::LIFECYCLE`]'s `start`, which
+    /// `try_start` runs: `result<_, string>`, the error being what the
+    /// top-level code failed with. And its post-return.
+    pub fn lifecycle(&self, c: &mut Compiler, try_start: u32) -> Result<(u32, u32), String> {
+        let ty = c.m.plain_func_type(vec![], vec![ValType::I32]);
+        let index = c.m.add_func(ty);
+        let post_ty = c.m.plain_func_type(vec![ValType::I32], vec![]);
+        let post = c.m.add_func(post_ty);
+        let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, false);
+        let message = f.local(ValType::Ref(RefType {
+            nullable: true,
+            heap_type: HeapType::Concrete(rt::ty::bytes),
+        }));
+        let text = f.local(reference(rt::ty::bytes));
+        let out = f.local(ValType::I32);
+        f.emit(I::Call(try_start));
+        f.emit(I::LocalSet(message));
+        // The result's room: its case, then the error's string.
+        f.emit(I::I32Const(12));
+        f.emit(I::I32Const(4));
+        f.emit(I::Call(rt::func::alloc));
+        f.emit(I::LocalSet(out));
+        f.emit(I::LocalGet(message));
+        f.emit(I::RefIsNull);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::LocalGet(out));
+        f.emit(I::I32Const(0));
+        f.emit(I::I32Store8(mem(0, 0)));
+        f.emit(I::Else);
+        f.emit(I::LocalGet(out));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Store8(mem(0, 0)));
+        f.emit(I::LocalGet(message));
+        f.emit(I::RefAsNonNull);
+        f.emit(I::LocalSet(text));
+        self.store(c, &mut f, &AbiType::String, text, out, 4)?;
+        f.close();
+        f.emit(I::LocalGet(out));
+        c.m.define_func(index, f.finish()?);
+
+        // Post-return: what the result took is the caller's no more.
+        let mut f = FnGen::new(Rc::new([]), vec![ValType::I32], Ty::Nil, false);
+        f.emit(I::I32Const(0));
+        f.emit(I::Call(rt::func::heap_release));
+        c.m.define_func(post, f.finish()?);
+        Ok((index, post))
+    }
 }
 
 /// If the file has resources, the function dropping what globals held
