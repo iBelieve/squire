@@ -1162,6 +1162,8 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         checker.top_never = what.is_empty().then(|| {
             "a module's top-level code runs as its instance starts, so it cannot suspend (not yet): move this into a function an export calls".to_string()
         });
+        // Its `?` on an Err fails the start.
+        checker.top_fails = what.is_empty();
         let checked = match what {
             "" if all => checker
                 .check_program_all(&block)
@@ -1175,6 +1177,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         };
         checker.allow_host = false;
         checker.top_never = None;
+        checker.top_fails = false;
         checked?;
         blocks.push(block);
     }

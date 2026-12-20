@@ -1951,6 +1951,42 @@ fn a_world_s_top_level_code_runs_as_it_starts() {
         Some("start failed: index 3 is out of range (the length is 1)"),
         "{printed:#?}"
     );
+    // `?` in the top-level code: an Ok gives its value, an Err fails the
+    // start with its message.
+    let tries = source.replace(
+        "Host.nothing()",
+        "Host.nothing()\nlet _got = sure()?\nlet _never = unsure()?\n\nfn sure() -> Result<Int, Str> {\n    Ok(1)\n}\n\nfn unsure() -> Result<Int, Str> {\n    Err(\"no device\")\n}\n",
+    );
+    let printed = worlds_agree(&tries, &[("start", vec![]), ("calls", vec![])]);
+    assert_eq!(
+        printed.last().map(String::as_str),
+        Some("start failed: no device"),
+        "{printed:#?}"
+    );
+    // Only on a Result whose Err is a Str, and only in a module.
+    for (from, to, error) in [
+        (
+            "Result<Int, Str> {\n    Err(\"no device\")",
+            "Result<Int, Int> {\n    Err(1)",
+            "whose Err is a Str",
+        ),
+        (
+            "let _never = unsure()?",
+            "let _never = Some(1)?",
+            "on a Result whose Err is a Str",
+        ),
+    ] {
+        let source = tries.replace(from, to);
+        let (resolve, packages) = world_wit();
+        let (_, _, desc, _) = crate::wit::world_in(&source, resolve, &packages).unwrap();
+        let err = crate::module::Module::check(&desc).err().expect("an error");
+        assert!(err.contains(error), "{err}");
+    }
+    let mut checker = crate::check::Checker::default();
+    let err = checker
+        .check_program(&crate::parser::parse("let _x = Ok(1)?").unwrap())
+        .unwrap_err();
+    assert!(err.to_string().contains("works only inside a function"), "{err}");
     // Every file's component exports it: a named world's, an app's and
     // a service's.
     for file in ["uses.sq", "service.sq", "ressvc.sq"] {

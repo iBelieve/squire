@@ -29,14 +29,9 @@ let QUEUE_SIZE = u16(4)
 // The most bytes one `read` returns.
 let MAX_READ = 4096
 
-// The device's queue, which the driver sets up as it starts.
-var queue: Option<Queue> = None
-match open() {
-    Ok(q) => {
-        queue = Some(q)
-    }
-    Err(e) => assert(false, e),
-}
+// The device's queue, which the driver sets up as it starts: if it
+// cannot, the `?` fails the start with the message.
+let queue = open()?
 
 service squire:random/Entropy {
     /// `len` bytes of entropy, 1 to 4096.
@@ -45,10 +40,7 @@ service squire:random/Entropy {
         if n < 1 || n > MAX_READ {
             return Err("entropy comes 1 to {MAX_READ} bytes at a time, not {len}")
         }
-        match queue {
-            Some(q) => fill(q, n),
-            None => Err("the device is not set up"),
-        }
+        fill(queue, n)
     }
 }
 
