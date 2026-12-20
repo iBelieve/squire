@@ -2044,15 +2044,18 @@ impl FnGen {
     /// `__host(i, args...)`, in the preamble of a world's file: call
     /// import `i` (see `wit`).
     fn host(&mut self, c: &mut Compiler, args: &[Expr]) -> Gen {
-        let Some((Expr::Int(i, _), args)) = args.split_first() else {
-            return Err("__host takes an import's index first".into());
+        let [Expr::Int(i, _), Expr::Int(owns, _), args @ ..] = args else {
+            return Err("__host takes an import's index, then which arguments it owns".into());
         };
         let glue = usize::try_from(*i)
             .ok()
             .and_then(|i| c.host_imports.get(i).copied())
             .ok_or_else(|| format!("the world has no import {i}"))?;
+        let owns: Vec<bool> = (0..args.len())
+            .map(|i| *owns as u64 >> i.min(63) & 1 == 1)
+            .collect();
         let args: Vec<&Expr> = args.iter().collect();
-        let temps = self.args(c, &args, &[])?;
+        let temps = self.args(c, &args, &owns)?;
         self.emit(I::Call(glue));
         self.drop_all(c, &temps, true)
     }

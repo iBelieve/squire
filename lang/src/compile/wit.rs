@@ -13,6 +13,13 @@
 //!   code the first time, calls the Squire function, and copies its
 //!   result out. Its post-return function frees what the result took.
 //!
+//! - A resource the world imports is a struct holding its handle; one it
+//!   exports goes in a table (a growing array, and a list of free slots)
+//!   when a handle to it is handed out, its slot the handle's
+//!   representation, and the destructor export takes it out and drops
+//!   it. Each exported resource's `[resource-new]`, `[resource-rep]` and
+//!   `[resource-drop]` are imports after the world's.
+//!
 //! Flat values pass through `i64` locals holding their bits, as the
 //! interpreter's glue passes them through `u64` slots (`crate::abi`): an
 //! `i32` or `f32` zero-extended, so a variant's cases can share a slot
@@ -29,6 +36,7 @@ use super::{Compiler, Lowered, reference, rt};
 use crate::abi::{Abi, AbiType, Core, TypeDef};
 use crate::module::{Descriptor, Func};
 use crate::types::Ty;
+use std::collections::HashMap;
 use std::rc::Rc;
 use wasm_encoder::{BlockType, Catch, HeapType, Instruction as I, MemArg, ValType};
 
@@ -86,7 +94,7 @@ fn cases<'d>(desc: &'d Descriptor, ty: &'d AbiType) -> Vec<(&'d str, Option<&'d 
         AbiType::Result(ok, err) => vec![("Ok", ok.as_deref()), ("Err", err.as_deref())],
         AbiType::Named(i) => match &desc.types[*i as usize] {
             TypeDef::Enum { cases, .. } => cases.iter().map(|(n, t)| (n.as_str(), t.as_ref())).collect(),
-            TypeDef::Record { .. } => unreachable!("a record is not a variant"),
+            TypeDef::Record { .. } | TypeDef::Resource { .. } => unreachable!("not a variant"),
         },
         _ => unreachable!("not a variant"),
     }
@@ -116,6 +124,21 @@ pub(super) enum Target {
 /// terms.
 pub(super) struct Glue<'d> {
     pub desc: &'d Descriptor,
+    /// For each resource the world exports, by its index in the world's
+    /// types: the stand-ins for its `[resource-new]`, `[resource-rep]`
+    /// and `[resource-drop]` imports.
+    pub intrinsics: HashMap<u32, [u32; 3]>,
+}
+
+/// A resource type's table's functions (see [`Glue::table`]).
+#[derive(Clone, Copy)]
+struct Table {
+    /// (value) -> representation.
+    put: u32,
+    /// (representation) -> value, lent.
+    get: u32,
+    /// (representation) -> value, or null if it was taken already.
+    take: u32,
 }
 
 impl<'d> Glue<'d> {
@@ -178,6 +201,11 @@ impl<'d> Glue<'d> {
                 slot(f, 0);
                 f.emit(I::I32WrapI64);
                 f.emit(I::Call(rt::func::check_char));
+            }
+            Own(_) | Borrow(_) => {
+                slot(f, 0);
+                f.emit(I::I32WrapI64);
+                self.lift_handle(c, f, ty)?;
             }
             String | List(_) => {
                 slot(f, 0);
@@ -388,6 +416,10 @@ impl<'d> Glue<'d> {
                 f.emit(I::I32Load(mem(offset, 2)));
                 f.emit(I::Call(rt::func::check_char));
             }
+            Own(_) | Borrow(_) => {
+                f.emit(I::I32Load(mem(offset, 2)));
+                self.lift_handle(c, f, ty)?;
+            }
             String | List(_) => {
                 f.emit(I::I32Load(mem(offset, 2)));
                 f.emit(I::LocalGet(ptr));
@@ -461,6 +493,10 @@ impl<'d> Glue<'d> {
             }
             F64 => f.emit(I::I64ReinterpretF64),
             Char => f.emit(I::I64ExtendI32U),
+            Own(_) | Borrow(_) => {
+                self.lower_handle(c, f, ty)?;
+                f.emit(I::I64ExtendI32U);
+            }
             String | List(_) => {
                 self.lower_buffer(c, f, ty)?;
                 f.emit(I::I64ExtendI32U);
@@ -734,6 +770,10 @@ impl<'d> Glue<'d> {
             }
             F64 => f.emit(I::F64Store(mem(offset, 3))),
             Char => f.emit(I::I32Store(mem(offset, 2))),
+            Own(_) | Borrow(_) => {
+                self.lower_handle(c, f, ty)?;
+                f.emit(I::I32Store(mem(offset, 2)));
+            }
             String | List(_) => {
                 // Address and value pushed: the buffer's address, then
                 // its length.
@@ -748,6 +788,287 @@ impl<'d> Glue<'d> {
             _ => unreachable!("handled above"),
         }
         Ok(())
+    }
+
+    // Resources.
+
+    /// The resource type `t`: its Squire type, struct, and whether the
+    /// world imports it.
+    fn resource(&self, c: &mut Compiler, t: u32) -> (Ty, u32, bool) {
+        let TypeDef::Resource { name, imported } = &self.desc.types[t as usize] else {
+            unreachable!("a handle of a resource")
+        };
+        let ty = Ty::named(name, vec![]);
+        let Lowered::Record { ty: st, .. } = c.lower(&ty) else {
+            unreachable!("a resource is a struct")
+        };
+        (ty, st, *imported)
+    }
+
+    /// With a handle on the stack (an `i32`; for a resource the world
+    /// exports, lent, its representation), push the resource: for an
+    /// imported one, a new value holding the handle; for an exported one,
+    /// the one in its table (owned: taken out, and the handle dropped).
+    fn lift_handle(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType) -> Gen {
+        let (t, own) = match ty {
+            AbiType::Own(t) => (*t, true),
+            AbiType::Borrow(t) => (*t, false),
+            _ => unreachable!("a handle"),
+        };
+        let (_, st, imported) = self.resource(c, t);
+        if imported {
+            f.emit(I::I64ExtendI32U);
+            f.emit(I::StructNew(st));
+            return Ok(());
+        }
+        let table = self.table(c, t);
+        if !own {
+            f.emit(I::Call(table.get));
+            return Ok(());
+        }
+        let key = ("lift own", format!("{t}"));
+        let index = match c.wit_helpers.get(&key) {
+            Some(&index) => index,
+            None => {
+                let [_, rep, drop] = self.intrinsics[&t];
+                let func_ty = c.m.func_type(vec![ValType::I32], vec![reference(st)]);
+                let index = c.m.add_func(func_ty);
+                c.wit_helpers.insert(key, index);
+                let mut g = FnGen::new(Rc::new([]), vec![ValType::I32], Ty::Nil, false);
+                let value = g.local(reference(st));
+                g.emit(I::LocalGet(0));
+                g.emit(I::Call(rep));
+                g.emit(I::Call(table.take));
+                g.emit(I::LocalSet(value));
+                // Its destructor runs now, and finds it taken.
+                g.emit(I::LocalGet(0));
+                g.emit(I::Call(drop));
+                g.emit(I::LocalGet(value));
+                c.m.define_func(index, g.finish()?);
+                index
+            }
+        };
+        f.emit(I::Call(index));
+        Ok(())
+    }
+
+    /// With a resource on the stack, push its handle (an `i32`): an
+    /// imported one's own, or for an exported one (owned), a new handle
+    /// owning it, which goes in its table.
+    fn lower_handle(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType) -> Gen {
+        let (t, own) = match ty {
+            AbiType::Own(t) => (*t, true),
+            AbiType::Borrow(t) => (*t, false),
+            _ => unreachable!("a handle"),
+        };
+        let (_, st, imported) = self.resource(c, t);
+        if imported {
+            f.emit(I::StructGet {
+                struct_type_index: st,
+                field_index: 0,
+            });
+            f.emit(I::I32WrapI64);
+            return Ok(());
+        }
+        if !own {
+            return Err(format!(
+                "Squire cannot lend its own {} to another component yet",
+                self.desc.types[t as usize].name()
+            ));
+        }
+        let table = self.table(c, t);
+        f.emit(I::Call(table.put));
+        f.emit(I::Call(self.intrinsics[&t][0]));
+        Ok(())
+    }
+
+    /// The table of the resources of the exported type `t` handed out: a
+    /// growing array of them, a handle's representation the index of its
+    /// slot, and a list of the free slots.
+    fn table(&self, c: &mut Compiler, t: u32) -> Table {
+        let key = ("table", format!("{t}"));
+        if let Some(&put) = c.wit_helpers.get(&key) {
+            return Table {
+                put,
+                get: put + 1,
+                take: put + 2,
+            };
+        }
+        let (ty, st, _) = self.resource(c, t);
+        let Lowered::List { array, .. } = c.lower(&Ty::list(ty)) else {
+            unreachable!("a list")
+        };
+        let global = |c: &mut Compiler, val: ValType| {
+            c.m.add_global(
+                wasm_encoder::GlobalType {
+                    val_type: val,
+                    mutable: true,
+                    shared: false,
+                },
+                match val {
+                    ValType::Ref(r) => wasm_encoder::ConstExpr::ref_null(r.heap_type),
+                    _ => wasm_encoder::ConstExpr::i32_const(0),
+                },
+            )
+        };
+        let items = global(c, reference(array));
+        let len = global(c, ValType::I32);
+        let free = global(c, reference(rt::ty::arr_int));
+        let nfree = global(c, ValType::I32);
+        let value = reference(st);
+        let put_ty = c.m.func_type(vec![value], vec![ValType::I32]);
+        let get_ty = c.m.func_type(vec![ValType::I32], vec![value]);
+        let put = c.m.add_func(put_ty);
+        let get = c.m.add_func(get_ty);
+        let take = c.m.add_func(get_ty);
+        assert_eq!((get, take), (put + 1, put + 2), "added in a row");
+        c.wit_helpers.insert(key, put);
+
+        // Grow the array in `global` (of `arr`, in which a slot is worth
+        // `zero`) if `used` fills it.
+        let grow = |f: &mut FnGen, global: u32, used: u32, arr: u32| {
+            f.emit(I::GlobalGet(global));
+            f.emit(I::RefIsNull);
+            f.open(I::If(BlockType::Empty));
+            f.emit(I::I32Const(8));
+            f.emit(I::ArrayNewDefault(arr));
+            f.emit(I::GlobalSet(global));
+            f.close();
+            f.emit(I::GlobalGet(used));
+            f.emit(I::GlobalGet(global));
+            f.emit(I::ArrayLen);
+            f.emit(I::I32Eq);
+            f.open(I::If(BlockType::Empty));
+            let bigger = f.local(reference(arr));
+            f.emit(I::GlobalGet(used));
+            f.emit(I::I32Const(2));
+            f.emit(I::I32Mul);
+            f.emit(I::ArrayNewDefault(arr));
+            f.emit(I::LocalTee(bigger));
+            f.emit(I::I32Const(0));
+            f.emit(I::GlobalGet(global));
+            f.emit(I::I32Const(0));
+            f.emit(I::GlobalGet(used));
+            f.emit(I::ArrayCopy {
+                array_type_index_dst: arr,
+                array_type_index_src: arr,
+            });
+            f.emit(I::LocalGet(bigger));
+            f.emit(I::GlobalSet(global));
+            f.close();
+        };
+
+        // put: a free slot if there is one, else a new one at the end.
+        let mut f = FnGen::new(Rc::new([]), vec![value], Ty::Nil, false);
+        let rep = f.local(ValType::I32);
+        f.emit(I::GlobalGet(nfree));
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::GlobalGet(nfree));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Sub);
+        f.emit(I::GlobalSet(nfree));
+        f.emit(I::GlobalGet(free));
+        f.emit(I::GlobalGet(nfree));
+        f.emit(I::ArrayGet(rt::ty::arr_int));
+        f.emit(I::I32WrapI64);
+        f.emit(I::LocalSet(rep));
+        f.emit(I::Else);
+        grow(&mut f, items, len, array);
+        f.emit(I::GlobalGet(len));
+        f.emit(I::LocalSet(rep));
+        f.emit(I::GlobalGet(len));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Add);
+        f.emit(I::GlobalSet(len));
+        f.close();
+        f.emit(I::GlobalGet(items));
+        f.emit(I::LocalGet(rep));
+        f.emit(I::LocalGet(0));
+        f.emit(I::ArraySet(array));
+        f.emit(I::LocalGet(rep));
+        c.m.define_func(put, f.finish().expect("few locals"));
+
+        // get: the slot's value (a representation is always one handed
+        // out, and not taken back while a handle has it).
+        let mut f = FnGen::new(Rc::new([]), vec![ValType::I32], Ty::Nil, false);
+        f.emit(I::GlobalGet(items));
+        f.emit(I::LocalGet(0));
+        f.emit(I::ArrayGet(array));
+        c.m.define_func(get, f.finish().expect("few locals"));
+
+        // take: the slot's value, the slot then free.
+        let mut f = FnGen::new(Rc::new([]), vec![ValType::I32], Ty::Nil, false);
+        let out = f.local(value);
+        f.emit(I::GlobalGet(items));
+        f.emit(I::LocalGet(0));
+        f.emit(I::ArrayGet(array));
+        f.emit(I::LocalTee(out));
+        f.emit(I::RefIsNull);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::RefNull(HeapType::Concrete(st)));
+        f.emit(I::Return);
+        f.close();
+        f.emit(I::GlobalGet(items));
+        f.emit(I::LocalGet(0));
+        f.emit(I::RefNull(HeapType::Concrete(st)));
+        f.emit(I::ArraySet(array));
+        grow(&mut f, free, nfree, rt::ty::arr_int);
+        f.emit(I::GlobalGet(free));
+        f.emit(I::GlobalGet(nfree));
+        f.emit(I::LocalGet(0));
+        f.emit(I::I64ExtendI32U);
+        f.emit(I::ArraySet(rt::ty::arr_int));
+        f.emit(I::GlobalGet(nfree));
+        f.emit(I::I32Const(1));
+        f.emit(I::I32Add);
+        f.emit(I::GlobalSet(nfree));
+        f.emit(I::LocalGet(out));
+        c.m.define_func(take, f.finish().expect("few locals"));
+        Table { put, get, take }
+    }
+
+    /// The destructor of the exported resource type `t`: the last handle
+    /// to one is gone, so it drops, unless the file took it back already.
+    /// A failure prints and traps, as the interpreter's.
+    pub fn dtor(&self, c: &mut Compiler, t: u32) -> Result<u32, String> {
+        let (ty, st, _) = self.resource(c, t);
+        let table = self.table(c, t);
+        let func_ty = c.m.plain_func_type(vec![ValType::I32], vec![]);
+        let index = c.m.add_func(func_ty);
+        let mut f = FnGen::new(Rc::new([]), vec![ValType::I32], Ty::Nil, false);
+        let value = f.local(reference(st));
+        f.emit(I::LocalGet(0));
+        f.emit(I::Call(table.take));
+        f.emit(I::LocalSet(value));
+        if c.checker.affine(&ty) {
+            let drop = super::helpers::drop(c, &ty)?;
+            let ok = f.open(I::Block(BlockType::Empty));
+            f.open(I::Block(BlockType::Result(reference(rt::ty::bytes))));
+            f.open(I::TryTable(
+                BlockType::Empty,
+                vec![Catch::One {
+                    tag: rt::tag::fail,
+                    label: 0,
+                }]
+                .into(),
+            ));
+            f.emit(I::LocalGet(value));
+            f.emit(I::Call(drop));
+            if let Some(settle) = settle_retired(c) {
+                f.emit(I::Call(settle));
+            }
+            f.close();
+            f.br(ok);
+            f.close();
+            report(
+                c,
+                &mut f,
+                &format!("{}.drop: error: ", self.desc.types[t as usize].name()),
+            );
+            f.close();
+        }
+        c.m.define_func(index, f.finish()?);
+        Ok(index)
     }
 
     // The functions.
@@ -950,6 +1271,22 @@ impl<'d> Glue<'d> {
             }
         }
         f.emit(I::LocalSet(value));
+        // Imported resources lent to it: their handles drop, the last
+        // first, as in the interpreter.
+        let lent = crate::module::lent_imported(self.desc, func);
+        for (t, arg) in func
+            .params
+            .iter()
+            .zip(&args)
+            .zip(&lent)
+            .rev()
+            .filter(|(_, lent)| **lent)
+            .map(|(a, _)| a)
+        {
+            let drop = super::helpers::drop(c, &self.squire(t))?;
+            f.emit(I::LocalGet(*arg));
+            f.emit(I::Call(drop));
+        }
         // Globals the call gave new values drop what they held, as in
         // the interpreter.
         if let Some(settle) = settle_retired(c) {

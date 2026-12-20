@@ -37,7 +37,7 @@ print('a'.len_utf8(), 'é'.len_utf8(), '€'.len_utf8(), '𝄞'.len_utf8())
 print(u8('7').is_ascii_digit(), u8('z').is_ascii_alphabetic(), u8('_').is_ascii_alphanumeric(), u8('\t').is_ascii_whitespace())
 // A tiny lexer: numbers and words, a byte at a time.
 fn tokens(src: Str) -> List<Str> {
-    let out = []
+    var out = []
     var i = 0
     while i < src.byte_len() {
         let start = i
@@ -90,5 +90,5 @@ print(char(u64(18446744073709551615)))
 ---
 print(u8('€'))
 ---
-let b = bytes(1048575)
+var b = bytes(1048575)
 b.push_str("ab")

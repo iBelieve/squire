@@ -134,7 +134,7 @@ let b_char = StrBuilder()
 b_char.push("x")
 b_char.push_char('é')
 print("StrBuilder", b_char.to_str(), b_char.byte_len(), str(b_char))
-let pushed = bytes(0)
+var pushed = bytes(0)
 pushed.push_str("hé")
 print(pushed)
 print("Range", (1..4).len(), (4..1).len(), list(2..5), (10..20)[3])
@@ -191,6 +191,6 @@ print([s8(3), -1, 2].sort(), [u16(3), 1].sort(), [2.0, -0.0, 0.0, -1.0].sort())
 ---
 // join measures the result before it copies the pieces, so a result
 // over the size limit fails before any copying.
-let piece = (0..1000).iter().map(fn(i) { "ab" }).to_list().join("")
-print(piece.byte_len(), (0..500).iter().map(fn(i) { piece }).to_list().join(", ").byte_len())
-print((0..600).iter().map(fn(i) { piece }).to_list().join("").byte_len())
+let piece = (0..1000).iter().map(fn(_) { "ab" }).to_list().join("")
+print(piece.byte_len(), (0..500).iter().map(fn(_) { piece }).to_list().join(", ").byte_len())
+print((0..600).iter().map(fn(_) { piece }).to_list().join("").byte_len())
