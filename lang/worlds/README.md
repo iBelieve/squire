@@ -19,6 +19,8 @@ arguments back, and check that both print the same.
   import.
 - `uses.sq`: an app that names no world, only `use` lines: its world is
   `squire:console/app` (from `wit/console.wit`) plus what they name.
+- `lazy.sq`: an app with a lazy global made from an import, whose
+  making fails until an export call gives it what it needs.
 - `service.sq`: a service that defines its contracts in Squire
   (`package`, `interface Forms`, `service Points`, and `service
   test:abi/Swapper` serving another package's): the test checks the WIT

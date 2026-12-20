@@ -124,7 +124,11 @@ impl Resolver {
     /// A top-level statement: what it defines is global.
     fn stmt_top(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => {}
+            StmtKind::Fn(_)
+            | StmtKind::Type(_)
+            | StmtKind::Trait(_)
+            | StmtKind::Impl(_)
+            | StmtKind::Lazy(_) => {}
             StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => self.expr(value),
             _ => self.stmt(stmt),
         }
@@ -141,7 +145,8 @@ impl Resolver {
                 self.pattern(pattern);
             }
             StmtKind::Fn(def) => self.function(def, true),
-            StmtKind::Type(_)
+            StmtKind::Lazy(_)
+            | StmtKind::Type(_)
             | StmtKind::Trait(_)
             | StmtKind::Impl(_)
             | StmtKind::Break

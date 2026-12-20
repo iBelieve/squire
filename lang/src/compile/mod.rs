@@ -307,6 +307,9 @@ pub struct Compiler<'a> {
     /// a value: a function can read a global before its `let` runs, which
     /// fails, as in the interpreter.
     pub global_set: HashMap<Rc<str>, u32>,
+    /// Top-level `lazy let`s (in [`Self::globals`] too, but not in
+    /// [`Self::global_set`]): see [`LazyGlobal`].
+    pub lazies: HashMap<Rc<str>, LazyGlobal>,
     /// Top-level `let`s of an integer literal that has its value before
     /// any code can run (only definitions come before it): each read is
     /// that number, as the i64 it is held as.
@@ -403,6 +406,7 @@ impl<'a> Compiler<'a> {
             defaults,
             globals: HashMap::new(),
             global_set: HashMap::new(),
+            lazies: HashMap::new(),
             consts: HashMap::new(),
             boxed,
             types: HashMap::new(),
@@ -442,6 +446,7 @@ impl<'a> Compiler<'a> {
             let names = match &stmt.kind {
                 StmtKind::Let(name, ..) => vec![name],
                 StmtKind::Unpack(pattern, _) => pattern.names(),
+                StmtKind::Lazy(def) => vec![&def.name],
                 _ => Vec::new(),
             };
             for name in names {
@@ -457,6 +462,25 @@ impl<'a> Compiler<'a> {
                     zero(val),
                 );
                 self.globals.insert(name.clone(), (index, ty));
+                if let StmtKind::Lazy(def) = &stmt.kind {
+                    let state = self.m.add_global(
+                        GlobalType {
+                            val_type: ValType::I32,
+                            mutable: true,
+                            shared: false,
+                        },
+                        zero(ValType::I32),
+                    );
+                    self.lazies.insert(
+                        name.clone(),
+                        LazyGlobal {
+                            state,
+                            fails: def.fails,
+                            make: None,
+                        },
+                    );
+                    continue;
+                }
                 let set = self.m.add_global(
                     GlobalType {
                         val_type: ValType::I32,
@@ -1093,6 +1117,29 @@ fn field(val: ValType, mutable: bool) -> FieldType {
     }
 }
 
+/// A top-level `lazy let` (see [`crate::ast::LazyDef`]): a global for
+/// its value, and an i32 global for its state, which is one of
+/// [`LazyGlobal::UNDEFINED`], [`LazyGlobal::WAITING`],
+/// [`LazyGlobal::MAKING`] and [`LazyGlobal::MADE`].
+pub struct LazyGlobal {
+    pub state: u32,
+    pub fails: bool,
+    /// The function that makes its value (`FnGen::lazy_maker`), once
+    /// code reads it.
+    pub make: Option<u32>,
+}
+
+impl LazyGlobal {
+    /// Its `lazy let` has not run yet: a read fails, as for a `let`.
+    pub const UNDEFINED: i32 = 0;
+    /// Its `lazy let` ran: the next read makes its value.
+    pub const WAITING: i32 = 1;
+    /// Its value is being made: a read now is a loop, and fails.
+    pub const MAKING: i32 = 2;
+    /// It has its value.
+    pub const MADE: i32 = 3;
+}
+
 /// The zero of a WebAssembly type: what a local or global starts as.
 pub fn zero(val: ValType) -> ConstExpr {
     match val {
@@ -1241,7 +1288,12 @@ fn constants(program: &Block) -> HashMap<Rc<str>, i64> {
     let mut consts = HashMap::new();
     for stmt in &program.stmts {
         match &stmt.kind {
-            StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Fn(_) => {}
+            // A lazy let runs no code where it is.
+            StmtKind::Type(_)
+            | StmtKind::Trait(_)
+            | StmtKind::Impl(_)
+            | StmtKind::Fn(_)
+            | StmtKind::Lazy(_) => {}
             StmtKind::Let(name, _, value, Mutable(false)) if defined[&**name] == 1 => {
                 let n = match value {
                     Expr::Int(n, _) => *n,

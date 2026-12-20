@@ -6,7 +6,9 @@
 //! too long and nesting too deep, which keep the REPL responsive and its
 //! stack bounded.
 
-use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp};
+use crate::ast::{
+    BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp, lazy_init,
+};
 use crate::builtins;
 use crate::check::built_in_case;
 use crate::types::Width;
@@ -173,8 +175,20 @@ struct TraitDefaults {
     impls: HashMap<Rc<str>, Vec<Rc<str>>>,
 }
 
+/// A lazy global with no value yet (see [`crate::ast::LazyDef`]).
+#[derive(Clone, Debug)]
+pub struct Lazy {
+    /// Whether making its value can fail.
+    pub fails: bool,
+    /// Whether its value is being made now: a read now is a loop.
+    pub making: bool,
+}
+
 pub struct Interp {
     pub globals: RefCell<HashMap<Rc<str>, Value>>,
+    /// The lazy globals whose `lazy let` ran and which have no value yet:
+    /// the first read makes it, and moves it to [`Self::globals`].
+    pub lazies: RefCell<HashMap<Rc<str>, Lazy>>,
     pub types: Types,
     /// What the program printed, a line each.
     pub output: RefCell<Vec<String>>,
@@ -316,6 +330,7 @@ impl Default for Interp {
     fn default() -> Interp {
         Interp {
             globals: RefCell::default(),
+            lazies: RefCell::default(),
             types: Types::default(),
             output: RefCell::default(),
             output_bytes: Cell::new(0),
@@ -513,6 +528,7 @@ impl Interp {
         for stmt in &program.stmts {
             if let StmtKind::Fn(def) = &stmt.kind {
                 let name = def.name.clone().expect("named");
+                self.lazies.get_mut().remove(&name);
                 // A function in place of a resource drops it.
                 if let Some(old) = self.globals.borrow_mut().insert(name, closure(def, None))
                     && old.holds_resource()
@@ -825,7 +841,25 @@ impl Interp {
                 {
                     self.retired.borrow_mut().push(old);
                 }
+                if env.is_none() {
+                    self.lazies.borrow_mut().remove(name);
+                }
                 self.define(name, value, env);
+                Ok(Value::Nil)
+            }
+            // Its value is made when first read (`read_lazy`).
+            StmtKind::Lazy(def) => {
+                let old = self.globals.borrow_mut().remove(&def.name);
+                if let Some(old) = old.filter(|v| v.holds_resource()) {
+                    self.retired.borrow_mut().push(old);
+                }
+                self.lazies.borrow_mut().insert(
+                    def.name.clone(),
+                    Lazy {
+                        fails: def.fails,
+                        making: false,
+                    },
+                );
                 Ok(Value::Nil)
             }
             StmtKind::Unpack(pattern, value) => {
@@ -855,6 +889,9 @@ impl Interp {
                         && let Some(old) = self.global(&name).filter(|v| v.holds_resource())
                     {
                         self.retired.borrow_mut().push(old);
+                    }
+                    if env.is_none() {
+                        self.lazies.borrow_mut().remove(&name);
                     }
                     self.define(&name, part, env);
                     if lends && let Some(scope) = env {
@@ -1073,6 +1110,7 @@ impl Interp {
             Expr::Var(name) => match self.lookup(name, env) {
                 Some(value) => value,
                 None if self.is_case(name) => Value::Case(name.clone(), None),
+                None if self.lazies.borrow().contains_key(name) => self.read_lazy(name)?,
                 None => return self.fail(format!("{name} has no value yet (its definition has not run)")),
             },
             Expr::Binary(op, left, right) => {
@@ -1585,6 +1623,10 @@ impl Interp {
     async fn call_named(&self, name: &str, args: &[&Expr], env: &Option<Env>) -> Eval {
         match self.lookup(name, env) {
             Some(f) => self.call_value(&f, args, env).await,
+            None if self.lazies.borrow().contains_key(name) => {
+                let f = self.read_lazy(name)?;
+                self.call_value(&f, args, env).await
+            }
             None => self.call_unbound(name, args, env).await,
         }
     }
@@ -1766,6 +1808,43 @@ impl Interp {
         self.apply_now(f, args).await
     }
 
+    /// Read the lazy global `name`, which has no value yet: make it, and
+    /// keep it. If making it fails with an Err, the read returns the Err
+    /// from the function reading it, as a `?` would, and the next read
+    /// tries again; so does the next read after an error.
+    fn read_lazy(&self, name: &str) -> Eval {
+        let fails = {
+            let mut lazies = self.lazies.borrow_mut();
+            let lazy = lazies.get_mut(name).expect("a lazy global");
+            if lazy.making {
+                drop(lazies);
+                return self.fail(format!(
+                    "{name} is read while its value is being made: making it reads {name}"
+                ));
+            }
+            lazy.making = true;
+            lazy.fails
+        };
+        let made = match self.global(&lazy_init(name)) {
+            // It cannot suspend: the checker made sure.
+            Some(f) => self.call_once(&f, Vec::new()),
+            None => self.fail(format!("{name} has no way to make its value")),
+        };
+        if let Some(lazy) = self.lazies.borrow_mut().get_mut(name) {
+            lazy.making = false;
+        }
+        let value = match (made?, fails) {
+            (Value::Case(case, Some(value)), true) if &*case == "Ok" => value.value().clone(),
+            (err @ Value::Case(..), true) => return Err(Flow::Return(err)),
+            (value, false) => value,
+            (_, true) => return self.fail(format!("{name}'s value is not a Result")),
+        };
+        let name: Rc<str> = name.into();
+        self.lazies.borrow_mut().remove(&name);
+        self.globals.borrow_mut().insert(name, value.clone());
+        Ok(value)
+    }
+
     /// Run the function `f`'s code.
     async fn apply_now(&self, f: &Value, args: Vec<Value>) -> Eval {
         let Value::Fn(f) = f else {
@@ -1807,8 +1886,11 @@ impl Interp {
             Err(Flow::Error(mut e)) => {
                 if e.frames.len() < 8 {
                     let name = def.name.as_deref().unwrap_or("fn");
-                    e.frames
-                        .push(format!("{name} line {}", e.line.saturating_sub(def.line) + 1));
+                    let line = e.line.saturating_sub(def.line) + 1;
+                    e.frames.push(match name.strip_prefix("lazy ") {
+                        Some(global) => format!("making {global} line {line}"),
+                        None => format!("{name} line {line}"),
+                    });
                 }
                 e.line = caller_line;
                 Err(Flow::Error(e))

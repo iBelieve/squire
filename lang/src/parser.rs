@@ -3,6 +3,7 @@
 //! ```text
 //! program  = { stmt (NEWLINE | ";") }
 //! stmt     = ("let" | "var") NAME [":" type] "=" expr
+//!          | "lazy" "let" NAME [":" type] "=" expr        (top level only)
 //!          | "let" tuple "=" expr                      (tuple: "(" unpack "," unpack {"," unpack} ")",
 //!                                                       unpack: NAME | "_" | tuple)
 //!          | "fn" [TYPE [tparams] "."] NAME [tparams]
@@ -47,10 +48,11 @@
 //! `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`.
 
 use crate::ast::{
-    Arm, BinOp, Block, Expr, FnDef, ImplDef, Mutable, Param, Pattern, Piece, Stmt, StmtKind, Target,
-    TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
+    Arm, BinOp, Block, Expr, FnDef, ImplDef, LazyDef, Mutable, Node, Param, Pattern, Piece, Stmt, StmtKind,
+    Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::lexer::{self, SyntaxError, Tok, Token, lex};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 /// How deeply expressions and blocks may nest, so that parsing (and
@@ -184,7 +186,15 @@ impl Parser<'_> {
             if self.peek() == end || *self.peek() == Tok::Eof {
                 return Ok(Block { stmts });
             }
-            stmts.push(self.stmt()?);
+            let stmt = self.stmt()?;
+            // A lazy global's value comes from a function of its own.
+            if let StmtKind::Lazy(def) = &stmt.kind {
+                stmts.push(Stmt {
+                    line: stmt.line,
+                    kind: StmtKind::Fn(def.init.clone()),
+                });
+            }
+            stmts.push(stmt);
             if !matches!(self.peek(), Tok::Newline | Tok::Semi) && self.peek() != end {
                 return Err(self.unexpected("the end of the line or ;"));
             }
@@ -233,6 +243,7 @@ impl Parser<'_> {
                 self.skip_newlines();
                 Ok(StmtKind::Let(name, ty, self.expr()?, mutable))
             }
+            Tok::Lazy => self.lazy(),
             Tok::Record | Tok::Class | Tok::Resource | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
             Tok::Trait => Ok(StmtKind::Trait(self.trait_def()?)),
             Tok::Impl => Ok(StmtKind::Impl(self.impl_def()?)),
@@ -440,6 +451,84 @@ impl Parser<'_> {
     }
 
     /// `fn [NAME] (params) [-> type] block`, at `fn`.
+    /// `lazy let name: T = value`.
+    fn lazy(&mut self) -> Parsed<StmtKind> {
+        let start = self.tokens[self.at].pos;
+        let line = self.line();
+        self.expect(&Tok::Lazy)?;
+        match self.peek() {
+            Tok::Var => {
+                return Err(self.error(
+                    "a lazy global is a let: its value is made once, the first time it is read".into(),
+                ));
+            }
+            Tok::Let => {
+                self.next();
+            }
+            _ => return Err(self.unexpected("let")),
+        }
+        if *self.peek() == Tok::LParen {
+            return Err(
+                self.error("lazy let names one value: make it a tuple, lazy let pair = (a, b)".into())
+            );
+        }
+        let name = self.name()?;
+        let ty = if self.eat(&Tok::Colon) {
+            Some(self.ty()?)
+        } else {
+            None
+        };
+        self.expect(&Tok::Assign)?;
+        self.skip_newlines();
+        let value = self.expr()?;
+        // Up to the token after it: the end of the line, or `;`.
+        let end = self.tokens[self.at].pos.min(self.source.len());
+        // `?` in the value (and not in a function inside it) can fail.
+        let mut fails = false;
+        let mut leaves = None;
+        crate::ast::walk_expr(&value, false, &mut |node| match node {
+            Node::Expr(Expr::Try(_)) => fails = true,
+            Node::Stmt(StmtKind::Return(_)) => leaves = Some("return"),
+            Node::Stmt(StmtKind::Yield(_)) => leaves = Some("yield"),
+            _ => {}
+        });
+        if let Some(word) = leaves {
+            return Err(SyntaxError {
+                line,
+                message: format!(
+                    "{word} is for functions, and a lazy let's value is not one: give the value as the block's last line"
+                ),
+                incomplete: false,
+            });
+        }
+        let value = match fails {
+            true => Expr::Call(Box::new(Expr::Var("Ok".into())), vec![value], RefCell::new(None)),
+            false => value,
+        };
+        let init = Rc::new(FnDef {
+            name: Some(crate::ast::lazy_init(&name)),
+            receiver: None,
+            generics: Vec::new(),
+            bounds: Vec::new(),
+            params: Vec::new(),
+            ret: None,
+            body: Block {
+                stmts: vec![Stmt {
+                    line,
+                    kind: StmtKind::Expr(value),
+                }],
+            },
+            source: self.source.get(start..end).unwrap_or("").trim_end().into(),
+            line,
+        });
+        Ok(StmtKind::Lazy(Rc::new(LazyDef {
+            name,
+            ty,
+            init,
+            fails,
+        })))
+    }
+
     fn function(&mut self) -> Parsed<Rc<FnDef>> {
         let start = self.tokens[self.at].pos;
         let line = self.line();

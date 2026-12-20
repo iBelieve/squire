@@ -65,7 +65,7 @@ sq> fib("x")
 type error: argument 1 of fib should be Int, not Str
 ```
 
-Data is typed too: records, enums, classes (any of them generic, like `record Pair<A, B> { first: A, second: B }`, with methods like `fn Pair<A, B>.swap(self) -> Pair<B, A>`; `record Map<K: Key, V>` asks every `Map`'s keys to have the trait `Key`, and its methods can count on that without saying so), tuples (`(Int, Str)`, taken apart with `let (q, r) = ...`, `for (k, v) in ...` or `match`), `Option` and `Result` instead of nil and exceptions, `match` that must cover every case, `?` to pass an error up, and code in strings. `let` names a value; `var` makes a variable.
+Data is typed too: records, enums, classes (any of them generic, like `record Pair<A, B> { first: A, second: B }`, with methods like `fn Pair<A, B>.swap(self) -> Pair<B, A>`; `record Map<K: Key, V>` asks every `Map`'s keys to have the trait `Key`, and its methods can count on that without saying so), tuples (`(Int, Str)`, taken apart with `let (q, r) = ...`, `for (k, v) in ...` or `match`), `Option` and `Result` instead of nil and exceptions, `match` that must cover every case, `?` to pass an error up, and code in strings. `let` names a value; `var` makes a variable. A top-level `lazy let` names a global whose value is made the first time code reads it, once (`lazy let queue: Queue = open()?`); if its value has a `?`, a read that fails to make it returns the Err from the function reading it, as a `?` would, and the next read tries again.
 
 ```
 sq> record Contact { name: Str, email: Option<Str> }

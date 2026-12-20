@@ -1,0 +1,32 @@
+// A lazy global in a component: the first export call that reads it
+// makes it, here from an import. Making it can fail (its lazy let has a
+// `?`): then the call reading it returns the Err, and the next call
+// tries again. Each read after that lends it.
+use test:abi/Host
+
+resource Names { all: List<Str> }
+
+fn Names.drop(self) {
+    print("dropping {self.all.len()} names")
+}
+
+class Given { var names: List<Str> }
+
+let given = Given { names: [] }
+
+fn load() -> Result<Names, Str> {
+    print("loading {given.names.len()} names")
+    if given.names.len() == 0 {
+        return Err("no names yet")
+    }
+    Ok(Names { all: Host.echo_names(given.names) })
+}
+
+lazy let names: Names = load()?
+print("started")
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    given.names = args.slice(1, args.len())
+    print("run sees {names.all.join(", ")}")
+    Ok(nil)
+}

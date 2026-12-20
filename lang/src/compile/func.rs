@@ -14,8 +14,8 @@ use super::ints;
 use super::module::FuncBody;
 use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
-use super::{Compiler, Lowered, concrete_in, reference, rt};
-use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
+use super::{Compiler, LazyGlobal, Lowered, concrete, concrete_in, reference, rt};
+use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp, lazy_init};
 use crate::check::{built_in_case, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
@@ -406,6 +406,12 @@ impl FnGen {
                 let mut made = None;
                 match &stmt.kind {
                     StmtKind::Fn(_) | StmtKind::Type(_) => note(|| coverage::stmt(&stmt.kind).into()),
+                    // Its value is made when first read (`read_lazy`).
+                    StmtKind::Lazy(def) => {
+                        note(|| coverage::stmt(&stmt.kind).into());
+                        f.emit(I::I32Const(LazyGlobal::WAITING));
+                        f.emit(I::GlobalSet(c.lazies[&def.name].state));
+                    }
                     StmtKind::Let(name, _, value, _) => {
                         note(|| coverage::stmt(&stmt.kind).into());
                         f.take(c, value)?;
@@ -1134,6 +1140,7 @@ impl FnGen {
             StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => {
                 self.emit(I::I32Const(0))
             }
+            StmtKind::Lazy(_) => return Err("lazy let goes at the top level".into()),
             StmtKind::Assign(Target::Field(object, field), op, value) => {
                 let ty = self.ty(c, object);
                 let Lowered::Record { ty: st, fields } = c.lower(&ty) else {
@@ -1221,7 +1228,7 @@ impl FnGen {
                     Some(op) => {
                         match self.lookup(name) {
                             Some(binding) => self.get(&binding),
-                            None => self.get_global(c, name, &format!("{name} has no value yet")),
+                            None => self.get_global(c, name, &format!("{name} has no value yet"))?,
                         }
                         self.emit(I::LocalGet(tmp));
                         self.binary_op(c, *op, &ty, &value_ty)?;
@@ -1780,12 +1787,11 @@ impl FnGen {
             return Ok(());
         }
         if c.globals.contains_key(name) {
-            self.get_global(
+            return self.get_global(
                 c,
                 name,
                 &format!("{name} has no value yet (its definition has not run)"),
             );
-            return Ok(());
         }
         if c.fns.contains_key(name) {
             let args = c.type_args(name, ty);
@@ -1802,7 +1808,10 @@ impl FnGen {
 
     /// Read the top-level variable `name`, failing with `message` if it
     /// has no value yet.
-    fn get_global(&mut self, c: &mut Compiler, name: &str, message: &str) {
+    fn get_global(&mut self, c: &mut Compiler, name: &str, message: &str) -> Gen {
+        if c.lazies.contains_key(name) {
+            return self.read_lazy(c, name);
+        }
         let (global, _) = c.globals[name].clone();
         self.emit(I::GlobalGet(c.global_set[name]));
         self.emit(I::I32Eqz);
@@ -1811,6 +1820,167 @@ impl FnGen {
         self.emit(I::Call(rt::func::fail));
         self.close();
         self.emit(I::GlobalGet(global));
+        Ok(())
+    }
+
+    /// Read the lazy global `name` (see [`LazyGlobal`]), making its value
+    /// if it has none yet. As the interpreter's `read_lazy`: if making it
+    /// gives an Err, the read returns it from this function, as `?` does.
+    fn read_lazy(&mut self, c: &mut Compiler, name: &str) -> Gen {
+        let (global, ty) = c.globals[name].clone();
+        let lazy = &c.lazies[name];
+        let (state, fails) = (lazy.state, lazy.fails);
+        note(|| {
+            match fails {
+                true => "read lazy that can fail",
+                false => "read lazy",
+            }
+            .into()
+        });
+        let make = self.lazy_maker(c, name, &ty)?;
+        self.emit(I::GlobalGet(state));
+        self.emit(I::I32Const(LazyGlobal::MADE));
+        self.emit(I::I32Ne);
+        self.open(I::If(BlockType::Empty));
+        self.emit(I::Call(make));
+        if fails {
+            let made = self.made_by(c, name)?;
+            let v = self.local(c.val(&made));
+            self.emit(I::LocalSet(v));
+            self.return_failed(c, v, &made)?;
+        }
+        self.close();
+        self.emit(I::GlobalGet(global));
+        Ok(())
+    }
+
+    /// The type that the function making the lazy global `name` returns.
+    fn made_by(&self, c: &Compiler, name: &str) -> Result<Ty, String> {
+        match &c.checker.globals()[&lazy_init(name)].scheme.ty {
+            Ty::Fn(_, made, _) => Ok(concrete(made, &[])),
+            ty => Err(format!("{name}'s value is made by a {ty}, not a function")),
+        }
+    }
+
+    /// The function making the lazy global `name`'s value (of type `ty`),
+    /// made the first time code reads it. It fails if the global's `lazy
+    /// let` has not run, or if its value is being made now (making it
+    /// reads it); otherwise it runs its `lazy let`'s function and keeps
+    /// the value. One that can fail returns what that function gave: an
+    /// Ok (whose value it kept) or an Err (and the next read tries again).
+    /// So does one that throws: its state goes back to waiting first.
+    fn lazy_maker(&mut self, c: &mut Compiler, name: &str, ty: &Ty) -> Result<u32, String> {
+        if let Some(make) = c.lazies[name].make {
+            return Ok(make);
+        }
+        let (global, _) = c.globals[name].clone();
+        let LazyGlobal { state, fails, .. } = c.lazies[name];
+        let made = self.made_by(c, name)?;
+        let init = c.instance(&lazy_init(name), vec![], vec![])?;
+        let made_val = c.val(&made);
+        let results = if fails { vec![made_val] } else { vec![] };
+        let fn_ty = c.m.func_type(vec![], results);
+        let make = c.m.add_func(fn_ty);
+        c.lazies.get_mut(name).expect("a lazy global").make = Some(make);
+        let bytes = reference(rt::ty::bytes);
+        let text = |c: &mut Compiler, code: &mut Vec<I<'static>>, s: String| {
+            let data = c.m.data(s.as_bytes());
+            code.extend([
+                I::I32Const(0),
+                I::I32Const(s.len() as i32),
+                I::ArrayNewData {
+                    array_type_index: rt::ty::bytes,
+                    array_data_index: data,
+                },
+            ]);
+        };
+        let mut code = Vec::new();
+        for (when, message) in [
+            (
+                LazyGlobal::UNDEFINED,
+                format!("{name} has no value yet (its definition has not run)"),
+            ),
+            (
+                LazyGlobal::MAKING,
+                format!("{name} is read while its value is being made: making it reads {name}"),
+            ),
+        ] {
+            code.extend([
+                I::GlobalGet(state),
+                I::I32Const(when),
+                I::I32Eq,
+                I::If(BlockType::Empty),
+            ]);
+            text(c, &mut code, message);
+            code.extend([I::Call(rt::func::fail), I::End]);
+        }
+        code.extend([
+            I::I32Const(LazyGlobal::MAKING),
+            I::GlobalSet(state),
+            // Caught: the message thrown, on the stack.
+            I::Block(BlockType::Result(bytes)),
+            I::TryTable(
+                BlockType::Result(made_val),
+                vec![wasm_encoder::Catch::One {
+                    tag: rt::tag::fail,
+                    label: 0,
+                }]
+                .into(),
+            ),
+            I::Call(init),
+            I::End,
+        ]);
+        let mut locals = Vec::new();
+        if fails {
+            let Lowered::Enum { base, cases } = c.lower(&made) else {
+                return Err(format!("{name}'s value can fail, but is not a Result"));
+            };
+            let Some((ok, _)) = cases[0].1 else {
+                return Err(format!("{name}'s Ok holds nothing"));
+            };
+            locals.push(made_val);
+            // Ok is case 0.
+            code.extend([
+                I::LocalTee(0),
+                I::StructGet {
+                    struct_type_index: base,
+                    field_index: 0,
+                },
+                I::I32Eqz,
+                I::If(BlockType::Empty),
+                I::LocalGet(0),
+                I::RefCastNullable(HeapType::Concrete(ok)),
+                I::StructGet {
+                    struct_type_index: ok,
+                    field_index: 1,
+                },
+                I::GlobalSet(global),
+                I::I32Const(LazyGlobal::MADE),
+                I::GlobalSet(state),
+                I::Else,
+                I::I32Const(LazyGlobal::WAITING),
+                I::GlobalSet(state),
+                I::End,
+                I::LocalGet(0),
+            ]);
+        } else {
+            code.extend([
+                I::GlobalSet(global),
+                I::I32Const(LazyGlobal::MADE),
+                I::GlobalSet(state),
+            ]);
+        }
+        code.extend([
+            I::Return,
+            I::End,
+            I::I32Const(LazyGlobal::WAITING),
+            I::GlobalSet(state),
+            I::Call(rt::func::fail),
+            I::Unreachable,
+        ]);
+        let _ = ty;
+        c.m.define_func(make, FuncBody::new(locals, &code));
+        Ok(make)
     }
 
     /// Set the top-level variable `name` to the value on the stack.
@@ -1935,7 +2105,7 @@ impl FnGen {
                         self.set(&binding, new);
                     }
                     None => {
-                        self.get_global(c, var, &format!("{var} has no value yet"));
+                        self.get_global(c, var, &format!("{var} has no value yet"))?;
                         self.emit(I::LocalSet(old));
                         self.emit(I::LocalGet(new));
                         self.set_global(c, var);
@@ -2063,13 +2233,32 @@ impl FnGen {
     /// `x?`: the value in a Some or Ok, or return the None or Err.
     fn try_op(&mut self, c: &mut Compiler, inner: &Expr) -> Gen {
         let ty = self.ty(c, inner);
-        let Lowered::Enum { base, cases } = c.lower(&ty) else {
+        let Lowered::Enum { cases, .. } = c.lower(&ty) else {
             return Err("? on something that is not an Option or Result".into());
         };
         let val = c.val(&ty);
         self.take(c, inner)?;
         let v = self.local(val);
         self.emit(I::LocalSet(v));
+        self.return_failed(c, v, &ty)?;
+        let Some((st, _)) = &cases[0].1 else {
+            return Err("? on a type whose first case holds nothing".into());
+        };
+        self.emit(I::LocalGet(v));
+        self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
+        self.emit(I::StructGet {
+            struct_type_index: *st,
+            field_index: 1,
+        });
+        Ok(())
+    }
+
+    /// If the Option or Result (of type `ty`) in the local `v` is a None
+    /// or an Err, return it from the function, as `?` does.
+    fn return_failed(&mut self, c: &mut Compiler, v: u32, ty: &Ty) -> Gen {
+        let Lowered::Enum { base, cases } = c.lower(ty) else {
+            return Err("? on something that is not an Option or Result".into());
+        };
         // Some and Ok are case 0; None and Err case 1.
         self.emit(I::LocalGet(v));
         self.emit(I::StructGet {
@@ -2100,15 +2289,6 @@ impl FnGen {
         }
         self.leave(c)?;
         self.close();
-        let Some((st, _)) = &cases[0].1 else {
-            return Err("? on a type whose first case holds nothing".into());
-        };
-        self.emit(I::LocalGet(v));
-        self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
-        self.emit(I::StructGet {
-            struct_type_index: *st,
-            field_index: 1,
-        });
         Ok(())
     }
 

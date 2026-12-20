@@ -148,7 +148,11 @@ impl Session {
     /// inside lists, stay).
     fn run(&mut self, program: &Block, multiline: bool) -> Vec<String> {
         let saved_types = self.checker.save();
-        let saved_values = (self.interp.globals.clone(), self.interp.types.clone());
+        let saved_values = (
+            self.interp.globals.clone(),
+            self.interp.types.clone(),
+            self.interp.lazies.clone(),
+        );
         let shown = match self.checker.check_program(program) {
             Ok(shown) => shown,
             Err(e) if multiline => return vec![format!("type error: {e}")],
@@ -197,7 +201,7 @@ impl Session {
                     .map(|(_, value)| value.clone())
                     .collect();
                 self.checker.restore(saved_types);
-                (self.interp.globals, self.interp.types) = saved_values;
+                (self.interp.globals, self.interp.types, self.interp.lazies) = saved_values;
                 self.interp.start();
                 *self.interp.retired.get_mut() = doomed;
                 let dropped = self.interp.finish();
@@ -238,7 +242,7 @@ impl Session {
                     .checker
                     .globals()
                     .iter()
-                    .filter(|(name, _)| !self.prelude.contains(*name))
+                    .filter(|(name, _)| !self.prelude.contains(*name) && !crate::ast::is_lazy_init(name))
                     .map(|(name, global)| format!("{name} : {}", global.scheme))
                     .collect();
                 let types = self.checker.types().iter();
@@ -290,6 +294,12 @@ impl Session {
                     (Some(global), Some(value)) => {
                         let keyword = if global.kind == Kind::Var { "var" } else { "let" };
                         vec![format!("{keyword} {arg}: {} = {}", global.scheme, value.repr())]
+                    }
+                    (Some(global), None) if global.lazy.is_some() => {
+                        vec![format!(
+                            "lazy let {arg}: {} (made when first read)",
+                            global.scheme
+                        )]
                     }
                     (Some(global), None) => vec![format!("{arg} : {} has no value", global.scheme)],
                     (None, _) => vec![format!("{arg} is not defined")],

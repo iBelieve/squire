@@ -1,0 +1,24 @@
+defined
+making the answer
+42
+43
+84
+---
+error: late has no value yet (its definition has not run)
+---
+making sizes
+squire [0, 1, 4] 3
+squire!
+---
+parsing 
+Err("nothing to parse")
+parsing abc
+Ok(9)
+Ok(6)
+Ok(6)
+---
+before
+error: second is read while its value is being made: making it reads second
+---
+[1, 2, 3]
+error: index 3 is out of range (the length is 3)

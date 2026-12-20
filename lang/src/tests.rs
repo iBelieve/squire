@@ -3901,3 +3901,164 @@ fn explain_says_why_an_error_is_one() {
         ["no code named nope: :explain all lists them"]
     );
 }
+
+#[test]
+fn lazy_globals_are_made_when_first_read() {
+    // Defined, but not made until read; then read once.
+    assert_eq!(
+        eval(&["fn make() -> Int { print(\"making\"); 42 }\nlazy let answer = make()\nprint(\"defined\")"]),
+        ["make : fn() -> Int", "answer : Int", "defined"]
+    );
+    assert_eq!(
+        eval(&[
+            "fn make() -> Int { print(\"making\"); 42 }",
+            "lazy let answer = make()",
+            ":show answer",
+        ]),
+        ["lazy let answer: Int (made when first read)"]
+    );
+    assert_eq!(
+        eval(&[
+            "fn make() -> Int { print(\"making\"); 42 }",
+            "lazy let answer = make()",
+            "answer + 1",
+            "answer",
+        ]),
+        ["42 : Int"]
+    );
+    assert_eq!(
+        eval(&[
+            "fn make() -> Int { print(\"making\"); 42 }",
+            "lazy let answer = make()",
+            "answer + 1",
+        ]),
+        ["making", "43 : Int"]
+    );
+    // :defs leaves out the function that makes it.
+    let defs = eval(&["lazy let n = 1", ":defs"]);
+    assert!(defs.contains(&"n : Int".to_string()), "{defs:?}");
+    assert!(!defs.iter().any(|l| l.starts_with("lazy ")), "{defs:?}");
+    // Defined again, it is made again; a let in its place is a let.
+    assert_eq!(eval(&["lazy let n = 1", "n", "lazy let n = 2", "n"]), ["2 : Int"]);
+    assert_eq!(eval(&["lazy let n = 1", "let n = 3", "n"]), ["3 : Int"]);
+    // An input that fails takes back what it made.
+    assert_eq!(
+        eval(&[
+            "fn make() -> Int { print(\"making\"); 42 }",
+            "lazy let answer = make()",
+            "print(answer)\n[1][5]\n",
+            "answer",
+        ]),
+        ["making", "42 : Int"]
+    );
+}
+
+#[test]
+fn lazy_globals_that_can_fail_return_their_error() {
+    let parse =
+        "fn parse(s: Str) -> Result<Int, Str> { if s == \"\" { Err(\"empty\") } else { Ok(s.byte_len()) } }";
+    assert_eq!(
+        eval(&[
+            parse,
+            "var input = \"\"",
+            "lazy let n = parse(input)?",
+            "fn twice() -> Result<Int, Str> { Ok(n * 2) }",
+            "twice()",
+        ]),
+        ["Err(\"empty\") : Result<Int, Str>"]
+    );
+    assert_eq!(
+        eval(&[
+            parse,
+            "var input = \"\"",
+            "lazy let n = parse(input)?",
+            "fn twice() -> Result<Int, Str> { Ok(n * 2) }",
+            "twice()",
+            "input = \"abcd\"",
+            "twice()",
+        ]),
+        ["Ok(8) : Result<Int, Str>"]
+    );
+    let defs = [parse, "lazy let n = parse(\"x\")?"];
+    let error = |code: &str| {
+        let mut inputs = defs.to_vec();
+        inputs.push(code);
+        eval(&inputs)
+    };
+    assert_eq!(
+        error("n"),
+        [
+            "type error: n's value can fail (its lazy let has a ?), so only a function that returns a Result can read it: the read returns the Err, as a ? would"
+        ]
+    );
+    assert_eq!(
+        error("fn f() -> Int { n }"),
+        [
+            "type error: n's value can fail with a Str (its lazy let has a ?), which a read returns as a ? would, but this function returns Int"
+        ]
+    );
+    assert_eq!(
+        error("fn f() -> Result<Int, Int> { Ok(n) }"),
+        [
+            "type error: n's value can fail with a Str (its lazy let has a ?), which a read returns as a ? would, but this function returns Result<Int, Int>"
+        ]
+    );
+    // In a function's closure, the closure returns it.
+    assert_eq!(
+        error(
+            "fn f() -> Option<Result<Int, Str>> {\n    let g = fn() -> Result<Int, Str> { Ok(n + 1) }\n    Some(g())\n}\nf()"
+        ),
+        [
+            "f : fn() -> Option<Result<Int, Str>>",
+            "Some(Ok(2)) : Option<Result<Int, Str>>"
+        ]
+    );
+}
+
+#[test]
+fn lazy_let_has_rules() {
+    assert_eq!(
+        eval(&["lazy var x = 1"]),
+        ["syntax error: a lazy global is a let: its value is made once, the first time it is read"]
+    );
+    assert_eq!(
+        eval(&["lazy let (a, b) = (1, 2)"]),
+        ["syntax error: lazy let names one value: make it a tuple, lazy let pair = (a, b)"]
+    );
+    assert_eq!(
+        eval(&["lazy let x = { return 1 }"]),
+        [
+            "syntax error: return is for functions, and a lazy let's value is not one: give the value as the block's last line"
+        ]
+    );
+    assert_eq!(
+        eval(&["fn f() { lazy let x = 1\nprint(x) }"]),
+        [
+            "type error: line 1: lazy let defines a global, so it goes at the top level, not inside a block: let x = ..."
+        ]
+    );
+    assert_eq!(
+        eval(&["lazy let x: Str = 1"]),
+        ["type error: x is a Str, but its value is a Int"]
+    );
+    assert_eq!(
+        eval(&["lazy let x = 1\nlet x = 2"]),
+        ["type error: line 2: x is defined twice here: assign it with x = ..., or pick another name"]
+    );
+    assert_eq!(
+        eval(&["fn wait() -> Int { yield_now(); 1 }\nlazy let w = await wait()"]),
+        [
+            "type error: line 2: w's value is made where w is first read, so making it cannot suspend (not yet), but it calls wait (line 2), which can suspend"
+        ]
+    );
+    // Making it reads it: a loop, which fails when it runs.
+    assert_eq!(
+        eval(&["lazy let a: Int = b_of() + 1\nlazy let b: Int = a\nfn b_of() -> Int { b }\nprint(b)"]),
+        [
+            "a : Int",
+            "b : Int",
+            "b_of : fn() -> Int",
+            "error: b is read while its value is being made: making it reads b (in b_of line 1, called from making a line 1, called from making b line 1, called from line 4)"
+        ]
+    );
+}

@@ -27,9 +27,10 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    BinOp, Block, Callee, Expr, FnDef, ImplDef, Pattern, Piece, Stmt, StmtKind, Target, TraitDef, TypeBody,
-    TypeDef, TypeExpr, UnOp,
+    BinOp, Block, Callee, Expr, FnDef, ImplDef, LazyDef, Pattern, Piece, Stmt, StmtKind, Target, TraitDef,
+    TypeBody, TypeDef, TypeExpr, UnOp,
 };
+use crate::ast::{is_lazy_init, lazy_init};
 use crate::builtins;
 use crate::effects::{self, Effects, Why};
 use crate::interp::is_place;
@@ -78,6 +79,9 @@ pub struct Global {
     /// For a function, which parameters are `own`: it takes those
     /// resources for good.
     pub owns: Rc<[bool]>,
+    /// For a `lazy let`, whether its value can fail (see
+    /// [`crate::ast::LazyDef`]).
+    pub lazy: Option<bool>,
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -783,7 +787,7 @@ impl Checker {
         // anywhere (an expression or an assignment).
         let mut users: Option<Vec<Rc<str>>> = Some(Vec::new());
         self.user = match &stmt.kind {
-            StmtKind::Let(..) | StmtKind::Fn(_) | StmtKind::Unpack(..) => {
+            StmtKind::Let(..) | StmtKind::Lazy(_) | StmtKind::Fn(_) | StmtKind::Unpack(..) => {
                 User::Global(defined_names(&stmt.kind)[0].clone())
             }
             StmtKind::Trait(def) => User::Trait(def.name.clone()),
@@ -795,13 +799,17 @@ impl Checker {
                 users = None;
                 (Shown::Nothing, Some(ty))
             }
-            StmtKind::Let(..) | StmtKind::Fn(_) => {
+            StmtKind::Let(..) | StmtKind::Lazy(_) | StmtKind::Fn(_) => {
                 let name = defined_names(&stmt.kind)[0];
                 self.stmt(&stmt.kind)?;
                 let uses = std::mem::take(&mut self.uses);
                 self.globals.get_mut(name).expect("defined").uses = uses;
                 users = Some(vec![name.clone()]);
-                (Shown::Defined(name.clone(), String::new()), None)
+                // A lazy global's function shows as the global.
+                match is_lazy_init(name) {
+                    true => (Shown::Nothing, None),
+                    false => (Shown::Defined(name.clone(), String::new()), None),
+                }
             }
             // Each global it defines uses what the statement does.
             StmtKind::Unpack(..) => {
@@ -908,7 +916,10 @@ impl Checker {
         self.clear_generics();
         // A type of any type, `<T> T`: each use gets a fresh one, so no
         // two uses can disagree about it.
-        if matches!(stmt.kind, StmtKind::Let(..) | StmtKind::Unpack(..)) {
+        if matches!(
+            stmt.kind,
+            StmtKind::Let(..) | StmtKind::Lazy(_) | StmtKind::Unpack(..)
+        ) {
             for name in defined_names(&stmt.kind) {
                 if !self.globals.contains_key(name) {
                     self.globals.insert(
@@ -924,6 +935,7 @@ impl Checker {
                             uses: BTreeSet::new(),
                             static_fn: false,
                             owns: Rc::new([]),
+                            lazy: None,
                         },
                     );
                 }
@@ -2093,6 +2105,9 @@ impl Checker {
         if self.local_at(name).is_none()
             && let Some(scheme) = self.scheme_of(name)
         {
+            if self.globals.get(name).is_some_and(|g| g.lazy == Some(true)) {
+                self.read_failing(name)?;
+            }
             return Ok(self.instantiate(&scheme, name));
         }
         if let Some(scheme) = self.scheme_of(name) {
@@ -2186,6 +2201,7 @@ impl Checker {
                         uses: BTreeSet::new(),
                         static_fn: false,
                         owns: Rc::new([]),
+                        lazy: None,
                     },
                 );
             }
@@ -2325,6 +2341,7 @@ impl Checker {
         for stmt in &block.stmts {
             let defined: Vec<&Rc<str>> = match &stmt.kind {
                 StmtKind::Let(name, ..) => vec![name],
+                StmtKind::Lazy(def) => vec![&def.name],
                 StmtKind::Unpack(pattern, _) => pattern.names(),
                 StmtKind::Fn(def) => vec![def.name.as_ref().expect("named")],
                 StmtKind::Type(def) => vec![&def.name],
@@ -2406,6 +2423,17 @@ impl Checker {
                             own,
                             &format!(
                                 "{name} runs by itself once its {key} is done with, so it cannot suspend"
+                            ),
+                        )?;
+                    }
+                    if is_lazy_init(name)
+                        && let Some(own) = self.effects.provisional.get(name).map(|p| p.own)
+                    {
+                        let global = &name["lazy ".len()..];
+                        self.must_not_suspend(
+                            own,
+                            &format!(
+                                "{global}'s value is made where {global} is first read, so making it cannot suspend (not yet)"
                             ),
                         )?;
                     }
@@ -2909,6 +2937,7 @@ impl Checker {
                     uses,
                     static_fn: false,
                     owns: Rc::new([]),
+                    lazy: None,
                 },
             );
         }
@@ -4085,6 +4114,10 @@ impl Checker {
                 }
                 Ok(Ty::Nil)
             }
+            StmtKind::Lazy(def) => {
+                self.lazy(def)?;
+                Ok(Ty::Nil)
+            }
             // Defined before the program's statements; checked by `top`.
             StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Ty::Nil),
             StmtKind::Fn(def) => {
@@ -4263,6 +4296,75 @@ impl Checker {
                 Ok(self.fresh())
             }
         }
+    }
+
+    /// `lazy let name: T = value`: `name` is defined as a global of the
+    /// type its function (the statement before, checked already) makes.
+    fn lazy(&mut self, def: &LazyDef) -> Checked<()> {
+        let name = &def.name;
+        if !self.scopes.is_empty() {
+            return Err(format!(
+                "lazy let defines a global, so it goes at the top level, not inside a block: let {name} = ..."
+            ));
+        }
+        let made = match self.globals.get(&lazy_init(name)).map(|g| g.scheme.ty.clone()) {
+            Some(Ty::Fn(_, made, _)) => (*made).clone(),
+            _ => return Err(format!("{name}'s value has no function to make it")),
+        };
+        let ty = match def.fails {
+            true => match self.concrete(&made) {
+                Ty::Named(n, args) if &*n == "Result" => args[0].clone(),
+                _ => return Err(format!("{name}'s value can fail, but is not a Result")),
+            },
+            false => made,
+        };
+        if let Some(te) = &def.ty {
+            let want = self.type_expr(te)?;
+            if !self.unify(&ty, &want) {
+                return Err(format!(
+                    "{name} is a {}, but its value is a {}",
+                    self.display(&want),
+                    self.display(&ty)
+                ));
+            }
+        }
+        if matches!(self.resolve(&ty), Ty::Iter(..)) {
+            return Err(format!(
+                "{name} would be a global Iter, but an Iter is used where it is made: use it in the same statement"
+            ));
+        }
+        self.define(name, ty, Kind::Let)?;
+        self.globals.get_mut(name).expect("defined").lazy = Some(def.fails);
+        Ok(())
+    }
+
+    /// A read of the lazy global `name`, whose value can fail (see
+    /// [`LazyDef`]): when it has no value yet and making it gives an Err,
+    /// the read returns that Err from the function reading it, as a `?`
+    /// there would.
+    fn read_failing(&mut self, name: &str) -> Checked<()> {
+        let made = match self.globals.get(&lazy_init(name)).map(|g| g.scheme.ty.clone()) {
+            Some(Ty::Fn(_, made, _)) => (*made).clone(),
+            _ => return Err(format!("{name}'s value has no function to make it")),
+        };
+        let Ty::Named(_, args) = self.concrete(&made) else {
+            return Err(format!("{name}'s value can fail, but is not a Result"));
+        };
+        let err = args[1].clone();
+        let Some(ret) = self.fns.last().map(|f| f.ret.clone()) else {
+            return Err(format!(
+                "{name}'s value can fail (its lazy let has a ?), so only a function that returns a Result can read it: the read returns the Err, as a ? would"
+            ));
+        };
+        let returns = Ty::result(self.fresh(), err.clone());
+        if !self.unify(&ret, &returns) {
+            return Err(format!(
+                "{name}'s value can fail with a {} (its lazy let has a ?), which a read returns as a ? would, but this function returns {}",
+                self.display(&err),
+                self.display(&ret)
+            ));
+        }
+        Ok(())
     }
 
     fn assign(&mut self, ty: &Ty, op: Option<BinOp>, value: &Expr, what: &str) -> Checked<()> {
@@ -5874,6 +5976,7 @@ fn capitalize(name: &str) -> String {
 fn defined_names(stmt: &StmtKind) -> Vec<&Rc<str>> {
     match stmt {
         StmtKind::Let(name, ..) => vec![name],
+        StmtKind::Lazy(def) => vec![&def.name],
         StmtKind::Unpack(pattern, _) => pattern.names(),
         StmtKind::Fn(def) => def.name.iter().collect(),
         _ => Vec::new(),

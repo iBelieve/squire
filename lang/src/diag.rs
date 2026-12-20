@@ -221,6 +221,22 @@ static CODES: &[Code] = &[
         patterns: &["the world exports", "the world gives", "the world lends"],
     },
     Code {
+        name: "lazy-global",
+        title: "a lazy let where it cannot go, or read where its error cannot go",
+        explain: "lazy let defines a global whose value is made the first time code reads it. It goes at the\n\
+                  top level. If its value has a ? in it, making it can fail: a read that makes it returns the\n\
+                  Err from the function reading it, as a ? would, so only a function returning a Result with\n\
+                  that Err can read it. The next read tries again.\n\n\
+                  lazy let queue: Queue = open()?\n\
+                  fn read(n: Int) -> Result<Bytes, Str> { fill(queue, n) }",
+        patterns: &[
+            "its lazy let has a ?",
+            "lazy let defines a global",
+            ", but its value is a",
+            "value has no function to make it",
+        ],
+    },
+    Code {
         name: "unused-name",
         title: "a local name (or type parameter) nothing uses",
         explain: "A local variable, parameter or nested function that nothing reads is an error: the code\n\

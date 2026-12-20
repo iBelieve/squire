@@ -1936,6 +1936,33 @@ fn a_world_s_resources_drop_as_in_the_repl() {
     );
 }
 
+/// A lazy global in a component (`lang/worlds/lazy.sq`): the first
+/// export call that reads it makes it; one whose making gives an Err
+/// returns it, and the next call tries again. Both ways alike.
+#[test]
+fn a_component_s_lazy_global_is_made_by_the_first_call_that_reads_it() {
+    use Arg::*;
+    let source = std::fs::read_to_string(world_dir().join("lazy.sq")).unwrap();
+    let printed = worlds_agree(
+        &source,
+        &[
+            ("run", vec![Strs(vec!["lazy"])]),
+            ("run", vec![Strs(vec!["lazy", "ada", "grace"])]),
+            ("run", vec![Strs(vec!["lazy", "alan"])]),
+        ],
+    );
+    assert_eq!(
+        printed,
+        [
+            "started",
+            "loading 0 names",
+            "loading 2 names",
+            "run sees ada, grace",
+            "run sees ada, grace",
+        ]
+    );
+}
+
 // Resources across the boundary (`lang/worlds/res.sq`): the host's
 // tallies, which the file imports, and the file's counters and files,
 // which it exports. Both ways, what the host and the file print shows

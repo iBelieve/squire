@@ -181,6 +181,10 @@ pub enum StmtKind {
     /// `let name = value`, or `var name = value` (`mutable`), which can
     /// be assigned again.
     Let(Rc<str>, Option<TypeExpr>, Expr, Mutable),
+    /// `lazy let name = value`: a global whose value is made the first
+    /// time code reads it. The parser puts its [`LazyDef::init`] just
+    /// before it, as a statement of its own.
+    Lazy(Rc<LazyDef>),
     /// `let (a, b) = value`: a tuple taken apart. The pattern is a
     /// [`Pattern::Tuple`] of names, `_`s and tuples, so it always fits.
     Unpack(Pattern, Expr),
@@ -201,6 +205,36 @@ pub enum StmtKind {
     Break,
     Continue,
     Expr(Expr),
+}
+
+/// `lazy let name: T = value`, at the top level: `name` is defined here,
+/// but `value` runs only the first time code reads `name` (from anywhere:
+/// a function defined before this line can read it too, once this line
+/// has run). Each read after that lends the value, as for any global.
+///
+/// If `value` uses `?` (`lazy let queue: Queue = open()?`), it `fails`:
+/// then a read that finds no value yet and whose `value` returns an Err
+/// returns that Err from the function reading it, as a `?` there would,
+/// and the next read tries again.
+#[derive(Debug)]
+pub struct LazyDef {
+    pub name: Rc<str>,
+    pub ty: Option<TypeExpr>,
+    /// The function that makes the value: `fn() { value }`, or
+    /// `fn() { Ok(value) }` if it fails. Its name is [`lazy_init`]'s, which
+    /// no code can write.
+    pub init: Rc<FnDef>,
+    pub fails: bool,
+}
+
+/// The name of the function that makes the lazy global `name`'s value.
+pub fn lazy_init(name: &str) -> Rc<str> {
+    format!("lazy {name}").into()
+}
+
+/// Whether the global `name` is a lazy global's [`lazy_init`] function.
+pub fn is_lazy_init(name: &str) -> bool {
+    name.starts_with("lazy ")
 }
 
 /// Whether a variable can be assigned: defined by `var`, not `let`.
@@ -443,7 +477,8 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
         }
         StmtKind::Expr(expr) => walk_expr(expr, into_fns, visit),
         StmtKind::Fn(def) if into_fns => walk(&def.body, into_fns, visit),
-        StmtKind::Type(_)
+        StmtKind::Lazy(_)
+        | StmtKind::Type(_)
         | StmtKind::Trait(_)
         | StmtKind::Impl(_)
         | StmtKind::Fn(_)
@@ -452,7 +487,7 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
     }
 }
 
-fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
+pub fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
     visit(Node::Expr(expr));
     let go = |e: &'a Expr, visit: &mut _| walk_expr(e, into_fns, visit);
     match expr {

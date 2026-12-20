@@ -1,0 +1,70 @@
+// A lazy global's value is made the first time code reads it, once.
+fn expensive() -> Int {
+    print("making the answer")
+    42
+}
+lazy let answer = expensive()
+print("defined")
+print(answer)
+print(answer + 1)
+fn read() -> Int { answer * 2 }
+print(read())
+---
+// Code can call a function that reads it before its lazy let runs (a
+// function can be called before it is defined): then it has no value
+// yet, as for a let.
+print(early())
+lazy let late = 1
+fn early() -> Int { late }
+---
+// Its value can be any type: a list, a record, a function.
+record Config { name: Str, size: Int }
+lazy let config = Config { name: "squire", size: 3 }
+lazy let sizes: List<Int> = {
+    print("making sizes")
+    var xs = []
+    for i in 0..config.size {
+        xs.push(i * i)
+    }
+    xs
+}
+lazy let shout = fn(s: Str) { "{s}!" }
+print(config.name, sizes, sizes.len())
+print(shout(config.name))
+---
+// A `?` in its value means making it can fail: a read returns the Err
+// from the function reading it, as a `?` there would, and the next read
+// tries again.
+fn parse(s: Str) -> Result<Int, Str> {
+    print("parsing {s}")
+    match s.byte_len() {
+        0 => Err("nothing to parse"),
+        n => Ok(n),
+    }
+}
+var input = ""
+lazy let size = parse(input)?
+fn doubled() -> Result<Int, Str> { Ok(size * 2) }
+fn tripled() -> Result<Int, Str> {
+    let n = size
+    Ok(n * 3)
+}
+print(doubled())
+input = "abc"
+print(tripled())
+print(doubled())
+input = ""
+print(doubled())
+---
+// A value that reads itself, through a function, is a loop: it fails.
+lazy let first: Int = second_of() + 1
+lazy let second: Int = first
+fn second_of() -> Int { second }
+print("before")
+print(second)
+---
+// An error while making it fails the read; it is not made.
+lazy let items: List<Int> = [1, 2, 3]
+lazy let fourth: Int = items[3]
+print(items)
+print(fourth)

@@ -1,0 +1,51 @@
+// A lazy resource is made when first read and lent to each reader; it
+// drops with the other globals, once the program is done. One never read
+// is never made, so never drops.
+resource Queue { name: Str, var sent: Int }
+fn Queue.drop(self) { print("closing {self.name} after {self.sent}") }
+fn open(name: Str) -> Queue {
+    print("opening {name}")
+    Queue { name: name, sent: 0 }
+}
+lazy let queue = open("q")
+lazy let unused = open("never")
+fn send(q: Queue, n: Int) { q.sent += n }
+fn use_queue() {
+    send(queue, 1)
+    queue.sent += 10
+    print("{queue.name} sent {queue.sent}")
+}
+print("start")
+use_queue()
+use_queue()
+let pair = (queue.name, queue.sent)
+print(pair)
+print("end")
+---
+// A device-style driver: opening can fail, so a read returns the Err;
+// the next read tries again.
+resource Queue { size: Int }
+fn Queue.drop(self) { print("queue of {self.size} closed") }
+var tries = 0
+fn start() -> Result<Queue, Str> {
+    tries += 1
+    if tries < 2 {
+        return Err("not ready ({tries})")
+    }
+    Ok(Queue { size: 8 })
+}
+lazy let queue: Queue = start()?
+fn read(n: Int) -> Result<List<Int>, Str> {
+    if n < 1 {
+        return Err("read 1 or more")
+    }
+    var out = []
+    for i in 0..n {
+        out.push(i % queue.size)
+    }
+    Ok(out)
+}
+print(read(3))
+print(read(0))
+print(read(3))
+print(read(10))
