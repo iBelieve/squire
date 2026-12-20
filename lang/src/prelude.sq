@@ -69,13 +69,13 @@ fn Range.rev(self) -> Iter<Int> {
 
 fn Iter<T>.map<U>(self, f: fn(T) -> U) -> Iter<U> {
     for await x in self {
-        yield f(x)
+        yield await f(x)
     }
 }
 
 fn Iter<T>.filter(self, keep: fn(T) -> Bool) -> Iter<T> {
     for await x in self {
-        if keep(x) {
+        if await keep(x) {
             yield x
         }
     }
@@ -134,7 +134,7 @@ fn Iter<T>.zip<U>(self, other: List<U>) -> Iter<(T, U)> {
 fn Iter<T>.reduce<A>(self, start: A, f: fn(A, T) -> A) -> A {
     var acc = start
     for await x in self {
-        acc = f(acc, x)
+        acc = await f(acc, x)
     }
     acc
 }
@@ -157,7 +157,7 @@ fn Iter<T>.count(self) -> Int {
 
 fn Iter<T>.find(self, test: fn(T) -> Bool) -> Option<T> {
     for await x in self {
-        if test(x) {
+        if await test(x) {
             return Some(x)
         }
     }
@@ -166,7 +166,7 @@ fn Iter<T>.find(self, test: fn(T) -> Bool) -> Option<T> {
 
 fn Iter<T>.any(self, test: fn(T) -> Bool) -> Bool {
     for await x in self {
-        if test(x) {
+        if await test(x) {
             return true
         }
     }
@@ -175,7 +175,7 @@ fn Iter<T>.any(self, test: fn(T) -> Bool) -> Bool {
 
 fn Iter<T>.all(self, test: fn(T) -> Bool) -> Bool {
     for await x in self {
-        if !test(x) {
+        if !await test(x) {
             return false
         }
     }

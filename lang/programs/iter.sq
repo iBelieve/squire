@@ -307,3 +307,26 @@ fn go() {
     }
 }
 await go()
+---
+// The functions a chain is given may suspend: then so does its Iter.
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n
+}
+fn look(tag: Str, x: Int) -> Int {
+    print(tag, "looks at", x)
+    await slow(x * 10)
+}
+fn work(tag: Str) -> Int {
+    let named = await (1..4).iter().map(fn(x) { await look(tag, x) }).sum()
+    let f = fn(x: Int) -> Bool { await slow(x) % 2 == 0 }
+    let kept = await (0..6).iter().filter(f).to_list()
+    print(tag, kept)
+    let found = await [5, 6, 7].iter().find(fn(x) { await slow(x) > 5 })
+    print(tag, found)
+    for await y in (0..3).iter().map(slow).map(fn(y) { y + 100 }) {
+        print(tag, y)
+    }
+    named + [1, 2].iter().map(fn(x) { x * 2 }).sum()
+}
+print(await at_once([fn() { await work("a") }, fn() { await work("b") }]))
