@@ -9,7 +9,7 @@
 // a buffer, and hands the buffer to the queue for the device to fill. The
 // kernel writes the buffer's address into the ring, and gives the buffer
 // back once the device is done. With that it serves
-// `squire:random/entropy` (wit/random.wit), its `service` block.
+// `squire:random/entropy` (system/random.sq) through its `service` block.
 //
 // It sets the device up as it starts: the kernel runs a Squire file's
 // top-level code before anyone can call it (wit/lifecycle.wit). If that
