@@ -52,9 +52,10 @@
 //! compiler compiles it, with glue for each import and export
 //! (`crate::compile::world_module`). [`Module`] runs the same file in the
 //! interpreter, in the same way, as the reference the compiler is tested
-//! against: its top-level code on the first call of an export, and an
-//! error printed on the console, if the world imports it, before the
-//! component traps.
+//! against: its top-level code as it starts ([`Module::start`]; compiled,
+//! the [`LIFECYCLE`] export the kernel calls as the instance starts, whose
+//! error fails the instance), and an error in an export printed on the
+//! console, if the world imports it, before the component traps.
 //!
 //! WIT names become Squire's: `wall-clock` is `wall_clock` as a value or
 //! function and `WallClock` as a type, and a WIT record `item` or variant
@@ -969,7 +970,15 @@ pub struct CoreNames {
     /// the name its destructor is exported as
     /// (`squire:ping/pong@0.1.0#[dtor]counter`).
     pub resources: Vec<ExportedResource>,
+    /// The core name of `start` in [`LIFECYCLE`], if the world exports it
+    /// (`squire:lifecycle/lifecycle@0.1.0#start`): the file's top-level code,
+    /// which the kernel runs as the instance starts.
+    pub lifecycle: Option<String>,
 }
+
+/// The interface every compiled file's component exports, whose `start`
+/// runs its top-level code (`wit/lifecycle.wit`), without its version.
+pub const LIFECYCLE: &str = "squire:lifecycle/lifecycle";
 
 /// The core names of a resource the world exports (see [`CoreNames`]).
 #[derive(Debug, Clone)]
@@ -1172,10 +1181,12 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         })?;
         checker.allow_host = !what.is_empty();
         checker.host_async = desc.imports.iter().map(|f| f.is_async).collect();
-        // The file's top-level code runs as the first export call starts.
+        // The file's top-level code runs as the instance starts.
         checker.top_never = what.is_empty().then(|| {
-            "a module's top-level code runs when its first export is called, so it cannot suspend (not yet): move this into a function the export calls".to_string()
+            "a module's top-level code runs as its instance starts, so it cannot suspend (not yet): move this into a function an export calls".to_string()
         });
+        // Its `?` on an Err fails the start.
+        checker.top_fails = what.is_empty();
         let checked = match what {
             "" if all => checker
                 .check_program_all(&block)
@@ -1189,6 +1200,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         };
         checker.allow_host = false;
         checker.top_never = None;
+        checker.top_fails = false;
         checked?;
         blocks.push(block);
     }

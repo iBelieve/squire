@@ -522,6 +522,11 @@ expected=(
     "wasm: keeping compiled components on disk, through store"
     "wasm: pl011 ("
     "[init] started serial (restarts if it traps): console <- kernel, device <- kernel uart"
+    # The entropy driver, written in Squire, sets its device up as it
+    # starts: its top-level code, which the kernel runs before init's step
+    # is done.
+    "[rng] virtio-rng driver ready (a queue of 4)"
+    "[init] started rng (restarts if it traps): console <- kernel, device <- kernel virtio-rng"
     "wasm: lang ("
     "[init] started lang (restarts if it traps), with no links"
     # The to-do service, written in Squire.
@@ -542,6 +547,7 @@ expected=(
     # adapter, and only that composition compiled, without SpiderMonkey,
     # which both import from the boot image, precompiled.
     "[init] following system/tests/ts.graph"
+    "[rng-4] virtio-rng driver ready (a queue of 4)"
     "[init] started rng-4 (restarts if it traps): console <- kernel, device <- kernel virtio-rng-4"
     "wasm: compiled pong ("
     "[init] started ts-pong, with no links"
@@ -631,6 +637,7 @@ expected=(
     # The network, end to end, on the second card: a page over TLS from
     # the test's HTTPS server, found through its DNS server.
     "[init] following system/tests/net.graph"
+    "[rng-3] virtio-rng driver ready (a queue of 4)"
     "[init] started rng-3 (restarts if it traps): console <- kernel, device <- kernel virtio-rng-3"
     "[init] started nic-2 (restarts if it traps): console <- kernel, device <- kernel virtio-net-2"
     "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2"
@@ -699,8 +706,6 @@ expected=(
     "  echo TEXT         print TEXT"
     # echo, typed with a typo and a backspace
     "hello, squire"
-    # random: 40 bytes from the entropy driver, through its virtqueue
-    "[rng] virtio-rng driver ready (a queue of 4)"
     # a line erased with Ctrl-U, then an unknown command
     "unknown command: unknown (try help)"
     # fetch from a host the shell's egress was not granted

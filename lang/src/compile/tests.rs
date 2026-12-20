@@ -1220,11 +1220,13 @@ fn world_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds")
 }
 
-/// The WIT the worlds' files use: the test worlds, and the console's,
-/// which a file with `use` lines builds on.
+/// The WIT the worlds' files use: the test worlds, the console's, which
+/// a file with `use` lines builds on, and the lifecycle every file's
+/// component exports.
 fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
-    let console = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit/console.wit");
-    crate::wit::load_wits(&[&world_dir(), &console]).expect("the WIT")
+    let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
+    let (console, lifecycle) = (wit.join("console.wit"), wit.join("lifecycle.wit"));
+    crate::wit::load_wits(&[&world_dir(), &console, &lifecycle]).expect("the WIT")
 }
 
 /// Run a world's file in the interpreter, as a component would: what it
@@ -1280,6 +1282,20 @@ fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
     let mut started = None;
     for (name, args) in steps {
         let started = started.get_or_insert_with(|| module.start(host.clone(), print.clone()));
+        // The step "start" is the kernel's call of the lifecycle's start,
+        // which gives the error back.
+        if *name == "start" {
+            match started {
+                Ok(()) => continue,
+                Err(e) => {
+                    let e = without_place(e);
+                    lines
+                        .borrow_mut()
+                        .push(format!("start failed: {}", e.trim_start_matches("error: ")));
+                    break;
+                }
+            }
+        }
         if let Err(e) = started {
             say(e);
             lines.borrow_mut().push("trap".into());
@@ -1395,6 +1411,29 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
     let api = api.map(|api| instance.get_export_index(&mut store, None, api).expect("the api"));
     let mut results: Vec<Val> = Vec::new();
     for (name, args) in steps {
+        if *name == "start" {
+            let lifecycle = format!("{}@0.1.0", crate::module::LIFECYCLE);
+            let iface = instance
+                .get_export_index(&mut store, None, &lifecycle)
+                .expect("the lifecycle");
+            let index = instance
+                .get_export_index(&mut store, Some(&iface), "start")
+                .expect("its start");
+            let func = instance.get_func(&mut store, index).expect("a function");
+            let mut out = [Val::Bool(false)];
+            match ready(func.call_async(&mut store, &[], &mut out)) {
+                Ok(()) => match &out[0] {
+                    Val::Result(Ok(None)) => continue,
+                    Val::Result(Err(Some(e))) => match &**e {
+                        Val::String(e) => store.data_mut().push(format!("start failed: {e}")),
+                        other => panic!("{other:?}"),
+                    },
+                    other => panic!("{other:?}"),
+                },
+                Err(_) => store.data_mut().push("trap".into()),
+            }
+            break;
+        }
         let index = instance
             .get_export_index(&mut store, api.as_ref(), name)
             .expect("an export");
@@ -1891,6 +1930,84 @@ fn a_world_s_errors_print_and_trap() {
         let printed = worlds_agree(source, &steps);
         let n = printed.len();
         assert_eq!(printed[n - 2..], [error, "trap"], "{printed:#?}");
+    }
+}
+
+#[test]
+fn a_world_s_top_level_code_runs_as_it_starts() {
+    let source = abi_source();
+    // The kernel's call of the lifecycle's start runs the top-level code,
+    // once: the calls after it find it run.
+    let started = worlds_agree(
+        &source,
+        &[("start", vec![]), ("calls", vec![]), ("calls", vec![])],
+    );
+    let lazily = worlds_agree(&source, &[("calls", vec![]), ("calls", vec![])]);
+    assert_eq!(started, lazily);
+    // Its error is the start's, not a trap: the kernel fails the instance.
+    let load_fails = source.replace("Host.nothing()", "Host.nothing()\nlet boom = [1][3]");
+    let printed = worlds_agree(&load_fails, &[("start", vec![]), ("calls", vec![])]);
+    assert_eq!(
+        printed.last().map(String::as_str),
+        Some("start failed: index 3 is out of range (the length is 1)"),
+        "{printed:#?}"
+    );
+    // `?` in the top-level code: an Ok gives its value, an Err fails the
+    // start with its message.
+    let tries = source.replace(
+        "Host.nothing()",
+        "Host.nothing()\nlet _got = sure()?\nlet _never = unsure()?\n\nfn sure() -> Result<Int, Str> {\n    Ok(1)\n}\n\nfn unsure() -> Result<Int, Str> {\n    Err(\"no device\")\n}\n",
+    );
+    let printed = worlds_agree(&tries, &[("start", vec![]), ("calls", vec![])]);
+    assert_eq!(
+        printed.last().map(String::as_str),
+        Some("start failed: no device"),
+        "{printed:#?}"
+    );
+    // Only on a Result whose Err is a Str, and only in a module.
+    for (from, to, error) in [
+        (
+            "Result<Int, Str> {\n    Err(\"no device\")",
+            "Result<Int, Int> {\n    Err(1)",
+            "whose Err is a Str",
+        ),
+        (
+            "let _never = unsure()?",
+            "let _never = Some(1)?",
+            "on a Result whose Err is a Str",
+        ),
+    ] {
+        let source = tries.replace(from, to);
+        let (resolve, packages) = world_wit();
+        let (_, _, desc, _) = crate::wit::world_in(&source, resolve, &packages).unwrap();
+        let err = crate::module::Module::check(&desc).err().expect("an error");
+        assert!(err.contains(error), "{err}");
+    }
+    let mut checker = crate::check::Checker::default();
+    let err = checker
+        .check_program(&crate::parser::parse("let _x = Ok(1)?").unwrap())
+        .unwrap_err();
+    assert!(err.to_string().contains("works only inside a function"), "{err}");
+    // A WIT folder without the lifecycle (lang/worlds has none) gets
+    // Squire's own.
+    let (_, _, _, names) = crate::wit::world(&source, &world_dir()).unwrap();
+    assert_eq!(
+        names.lifecycle.as_deref(),
+        Some("squire:lifecycle/lifecycle@0.1.0#start")
+    );
+    crate::wit::component(&source, &world_dir()).unwrap();
+    // Every file's component exports it: a named world's, an app's and
+    // a service's.
+    for file in ["uses.sq", "service.sq", "ressvc.sq"] {
+        let other = std::fs::read_to_string(world_dir().join(file)).unwrap();
+        for source in [&source, &other] {
+            let (resolve, packages) = world_wit();
+            let (_, _, _, names) = crate::wit::world_in(source, resolve, &packages).unwrap();
+            assert_eq!(
+                names.lifecycle.as_deref(),
+                Some("squire:lifecycle/lifecycle@0.1.0#start")
+            );
+        }
     }
 }
 
@@ -2742,10 +2859,12 @@ fn a_world_s_resources_are_checked() {
                 .replace("Counter.add2", "Counter.add"),
             false => source,
         };
-        let (_, _, desc, _) = crate::wit::world(&source, &world_dir()).expect("the world");
+        let (resolve, packages) = world_wit();
+        let (_, _, desc, _) = crate::wit::world_in(&source, resolve, &packages).expect("the world");
         let err = crate::module::Module::check(&desc).err().expect("an error");
         assert!(err.contains(error), "{err}");
-        let err = crate::wit::component(&source, &world_dir()).expect_err("an error");
+        let (resolve, packages) = world_wit();
+        let err = crate::wit::component_in(&source, resolve, &packages).expect_err("an error");
         assert!(err.contains(error), "{err}");
     }
 }

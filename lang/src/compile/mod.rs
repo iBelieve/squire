@@ -199,7 +199,14 @@ pub fn world_module(
     if c.main_suspends {
         return Err("a module's top-level code cannot suspend".into());
     }
-    let start = wit::start(&mut c, main);
+    let (start, try_start) = wit::start(&mut c, main);
+    // The top-level code also runs as the instance starts, if the world
+    // exports the lifecycle (as every file's does): its error fails it.
+    if let Some(name) = &names.lifecycle {
+        let (export, post) = glue.lifecycle(&mut c, try_start)?;
+        c.m.export_func(name, export);
+        c.m.export_func(&format!("cabi_post_{name}"), post);
+    }
     for (func, name) in desc.exports.iter().zip(&names.exports) {
         let fn_name = Rc::from(desc.export_name(func).as_str());
         let target = c.instance(&fn_name, vec![], vec![])?;

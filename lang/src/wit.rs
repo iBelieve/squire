@@ -44,9 +44,10 @@ pub fn world_in(
 ) -> Result<(Resolve, wit_parser::WorldId, Descriptor, CoreNames), String> {
     match header(source)?.0 {
         Header::World(name) => {
-            let world = resolve
+            let named = resolve
                 .select_world(packages, Some(&name))
                 .map_err(|e| format!("finding world {name}: {e:#}"))?;
+            let world = with_lifecycle(&mut resolve, named).map_err(|e| format!("world {name}: {e}"))?;
             let (desc, names) = describe(&resolve, world, source.to_string())
                 .map_err(|e| format!("world {name}: {e}"))?;
             Ok((resolve, world, desc, names))
@@ -168,6 +169,53 @@ fn package(resolve: &Resolve, name: &str, version: Option<&str>) -> Result<Packa
     Ok(found.last().expect("one at least").0)
 }
 
+/// The lifecycle's WIT, for a WIT folder without it.
+const LIFECYCLE_WIT: &str = include_str!("../../wit/lifecycle.wit");
+
+/// The full name of the interface whose `start` runs a file's top-level
+/// code ([`crate::module::LIFECYCLE`]), which every file's component
+/// exports: `squire:lifecycle/lifecycle@0.1.0`. A WIT folder need not have
+/// it: `resolve` gets Squire's own then.
+fn lifecycle(resolve: &mut Resolve) -> Result<String, String> {
+    let (package_name, iface) = crate::module::LIFECYCLE.split_once('/').expect("a path");
+    let id = match package(resolve, package_name, None) {
+        Ok(id) => id,
+        Err(_) => resolve
+            .push_str("wit/lifecycle.wit", LIFECYCLE_WIT)
+            .map_err(|e| format!("{e:#}"))?,
+    };
+    let name = &resolve.packages[id].name;
+    if !resolve.packages[id].interfaces.contains_key(iface) {
+        return Err(format!("{} has no interface {iface}", name));
+    }
+    Ok(match &name.version {
+        Some(v) => format!("{}@{v}", crate::module::LIFECYCLE),
+        None => crate::module::LIFECYCLE.to_string(),
+    })
+}
+
+/// The world `named`, which a file names, and the export that runs its
+/// top-level code: a world of its own that includes it.
+fn with_lifecycle(resolve: &mut Resolve, named: wit_parser::WorldId) -> Result<wit_parser::WorldId, String> {
+    let lifecycle = lifecycle(resolve)?;
+    let world = &resolve.worlds[named];
+    let package = world.package.ok_or("a world with no package")?;
+    let name = &resolve.packages[package].name;
+    let path = match &name.version {
+        Some(v) => format!("{}:{}/{}@{v}", name.namespace, name.name, world.name),
+        None => format!("{}:{}/{}", name.namespace, name.name, world.name),
+    };
+    let text = format!(
+        "package squire-build:named;\n\nworld file {{\n  include {path};\n  export {lifecycle};\n}}\n"
+    );
+    let package = resolve
+        .push_str("the file's world.wit", &text)
+        .map_err(|e| format!("{e:#}"))?;
+    resolve
+        .select_world(&[package], Some("file"))
+        .map_err(|e| format!("{e:#}"))
+}
+
 /// What a file's world has besides its `use` lines' imports.
 enum Base {
     /// [`APP_WORLD`]: the file is an app.
@@ -206,6 +254,7 @@ fn file_world(
             text.push_str(&format!("  export {export};\n"));
         }
     }
+    text.push_str(&format!("  export {};\n", lifecycle(resolve)?));
     let mut aliases = HashMap::new();
     let mut seen = HashMap::new();
     let mut imports = Vec::new();
@@ -690,6 +739,11 @@ pub fn describe_as(
                 WorldItem::Interface { .. } => resolve.name_world_key(key),
                 _ => "$root".to_string(),
             };
+            // The top-level code's export: not the file's to define.
+            if !imports && module.split('@').next() == Some(crate::module::LIFECYCLE) {
+                names.lifecycle = Some(format!("{module}#start"));
+                continue;
+            }
             let interface = interface.as_deref().map(value_name).transpose()?;
             // Each resource the interface defines: a Squire type, and for
             // an imported one, its drop; for an exported one, its

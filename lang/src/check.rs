@@ -407,6 +407,9 @@ pub struct Checker {
     /// Why the top-level code being checked must not suspend, if it must
     /// not: a module's.
     pub top_never: Option<String>,
+    /// Whether `?` on a `Result<_, Str>` works in the top-level code: a
+    /// module's, whose `Err` fails its start with the message.
+    pub top_fails: bool,
     /// While checking for every error (`check_program_all`): the errors
     /// found so far, each with its line. A top-level statement with an
     /// error is skipped, and checking goes on with the next.
@@ -4899,7 +4902,20 @@ impl Checker {
                 let ty = self.expr(inner)?;
                 self.consume(inner, &ty)?;
                 let Some(ret) = self.fns.last().map(|f| f.ret.clone()) else {
-                    return Err("? returns early, so it works only inside a function".into());
+                    if !self.top_fails {
+                        return Err("? returns early, so it works only inside a function".into());
+                    }
+                    // A module's top-level code: an Err fails its start.
+                    return match self.concrete(&ty) {
+                        Ty::Named(name, args) if &*name == "Result" && self.unify(&args[1], &Ty::Str) => {
+                            Ok(args[0].clone())
+                        }
+                        Ty::Var(_) => Err("cannot tell the type of this, for its ?: add a type".into()),
+                        ty => Err(format!(
+                            "? in the top-level code works on a Result whose Err is a Str, which fails the start with its message, not a {}",
+                            self.display(&ty)
+                        )),
+                    };
                 };
                 match self.concrete(&ty) {
                     Ty::Named(name, args) if &*name == "Option" => {
