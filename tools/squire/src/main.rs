@@ -12,7 +12,8 @@
 //! against the WIT files in `--wit` (default `wit`). It prints
 //! every error, a line each (`file:3: type error[unused-name]: ...`), or
 //! with `--json` one JSON object a line, and exits with 1 if there were
-//! any (2 if a file could not be read). Each top-level definition shows
+//! any (2 if a file could not be read). A `todo()` (code `todo`) is listed
+//! too, but fails the check only in CI (`CI` set: `lang::diag::in_ci`). Each top-level definition shows
 //! its first error (and the unused names and the like found before it);
 //! the checks over a whole file (which calls need `await`, say) run once
 //! it has no other errors, so fixing these can show more.
@@ -62,6 +63,7 @@ fn check(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
     let mut status = ExitCode::SUCCESS;
+    let ci = diag::in_ci();
     for file in &files {
         let found = match std::fs::read_to_string(file) {
             Ok(source) => check_source(&source, &wit),
@@ -80,13 +82,15 @@ fn check(args: &[String]) -> ExitCode {
         for d in &found {
             println!("{}", if json { d.json(file) } else { d.show(file) });
         }
-        if !found.is_empty() {
+        // A todo() fails the check only in CI: see lang::diag::in_ci.
+        if found.iter().any(|d| d.code != "todo" || ci) {
             status = ExitCode::from(1);
-            if !json && found.iter().all(|d| d.kind == diag::Kind::Type) {
-                eprintln!(
-                    "{file}: the checks over the whole file run once these are fixed, so more may follow"
-                );
-            }
+        }
+        // A todo() stops none of the checks.
+        let stopped =
+            found.iter().all(|d| d.kind == diag::Kind::Type) && found.iter().any(|d| d.code != "todo");
+        if !json && stopped {
+            eprintln!("{file}: the checks over the whole file run once these are fixed, so more may follow");
         }
     }
     status
@@ -175,6 +179,20 @@ mod tests {
         );
         assert_ne!(waits, todo);
         assert_eq!(check_source(&waits, &wit()).unwrap(), []);
+        // A todo() in a service: an error of its own, and the others
+        // still show.
+        let unfinished = todo.replace(
+            "    fn all() -> Result<List<Item>, Str> {\n        Ok(items)\n",
+            "    fn all() -> Result<List<Item>, Str> {\n        todo()\n",
+        );
+        assert_ne!(unfinished, todo);
+        let found = check_source(&unfinished, &wit()).unwrap();
+        let lines: Vec<&str> = unfinished.lines().collect();
+        let codes: Vec<(&str, &str)> = found
+            .iter()
+            .map(|d| (lines[d.line as usize - 1].trim(), d.code))
+            .collect();
+        assert_eq!(codes, [("todo()", "todo")]);
         // A world's export missing, on the line that names the world.
         let found = check_source("world squire:console/app\nfn helper() -> Int { 1 }\n", &wit()).unwrap();
         assert_eq!(

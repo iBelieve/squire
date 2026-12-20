@@ -1016,14 +1016,16 @@ pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, 
 /// or every type error, in line order. An error about the world's exports
 /// is on line 1, where the file names the world.
 pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
-    match check_world_in(desc, &mut Checker::default(), true) {
+    let mut checker = Checker::default();
+    let found = match check_world_in(desc, &mut checker, true) {
         Ok(_) => Vec::new(),
         Err(Found::All(diagnostics)) => diagnostics,
         Err(Found::Message(message)) => {
             let message = message.strip_prefix("type error: ").unwrap_or(&message);
             vec![Diagnostic::new(DiagKind::Type, 1, message.to_string())]
         }
-    }
+    };
+    crate::diag::with_todos(found, &checker)
 }
 
 /// What checking a world's file found.

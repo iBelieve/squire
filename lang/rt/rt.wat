@@ -134,6 +134,7 @@
   (data $d_dots "..")
   (data $d_within " is not within 0..")
   (data $d_assert "assert: ")
+  (data $d_todo "todo: not written yet")
   (data $d_ops "+-*/%")
   (data $d_colon ": ")
   (data $d_make "cannot make ")
@@ -311,6 +312,12 @@
 
   (func $fail_assert (param $why (ref null $bytes))
     (throw $fail (call $concat (array.new_data $bytes $d_assert (i32.const 0) (i32.const 8)) (local.get $why))))
+
+  ;; "todo: " and the note, or "todo: not written yet" for none.
+  (func $fail_todo (param $note (ref null $bytes))
+    (if (ref.is_null (local.get $note))
+      (then (throw $fail (array.new_data $bytes $d_todo (i32.const 0) (i32.const 21)))))
+    (throw $fail (call $concat (array.new_data $bytes $d_todo (i32.const 0) (i32.const 6)) (local.get $note))))
 
   ;; "Int overflow in +": `op` is the operator's place in "+-*/%", or -1
   ;; for none (negation).

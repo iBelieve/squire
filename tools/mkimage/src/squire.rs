@@ -19,6 +19,40 @@ pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
     lang::wit::component(&source, wit_dir).map_err(|e| Error::msg(format!("{}: {e}", file.display())))
 }
 
+/// In CI (`lang::diag::in_ci`), fail if the Squire file `file`, which
+/// goes in the image as source (for the shell's `squire build`), has a
+/// `todo()` in it, so none ships; a file compiled to a component is
+/// refused by `lang::compile` itself.
+pub fn refuse_todos(file: &Path, wit_dir: Option<&Path>) -> Result<()> {
+    if !lang::diag::in_ci() {
+        return Ok(());
+    }
+    let source = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    if let Some(line) = todos(&source, wit_dir).first() {
+        bail!(
+            "{}:{line}: {} (CI refuses it)",
+            file.display(),
+            lang::diag::TODO_MESSAGE
+        );
+    }
+    Ok(())
+}
+
+/// The lines of the `todo()`s in the Squire file `source`: a program, or
+/// a component's file if its WIT is in `wit_dir`.
+fn todos(source: &str, wit_dir: Option<&Path>) -> Vec<u32> {
+    let found = match (lang::module::header(source), wit_dir) {
+        (Ok((lang::module::Header::Program, _)), _) => lang::diag::check_program(source),
+        (Ok(_), Some(wit)) => lang::wit::diagnostics(source, wit).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    found
+        .iter()
+        .filter(|d| d.code == "todo")
+        .map(|d| d.line)
+        .collect()
+}
+
 /// Write the WIT package of each service among `files` that defines a
 /// contract (an `interface` or `service Name` block) to
 /// `<wit_dir>/gen/NAMESPACE-NAME.wit`, or with `check`, fail if a file there is not
@@ -105,6 +139,19 @@ mod tests {
 
     fn repo() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+    }
+
+    /// A todo() in a file placed as source is found (and refused in CI).
+    #[test]
+    fn todos_in_source_files_are_found() {
+        let wit = repo().join("wit");
+        assert_eq!(todos("fn f() -> Int {\n  todo()\n}\nprint(1)\n", Some(&wit)), [2]);
+        assert_eq!(todos("print(1)\n", None), Vec::<u32>::new());
+        let todo = fs::read_to_string(repo().join("components/todo.sq")).unwrap();
+        assert_eq!(todos(&todo, Some(&wit)), Vec::<u32>::new());
+        let unfinished = todo.replace("        Ok(items)\n", "        todo()\n");
+        assert_ne!(unfinished, todo);
+        assert_eq!(todos(&unfinished, Some(&wit)).len(), 1);
     }
 
     /// The Squire files in the repository, checked against their worlds
