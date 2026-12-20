@@ -75,7 +75,7 @@ const HELP: &[&str] = &[
     "  let b: U8 = 0xff                sized integers: U8 U16 U32 U64 S8 S16 S32 (Int is 64 bits);",
     "                                  u8(x), int(x) and the like convert, overflow is an error",
     "  a & b  a | b  a ^ b  !a  a << n  a >> n    bits; a.wrapping_add(b) wraps around",
-    "  let p = bytes(8)  p[0]  p.u16_be(2)  p.set_le(4, u32(x))    Bytes, for binary data",
+    "  var p = bytes(8)  p[0]  p.u16_be(2)  p.set_le(4, u32(x))    Bytes, for binary data",
     "  'a'  '\\n'  for c in s { ... }  c.is_ascii_digit()    Char: one character (a code point)",
     "  s.byte_len()  s.byte_at(i)  s.byte_slice(i, j)  s.byte_find(t)    a Str's UTF-8 bytes (fast)",
     "  s.char_len()  s.char_at(i)  s.substring(i, j)  s.find(t)    its characters (walk it)",
