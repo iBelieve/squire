@@ -73,6 +73,28 @@ pub fn world_in(
 /// (in its header lines, or with the world). An error only if the WIT
 /// files cannot be read.
 pub fn diagnostics(source: &str, wit_dir: &Path) -> Result<Vec<crate::diag::Diagnostic>, String> {
+    Ok(match descriptor(source, wit_dir)? {
+        Ok(desc) => crate::module::diagnostics(&desc),
+        Err(message) => vec![crate::diag::Diagnostic::from_message(&message)],
+    })
+}
+
+/// A world file's own code, parsed and checked against the WIT files in
+/// `wit_dir`, as [`crate::module::checked_file`] gives it; or its errors.
+pub fn checked_file(
+    source: &str,
+    wit_dir: &Path,
+) -> Result<Result<crate::diag::Checked, Vec<crate::diag::Diagnostic>>, String> {
+    Ok(match descriptor(source, wit_dir)? {
+        Ok(desc) => crate::module::checked_file(&desc),
+        Err(message) => Err(vec![crate::diag::Diagnostic::from_message(&message)]),
+    })
+}
+
+/// What a world file is (its world, imports and exports), or the error
+/// that says why it is not one; an error of its own if the WIT files in
+/// `wit_dir` cannot be read.
+fn descriptor(source: &str, wit_dir: &Path) -> Result<Result<Descriptor, String>, String> {
     let (resolve, packages) = load_wits_for(&[wit_dir], own_package(source).ok().flatten().as_deref())?;
     let desc = match header(source) {
         // Which exports suspend comes from checking the code, which stops
@@ -86,10 +108,7 @@ pub fn diagnostics(source: &str, wit_dir: &Path) -> Result<Vec<crate::diag::Diag
         }
         _ => world_in(source, resolve, &packages).map(|(_, _, desc, _)| desc),
     };
-    Ok(match desc {
-        Ok(desc) => crate::module::diagnostics(&desc),
-        Err(message) => vec![crate::diag::Diagnostic::from_message(&message)],
-    })
+    Ok(desc)
 }
 
 /// The world a file with `use` lines builds on: an app on the console,

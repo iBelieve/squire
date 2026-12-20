@@ -169,10 +169,11 @@ pub struct Block {
     pub stmts: Vec<Stmt>,
 }
 
-/// A statement and the line it starts on.
+/// A statement, the line it starts on and the line it ends on.
 #[derive(Debug)]
 pub struct Stmt {
     pub line: u32,
+    pub end: u32,
     pub kind: StmtKind,
 }
 

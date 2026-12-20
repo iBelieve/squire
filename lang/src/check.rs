@@ -4012,6 +4012,7 @@ impl Checker {
         if let Some(Stmt {
             line,
             kind: StmtKind::Expr(expr),
+            ..
         }) = body.stmts.last()
         {
             self.line = *line;
