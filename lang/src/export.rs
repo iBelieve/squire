@@ -861,6 +861,21 @@ impl<'a> Contract<'a> {
         }
     }
 
+    /// Whether `ty` is or holds a resource (not a class) of the
+    /// package's: what a call takes for good.
+    fn holds_resource(&self, ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Named(name, args) => {
+                self.types
+                    .get(&**name)
+                    .is_some_and(|def| matches!(def.body, TypeBody::Resource(_)))
+                    || args.iter().any(|a| self.holds_resource(a))
+            }
+            TypeExpr::Tuple(parts) => parts.iter().any(|p| self.holds_resource(p)),
+            TypeExpr::Fn(..) => false,
+        }
+    }
+
     /// A function's WIT parameters (but `self`) and result (` -> ...`, or
     /// nothing). A class or resource it lends is a `borrow`; one it takes
     /// (`own`) and one it returns, a handle of its own.
@@ -877,16 +892,31 @@ impl<'a> Contract<'a> {
                     p.name
                 )));
             };
+            // What the function lends is a borrow; a resource it takes,
+            // or a list or option of them, it takes for good (`own`). A
+            // class is shared, so it is only ever lent.
+            let name = &p.name;
             let ty = match (self.resource(ty), p.own) {
-                (Some(handle), true) => handle,
-                (Some(handle), false) => format!("borrow<{handle}>"),
-                (None, true) => {
+                (Some(_), true) if !self.holds_resource(ty) => {
                     return Err(at(format!(
-                        "{} is own, so it is a class or resource of this package's contracts",
-                        p.name
+                        "{name} is a class, which is shared, not given: leave out own, and the call lends it"
                     )));
                 }
-                (None, false) => self.wit_type(ty, &format!("line {line}: {full}'s {}", p.name))?,
+                (Some(handle), true) => handle,
+                (Some(handle), false) => format!("borrow<{handle}>"),
+                (None, own) => {
+                    if own != self.holds_resource(ty) {
+                        return Err(at(match own {
+                            true => {
+                                format!("{name} is own, so it holds resources of this package's contracts")
+                            }
+                            false => format!(
+                                "{name} holds resources, which a call cannot lend inside a list or option: mark it own"
+                            ),
+                        }));
+                    }
+                    self.wit_type(ty, &format!("line {line}: {full}'s {name}"))?
+                }
             };
             params.push(format!("{}: {ty}", wit_name(&p.name)?));
         }

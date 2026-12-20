@@ -48,4 +48,9 @@ service Store {
     fn close(own f: File) -> Str {
         "closed {f.name}"
     }
+
+    /// Close files, given for good: how many.
+    fn close_all(own fs: List<File>) -> U32 {
+        u32(fs.len())
+    }
 }

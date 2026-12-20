@@ -1692,7 +1692,15 @@ fn a_service_s_exports_are_checked() {
         ),
         (
             "service P {\n    fn f(own n: Int) {}\n}\n",
-            "n is own, so it is a class or resource of this package's contracts",
+            "n is own, so it holds resources of this package's contracts",
+        ),
+        (
+            "service P {\n    class C { var x: Int }\n    fn take(own c: C) {}\n}\n",
+            "line 4: P.take: c is a class, which is shared, not given: leave out own",
+        ),
+        (
+            "service P {\n    resource R { x: Int }\n    fn R.new() -> R { R { x: 1 } }\n    fn close_all(rs: List<R>) {}\n}\n",
+            "line 5: P.close_all: rs holds resources, which a call cannot lend inside a list or option: mark it own",
         ),
         (
             "service Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { Dot }\n}\n",
@@ -2588,6 +2596,9 @@ interface store {
 
   /// Close a file, given for good.
   close: func(f: file) -> string;
+
+  /// Close files, given for good: how many.
+  close-all: func(fs: list<file>) -> u32;
 }
 ";
     let wit = service.wit.unwrap();
