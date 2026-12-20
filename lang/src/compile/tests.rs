@@ -2177,7 +2177,7 @@ fn a_resource_s_failing_drop_prints_and_traps() {
     use RArg::*;
     let source = res_source().replace(
         "fn File.drop(self) {",
-        "fn File.drop(self) {\n    if self.name == \"bad\" { let boom = [1][2] }",
+        "fn File.drop(self) {\n    if self.name == \"bad\" { let _boom = [1][2] }",
     );
     let steps: Vec<RStep> = vec![
         ("[constructor]file", vec![Str("bad")]),
@@ -2273,7 +2273,7 @@ fn a_world_s_resources_are_checked() {
         let source = match to.contains("add2") {
             true => source
                 .replace("fn Counter.add(self", "fn Counter.add0(self")
-                .replace("    self.total += n\n", "")
+                .replace("    self.total += n\n", "    let _ = n\n")
                 .replace("Counter.add2", "Counter.add"),
             false => source,
         };

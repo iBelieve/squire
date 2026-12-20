@@ -45,7 +45,7 @@ fn run() {
     print("peeked: {Tally.peek(t)}")
     let ts = Host.tallies(u32(3))
     for x in ts {
-        x.add(u32(1))
+        let _ = x.add(u32(1))
     }
     print("sum: {Host.sum(ts)}")
     let n = Host.named("n")
