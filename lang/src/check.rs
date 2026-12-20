@@ -35,7 +35,7 @@ use crate::effects::{self, Effects, Why};
 use crate::interp::is_place;
 use crate::types::{Bounds, Eff, Scheme, Ty, Width};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -202,7 +202,7 @@ fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
 /// Names of built-in types, which cannot be defined again.
 const BUILT_IN_TYPES: &[&str] = &[
     "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Char", "Str", "Bytes",
-    "Range", "List", "Option", "Result",
+    "Range", "List", "Iter", "Option", "Result",
 ];
 
 /// The built-in enums: `Option<T>` and `Result<T, E>`.
@@ -260,6 +260,9 @@ struct FnCtx {
     /// How many scopes were open around it: variables in those are
     /// captured, not its own.
     base: usize,
+    /// For a function whose result is an `Iter` and that yields, the type
+    /// of what it yields.
+    yields: Option<Ty>,
 }
 
 /// The types the compiler needs, which the checker notes as it checks
@@ -375,6 +378,9 @@ pub struct Checker {
     /// Trait methods (impls' and defaults') of this input, by their names
     /// as effect parameters' owners: none may suspend by itself.
     trait_methods: Vec<Rc<str>>,
+    /// Top-level functions that take or make an Iter: none may suspend
+    /// (not yet), and the functions they are passed cannot.
+    iter_fns: Vec<Rc<str>>,
     globals: BTreeMap<Rc<str>, Global>,
     /// Records and enums defined so far (not the built-in ones).
     types: BTreeMap<Rc<str>, TypeInfo>,
@@ -624,6 +630,7 @@ impl Checker {
                 .settle_ints()
                 .and_then(|()| self.solve_effects())
                 .and_then(|()| self.check_awaits())
+                .and_then(|()| self.iters_do_not_recurse(program))
                 .and_then(|()| self.commit(program, &saved, &used_at))
                 .map(|()| shown),
             Err(e) => Err(e),
@@ -1129,6 +1136,7 @@ impl Checker {
         }
         self.eff_error = None;
         self.trait_methods.clear();
+        self.iter_fns.clear();
     }
 
     // Effects: which functions can suspend.
@@ -1324,6 +1332,18 @@ impl Checker {
                 ));
             }
         }
+        for name in std::mem::take(&mut self.iter_fns) {
+            let Some(solved) = self.effects.solved_fn(&name) else {
+                continue;
+            };
+            if let Some(why) = solved.always {
+                self.line = why.line;
+                return Err(format!(
+                    "{name} takes or makes an Iter, which cannot suspend (not yet), but it calls {} (line {}), which can suspend",
+                    why.what, why.line
+                ));
+            }
+        }
         let provisional = self.effects.provisional.clone();
         for (name, prov) in provisional {
             let Some(global) = self.globals.get(&name) else {
@@ -1480,6 +1500,7 @@ impl Checker {
         match self.resolve(ty) {
             Ty::Fn(..) => true,
             Ty::List(item) => self.holds_fn(&item),
+            Ty::Iter(item) => self.holds_fn(&item),
             Ty::Tuple(parts) => parts.iter().any(|p| self.holds_fn(p)),
             Ty::Named(_, args) => args.iter().any(|a| self.holds_fn(a)),
             _ => false,
@@ -1490,6 +1511,7 @@ impl Checker {
     fn resolve_deep(&self, ty: &Ty) -> Ty {
         match self.resolve(ty) {
             Ty::List(item) => Ty::list(self.resolve_deep(&item)),
+            Ty::Iter(item) => Ty::iter(self.resolve_deep(&item)),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.resolve_deep(p)).collect()),
             Ty::Fn(params, ret, eff) => Ty::func_eff(
                 params.iter().map(|p| self.resolve_deep(p)).collect(),
@@ -1507,6 +1529,7 @@ impl Checker {
         match self.resolve(ty) {
             Ty::Var(v) if self.ints[v as usize] => Ty::Int,
             Ty::List(item) => Ty::list(self.zonk(&item)),
+            Ty::Iter(item) => Ty::iter(self.zonk(&item)),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.zonk(p)).collect()),
             Ty::Fn(params, ret, eff) => Ty::func_eff(
                 params.iter().map(|p| self.zonk(p)).collect(),
@@ -1527,6 +1550,7 @@ impl Checker {
         match self.resolve(ty) {
             Ty::Var(v) if self.ints[v as usize] => Ty::Int,
             Ty::List(item) => Ty::list(self.generalize(&item, g)),
+            Ty::Iter(item) => Ty::iter(self.generalize(&item, g)),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.generalize(p, g)).collect()),
             Ty::Fn(params, ret, eff) => Ty::func_eff(
                 params.iter().map(|p| self.generalize(p, g)).collect(),
@@ -1553,6 +1577,7 @@ impl Checker {
         match self.resolve(ty) {
             Ty::Var(w) => v == w,
             Ty::List(item) => self.occurs(v, &item),
+            Ty::Iter(item) => self.occurs(v, &item),
             Ty::Tuple(parts) => parts.iter().any(|p| self.occurs(v, p)),
             Ty::Fn(params, ret, _) => self.occurs(v, &ret) || params.iter().any(|p| self.occurs(v, p)),
             Ty::Named(_, args) => args.iter().any(|a| self.occurs(v, a)),
@@ -1581,6 +1606,7 @@ impl Checker {
                 true
             }
             (Ty::List(a), Ty::List(b)) => self.unify(a, b),
+            (Ty::Iter(a), Ty::Iter(b)) => self.unify(a, b),
             (Ty::Tuple(a), Ty::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| self.unify(a, b))
             }
@@ -1855,6 +1881,11 @@ impl Checker {
     fn var(&mut self, name: &str) -> Checked<Ty> {
         if let Some((depth, local)) = self.local_at(name) {
             if let Some(line) = self.moved.get(&(depth, Rc::from(name))) {
+                if matches!(self.resolve(&local.ty), Ty::Iter(_)) {
+                    return Err(format!(
+                        "{name} is an Iter, and line {line} used it: an Iter is used once, so make another"
+                    ));
+                }
                 return Err(format!(
                     "{name} was moved on line {line}, so it cannot be used after that"
                 ));
@@ -1863,6 +1894,15 @@ impl Checker {
                 return Err(format!(
                     "a function cannot capture the resource {name}: pass it in as a parameter"
                 ));
+            }
+            // An Iter is used once: using it moves it.
+            if matches!(self.resolve(&local.ty), Ty::Iter(_)) {
+                if self.fns.last().is_some_and(|f| depth < f.base) {
+                    return Err(format!(
+                        "a function cannot capture the Iter {name}: use it where it is made"
+                    ));
+                }
+                self.moved.insert((depth, Rc::from(name)), self.line);
             }
         }
         if self.local_at(name).is_none()
@@ -2054,6 +2094,11 @@ impl Checker {
                         arity(1)?;
                         let item = self.type_expr(&args[0])?;
                         return Ok(Ty::list(item));
+                    }
+                    "Iter" => {
+                        arity(1)?;
+                        let item = self.type_expr(&args[0])?;
+                        return Ok(Ty::iter(item));
                     }
                     _ => {
                         let Some(info) = self.type_info(name) else {
@@ -2805,6 +2850,19 @@ impl Checker {
             .retain(|_, owner| !defs.iter().any(|(_, def)| def.name == *owner));
         for (stmt, def) in &defs {
             self.line = stmt.line;
+            let field_types: Vec<&TypeExpr> = match &def.body {
+                TypeBody::Record(fields) => fields.iter().map(|(_, te)| te).collect(),
+                TypeBody::Class(fields) | TypeBody::Resource(fields) => {
+                    fields.iter().map(|(_, te, _)| te).collect()
+                }
+                TypeBody::Enum(cases) => cases.iter().filter_map(|(_, te)| te.as_ref()).collect(),
+            };
+            if field_types.into_iter().any(names_iter) {
+                return Err(format!(
+                    "{} cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()",
+                    def.name
+                ));
+            }
             let body = match &def.body {
                 TypeBody::Record(fields) => Body::Record(
                     fields
@@ -3054,6 +3112,51 @@ impl Checker {
         Ok(())
     }
 
+    /// Fail if a function of `program` taking or making an Iter calls
+    /// itself, directly or through others: its code is compiled into its
+    /// callers, so it cannot (not yet).
+    fn iters_do_not_recurse(&mut self, program: &Block) -> Checked<()> {
+        let defs: HashMap<Rc<str>, &FnDef> = program
+            .stmts
+            .iter()
+            .filter_map(|stmt| match &stmt.kind {
+                StmtKind::Fn(def) if mentions_iter(def) => def.name.clone().map(|name| (name, &**def)),
+                _ => None,
+            })
+            .collect();
+        let calls: HashMap<&Rc<str>, Vec<Rc<str>>> = defs
+            .iter()
+            .map(|(name, def)| (name, crate::ast::calls(&def.body)))
+            .collect();
+        let mut names: Vec<&Rc<str>> = defs.keys().collect();
+        names.sort();
+        for start in names {
+            let mut seen = HashSet::new();
+            let mut work: Vec<&Rc<str>> = vec![start];
+            while let Some(name) = work.pop() {
+                for callee in calls.get(name).into_iter().flatten() {
+                    if callee == start {
+                        self.line = defs[start].line;
+                        return Err(format!(
+                            "{start} takes or makes an Iter and calls itself{}, which its code cannot do (not yet): have it take a function to call for each item",
+                            if name == start {
+                                String::new()
+                            } else {
+                                format!(" (through {name})")
+                            }
+                        ));
+                    }
+                    if let Some((key, _)) = defs.get_key_value(callee)
+                        && seen.insert(key)
+                    {
+                        work.push(key);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Fail if a generic function was given a resource for a type
     /// parameter in the statement just checked.
     fn check_instances(&mut self) -> Checked<()> {
@@ -3064,6 +3167,12 @@ impl Checker {
             }
         }
         for ty in std::mem::take(&mut self.instances) {
+            if iter_in(&self.resolve_deep(&ty)) {
+                return Err(format!(
+                    "generic functions cannot take an Iter ({}): an Iter is used where it is made",
+                    self.display(&ty)
+                ));
+            }
             if self.affine(&ty) {
                 return Err(format!(
                     "generic functions cannot take a resource ({}) yet",
@@ -3118,6 +3227,14 @@ impl Checker {
             .map(|((_, name), line)| (name.clone(), *line));
         if let Some((name, line)) = again {
             self.line = line;
+            if self
+                .local_at(&name)
+                .is_some_and(|(_, local)| matches!(self.resolve(&local.ty), Ty::Iter(_)))
+            {
+                return Err(format!(
+                    "{name} is an Iter, used once, so a loop cannot use it: make it inside the loop"
+                ));
+            }
             return Err(format!(
                 "{name} is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
             ));
@@ -3188,7 +3305,22 @@ impl Checker {
     /// The type of `def`, with effects as `sig` says.
     fn signature_as(&mut self, def: &FnDef, sig: Sig) -> Checked<Ty> {
         let saved = self.fn_effs.clone();
+        let iter_fn = mentions_iter(def);
+        match (&sig, iter_fn, &def.name) {
+            (Sig::Top(name), true, _) => self.iter_fns.push(name.clone()),
+            (Sig::Local, true, Some(name)) => {
+                return Err(format!(
+                    "{name} is defined inside a block, so it cannot take or make an Iter (not yet): define it at the top level"
+                ));
+            }
+            (Sig::Trait, true, _) => {
+                return Err("a trait's method cannot take or make an Iter (not yet)".into());
+            }
+            _ => {}
+        }
         self.fn_effs = match &sig {
+            // The functions an Iter's code is passed cannot suspend.
+            Sig::Top(_) if iter_fn => FnEffs::Never,
             Sig::Top(name) => FnEffs::Params(name.clone(), Vec::new()),
             Sig::Local => FnEffs::Fresh,
             Sig::Trait => FnEffs::Count(0),
@@ -3307,6 +3439,18 @@ impl Checker {
                     None => self.expr(value)?,
                 };
                 self.consume(value, &ty)?;
+                if matches!(self.resolve(&ty), Ty::Iter(_)) {
+                    if mutable.0 {
+                        return Err(format!(
+                            "{name} is an Iter, used once, so it cannot be a var: let {name} = ..."
+                        ));
+                    }
+                    if self.scopes.is_empty() {
+                        return Err(format!(
+                            "{name} would be a global Iter, but an Iter is used where it is made: use it in the same statement"
+                        ));
+                    }
+                }
                 self.define(name, ty, if mutable.0 { Kind::Var } else { Kind::Let })?;
                 Ok(Ty::Nil)
             }
@@ -3460,6 +3604,21 @@ impl Checker {
                 let Some(ret) = self.fns.last().map(|f| f.ret.clone()) else {
                     return Err("return outside a function".into());
                 };
+                if self.fns.last().is_some_and(|f| f.yields.is_some()) {
+                    if value.is_some() {
+                        return Err(
+                            "this function yields its items, so return takes no value: return ends the Iter"
+                                .into(),
+                        );
+                    }
+                    self.diverges = true;
+                    return Ok(self.fresh());
+                }
+                if matches!(self.resolve(&ret), Ty::Iter(_)) {
+                    return Err(
+                        "this function hands on the Iter on its last line, so it cannot return early (not yet)".into(),
+                    );
+                }
                 match value {
                     Some(value) => {
                         self.expect(value, &ret, "the returned value")?;
@@ -3470,6 +3629,20 @@ impl Checker {
                 self.diverges = true;
                 // Nothing after it runs: it fits any type.
                 Ok(self.fresh())
+            }
+            StmtKind::Yield(value) => {
+                let Some(item) = self.fns.last().and_then(|f| f.yields.clone()) else {
+                    return Err(match self.fns.last() {
+                        Some(f) if matches!(self.resolve(&f.ret), Ty::Iter(_)) => {
+                            "a closure cannot make an Iter yet: use a named function".into()
+                        }
+                        _ => "yield is for a function whose result is an Iter, like fn evens() -> Iter<Int>"
+                            .into(),
+                    });
+                };
+                self.expect(value, &item, "the item yielded")?;
+                self.consume(value, &item)?;
+                Ok(Ty::Nil)
             }
             StmtKind::Break | StmtKind::Continue => {
                 let loops = self.fns.last().map_or(self.top_loops, |f| f.loops);
@@ -3512,15 +3685,40 @@ impl Checker {
         };
         let line = self.line;
         let name = def.name.as_deref().unwrap_or("this function");
+        if mentions_iter(def)
+            && let Some(ty) = params.iter().find(|ty| self.affine(ty))
+        {
+            return Err(format!(
+                "{name} takes or makes an Iter, so it cannot take a resource ({}) (not yet): pass it what it needs from the resource",
+                self.display(ty)
+            ));
+        }
+        for ty in params.iter().chain([&*ret]) {
+            let ty = self.resolve_deep(ty);
+            if iter_inside(&ty) {
+                return Err(format!(
+                    "an Iter cannot be kept in a {}: a function takes or makes an Iter itself",
+                    self.display(&ty)
+                ));
+            }
+        }
         let own = self.eff_node(
             &eff,
             &format!("{name} is a trait's method, and a trait's methods cannot suspend (not yet)"),
         )?;
+        // A function whose result is an Iter makes one: its body runs
+        // as the Iter is used, and yields its items (or, if it does not
+        // yield, its value is the Iter it hands on).
+        let yields = match self.resolve(&ret) {
+            Ty::Iter(item) if crate::ast::yields(&def.body) => Some((*item).clone()),
+            _ => None,
+        };
         self.fns.push(FnCtx {
             ret: (*ret).clone(),
             own,
             loops: 0,
             base: self.scopes.len(),
+            yields: yields.clone(),
         });
         // An `await` around a function does not reach into its body.
         let under = std::mem::take(&mut self.under);
@@ -3547,6 +3745,16 @@ impl Checker {
         self.fns.pop();
         self.under = under;
         let body = body?;
+        if yields.is_some() {
+            if !self.unify(&body, &Ty::Nil) {
+                self.line = def.body.stmts.last().map_or(line, |s| s.line);
+                return Err(format!(
+                    "{name} yields its items, so its last line has no value, but it is {}",
+                    self.display(&body)
+                ));
+            }
+            return Ok(());
+        }
         if !self.unify(&body, &ret) {
             self.line = def.body.stmts.last().map_or(line, |s| s.line);
             let name = def.name.as_deref().unwrap_or("this function");
@@ -3562,7 +3770,7 @@ impl Checker {
     // Expressions.
 
     /// Check `expr` against the type it should have. A function literal
-    /// gets its parameter types from it: `xs.map(fn(x) { x * 2 })`.
+    /// gets its parameter types from it: `xs.iter().map(fn(x) { x * 2 })`.
     fn expect(&mut self, expr: &Expr, expected: &Ty, what: &str) -> Checked<()> {
         if let Expr::Fn(def) = expr {
             let ty = self.signature(def)?;
@@ -3577,6 +3785,7 @@ impl Checker {
 
     pub fn expr(&mut self, expr: &Expr) -> Checked<Ty> {
         let ty = self.expr_type(expr)?;
+        self.iter_where_made(expr, &ty)?;
         self.note_expr(expr, &ty);
         if self.too_big(&ty) {
             return Err(format!(
@@ -3584,6 +3793,33 @@ impl Checker {
             ));
         }
         Ok(ty)
+    }
+
+    /// An `Iter` stays where a call made it: in a variable, a parameter
+    /// or a result, never inside another value; and only a call makes
+    /// one (an `if` or a `match` cannot choose between two, not yet).
+    fn iter_where_made(&self, expr: &Expr, ty: &Ty) -> Checked<()> {
+        let ty = self.resolve_deep(ty);
+        if iter_inside(&ty) {
+            return Err(format!(
+                "an Iter cannot be kept in a {}: use it where it is made, like xs.iter().map(f).sum()",
+                self.display(&ty)
+            ));
+        }
+        if let Ty::Iter(item) = &ty
+            && self.affine(item)
+        {
+            return Err("an Iter of resources is not supported yet: loop over the list".into());
+        }
+        if matches!(ty, Ty::Iter(_))
+            && !matches!(
+                expr,
+                Expr::Call(..) | Expr::Method(..) | Expr::Var(_) | Expr::Await(_)
+            )
+        {
+            return Err("only a call makes an Iter: if, match and blocks cannot choose one (not yet)".into());
+        }
+        Ok(())
     }
 
     /// Whether `ty` has more than [`MAX_TYPE_SIZE`] nodes, counting no
@@ -3595,7 +3831,7 @@ impl Checker {
             }
             *budget -= 1;
             match c.resolve(ty) {
-                Ty::List(item) => count(c, &item, budget),
+                Ty::List(item) | Ty::Iter(item) => count(c, &item, budget),
                 Ty::Tuple(parts) => parts.iter().all(|p| count(c, p, budget)),
                 Ty::Fn(params, ret, _) => {
                     params.iter().all(|p| count(c, p, budget)) && count(c, &ret, budget)
@@ -3677,8 +3913,12 @@ impl Checker {
                         if self.affine(&l) {
                             return Err(format!("resources cannot be compared ({})", self.display(&l)));
                         }
-                        if let Ty::Fn(..) = self.resolve(&l) {
-                            return Err("functions cannot be compared".into());
+                        match self.resolve(&l) {
+                            Ty::Fn(..) => return Err("functions cannot be compared".into()),
+                            Ty::Iter(_) => {
+                                return Err("an Iter cannot be compared: compare its items, like a.to_list() == b.to_list()".into());
+                            }
+                            _ => {}
                         }
                         Ty::Bool
                     }
@@ -3802,7 +4042,7 @@ impl Checker {
             Expr::For(name, iter, body) => {
                 let iter_ty = self.expr(iter)?;
                 let item = match self.resolve(&iter_ty) {
-                    Ty::List(item) => (*item).clone(),
+                    Ty::List(item) | Ty::Iter(item) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Range => Ty::Int,
                     Ty::Str => Ty::Char,
@@ -3856,6 +4096,9 @@ impl Checker {
             }
             Expr::Fn(def) => {
                 let ty = self.signature(def)?;
+                if iter_in(&self.resolve_deep(&ty)) {
+                    return Err("a closure cannot take or make an Iter yet: use a named function".into());
+                }
                 self.note_fn(def, &ty);
                 self.function(def, &ty)?;
                 ty
@@ -3863,7 +4106,12 @@ impl Checker {
             Expr::Interp(pieces) => {
                 for piece in pieces {
                     if let Piece::Code(expr) = piece {
-                        self.expr(expr)?;
+                        let ty = self.expr(expr)?;
+                        if iter_in(&self.resolve_deep(&ty)) {
+                            return Err(
+                                "a string cannot show an Iter: use its items, like it.to_list()".into()
+                            );
+                        }
                     }
                 }
                 Ty::Str
@@ -4434,7 +4682,18 @@ impl Checker {
         match type_key(&resolved) {
             None => Err(format!("a {} has no methods", self.display(&receiver_ty))),
             Some(key) => {
-                let hint = if self.kind_of(name) == Some(Kind::Fn) {
+                // map, filter, sum and the like are methods of Iter.
+                let on_iter = self.globals.get(&*format!("Iter.{name}")).map(|g| {
+                    let makes_iter =
+                        matches!(&g.scheme.ty, Ty::Fn(_, ret, _) if matches!(&**ret, Ty::Iter(_)));
+                    if makes_iter { ".to_list() for a list" } else { "" }
+                });
+                let hint = if let Some(then) = on_iter
+                    && matches!(key, "List" | "Range" | "Str")
+                {
+                    let source = if key == "Str" { "s.chars()" } else { "xs.iter()" };
+                    format!(": {name} is a method of Iter, so write {source}.{name}(...){then}")
+                } else if self.kind_of(name) == Some(Kind::Fn) {
                     format!(": {name}(x) calls the function {name}")
                 } else {
                     format!(": fn {key}.{name}(self) defines one")
@@ -4631,6 +4890,11 @@ impl Checker {
     /// it: only print, str and drop take one, and len, push and pop a list
     /// of them.
     fn builtin_takes(&self, name: &str, tys: &[Ty]) -> Checked<()> {
+        if tys.iter().any(|ty| matches!(self.resolve(ty), Ty::Iter(_))) {
+            return Err(format!(
+                "{name} cannot take an Iter: use its items, like it.to_list()"
+            ));
+        }
         if matches!(name, "print" | "str" | "drop") {
             return Ok(());
         }
@@ -4739,6 +5003,7 @@ impl Checker {
 fn map_effects_with(ty: &Ty, map: &mut dyn FnMut(&Eff) -> Eff) -> Ty {
     match ty {
         Ty::List(item) => Ty::list(map_effects_with(item, map)),
+        Ty::Iter(item) => Ty::iter(map_effects_with(item, map)),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| map_effects_with(p, map)).collect()),
         Ty::Fn(params, ret, eff) => {
             let params = params.iter().map(|p| map_effects_with(p, map)).collect();
@@ -4758,6 +5023,7 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
     match ty {
         Ty::Param(i) => with[*i as usize].clone(),
         Ty::List(item) => Ty::list(replace_params(item, with)),
+        Ty::Iter(item) => Ty::iter(replace_params(item, with)),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| replace_params(p, with)).collect()),
         Ty::Fn(params, ret, eff) => Ty::func_eff(
             params.iter().map(|p| replace_params(p, with)).collect(),
@@ -4799,6 +5065,7 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Str => "Str",
         Ty::Range => "Range",
         Ty::List(_) => "List",
+        Ty::Iter(_) => "Iter",
         Ty::Named(name, _) => name,
         Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return None,
     })
@@ -4879,4 +5146,40 @@ fn show_path(path: &Path) -> String {
         }
     }
     out
+}
+
+/// Whether `ty` is or holds an `Iter`.
+fn iter_in(ty: &Ty) -> bool {
+    match ty {
+        Ty::Iter(_) => true,
+        ty => iter_inside(ty),
+    }
+}
+
+/// Whether `ty` holds an `Iter` inside it (an `Iter` of an `Iter` too).
+fn iter_inside(ty: &Ty) -> bool {
+    match ty {
+        Ty::List(item) | Ty::Iter(item) => iter_in(item),
+        Ty::Tuple(parts) => parts.iter().any(iter_in),
+        Ty::Fn(params, ret, _) => params.iter().any(iter_in) || iter_in(ret),
+        Ty::Named(_, args) => args.iter().any(iter_in),
+        _ => false,
+    }
+}
+
+/// Whether the type `te` names `Iter`.
+fn names_iter(te: &TypeExpr) -> bool {
+    match te {
+        TypeExpr::Named(name, args) => &**name == "Iter" || args.iter().any(names_iter),
+        TypeExpr::Fn(params, ret) => params.iter().any(names_iter) || ret.as_deref().is_some_and(names_iter),
+        TypeExpr::Tuple(parts) => parts.iter().any(names_iter),
+    }
+}
+
+/// Whether `def`'s signature names `Iter`.
+pub fn mentions_iter(def: &FnDef) -> bool {
+    let names = names_iter;
+    def.receiver.as_ref().is_some_and(names)
+        || def.params.iter().any(|p| p.ty.as_ref().is_some_and(names))
+        || def.ret.as_ref().is_some_and(names)
 }

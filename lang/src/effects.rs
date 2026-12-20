@@ -395,6 +395,7 @@ impl Effects {
 pub fn zonk_effects(effects: &Effects, ty: &Ty, labels: bool) -> Ty {
     match ty {
         Ty::List(item) => Ty::list(zonk_effects(effects, item, labels)),
+        Ty::Iter(item) => Ty::iter(zonk_effects(effects, item, labels)),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| zonk_effects(effects, p, labels)).collect()),
         Ty::Fn(params, ret, eff) => Ty::func_eff(
             params.iter().map(|p| zonk_effects(effects, p, labels)).collect(),

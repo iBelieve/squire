@@ -37,14 +37,21 @@ fn pair(name: Str) -> Str {
 }
 print("{await at_once([fn() { await pair("p") }, fn() { await ticks("q", 3); "q done" }])}")
 ---
-// Suspending inside a generic function: map's closure yields.
+// Suspending inside a generic function: each's closure yields.
 fn slow(n: Int) -> Int {
     await yield_now()
     n * 2
 }
+fn List<T>.each<U>(self, f: fn(T) -> U) -> List<U> {
+    let out = []
+    for x in self {
+        out.push(await f(x))
+    }
+    out
+}
 let both = await at_once([
-    fn() { await [1, 2, 3].map(fn(n) { print("left {n}"); await slow(n) }) },
-    fn() { await [4, 5].map(fn(n) { print("right {n}"); await slow(n) }) },
+    fn() { await [1, 2, 3].each(fn(n) { print("left {n}"); await slow(n) }) },
+    fn() { await [4, 5].each(fn(n) { print("right {n}"); await slow(n) }) },
 ])
 print("{both}")
 ---

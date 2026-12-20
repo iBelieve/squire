@@ -17,7 +17,7 @@ impl Show for Int { fn show(self) -> Str { str(self) } }
 fn Counter.new(name: Str) -> Counter { Counter { name, count: 0 } }
 fn Counter.bump(self) { self.count += 1 }
 fn Point.swap(self) -> Point { Point { x: self.y, y: self.x } }
-fn loud_all<T: Show>(xs: List<T>) -> Str { xs.map(fn(x) { x.loud() }).join(" ") }
+fn loud_all<T: Show>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.loud() }).to_list().join(" ") }
 
 fn area(s: Shape) -> Float {
     match s {
@@ -92,7 +92,7 @@ print(c, d, c.count, c.name)
 let adder = fn(n: Int) { fn(x: Int) { x + n } }
 let add2 = adder(2)
 fn compose(f: fn(Int) -> Int, g: fn(Int) -> Int) -> fn(Int) -> Int { fn(x) { await g(f(x)) } }
-print(add2(5), compose(add2, adder(10))(1), [1, 2, 3].map(add2))
+print(add2(5), compose(add2, adder(10))(1), [1, 2, 3].iter().map(add2).to_list())
 var xs = [1, 2, 3]
 xs[0] = 10
 xs[1] += 5
