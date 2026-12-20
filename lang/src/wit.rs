@@ -4,7 +4,9 @@
 //! ([`component`]).
 
 use crate::abi::{AbiType, TypeDef};
-use crate::module::{CoreNames, Descriptor, Func, Header, Use, header, type_name, value_name};
+use crate::module::{
+    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, Use, header, type_name, value_name,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -559,10 +561,10 @@ fn load(paths: &[&Path], skip: Option<&str>) -> Result<(Resolve, Vec<wit_parser:
 /// The world in Squire's terms.
 pub fn describe(
     resolve: &Resolve,
-    world: wit_parser::WorldId,
+    world_id: wit_parser::WorldId,
     source: String,
 ) -> Result<(Descriptor, CoreNames), String> {
-    describe_as(resolve, world, source, &HashMap::new(), false)
+    describe_as(resolve, world_id, source, &HashMap::new(), false)
 }
 
 /// The world in Squire's terms, each interface in `aliases` going by the
@@ -570,29 +572,35 @@ pub fn describe(
 /// functions of their interfaces (`Todos.add`).
 pub fn describe_as(
     resolve: &Resolve,
-    world: wit_parser::WorldId,
+    world_id: wit_parser::WorldId,
     source: String,
     aliases: &HashMap<InterfaceId, String>,
     service: bool,
 ) -> Result<(Descriptor, CoreNames), String> {
+    let world = &resolve.worlds[world_id];
+    let exported_interfaces: Vec<InterfaceId> = world
+        .exports
+        .values()
+        .filter_map(|item| match item {
+            WorldItem::Interface { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
     let mut types = Types {
         resolve,
         defs: Vec::new(),
         ids: HashMap::new(),
+        exported_interfaces: exported_interfaces.clone(),
     };
     let mut desc = Descriptor {
         source,
         service,
         ..Descriptor::default()
     };
-    let mut names = CoreNames {
-        imports: Vec::new(),
-        exports: Vec::new(),
-    };
-    let world = &resolve.worlds[world];
+    let mut names = CoreNames::default();
     for (imports, items) in [(true, &world.imports), (false, &world.exports)] {
         for (key, item) in items {
-            let (interface, funcs): (Option<String>, Vec<&wit_parser::Function>) = match item {
+            let (interface, funcs, iface_id): (Option<String>, Vec<&wit_parser::Function>, _) = match item {
                 WorldItem::Interface { id, .. } => {
                     let iface = &resolve.interfaces[*id];
                     let name = match key {
@@ -602,46 +610,112 @@ pub fn describe_as(
                             None => iface.name.clone().ok_or("an anonymous interface")?,
                         },
                     };
-                    (Some(name), iface.functions.values().collect())
+                    (Some(name), iface.functions.values().collect(), Some(*id))
                 }
-                WorldItem::Function(f) => (None, vec![f]),
+                WorldItem::Function(f) => (None, vec![f], None),
                 // Types come along with the functions that use them.
                 WorldItem::Type { .. } => continue,
             };
+            if imports
+                && let Some(id) = iface_id
+                && exported_interfaces.contains(&id)
+            {
+                return Err(format!(
+                    "the world imports and exports {}: Squire cannot tell their resources apart yet",
+                    interface.as_deref().unwrap_or("an interface")
+                ));
+            }
             let module = match item {
                 WorldItem::Interface { .. } => resolve.name_world_key(key),
                 _ => "$root".to_string(),
             };
+            let interface = interface.as_deref().map(value_name).transpose()?;
+            // Each resource the interface defines: a Squire type, and for
+            // an imported one, its drop; for an exported one, its
+            // intrinsics and destructor.
+            if let Some(id) = iface_id {
+                for (wit_name, type_id) in &resolve.interfaces[id].types {
+                    if !matches!(resolve.types[*type_id].kind, TypeDefKind::Resource) {
+                        continue;
+                    }
+                    let t = types.resource(*type_id)?;
+                    if imports {
+                        desc.imports.push(Func {
+                            interface: interface.clone(),
+                            name: "drop".into(),
+                            params: vec![AbiType::Borrow(t)],
+                            result: None,
+                            kind: FuncKind::Drop(t),
+                            is_async: false,
+                        });
+                        names
+                            .imports
+                            .push((module.clone(), format!("[resource-drop]{wit_name}")));
+                    } else {
+                        names.resources.push(ExportedResource {
+                            index: t,
+                            module: format!("[export]{module}"),
+                            name: wit_name.clone(),
+                            dtor: format!("{module}#[dtor]{wit_name}"),
+                        });
+                    }
+                }
+            }
             for f in funcs {
-                if !matches!(
-                    f.kind,
-                    FunctionKind::Freestanding | FunctionKind::AsyncFreestanding
-                ) {
+                let mut resource = |id: &TypeId| types.resource_of(*id);
+                let kind = match &f.kind {
+                    FunctionKind::Freestanding | FunctionKind::AsyncFreestanding => FuncKind::Free,
+                    FunctionKind::Constructor(id) => FuncKind::Constructor(resource(id)?),
+                    FunctionKind::Method(id) | FunctionKind::AsyncMethod(id) => {
+                        FuncKind::Method(resource(id)?)
+                    }
+                    FunctionKind::Static(id) | FunctionKind::AsyncStatic(id) => {
+                        FuncKind::Static(resource(id)?)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{}: Squire modules cannot use getters and setters yet",
+                            f.name
+                        ));
+                    }
+                };
+                let name = match kind {
+                    FuncKind::Constructor(_) => "new".to_string(),
+                    _ => value_name(f.item_name())?,
+                };
+                if matches!(kind, FuncKind::Method(_) | FuncKind::Static(_)) && name == "drop" {
                     return Err(format!(
-                        "{} is a resource's function: Squire modules cannot use resources yet",
+                        "{}: drop is the name of a resource's drop in Squire",
                         f.name
                     ));
                 }
                 let func = Func {
-                    interface: interface.as_deref().map(value_name).transpose()?,
-                    name: value_name(&f.name)?,
+                    interface: interface.clone(),
+                    name,
                     params: f
                         .params
                         .iter()
                         .map(|p| types.abi(&p.ty))
                         .collect::<Result<_, _>>()?,
                     result: f.result.as_ref().map(|t| types.abi(t)).transpose()?,
-                    is_async: matches!(f.kind, FunctionKind::AsyncFreestanding),
+                    kind,
+                    is_async: matches!(
+                        f.kind,
+                        FunctionKind::AsyncFreestanding
+                            | FunctionKind::AsyncMethod(_)
+                            | FunctionKind::AsyncStatic(_)
+                    ),
                 };
                 if imports {
                     desc.imports.push(func);
                     names.imports.push((module.clone(), f.name.clone()));
                 } else {
-                    // A file defines each export once, by name, but a
-                    // service's are named after their interface too.
-                    let same = |e: &Func| e.name == func.name && (!service || e.interface == func.interface);
-                    if desc.exports.iter().any(same) {
-                        return Err(format!("the world exports two functions named {}", f.name));
+                    // A file defines each export once, by its name in
+                    // Squire: a service's are named after their interface.
+                    desc.types = types.defs.clone();
+                    let squire = desc.export_name(&func);
+                    if desc.exports.iter().any(|e| desc.export_name(e) == squire) {
+                        return Err(format!("the world exports two functions named {squire}"));
                     }
                     desc.exports.push(func);
                     names.exports.push(match item {
@@ -656,14 +730,53 @@ pub fn describe_as(
     Ok((desc, names))
 }
 
-/// WIT types to [`AbiType`]s, each record and variant once.
+/// WIT types to [`AbiType`]s, each record, variant and resource once.
 struct Types<'a> {
     resolve: &'a Resolve,
     defs: Vec<TypeDef>,
     ids: HashMap<TypeId, u32>,
+    /// The interfaces the world exports: a resource defined in one is
+    /// the file's.
+    exported_interfaces: Vec<InterfaceId>,
 }
 
 impl Types<'_> {
+    /// The resource type `id` names (through `use`s), as a type index.
+    fn resource_of(&mut self, id: TypeId) -> Result<u32, String> {
+        let mut id = id;
+        while let TypeDefKind::Type(Type::Id(next)) = self.resolve.types[id].kind {
+            id = next;
+        }
+        self.resource(id)
+    }
+
+    /// The resource type `id`, as a type index.
+    fn resource(&mut self, id: TypeId) -> Result<u32, String> {
+        let mut id = id;
+        while let TypeDefKind::Type(Type::Id(next)) = self.resolve.types[id].kind {
+            id = next;
+        }
+        if let Some(index) = self.ids.get(&id) {
+            return Ok(*index);
+        }
+        let def = &self.resolve.types[id];
+        if !matches!(def.kind, TypeDefKind::Resource) {
+            return Err(format!(
+                "{} is not a resource",
+                def.name.as_deref().unwrap_or("a type")
+            ));
+        }
+        let name = type_name(def.name.as_deref().ok_or("a resource with no name")?);
+        let imported = match def.owner {
+            wit_parser::TypeOwner::Interface(i) => !self.exported_interfaces.contains(&i),
+            _ => return Err(format!("{name}: Squire uses only resources of interfaces")),
+        };
+        let index = self.defs.len() as u32;
+        self.defs.push(TypeDef::Resource { name, imported });
+        self.ids.insert(id, index);
+        Ok(index)
+    }
+
     fn abi(&mut self, ty: &Type) -> Result<AbiType, String> {
         Ok(match ty {
             Type::Bool => AbiType::Bool,
@@ -720,6 +833,13 @@ impl Types<'_> {
                         name: name()?,
                         cases: e.cases.iter().map(|c| (type_name(&c.name), None)).collect(),
                     },
+                    TypeDefKind::Handle(wit_parser::Handle::Own(r)) => {
+                        return Ok(AbiType::Own(self.resource(*r)?));
+                    }
+                    TypeDefKind::Handle(wit_parser::Handle::Borrow(r)) => {
+                        return Ok(AbiType::Borrow(self.resource(*r)?));
+                    }
+                    TypeDefKind::Resource => return Ok(AbiType::Own(self.resource(*id)?)),
                     kind => {
                         return Err(format!(
                             "{}: Squire modules cannot use {} types yet",

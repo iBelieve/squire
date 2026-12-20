@@ -43,7 +43,7 @@ fn slow(n: Int) -> Int {
     n * 2
 }
 fn List<T>.each<U>(self, f: fn(T) -> U) -> List<U> {
-    let out = []
+    var out = []
     for x in self {
         out.push(await f(x))
     }

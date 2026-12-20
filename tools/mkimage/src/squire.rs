@@ -112,7 +112,12 @@ mod tests {
     /// and compiled, as `build` does.
     #[test]
     fn squire_files_check_against_their_worlds() {
-        for file in ["components/todo.sq", "system/tests/todo-client.sq"] {
+        for file in [
+            "components/todo.sq",
+            "system/tests/todo-client.sq",
+            "apps/hello.sq",
+            "apps/spinner.sq",
+        ] {
             let source = fs::read_to_string(repo().join(file)).unwrap();
             let (_, _, desc, names) =
                 lang::wit::world(&source, &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e}"));
@@ -196,12 +201,18 @@ mod tests {
     }
 
     #[test]
-    fn worlds_squire_cannot_use_yet_are_refused() {
+    fn worlds_with_resources_are_described() {
         let (resolve, packages) = load_wit(&repo().join("wit")).unwrap();
         let world = resolve
             .select_world(&packages, Some("squire:ping/ping-app"))
             .unwrap();
-        let err = describe(&resolve, world, String::new()).err().unwrap();
-        assert!(format!("{err:#}").contains("resources yet"), "{err:#}");
+        let (desc, _) = describe(&resolve, world, String::new()).unwrap();
+        assert!(
+            desc.types
+                .iter()
+                .any(|t| matches!(t, lang::abi::TypeDef::Resource { imported: true, .. })),
+            "{:?}",
+            desc.types
+        );
     }
 }

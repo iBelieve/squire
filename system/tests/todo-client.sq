@@ -15,9 +15,9 @@ fn show(item: Item) -> Str {
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     for text in args.slice(1, args.len()) {
-        Todos.add(text)?
+        let _ = Todos.add(text)?
     }
-    Todos.finish(1)?
+    let _ = Todos.finish(1)?
     for refused in [Todos.add(""), Todos.finish(99)] {
         match refused {
             Ok(item) => print("not refused: {show(item)}"),

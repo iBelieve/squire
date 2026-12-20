@@ -139,9 +139,29 @@ pub fn world_module(
     let rec = checker.recorded().expect("recording");
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
     let mut c = Compiler::new(&checker, rec, &blocks);
-    let glue = wit::Glue { desc };
     // The imports first: the file's top-level code may call them.
     let mut stubs = Vec::new();
+    // Each exported resource's intrinsics, imported after the world's
+    // functions.
+    let mut import_names = names.imports.clone();
+    let mut intrinsics = HashMap::new();
+    let mut intrinsic_stubs = Vec::new();
+    for resource in &names.resources {
+        use crate::abi::Core;
+        let sigs: [(&str, &[Core], &[Core]); 3] = [
+            ("resource-new", &[Core::I32], &[Core::I32]),
+            ("resource-rep", &[Core::I32], &[Core::I32]),
+            ("resource-drop", &[Core::I32], &[]),
+        ];
+        let made = sigs.map(|(what, params, results)| {
+            import_names.push((resource.module.clone(), format!("[{what}]{}", resource.name)));
+            let stub = wit::stub(&mut c, params, results);
+            intrinsic_stubs.push(stub);
+            stub
+        });
+        intrinsics.insert(resource.index, made);
+    }
+    let glue = wit::Glue { desc, intrinsics };
     let mut glue_fns = Vec::new();
     for func in &desc.imports {
         let (params, results) = glue.core_signature(func, true);
@@ -180,15 +200,20 @@ pub fn world_module(
         c.m.export_func(name, export);
         c.m.export_func(&format!("cabi_post_{name}"), post);
     }
+    for resource in &names.resources {
+        let dtor = glue.dtor(&mut c, resource.index)?;
+        c.m.export_func(&resource.dtor, dtor);
+    }
     while let Some(job) = c.jobs.pop() {
         c.generate(job)?;
     }
     let module = c.m.finish()?;
     let console = crate::module::console(desc);
+    stubs.extend(intrinsic_stubs);
     let linked = link::link(
         &module,
         &link::Imports {
-            names: &names.imports,
+            names: &import_names,
             stubs: &stubs,
             console,
         },
