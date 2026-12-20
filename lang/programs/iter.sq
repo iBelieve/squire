@@ -213,3 +213,13 @@ for x in xs.iter() {
 let xs = [1, 2, 0, 4]
 print(xs.iter().map(fn(x) { 12 / x }).take(2).to_list())
 print(xs.iter().map(fn(x) { 12 / x }).sum())
+---
+// rev walks a list or range backwards; zip pairs items with a list's.
+let xs = [1, 2, 3]
+print(xs.rev().to_list(), (0..4).rev().to_list(), (3..1).rev().to_list(), [].rev().count())
+print(xs.iter().zip(["a", "b"]).to_list(), (0..2).iter().zip(xs).to_list())
+print(xs.rev().zip(xs).map(fn(p) { p.0 * p.1 }).sum())
+print(xs.iter().count(), (2..9).iter().count(), (9..2).iter().count(), "héllo".chars().count())
+for (i, s) in (1..10).rev().zip(["x", "y"]) {
+    print(i, s)
+}

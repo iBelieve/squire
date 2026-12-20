@@ -442,11 +442,14 @@ impl FnGen {
             self.emit(I::I32Const(0));
             return Ok(());
         }
-        self.inlining(name)?;
         let CalleeDef { def, subst, params } = self.callee(c, e, name)?;
         let mut all: Vec<&Expr> = receiver.into_iter().collect();
         all.extend(args);
         let bound = self.bind_args(c, &all, &params)?;
+        if self.count_at_once(c, name, &bound)? {
+            return Ok(());
+        }
+        self.inlining(name)?;
         let ret = self.ty(c, e);
         let result = self.local(c.val(&ret));
         let end = self.open(I::Block(BlockType::Empty));
@@ -472,6 +475,34 @@ impl FnGen {
         self.emit(I::LocalGet(result));
         self.inlined -= 1;
         Ok(())
+    }
+
+    /// `count` of the items of a list, a range or a string, as their
+    /// length, without walking them (nothing else happens as they are
+    /// walked, so it is the same). Whether it was one.
+    fn count_at_once(&mut self, c: &mut Compiler, name: &str, bound: &[Binding]) -> Result<bool, String> {
+        let [Binding::Iter(call)] = bound else {
+            return Ok(false);
+        };
+        if name != "Iter.count" || call.args.len() != 1 {
+            return Ok(false);
+        }
+        let source = match &*call.name {
+            "List.iter" => match call.subst.first() {
+                Some(item) => Ty::list(item.clone()),
+                None => return Ok(false),
+            },
+            "Range.iter" => Ty::Range,
+            "Str.chars" => Ty::Str,
+            _ => return Ok(false),
+        };
+        self.get(&call.args[0]);
+        if source == Ty::Str {
+            crate::compile::builtins::char_len(self, c, &[source], &Ty::Int)?;
+        } else {
+            crate::compile::builtins::len(self, c, &[source], &Ty::Int)?;
+        }
+        Ok(true)
     }
 
     /// `return`, with its value on the stack, in a function compiled into
