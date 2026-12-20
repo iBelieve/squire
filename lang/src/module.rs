@@ -1012,7 +1012,11 @@ pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
         Err(Found::All(diagnostics)) => diagnostics,
         Err(Found::Message(message)) => {
             let message = message.strip_prefix("type error: ").unwrap_or(&message);
-            vec![Diagnostic::new(DiagKind::Type, 1, message.to_string())]
+            vec![Diagnostic::new(
+                DiagKind::Type,
+                crate::lexer::Pos::line(1),
+                message.to_string(),
+            )]
         }
     }
 }
@@ -1098,11 +1102,15 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
 
 /// A file's code, without its header lines (blanked) and, in a service,
 /// with its exports taken out ([`crate::export::rewrite`]).
-pub fn body(source: &str) -> Result<(Header, String), String> {
+/// And where the rewrite moved code within its lines, to place errors.
+pub fn body(source: &str) -> Result<(Header, String, Vec<crate::export::Shift>), String> {
     let (head, body) = header(source)?;
     match head {
-        Header::Service(..) => Ok((head, crate::export::rewrite(&body)?.0)),
-        _ => Ok((head, body)),
+        Header::Service(..) => {
+            let (code, exports) = crate::export::rewrite(&body)?;
+            Ok((head, code, exports.shifts))
+        }
+        _ => Ok((head, body, Vec::new())),
     }
 }
 
@@ -1130,7 +1138,12 @@ fn check_file(desc: &Descriptor, checker: &mut Checker) -> Result<Vec<Block>, St
 
 /// [`check_file`], and with `all`, every error in the file itself.
 fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<Vec<Block>, Found> {
-    let (head, source) = body(&desc.source).map_err(Found::Message)?;
+    let (head, source, shifts) = body(&desc.source).map_err(Found::Message)?;
+    // An error's place in the file, as the person sees it.
+    let placed = |mut d: Diagnostic| {
+        d.col = crate::export::unshift(&shifts, d.line, d.col);
+        d
+    };
     if head == Header::Program {
         return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:todo/service`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
     }
@@ -1143,7 +1156,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
     ];
     for (text, what) in parts {
         let block = parse(text).map_err(|e| match what {
-            "" if all => Found::All(vec![Diagnostic::syntax(&e)]),
+            "" if all => Found::All(vec![placed(Diagnostic::syntax(&e))]),
             "" => Found::Message(format!("syntax error: {e}")),
             what => Found::Message(format!("syntax error in {what}: {e}\n{text}")),
         })?;
@@ -1154,9 +1167,9 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
             "a module's top-level code runs when its first export is called, so it cannot suspend (not yet): move this into a function the export calls".to_string()
         });
         let checked = match what {
-            "" if all => checker
-                .check_program_all(&block)
-                .map_err(|errors| Found::All(errors.iter().map(Diagnostic::type_error).collect())),
+            "" if all => checker.check_program_all(&block).map_err(|errors| {
+                Found::All(errors.iter().map(|e| placed(Diagnostic::type_error(e))).collect())
+            }),
             "" => checker
                 .check_program(&block)
                 .map_err(|e| Found::Message(format!("type error: {e}"))),

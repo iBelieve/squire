@@ -67,6 +67,30 @@ pub struct Exports {
     docs: HashMap<String, String>,
     /// The line of each block's type and each block.
     lines: HashMap<String, u32>,
+    /// Where the rewrite changed the length of a line: see [`Shift`].
+    pub shifts: Vec<Shift>,
+}
+
+/// A change [`rewrite`] made within one line, which moves what follows it
+/// on the line: the line, the column where the changed text ends in the
+/// file, and how many characters longer it made it. In order.
+pub type Shift = (u32, u32, u32);
+
+/// The file's column for column `col` of line `line` of the rewritten
+/// text: an error's place, as the person sees the file.
+pub fn unshift(shifts: &[Shift], line: u32, col: u32) -> u32 {
+    let mut moved = 0;
+    for &(_, end, longer) in shifts.iter().filter(|s| s.0 == line) {
+        if col < end + moved {
+            break;
+        }
+        if col < end + moved + longer {
+            // In the text the rewrite put in: where the change is.
+            return end;
+        }
+        moved += longer;
+    }
+    col - moved
 }
 
 impl Exports {
@@ -142,9 +166,12 @@ pub(crate) fn code_tokens(body: &str) -> Option<Vec<Token>> {
         match &token.tok {
             Tok::Interp(pieces) => {
                 for piece in pieces.iter() {
-                    if let crate::lexer::Piece::Code(code, line) = piece {
+                    if let crate::lexer::Piece::Code(code, at) = piece {
                         for mut inner in code_tokens(code)? {
-                            inner.line += line - 1;
+                            if inner.line == 1 {
+                                inner.col += at.col - 1;
+                            }
+                            inner.line += at.line - 1;
                             out.push(inner);
                         }
                     }
@@ -536,6 +563,19 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
     }
     let mut out = body.to_string();
     edits.sort_by_key(|(start, end, _)| (*start, *end));
+    for (start, end, text) in &edits {
+        let old = &body[*start..*end];
+        let longer = text.chars().count().saturating_sub(old.chars().count());
+        if old.contains('\n') || text.contains('\n') || longer == 0 {
+            continue;
+        }
+        let line_start = body[..*start].rfind('\n').map_or(0, |i| i + 1);
+        exports.shifts.push((
+            body[..*start].matches('\n').count() as u32 + 1,
+            body[line_start..*end].chars().count() as u32 + 1,
+            longer as u32,
+        ));
+    }
     for (start, end, text) in edits.into_iter().rev() {
         out.replace_range(start..end, &text);
     }
@@ -774,7 +814,7 @@ impl<'a> Contract<'a> {
         if !def.generics.is_empty() {
             return Err(format!(
                 "line {}: {name}<{}>: a generic type cannot cross a component boundary (WIT has no type parameters): define it for the types it holds",
-                def.line,
+                def.pos.line,
                 def.generics.join(", ")
             ));
         }
@@ -1118,6 +1158,22 @@ pub fn wit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_keep_their_columns_in_service_blocks() {
+        let file = "service Todos {\n    fn add(x: Int) -> Int { x + \"s\" }\n}\n";
+        let (code, exports) = rewrite(file).unwrap();
+        assert!(code.contains("fn Todos.add(x: Int)"), "{code}");
+        let found = crate::diag::check_program(&code);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let d = &found[0];
+        let col = unshift(&exports.shifts, d.line, d.col);
+        // The `+`, where it is in the file.
+        assert_eq!((d.line, col), (2, 31));
+        // In what the rewrite put in: where that is.
+        assert_eq!(unshift(&exports.shifts, 2, 10), 8);
+        assert_eq!(unshift(&exports.shifts, 2, 5), 5);
+    }
 
     #[test]
     fn squire_names_become_wit_names() {
