@@ -3450,3 +3450,109 @@ fn iterators_can_suspend_as_they_make_items() {
             .starts_with("type error: it goes where a function that cannot suspend goes")
     );
 }
+
+#[test]
+fn generic_types() {
+    let pair = "record Pair<A, B> { first: A, second: B }";
+    assert_eq!(one(pair), "record Pair<A, B>");
+    assert_eq!(
+        eval(&[pair, "Pair { first: 1, second: \"one\" }"]),
+        ["Pair { first: 1, second: \"one\" } : Pair<Int, Str>"]
+    );
+    assert_eq!(
+        eval(&[pair, "Pair { first: 1, second: 2 }.second + 1"]),
+        ["3 : Int"]
+    );
+    // The type arguments can come from where it goes.
+    assert_eq!(
+        eval(&[
+            "record Stack<T> { items: List<T> }",
+            "let s: Stack<Str> = Stack { items: [] }",
+            "s"
+        ]),
+        ["Stack { items: [] } : Stack<Str>"]
+    );
+    assert_eq!(
+        eval(&["enum Maybe<T> { Just(T), Nothing }", "let m: Maybe<Bool> = Nothing", "m"]),
+        ["Nothing : Maybe<Bool>"]
+    );
+    assert_eq!(
+        eval(&[pair, "let p: Pair<Int, Str> = Pair { first: 1, second: 2 }"]),
+        ["type error: p should be Pair<Int, Str>, not Pair<Int, Int>"]
+    );
+    assert_eq!(
+        eval(&[pair, "fn f(p: Pair<Int>) -> Int { p.first }"]),
+        ["type error: Pair takes 2 type arguments"]
+    );
+    assert_eq!(
+        eval(&[pair, "fn f(p: Pair) -> Int { p.first }"]),
+        ["type error: Pair takes 2 type arguments"]
+    );
+    assert_eq!(
+        eval(&["record Box<T> { value: T }", "[Box { value: 1 }, Box { value: \"a\" }]"]),
+        ["type error: item 1 of the list should be Box<Int>, not Box<Str>"]
+    );
+    // Every type parameter is used, named apart from types, and has no
+    // traits of its own.
+    assert_eq!(
+        one("record Tag<T> { name: Str }"),
+        "type error: Tag never uses its type parameter T: give a field or case a T, or leave T out"
+    );
+    assert_eq!(
+        one("record Box<Int> { value: Int }"),
+        "type error: Int is a type: name Box's type parameter something else, like Box<T>"
+    );
+    assert_eq!(
+        one("record Box<T: Show> { value: T }"),
+        "syntax error: a type's parameters take no traits: put T: Show on the functions and impls that need it, like fn Box<T: Show>.f(self)"
+    );
+    assert_eq!(
+        one("record Box<T, T> { value: T }"),
+        "syntax error: two type parameters named T"
+    );
+    // A type that holds itself passes its parameters on as they are, so
+    // it has a end.
+    assert_eq!(
+        one("enum Tree<T> { Leaf(T), Branch(List<Tree<T>>) }"),
+        "enum Tree<T>"
+    );
+    assert_eq!(
+        one("enum Nest<T> { Flat(T), Deep(Nest<List<T>>) }"),
+        "type error: Nest holds Nest<List<T>>, which holds Nest again: a type that holds itself passes its type parameters on as they are, like Nest<T>"
+    );
+    assert_eq!(
+        one("enum A<T> { Hold(B<T>), Stop }\nrecord B<T> { a: A<(T, T)> }"),
+        "type error: line 2: B holds A<(T, T)>, which holds B again: a type that holds itself passes its type parameters on as they are, like B<T>"
+    );
+    // A class holds no resource, through a type argument either.
+    assert_eq!(
+        eval(&[
+            "resource File { name: Str }",
+            "class Cell<T> { var value: T }",
+            "let c = Cell { value: File { name: \"a\" } }"
+        ]),
+        ["type error: a class cannot hold a resource (Cell<File>): make Cell a resource to hold one"]
+    );
+    // A record holding a resource through one is moved like one.
+    assert_eq!(
+        eval(&[
+            "resource File { name: Str }",
+            "record Box<T> { value: T }",
+            "fn f() { let b = Box { value: File { name: \"a\" } }\nlet c = b\nprint(b.value.name) }"
+        ]),
+        ["type error: line 3: b was moved on line 2, so it cannot be used after that"]
+    );
+    // A change to its type parameters is a change.
+    assert_eq!(
+        eval(&[
+            "record Box<T> { value: T }",
+            "fn get(b: Box<Int>) -> Int { b.value }",
+            "record Box<T, U> { value: T, other: U }"
+        ]),
+        ["type error: Box would change, but get uses it: redefine it too, in the same input"]
+    );
+    assert_eq!(
+        eval(&["record Box<T> { value: T }", ":show Box"]),
+        ["record Box<T> { value: T }"]
+    );
+}

@@ -1,0 +1,97 @@
+// A generic record: its type arguments come from its fields.
+record Box<T> { value: T }
+let a = Box { value: 1 }
+let b = Box { value: "two" }
+print(a)
+print(b)
+print(a.value + 1)
+print(b.value.byte_len())
+---
+// Methods of a generic type take its type parameters first.
+record Pair<A, B> { first: A, second: B }
+fn Pair<A, B>.swap(self) -> Pair<B, A> { Pair { first: self.second, second: self.first } }
+fn Pair<A, B>.first_or<C>(self, other: C) -> A { self.first }
+let p = Pair { first: 1, second: "one" }
+let q = p.swap()
+print(q)
+print(q.first)
+print(p.first_or(2.5))
+---
+// A generic enum, recursive: a list of its own.
+enum Chain<T> { Link(Node<T>), End }
+record Node<T> { head: T, tail: Chain<T> }
+fn Chain<T>.len(self) -> Int {
+    match self {
+        Link(n) => 1 + n.tail.len(),
+        End => 0,
+    }
+}
+fn Chain<T>.to_list(self) -> List<T> {
+    var out: List<T> = []
+    var at = self
+    var going = true
+    while going {
+        match at {
+            Link(n) => {
+                out.push(n.head)
+                at = n.tail
+            }
+            End => { going = false }
+        }
+    }
+    out
+}
+let c = Link(Node { head: 1, tail: Link(Node { head: 2, tail: End }) })
+print(c.len())
+print(c.to_list())
+let s: Chain<Str> = End
+print(s.len())
+---
+// A generic class: a cell that can change.
+class Cell<T> { var value: T }
+fn Cell<T>.set(self, value: T) -> Nil { self.value = value }
+let cell = Cell { value: [1, 2] }
+cell.set([3])
+print(cell.value)
+---
+// Static functions of a generic type.
+record Stack<T> { items: List<T> }
+fn Stack<T>.new() -> Stack<T> { Stack { items: [] } }
+fn Stack<T>.push(self, item: T) -> Stack<T> {
+    var items = self.items.slice(0, self.items.len())
+    items.push(item)
+    Stack { items: items }
+}
+let s = Stack.new().push(1).push(2)
+print(s.items)
+let t: Stack<Str> = Stack.new()
+print(t)
+---
+// An impl for every instance of a generic type.
+trait Show { fn show(self) -> Str }
+impl Show for Int { fn show(self) -> Str { "#{self}" } }
+record Box<T> { value: T }
+impl<T: Show> Show for Box<T> { fn show(self) -> Str { "[{self.value.show()}]" } }
+fn twice<T: Show>(x: T) -> Str { "{x.show()} {x.show()}" }
+print(twice(Box { value: 7 }))
+print(twice(Box { value: Box { value: 8 } }))
+---
+// Equality and matching look inside.
+enum Maybe<T> { Just(T), Nothing }
+let x = Just([1, 2])
+print(x == Just([1, 2]))
+print(x == Nothing)
+match x {
+    Just(xs) => print(xs.len()),
+    Nothing => print("none"),
+}
+---
+// A generic resource holds what it is given, and drops it.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+record Labeled<T> { label: Str, value: T }
+{
+    let f = Labeled { label: "x", value: File { name: "a" } }
+    print(f.label)
+}
+print("after")

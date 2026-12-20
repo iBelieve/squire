@@ -65,7 +65,7 @@ sq> fib("x")
 type error: argument 1 of fib should be Int, not Str
 ```
 
-Data is typed too: records, enums, tuples (`(Int, Str)`, taken apart with `let (q, r) = ...`, `for (k, v) in ...` or `match`), `Option` and `Result` instead of nil and exceptions, `match` that must cover every case, `?` to pass an error up, and code in strings. `let` names a value; `var` makes a variable.
+Data is typed too: records, enums, classes (any of them generic, like `record Pair<A, B> { first: A, second: B }`, with methods like `fn Pair<A, B>.swap(self) -> Pair<B, A>`), tuples (`(Int, Str)`, taken apart with `let (q, r) = ...`, `for (k, v) in ...` or `match`), `Option` and `Result` instead of nil and exceptions, `match` that must cover every case, `?` to pass an error up, and code in strings. `let` names a value; `var` makes a variable.
 
 ```
 sq> record Contact { name: Str, email: Option<Str> }

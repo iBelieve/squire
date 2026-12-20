@@ -214,6 +214,8 @@ pub struct Mutable(pub bool);
 #[derive(Debug)]
 pub struct TypeDef {
     pub name: Rc<str>,
+    /// Its type parameters: `T` in `record Box<T> { value: T }`.
+    pub generics: Vec<Rc<str>>,
     pub body: TypeBody,
     pub source: Rc<str>,
     pub line: u32,

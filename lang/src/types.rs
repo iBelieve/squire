@@ -293,6 +293,17 @@ impl Ty {
         }
     }
 
+    /// Whether the type holds the type parameter `i`.
+    pub fn has_param(&self, i: u32) -> bool {
+        match self {
+            Ty::Param(p) => *p == i,
+            Ty::List(item) | Ty::Iter(item, _) => item.has_param(i),
+            Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(|p| p.has_param(i)),
+            Ty::Fn(params, ret, _) => ret.has_param(i) || params.iter().any(|p| p.has_param(i)),
+            _ => false,
+        }
+    }
+
     /// Whether the type mentions the record or enum `name`.
     pub fn mentions(&self, name: &str) -> bool {
         match self {
