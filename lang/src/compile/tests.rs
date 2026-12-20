@@ -1663,6 +1663,10 @@ fn a_service_s_exports_are_checked() {
             "an exported function cannot be generic",
         ),
         (
+            "service Points {\n    record Box<T> { value: T }\n    fn f() -> Box<Int> { Box { value: 1 } }\n}\n",
+            "Box<T>: a generic type cannot cross a component boundary",
+        ),
+        (
             "service Points {\n    fn f(g: fn(Int) -> Int) -> Int { 1 }\n}\n",
             "a function value cannot cross a component boundary",
         ),

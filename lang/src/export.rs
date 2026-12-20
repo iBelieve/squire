@@ -771,6 +771,13 @@ impl<'a> Contract<'a> {
         suspends: &dyn Fn(&str) -> bool,
     ) -> Result<(), String> {
         let def = self.types[name];
+        if !def.generics.is_empty() {
+            return Err(format!(
+                "line {}: {name}<{}>: a generic type cannot cross a component boundary (WIT has no type parameters): define it for the types it holds",
+                def.line,
+                def.generics.join(", ")
+            ));
+        }
         self.doc(out, name, indent);
         let member = |m: &str| format!("{name}.{m}");
         let inner = format!("{indent}  ");

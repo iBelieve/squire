@@ -119,9 +119,13 @@ impl Body {
 /// A record, class or enum.
 #[derive(Debug, Clone)]
 pub struct TypeInfo {
-    /// How many type parameters it takes (only the built-in Option and
-    /// Result take any, for now).
+    /// How many type parameters it takes: `record Box<T>` one.
     pub params: usize,
+    /// Their names, as its definition gives them (`T`, `E` for built-in
+    /// types).
+    pub generics: Rc<[Rc<str>]>,
+    /// The traits each type argument must have.
+    pub bounds: Bounds,
     pub body: Body,
     /// Whether it is a class (or a resource): an object that can change,
     /// not a value.
@@ -215,6 +219,16 @@ fn built_in_type(name: &str) -> Option<TypeInfo> {
     };
     Some(TypeInfo {
         params: if name == "Option" { 1 } else { 2 },
+        generics: if name == "Option" {
+            Rc::new(["T".into()])
+        } else {
+            Rc::new(["T".into(), "E".into()])
+        },
+        bounds: if name == "Option" {
+            Rc::new([Rc::new([])])
+        } else {
+            Rc::new([Rc::new([]), Rc::new([])])
+        },
         body,
         class: false,
         resource: false,
@@ -436,6 +450,13 @@ pub struct Checker {
     /// statement: none may be a resource, since a generic function can
     /// copy its values.
     instances: Vec<Ty>,
+    /// Generic classes made in the current statement: none may hold a
+    /// resource through a type argument, as no class may.
+    class_args: Vec<Ty>,
+    /// Generic records made with `..base` in the current statement, with
+    /// the line: none may turn out to hold a resource, which `..` would
+    /// copy.
+    copies: Vec<(Ty, Rc<str>, u32)>,
     /// Lent variables moved while their type was still unknown, with the
     /// line: once the statement is checked, none may be a resource.
     lent_moves: Vec<(Ty, Rc<str>, u32)>,
@@ -500,10 +521,6 @@ enum FnEffs {
     /// Each one an effect parameter of a trait's method, by number: in
     /// its parameters' types. How many so far.
     Count(u32),
-    /// In the parameters' types of the top-level function `name`, which
-    /// takes or makes an Iter: each Iter's effect is one of its effect
-    /// parameters (the nodes made so far), and each function's never.
-    IterFn(Rc<str>, Vec<u32>),
 }
 
 /// The largest type the checker builds, in nodes: generic calls can double
@@ -653,6 +670,8 @@ impl Checker {
         self.moved.clear();
         self.diverges = false;
         self.instances.clear();
+        self.class_args.clear();
+        self.copies.clear();
         self.lent_moves.clear();
         self.lent_places.clear();
         self.walked.clear();
@@ -744,7 +763,12 @@ impl Checker {
                         TypeBody::Resource(_) => "resource",
                         TypeBody::Enum(_) => "enum",
                     };
-                    (Shown::Note(format!("{kind} {}", def.name)), None)
+                    let params = if def.generics.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<{}>", def.generics.join(", "))
+                    };
+                    (Shown::Note(format!("{kind} {}{params}", def.name)), None)
                 }
                 StmtKind::Trait(def) => {
                     self.trait_defaults(def)?;
@@ -954,6 +978,8 @@ impl Checker {
             };
             let new = &self.types[name];
             if old.body == new.body
+                && old.params == new.params
+                && old.bounds == new.bounds
                 && old.class == new.class
                 && old.resource == new.resource
                 && old.vars == new.vars
@@ -2006,6 +2032,7 @@ impl Checker {
         let holds = cases.iter().find(|(c, _)| **c == *name)?.1.as_ref();
         let holds = holds.map(|ty| replace_params(ty, &vars));
         self.use_type(&owner);
+        self.well_formed(&owner, &vars);
         Some((Ty::Named(owner, vars.into()), holds))
     }
 
@@ -2069,19 +2096,18 @@ impl Checker {
 
     // Types as written.
 
-    /// The effect of a function type (or, if `iter`, an Iter) written
-    /// here, as [`Self::fn_effs`] says.
-    fn written_eff(&mut self, iter: bool) -> Eff {
+    /// The effect of a function type or an Iter written here, as
+    /// [`Self::fn_effs`] says.
+    fn written_eff(&mut self) -> Eff {
         match &mut self.fn_effs {
             FnEffs::Fresh => Eff::Node(self.effects.fresh()),
             FnEffs::Suspends => Eff::Suspends,
             FnEffs::Never => Eff::never(),
-            FnEffs::IterFn(..) if !iter => Eff::never(),
-            FnEffs::Params(f, nodes) | FnEffs::IterFn(f, nodes) => {
+            FnEffs::Params(f, nodes) => {
                 let f = f.clone();
                 let i = nodes.len() as u32;
                 let n = self.effects.labelled(&f, i);
-                if let FnEffs::Params(_, nodes) | FnEffs::IterFn(_, nodes) = &mut self.fn_effs {
+                if let FnEffs::Params(_, nodes) = &mut self.fn_effs {
                     nodes.push(n);
                 }
                 Eff::Node(n)
@@ -2099,7 +2125,7 @@ impl Checker {
                 Ty::Tuple(parts.iter().map(|p| self.type_expr(p)).collect::<Checked<_>>()?)
             }
             TypeExpr::Fn(params, ret) => {
-                let eff = self.written_eff(false);
+                let eff = self.written_eff();
                 Ty::func_eff(
                     params.iter().map(|p| self.type_expr(p)).collect::<Checked<_>>()?,
                     match ret {
@@ -2152,7 +2178,7 @@ impl Checker {
                     }
                     "Iter" => {
                         arity(1)?;
-                        let eff = self.written_eff(true);
+                        let eff = self.written_eff();
                         let item = self.type_expr(&args[0])?;
                         return Ok(Ty::iter_eff(item, eff));
                     }
@@ -2168,6 +2194,7 @@ impl Checker {
                             .map(|a| self.type_expr(a))
                             .collect::<Checked<Vec<_>>>()?;
                         self.use_type(name);
+                        self.well_formed(name, &args);
                         return Ok(Ty::Named(name.clone(), args.into()));
                     }
                 };
@@ -2184,6 +2211,7 @@ impl Checker {
     fn hoist(&mut self, block: &Block) -> Checked<()> {
         self.define_types(block)?;
         self.define_traits(block)?;
+        self.type_bounds_known(block)?;
         let mut names = BTreeSet::new();
         let mut impls = BTreeSet::new();
         for stmt in &block.stmts {
@@ -2887,11 +2915,29 @@ impl Checker {
             if self.traits.contains_key(name) {
                 return Err(format!("{name} is a trait: pick another name"));
             }
+            for param in &def.generics {
+                let a_type = BUILT_IN_TYPES.contains(&&**param)
+                    || &**param == "Self"
+                    || defs.iter().any(|(_, d)| d.name == *param)
+                    || self.types.contains_key(param);
+                if a_type {
+                    return Err(format!(
+                        "{param} is a type: name {name}'s type parameter something else, like {name}<T>"
+                    ));
+                }
+                if self.traits.contains_key(param) {
+                    return Err(format!(
+                        "{param} is a trait: name {name}'s type parameter something else, like {name}<T>"
+                    ));
+                }
+            }
             // Every name first, so field types can name any of them.
             self.types.insert(
                 name.clone(),
                 TypeInfo {
-                    params: 0,
+                    params: def.generics.len(),
+                    generics: def.generics.iter().cloned().collect(),
+                    bounds: def.bounds.iter().map(|b| b.iter().cloned().collect()).collect(),
                     body: Body::Record(Vec::new()),
                     class: matches!(def.body, TypeBody::Class(_) | TypeBody::Resource(_)),
                     resource: matches!(def.body, TypeBody::Resource(_)),
@@ -2939,45 +2985,49 @@ impl Checker {
                     def.name
                 ));
             }
-            let body = match &def.body {
-                TypeBody::Record(fields) => Body::Record(
-                    fields
-                        .iter()
-                        .map(|(field, te)| Ok((field.clone(), self.type_expr(te)?)))
-                        .collect::<Checked<_>>()?,
-                ),
-                TypeBody::Class(fields) | TypeBody::Resource(fields) => Body::Record(
-                    fields
-                        .iter()
-                        .map(|(field, te, _)| Ok((field.clone(), self.type_expr(te)?)))
-                        .collect::<Checked<_>>()?,
-                ),
-                TypeBody::Enum(cases) => {
-                    let mut out = Vec::new();
-                    for (case, te) in cases {
-                        if !capital(case) {
-                            return Err(format!(
-                                "case names start with a capital letter, like {}",
-                                capitalize(case)
-                            ));
-                        }
-                        if let Some(owner) = self.case_type(case) {
-                            return Err(format!("{case} is already a case of {owner}: pick another name"));
-                        }
-                        if self.globals.contains_key(case) || builtins::find(case).is_some() {
-                            return Err(format!("{case} is already defined: pick another name"));
-                        }
-                        self.cases.insert(case.clone(), def.name.clone());
-                        let ty = match te {
-                            Some(te) => Some(self.type_expr(te)?),
-                            None => None,
-                        };
-                        out.push((case.clone(), ty));
-                    }
-                    Body::Enum(out)
-                }
+            // Its type parameters are in force in its fields' types.
+            let saved = std::mem::replace(&mut self.generics, def.generics.iter().cloned().collect());
+            let saved_bounds = std::mem::replace(&mut self.bounds, self.types[&def.name].bounds.clone());
+            let body = self.type_body(def);
+            self.generics = saved;
+            self.bounds = saved_bounds;
+            let body = body?;
+            let held: Vec<&Ty> = match &body {
+                Body::Record(fields) => fields.iter().map(|(_, ty)| ty).collect(),
+                Body::Enum(cases) => cases.iter().filter_map(|(_, ty)| ty.as_ref()).collect(),
             };
+            for (i, param) in def.generics.iter().enumerate() {
+                if !held.iter().any(|ty| ty.has_param(i as u32)) {
+                    return Err(format!(
+                        "{} never uses its type parameter {param}: give a field or case a {param}, or leave {param} out",
+                        def.name
+                    ));
+                }
+            }
             self.types.get_mut(&def.name).expect("defined").body = body;
+        }
+        // A type that holds itself (through others or not) passes its
+        // type parameters on as they are: `Tree<T>` may hold a
+        // `List<Tree<T>>`, not a `Tree<List<T>>`, which would hold a
+        // `Tree<List<List<T>>>`, and so on without end.
+        for (stmt, def) in &defs {
+            self.line = stmt.line;
+            let held: Vec<Ty> = match &self.types[&def.name].body {
+                Body::Record(fields) => fields.iter().map(|(_, ty)| ty.clone()).collect(),
+                Body::Enum(cases) => cases.iter().filter_map(|(_, ty)| ty.clone()).collect(),
+            };
+            for ty in &held {
+                if let Some(bad) = self.growing(ty, &def.name) {
+                    return Err(format!(
+                        "{} holds {}, which holds {} again: a type that holds itself passes its type parameters on as they are, like {}<{}>",
+                        def.name,
+                        bad.show(&self.types[&def.name].generics),
+                        def.name,
+                        def.name,
+                        def.generics.join(", ")
+                    ));
+                }
+            }
         }
         // A class cannot hold a resource: it can be shared, and a shared
         // holder has no one moment to drop it. (A record holding one is
@@ -3022,6 +3072,180 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    /// Check that the traits the block's types ask of their type
+    /// parameters are defined (traits are defined after types).
+    fn type_bounds_known(&mut self, block: &Block) -> Checked<()> {
+        for stmt in &block.stmts {
+            let StmtKind::Type(def) = &stmt.kind else {
+                continue;
+            };
+            for (param, bounds) in def.generics.iter().zip(&def.bounds) {
+                for bound in bounds {
+                    if !self.traits.contains_key(bound) {
+                        self.line = stmt.line;
+                        return Err(if self.type_info(bound).is_some() {
+                            format!(
+                                "{bound} is a type, not a trait: {param} must be a trait's, like {param}: Show"
+                            )
+                        } else {
+                            format!("unknown trait {bound}")
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Note that the type arguments `args` of the type `name` must have
+    /// the traits it asks of them: checked once the input is.
+    fn well_formed(&mut self, name: &str, args: &[Ty]) {
+        let Some(info) = self.type_info(name) else {
+            return;
+        };
+        for (arg, bounds) in args.iter().zip(info.bounds.iter()) {
+            for bound in bounds.iter() {
+                self.obligations.push(Obligation {
+                    ty: arg.clone(),
+                    trait_name: bound.clone(),
+                    line: self.line,
+                    user: if self.fns.is_empty() {
+                        User::Now
+                    } else {
+                        self.user.clone()
+                    },
+                    generics: self.generics.clone(),
+                    bounds: self.bounds.clone(),
+                });
+            }
+        }
+    }
+
+    /// The traits a function's type parameters have without saying so:
+    /// for each type it takes or makes that asks traits of its arguments,
+    /// those its type parameters are given as. `fn Map<K, V>.get(self,
+    /// key: K)` has `K: Key` if `record Map<K: Key, V>`.
+    fn implied_bounds(&self, te: &TypeExpr, generics: &[Rc<str>], out: &mut [Vec<Rc<str>>]) {
+        match te {
+            TypeExpr::Named(name, args) => {
+                if let Some(info) = self.types.get(name) {
+                    for (arg, bounds) in args.iter().zip(info.bounds.iter()) {
+                        if let TypeExpr::Named(g, inner) = arg
+                            && inner.is_empty()
+                            && let Some(i) = generics.iter().position(|x| x == g)
+                        {
+                            for bound in bounds.iter() {
+                                if !out[i].contains(bound) {
+                                    out[i].push(bound.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                args.iter().for_each(|a| self.implied_bounds(a, generics, out));
+            }
+            TypeExpr::Fn(params, ret) => {
+                params.iter().for_each(|p| self.implied_bounds(p, generics, out));
+                if let Some(ret) = ret {
+                    self.implied_bounds(ret, generics, out);
+                }
+            }
+            TypeExpr::Tuple(parts) => parts.iter().for_each(|p| self.implied_bounds(p, generics, out)),
+        }
+    }
+
+    /// A type in `ty` that holds the type `name` (or is it) and takes a
+    /// type argument that holds a type parameter but is not one: then
+    /// each copy of `name` holds a bigger one. (`Tree<Int>` is fine.)
+    fn growing(&self, ty: &Ty, name: &Rc<str>) -> Option<Ty> {
+        match ty {
+            Ty::List(item) | Ty::Iter(item, _) => self.growing(item, name),
+            Ty::Tuple(parts) => parts.iter().find_map(|p| self.growing(p, name)),
+            Ty::Fn(params, ret, _) => params
+                .iter()
+                .chain(std::iter::once(&**ret))
+                .find_map(|p| self.growing(p, name)),
+            Ty::Named(n, args) => {
+                let grows = |a: &Ty| !matches!(a, Ty::Param(_)) && has_any_param(a);
+                if args.iter().any(grows) && self.holds_type(n, name) {
+                    return Some(ty.clone());
+                }
+                args.iter().find_map(|a| self.growing(a, name))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the type `from` is `to` or holds it, through any others.
+    fn holds_type(&self, from: &Rc<str>, to: &Rc<str>) -> bool {
+        let mut seen: Vec<Rc<str>> = Vec::new();
+        let mut todo = vec![from.clone()];
+        while let Some(at) = todo.pop() {
+            if at == *to {
+                return true;
+            }
+            if seen.contains(&at) {
+                continue;
+            }
+            seen.push(at.clone());
+            let Some(info) = self.types.get(&at) else {
+                continue;
+            };
+            let mut names = Vec::new();
+            let held: Vec<&Ty> = match &info.body {
+                Body::Record(fields) => fields.iter().map(|(_, ty)| ty).collect(),
+                Body::Enum(cases) => cases.iter().filter_map(|(_, ty)| ty.as_ref()).collect(),
+            };
+            for ty in held {
+                named_in(ty, &mut names);
+            }
+            todo.extend(names);
+        }
+        false
+    }
+
+    /// What a type definition's fields or cases hold.
+    fn type_body(&mut self, def: &TypeDef) -> Checked<Body> {
+        Ok(match &def.body {
+            TypeBody::Record(fields) => Body::Record(
+                fields
+                    .iter()
+                    .map(|(field, te)| Ok((field.clone(), self.type_expr(te)?)))
+                    .collect::<Checked<_>>()?,
+            ),
+            TypeBody::Class(fields) | TypeBody::Resource(fields) => Body::Record(
+                fields
+                    .iter()
+                    .map(|(field, te, _)| Ok((field.clone(), self.type_expr(te)?)))
+                    .collect::<Checked<_>>()?,
+            ),
+            TypeBody::Enum(cases) => {
+                let mut out = Vec::new();
+                for (case, te) in cases {
+                    if !case.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        return Err(format!(
+                            "case names start with a capital letter, like {}",
+                            capitalize(case)
+                        ));
+                    }
+                    if let Some(owner) = self.case_type(case) {
+                        return Err(format!("{case} is already a case of {owner}: pick another name"));
+                    }
+                    if self.globals.contains_key(case) || builtins::find(case).is_some() {
+                        return Err(format!("{case} is already defined: pick another name"));
+                    }
+                    self.cases.insert(case.clone(), def.name.clone());
+                    let ty = match te {
+                        Some(te) => Some(self.type_expr(te)?),
+                        None => None,
+                    };
+                    out.push((case.clone(), ty));
+                }
+                Body::Enum(out)
+            }
+        })
     }
 
     /// Whether values of `ty` are resources or hold one (an Option of one,
@@ -3307,6 +3531,24 @@ impl Checker {
                 return Err(lent_error(&name));
             }
         }
+        for (ty, name, line) in std::mem::take(&mut self.copies) {
+            if self.affine(&ty) {
+                self.line = line;
+                return Err(copied_resource(&name));
+            }
+        }
+        for ty in std::mem::take(&mut self.class_args) {
+            if self.affine(&ty) {
+                let name = match &ty {
+                    Ty::Named(name, _) => name.clone(),
+                    _ => "it".into(),
+                };
+                return Err(format!(
+                    "a class cannot hold a resource ({}): make {name} a resource to hold one",
+                    self.display(&ty)
+                ));
+            }
+        }
         for ty in std::mem::take(&mut self.instances) {
             if iter_in(&self.resolve_deep(&ty)) {
                 return Err(format!(
@@ -3401,16 +3643,23 @@ impl Checker {
         let kept: Vec<usize> = (0..def.generics.len())
             .filter(|&i| !known(&def.generics[i]))
             .collect();
-        let generics = kept.iter().map(|&i| def.generics[i].clone()).collect();
-        let bounds = kept
+        let generics: Vec<Rc<str>> = kept.iter().map(|&i| def.generics[i].clone()).collect();
+        let mut bounds: Vec<Vec<Rc<str>>> = kept
             .iter()
-            .map(|&i| {
-                def.bounds
-                    .get(i)
-                    .map_or_else(|| Rc::from([]), |b| b.iter().cloned().collect())
-            })
+            .map(|&i| def.bounds.get(i).cloned().unwrap_or_default())
             .collect();
-        (generics, bounds)
+        let written = def
+            .receiver
+            .iter()
+            .chain(def.params.iter().filter_map(|p| p.ty.as_ref()))
+            .chain(def.ret.iter());
+        for te in written {
+            self.implied_bounds(te, &generics, &mut bounds);
+        }
+        (
+            generics.into(),
+            bounds.into_iter().map(|b| b.into_iter().collect()).collect(),
+        )
     }
 
     /// Make `def`'s type parameters the ones in force, checking that the
@@ -3459,15 +3708,13 @@ impl Checker {
             _ => {}
         }
         self.fn_effs = match &sig {
-            // The functions an Iter's code is passed cannot suspend.
-            Sig::Top(name) if iter_fn => FnEffs::IterFn(name.clone(), Vec::new()),
             Sig::Top(name) => FnEffs::Params(name.clone(), Vec::new()),
             Sig::Local => FnEffs::Fresh,
             Sig::Trait => FnEffs::Count(0),
         };
         let params = self.signature_params(def);
         let (labelled, counted) = match std::mem::replace(&mut self.fn_effs, FnEffs::Fresh) {
-            FnEffs::Params(_, nodes) | FnEffs::IterFn(_, nodes) => (nodes, 0),
+            FnEffs::Params(_, nodes) => (nodes, 0),
             FnEffs::Count(n) => (Vec::new(), n),
             _ => (Vec::new(), 0),
         };
@@ -4555,10 +4802,21 @@ impl Checker {
             ));
         }
         self.use_type(name);
-        let ty = Ty::Named(name.clone(), Rc::new([]));
+        // A generic record's type arguments: unknowns, found from its
+        // fields (or from where it goes).
+        let vars: Vec<Ty> = (0..info.params).map(|_| self.fresh()).collect();
+        let def: Vec<(Rc<str>, Ty)> = def
+            .iter()
+            .map(|(f, t)| (f.clone(), replace_params(t, &vars)))
+            .collect();
+        self.well_formed(name, &vars);
+        let ty = Ty::Named(name.clone(), vars.into());
+        if info.class && !info.resource && info.params > 0 {
+            self.class_args.push(ty.clone());
+        }
         for (field, value) in fields {
             let Some((_, field_ty)) = def.iter().find(|(f, _)| f == field) else {
-                return Err(no_field(name, field, def));
+                return Err(no_field(name, field, &def));
             };
             self.expect(value, field_ty, &format!("the field {field}"))?;
             // A class's var field can change the list it is given. A
@@ -4570,12 +4828,17 @@ impl Checker {
             self.consume(value, field_ty)?;
         }
         match base {
-            Some(_) if self.affine(&ty) => {
-                return Err(format!(
-                    "..x copies the rest of x's fields, and a resource is not copied: give {name} every field"
-                ));
+            Some(base) => {
+                self.expect(base, &ty, "the record after ..")?;
+                // A generic record's type arguments may be known only
+                // later in the statement: checked then too.
+                if self.affine(&ty) {
+                    return Err(copied_resource(name));
+                }
+                if self.resolve_deep(&ty).has_vars() {
+                    self.copies.push((ty.clone(), name.clone(), self.line));
+                }
             }
-            Some(base) => self.expect(base, &ty, "the record after ..")?,
             None => {
                 let missing: Vec<&str> = def
                     .iter()
@@ -5620,6 +5883,39 @@ pub fn mentions_iter(def: &FnDef) -> bool {
     def.receiver.as_ref().is_some_and(names)
         || def.params.iter().any(|p| p.ty.as_ref().is_some_and(names))
         || def.ret.as_ref().is_some_and(names)
+}
+
+/// The records and enums `ty` names, anywhere in it.
+fn named_in(ty: &Ty, out: &mut Vec<Rc<str>>) {
+    match ty {
+        Ty::List(item) | Ty::Iter(item, _) => named_in(item, out),
+        Ty::Tuple(parts) => parts.iter().for_each(|p| named_in(p, out)),
+        Ty::Fn(params, ret, _) => {
+            params.iter().for_each(|p| named_in(p, out));
+            named_in(ret, out);
+        }
+        Ty::Named(name, args) => {
+            out.push(name.clone());
+            args.iter().for_each(|a| named_in(a, out));
+        }
+        _ => {}
+    }
+}
+
+/// Whether `ty` holds a type parameter.
+fn has_any_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) => true,
+        Ty::List(item) | Ty::Iter(item, _) => has_any_param(item),
+        Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(has_any_param),
+        Ty::Fn(params, ret, _) => has_any_param(ret) || params.iter().any(has_any_param),
+        _ => false,
+    }
+}
+
+/// Why `Name { ..base }` cannot be made: it would copy a resource.
+fn copied_resource(name: &str) -> String {
+    format!("..x copies the rest of x's fields, and a resource is not copied: give {name} every field")
 }
 
 /// Whether `name` says on purpose that it is not used: `_` or `_x`.

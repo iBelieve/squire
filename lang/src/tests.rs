@@ -3320,12 +3320,6 @@ fn iterators_are_used_once_where_they_are_made() {
         check("{ let it = evens(3); let f = fn() { it.sum() }; f() }"),
         "type error: a function cannot capture the Iter it: use it where it is made"
     );
-    // The functions a chain is given are compiled into its loop: they
-    // cannot suspend (not yet).
-    assert!(
-        check("[1, 2].iter().map(fn(x) { await yield_now(); x }).to_list()")
-            .starts_with("type error: it goes where a function that cannot suspend goes")
-    );
     assert_eq!(
         check("fn(x: Int) -> Iter<Int> { evens(x) }"),
         "type error: a closure cannot take or make an Iter yet: use a named function"
@@ -3644,9 +3638,222 @@ fn iterators_can_suspend_as_they_make_items() {
         run("print(await [1, 2].iter().sum())")[0],
         "type error: nothing after this `await` can suspend: remove the `await`"
     );
-    // The functions passed to a chain still cannot suspend (not yet).
-    assert!(
-        run("print([1].iter().map(fn(x) { await slow(x) }).to_list())")[0]
-            .starts_with("type error: it goes where a function that cannot suspend goes")
+    // The functions passed to a chain may suspend too: then its Iter does.
+    assert_eq!(
+        run("print(await [1, 2].iter().map(fn(x) { await slow(x * 10) }).to_list())"),
+        ["[10, 20]"]
+    );
+    assert_eq!(
+        run("print([1].iter().map(fn(x) { await slow(x) }).to_list())"),
+        [
+            "type error: Iter.to_list can suspend, so its call needs `await` before it: other tasks may run while it waits"
+        ]
+    );
+    assert_eq!(
+        run(
+            "print(await (0..9).iter().filter(fn(x) { await slow(x) % 3 == 0 }).find(fn(x) { await slow(x) > 2 }))"
+        ),
+        ["Some(3)"]
+    );
+    assert_eq!(
+        run(
+            "fn f(it: Iter<Int>, g: fn(Int) -> Int) -> Iter<Int> { it.map(g) }\nprint(f([1].iter(), fn(x) { x }).to_list(), await f([2].iter(), fn(x) { await slow(x) }).to_list())"
+        ),
+        ["f : fn(Iter<Int>, fn(Int) -> Int) -> Iter<Int>", "[1] [2]"]
+    );
+}
+
+#[test]
+fn generic_types() {
+    let pair = "record Pair<A, B> { first: A, second: B }";
+    assert_eq!(one(pair), "record Pair<A, B>");
+    assert_eq!(
+        eval(&[pair, "Pair { first: 1, second: \"one\" }"]),
+        ["Pair { first: 1, second: \"one\" } : Pair<Int, Str>"]
+    );
+    assert_eq!(
+        eval(&[pair, "Pair { first: 1, second: 2 }.second + 1"]),
+        ["3 : Int"]
+    );
+    // The type arguments can come from where it goes.
+    assert_eq!(
+        eval(&[
+            "record Stack<T> { items: List<T> }",
+            "let s: Stack<Str> = Stack { items: [] }",
+            "s"
+        ]),
+        ["Stack { items: [] } : Stack<Str>"]
+    );
+    assert_eq!(
+        eval(&[
+            "enum Maybe<T> { Just(T), Nothing }",
+            "let m: Maybe<Bool> = Nothing",
+            "m"
+        ]),
+        ["Nothing : Maybe<Bool>"]
+    );
+    assert_eq!(
+        eval(&[pair, "let p: Pair<Int, Str> = Pair { first: 1, second: 2 }"]),
+        ["type error: p should be Pair<Int, Str>, not Pair<Int, Int>"]
+    );
+    assert_eq!(
+        eval(&[pair, "fn f(p: Pair<Int>) -> Int { p.first }"]),
+        ["type error: Pair takes 2 type arguments"]
+    );
+    assert_eq!(
+        eval(&[pair, "fn f(p: Pair) -> Int { p.first }"]),
+        ["type error: Pair takes 2 type arguments"]
+    );
+    assert_eq!(
+        eval(&[
+            "record Box<T> { value: T }",
+            "[Box { value: 1 }, Box { value: \"a\" }]"
+        ]),
+        ["type error: item 1 of the list should be Box<Int>, not Box<Str>"]
+    );
+    // Every type parameter is used, and named apart from types.
+    assert_eq!(
+        one("record Tag<T> { name: Str }"),
+        "type error: Tag never uses its type parameter T: give a field or case a T, or leave T out"
+    );
+    assert_eq!(
+        one("record Box<Int> { value: Int }"),
+        "type error: Int is a type: name Box's type parameter something else, like Box<T>"
+    );
+    assert_eq!(
+        one("record Box<T, T> { value: T }"),
+        "syntax error: two type parameters named T"
+    );
+    // A type that holds itself passes its parameters on as they are, so
+    // it has a end.
+    assert_eq!(
+        one("enum Tree<T> { Leaf(T), Branch(List<Tree<T>>) }"),
+        "enum Tree<T>"
+    );
+    assert_eq!(
+        one("enum Nest<T> { Flat(T), Deep(Nest<List<T>>) }"),
+        "type error: Nest holds Nest<List<T>>, which holds Nest again: a type that holds itself passes its type parameters on as they are, like Nest<T>"
+    );
+    assert_eq!(
+        one("enum A<T> { Hold(B<T>), Stop }\nrecord B<T> { a: A<(T, T)> }"),
+        "type error: line 2: B holds A<(T, T)>, which holds B again: a type that holds itself passes its type parameters on as they are, like B<T>"
+    );
+    // A class holds no resource, through a type argument either.
+    assert_eq!(
+        eval(&[
+            "resource File { name: Str }",
+            "class Cell<T> { var value: T }",
+            "let c = Cell { value: File { name: \"a\" } }"
+        ]),
+        ["type error: a class cannot hold a resource (Cell<File>): make Cell a resource to hold one"]
+    );
+    // A record holding a resource through one is moved like one.
+    assert_eq!(
+        eval(&[
+            "resource File { name: Str }",
+            "record Box<T> { value: T }",
+            "fn f() { let b = Box { value: File { name: \"a\" } }\nlet c = b\nprint(b.value.name) }"
+        ]),
+        ["type error: line 3: b was moved on line 2, so it cannot be used after that"]
+    );
+    // ..base copies, so it cannot copy a resource a type argument holds.
+    assert_eq!(
+        eval(&[
+            "resource File { name: Str }",
+            "record Pair<A, B> { first: A, second: B }",
+            "fn f() { let p = Pair { first: 1, second: File { name: \"a\" } }\nlet q = Pair { first: 2, ..p } }"
+        ]),
+        [
+            "type error: line 2: ..x copies the rest of x's fields, and a resource is not copied: give Pair every field"
+        ]
+    );
+    // Types that hold each other with fixed type arguments end.
+    assert_eq!(
+        eval(&[
+            "record Person { name: Str, groups: List<Group<Person>> }\nrecord Group<T> { members: List<T>, owner: Option<Person> }",
+        ]),
+        ["record Person", "record Group<T>"]
+    );
+    assert_eq!(one("enum Tree<T> { Leaf(T), Ints(Tree<Int>) }"), "enum Tree<T>");
+    // A change to its type parameters is a change.
+    assert_eq!(
+        eval(&[
+            "record Box<T> { value: T }",
+            "fn get(b: Box<Int>) -> Int { b.value }",
+            "record Box<T, U> { value: T, other: U }"
+        ]),
+        ["type error: Box would change, but get uses it: redefine it too, in the same input"]
+    );
+    assert_eq!(
+        eval(&["record Box<T> { value: T }", ":show Box"]),
+        ["record Box<T> { value: T }"]
+    );
+}
+
+#[test]
+fn a_generic_type_asks_traits_of_its_arguments() {
+    let key = "trait Key { fn key(self) -> Int }\nimpl Key for Int { fn key(self) -> Int { self } }\nimpl Key for Str { fn key(self) -> Int { self.byte_len() } }";
+    let map = "record Map<K: Key, V> { keys: List<K>, values: List<V> }";
+    // Its methods have the traits without saying so.
+    let get = "fn Map<K, V>.get(self, key: K) -> Option<V> {\n  for i in 0..self.keys.len() {\n    if self.keys[i].key() == key.key() { return Some(self.values[i]) }\n  }\n  None\n}";
+    assert_eq!(
+        eval(&[
+            key,
+            map,
+            get,
+            "Map { keys: [\"a\", \"bb\"], values: [1, 2] }.get(\"xy\")"
+        ]),
+        ["Some(2) : Option<Int>"]
+    );
+    // A Map whose keys lack them is wrong where it is written or made.
+    assert_eq!(
+        eval(&[key, map, "Map { keys: [1.5], values: [1] }"]),
+        ["type error: Float does not implement Key: impl Key for Float { ... } adds it"]
+    );
+    assert_eq!(
+        eval(&[key, map, "fn f(_m: Map<Bool, Int>) -> Int { 0 }"]),
+        ["type error: Bool does not implement Key: impl Key for Bool { ... } adds it"]
+    );
+    // So do generic functions that take one, and their callers have it.
+    assert_eq!(
+        eval(&[
+            key,
+            map,
+            "fn size<K, V>(m: Map<K, V>) -> Int { m.keys.iter().map(fn(k) { k.key() }).sum() }",
+            "size(Map { keys: [3, 4], values: [\"x\", \"y\"] })"
+        ]),
+        ["7 : Int"]
+    );
+    // A type holding one asks the same of its own parameter.
+    assert_eq!(
+        eval(&[key, map, "record Index<K, V> { map: Map<K, V> }"]),
+        ["type error: K does not implement Key: require it, like <K: Key>"]
+    );
+    assert_eq!(
+        eval(&[key, map, "record Index<K: Key, V> { map: Map<K, V> }"]),
+        ["record Index<K, V>"]
+    );
+    // An enum's cases need them too.
+    assert_eq!(
+        eval(&[key, "enum Keyed<K: Key> { One(K), None2 }", "One(2.5)"]),
+        ["type error: Float does not implement Key: impl Key for Float { ... } adds it"]
+    );
+    assert_eq!(
+        one("record Box<T: Nope> { value: T }"),
+        "type error: unknown trait Nope"
+    );
+    assert_eq!(
+        eval(&["record P { x: Int }", "record Box<T: P> { value: T }"]),
+        ["type error: P is a type, not a trait: T must be a trait's, like T: Show"]
+    );
+    // Asking for other traits is a change.
+    assert_eq!(
+        eval(&[
+            key,
+            map,
+            "fn f(_m: Map<Int, Int>) -> Int { 0 }",
+            "record Map<K, V> { keys: List<K>, values: List<V> }"
+        ]),
+        ["type error: Map would change, but f uses it: redefine it too, in the same input"]
     );
 }

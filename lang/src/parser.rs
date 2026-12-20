@@ -311,6 +311,11 @@ impl Parser<'_> {
         let class = keyword == Tok::Class || resource;
         let record = keyword == Tok::Record || class;
         let name = self.name()?;
+        // `record Map<K: Key, V> { ... }`: its type parameters, and the
+        // traits each must have.
+        let mut generics = Vec::new();
+        let mut bounds = Vec::new();
+        self.type_params(&mut generics, &mut bounds)?;
         self.expect(&Tok::LBrace)?;
         let mut names: Vec<Rc<str>> = Vec::new();
         let mut fields = Vec::new();
@@ -351,6 +356,8 @@ impl Parser<'_> {
         let end = self.tokens[self.at - 1].pos + 1;
         Ok(Rc::new(TypeDef {
             name,
+            generics,
+            bounds,
             body: if resource {
                 TypeBody::Resource(fields)
             } else if class {
