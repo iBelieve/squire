@@ -3544,6 +3544,25 @@ fn generic_types() {
         ]),
         ["type error: line 3: b was moved on line 2, so it cannot be used after that"]
     );
+    // ..base copies, so it cannot copy a resource a type argument holds.
+    assert_eq!(
+        eval(&[
+            "resource File { name: Str }",
+            "record Pair<A, B> { first: A, second: B }",
+            "fn f() { let p = Pair { first: 1, second: File { name: \"a\" } }\nlet q = Pair { first: 2, ..p } }"
+        ]),
+        [
+            "type error: line 2: ..x copies the rest of x's fields, and a resource is not copied: give Pair every field"
+        ]
+    );
+    // Types that hold each other with fixed type arguments end.
+    assert_eq!(
+        eval(&[
+            "record Person { name: Str, groups: List<Group<Person>> }\nrecord Group<T> { members: List<T>, owner: Option<Person> }",
+        ]),
+        ["record Person", "record Group<T>"]
+    );
+    assert_eq!(one("enum Tree<T> { Leaf(T), Ints(Tree<Int>) }"), "enum Tree<T>");
     // A change to its type parameters is a change.
     assert_eq!(
         eval(&[

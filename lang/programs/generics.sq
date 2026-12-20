@@ -124,3 +124,20 @@ print(m.get(5))
 print(total(m))
 let n: Map<Str, Bool> = Map { keys: [], values: [] }
 print(n.with("abc", true).get("xyz"))
+---
+// Types holding each other with fixed type arguments.
+record Person { name: Str, groups: List<Group<Person>> }
+record Group<T> { members: List<T>, owner: Option<Person> }
+enum Tree<T> { Leaf(T), Sizes(Tree<Int>) }
+let ada = Person { name: "Ada", groups: [] }
+let g = Group { members: [ada], owner: Some(ada) }
+let alan = Person { name: "Alan", groups: [g] }
+print(alan.groups[0].members[0].name)
+let t: Tree<Str> = Sizes(Leaf(3))
+match t {
+    Leaf(s) => print(s),
+    Sizes(inner) => match inner {
+        Leaf(n) => print(n + 1),
+        Sizes(_) => print("deeper"),
+    },
+}

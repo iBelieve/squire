@@ -425,6 +425,10 @@ pub struct Checker {
     /// Generic classes made in the current statement: none may hold a
     /// resource through a type argument, as no class may.
     class_args: Vec<Ty>,
+    /// Generic records made with `..base` in the current statement, with
+    /// the line: none may turn out to hold a resource, which `..` would
+    /// copy.
+    copies: Vec<(Ty, Rc<str>, u32)>,
     /// Lent variables moved while their type was still unknown, with the
     /// line: once the statement is checked, none may be a resource.
     lent_moves: Vec<(Ty, Rc<str>, u32)>,
@@ -642,6 +646,7 @@ impl Checker {
         self.diverges = false;
         self.instances.clear();
         self.class_args.clear();
+        self.copies.clear();
         self.lent_moves.clear();
         self.lent_places.clear();
         self.walked.clear();
@@ -3107,7 +3112,8 @@ impl Checker {
     }
 
     /// A type in `ty` that holds the type `name` (or is it) and takes a
-    /// type argument that is not a bare type parameter.
+    /// type argument that holds a type parameter but is not one: then
+    /// each copy of `name` holds a bigger one. (`Tree<Int>` is fine.)
     fn growing(&self, ty: &Ty, name: &Rc<str>) -> Option<Ty> {
         match ty {
             Ty::List(item) | Ty::Iter(item, _) => self.growing(item, name),
@@ -3117,7 +3123,8 @@ impl Checker {
                 .chain(std::iter::once(&**ret))
                 .find_map(|p| self.growing(p, name)),
             Ty::Named(n, args) => {
-                if args.iter().any(|a| !matches!(a, Ty::Param(_))) && self.holds_type(n, name) {
+                let grows = |a: &Ty| !matches!(a, Ty::Param(_)) && has_any_param(a);
+                if args.iter().any(grows) && self.holds_type(n, name) {
                     return Some(ty.clone());
                 }
                 args.iter().find_map(|a| self.growing(a, name))
@@ -3412,6 +3419,12 @@ impl Checker {
             if self.affine(&ty) {
                 self.line = line;
                 return Err(lent_error(&name));
+            }
+        }
+        for (ty, name, line) in std::mem::take(&mut self.copies) {
+            if self.affine(&ty) {
+                self.line = line;
+                return Err(copied_resource(&name));
             }
         }
         for ty in std::mem::take(&mut self.class_args) {
@@ -4592,12 +4605,17 @@ impl Checker {
             self.consume(value, field_ty)?;
         }
         match base {
-            Some(_) if self.affine(&ty) => {
-                return Err(format!(
-                    "..x copies the rest of x's fields, and a resource is not copied: give {name} every field"
-                ));
+            Some(base) => {
+                self.expect(base, &ty, "the record after ..")?;
+                // A generic record's type arguments may be known only
+                // later in the statement: checked then too.
+                if self.affine(&ty) {
+                    return Err(copied_resource(name));
+                }
+                if self.resolve_deep(&ty).has_vars() {
+                    self.copies.push((ty.clone(), name.clone(), self.line));
+                }
             }
-            Some(base) => self.expect(base, &ty, "the record after ..")?,
             None => {
                 let missing: Vec<&str> = def
                     .iter()
@@ -5530,4 +5548,20 @@ fn named_in(ty: &Ty, out: &mut Vec<Rc<str>>) {
         }
         _ => {}
     }
+}
+
+/// Whether `ty` holds a type parameter.
+fn has_any_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) => true,
+        Ty::List(item) | Ty::Iter(item, _) => has_any_param(item),
+        Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(has_any_param),
+        Ty::Fn(params, ret, _) => has_any_param(ret) || params.iter().any(has_any_param),
+        _ => false,
+    }
+}
+
+/// Why `Name { ..base }` cannot be made: it would copy a resource.
+fn copied_resource(name: &str) -> String {
+    format!("..x copies the rest of x's fields, and a resource is not copied: give {name} every field")
 }
