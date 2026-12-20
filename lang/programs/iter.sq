@@ -203,7 +203,7 @@ fn work(tag: Str) -> Int {
 print(await at_once([fn() { await work("a") }, fn() { await work("b") }]))
 ---
 // A list cannot change while an Iter walks it.
-let xs = [1, 2, 3]
+var xs = [1, 2, 3]
 print(xs.iter().map(fn(x) { x + 1 }).to_list())
 for x in xs.iter() {
     xs.push(x)

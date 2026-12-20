@@ -288,21 +288,21 @@ fn chain(n: Int) -> Option<Node> {
     print("made")
 }
 ---
-// What an if without an else, or a loop body, ends with drops there.
+// What an if without an else, or a loop body, drops ends there.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
 fn make(n: Str) -> File { File { name: n } }
 fn f() -> Int {
-    if true { make("if") }
+    if true { drop(make("if")) }
     let kept = make("local")
-    if true { kept }
+    if true { drop(kept) }
     print("after the ifs")
     var i = 0
     while i < 2 {
         i += 1
-        make("while {i}")
+        drop(make("while {i}"))
     }
-    for j in 0..2 { make("for {j}") }
+    for j in 0..2 { drop(make("for {j}")) }
     0
 }
 print(f())

@@ -13,7 +13,7 @@ fn List<T>.contains(self, item: T) -> Bool {
 }
 
 fn List<T>.reverse(self) -> List<T> {
-    let out = []
+    var out = []
     var i = self.len()
     while i > 0 {
         i -= 1
@@ -151,7 +151,7 @@ fn Iter<T>.all(self, test: fn(T) -> Bool) -> Bool {
 }
 
 fn Iter<T>.to_list(self) -> List<T> {
-    let out = []
+    var out = []
     for x in self {
         out.push(x)
     }
@@ -243,8 +243,8 @@ fn Char.len_utf8(self) -> Int {
 //     b.push(str(x))
 //     b.to_str()
 
-record StrBuilder {
-    bytes: Bytes,
+class StrBuilder {
+    var bytes: Bytes
 }
 
 fn StrBuilder.new() -> StrBuilder {
@@ -384,7 +384,7 @@ fn Str.trim(self) -> Str {
 // The string's lines: cut at each \n, without a \r before it, and with
 // no empty last line after a final \n.
 fn Str.lines(self) -> List<Str> {
-    let out = []
+    var out = []
     var start = 0
     var i = 0
     while i < self.byte_len() {

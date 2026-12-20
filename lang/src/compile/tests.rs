@@ -195,13 +195,13 @@ fn string_errors() {
 fn lists() {
     agree(
         r#"
-let xs = [3, 1, 2]
+var xs = [3, 1, 2]
 xs.push(5)
 print(xs, xs.len(), xs[0], xs.pop(), xs)
 xs[1] = 10
 xs[2] += 5
 print(xs, xs + [7], xs.sort(), xs.slice(1, 3), list(0..4), list(xs) == xs)
-let ys: List<Float> = []
+var ys: List<Float> = []
 ys.push(2.5)
 ys.push(-1.0)
 print(ys.sort(), ys.iter().map(fn(y) { y * 2.0 }).to_list(), [[1], [2, 3]], [true, false], [nil])
@@ -220,8 +220,8 @@ print((0..10).len(), (2..5)[1], list(5..2))
 fn list_errors() {
     for program in [
         "print([1, 2][2])",
-        "let xs = [1]\nxs[-1] = 3",
-        "let xs: List<Int> = []\nprint(xs.pop())",
+        "var xs = [1]\nxs[-1] = 3",
+        "var xs: List<Int> = []\nprint(xs.pop())",
         "print([1, 2].slice(0, 3))",
         "print((0..3)[3])",
         "assert(1 > 2, \"one is not more than two\")",
@@ -285,7 +285,7 @@ print(add5(1), [1, 2, 3].iter().map(adder(10)).to_list())
 fn apply(f: fn(Int) -> Int, x: Int) -> Int { await f(x) }
 fn square(x: Int) -> Int { x * x }
 print(apply(square, 7), apply(fn(x) { x - 1 }, 7))
-let fs = []
+var fs = []
 for i in 0..3 { fs.push(fn() { i * 100 }) }
 print(fs.iter().map(fn(f) { f() }).to_list())
 fn outer() -> Int {
@@ -462,7 +462,7 @@ print(fact(20))
 fn shadow() -> Int {
     let x = 1
     let f = fn() { x }
-    let g = { let x = 2; fn() { x } }
+    let g = { let y = 2; fn() { y } }
     f() * 10 + g()
 }
 print(shadow())
@@ -482,13 +482,19 @@ fn bit_operators_on_int() {
 #[test]
 fn loops_walk_lists_in_place() {
     // Changing the list through another name fails as it runs.
-    let (lines, error) = agree("var xs = [1, 2, 3]\nvar ys = xs\nfor x in xs { print(x)\nys[2] = 99 }");
+    let (lines, error) = agree(
+        "fn same(xs: List<Int>) -> List<Int> { xs }\nvar xs = [1, 2, 3]\nvar ys = same(xs)\nfor x in xs { print(x)\nys[2] = 99 }",
+    );
     assert_eq!(lines, ["1"]);
     assert!(error.is_some());
-    let (_, error) = agree("var xs = [1, 2, 3]\nvar ys = xs\nfor x in xs { if x == 2 { ys.pop() } }");
+    let (_, error) = agree(
+        "fn same(xs: List<Int>) -> List<Int> { xs }\nvar xs = [1, 2, 3]\nvar ys = same(xs)\nfor x in xs { if x == 2 { let _ = ys.pop() } }",
+    );
     assert!(error.is_some());
     // Once the loop ends, it can change again.
-    agree("var xs = [1, 2, 3]\nvar ys = xs\nfor x in xs { if x == 2 { break } }\nys.push(4)\nprint(xs)");
+    agree(
+        "fn same(xs: List<Int>) -> List<Int> { xs }\nvar xs = [1, 2, 3]\nvar ys = same(xs)\nfor x in xs { if x == 2 { break } }\nys.push(4)\nprint(xs)",
+    );
 }
 
 #[test]
@@ -506,7 +512,7 @@ fn printing_has_the_interpreters_limits() {
     // Long text is cut at 64 KiB, quickly.
     agree("let s = str(list(0..200000))\nprint(s.byte_len(), s.byte_slice(s.byte_len() - 10, s.byte_len()))");
     agree(
-        "let s = str((0..30000).iter().map(fn(i) { \"ü\" }).to_list())\nprint(s.char_len(), s.substring(s.char_len() - 5, s.char_len()))",
+        "let s = str((0..30000).iter().map(fn(_) { \"ü\" }).to_list())\nprint(s.char_len(), s.substring(s.char_len() - 5, s.char_len()))",
     );
     // Deep records and cases are cut at depth 100.
     agree(
@@ -602,7 +608,7 @@ print([Red.eq(Red), Red.ne(Red), Red.ne(Green)])
 trait Each { fn each<U>(self, f: fn(Int) -> U) -> List<U> }
 impl Each for Range {
   fn each<U>(self, f: fn(Int) -> U) -> List<U> {
-    let out = []
+    var out = []
     for i in self { out.push(await f(i)) }
     out
   }
@@ -623,9 +629,9 @@ fn bigger_programs() {
         r#"
 // Primes by sieve.
 fn primes(n: Int) -> List<Int> {
-    let sieve = []
-    for i in 0..n { sieve.push(true) }
-    let out = []
+    var sieve = []
+    for _ in 0..n { sieve.push(true) }
+    var out = []
     for i in 2..n {
         if sieve[i] {
             out.push(i)
@@ -643,7 +649,7 @@ print(ps.len(), ps[ps.len() - 1], ps.slice(0, 10))
 
 // Words.
 let text = "the quick brown fox jumps over the lazy dog the end"
-let counts: List<Str> = []
+var counts: List<Str> = []
 for w in text.split(" ").sort() {
     if !counts.contains(w) { counts.push(w) }
 }
@@ -662,26 +668,20 @@ fn insert(t: Tree, v: Int) -> Tree {
         }
     }
 }
-fn walk(t: Tree, out: List<Int>) {
+fn walk(t: Tree) -> List<Int> {
     match t {
-        Leaf => nil
-        Node(b) => {
-            walk(b.left, out)
-            out.push(b.value)
-            walk(b.right, out)
-        }
+        Leaf => []
+        Node(b) => walk(b.left) + [b.value] + walk(b.right)
     }
 }
 var tree = Leaf
 for v in [50, 30, 70, 20, 40, 60, 80, 35] { tree = insert(tree, v) }
-let sorted = []
-walk(tree, sorted)
-print(sorted)
+print(walk(tree))
 print(insert(Leaf, 1))
 
 // Floats.
 var x = 1.0
-for i in 0..20 { x = x * 1.5 + 0.25 }
+for _ in 0..20 { x = x * 1.5 + 0.25 }
 print(x, x.sqrt(), float(int(x)), x / 3.0, [2.5, -0.0, 0.0, -1.5].sort())
 "#,
     );
@@ -693,7 +693,7 @@ fn deep_recursion_and_big_lists() {
         r#"
 fn depth(n: Int) -> Int { if n == 0 { 0 } else { 1 + depth(n - 1) } }
 print(depth(150))
-let xs = []
+var xs = []
 for i in 0..100000 { xs.push(i * 7 % 1000) }
 let sorted = xs.sort()
 print(xs.len(), sorted[0], sorted[99999], xs.iter().sum())
@@ -1620,7 +1620,13 @@ fn many_sums_share_their_locals() {
 
 #[test]
 fn a_function_that_suspends_saves_at_most_so_many_locals() {
-    let lets: String = (0..10_001).map(|i| format!("    let a{i} = {i}\n")).collect();
+    // Each but a0 is named _a{i}, so it need not be used.
+    let lets: String = (0..10_001)
+        .map(|i| match i {
+            0 => "    let a0 = 0\n".to_string(),
+            i => format!("    let _a{i} = {i}\n"),
+        })
+        .collect();
     let source = format!("fn big() -> Int {{\n    await yield_now()\n{lets}    a0\n}}\nprint(await big())\n");
     let Err(e) = super::module(&source) else {
         panic!("it compiled")
