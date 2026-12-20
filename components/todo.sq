@@ -29,5 +29,5 @@ fn finish(id: U32) -> Result<Item, Str> {
 }
 
 fn all() -> Result<List<Item>, Str> {
-    Ok(items)
+    Ok(list(items))
 }

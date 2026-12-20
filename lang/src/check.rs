@@ -248,6 +248,23 @@ struct Local {
     /// An `own` parameter: the function owns what it holds, so a list in
     /// it may change.
     own: bool,
+    /// The list (or Bytes) in it is lent: a plain parameter's, or an item
+    /// of a list that can change. It cannot change here, but it may
+    /// change later through another name, so it cannot be kept.
+    lends_list: Option<Lender>,
+    /// The line of a function in it that uses it (captures it): a list in
+    /// a `var` the function uses cannot move, as the function could
+    /// still change it.
+    captured: Option<u32>,
+}
+
+/// Who lent a local its list: see [`Local::lends_list`].
+#[derive(Clone, Copy)]
+enum Lender {
+    /// The function's caller, through a plain parameter.
+    Caller,
+    /// The list a loop walks: the local is one of its items.
+    Loop,
 }
 
 impl Local {
@@ -260,6 +277,8 @@ impl Local {
             used: false,
             changed: false,
             own: false,
+            lends_list: None,
+            captured: None,
         }
     }
 }
@@ -438,7 +457,7 @@ pub struct Checker {
     instances: Vec<Ty>,
     /// Lent variables moved while their type was still unknown, with the
     /// line: once the statement is checked, none may be a resource.
-    lent_moves: Vec<(Ty, Rc<str>, u32)>,
+    lent_moves: Vec<(Ty, Rc<str>, u32, Option<Lender>)>,
     /// The places lent to the match arms being checked, as a variable and
     /// its fields: `self.file`.
     lent_places: Vec<(Path, &'static str)>,
@@ -1937,9 +1956,18 @@ impl Checker {
                         "{name} is an Iter, and line {line} used it: an Iter is used once, so make another"
                     ));
                 }
-                return Err(format!(
-                    "{name} was moved on line {line}, so it cannot be used after that"
-                ));
+                // A list that can change has one name at a time.
+                let copy = match self.resolve(&local.ty) {
+                    Ty::List(item) if !self.affine(&item) => Some("list"),
+                    Ty::Bytes => Some("bytes"),
+                    _ => None,
+                };
+                return Err(match copy {
+                    Some(copy) => format!(
+                        "{name} was moved on line {line}, so it cannot be used after that: to keep using it, move a copy there: {copy}({name})"
+                    ),
+                    None => format!("{name} was moved on line {line}, so it cannot be used after that"),
+                });
             }
             if self.fns.last().is_some_and(|f| depth < f.base) && self.affine(&local.ty) {
                 return Err(format!(
@@ -1954,6 +1982,14 @@ impl Checker {
                     ));
                 }
                 self.moved.insert((depth, Rc::from(name)), self.line);
+            }
+            // A function using a variable from around it: its list
+            // cannot move out of it any more.
+            if self.fns.last().is_some_and(|f| depth < f.base) {
+                let line = self.line;
+                if let Some(local) = self.scopes[depth].get_mut(name) {
+                    local.captured.get_or_insert(line);
+                }
             }
         }
         if self.local_at(name).is_none()
@@ -3133,15 +3169,22 @@ impl Checker {
     /// parameter or a case, or out of its block. If it is a resource in a
     /// variable, the variable is done with.
     fn consume(&mut self, expr: &Expr, ty: &Ty) -> Checked<()> {
+        if !self.affine(ty)
+            && let Some(copy) = self.list_like(expr, ty)
+        {
+            return self.move_list(expr, copy);
+        }
         if !self.affine(ty) {
             // A lent variable of a type not known yet may turn out to be
             // a resource: check it again once the statement is done.
             if let Expr::Var(name) = expr
                 && let Some((_, local)) = self.local_at(name)
-                && local.lent
+                && (local.lent || local.lends_list.is_some())
                 && matches!(self.resolve(ty), Ty::Var(_))
             {
-                self.lent_moves.push((ty.clone(), name.clone(), self.line));
+                let lender = local.lends_list;
+                self.lent_moves
+                    .push((ty.clone(), name.clone(), self.line, lender));
             }
             return Ok(());
         }
@@ -3287,10 +3330,16 @@ impl Checker {
     /// Fail if a generic function was given a resource for a type
     /// parameter in the statement just checked.
     fn check_instances(&mut self) -> Checked<()> {
-        for (ty, name, line) in std::mem::take(&mut self.lent_moves) {
+        for (ty, name, line, lender) in std::mem::take(&mut self.lent_moves) {
             if self.affine(&ty) {
                 self.line = line;
                 return Err(lent_error(&name));
+            }
+            if let Some(lender) = lender
+                && let Ty::List(_) | Ty::Bytes = self.resolve(&ty)
+            {
+                self.line = line;
+                return Err(lent_list_error(&name, &name, lender, self.copy_of(&ty), &name));
             }
         }
         for ty in std::mem::take(&mut self.instances) {
@@ -3611,14 +3660,15 @@ impl Checker {
         Ok(())
     }
 
-    /// Fail if `name`, being given `value` of type `ty`, would share a
-    /// list (or Bytes) with another name that can change it, or (when
-    /// `changes`: a var, or a class's var field) could change it itself:
-    /// changing one would change the other, and a frozen list would
-    /// change after all. A list that cannot change may have many names.
+    /// Fail if `name`, being given `value` of type `ty`, could change
+    /// (`changes`: a var, or a class's var field) a list (or Bytes) that
+    /// never changes: changing one would change the other, and a frozen
+    /// list would change after all. A list that can change moves instead,
+    /// or must be copied ([`Self::move_list`]); one that cannot change may
+    /// have many names.
     fn not_shared(&mut self, name: &str, value: &Expr, ty: &Ty, changes: bool) -> Checked<()> {
         // A list of resources moves: the old name cannot be used again.
-        if self.affine(ty) {
+        if !changes || self.affine(ty) {
             return Ok(());
         }
         let copy = match self.resolve(ty) {
@@ -3627,21 +3677,111 @@ impl Checker {
             _ => return Ok(()),
         };
         for place in tails(value) {
-            if !changes && self.list_frozen(place)?.is_some() {
+            if self.list_frozen(place)?.is_none() {
                 continue;
             }
             let Some(path) = place_path(place) else {
                 continue;
             };
             let shown = show_path(&path);
-            let arg = if path.1.iter().any(|f| &**f == "[]") {
-                "..."
-            } else {
-                &shown
-            };
+            let arg = copy_arg(&path);
             return Err(format!(
                 "{name} would share its list with {shown}, so changing one would change both: copy it with {copy}({arg})"
             ));
+        }
+        Ok(())
+    }
+
+    /// Who lends the items of the list at `list` that are lists too, if
+    /// they may change after a name for one is taken: each is one of the
+    /// list's places that can change, or the list is lent. A list made
+    /// just now, or one that never changes, gives its items away.
+    fn item_lender(&mut self, list: &Expr) -> Checked<Option<Lender>> {
+        let Some((root, fields)) = place_path(list) else {
+            return Ok(None);
+        };
+        if fields.iter().all(|f| &**f == "[]")
+            && let Some((_, local)) = self.local_at(&root)
+            && local.lends_list.is_some()
+        {
+            return Ok(Some(Lender::Loop));
+        }
+        Ok(match self.list_frozen(list)? {
+            Some(_) => None,
+            None => Some(Lender::Loop),
+        })
+    }
+
+    /// `ty` as a list (or Bytes) that is not a list of resources: the
+    /// function that copies it, `list` or `bytes`.
+    fn list_like(&self, expr: &Expr, ty: &Ty) -> Option<&'static str> {
+        let ty = match self.resolve(ty) {
+            // A variable's type may be known when the slot's is not yet.
+            Ty::Var(_) => match expr {
+                Expr::Var(name) => self.resolve(&self.local_at(name)?.1.ty),
+                _ => return None,
+            },
+            ty => ty,
+        };
+        match ty {
+            Ty::List(item) if !self.affine(&item) => Some("list"),
+            Ty::Bytes => Some("bytes"),
+            _ => None,
+        }
+    }
+
+    /// The function that copies a value of `ty`: `bytes` or `list`.
+    fn copy_of(&self, ty: &Ty) -> &'static str {
+        match self.resolve(ty) {
+            Ty::Bytes => "bytes",
+            _ => "list",
+        }
+    }
+
+    /// The list (or Bytes) `expr` gives gets a second name: a variable,
+    /// a field, an item, an own parameter, or the code a block's value
+    /// goes to. A list that can change has one name at a time, so the
+    /// name it has moves: a `var` (or `own` parameter) holding it is done
+    /// with until it is assigned again. A list in any other place that
+    /// can change (a global var, a class's var field, an item of a list
+    /// that can change) stays there: copy it. A lent list cannot be kept.
+    /// A list that never changes may have many names.
+    fn move_list(&mut self, expr: &Expr, copy: &str) -> Checked<()> {
+        for place in tails(expr) {
+            let Some(path) = place_path(place) else {
+                continue;
+            };
+            let (root, fields) = &path;
+            let items_only = fields.iter().all(|f| &**f == "[]");
+            let shown = show_path(&path);
+            let arg = copy_arg(&path);
+            if let Some((depth, local)) = self.local_at(root) {
+                if items_only && let Some(lender) = local.lends_list {
+                    return Err(lent_list_error(&shown, root, lender, copy, &arg));
+                }
+                if fields.is_empty() && (local.kind == Kind::Var || local.own) {
+                    if let Some(line) = local.captured {
+                        return Err(format!(
+                            "{root} is used by the function on line {line}, which could still change it, so the {} cannot move out of {root}: keep a copy: {copy}({root})",
+                            noun(copy)
+                        ));
+                    }
+                    self.moved.insert((depth, root.clone()), self.line);
+                    continue;
+                }
+            }
+            if self.list_frozen(place)?.is_some() {
+                continue;
+            }
+            return Err(if self.local_at(root).is_none() && fields.is_empty() {
+                format!("{root} is a global var, so what it holds stays in it: keep a copy: {copy}({arg})")
+            } else if items_only {
+                format!(
+                    "{shown} is an item of a list that can change, so it stays there: keep a copy: {copy}({arg})"
+                )
+            } else {
+                format!("{shown} is a var field, so what it holds stays in it: keep a copy: {copy}({arg})")
+            });
         }
         Ok(())
     }
@@ -3960,6 +4100,9 @@ impl Checker {
             }
             let mut local = Local::new(ty.clone(), Kind::Let, !param.own, line);
             local.own = param.own;
+            if !param.own {
+                local.lends_list = Some(Lender::Caller);
+            }
             scope.insert(param.name.clone(), local);
         }
         self.scopes.push(scope);
@@ -4353,9 +4496,19 @@ impl Checker {
                     Ty::List(_) if !owns => self.walked_place(iter),
                     _ => None,
                 };
+                // An item that is itself a list, of a list that can change
+                // (or is lent), is lent to the body: it could change after.
+                let lends_list = match self.resolve(&iter_ty) {
+                    Ty::List(_) if !owns && matches!(self.resolve(&item), Ty::List(_) | Ty::Bytes) => {
+                        self.item_lender(iter)?
+                    }
+                    _ => None,
+                };
                 self.not_shadowing(name, true)?;
                 let mut scope = HashMap::new();
-                scope.insert(name.clone(), Local::new(item, Kind::Let, owns, self.line));
+                let mut local = Local::new(item, Kind::Let, owns, self.line);
+                local.lends_list = lends_list;
+                scope.insert(name.clone(), local);
                 self.loop_body(|c| {
                     let pushed = lent_place.is_some();
                     if let Some(path) = lent_place {
@@ -5486,6 +5639,38 @@ fn root_var(expr: &Expr) -> Option<&Rc<str>> {
 
 fn lent_error(name: &str) -> String {
     format!("{name} is lent to this function, which cannot keep it or give it away: take it with own {name}")
+}
+
+/// `name`'s list (or Bytes, if `copy` is `bytes`) is lent, so it cannot
+/// be kept.
+fn lent_list_error(shown: &str, root: &str, lender: Lender, copy: &str, arg: &str) -> String {
+    match lender {
+        Lender::Caller => format!(
+            "{shown} is lent to this function, which cannot keep the {} or give it a second name: take it with own {root}, or keep a copy: {copy}({arg})",
+            noun(copy)
+        ),
+        Lender::Loop => format!(
+            "{root} is an item of a list that can change, so it cannot be kept or given a second name: keep a copy: {copy}({arg})"
+        ),
+    }
+}
+
+/// What the function `copy` copies: a list, or Bytes.
+fn noun(copy: &str) -> &'static str {
+    match copy {
+        "bytes" => "Bytes",
+        _ => "list",
+    }
+}
+
+/// What to show as the argument of a copy of the list at `path`: the
+/// place, unless it is an item of a list (its index is not known here).
+fn copy_arg(path: &Path) -> String {
+    if path.1.iter().any(|f| &**f == "[]") {
+        "...".into()
+    } else {
+        show_path(path)
+    }
 }
 
 /// A place as a variable and the fields under it: `p.a.b`.
