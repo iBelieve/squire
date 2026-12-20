@@ -45,6 +45,7 @@ pub mod ast;
 pub mod builtins;
 pub mod check;
 pub mod compile;
+pub mod diag;
 pub mod effects;
 pub mod export;
 pub mod interp;

@@ -26,6 +26,8 @@ pub struct Session {
     interp: Interp,
     /// The globals and types the prelude defined.
     prelude: BTreeSet<Rc<str>>,
+    /// The last syntax or type error shown, for `:explain`.
+    last_error: Option<(crate::diag::Kind, String)>,
 }
 
 impl Default for Session {
@@ -34,6 +36,7 @@ impl Default for Session {
             checker: Checker::default(),
             interp: Interp::default(),
             prelude: BTreeSet::new(),
+            last_error: None,
         };
         let block = parse(PRELUDE).expect("the prelude parses");
         let out = session.run(&block, true);
@@ -103,6 +106,7 @@ const COMMANDS: &[&str] = &[
     "  :defs        what you have defined, and their types",
     "  :show NAME   the source of a function",
     "  :type EXPR   the type of an expression, without running it",
+    "  :explain     why the last error is one, and how to fix it (:explain CODE, :explain all)",
     "  :reset       forget your definitions",
 ];
 
@@ -115,6 +119,20 @@ impl Session {
         if let Some(command) = trimmed.strip_prefix(':') {
             return Outcome::Done(self.command(command));
         }
+        let outcome = self.eval_code(source, trimmed);
+        if let Outcome::Done(lines) = &outcome {
+            for line in lines {
+                if let Some(message) = line.strip_prefix("type error: ") {
+                    self.last_error = Some((crate::diag::Kind::Type, message.into()));
+                } else if let Some(message) = line.strip_prefix("syntax error: ") {
+                    self.last_error = Some((crate::diag::Kind::Syntax, message.into()));
+                }
+            }
+        }
+        outcome
+    }
+
+    fn eval_code(&mut self, source: &str, trimmed: &str) -> Outcome {
         let multiline = trimmed.contains('\n');
         match parse(source) {
             Err(e) if e.incomplete && !source.ends_with('\n') => Outcome::Incomplete,
@@ -290,6 +308,28 @@ impl Session {
                 },
                 Err(e) => vec![format!("syntax error: {}", e.message)],
             },
+            "explain" => {
+                use crate::diag;
+                let code = match (arg, &self.last_error) {
+                    ("all", _) => {
+                        return diag::all()
+                            .map(|code| format!("  {:<18} {}", code.name, code.title))
+                            .collect();
+                    }
+                    ("", Some((kind, message))) => diag::classify(*kind, message),
+                    ("", None) => {
+                        return vec![
+                            "no error to explain yet: :explain CODE explains one (:explain all lists them)"
+                                .into(),
+                        ];
+                    }
+                    (name, _) => match diag::find(name) {
+                        Some(code) => code,
+                        None => return vec![format!("no code named {name}: :explain all lists them")],
+                    },
+                };
+                diag::explain(code).lines().map(String::from).collect()
+            }
             "reset" => {
                 self.interp.start();
                 let dropped = self.interp.drop_globals();

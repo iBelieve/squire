@@ -407,6 +407,10 @@ pub struct Checker {
     /// Why the top-level code being checked must not suspend, if it must
     /// not: a module's.
     pub top_never: Option<String>,
+    /// While checking for every error (`check_program_all`): the errors
+    /// found so far, each with its line. A top-level statement with an
+    /// error is skipped, and checking goes on with the next.
+    collected: Option<Vec<(u32, String)>>,
     /// Why the last unification failed, if an effect made it.
     eff_error: Option<String>,
     /// The calls of this input, to check once effects are solved that
@@ -649,8 +653,30 @@ impl Checker {
     }
 
     /// Check a top-level `program`. On success its globals are defined;
-    /// on failure nothing changes.
+    /// on failure nothing changes, and the error is the first found.
     pub fn check_program(&mut self, program: &Block) -> Result<Vec<Shown>, TypeError> {
+        self.collected = None;
+        self.check_top(program).map_err(|mut errors| errors.remove(0))
+    }
+
+    /// Check a top-level `program` for every error, not only the first:
+    /// a top-level statement (a function, say) with an error is skipped,
+    /// and the next is checked. The errors come in line order. On success
+    /// its globals are defined; on failure nothing changes.
+    ///
+    /// The checks over the whole input (which calls need `await`, integer
+    /// literals that fit no type, trait obligations, Iters that recurse)
+    /// run only once no statement has an error: a skipped statement
+    /// leaves them too little to go on, and they would report errors that
+    /// only follow from it.
+    pub fn check_program_all(&mut self, program: &Block) -> Result<Vec<Shown>, Vec<TypeError>> {
+        self.collected = Some(Vec::new());
+        let result = self.check_top(program);
+        self.collected = None;
+        result
+    }
+
+    fn check_top(&mut self, program: &Block) -> Result<Vec<Shown>, Vec<TypeError>> {
         let saved = self.save();
         if let Some((_, now)) = &mut self.recording {
             *now = Recorded::default();
@@ -678,6 +704,9 @@ impl Checker {
         self.user = User::Now;
         self.line = program.stmts.first().map_or(1, |s| s.line);
         let result = match self.top(program) {
+            // Errors found and skipped: the passes over the whole input
+            // would only find more of the same.
+            Ok(_) if self.collected.as_ref().is_some_and(|c| !c.is_empty()) => Err(String::new()),
             Ok((shown, used_at)) => self
                 .settle_ints()
                 .and_then(|()| self.solve_effects())
@@ -696,11 +725,19 @@ impl Checker {
                 if let Some((_, now)) = &mut self.recording {
                     *now = Recorded::default();
                 }
+                let mut errors: Vec<TypeError> = match self.collected.take() {
+                    Some(found) if !found.is_empty() => found
+                        .into_iter()
+                        .map(|(line, message)| TypeError { line, message })
+                        .collect(),
+                    _ => vec![TypeError {
+                        line: self.line,
+                        message,
+                    }],
+                };
+                errors.sort_by_key(|e| e.line);
                 self.restore(saved);
-                Err(TypeError {
-                    line: self.line,
-                    message,
-                })
+                Err(errors)
             }
         }
     }
@@ -717,110 +754,181 @@ impl Checker {
         let mut shown = Vec::new();
         let mut used_at = BTreeMap::new();
         for (i, stmt) in program.stmts.iter().enumerate() {
-            self.line = stmt.line;
-            self.uses.clear();
-            // The globals this statement defines whose code reads what
-            // it uses again later; none if code it stores could be
-            // anywhere (an expression or an assignment).
-            let mut users: Option<Vec<Rc<str>>> = Some(Vec::new());
-            self.user = match &stmt.kind {
-                StmtKind::Let(..) | StmtKind::Fn(_) | StmtKind::Unpack(..) => {
-                    User::Global(defined_names(&stmt.kind)[0].clone())
-                }
-                StmtKind::Trait(def) => User::Trait(def.name.clone()),
-                _ => User::Stored,
-            };
-            let show = match &stmt.kind {
-                StmtKind::Expr(expr) => {
-                    let ty = self.expr(expr)?;
-                    users = None;
-                    (Shown::Nothing, Some(ty))
-                }
-                StmtKind::Let(..) | StmtKind::Fn(_) => {
-                    let name = defined_names(&stmt.kind)[0];
-                    self.stmt(&stmt.kind)?;
-                    let uses = std::mem::take(&mut self.uses);
-                    self.globals.get_mut(name).expect("defined").uses = uses;
-                    users = Some(vec![name.clone()]);
-                    (Shown::Defined(name.clone(), String::new()), None)
-                }
-                // Each global it defines uses what the statement does.
-                StmtKind::Unpack(..) => {
-                    let names = defined_names(&stmt.kind);
-                    self.stmt(&stmt.kind)?;
-                    let uses = std::mem::take(&mut self.uses);
-                    for name in &names {
-                        self.globals.get_mut(*name).expect("defined").uses = uses.clone();
-                    }
-                    users = Some(names.iter().map(|n| (*n).clone()).collect());
-                    let shown = names.iter().map(|n| ((*n).clone(), String::new())).collect();
-                    (Shown::DefinedAll(shown), None)
-                }
-                StmtKind::Type(def) => {
-                    let kind = match def.body {
-                        TypeBody::Record(_) => "record",
-                        TypeBody::Class(_) => "class",
-                        TypeBody::Resource(_) => "resource",
-                        TypeBody::Enum(_) => "enum",
-                    };
-                    let params = if def.generics.is_empty() {
-                        String::new()
-                    } else {
-                        format!("<{}>", def.generics.join(", "))
-                    };
-                    (Shown::Note(format!("{kind} {}{params}", def.name)), None)
-                }
-                StmtKind::Trait(def) => {
-                    self.trait_defaults(def)?;
-                    let uses = std::mem::take(&mut self.uses);
-                    for name in &uses {
-                        used_at
-                            .entry(name.clone())
-                            .or_insert((i, format!("trait {}", def.name)));
-                    }
-                    self.traits.get_mut(&def.name).expect("defined").uses = uses;
-                    (Shown::Note(format!("trait {}", def.name)), None)
-                }
-                StmtKind::Impl(def) => {
-                    users = Some(self.impl_bodies(def)?);
-                    (Shown::Note(format!("impl {}", def.title())), None)
-                }
-                kind => {
-                    self.stmt(kind)?;
-                    users = None;
-                    (Shown::Nothing, None)
-                }
-            };
-            match users {
-                Some(users) => {
-                    for user in users {
-                        for name in &self.globals[&user].uses {
-                            used_at.entry(name.clone()).or_insert((i, user.to_string()));
-                        }
-                    }
-                }
-                // Expression and assignment statements can store
-                // functions anywhere: what those use is pinned.
-                None => {
-                    let uses = std::mem::take(&mut self.uses);
-                    self.pinned.extend(uses.iter().cloned());
-                    for name in uses {
-                        used_at
-                            .entry(name)
-                            .or_insert((i, format!("code stored on line {}", stmt.line)));
-                    }
-                }
+            match self.top_stmt(i, stmt, &mut used_at) {
+                Ok(show) => shown.push(show),
+                Err(error) if self.collected.is_some() => self.skip(stmt, error),
+                Err(error) => return Err(error),
             }
-            self.check_instances()?;
-            if let Some((line, error)) = self.strict.drain(..).min() {
-                self.line = line;
-                return Err(error);
-            }
-            shown.push(show);
         }
         self.user = User::Now;
+        if self.collected.as_ref().is_some_and(|c| !c.is_empty()) {
+            return Ok((shown, used_at));
+        }
         self.check_obligations()?;
         Ok((shown, used_at))
+    }
+
+    /// Check the top-level statement `stmt`, the `i`th, for what it shows.
+    #[allow(clippy::type_complexity)]
+    fn top_stmt(
+        &mut self,
+        i: usize,
+        stmt: &Stmt,
+        used_at: &mut BTreeMap<Rc<str>, (usize, String)>,
+    ) -> Checked<(Shown, Option<Ty>)> {
+        self.line = stmt.line;
+        self.uses.clear();
+        // The globals this statement defines whose code reads what
+        // it uses again later; none if code it stores could be
+        // anywhere (an expression or an assignment).
+        let mut users: Option<Vec<Rc<str>>> = Some(Vec::new());
+        self.user = match &stmt.kind {
+            StmtKind::Let(..) | StmtKind::Fn(_) | StmtKind::Unpack(..) => {
+                User::Global(defined_names(&stmt.kind)[0].clone())
+            }
+            StmtKind::Trait(def) => User::Trait(def.name.clone()),
+            _ => User::Stored,
+        };
+        let show = match &stmt.kind {
+            StmtKind::Expr(expr) => {
+                let ty = self.expr(expr)?;
+                users = None;
+                (Shown::Nothing, Some(ty))
+            }
+            StmtKind::Let(..) | StmtKind::Fn(_) => {
+                let name = defined_names(&stmt.kind)[0];
+                self.stmt(&stmt.kind)?;
+                let uses = std::mem::take(&mut self.uses);
+                self.globals.get_mut(name).expect("defined").uses = uses;
+                users = Some(vec![name.clone()]);
+                (Shown::Defined(name.clone(), String::new()), None)
+            }
+            // Each global it defines uses what the statement does.
+            StmtKind::Unpack(..) => {
+                let names = defined_names(&stmt.kind);
+                self.stmt(&stmt.kind)?;
+                let uses = std::mem::take(&mut self.uses);
+                for name in &names {
+                    self.globals.get_mut(*name).expect("defined").uses = uses.clone();
+                }
+                users = Some(names.iter().map(|n| (*n).clone()).collect());
+                let shown = names.iter().map(|n| ((*n).clone(), String::new())).collect();
+                (Shown::DefinedAll(shown), None)
+            }
+            StmtKind::Type(def) => {
+                let kind = match def.body {
+                    TypeBody::Record(_) => "record",
+                    TypeBody::Class(_) => "class",
+                    TypeBody::Resource(_) => "resource",
+                    TypeBody::Enum(_) => "enum",
+                };
+                let params = if def.generics.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", def.generics.join(", "))
+                };
+                (Shown::Note(format!("{kind} {}{params}", def.name)), None)
+            }
+            StmtKind::Trait(def) => {
+                self.trait_defaults(def)?;
+                let uses = std::mem::take(&mut self.uses);
+                for name in &uses {
+                    used_at
+                        .entry(name.clone())
+                        .or_insert((i, format!("trait {}", def.name)));
+                }
+                self.traits.get_mut(&def.name).expect("defined").uses = uses;
+                (Shown::Note(format!("trait {}", def.name)), None)
+            }
+            StmtKind::Impl(def) => {
+                users = Some(self.impl_bodies(def)?);
+                (Shown::Note(format!("impl {}", def.title())), None)
+            }
+            kind => {
+                self.stmt(kind)?;
+                users = None;
+                (Shown::Nothing, None)
+            }
+        };
+        match users {
+            Some(users) => {
+                for user in users {
+                    for name in &self.globals[&user].uses {
+                        used_at.entry(name.clone()).or_insert((i, user.to_string()));
+                    }
+                }
+            }
+            // Expression and assignment statements can store
+            // functions anywhere: what those use is pinned.
+            None => {
+                let uses = std::mem::take(&mut self.uses);
+                self.pinned.extend(uses.iter().cloned());
+                for name in uses {
+                    used_at
+                        .entry(name)
+                        .or_insert((i, format!("code stored on line {}", stmt.line)));
+                }
+            }
+        }
+        self.check_instances()?;
+        match &mut self.collected {
+            Some(found) => found.append(&mut self.strict),
+            None => {
+                if let Some((line, error)) = self.strict.drain(..).min() {
+                    self.line = line;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(show)
+    }
+
+    /// Note `error` in the top-level statement `stmt` and go on as if it
+    /// were not there: what it was checking is dropped, and the globals
+    /// it defines get a type that fits anything, so their users are
+    /// checked without errors that only follow from this one.
+    fn skip(&mut self, stmt: &Stmt, error: String) {
+        let line = self.line;
+        if let Some(found) = &mut self.collected {
+            found.push((line, error));
+            // Errors found in it before this one (a nested function's
+            // unused local, say) stand too.
+            found.append(&mut self.strict);
+        }
+        self.scopes.clear();
+        self.strict.clear();
+        self.fns.clear();
+        self.under.clear();
+        self.top_loops = 0;
+        self.moved.clear();
+        self.diverges = false;
+        self.lent_moves.clear();
+        self.lent_places.clear();
+        self.walked.clear();
+        self.clear_generics();
+        // A type of any type, `<T> T`: each use gets a fresh one, so no
+        // two uses can disagree about it.
+        if matches!(stmt.kind, StmtKind::Let(..) | StmtKind::Unpack(..)) {
+            for name in defined_names(&stmt.kind) {
+                if !self.globals.contains_key(name) {
+                    self.globals.insert(
+                        name.clone(),
+                        Global {
+                            scheme: Scheme {
+                                params: Rc::new([Rc::from("T")]),
+                                bounds: Rc::new([Rc::new([]) as Rc<[Rc<str>]>]),
+                                ty: Ty::Param(0),
+                                effects: 0,
+                            },
+                            kind: Kind::Let,
+                            uses: BTreeSet::new(),
+                            static_fn: false,
+                            owns: Rc::new([]),
+                        },
+                    );
+                }
+            }
+        }
     }
 
     /// Solve what is left, check that every new global has a known type and
@@ -3339,10 +3447,12 @@ impl Checker {
         }
     }
 
-    /// Close the innermost scope: what moved in it is gone with it, and
-    /// each local in it must have been read, and each `var` changed.
-    fn pop_scope(&mut self) {
-        if let Some(scope) = self.scopes.last() {
+    /// Close the innermost scope: what moved in it is gone with it. If
+    /// it was checked to its end (`checked`), its locals nothing used,
+    /// or vars never changed, are errors; after an error they may only
+    /// look unused because the check stopped early.
+    fn pop_scope(&mut self, checked: bool) {
+        if let Some(scope) = self.scopes.last().filter(|_| checked) {
             for (name, local) in scope {
                 if is_ignored(name) || &**name == "self" {
                     continue;
@@ -3798,7 +3908,7 @@ impl Checker {
     fn block(&mut self, block: &Block) -> Checked<Ty> {
         self.scopes.push(HashMap::new());
         let ty = self.block_in_scope(block);
-        self.pop_scope();
+        self.pop_scope(ty.is_ok());
         ty
     }
 
@@ -4231,7 +4341,7 @@ impl Checker {
         let body = self.block_in_scope(&def.body);
         self.walked = walked;
         self.diverges = diverges;
-        self.pop_scope();
+        self.pop_scope(body.is_ok());
         self.fns.pop();
         self.under = under;
         let body = body?;
@@ -4628,7 +4738,7 @@ impl Checker {
                     let body = c
                         .in_loop(|c| c.block(body))
                         .and_then(|ty| c.block_value_unused(body, &ty));
-                    c.pop_scope();
+                    c.pop_scope(body.is_ok());
                     if walking {
                         c.walked.pop();
                     }
@@ -4708,7 +4818,7 @@ impl Checker {
                         c.consume(&arm.body, &ty)?;
                         Ok(ty)
                     });
-                    c.pop_scope();
+                    c.pop_scope(ty.is_ok());
                     if pushed {
                         c.lent_places.pop();
                     }
