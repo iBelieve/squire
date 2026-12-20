@@ -2326,7 +2326,9 @@ impl Checker {
         }
         let ty = match expr {
             Expr::Var(name) => match self.kind_of(name) {
+                // take and replace give back what was there: a read too.
                 Some(Kind::Var) => {
+                    self.note_read(name);
                     self.note_change(name);
                     self.var(name)?
                 }
@@ -3220,6 +3222,11 @@ impl Checker {
     /// argument lends the same resource.
     fn give(&mut self, f: &str, i: usize, args: &[&Expr], params: &[Ty]) -> Checked<()> {
         self.consume(args[i], &params[i])?;
+        // A list taken by `own` may change in the function: the caller's
+        // name for it must be one that may change it too.
+        if !self.affine(&params[i]) && matches!(self.resolve(&params[i]), Ty::List(_) | Ty::Bytes) {
+            self.list_may_change(args[i])?;
+        }
         let Expr::Var(name) = args[i] else {
             return Ok(());
         };
@@ -3604,10 +3611,12 @@ impl Checker {
         Ok(())
     }
 
-    /// Fail if the `var` being given `value`, of type `ty`, would share a
-    /// list (or Bytes) with another name: changing one would change the
-    /// other, and a `let` list would change after all.
-    fn not_shared(&self, name: &str, value: &Expr, ty: &Ty) -> Checked<()> {
+    /// Fail if `name`, being given `value` of type `ty`, would share a
+    /// list (or Bytes) with another name that can change it, or (when
+    /// `changes`: a var, or a class's var field) could change it itself:
+    /// changing one would change the other, and a frozen list would
+    /// change after all. A list that cannot change may have many names.
+    fn not_shared(&mut self, name: &str, value: &Expr, ty: &Ty, changes: bool) -> Checked<()> {
         // A list of resources moves: the old name cannot be used again.
         if self.affine(ty) {
             return Ok(());
@@ -3617,18 +3626,24 @@ impl Checker {
             Ty::Bytes => "bytes",
             _ => return Ok(()),
         };
-        let Some(path) = place_path(value) else {
-            return Ok(());
-        };
-        let place = show_path(&path);
-        let arg = if path.1.iter().any(|f| &**f == "[]") {
-            "..."
-        } else {
-            &place
-        };
-        Err(format!(
-            "{name} would share its list with {place}, so changing one would change both: copy it with {copy}({arg})"
-        ))
+        for place in tails(value) {
+            if !changes && self.list_frozen(place)?.is_some() {
+                continue;
+            }
+            let Some(path) = place_path(place) else {
+                continue;
+            };
+            let shown = show_path(&path);
+            let arg = if path.1.iter().any(|f| &**f == "[]") {
+                "..."
+            } else {
+                &shown
+            };
+            return Err(format!(
+                "{name} would share its list with {shown}, so changing one would change both: copy it with {copy}({arg})"
+            ));
+        }
+        Ok(())
     }
 
     /// Check a statement, for its type as the last one in a block.
@@ -3657,9 +3672,7 @@ impl Checker {
                         ));
                     }
                 }
-                if mutable.0 {
-                    self.not_shared(name, value, &ty)?;
-                }
+                self.not_shared(name, value, &ty, mutable.0)?;
                 self.define(name, ty, if mutable.0 { Kind::Var } else { Kind::Let })?;
                 Ok(Ty::Nil)
             }
@@ -3754,7 +3767,7 @@ impl Checker {
                         self.note_target(value, &ty);
                         self.assign(&ty, *op, value, name)?;
                         if op.is_none() {
-                            self.not_shared(name, value, &ty)?;
+                            self.not_shared(name, value, &ty, true)?;
                         }
                         self.consume(value, &ty)?;
                         if let Some(slot) = &slot {
@@ -3808,6 +3821,9 @@ impl Checker {
                         });
                         self.not_lent_place(path, "changed")?;
                         self.assign(&field_ty, *op, value, &format!("the field {field}"))?;
+                        if op.is_none() {
+                            self.not_shared(field, value, &field_ty, true)?;
+                        }
                         self.consume(value, &field_ty)?;
                         self.not_into_itself(base)?;
                     }
@@ -4526,6 +4542,12 @@ impl Checker {
                 return Err(no_field(name, field, def));
             };
             self.expect(value, field_ty, &format!("the field {field}"))?;
+            // A class's var field can change the list it is given. A
+            // record's fields cannot (a list it is built from may still
+            // change, through a var: not checked yet).
+            if info.class && info.vars.contains(field) {
+                self.not_shared(field, value, field_ty, true)?;
+            }
             self.consume(value, field_ty)?;
         }
         match base {
@@ -5102,6 +5124,9 @@ impl Checker {
                 }
             } else {
                 self.expect(args[1], &ty, "the new value")?;
+                if let Some(path) = place_path(args[0]) {
+                    self.not_shared(&show_path(&path), args[1], &ty, true)?;
+                }
                 self.consume(args[1], &ty)?;
                 // The new value is worked out after the place's object, and
                 // must not move it: replace(x, eat(x)).
@@ -5225,56 +5250,72 @@ impl Checker {
     /// never changes, through that name or any other. A list that is not
     /// in a place (made just now) may change.
     fn list_may_change(&mut self, list: &Expr) -> Checked<()> {
+        if let Some(error) = self.list_frozen(list)? {
+            return Err(error);
+        }
+        if let Some((root, path)) = place_path(list)
+            && path.iter().all(|f| &**f == "[]")
+            && matches!(self.kind_of(&root), Some(Kind::Var))
+        {
+            self.note_change(&root);
+        }
+        Ok(())
+    }
+
+    /// Why the list (or Bytes) at `list` cannot change, if it cannot: what
+    /// holds it is not a var, an own parameter or a class's var field.
+    /// A value that is not a place is new, so it can.
+    fn list_frozen(&mut self, list: &Expr) -> Checked<Option<String>> {
         let Some((root, path)) = place_path(list) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(last) = path.iter().rposition(|f| &**f != "[]") else {
             let copy = self.copy_fn(list);
             if self.local_at(&root).is_some_and(|(_, local)| local.own) {
-                return Ok(());
+                return Ok(None);
             }
-            return match self.kind_of(&root) {
-                Some(Kind::Var) => {
-                    self.note_change(&root);
-                    Ok(())
-                }
-                Some(_) => Err(format!(
+            return Ok(match self.kind_of(&root) {
+                Some(Kind::Var) | None => None,
+                Some(_) => Some(format!(
                     "{root} is not a var, so the list in it cannot change: define it with var {root} = ..., take it with own, or change a copy: var copy = {copy}({root})"
                 )),
-                None => Ok(()),
-            };
+            });
         };
         // The type of what holds the field that holds the list.
         let mut ty = match self.local_at(&root) {
             Some((_, local)) => local.ty.clone(),
             None => match self.globals.get(&root) {
                 Some(global) => global.scheme.ty.clone(),
-                None => return Ok(()),
+                None => return Ok(None),
             },
         };
         for field in &path[..last] {
             ty = match &**field {
                 "[]" => match self.resolve(&ty) {
                     Ty::List(item) => (*item).clone(),
-                    _ => return Ok(()),
+                    _ => return Ok(None),
                 },
                 _ => self.field_of(&ty, field)?,
             };
         }
         let field = &path[last];
-        let holder = match self.resolve(&ty) {
-            Ty::Named(name, _) => self.type_info(&name),
+        let holder = self.resolve(&ty);
+        let info = match &holder {
+            Ty::Named(name, _) => self.type_info(name),
             _ => None,
         };
-        match holder {
-            Some(info) if info.class && info.vars.contains(field) => Ok(()),
-            Some(info) if info.class => Err(format!(
+        Ok(match info {
+            Some(info) if info.class && info.vars.contains(field) => None,
+            Some(info) if info.class => Some(format!(
                 "the field {field} is not a var, so the list in it cannot change: declare it var {field}"
             )),
-            _ => Err(format!(
+            _ if matches!(holder, Ty::Tuple(_)) => Some(format!(
+                "a tuple's parts do not change, so neither does the list in .{field}: build a new tuple with a new list"
+            )),
+            _ => Some(format!(
                 "a record's fields do not change, so neither does the list in .{field}: build a new record with a new list"
             )),
-        }
+        })
     }
 
     /// The function that copies what `expr` holds: `list` or `bytes`.
@@ -5451,6 +5492,31 @@ fn lent_error(name: &str) -> String {
 type Path = (Rc<str>, Vec<Rc<str>>);
 
 /// The place `expr` names, if it is one: `p`, `p.a`, `p.a.b`.
+/// The places `expr` may give as its value: itself, or the last lines
+/// of its block, its if's branches or its match's arms.
+fn tails(expr: &Expr) -> Vec<&Expr> {
+    match expr {
+        Expr::Var(_) | Expr::Field(..) | Expr::Index(..) => vec![expr],
+        Expr::Block(block) => block_tails(block),
+        Expr::If(_, then, other) => {
+            let mut all = block_tails(then);
+            if let Some(other) = other {
+                all.extend(tails(other));
+            }
+            all
+        }
+        Expr::Match(_, arms) => arms.iter().flat_map(|arm| tails(&arm.body)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn block_tails(block: &Block) -> Vec<&Expr> {
+    match block.stmts.last().map(|stmt| &stmt.kind) {
+        Some(StmtKind::Expr(expr)) => tails(expr),
+        _ => Vec::new(),
+    }
+}
+
 fn place_path(expr: &Expr) -> Option<Path> {
     match expr {
         Expr::Var(name) => Some((name.clone(), Vec::new())),

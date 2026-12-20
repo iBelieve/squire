@@ -61,6 +61,12 @@ impl Scope {
 
     fn define(&self, name: &Rc<str>, value: Value) {
         let mut vars = self.vars.borrow_mut();
+        // Each `let _ = ...` keeps its value to the end of the scope, as
+        // compiled code does: it may be a resource to drop then.
+        if &**name == "_" {
+            vars.push((name.clone(), value));
+            return;
+        }
         match vars.iter_mut().find(|(n, _)| n == name) {
             Some((_, slot)) => *slot = value,
             None => vars.push((name.clone(), value)),

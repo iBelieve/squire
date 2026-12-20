@@ -3529,6 +3529,61 @@ fn the_checker_is_strict_so_no_linter_is_needed() {
             "fn f() -> Int { let xs = [1]; var ys = list(xs); ys.push(2); xs.len() }",
             "f : fn() -> Int",
         ),
+        // A frozen name for a list that can change would see it change.
+        (
+            "fn f() -> Int { var xs = [1]; let ys = xs; xs.push(2); ys.len() }",
+            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+        ),
+        (
+            "fn f(xs: List<Int>) -> Int { let ys = xs; ys.len() }",
+            "f : fn(List<Int>) -> Int",
+        ),
+        // Whichever branch or line gives the list.
+        (
+            "fn f(c: Bool) -> Int { let xs = [1]; var ys = if c { xs } else { [] }; ys.push(2); xs.len() }",
+            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+        ),
+        (
+            "fn f() -> Int { let xs = [1]; var ys = { xs }; ys.push(2); xs.len() }",
+            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+        ),
+        // A class's var field, and replace, are names that can change it.
+        (
+            "class K { var xs: List<Int> }\nfn f() -> K { let a = [1]; K { xs: a } }",
+            "type error: line 2: xs would share its list with a, so changing one would change both: copy it with list(a)",
+        ),
+        (
+            "class K { var xs: List<Int> }\nfn f(k: K) { let a = [1]; k.xs = a; print(a) }",
+            "type error: line 2: xs would share its list with a, so changing one would change both: copy it with list(a)",
+        ),
+        (
+            "fn f() { var ys = [0]; let xs = [1]; let _ = replace(ys, xs); ys.push(2); print(xs) }",
+            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+        ),
+        // An own parameter may change the list: the caller's name must
+        // be one that may change it too.
+        (
+            "fn grow(own xs: List<Int>) -> Int { xs.push(2); xs.len() }\nfn m() { let ys = [1]; print(grow(ys)) }",
+            "type error: line 2: ys is not a var, so the list in it cannot change: define it with var ys = ..., take it with own, or change a copy: var copy = list(ys)",
+        ),
+        (
+            "fn grow(own xs: List<Int>) -> Int { xs.push(2); xs.len() }\nfn m() { var ys = [1]; print(grow(ys)) }",
+            "m : fn()",
+        ),
+        // A tuple's parts do not change, as a record's fields do not.
+        (
+            "fn f() -> Int { var t = ([1], 2); t.0.push(3); t.0.len() }",
+            "type error: a tuple's parts do not change, so neither does the list in .0: build a new tuple with a new list",
+        ),
+        // take and replace read the variable they change.
+        (
+            "fn f() -> Int { var slot = Some(1); match take(slot) { Some(v) => v, None => 0 } }",
+            "f : fn() -> Int",
+        ),
+        (
+            "fn f() -> Int { var n = 1; let old = replace(n, 2); old }",
+            "f : fn() -> Int",
+        ),
     ];
     for (input, out) in cases {
         // The last line: earlier ones show what the input defined first.

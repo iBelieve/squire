@@ -322,3 +322,14 @@ fn run() {
 }
 run()
 print("dropped {count}")
+---
+// Each `let _ = ...` keeps what it is given to the end of the block, then
+// drops it, the last first.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn f() {
+    let _ = File { name: "a" }
+    let _ = File { name: "b" }
+    print("end")
+}
+f()
