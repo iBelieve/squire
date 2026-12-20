@@ -25,7 +25,7 @@
 //! an interface it does not use.
 //!
 //! ```text
-//! use squire:todo/todos
+//! use squire:todo/Todos
 //!
 //! fn run(args: List<Str>) -> Result<Nil, Str> {
 //!     for text in args.slice(1, args.len()) {
@@ -36,11 +36,14 @@
 //! ```
 //!
 //! A service defines what it offers in Squire too: a `package` line, and
-//! `export interface` blocks holding its exported functions, which are
-//! static functions of the interface's type (`Todos.add`). The build
-//! generates the WIT package from them ([`crate::export`]), checked in
-//! under `wit/gen` for other components, and makes its world: those
-//! exports, its `use` lines' imports, and the console if it prints.
+//! blocks: `interface Rng { ... }` a contract only, `service Todos { ...
+//! }` a contract it defines and serves, `service squire:hw/Rng { ... }`
+//! another package's contract it serves. A served function is a static
+//! function of the interface's type (`Todos.add`). The build generates
+//! the WIT package of its contracts ([`crate::export`]), checked in under
+//! `wit/gen` for other components, and makes its world: its `service`
+//! blocks' exports, its `use` lines' imports, and the console if it
+//! prints.
 //!
 //! The host tool (`squire-mkimage`) turns the WIT world into a
 //! [`Descriptor`] (the world's types and functions in Squire's terms,
@@ -86,13 +89,13 @@ pub struct Descriptor {
     pub types: Vec<TypeDef>,
     pub imports: Vec<Func>,
     pub exports: Vec<Func>,
-    /// Whether the file defines its exports in `export interface` blocks
+    /// Whether the file serves its exports in `service` blocks
     /// ([`crate::export`]): then an interface's export `add` is the
-    /// static function `Todos.add`, and the file defines the types its
-    /// exports use itself.
+    /// static function `Todos.add`, and the file defines the types of the
+    /// contracts it defines itself.
     pub service: bool,
     /// In a service, the types of [`Descriptor::types`] the file defines:
-    /// those of its exported interfaces.
+    /// those in its `interface` and `service` blocks.
     pub defined: Vec<String>,
 }
 
@@ -116,8 +119,27 @@ pub struct Func {
 
 /// Squire's words, which a WIT name cannot become.
 const KEYWORDS: &[&str] = &[
-    "let", "var", "fn", "record", "enum", "match", "if", "else", "while", "for", "in", "return", "break",
-    "continue", "true", "false", "nil", "self", "use", "export",
+    "let",
+    "var",
+    "fn",
+    "record",
+    "enum",
+    "match",
+    "if",
+    "else",
+    "while",
+    "for",
+    "in",
+    "return",
+    "break",
+    "continue",
+    "true",
+    "false",
+    "nil",
+    "self",
+    "use",
+    "service",
+    "interface",
 ];
 
 /// A WIT name (`wall-clock`) as a Squire value or function name
@@ -154,13 +176,13 @@ pub enum Header {
     Program,
     /// `world squire:todo/service`: a component of that WIT world.
     World(String),
-    /// `use squire:todo/todos` lines: an app (the `squire:console/app`
+    /// `use squire:todo/Todos` lines: an app (the `squire:console/app`
     /// world) that also imports each interface they name. Only those
     /// interfaces: a file cannot reach a service it does not `use`.
     Uses(Vec<Use>),
     /// `package squire:todo@0.1.0`, and any `use` lines: a service, which
-    /// exports the interfaces it defines (`export interface Todos { ... }`,
-    /// see [`crate::export`]) and imports what the lines name.
+    /// exports the interfaces it serves (`service Todos { ... }`, see
+    /// [`crate::export`]) and imports what the lines name.
     Service(Package, Vec<Use>),
 }
 
@@ -212,8 +234,10 @@ fn parse_package(text: &str, line: usize) -> Result<Package, String> {
     })
 }
 
-/// One `use` line: `use squire:todo/todos`, `use squire:todo/todos@0.1`,
-/// `use squire:todo/todos as Tasks`, `use squire:clock/{timer, wall-clock}`.
+/// One `use` line: `use squire:todo/Todos`, `use squire:todo/Todos@0.1`,
+/// `use squire:todo/Todos as Tasks`, `use squire:clock/{Timer, WallClock}`.
+/// The package is named as WIT names it, and each interface as Squire
+/// code calls it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Use {
     /// The package's namespace and name (`squire:todo`).
@@ -221,18 +245,18 @@ pub struct Use {
     /// The version it asks for, if any: a version (`0.1.0`) or the start
     /// of one (`0.1`).
     pub version: Option<String>,
-    /// Each interface's WIT name, and the type name it goes by if not
-    /// its own (`as Tasks`).
+    /// Each interface's WIT name (`wall-clock`), and the type name it
+    /// goes by if not its own (`as Tasks`).
     pub interfaces: Vec<(String, Option<String>)>,
     /// Its line, from 1.
     pub line: usize,
 }
 
 impl Use {
-    /// The interface `name` as the line wrote it, for messages:
-    /// `squire:todo/todos`.
+    /// The interface of WIT name `name` as the line wrote it, for
+    /// messages: `squire:todo/Todos`.
     pub fn path(&self, name: &str) -> String {
-        format!("{}/{name}", self.package)
+        format!("{}/{}", self.package, type_name(name))
     }
 }
 
@@ -245,27 +269,37 @@ fn wit_word(s: &str) -> bool {
         })
 }
 
-/// One `use` line's text after `use `.
-fn parse_use(text: &str, line: usize) -> Result<Use, String> {
-    let bad = |why: &str| {
-        Err(format!(
-            "syntax error: line {line}: {why}: a use line names a WIT interface, like `use squire:todo/todos`, `use squire:todo/todos@0.1`, `use squire:todo/todos as Tasks` or `use squire:clock/{{timer, wall-clock}}`"
-        ))
-    };
+/// The WIT name of the interface Squire calls `name` (`WallClock`:
+/// `wall-clock`), if `name` is one Squire could call an interface.
+fn interface_wit_name(name: &str) -> Option<String> {
+    if !name.starts_with(|c: char| c.is_ascii_uppercase()) || !name.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let wit = crate::export::wit_name(name).ok()?;
+    let wit = wit.trim_start_matches('%').to_string();
+    (type_name(&wit) == name).then_some(wit)
+}
+
+/// A colon path's text, `squire:todo/Todos@0.1` or `squire:clock/{Timer,
+/// WallClock}`, with any `as Name` after it: what `use` lines and
+/// `service squire:hw/Rng { ... }` blocks name. `bad` makes the error for
+/// what is wrong.
+pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) -> Result<Use, String> {
     let text = text.trim();
     let Some((package, rest)) = text.split_once('/') else {
-        return bad("no interface after the package");
+        return Err(bad("no interface after the package"));
     };
     let package = package.trim();
     match package.split_once(':') {
         Some((ns, name)) if wit_word(ns) && wit_word(name) => {}
-        _ => return bad(&format!("`{package}` is not a package name")),
+        _ => return Err(bad(&format!("`{package}` is not a package name"))),
     }
     // The interfaces, then a version and an alias, in that order.
     let (names, rest) = match rest.strip_prefix('{') {
         Some(list) => {
             let Some((names, rest)) = list.split_once('}') else {
-                return bad("no } after the interfaces");
+                return Err(bad("no } after the interfaces"));
             };
             let names: Vec<&str> = names.split(',').map(str::trim).collect();
             (names, rest)
@@ -286,7 +320,7 @@ fn parse_use(text: &str, line: usize) -> Result<Use, String> {
                 .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
             || ver.split('.').count() > 3
         {
-            return bad(&format!("`{ver}` is not a version"));
+            return Err(bad(&format!("`{ver}` is not a version")));
         }
         version = Some(ver.to_string());
         rest = v[end..].trim_start();
@@ -297,31 +331,47 @@ fn parse_use(text: &str, line: usize) -> Result<Use, String> {
         if !a.chars().next().is_some_and(|c| c.is_ascii_uppercase())
             || !a.chars().all(|c| c.is_ascii_alphanumeric())
         {
-            return bad(&format!(
+            return Err(bad(&format!(
                 "`{a}` cannot name the interface: it is a type, so Capitalized"
-            ));
+            )));
         }
         if names.len() != 1 {
-            return bad("`as` names one interface, not a list");
+            return Err(bad("`as` names one interface, not a list"));
         }
         alias = Some(a.to_string());
         rest = "";
     }
     if !rest.is_empty() {
-        return bad(&format!("`{rest}` is not part of it"));
+        return Err(bad(&format!("`{rest}` is not part of it")));
     }
     let mut interfaces = Vec::new();
     for name in names {
-        if !wit_word(name) {
-            return bad(&format!("`{name}` is not an interface's name"));
-        }
-        interfaces.push((name.to_string(), alias.clone()));
+        let Some(wit) = interface_wit_name(name) else {
+            let hint = match wit_word(name) {
+                true => format!(
+                    "`{name}` is how WIT writes it: name the interface as Squire code calls it, {}",
+                    type_name(name)
+                ),
+                false => format!("`{name}` is not an interface's name"),
+            };
+            return Err(bad(&hint));
+        };
+        interfaces.push((wit, alias.clone()));
     }
     Ok(Use {
         package: package.to_string(),
         version,
         interfaces,
         line,
+    })
+}
+
+/// One `use` line's text after `use `.
+fn parse_use(text: &str, line: usize) -> Result<Use, String> {
+    parse_path(text, line, &|why| {
+        format!(
+            "syntax error: line {line}: {why}: a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks` or `use squire:clock/{{Timer, WallClock}}`"
+        )
     })
 }
 
@@ -644,7 +694,7 @@ pub fn suspends(desc: &Descriptor, names: &[String]) -> Result<Vec<bool>, String
 fn check_file(desc: &Descriptor, checker: &mut Checker) -> Result<Vec<Block>, String> {
     let (head, source) = body(&desc.source)?;
     if head == Header::Program {
-        return Err("a Squire module starts with the world it implements, like `world squire:todo/service`, or with use lines naming the interfaces it uses, like `use squire:todo/todos`".into());
+        return Err("a Squire module starts with the world it implements, like `world squire:todo/service`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into());
     }
     let preamble = desc.preamble()?;
     let mut blocks = Vec::new();
@@ -907,7 +957,7 @@ fn all() -> List<Item> { swap(); items }",
     #[test]
     fn use_lines_are_a_file_s_header() {
         let (head, rest) = header(
-            "// An app.\nuse squire:todo/todos\n\nuse squire:clock/{timer, wall-clock}@0.1\nuse a:b/c@1.2.3 as Thing\nfn run() {}\n",
+            "// An app.\nuse squire:todo/Todos\n\nuse squire:clock/{Timer, WallClock}@0.1\nuse a:b/C@1.2.3 as Thing\nfn run() {}\n",
         )
         .unwrap();
         assert_eq!(rest, "// An app.\n\n\n\n\nfn run() {}\n");
@@ -937,15 +987,20 @@ fn all() -> List<Item> { swap(); items }",
         assert_eq!(header("let x = 1\n").unwrap().0, Header::Program);
         for bad in [
             "use squire:todo\n",
-            "use squire:todo/todos@x\n",
-            "use squire:todo/todos as\n",
-            "use squire:todo/{a, b} as B\n",
-            "use squire:todo/todos extra\n",
-            "use Squire:todo/todos\n",
+            "use squire:todo/Todos@x\n",
+            "use squire:todo/Todos as\n",
+            "use squire:todo/{A, B} as B\n",
+            "use squire:todo/Todos extra\n",
+            "use Squire:todo/Todos\n",
+            "use squire:todo/todos\n",
+            "use squire:clock/Wall_clock\n",
         ] {
             let err = header(bad).unwrap_err();
             assert!(err.starts_with("syntax error: line 1:"), "{bad:?}: {err}");
         }
+        // The WIT spelling is refused with the Squire one to write.
+        let err = header("use squire:clock/wall-clock\n").unwrap_err();
+        assert!(err.contains("WallClock"), "{err}");
     }
 
     #[test]

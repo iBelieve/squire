@@ -34,7 +34,8 @@
 //!
 //! A Squire file that names a WIT world, that starts with `use` lines
 //! naming the interfaces it imports, or that is a service defining its
-//! exports in Squire ([`export`]), is a component of its own:
+//! contracts and serving them in Squire ([`export`]), is a component of
+//! its own:
 //! `squire-mkimage` compiles it ([`compile::world_module`]), and
 //! [`module`] runs it in the interpreter, the reference the compiled glue
 //! is tested against.

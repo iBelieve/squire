@@ -1,35 +1,39 @@
-// A service that defines what it offers: its package line names the WIT
-// package, `export` marks the types in its contract, and each `export
-// interface` holds functions the world exports. The build generates the
-// WIT (crate::export::wit): Form is used by both interfaces, so it goes
-// in an interface `types` they share, and `later` can suspend, so it is
-// an async func.
+// A service that defines what it offers. Its package line names the WIT
+// package, and its blocks are of three kinds: `interface` is a contract
+// only, `service Name` a contract it defines and serves, and `service
+// test:abi/Swapper` serves a contract of another package. The build
+// generates the WIT of the first two (crate::export::wit): each block's
+// types go in its interface, Points and Shapes use Forms' Form, and
+// `later` can suspend, so it is an async func.
 package test:svc@0.1.0
-use test:abi/host
-use test:abi/waiter
+use test:abi/Host
+use test:abi/Waiter
 
-/// A shape to draw.
-export enum Form {
-    Blank,
-    /// Its side.
-    Tile(U32),
-    Text(Str),
-}
-
-export enum Hue { Warm, Cool }
-
-/// A point with a color.
-export record Point {
-    x: S32,
-    y: S32,
-    label: Option<Str>,
-    hue: Hue,
+/// The forms of a shape: types only.
+interface Forms {
+    /// A shape to draw.
+    enum Form {
+        Blank,
+        /// Its side.
+        Tile(U32),
+        Text(Str),
+    }
 }
 
 var made = 0
 
 /// Points, and what the host gives back.
-export interface Points {
+service Points {
+    enum Hue { Warm, Cool }
+
+    /// A point with a color.
+    record Point {
+        x: S32,
+        y: S32,
+        label: Option<Str>,
+        hue: Hue,
+    }
+
     /// A new point.
     fn make(x: S32, y: S32) -> Point {
         made += 1
@@ -63,11 +67,23 @@ export interface Points {
 }
 
 /// Shapes.
-export interface Shapes {
+service Shapes {
     fn area(f: Form) -> U32 {
         match f {
             Tile(side) => side * side,
             _ => u32(0),
         }
+    }
+}
+
+/// Somewhere to keep points, for another component to serve.
+interface Archive {
+    /// Keep `p`; whether there was room.
+    fn keep(p: Point, why: Option<Str>) -> Bool
+}
+
+service test:abi/Swapper {
+    fn swap() {
+        print("swapped")
     }
 }

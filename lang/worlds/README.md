@@ -1,8 +1,8 @@
 # Files of a world, run both ways
 
 A Squire file that names a WIT world on its first line, starts with
-`use` lines, or is a service (a `package` line and `export interface`
-blocks) is a component of that world (`lang/src/module.rs`). The tests in `lang/src/compile/tests.rs`
+`use` lines, or is a service (a `package` line and `interface` and
+`service` blocks) is a component of that world (`lang/src/module.rs`). The tests in `lang/src/compile/tests.rs`
 run the files here interpreted (`Module`, the reference) and compiled
 (`lang/src/compile/wit.rs`), call their exports, give their imports'
 arguments back, and check that both print the same.
@@ -14,6 +14,7 @@ arguments back, and check that both print the same.
   import.
 - `uses.sq`: an app that names no world, only `use` lines: its world is
   `squire:console/app` (from `wit/console.wit`) plus what they name.
-- `service.sq`: a service that defines its exports in Squire (`package`,
-  `export record`, `export enum`, `export interface`): the test checks
-  the WIT generated from it, then runs it both ways.
+- `service.sq`: a service that defines its contracts in Squire
+  (`package`, `interface Forms`, `service Points`, and `service
+  test:abi/Swapper` serving another package's): the test checks the WIT
+  generated from it, then runs it both ways.

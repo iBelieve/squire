@@ -1068,7 +1068,7 @@ fn a_file_that_names_a_world_is_not_a_program() {
         err.starts_with("this file is a component of the world squire:todo/service:"),
         "{err}"
     );
-    let err = super::module("use squire:todo/todos\n\nTodos.all()")
+    let err = super::module("use squire:todo/Todos\n\nTodos.all()")
         .err()
         .unwrap();
     assert!(err.starts_with("this file uses interfaces"), "{err}");
@@ -1555,8 +1555,8 @@ fn a_service_s_exports_make_its_wit() {
 // change service.sq and run it again.
 package test:svc@0.1.0;
 
-/// The types more than one interface uses.
-interface types {
+/// The forms of a shape: types only.
+interface forms {
   /// A shape to draw.
   variant form {
     blank,
@@ -1568,7 +1568,7 @@ interface types {
 
 /// Points, and what the host gives back.
 interface points {
-  use types.{form};
+  use forms.{form};
 
   enum hue {
     warm,
@@ -1599,12 +1599,30 @@ interface points {
 
 /// Shapes.
 interface shapes {
-  use types.{form};
+  use forms.{form};
 
   area: func(f: form) -> u32;
 }
+
+/// Somewhere to keep points, for another component to serve.
+interface archive {
+  use points.{point};
+
+  /// Keep `p`; whether there was room.
+  keep: func(p: point, why: option<string>) -> bool;
+}
 ";
-    assert_eq!(service.wit, want, "{}", service.wit);
+    let wit = service.wit.unwrap();
+    assert_eq!(wit, want, "{wit}");
+    // It exports its services, its own and test:abi's, not its contracts.
+    let mut exported: Vec<&str> = service
+        .desc
+        .exports
+        .iter()
+        .filter_map(|f| f.interface.as_deref())
+        .collect();
+    exported.dedup();
+    assert_eq!(exported, ["points", "shapes", "swapper"]);
     let printed = worlds_agree(
         &source,
         &[
@@ -1627,43 +1645,84 @@ fn a_service_s_exports_are_checked() {
     let head = "package test:svc@0.1.0\n";
     let cases = [
         (
-            "export interface Points {\n    let x = 1\n}\n",
-            "line 3: an interface holds only functions",
+            "service Points {\n    let x = 1\n}\n",
+            "line 3: service Points holds only its types and functions",
         ),
         (
-            "record P { x: Int }\nexport interface Points {\n    fn f() -> P { P { x: 1 } }\n}\n",
-            "P is part of the contract, so the file must export it",
+            "record P { x: Int }\nservice Points {\n    fn f() -> P { P { x: 1 } }\n}\n",
+            "P is the file's own type, outside every block",
         ),
         (
-            "export record P { x: Int }\nexport interface Points {\n    fn f() -> Int { 1 }\n}\n",
-            "line 2: P is exported but no interface's functions use it",
-        ),
-        (
-            "export interface Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",
+            "service Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",
             "an exported function cannot be generic",
         ),
         (
-            "export interface Points {\n    fn f(g: fn(Int) -> Int) -> Int { 1 }\n}\n",
+            "service Points {\n    fn f(g: fn(Int) -> Int) -> Int { 1 }\n}\n",
             "a function value cannot cross a component boundary",
         ),
         (
-            "export interface Points {\n    fn f() -> Int { \"no\" }\n}\n",
+            "service Points {\n    fn f() -> Int { \"no\" }\n}\n",
             "type error",
         ),
         (
-            "export interface points {\n    fn f() -> Int { 1 }\n}\n",
-            "an interface is a type, so Capitalized",
+            "service points {\n    fn f() -> Int { 1 }\n}\n",
+            "a service is a type, so Capitalized",
         ),
         (
-            "fn f() {\n    export record P { x: Int }\n}\n",
-            "export goes before a top-level record",
+            "fn f() {\n    service P {}\n}\n",
+            "a service block goes at the top level",
         ),
-        ("export class C { x: Int }\n", "exporting a class or resource"),
         (
-            "export enum Shape { Dot }\nexport interface Points {\n    fn shape() -> Shape { Dot }\n}\n",
+            "service P {\n    class C { x: Int }\n}\n",
+            "a class or resource in a contract",
+        ),
+        (
+            "service Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { Dot }\n}\n",
             "Points.shape and the type Shape would have the same WIT name, shape",
         ),
-        ("let x = 1\n", "exports no interface"),
+        ("let x = 1\n", "defines and serves nothing"),
+        (
+            "interface Rng {\n    fn read(n: U32) -> Bytes { Bytes() }\n}\n",
+            "an interface is a contract, so read has no body here",
+        ),
+        (
+            "service Rng {\n    fn read(n: U32) -> Bytes\n}\n",
+            "Rng.read has no body",
+        ),
+        ("service Rng {\n}\n", "service Rng has no functions to serve"),
+        ("interface Rng {\n}\n", "interface Rng is empty"),
+        (
+            "interface test:abi/Swapper {\n    fn swap()\n}\n",
+            "an interface block defines a contract, so it has a name",
+        ),
+        (
+            "service test:abi/Swapper {\n    fn swap() {}\n    fn twice() {}\n}\n",
+            "line 4: Swapper has no function twice",
+        ),
+        (
+            "service test:abi/Swapper {\n    record R { x: Int }\n    fn swap() {}\n}\n",
+            "Swapper's types come with its contract",
+        ),
+        (
+            "service test:abi/Swapper {\n    fn swap(n: Int) {}\n}\n",
+            "the world exports Swapper.swap, so the file needs a function Swapper.swap",
+        ),
+        (
+            "service test:abi/Swapping {\n    fn swap() {}\n}\n",
+            "line 2: test:abi@0.1.0 has no interface Swapping",
+        ),
+        (
+            "service test:abi/swapper {\n    fn swap() {}\n}\n",
+            "`swapper` is how WIT writes it",
+        ),
+        (
+            "service test:svc/Points {\n    fn swap() {}\n}\n",
+            "test:svc/Points is this package's own: serve it with service Points",
+        ),
+        (
+            "service Points {\n    fn f() -> Int { 1 }\n}\nservice Points {\n    fn g() -> Int { 1 }\n}\n",
+            "the file has two blocks named Points",
+        ),
     ];
     for (body, want) in cases {
         let source = format!("{head}{body}");
@@ -1673,7 +1732,7 @@ fn a_service_s_exports_are_checked() {
             .unwrap_or_else(|| panic!("{body:?} is refused"));
         assert!(err.contains(want), "{body:?}: {err}");
     }
-    let err = super::module("package test:svc@0.1.0\nexport interface P {\n    fn f() -> Int { 1 }\n}\n")
+    let err = super::module("package test:svc@0.1.0\nservice P {\n    fn f() -> Int { 1 }\n}\n")
         .err()
         .unwrap();
     assert!(err.contains("squire-mkimage"), "{err}");
@@ -1687,40 +1746,43 @@ fn use_lines_are_checked() {
     let run = "fn run(args: List<Str>) -> Result<Nil, Str> {\n    Host.nothing()\n    Ok(nil)\n}\n";
     let cases = [
         (
-            "use test:abi/host\nuse test:abi/waiter\n",
-            "line 2: the file uses test:abi/waiter but never calls it",
+            "use test:abi/Host\nuse test:abi/Waiter\n",
+            "line 2: the file uses test:abi/Waiter but never calls it",
         ),
         (
-            "use test:nope/host\n",
+            "use test:nope/Host\n",
             "line 1: there is no WIT package test:nope; test has test:abi",
         ),
         (
-            "use test:abi/hostess\n",
-            "line 1: test:abi@0.1.0 has no interface hostess; it has",
+            "use test:abi/Hostess\n",
+            "line 1: test:abi@0.1.0 has no interface Hostess; it has",
         ),
         (
-            "use test:abi/host@0.2\n",
+            "use test:abi/Host@0.2\n",
             "line 1: no version of WIT package test:abi fits @0.2",
         ),
         (
-            "use test:abi/host\nuse test:abi/host\n",
-            "line 2: test:abi/host is used on line 1 already",
+            "use test:abi/Host\nuse test:abi/Host\n",
+            "line 2: test:abi/Host is used on line 1 already",
         ),
         (
-            "use test:abi/waiter\nfn f() -> U32 { await Waiter.wait(u32(1)) }\n",
-            "line 4: Host is an interface the file does not use: add `use test:abi/host` at the top of the file",
+            "use test:abi/Waiter\nfn f() -> U32 { await Waiter.wait(u32(1)) }\n",
+            "line 4: Host is an interface the file does not use: add `use test:abi/Host` at the top of the file",
         ),
         (
-            "use test:abi/host as host\n",
+            "use test:abi/Host as host\n",
             "cannot name the interface: it is a type, so Capitalized",
         ),
-        ("use test:abi/Host\n", "`Host` is not an interface's name"),
         (
-            "world test:abi/tester\nuse test:abi/host\n",
+            "use test:abi/host\n",
+            "`host` is how WIT writes it: name the interface as Squire code calls it, Host",
+        ),
+        (
+            "world test:abi/tester\nuse test:abi/Host\n",
             "a file names a world or uses interfaces, not both",
         ),
         (
-            "use test:abi/host\nfn x() -> Int { 1 }\nuse test:abi/waiter\n",
+            "use test:abi/Host\nfn x() -> Int { 1 }\nuse test:abi/Waiter\n",
             "a use line goes at the top of a file",
         ),
         ("", "this file is a program"),
@@ -1735,7 +1797,7 @@ fn use_lines_are_checked() {
     }
     // Several interfaces of a package on one line, with a version.
     let source = format!(
-        "use test:abi/{{host, waiter}}@0.1.0\n{}",
+        "use test:abi/{{Host, Waiter}}@0.1.0\n{}",
         run.replace("Host.nothing()", "Host.nothing()\n    await Waiter.wait(u32(1))")
     );
     let (_, _, desc, _) = crate::wit::world_in(&source, resolve.clone(), &packages).unwrap();

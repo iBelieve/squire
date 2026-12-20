@@ -168,11 +168,12 @@ fn file_world(
         let pkg = &resolve.packages[id];
         for (name, alias) in &one.interfaces {
             let Some(&iface) = pkg.interfaces.get(name.as_str()) else {
-                let mut has: Vec<&str> = pkg.interfaces.keys().map(String::as_str).collect();
+                let mut has: Vec<String> = pkg.interfaces.keys().map(|k| type_name(k)).collect();
                 has.sort();
                 return Err(at(format!(
-                    "{} has no interface {name}; it has {}",
+                    "{} has no interface {}; it has {}",
                     pkg.name,
+                    type_name(name),
                     has.join(", ")
                 )));
             };
@@ -204,9 +205,10 @@ pub struct Service {
     pub world: wit_parser::WorldId,
     pub desc: Descriptor,
     pub names: CoreNames,
-    /// The WIT package its exports make, as `squire-mkimage wit` writes
-    /// it, with `path` (the file's) in its header.
-    pub wit: String,
+    /// The WIT package its `interface` and `service Name` blocks make, as
+    /// `squire-mkimage wit` writes it, with `path` (the file's) in its
+    /// header; none if it has none of those.
+    pub wit: Option<String>,
 }
 
 /// The world of a service file `source` (at `path`, for the generated
@@ -227,22 +229,59 @@ pub fn service(
     let console = tokens
         .windows(2)
         .any(|w| matches!(&w[0].tok, Tok::Ident(name) if &**name == "print") && w[1].tok == Tok::LParen);
+    use crate::export::Kind;
+    // What `service squire:hw/Rng` blocks serve: `squire:hw/rng@0.1.0`.
+    let mut served = HashMap::new();
+    for block in &exports.interfaces {
+        let Kind::Serves(one) = &block.kind else { continue };
+        let at = |e: String| format!("line {}: {e}", block.line);
+        if one.package == package.name {
+            return Err(at(format!(
+                "{} is this package's own: serve it with service {} {{ ... }}",
+                one.path(&one.interfaces[0].0),
+                block.name
+            )));
+        }
+        let id = self::package(&resolve, &one.package, one.version.as_deref()).map_err(at)?;
+        let pkg = &resolve.packages[id];
+        let wit = &one.interfaces[0].0;
+        if !pkg.interfaces.contains_key(wit.as_str()) {
+            let mut has: Vec<String> = pkg.interfaces.keys().map(|k| type_name(k)).collect();
+            has.sort();
+            return Err(at(format!(
+                "{} has no interface {}; it has {}",
+                pkg.name,
+                block.name,
+                has.join(", ")
+            )));
+        }
+        let name = &pkg.name;
+        let version = name.version.as_ref().map(|v| format!("@{v}")).unwrap_or_default();
+        served.insert(
+            block.name.clone(),
+            format!("{}:{}/{wit}{version}", name.namespace, name.name),
+        );
+    }
     let make = |suspends: &dyn Fn(&str) -> bool| -> Result<Service, String> {
         let mut resolve = resolve.clone();
         let wit = crate::export::wit(package, &exports, &program, suspends, path)?;
-        resolve
-            .push_str(format!("{path} (generated WIT)"), &wit)
-            .map_err(|e| format!("the WIT made from {path}: {e:#}\n{wit}"))?;
+        if let Some(wit) = &wit {
+            resolve
+                .push_str(format!("{path} (generated WIT)"), wit)
+                .map_err(|e| format!("the WIT made from {path}: {e:#}\n{wit}"))?;
+        }
         let exported = exports
             .interfaces
             .iter()
-            .map(|i| {
-                Ok(format!(
+            .filter(|i| i.served())
+            .map(|i| match served.get(&i.name) {
+                Some(path) => Ok(path.clone()),
+                None => Ok(format!(
                     "{}/{}@{}",
                     package.name,
                     crate::export::wit_name(&i.name)?,
                     package.version
-                ))
+                )),
             })
             .collect::<Result<_, String>>()?;
         let (world, aliases) = file_world(
@@ -254,7 +293,23 @@ pub fn service(
             },
         )?;
         let (mut desc, names) = describe_as(&resolve, world, source.to_string(), &aliases, true)?;
-        desc.defined = exports.types.clone();
+        desc.defined = exports.type_names();
+        // A service of another package's interface has its functions, no
+        // more.
+        for block in exports.interfaces.iter().filter(|b| served.contains_key(&b.name)) {
+            for (f, line) in &block.fns {
+                let known = desc.exports.iter().any(|func| {
+                    func.interface.as_deref().map(type_name).as_deref() == Some(block.name.as_str())
+                        && func.name == *f
+                });
+                if !known {
+                    return Err(format!(
+                        "line {line}: {} has no function {f}: a service of it defines what its contract has",
+                        block.name
+                    ));
+                }
+            }
+        }
         Ok(Service {
             resolve,
             world,
@@ -359,7 +414,8 @@ fn unused(
             .filter_map(|(_, i)| {
                 let p = &resolve.packages[i.package?].name;
                 let name = i.name.as_deref()?;
-                (p.namespace != "squire-build").then(|| format!("use {}:{}/{name}", p.namespace, p.name))
+                (p.namespace != "squire-build")
+                    .then(|| format!("use {}:{}/{}", p.namespace, p.name, type_name(name)))
             })
             .collect();
         could.sort();

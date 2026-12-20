@@ -1,56 +1,106 @@
-//! A service's exports, defined in Squire: the file starts with a
-//! `package` line, marks the types in its contract `export`, and defines
-//! each interface it offers, with its code, in an `export interface`
-//! block. The build generates the WIT package from them ([`wit`]), so
-//! components in any language can import it.
+//! A service's contracts and what it serves, defined in Squire. The file
+//! starts with a `package` line and holds blocks of three kinds:
 //!
 //! ```text
 //! package squire:todo@0.1.0
 //!
-//! /// One thing to do.
-//! export record Item { id: U32, text: Str, done: Bool }
+//! /// A contract only: signatures, for others to implement.
+//! interface Archive {
+//!     fn keep(item: Item)
+//! }
 //!
-//! /// A to-do list, kept in memory.
-//! export interface Todos {
+//! /// A contract the file defines and serves: its types and its code.
+//! service Todos {
+//!     /// One thing to do.
+//!     record Item { id: U32, text: Str, done: Bool }
+//!
 //!     /// Add `text` to the list.
 //!     fn add(text: Str) -> Result<Item, Str> { ... }
 //! }
+//!
+//! /// A contract defined elsewhere, served here: only code.
+//! service squire:hw/Rng {
+//!     fn read(n: U32) -> Bytes { ... }
+//! }
 //! ```
 //!
-//! [`rewrite`] takes the exports out of the file before the parser sees
-//! it, as code the language already knows: `export` goes, an interface
-//! becomes a type of its name (`record Todos {}`) and its functions
+//! The build generates the WIT package of the `interface` and `service
+//! Name` blocks ([`wit`]), so components in any language can import it,
+//! and the component exports the `service` blocks. A type a contract
+//! uses lives in its block; one outside every block is the file's own.
+//!
+//! [`rewrite`] takes the blocks out of the file before the parser sees
+//! it, as code the language already knows: a block becomes a type of its
+//! name (`record Todos {}`), its types top-level types, and its functions
 //! static functions of that type (`fn Todos.add`), so the file calls them
-//! as its clients do, `Todos.add(text)`. Line numbers stay the same.
+//! as its clients do, `Todos.add(text)`. A signature in an `interface`
+//! gets a body that is never run, so the checker reads its types. Line
+//! numbers stay the same.
 
 use crate::ast::{Block, FnDef, StmtKind, TypeBody, TypeDef, TypeExpr};
-use crate::lexer::{Tok, lex};
-use crate::module::Package;
+use crate::lexer::{Tok, Token, lex};
+use crate::module::{Package, Use};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-/// What a service file exports, and the doc comments on it.
+/// What a service file defines and serves, and the doc comments on it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Exports {
-    /// The interfaces, in the file's order.
+    /// The blocks, in the file's order.
     pub interfaces: Vec<Interface>,
-    /// The exported types' names, in the file's order.
-    pub types: Vec<String>,
+    /// The types defined in blocks, in the file's order, each with the
+    /// index of its block in `interfaces`.
+    pub types: Vec<(String, usize)>,
     /// Each `///` comment's text, by the line of what it documents.
     docs: HashMap<u32, String>,
-    /// The line of each exported record's field and enum's case.
+    /// The line of each block's record's field and enum's case.
     members: HashMap<(String, String), u32>,
-    /// The line of each exported type and interface.
+    /// The line of each block's type and each block.
     lines: HashMap<String, u32>,
 }
 
-/// An exported interface: its Squire name (`Todos`) and its functions'
+impl Exports {
+    /// The names of the types defined in blocks: the file's, not the
+    /// world's, though the world has them.
+    pub fn type_names(&self) -> Vec<String> {
+        self.types.iter().map(|(t, _)| t.clone()).collect()
+    }
+}
+
+/// What a block is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kind {
+    /// `interface Archive { ... }`: a contract, which the file does not
+    /// serve.
+    Contract,
+    /// `service Todos { ... }`: a contract the file defines and serves.
+    Service,
+    /// `service squire:hw/Rng { ... }`: a contract of another package,
+    /// which the file serves. One interface, with no alias.
+    Serves(Use),
+}
+
+/// A block: its Squire name (`Todos`), what it is, and its functions'
 /// names (`add`), in the file's order, with their lines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Interface {
     pub name: String,
+    pub kind: Kind,
     pub fns: Vec<(String, u32)>,
+    pub line: u32,
+}
+
+impl Interface {
+    /// Whether the package's WIT has it.
+    pub fn generated(&self) -> bool {
+        !matches!(self.kind, Kind::Serves(_))
+    }
+
+    /// Whether the component exports it.
+    pub fn served(&self) -> bool {
+        !matches!(self.kind, Kind::Contract)
+    }
 }
 
 /// The `///` comment just above line `line` of `source`, without the
@@ -70,7 +120,25 @@ fn doc_above(lines: &[&str], line: u32) -> Option<String> {
     (!doc.is_empty()).then(|| doc.join("\n"))
 }
 
-/// Take a service file's exports out of `body` (the file, its header
+/// The index of the token that closes the bracket opening at `open`.
+fn closing(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    for (j, t) in tokens.iter().enumerate().skip(open) {
+        match t.tok {
+            Tok::LBrace | Tok::LParen | Tok::LBracket => depth += 1,
+            Tok::RBrace | Tok::RParen | Tok::RBracket => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Take a service file's blocks out of `body` (the file, its header
 /// lines blanked): see the module's documentation.
 pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
     let tokens = lex(body).map_err(|e| format!("syntax error: {e}"))?;
@@ -87,178 +155,263 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
     let mut depth = 0;
     let mut i = 0;
     while i < tokens.len() {
-        match tokens[i].tok {
-            Tok::LBrace => depth += 1,
-            Tok::RBrace => depth -= 1,
-            Tok::Export if depth != 0 => {
+        let service = match tokens[i].tok {
+            Tok::LBrace | Tok::LParen | Tok::LBracket => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            Tok::RBrace | Tok::RParen | Tok::RBracket => {
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            Tok::Service => true,
+            Tok::Interface => false,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let line = tokens[i].line;
+        let word = if service { "service" } else { "interface" };
+        if depth != 0 {
+            return err(line, &format!("a {word} block goes at the top level of the file"));
+        }
+        // The block's name, or a path, up to its `{` on the same line.
+        let Some(open) = tokens[i..]
+            .iter()
+            .position(|t| matches!(t.tok, Tok::LBrace | Tok::Newline))
+            .map(|p| i + p)
+            .filter(|&o| tokens[o].tok == Tok::LBrace)
+        else {
+            return err(line, &format!("expected {{ on the line of {word}"));
+        };
+        let head = body[tokens[i].pos + word.len()..tokens[open].pos].trim();
+        let kind = match head.contains(':') {
+            true if service => {
+                let at = line as usize;
+                let path = crate::module::parse_path(head, at, &|why| {
+                    format!(
+                        "syntax error: line {at}: {why}: service names a contract of another package as Squire code calls it, like `service squire:hw/Rng {{`"
+                    )
+                })?;
+                if path.interfaces.len() != 1 || path.interfaces[0].1.is_some() {
+                    return err(line, "a service block serves one interface, with no `as`");
+                }
+                Kind::Serves(path)
+            }
+            true => {
                 return err(
-                    tokens[i].line,
-                    "export goes before a top-level record, enum or interface",
+                    line,
+                    "an interface block defines a contract, so it has a name, like interface Rng {: to serve a contract of another package, write service squire:hw/Rng {",
                 );
             }
-            Tok::Export => {
-                let line = tokens[i].line;
-                let name = match tokens.get(i + 2).map(|t| &t.tok) {
-                    Some(Tok::Ident(name)) => name.to_string(),
-                    _ => {
-                        return err(
-                            line,
-                            "export what? export record Name, export enum Name or export interface Name",
-                        );
-                    }
-                };
-                if exports.lines.insert(name.clone(), line).is_some() {
-                    return err(line, &format!("{name} is exported twice"));
+            false if service => Kind::Service,
+            false => Kind::Contract,
+        };
+        let name = match &kind {
+            Kind::Serves(path) => crate::module::type_name(&path.interfaces[0].0),
+            _ => {
+                if open != i + 2 || !matches!(tokens[i + 1].tok, Tok::Ident(_)) {
+                    return err(line, &format!("expected {word} Name {{"));
                 }
-                doc(&mut exports, line);
-                match &tokens[i + 1].tok {
-                    Tok::Record | Tok::Enum => {
-                        let record = tokens[i + 1].tok == Tok::Record;
-                        edits.push((tokens[i].pos, tokens[i + 1].pos, String::new()));
-                        exports.types.push(name.clone());
-                        // Its fields' or cases' lines, for their docs.
-                        let mut j = i + 3;
-                        if tokens.get(j).map(|t| &t.tok) != Some(&Tok::LBrace) {
-                            i += 1;
-                            continue;
-                        }
-                        let mut inner = 0;
-                        j += 1;
-                        while j < tokens.len() {
-                            match &tokens[j].tok {
-                                Tok::LBrace | Tok::LParen => inner += 1,
-                                Tok::RParen => inner -= 1,
-                                Tok::RBrace if inner == 0 => break,
-                                Tok::RBrace => inner -= 1,
-                                Tok::Ident(member) if inner == 0 => {
-                                    let next = tokens.get(j + 1).map(|t| &t.tok);
-                                    let is_member = match record {
-                                        true => next == Some(&Tok::Colon),
-                                        false => matches!(
-                                            tokens[j - 1].tok,
-                                            Tok::LBrace | Tok::Comma | Tok::Newline
-                                        ),
-                                    };
-                                    if is_member {
-                                        exports
-                                            .members
-                                            .insert((name.clone(), member.to_string()), tokens[j].line);
-                                        doc(&mut exports, tokens[j].line);
-                                    }
-                                }
-                                _ => {}
-                            }
-                            j += 1;
-                        }
-                    }
-                    Tok::Class | Tok::Resource => {
+                if !head.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    return err(
+                        line,
+                        &format!(
+                            "a {word} is a type, so Capitalized: {}",
+                            crate::module::type_name(head)
+                        ),
+                    );
+                }
+                head.to_string()
+            }
+        };
+        if exports.interfaces.iter().any(|b| b.name == name) {
+            return err(line, &format!("the file has two blocks named {name}"));
+        }
+        exports.lines.insert(name.clone(), line);
+        doc(&mut exports, line);
+        let Some(close) = closing(&tokens, open) else {
+            return err(line, &format!("{word} {head} has no closing }}"));
+        };
+        // `service Todos {` -> `record Todos {}`, keeping any line breaks
+        // in it, and the closing brace goes.
+        let span = &body[tokens[i].pos..=tokens[open].pos];
+        let breaks = "\n".repeat(span.matches('\n').count());
+        edits.push((
+            tokens[i].pos,
+            tokens[open].pos + 1,
+            format!("record {name} {{}}{breaks}"),
+        ));
+        let index = exports.interfaces.len();
+        let mut block = Interface {
+            name: name.clone(),
+            kind,
+            fns: Vec::new(),
+            line,
+        };
+        let mut j = open + 1;
+        while j < close {
+            let token = &tokens[j];
+            match &token.tok {
+                Tok::Newline | Tok::Semi => {
+                    j += 1;
+                    continue;
+                }
+                Tok::Fn => {
+                    let (Some(Tok::Ident(f)), Some(Tok::LParen | Tok::Lt)) = (
+                        tokens.get(j + 1).map(|t| &t.tok),
+                        tokens.get(j + 2).map(|t| &t.tok),
+                    ) else {
                         return err(
-                            line,
-                            "exporting a class or resource (a WIT resource) is not supported yet: export records and enums",
+                            token.line,
+                            &format!(
+                                "a function of {name} is named plainly, like fn add(...), and called {name}.add(...)"
+                            ),
                         );
+                    };
+                    if block.fns.iter().any(|(g, _)| g == &**f) {
+                        return err(token.line, &format!("{name} has two functions named {f}"));
                     }
-                    Tok::Ident(word) if &**word == "interface" => {
-                        if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    block.fns.push((f.to_string(), token.line));
+                    doc(&mut exports, token.line);
+                    edits.push((tokens[j + 1].pos, tokens[j + 1].pos, format!("{name}.")));
+                    let Some(params_open) = (j + 2..close).find(|&k| tokens[k].tok == Tok::LParen) else {
+                        return err(token.line, "expected the parameters");
+                    };
+                    let Some(params_end) = closing(&tokens, params_open) else {
+                        return err(token.line, "the parameters have no closing )");
+                    };
+                    // Past the result type, to the body's `{` or the
+                    // line's end.
+                    let mut k = params_end + 1;
+                    while k < close {
+                        match tokens[k].tok {
+                            Tok::LParen | Tok::LBracket => k = closing(&tokens, k).unwrap_or(close),
+                            Tok::LBrace | Tok::Newline | Tok::Semi => break,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    let has_body = k < close && tokens[k].tok == Tok::LBrace;
+                    match (&block.kind, has_body) {
+                        (Kind::Contract, true) => {
                             return err(
-                                line,
+                                token.line,
                                 &format!(
-                                    "an interface is a type, so Capitalized: {}",
-                                    crate::module::type_name(&name)
+                                    "an interface is a contract, so {f} has no body here: to define and serve it, write service {name} {{ ... }}"
                                 ),
                             );
                         }
-                        let open = i + 3;
-                        if tokens.get(open).map(|t| &t.tok) != Some(&Tok::LBrace) {
-                            return err(line, &format!("expected {{ after export interface {name}"));
-                        }
-                        // `export interface Todos {` -> `record Todos {}`,
-                        // keeping any line breaks in it.
-                        let span = &body[tokens[i].pos..=tokens[open].pos];
-                        let breaks = "\n".repeat(span.matches('\n').count());
-                        edits.push((
-                            tokens[i].pos,
-                            tokens[open].pos + 1,
-                            format!("record {name} {{}}{breaks}"),
-                        ));
-                        let mut interface = Interface {
-                            name: name.clone(),
-                            fns: Vec::new(),
-                        };
-                        let mut j = open + 1;
-                        let mut inner = 0;
-                        loop {
-                            let Some(token) = tokens.get(j) else {
-                                return err(line, &format!("export interface {name} has no closing }}"));
-                            };
-                            // Only what starts a line in the block itself
-                            // matters: a function, or a mistake.
-                            let starts =
-                                matches!(tokens[j - 1].tok, Tok::Newline | Tok::Semi) || j == open + 1;
-                            match &token.tok {
-                                Tok::Newline => {}
-                                Tok::RBrace if inner == 0 => {
-                                    edits.push((token.pos, token.pos + 1, " ".into()));
-                                    break;
-                                }
-                                Tok::LBrace | Tok::LParen | Tok::LBracket => inner += 1,
-                                Tok::RBrace | Tok::RParen | Tok::RBracket => inner -= 1,
-                                _ if inner != 0 || !starts => {}
-                                Tok::Fn => match tokens.get(j + 1).map(|t| &t.tok) {
-                                    Some(Tok::Ident(f))
-                                        if tokens.get(j + 2).map(|t| &t.tok) != Some(&Tok::Dot) =>
-                                    {
-                                        if interface.fns.iter().any(|(g, _)| g == &**f) {
-                                            return err(
-                                                token.line,
-                                                &format!("{name} has two functions named {f}"),
-                                            );
-                                        }
-                                        interface.fns.push((f.to_string(), token.line));
-                                        doc(&mut exports, token.line);
-                                        edits.push((
-                                            tokens[j + 1].pos,
-                                            tokens[j + 1].pos,
-                                            format!("{name}."),
-                                        ));
-                                    }
-                                    _ => {
-                                        return err(
-                                            token.line,
-                                            &format!(
-                                                "a function of an interface is named plainly, like fn add(...), and called {name}.add(...)"
-                                            ),
-                                        );
-                                    }
-                                },
-                                _ => {
-                                    return err(
-                                        token.line,
-                                        &format!(
-                                            "an interface holds only functions, like fn add(text: Str) -> Item {{ ... }}: put other code outside export interface {name}"
-                                        ),
-                                    );
+                        (Kind::Contract, false) => {
+                            // A body the checker reads, never run: a call
+                            // of itself.
+                            let mut args = Vec::new();
+                            for p in params_open + 1..params_end {
+                                if let (Tok::Ident(a), Some(Tok::Colon)) =
+                                    (&tokens[p].tok, tokens.get(p + 1).map(|t| &t.tok))
+                                    && matches!(
+                                        tokens[p - 1].tok,
+                                        Tok::LParen | Tok::Comma | Tok::Newline | Tok::Own
+                                    )
+                                {
+                                    args.push(a.to_string());
                                 }
                             }
-                            j += 1;
+                            edits.push((
+                                tokens[k].pos,
+                                tokens[k].pos,
+                                format!(" {{ {name}.{f}({}) }}", args.join(", ")),
+                            ));
+                            j = k;
                         }
-                        exports.interfaces.push(interface);
-                        // Past its closing brace.
-                        i = j + 1;
-                        continue;
+                        (_, false) => {
+                            return err(
+                                token.line,
+                                &format!(
+                                    "{name}.{f} has no body: a service serves its functions, so each has its code (a contract alone is interface {name} {{ ... }})"
+                                ),
+                            );
+                        }
+                        (_, true) => j = closing(&tokens, k).unwrap_or(close) + 1,
                     }
-                    _ => {
-                        return err(
-                            line,
-                            "export what? export record Name, export enum Name or export interface Name",
-                        );
+                    continue;
+                }
+                Tok::Record | Tok::Enum if matches!(block.kind, Kind::Serves(_)) => {
+                    return err(
+                        token.line,
+                        &format!(
+                            "{name}'s types come with its contract: a service of another package's interface holds only functions"
+                        ),
+                    );
+                }
+                Tok::Record | Tok::Enum => {
+                    let record = token.tok == Tok::Record;
+                    let Some(Tok::Ident(ty)) = tokens.get(j + 1).map(|t| &t.tok) else {
+                        return err(token.line, "expected the type's name");
+                    };
+                    let ty = ty.to_string();
+                    exports.types.push((ty.clone(), index));
+                    exports.lines.insert(ty.clone(), token.line);
+                    doc(&mut exports, token.line);
+                    // Its fields' or cases' lines, for their docs.
+                    let Some(type_open) = (j + 2..close).find(|&k| tokens[k].tok == Tok::LBrace) else {
+                        return err(token.line, &format!("expected {{ after {ty}"));
+                    };
+                    let type_close = closing(&tokens, type_open).unwrap_or(close);
+                    let mut inner = 0;
+                    for k in type_open + 1..type_close {
+                        match &tokens[k].tok {
+                            Tok::LBrace | Tok::LParen => inner += 1,
+                            Tok::RBrace | Tok::RParen => inner -= 1,
+                            Tok::Ident(member) if inner == 0 => {
+                                let next = tokens.get(k + 1).map(|t| &t.tok);
+                                let is_member = match record {
+                                    true => next == Some(&Tok::Colon),
+                                    false => {
+                                        matches!(tokens[k - 1].tok, Tok::LBrace | Tok::Comma | Tok::Newline)
+                                    }
+                                };
+                                if is_member {
+                                    exports
+                                        .members
+                                        .insert((ty.clone(), member.to_string()), tokens[k].line);
+                                    doc(&mut exports, tokens[k].line);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
+                    j = type_close + 1;
+                    continue;
+                }
+                Tok::Class | Tok::Resource => {
+                    return err(
+                        token.line,
+                        "a class or resource in a contract (a WIT resource) is not supported yet: use records and enums",
+                    );
+                }
+                _ => {
+                    return err(
+                        token.line,
+                        &format!(
+                            "{word} {head} holds only its types and functions, like fn add(text: Str) -> Item: put other code outside it"
+                        ),
+                    );
                 }
             }
-            _ => {}
         }
-        i += 1;
+        edits.push((tokens[close].pos, tokens[close].pos + 1, " ".into()));
+        if block.fns.is_empty() && block.served() {
+            return err(line, &format!("service {head} has no functions to serve"));
+        }
+        exports.interfaces.push(block);
+        i = close + 1;
     }
     let mut out = body.to_string();
+    edits.sort_by_key(|(start, end, _)| (*start, *end));
     for (start, end, text) in edits.into_iter().rev() {
         out.replace_range(start..end, &text);
     }
@@ -365,7 +518,7 @@ impl<'a> Contract<'a> {
             match &stmt.kind {
                 StmtKind::Type(def) => {
                     defined.insert(&*def.name);
-                    if exports.types.iter().any(|t| *t == *def.name) {
+                    if exports.types.iter().any(|(t, _)| *t == *def.name) {
                         types.insert(&*def.name, &**def);
                     }
                 }
@@ -460,7 +613,7 @@ impl<'a> Contract<'a> {
                     (name, 0) if self.types.contains_key(name) => wit_name(name)?,
                     (name, 0) if self.defined.contains(name) => {
                         return wrong(&format!(
-                            "{name} is part of the contract, so the file must export it: export record {name} (or export enum {name})"
+                            "{name} is the file's own type, outside every block: a type a contract uses goes inside its interface or service block"
                         ));
                     }
                     (name, _) => return wrong(&format!("{name} is not a type a component can pass")),
@@ -495,7 +648,7 @@ impl<'a> Contract<'a> {
         match &def.body {
             TypeBody::Record(fields) => {
                 if fields.is_empty() {
-                    return Err(format!("export record {name}: a WIT record needs a field"));
+                    return Err(format!("record {name}: a WIT record needs a field"));
                 }
                 _ = writeln!(out, "{indent}record {} {{", wit_name(name)?);
                 for (field, ty) in fields {
@@ -521,7 +674,7 @@ impl<'a> Contract<'a> {
             }
             TypeBody::Class(_) | TypeBody::Resource(_) => {
                 return Err(format!(
-                    "{name}: exporting a class or resource is not supported yet"
+                    "{name}: a class or resource in a contract is not supported yet"
                 ));
             }
         }
@@ -592,113 +745,108 @@ impl<'a, I: Iterator<Item = &'a (Rc<str>, Option<TypeExpr>)>> CaseTypes<'a> for 
     }
 }
 
-/// The WIT package of a service's exports: `package` is its line,
-/// `program` the file parsed after [`rewrite`], `suspends` whether the
-/// function of this global name (`Todos.add`) can suspend, and `source`
-/// the file's path, for the header. A type used by one interface goes in
-/// it; one used by several, in an interface `types` they `use`.
+/// The WIT package of a service file's `interface` and `service Name`
+/// blocks, if it has any: `package` is its line, `program` the file
+/// parsed after [`rewrite`], `suspends` whether the function of this
+/// global name (`Todos.add`) can suspend, and `source` the file's path,
+/// for the header. Each block's types go in its interface, and another
+/// interface that uses one has a `use` line for it.
 pub fn wit(
     package: &Package,
     exports: &Exports,
     program: &Block,
     suspends: &dyn Fn(&str) -> bool,
     source: &str,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     if exports.interfaces.is_empty() {
         return Err(format!(
-            "line {}: package {package} exports no interface: define one, like export interface Todos {{ fn add(text: Str) -> Item {{ ... }} }}",
+            "line {}: package {package} defines and serves nothing: add a block, like service Todos {{ fn add(text: Str) -> Item {{ ... }} }}",
             package.line
         ));
     }
+    if !exports.interfaces.iter().any(Interface::generated) {
+        return Ok(None);
+    }
     let contract = Contract::new(exports, program);
-    // Each exported type and the interfaces that use it, directly or by
-    // way of another type.
-    let mut users: HashMap<String, BTreeSet<usize>> = HashMap::new();
+    let owner: HashMap<&str, usize> = exports.types.iter().map(|(t, o)| (t.as_str(), *o)).collect();
+    let mut out = format!(
+        "{GENERATED} {source} by squire-mkimage (squire-mkimage wit). Do not edit:\n// change {source} and run it again.\npackage {package};\n"
+    );
     for (index, iface) in exports.interfaces.iter().enumerate() {
-        let mut pending = Vec::new();
+        if !iface.generated() {
+            continue;
+        }
+        let own: Vec<&String> = exports
+            .types
+            .iter()
+            .filter(|(_, o)| *o == index)
+            .map(|(t, _)| t)
+            .collect();
+        if iface.fns.is_empty() && own.is_empty() {
+            return Err(format!(
+                "line {}: interface {} is empty: a contract has functions or types",
+                iface.line, iface.name
+            ));
+        }
+        // The types its functions and its own types name.
+        let mut needed = Vec::new();
         for (f, _) in &iface.fns {
             if let Some(def) = contract.fns.get(format!("{}.{f}", iface.name).as_str()) {
                 for p in &def.params {
                     if let Some(t) = &p.ty {
-                        contract.named(t, &mut pending);
+                        contract.named(t, &mut needed);
                     }
                 }
                 if let Some(t) = &def.ret {
-                    contract.named(t, &mut pending);
+                    contract.named(t, &mut needed);
                 }
             }
         }
-        while let Some(ty) = pending.pop() {
-            if users.entry(ty.clone()).or_default().insert(index) {
-                pending.extend(contract.holds(contract.types[ty.as_str()]));
+        for ty in &own {
+            needed.extend(contract.holds(contract.types[ty.as_str()]));
+        }
+        // Another block's types, by that block.
+        let mut uses: std::collections::BTreeMap<usize, BTreeSet<String>> = Default::default();
+        for ty in &needed {
+            if let Some(&o) = owner.get(ty.as_str())
+                && o != index
+            {
+                if !exports.interfaces[o].generated() {
+                    return Err(format!("{ty} belongs to no contract of this package"));
+                }
+                uses.entry(o).or_default().insert(wit_name(ty)?);
             }
         }
-    }
-    for ty in &exports.types {
-        if !users.contains_key(ty) {
-            return Err(format!(
-                "line {}: {ty} is exported but no interface's functions use it: take out export",
-                exports.lines[ty]
-            ));
-        }
-    }
-    let shared: Vec<&String> = exports.types.iter().filter(|t| users[*t].len() > 1).collect();
-    let mut out = format!(
-        "{GENERATED} {source} by squire-mkimage (squire-mkimage wit). Do not edit:\n// change {source} and run it again.\npackage {package};\n"
-    );
-    if !shared.is_empty() {
-        if exports.interfaces.iter().any(|i| i.name == "Types") {
-            return Err(
-                "an interface named Types takes the name the shared types go in: name it something else"
-                    .into(),
+        out.push('\n');
+        contract.doc(&mut out, Some(iface.line), "");
+        _ = writeln!(out, "interface {} {{", wit_name(&iface.name)?);
+        let mut first = true;
+        for (o, types) in &uses {
+            let types: Vec<&str> = types.iter().map(String::as_str).collect();
+            _ = writeln!(
+                out,
+                "  use {}.{{{}}};",
+                wit_name(&exports.interfaces[*o].name)?,
+                types.join(", ")
             );
+            first = false;
         }
-        out.push_str("\n/// The types more than one interface uses.\ninterface types {\n");
-        for (i, ty) in shared.iter().enumerate() {
-            if i > 0 {
+        for ty in &own {
+            if !first {
                 out.push('\n');
             }
             contract.type_def(&mut out, ty, "  ")?;
-        }
-        out.push_str("}\n");
-    }
-    for (index, iface) in exports.interfaces.iter().enumerate() {
-        out.push('\n');
-        contract.doc(&mut out, exports.lines.get(&iface.name).copied(), "");
-        _ = writeln!(out, "interface {} {{", wit_name(&iface.name)?);
-        let uses: Vec<String> = shared
-            .iter()
-            .filter(|t| users[**t].contains(&index))
-            .map(|t| wit_name(t))
-            .collect::<Result<_, _>>()?;
-        let mut first = true;
-        if !uses.is_empty() {
-            _ = writeln!(out, "  use types.{{{}}};", uses.join(", "));
             first = false;
         }
-        for ty in &exports.types {
-            if users[ty].len() == 1 && users[ty].contains(&index) {
-                if !first {
-                    out.push('\n');
-                }
-                contract.type_def(&mut out, ty, "  ")?;
-                first = false;
-            }
-        }
-        if iface.fns.is_empty() {
-            return Err(format!("export interface {} has no functions", iface.name));
-        }
         // WIT names an interface's types and functions alike.
+        let mut types: Vec<String> = own.iter().map(|t| wit_name(t)).collect::<Result<_, _>>()?;
+        types.extend(uses.values().flatten().cloned());
         for (f, line) in &iface.fns {
-            let clash = exports
-                .types
-                .iter()
-                .find(|t| users[*t].contains(&index) && wit_name(t).ok() == wit_name(f).ok());
-            if let Some(ty) = clash {
+            if let Some(ty) = types.iter().find(|t| **t == wit_name(f).unwrap_or_default()) {
                 return Err(format!(
-                    "line {line}: {}.{f} and the type {ty} would have the same WIT name, {}: rename one",
+                    "line {line}: {}.{f} and the type {} would have the same WIT name, {ty}: rename one",
                     iface.name,
-                    wit_name(f)?
+                    crate::module::type_name(ty)
                 ));
             }
         }
@@ -707,17 +855,12 @@ pub fn wit(
                 out.push('\n');
             }
             first = false;
-            contract.func(
-                &mut out,
-                &iface.name,
-                f,
-                *line,
-                suspends(&format!("{}.{f}", iface.name)),
-            )?;
+            let suspending = iface.served() && suspends(&format!("{}.{f}", iface.name));
+            contract.func(&mut out, &iface.name, f, *line, suspending)?;
         }
         out.push_str("}\n");
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 #[cfg(test)]

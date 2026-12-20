@@ -1,8 +1,8 @@
 // An app that names no world: its `use` lines say which interfaces it
 // imports, and the build makes its world, `squire:console/app` (`run`,
 // `console`) plus those imports. `as` gives an interface another name.
-use test:abi/host
-use test:abi/waiter@0.1 as Later
+use test:abi/Host
+use test:abi/Waiter@0.1 as Later
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     let names = Host.echo_names(args.slice(1, args.len()))

@@ -35,8 +35,8 @@
 //! ```
 //!
 //! `wit` writes the WIT package of each Squire service among the files
-//! (a file that starts with a `package` line and defines its interfaces
-//! with `export interface`) to `<wit-dir>/gen/NAME.wit`, where other
+//! (a file that starts with a `package` line and defines contracts in
+//! `interface` and `service Name` blocks) to `<wit-dir>/gen/NAME.wit`, where other
 //! components, in any language, find it. With `--check` it changes
 //! nothing and fails if a file there is not what it would write, or is
 //! left over from a service that is gone (`squire.rs`).

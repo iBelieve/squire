@@ -19,7 +19,8 @@ pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
     lang::wit::component(&source, wit_dir).map_err(|e| Error::msg(format!("{}: {e}", file.display())))
 }
 
-/// Write the WIT package of each service among `files` to
+/// Write the WIT package of each service among `files` that defines a
+/// contract (an `interface` or `service Name` block) to
 /// `<wit_dir>/gen/NAME.wit`, or with `check`, fail if a file there is not
 /// what would be written, or is generated for no service of `files`.
 pub fn wit(wit_dir: &Path, files: &[PathBuf], check: bool) -> Result<()> {
@@ -49,7 +50,9 @@ fn wit_in(root: &Path, wit_dir: &Path, files: &[PathBuf], check: bool) -> Result
             .name
             .split_once(':')
             .map_or(package.name.as_str(), |(_, n)| n);
-        wanted.push((gen_dir.join(format!("{name}.wit")), service.wit));
+        if let Some(wit) = service.wit {
+            wanted.push((gen_dir.join(format!("{name}.wit")), wit));
+        }
     }
     let mut stale = Vec::new();
     for (path, text) in &wanted {
