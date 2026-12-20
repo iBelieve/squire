@@ -2299,7 +2299,7 @@ impl FnGen {
                 f.emit(I::LocalTee(l));
                 // A list of resources made just to loop over ends after the
                 // loop, however it ends; its items are lent to it.
-                if !is_place(iter) && c.checker.affine(&ty) {
+                if !is_place(crate::ast::loop_head(iter)) && c.checker.affine(&ty) {
                     temp = Some(l);
                 }
                 f.emit(I::StructGet {

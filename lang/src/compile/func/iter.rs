@@ -509,7 +509,14 @@ impl FnGen {
         let [Binding::Iter(call)] = bound else {
             return Ok(false);
         };
-        if name != "Iter.count" || call.args.len() != 1 {
+        // Only the prelude's own count and sources: a program may define
+        // its own.
+        let prelude = |name: &str| {
+            c.fns
+                .get(name)
+                .is_some_and(|def| c.prelude.contains(&Rc::as_ptr(def)))
+        };
+        if name != "Iter.count" || call.args.len() != 1 || !prelude(name) || !prelude(&call.name) {
             return Ok(false);
         }
         let source = match &*call.name {

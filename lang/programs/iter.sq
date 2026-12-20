@@ -265,3 +265,45 @@ print(xs.iter().count(), (2..9).iter().count(), (9..2).iter().count(), "héllo".
 for (i, s) in (1..10).rev().zip(["x", "y"]) {
     print(i, s)
 }
+---
+// rev walks a list where it is: it cannot change meanwhile.
+let xs = [1, 2, 3]
+for x in xs.rev() {
+    print(x)
+    xs.pop()
+}
+---
+// The prelude's functions can be redefined: count uses this iter.
+fn List<T>.iter(self) -> Iter<T> {
+    var i = 0
+    for x in self {
+        if i % 2 == 0 {
+            yield x
+        }
+        i += 1
+    }
+}
+print([1, 2, 3, 4].iter().count(), [1, 2, 3, 4].iter().to_list())
+---
+// for await over a list of resources kept in another list lends them.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n
+}
+fn delayed(it: Iter<Int>) -> Iter<Int> {
+    await yield_now()
+    it
+}
+fn go() {
+    let holder = [[File { name: "a" }]]
+    for await f in holder[slow(0)] {
+        print(f.name)
+    }
+    print("after", holder[0][0].name)
+    for await x in delayed([1, 2].iter()) {
+        print(x)
+    }
+}
+await go()

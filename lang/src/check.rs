@@ -3786,6 +3786,25 @@ impl Checker {
             }
             return Ok(());
         }
+        // An Iter handed on: its items are this one's, and if its code
+        // suspends, so does this one's (not the other way round: the Iter
+        // it is given need not suspend).
+        if let (Ty::Iter(inner, inner_eff), Ty::Iter(item, Eff::Node(own))) =
+            (self.resolve(&body), self.resolve(&ret))
+            && self.unify(&inner, &item)
+        {
+            let why = Why {
+                line: def.body.stmts.last().map_or(line, |s| s.line),
+                what: "the Iter it hands on".into(),
+            };
+            match inner_eff {
+                Eff::Node(n) => self.effects.edge(n, own, why),
+                Eff::Suspends => self.effects.flag(own, why)?,
+                Eff::Params(ps) if ps.is_empty() => {}
+                Eff::Params(_) => self.effects.flag(own, why)?,
+            }
+            return Ok(());
+        }
         if !self.unify(&body, &ret) {
             self.line = def.body.stmts.last().map_or(line, |s| s.line);
             let name = def.name.as_deref().unwrap_or("this function");
@@ -4100,10 +4119,7 @@ impl Checker {
             Expr::For(name, iter, body) => {
                 let iter_ty = self.loop_head(iter)?;
                 // `for await x in ...`: what the loop walks is inside.
-                let iter: &Expr = match &**iter {
-                    Expr::Await(inner) => inner,
-                    iter => iter,
-                };
+                let iter = crate::ast::loop_head(iter);
                 let item = match self.resolve(&iter_ty) {
                     Ty::List(item) | Ty::Iter(item, _) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),

@@ -97,3 +97,14 @@ error: division by zero
 3 7 0 5
 9 x
 8 y
+---
+3
+error: pop: the list cannot change while a loop walks it
+---
+2 [1, 3]
+---
+a
+after a
+1
+2
+closing a

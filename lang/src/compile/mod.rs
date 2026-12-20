@@ -254,6 +254,9 @@ pub struct Compiler<'a> {
     /// The top-level functions, by name (methods as `Type.name`, an
     /// impl's too).
     pub fns: HashMap<Rc<str>, Rc<FnDef>>,
+    /// The prelude's own functions (the first block's), which code may
+    /// redefine: those the compiler knows the meaning of.
+    pub prelude: std::collections::HashSet<*const FnDef>,
     /// The methods a type gets from a trait's default: the type the impl
     /// is for (with the impl's type parameters) and how many type
     /// parameters the impl has. The default's body was checked with
@@ -343,11 +346,21 @@ impl<'a> Compiler<'a> {
             .iter()
             .flat_map(|b| &b.stmts)
             .any(|s| matches!(&s.kind, StmtKind::Type(def) if matches!(def.body, TypeBody::Resource(_))));
+        let prelude = blocks
+            .first()
+            .into_iter()
+            .flat_map(|block| &block.stmts)
+            .filter_map(|stmt| match &stmt.kind {
+                StmtKind::Fn(def) => Some(Rc::as_ptr(def)),
+                _ => None,
+            })
+            .collect();
         Compiler {
             checker,
             rec,
             m: ModuleBuilder::default(),
             fns,
+            prelude,
             defaults,
             globals: HashMap::new(),
             global_set: HashMap::new(),
