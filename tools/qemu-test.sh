@@ -11,7 +11,7 @@
 # snapshot; both run on one copy of SpiderMonkey, a shared module that the
 # boot image has precompiled. Then system/demos.graph: hello
 # greets the argument the graph gives it through its console link; ping
-# calls a shared pong instance over kernel links, then a copy of itself
+# (written in Squire, as pong is) calls a shared pong instance over kernel links, then a copy of itself
 # composed with pong on the device (fused links), timing its calls both
 # ways; two spinners loop forever in tasks of their own, never waiting, and
 # beat waits on the timer twice at once inside one component, while init
@@ -44,8 +44,8 @@
 # everything else is compiled to native code with Winch first, and
 # components that start are compiled again with Cranelift in the
 # background. Winch cannot compile GC code, so the GC component and the
-# components written in Squire (hello, the spinner, the Squire test
-# client) get Cranelift's code from the start.
+# components written in Squire (hello, the spinner, ping, pong and the
+# Squire test client) get Cranelift's code from the start.
 #
 # With init done, the spinners keep running: both must keep making
 # progress, which only the timer preempting them allows (milestone 6). Meanwhile the test types into the serial console:
@@ -799,13 +799,17 @@ for name in $precompiled_names; do
     ! grep -qE "^wasm: compiled $name \(" <<<"$serial" || fail "$name was compiled on the device"
 done
 # Everything else was compiled with Winch first but the GC components,
-# which Winch cannot compile (gc, the compiled fib.sq, hello, spinner and
-# the Squire test client, todo-client), the TypeScript apps, which share an
+# which Winch cannot compile (gc, the compiled fib.sq, hello, spinner,
+# ping, pong, ping+pong and the Squire test client, todo-client), the TypeScript apps, which share an
 # engine precompiled with Cranelift, and some of it again with Cranelift in
 # the background.
 compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
 baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 14 && baseline == 7)) || fail "expected 7 of 14 components compiled to baseline code, got $baseline of $compiled"
+((compiled == 14 && baseline == 4)) || fail "expected 4 of 14 components compiled to baseline code, got $baseline of $compiled"
+for name in ping pong ping+pong; do
+    grep -qE "^wasm: compiled ${name//+/\\+} \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
+        fail "expected $name (Squire, GC code) compiled with Cranelift"
+done
 grep -qE "^wasm: compiled crash \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" ||
     fail "expected the crash test component compiled with Winch"
 grep -qE "^wasm: compiled gc \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
@@ -898,7 +902,8 @@ done
 failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" |
     grep -vF -e "wasm: Winch cannot compile gc (" -e "wasm: Winch cannot compile fib" \
         -e "wasm: Winch cannot compile todo-client (" -e "wasm: Winch cannot compile hello (" \
-        -e "wasm: Winch cannot compile spinner (" || true)
+        -e "wasm: Winch cannot compile spinner (" -e "wasm: Winch cannot compile ping (" \
+        -e "wasm: Winch cannot compile pong (" -e "wasm: Winch cannot compile ping+pong (" || true)
 expected_failures="[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0
 [init] line 7: the instance hello did not start
 wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)

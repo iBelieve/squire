@@ -16,6 +16,11 @@
 //!
 //!     /// Add `text` to the list.
 //!     fn add(text: Str) -> Result<Item, Str> { ... }
+//!
+//!     /// A list of its own: a WIT resource.
+//!     class List { var items: List<Item> }
+//!     fn List.new() -> List { ... }
+//!     fn List.add(self, text: Str) -> Item { ... }
 //! }
 //!
 //! /// A contract defined elsewhere, served here: only code.
@@ -33,7 +38,11 @@
 //! it, as code the language already knows: a block becomes a type of its
 //! name (`record Todos {}`), its types top-level types, and its functions
 //! static functions of that type (`fn Todos.add`), so the file calls them
-//! as its clients do, `Todos.add(text)`. A signature in an `interface`
+//! as its clients do, `Todos.add(text)`. A class or resource in a
+//! `service` block is a WIT resource, its functions (`fn List.add`, which
+//! keep their names) the resource's: `new` its constructor, one with
+//! `self` a method, any other a static function; a resource's own `drop`
+//! is not the contract's. A signature in an `interface`
 //! gets a body that is never run, so the checker reads its types. Line
 //! numbers stay the same.
 
@@ -88,6 +97,11 @@ pub struct Interface {
     pub name: String,
     pub kind: Kind,
     pub fns: Vec<(String, u32)>,
+    /// The functions of its classes and resources (WIT resources), in the
+    /// file's order: type, name (`Counter`, `add`) and line. `new` is the
+    /// constructor, a function with `self` a method, any other a static
+    /// function, and a resource's `drop` its own, not the contract's.
+    pub methods: Vec<(String, String, u32)>,
     pub line: u32,
 }
 
@@ -278,6 +292,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             name: name.clone(),
             kind,
             fns: Vec::new(),
+            methods: Vec::new(),
             line,
         };
         let mut j = open + 1;
@@ -286,6 +301,51 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             match &token.tok {
                 Tok::Newline | Tok::Semi => {
                     j += 1;
+                    continue;
+                }
+                Tok::Fn
+                    if matches!(
+                        (
+                            tokens.get(j + 1).map(|t| &t.tok),
+                            tokens.get(j + 2).map(|t| &t.tok),
+                            tokens.get(j + 3).map(|t| &t.tok),
+                        ),
+                        (Some(Tok::Ident(ty)), Some(Tok::Dot), Some(Tok::Ident(_)))
+                            if ty.starts_with(|c: char| c.is_ascii_uppercase())
+                    ) =>
+                {
+                    // `fn Counter.add(...)`: a function of a class or
+                    // resource of the block, a WIT resource's.
+                    let (Tok::Ident(ty), Tok::Ident(f)) = (&tokens[j + 1].tok, &tokens[j + 3].tok) else {
+                        unreachable!("matched above")
+                    };
+                    if !matches!(block.kind, Kind::Service) {
+                        return err(
+                            token.line,
+                            &format!(
+                                "{ty}.{f}: only a service block defines and serves a class or resource (a WIT resource) yet"
+                            ),
+                        );
+                    }
+                    if block.methods.iter().any(|(t, g, _)| t == &**ty && g == &**f) {
+                        return err(token.line, &format!("{name} has two functions named {ty}.{f}"));
+                    }
+                    block.methods.push((ty.to_string(), f.to_string(), token.line));
+                    doc(&mut exports, format!("{ty}.{f}"), token.line);
+                    let Some(params_open) = (j + 4..close).find(|&k| tokens[k].tok == Tok::LParen) else {
+                        return err(token.line, "expected the parameters");
+                    };
+                    let Some(params_end) = closing(&tokens, params_open) else {
+                        return err(token.line, "the parameters have no closing )");
+                    };
+                    let Some(body_open) = (params_end + 1..close).find(|&k| tokens[k].tok == Tok::LBrace)
+                    else {
+                        return err(
+                            token.line,
+                            &format!("{ty}.{f} has no body: a service serves its functions"),
+                        );
+                    };
+                    j = closing(&tokens, body_open).unwrap_or(close) + 1;
                     continue;
                 }
                 Tok::Fn => {
@@ -420,10 +480,25 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     continue;
                 }
                 Tok::Class | Tok::Resource => {
-                    return err(
-                        token.line,
-                        "a class or resource in a contract (a WIT resource) is not supported yet: use records and enums",
-                    );
+                    if !matches!(block.kind, Kind::Service) {
+                        return err(
+                            token.line,
+                            "only a service block defines and serves a class or resource (a WIT resource) yet: an interface block holds records and enums",
+                        );
+                    }
+                    let Some(Tok::Ident(ty)) = tokens.get(j + 1).map(|t| &t.tok) else {
+                        return err(token.line, "expected the type's name");
+                    };
+                    let ty = ty.to_string();
+                    exports.types.push((ty.clone(), index));
+                    exports.lines.insert(ty.clone(), token.line);
+                    doc(&mut exports, ty.clone(), token.line);
+                    // Its fields are its own: a WIT resource has none.
+                    let Some(type_open) = (j + 2..close).find(|&k| tokens[k].tok == Tok::LBrace) else {
+                        return err(token.line, &format!("expected {{ after {ty}"));
+                    };
+                    j = closing(&tokens, type_open).unwrap_or(close) + 1;
+                    continue;
                 }
                 _ => {
                     return err(
@@ -436,7 +511,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             }
         }
         edits.push((tokens[close].pos, tokens[close].pos + 1, " ".into()));
-        if block.fns.is_empty() && block.served() {
+        if block.fns.is_empty() && block.methods.is_empty() && block.served() {
             return err(line, &format!("service {head} has no functions to serve"));
         }
         exports.interfaces.push(block);
@@ -684,8 +759,17 @@ impl<'a> Contract<'a> {
         }
     }
 
-    /// An exported type's WIT definition.
-    fn type_def(&self, out: &mut String, name: &str, indent: &str) -> Result<(), String> {
+    /// An exported type's WIT definition: for a class or resource, a WIT
+    /// resource with its functions (`methods`, as [`Interface::methods`]),
+    /// each async if `suspends` says it can suspend.
+    fn type_def(
+        &self,
+        out: &mut String,
+        name: &str,
+        indent: &str,
+        methods: &[(String, String, u32)],
+        suspends: &dyn Fn(&str) -> bool,
+    ) -> Result<(), String> {
         let def = self.types[name];
         if !def.generics.is_empty() {
             return Err(format!(
@@ -725,13 +809,133 @@ impl<'a> Contract<'a> {
                 }
             }
             TypeBody::Class(_) | TypeBody::Resource(_) => {
-                return Err(format!(
-                    "{name}: a class or resource in a contract is not supported yet"
-                ));
+                let resource = matches!(def.body, TypeBody::Resource(_));
+                _ = writeln!(out, "{indent}resource {} {{", wit_name(name)?);
+                for (ty, f, line) in methods.iter().filter(|(t, ..)| t == name) {
+                    let full = format!("{ty}.{f}");
+                    let def = self
+                        .fns
+                        .get(full.as_str())
+                        .ok_or_else(|| format!("{full} is missing"))?;
+                    let at = |why: String| Err(format!("line {line}: {full}: {why}"));
+                    let method = def.params.first().is_some_and(|p| &*p.name == "self");
+                    if f == "drop" {
+                        if resource && method {
+                            // The resource's own drop, which runs when
+                            // the handle goes.
+                            continue;
+                        }
+                        return at("drop is the name of a resource's own drop: name it otherwise".into());
+                    }
+                    let (params, result) = self.signature(def, &full, *line)?;
+                    self.doc(out, &full, &inner);
+                    let wait = if suspends(&full) { "async " } else { "" };
+                    if f == "new" && !method {
+                        if !matches!(&def.ret, Some(TypeExpr::Named(n, a)) if **n == *name && a.is_empty()) {
+                            return at(format!(
+                                "{name}(...) makes a {name}, so {full} returns one: a WIT constructor cannot fail or return anything else"
+                            ));
+                        }
+                        if !wait.is_empty() {
+                            return at("a WIT constructor cannot wait".into());
+                        }
+                        _ = writeln!(out, "{inner}constructor({params});");
+                    } else {
+                        let kind = if method { "" } else { "static " };
+                        _ = writeln!(
+                            out,
+                            "{inner}{}: {kind}{wait}func({params}){result};",
+                            wit_name(f)?
+                        );
+                    }
+                }
             }
         }
         _ = writeln!(out, "{indent}}}");
         Ok(())
+    }
+
+    /// The WIT name of the class or resource `ty` is, if it is one of the
+    /// package's.
+    fn resource(&self, ty: &TypeExpr) -> Option<String> {
+        match ty {
+            TypeExpr::Named(name, args) if args.is_empty() => self
+                .types
+                .get(&**name)
+                .filter(|def| matches!(def.body, TypeBody::Class(_) | TypeBody::Resource(_)))
+                .and_then(|_| wit_name(name).ok()),
+            _ => None,
+        }
+    }
+
+    /// Whether `ty` is or holds a resource (not a class) of the
+    /// package's: what a call takes for good.
+    fn holds_resource(&self, ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Named(name, args) => {
+                self.types
+                    .get(&**name)
+                    .is_some_and(|def| matches!(def.body, TypeBody::Resource(_)))
+                    || args.iter().any(|a| self.holds_resource(a))
+            }
+            TypeExpr::Tuple(parts) => parts.iter().any(|p| self.holds_resource(p)),
+            TypeExpr::Fn(..) => false,
+        }
+    }
+
+    /// A function's WIT parameters (but `self`) and result (` -> ...`, or
+    /// nothing). A class or resource it lends is a `borrow`; one it takes
+    /// (`own`) and one it returns, a handle of its own.
+    fn signature(&self, def: &FnDef, full: &str, line: u32) -> Result<(String, String), String> {
+        let at = |why: String| format!("line {line}: {full}: {why}");
+        if !def.generics.is_empty() {
+            return Err(at("an exported function cannot be generic".into()));
+        }
+        let mut params = Vec::new();
+        for p in def.params.iter().filter(|p| &*p.name != "self") {
+            let Some(ty) = &p.ty else {
+                return Err(at(format!(
+                    "give {} its type: the contract says what each parameter is",
+                    p.name
+                )));
+            };
+            // What the function lends is a borrow; a resource it takes,
+            // or a list or option of them, it takes for good (`own`). A
+            // class is shared, so it is only ever lent.
+            let name = &p.name;
+            let ty = match (self.resource(ty), p.own) {
+                (Some(_), true) if !self.holds_resource(ty) => {
+                    return Err(at(format!(
+                        "{name} is a class, which is shared, not given: leave out own, and the call lends it"
+                    )));
+                }
+                (Some(handle), true) => handle,
+                (Some(handle), false) => format!("borrow<{handle}>"),
+                (None, own) => {
+                    if own != self.holds_resource(ty) {
+                        return Err(at(match own {
+                            true => {
+                                format!("{name} is own, so it holds resources of this package's contracts")
+                            }
+                            false => format!(
+                                "{name} holds resources, which a call cannot lend inside a list or option: mark it own"
+                            ),
+                        }));
+                    }
+                    self.wit_type(ty, &format!("line {line}: {full}'s {name}"))?
+                }
+            };
+            params.push(format!("{}: {ty}", wit_name(&p.name)?));
+        }
+        let result = match &def.ret {
+            None => String::new(),
+            Some(TypeExpr::Named(n, a)) if &**n == "Nil" && a.is_empty() => String::new(),
+            Some(ty) => format!(
+                " -> {}",
+                self.wit_type(ty, &format!("line {line}: {full}'s result"))?
+            ),
+        };
+        Ok((params.join(", "), result))
     }
 
     /// The function `Iface.f` of an interface, as a WIT function.
@@ -748,40 +952,10 @@ impl<'a> Contract<'a> {
             .fns
             .get(full.as_str())
             .ok_or_else(|| format!("{full} is missing"))?;
-        let at = |why: String| format!("line {line}: {full}: {why}");
-        if !def.generics.is_empty() {
-            return Err(at("an exported function cannot be generic".into()));
-        }
-        let mut params = Vec::new();
-        for p in &def.params {
-            if p.own {
-                return Err(at("an exported function takes no resources yet".into()));
-            }
-            let Some(ty) = &p.ty else {
-                return Err(at(format!(
-                    "give {} its type: the contract says what each parameter is",
-                    p.name
-                )));
-            };
-            let ty = self.wit_type(ty, &format!("line {line}: {full}'s {}", p.name))?;
-            params.push(format!("{}: {ty}", wit_name(&p.name)?));
-        }
-        let result = match &def.ret {
-            None => String::new(),
-            Some(TypeExpr::Named(n, a)) if &**n == "Nil" && a.is_empty() => String::new(),
-            Some(ty) => format!(
-                " -> {}",
-                self.wit_type(ty, &format!("line {line}: {full}'s result"))?
-            ),
-        };
+        let (params, result) = self.signature(def, &full, line)?;
         self.doc(out, &full, "  ");
         let kind = if suspends { "async func" } else { "func" };
-        _ = writeln!(
-            out,
-            "  {}: {kind}({}){result};",
-            wit_name(name)?,
-            params.join(", ")
-        );
+        _ = writeln!(out, "  {}: {kind}({params}){result};", wit_name(name)?);
         Ok(())
     }
 }
@@ -840,10 +1014,34 @@ pub fn wit(
                 iface.line, iface.name
             ));
         }
+        for (ty, f, line) in &iface.methods {
+            let ours = own.contains(&ty)
+                && contract
+                    .resource(&TypeExpr::Named(ty.as_str().into(), Vec::new()))
+                    .is_some();
+            if !ours {
+                return Err(format!(
+                    "line {line}: {ty}.{f}: a function of a type in service {} is one of its own classes or resources (a WIT resource)",
+                    iface.name
+                ));
+            }
+        }
         // The types its functions and its own types name.
         let mut needed = Vec::new();
         for (f, _) in &iface.fns {
             if let Some(def) = contract.fns.get(format!("{}.{f}", iface.name).as_str()) {
+                for p in &def.params {
+                    if let Some(t) = &p.ty {
+                        contract.named(t, &mut needed);
+                    }
+                }
+                if let Some(t) = &def.ret {
+                    contract.named(t, &mut needed);
+                }
+            }
+        }
+        for (ty, f, _) in &iface.methods {
+            if let Some(def) = contract.fns.get(format!("{ty}.{f}").as_str()) {
                 for p in &def.params {
                     if let Some(t) = &p.ty {
                         contract.named(t, &mut needed);
@@ -887,7 +1085,9 @@ pub fn wit(
             if !first {
                 out.push('\n');
             }
-            contract.type_def(&mut out, ty, "  ")?;
+            let served = iface.served();
+            let suspending = |f: &str| served && suspends(f);
+            contract.type_def(&mut out, ty, "  ", &iface.methods, &suspending)?;
             first = false;
         }
         // WIT names an interface's types and functions alike.
