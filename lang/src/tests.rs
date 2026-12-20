@@ -3473,7 +3473,11 @@ fn generic_types() {
         ["Stack { items: [] } : Stack<Str>"]
     );
     assert_eq!(
-        eval(&["enum Maybe<T> { Just(T), Nothing }", "let m: Maybe<Bool> = Nothing", "m"]),
+        eval(&[
+            "enum Maybe<T> { Just(T), Nothing }",
+            "let m: Maybe<Bool> = Nothing",
+            "m"
+        ]),
         ["Nothing : Maybe<Bool>"]
     );
     assert_eq!(
@@ -3489,7 +3493,10 @@ fn generic_types() {
         ["type error: Pair takes 2 type arguments"]
     );
     assert_eq!(
-        eval(&["record Box<T> { value: T }", "[Box { value: 1 }, Box { value: \"a\" }]"]),
+        eval(&[
+            "record Box<T> { value: T }",
+            "[Box { value: 1 }, Box { value: \"a\" }]"
+        ]),
         ["type error: item 1 of the list should be Box<Int>, not Box<Str>"]
     );
     // Every type parameter is used, named apart from types, and has no

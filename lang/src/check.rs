@@ -4477,7 +4477,10 @@ impl Checker {
         // A generic record's type arguments: unknowns, found from its
         // fields (or from where it goes).
         let vars: Vec<Ty> = (0..info.params).map(|_| self.fresh()).collect();
-        let def: Vec<(Rc<str>, Ty)> = def.iter().map(|(f, t)| (f.clone(), replace_params(t, &vars))).collect();
+        let def: Vec<(Rc<str>, Ty)> = def
+            .iter()
+            .map(|(f, t)| (f.clone(), replace_params(t, &vars)))
+            .collect();
         let ty = Ty::Named(name.clone(), vars.into());
         if info.class && !info.resource && info.params > 0 {
             self.class_args.push(ty.clone());
