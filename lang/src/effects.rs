@@ -157,6 +157,13 @@ impl Effects {
         Ok(())
     }
 
+    /// Whether `n` must never suspend: why, if so.
+    pub fn pinned_never(&self, n: u32) -> Option<Rc<str>> {
+        self.nodes
+            .get(self.find(n) as usize)
+            .and_then(|node| node.never.clone())
+    }
+
     /// Merge the classes of `a` and `b`.
     pub fn union(&mut self, a: u32, b: u32) -> Result<(), String> {
         self.ensure(a.max(b));
@@ -222,6 +229,13 @@ impl Effects {
                 for (i, &orig) in prov.params.iter().enumerate() {
                     let Some(&copy) = p.params.get(i) else { continue };
                     let root = self.find(copy) as usize;
+                    // One it needs never to suspend: so at the call.
+                    let never = self.nodes[self.find(orig) as usize].never.clone();
+                    if let Some(never) = never
+                        && self.nodes[root].never.is_none()
+                    {
+                        self.nodes[root].never = Some(never);
+                    }
                     if reach[self.find(orig) as usize].0.is_some()
                         && reach[root].0.is_none()
                         && self.nodes[root].suspends.is_none()
@@ -402,6 +416,7 @@ pub fn zonk_effects(effects: &Effects, ty: &Ty, labels: bool) -> Ty {
                 eff => eff.clone(),
             },
         ),
+        Ty::Cursor(item) => Ty::Cursor(Rc::new(zonk_effects(effects, item, labels))),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| zonk_effects(effects, p, labels)).collect()),
         Ty::Fn(params, ret, eff) => Ty::func_eff(
             params.iter().map(|p| zonk_effects(effects, p, labels)).collect(),

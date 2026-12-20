@@ -118,16 +118,19 @@ fn Iter<T>.enumerate(self) -> Iter<(Int, T)> {
 }
 
 // Each item with the item at the same place in other, as long as both
-// have one: (a0, b0), (a1, b1), ... It reads other by place, so other
-// may change meanwhile (it ends once other has no item there).
-fn Iter<T>.zip<U>(self, other: List<U>) -> Iter<(T, U)> {
-    var i = 0
+// have one: (a0, b0), (a1, b1), ... other's items are asked for one at a
+// time, as self's are (so other cannot suspend, not yet).
+fn Iter<T>.zip<U>(self, other: Iter<U>) -> Iter<(T, U)> {
+    let right = other.cursor()
     for await x in self {
-        if i >= other.len() {
-            return
+        match right.next() {
+            Some(y) => {
+                yield (x, y)
+            }
+            None => {
+                return
+            }
         }
-        yield (x, other[i])
-        i += 1
     }
 }
 

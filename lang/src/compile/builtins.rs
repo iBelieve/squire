@@ -504,3 +504,20 @@ pub fn set_be(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
 pub fn set_le(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     write(f, c, tys, false, "set_le")
 }
+
+/// `it.cursor()`: compiled by [`FnGen::make_cursor`], which needs the
+/// Iter (no value) rather than its value.
+pub fn cursor(_: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    Err(format!(
+        "internal error: {} compiles where it is called",
+        bad("cursor", tys)
+    ))
+}
+
+/// `c.next()`: call the cursor's pull function.
+pub fn next(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    match &tys[0] {
+        Ty::Cursor(item) => super::func::cursor::next(f, c, item),
+        _ => Err(bad("next", tys)),
+    }
+}

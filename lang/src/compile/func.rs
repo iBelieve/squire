@@ -24,6 +24,7 @@ use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 type Gen = Result<(), String>;
 
+pub(super) mod cursor;
 mod iter;
 
 /// How code reaches a name.
@@ -179,6 +180,11 @@ impl FnGen {
     /// How many locals the function has.
     pub fn locals(&self) -> usize {
         self.locals.len()
+    }
+
+    /// How many locals the function has, its parameters counted.
+    pub(super) fn all_locals(&self) -> u32 {
+        self.params + self.locals.len() as u32
     }
 
     pub(super) fn emit(&mut self, i: I<'static>) {
@@ -849,11 +855,21 @@ impl FnGen {
             return Ok(());
         }
         let first = self.local(reference(rt::ty::bytes));
-        let order: Vec<&(u32, Ty)> = match last_first {
+        let mut order: Vec<&(u32, Ty)> = match last_first {
             true => owned.iter().rev().collect(),
             false => owned.iter().collect(),
         };
+        // Cursors' Iters end first, as in the interpreter's blocks.
+        order.sort_by_key(|(_, ty)| !matches!(ty, Ty::Cursor(_)));
         for (local, ty) in order {
+            if let Ty::Cursor(item) = ty {
+                let (local, types) = (*local, c.cursor_types(item));
+                self.guarded(c, first, |f| {
+                    f.stop_cursor(local, types);
+                    Ok(())
+                })?;
+                continue;
+            }
             let drop = helpers::drop(c, ty)?;
             let local = *local;
             self.guarded(c, first, |f| {
@@ -970,7 +986,8 @@ impl FnGen {
     /// Note that the local `local` (of type `ty`) owns its value, if it
     /// holds a resource: it drops when the innermost frame closes.
     fn own(&mut self, c: &Compiler, local: u32, ty: &Ty) {
-        if c.checker.affine(ty)
+        // A cursor's Iter ends with its block, as a resource drops.
+        if (c.checker.affine(ty) || matches!(ty, Ty::Cursor(_)))
             && !self.lent.contains(&local)
             && let Some(frame) = self.frames.last_mut()
         {
@@ -2523,6 +2540,12 @@ impl FnGen {
     /// receiver first): its arguments, then its compiled form.
     fn builtin(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[&Expr]) -> Gen {
         let builtin = crate::builtins::find(name).ok_or_else(|| format!("{name} is not defined"))?;
+        if let ("cursor", [receiver]) = (name, args) {
+            note(|| "call cursor/1".into());
+            let ty = self.ty(c, receiver);
+            note(|| format!("call cursor/1 0 {}", kind(c.checker, &ty)));
+            return self.make_cursor(c, receiver);
+        }
         let tys: Vec<Ty> = args.iter().map(|a| self.ty(c, a)).collect();
         let result = self.ty(c, e);
         note(|| format!("call {name}/{}", tys.len()));

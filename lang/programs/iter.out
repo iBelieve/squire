@@ -126,3 +126,55 @@ b 101
 a 102
 b 102
 [66, 66]
+---
+Some(10) Some(20)
+30 None None
+None
+---
+[('a', 0), ('b', 1), ('c', 2)]
+[(0, 0), (1, 1), (2, 4), (3, 9)]
+[(0, 7), (2, 6), (4, 5)]
+[(1, (1, 'x')), (2, (2, 'y')), (3, (3, 'z'))]
+0
+2
+4
+---
+Some("a: 1") Some("b: 1")
+b read to the end
+closing b
+Some("b: 2") None None
+end of block
+closing a
+closing mine
+left: 1 right: 1
+left: 2 right: 2
+left read to the end
+closing left
+closing right
+short read to the end
+closing short
+2
+---
+Some(1001)
+Some(1101)
+---
+Some(1)
+[1, 2, 9]
+Some(1)
+error: push: the list cannot change while a loop walks it
+---
+0 []
+1 [Some(0)]
+2 [Some(0), Some(2)]
+Some((0, (0, 'x'))) Some((2, (1, 'y')))
+Some((4, (2, 'z'))) None
+64
+Some(2) Some(4)
+error: division by zero
+---
+a Some(0)
+b Some(0)
+a Some(10)
+b Some(10)
+a Some(20) None
+b Some(20) None

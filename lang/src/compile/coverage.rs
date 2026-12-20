@@ -59,6 +59,7 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
         Ty::Range => "Range".into(),
         Ty::List(item) => format!("List<{}>", kind(checker, item)),
         Ty::Iter(item, _) => format!("Iter<{}>", kind(checker, item)),
+        Ty::Cursor(item) => format!("Cursor<{}>", kind(checker, item)),
         Ty::Tuple(_) => "tuple".into(),
         Ty::Fn(..) => "fn".into(),
         Ty::Named(name, _) if matches!(&**name, "Option" | "Result") => name.to_string(),

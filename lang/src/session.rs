@@ -87,6 +87,7 @@ const HELP: &[&str] = &[
     "  fn evens(n: Int) -> Iter<Int> { for i in 0..n { if i % 2 == 0 { yield i } } }",
     "                                  a function making an Iter yields its items",
     "  for await row in rows() { ... }    a loop over an Iter whose code can suspend",
+    "  let c = it.cursor()  c.next()    ask an Iter for one item at a time (Some(x), then None)",
     "  trait Show { fn show(self) -> Str }    methods a type can have (a body is a default)",
     "  impl Show for Point { fn show(self) -> Str { ... } }    gives Point the trait",
     "  impl<T: Show> Show for List<T> { ... }    for every List whose items have Show",

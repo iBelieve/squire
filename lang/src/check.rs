@@ -202,7 +202,7 @@ fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
 /// Names of built-in types, which cannot be defined again.
 const BUILT_IN_TYPES: &[&str] = &[
     "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Char", "Str", "Bytes",
-    "Range", "List", "Iter", "Option", "Result",
+    "Range", "List", "Iter", "Cursor", "Option", "Result",
 ];
 
 /// The built-in enums: `Option<T>` and `Result<T, E>`.
@@ -432,6 +432,14 @@ pub struct Checker {
     /// (it returned, broke out or continued), so what it moved does not
     /// count after it.
     diverges: bool,
+    /// The `let` value that may make a cursor (`let c = it.cursor()`):
+    /// a cursor made anywhere else is an error.
+    cursor_let: Option<*const Expr>,
+    /// Whether the variable checked next is the receiver of `.next()`,
+    /// the one way to use a cursor.
+    next_receiver: bool,
+    /// Whether the effects being unified are two Iters'.
+    unifying_iter: bool,
     /// The type arguments chosen for generic functions in the current
     /// statement: none may be a resource, since a generic function can
     /// copy its values.
@@ -1318,6 +1326,17 @@ impl Checker {
         })
     }
 
+    /// The Iter whose effect is `eff` goes to a cursor, whose Iter cannot
+    /// suspend (not yet).
+    pub fn iter_never_suspends(&mut self, eff: &Eff) -> Checked<()> {
+        const WHY: &str = "a cursor's Iter cannot suspend (not yet)";
+        match eff {
+            Eff::Node(n) => self.effects.pin_never(*n, WHY.into()),
+            Eff::Params(ps) if ps.is_empty() => Ok(()),
+            _ => Err(format!("this Iter can suspend, and {WHY}")),
+        }
+    }
+
     /// Make the effect node `n` one that must never suspend, because
     /// `why`.
     pub fn must_not_suspend(&mut self, n: u32, why: &str) -> Checked<()> {
@@ -1343,9 +1362,13 @@ impl Checker {
                 };
                 self.effects.flag(*n, why)
             }
-            (Eff::Node(n), Eff::Params(ps)) | (Eff::Params(ps), Eff::Node(n)) if ps.is_empty() => self
-                .effects
-                .pin_never(*n, "it goes where a function that cannot suspend goes".into()),
+            (Eff::Node(n), Eff::Params(ps)) | (Eff::Params(ps), Eff::Node(n)) if ps.is_empty() => {
+                let why = match self.unifying_iter {
+                    true => "it goes where an Iter that cannot suspend goes (a cursor's, not yet)",
+                    false => "it goes where a function that cannot suspend goes",
+                };
+                self.effects.pin_never(*n, why.into())
+            }
             (Eff::Suspends, Eff::Params(ps)) | (Eff::Params(ps), Eff::Suspends) if ps.is_empty() => {
                 Err("a function that can suspend cannot go where one that cannot goes".into())
             }
@@ -1536,7 +1559,7 @@ impl Checker {
         match self.resolve(ty) {
             Ty::Fn(..) => true,
             Ty::List(item) => self.holds_fn(&item),
-            Ty::Iter(item, _) => self.holds_fn(&item),
+            Ty::Iter(item, _) | Ty::Cursor(item) => self.holds_fn(&item),
             Ty::Tuple(parts) => parts.iter().any(|p| self.holds_fn(p)),
             Ty::Named(_, args) => args.iter().any(|a| self.holds_fn(a)),
             _ => false,
@@ -1548,6 +1571,7 @@ impl Checker {
         match self.resolve(ty) {
             Ty::List(item) => Ty::list(self.resolve_deep(&item)),
             Ty::Iter(item, eff) => Ty::iter_eff(self.resolve_deep(&item), eff),
+            Ty::Cursor(item) => Ty::Cursor(Rc::new(self.resolve_deep(&item))),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.resolve_deep(p)).collect()),
             Ty::Fn(params, ret, eff) => Ty::func_eff(
                 params.iter().map(|p| self.resolve_deep(p)).collect(),
@@ -1572,6 +1596,7 @@ impl Checker {
                     eff => eff,
                 },
             ),
+            Ty::Cursor(item) => Ty::Cursor(Rc::new(self.zonk(&item))),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.zonk(p)).collect()),
             Ty::Fn(params, ret, eff) => Ty::func_eff(
                 params.iter().map(|p| self.zonk(p)).collect(),
@@ -1593,6 +1618,7 @@ impl Checker {
             Ty::Var(v) if self.ints[v as usize] => Ty::Int,
             Ty::List(item) => Ty::list(self.generalize(&item, g)),
             Ty::Iter(item, eff) => Ty::iter_eff(self.generalize(&item, g), self.generalize_eff(eff, g)),
+            Ty::Cursor(item) => Ty::Cursor(Rc::new(self.generalize(&item, g))),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.generalize(p, g)).collect()),
             Ty::Fn(params, ret, eff) => Ty::func_eff(
                 params.iter().map(|p| self.generalize(p, g)).collect(),
@@ -1613,6 +1639,9 @@ impl Checker {
             // with another parameter (one is passed to the other).
             Eff::Node(n) => match g.prov.params.iter().position(|p| *p == n) {
                 Some(_) if self.effects.why(n).is_some() => Eff::Suspends,
+                // One the function needs never to suspend (a cursor's
+                // Iter): never, for its callers too.
+                Some(_) if self.effects.pinned_never(n).is_some() => Eff::never(),
                 Some(i) => Eff::Params(Rc::new([g.canon[i]])),
                 None => g.canonical(&self.effects.zonk_for(n, &g.name)),
             },
@@ -1624,7 +1653,7 @@ impl Checker {
         match self.resolve(ty) {
             Ty::Var(w) => v == w,
             Ty::List(item) => self.occurs(v, &item),
-            Ty::Iter(item, _) => self.occurs(v, &item),
+            Ty::Iter(item, _) | Ty::Cursor(item) => self.occurs(v, &item),
             Ty::Tuple(parts) => parts.iter().any(|p| self.occurs(v, p)),
             Ty::Fn(params, ret, _) => self.occurs(v, &ret) || params.iter().any(|p| self.occurs(v, p)),
             Ty::Named(_, args) => args.iter().any(|a| self.occurs(v, a)),
@@ -1653,7 +1682,23 @@ impl Checker {
                 true
             }
             (Ty::List(a), Ty::List(b)) => self.unify(a, b),
-            (Ty::Iter(a, ae), Ty::Iter(b, be)) => self.unify(a, b) && self.unify_eff(ae, be),
+            (Ty::Iter(a, ae), Ty::Iter(b, be)) => {
+                let unified = self.unify(a, b) && {
+                    let outer = std::mem::replace(&mut self.unifying_iter, true);
+                    let unified = self.unify_eff(ae, be);
+                    self.unifying_iter = outer;
+                    unified
+                };
+                if let Some(e) = &mut self.eff_error
+                    && e.starts_with("a function that can suspend")
+                {
+                    *e =
+                        "an Iter that can suspend cannot go where one that cannot goes (a cursor's, not yet)"
+                            .into();
+                }
+                unified
+            }
+            (Ty::Cursor(a), Ty::Cursor(b)) => self.unify(a, b),
             (Ty::Tuple(a), Ty::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| self.unify(a, b))
             }
@@ -1926,6 +1971,7 @@ impl Checker {
     }
 
     fn var(&mut self, name: &str) -> Checked<Ty> {
+        let next_receiver = std::mem::take(&mut self.next_receiver);
         if let Some((depth, local)) = self.local_at(name) {
             if let Some(line) = self.moved.get(&(depth, Rc::from(name))) {
                 if matches!(self.resolve(&local.ty), Ty::Iter(..)) {
@@ -1941,6 +1987,18 @@ impl Checker {
                 return Err(format!(
                     "a function cannot capture the resource {name}: pass it in as a parameter"
                 ));
+            }
+            if matches!(self.resolve(&local.ty), Ty::Cursor(_)) {
+                if self.fns.last().is_some_and(|f| depth < f.base) {
+                    return Err(format!(
+                        "a function cannot capture the cursor {name}: use it where it is made"
+                    ));
+                }
+                if !next_receiver {
+                    return Err(format!(
+                        "{name} is a cursor, used only as {name}.next(): it stays where it is made"
+                    ));
+                }
             }
             // An Iter is used once: using it moves it.
             if matches!(self.resolve(&local.ty), Ty::Iter(..)) {
@@ -2006,7 +2064,9 @@ impl Checker {
     }
 
     fn define(&mut self, name: &Rc<str>, ty: Ty, kind: Kind) -> Checked<()> {
-        if builtins::find(name).is_some() {
+        // A built-in method's name is only ever written after a dot, so a
+        // value may have it (`let next = a + b`); a function may not.
+        if builtins::find(name).is_some_and(|b| !b.method || kind == Kind::Fn) {
             return Err(format!("{name} is built in: pick another name"));
         }
         if let Some((key, method)) = name.split_once('.') {
@@ -3658,6 +3718,9 @@ impl Checker {
         match stmt {
             StmtKind::Expr(expr) => self.expr(expr),
             StmtKind::Let(name, te, value, mutable) => {
+                if matches!(value, Expr::Method(_, method, ..) if &**method == "cursor") {
+                    self.cursor_let = Some(value as *const Expr);
+                }
                 let ty = match te {
                     Some(te) => {
                         let ty = self.type_expr(te)?;
@@ -3667,6 +3730,19 @@ impl Checker {
                     None => self.expr(value)?,
                 };
                 self.consume(value, &ty)?;
+                self.cursor_let = None;
+                if matches!(self.resolve(&ty), Ty::Cursor(_)) {
+                    if mutable.0 {
+                        return Err(format!(
+                            "{name} is a cursor, which stays where it is made, so it cannot be a var: let {name} = ..."
+                        ));
+                    }
+                    if self.scopes.is_empty() {
+                        return Err(format!(
+                            "{name} would be a global cursor, but a cursor is a function's (or a block's): make it inside one"
+                        ));
+                    }
+                }
                 if matches!(self.resolve(&ty), Ty::Iter(..)) {
                     if mutable.0 {
                         return Err(format!(
@@ -4896,7 +4972,10 @@ impl Checker {
         {
             return self.static_call(call, ty_name, name, args, chosen);
         }
-        let receiver_ty = self.expr(receiver)?;
+        self.next_receiver = &**name == "next" && matches!(receiver, Expr::Var(_));
+        let receiver_ty = self.expr(receiver);
+        self.next_receiver = false;
+        let receiver_ty = receiver_ty?;
         let resolved = self.concrete(&receiver_ty);
         if &**name == "drop" && self.affine(&receiver_ty) {
             return Err("drop runs by itself when the owner is done with it: drop(x) ends it early".into());
@@ -4966,12 +5045,18 @@ impl Checker {
                 ));
             }
             *chosen.borrow_mut() = Callee::Builtin;
+            let made_in_let = self.cursor_let.take() == Some(call as *const Expr);
             let mut tys = vec![receiver_ty];
             for arg in args {
                 tys.push(self.expr(arg)?);
             }
             self.builtin_takes(name, &tys)?;
             let ty = (builtin.check)(self, &tys).map_err(|e| format!("{name}: {e}"))?;
+            if &**name == "cursor" && !made_in_let {
+                return Err(
+                    "a cursor is kept in a let of its own and used as c.next(): let c = it.cursor()".into(),
+                );
+            }
             self.list_changes(name, receiver, &tys[0], args.first(), tys.get(1))?;
             return Ok(ty);
         }
@@ -5208,7 +5293,7 @@ impl Checker {
     /// it: only print, str and drop take one, and len, push and pop a list
     /// of them.
     fn builtin_takes(&self, name: &str, tys: &[Ty]) -> Checked<()> {
-        if tys.iter().any(|ty| matches!(self.resolve(ty), Ty::Iter(..))) {
+        if name != "cursor" && tys.iter().any(|ty| matches!(self.resolve(ty), Ty::Iter(..))) {
             return Err(format!(
                 "{name} cannot take an Iter: use its items, like it.to_list()"
             ));
@@ -5410,6 +5495,7 @@ fn map_effects_with(ty: &Ty, map: &mut dyn FnMut(&Eff) -> Eff) -> Ty {
     match ty {
         Ty::List(item) => Ty::list(map_effects_with(item, map)),
         Ty::Iter(item, eff) => Ty::iter_eff(map_effects_with(item, map), map(eff)),
+        Ty::Cursor(item) => Ty::Cursor(Rc::new(map_effects_with(item, map))),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| map_effects_with(p, map)).collect()),
         Ty::Fn(params, ret, eff) => {
             let params = params.iter().map(|p| map_effects_with(p, map)).collect();
@@ -5430,6 +5516,7 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
         Ty::Param(i) => with[*i as usize].clone(),
         Ty::List(item) => Ty::list(replace_params(item, with)),
         Ty::Iter(item, eff) => Ty::iter_eff(replace_params(item, with), eff.clone()),
+        Ty::Cursor(item) => Ty::Cursor(Rc::new(replace_params(item, with))),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| replace_params(p, with)).collect()),
         Ty::Fn(params, ret, eff) => Ty::func_eff(
             params.iter().map(|p| replace_params(p, with)).collect(),
@@ -5472,6 +5559,7 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Range => "Range",
         Ty::List(_) => "List",
         Ty::Iter(..) => "Iter",
+        Ty::Cursor(_) => "Cursor",
         Ty::Named(name, _) => name,
         Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return None,
     })

@@ -3662,3 +3662,89 @@ fn iterators_can_suspend_as_they_make_items() {
         ["f : fn(Iter<Int>, fn(Int) -> Int) -> Iter<Int>", "[1] [2]"]
     );
 }
+
+#[test]
+fn cursors_ask_for_items_one_at_a_time() {
+    let rows = "fn slow(n: Int) -> Int { await yield_now(); n }\nfn rows(n: Int) -> Iter<Int> { for i in 0..n { yield await slow(i) } }";
+    let run = |input: &str| eval(&[rows, input]);
+    assert_eq!(
+        eval(&[
+            "fn f() -> Int { let c = (1..4).iter().cursor(); c.next().unwrap_or(0) + c.next().unwrap_or(0) }\nprint(f())"
+        ]),
+        ["f : fn() -> Int", "3"]
+    );
+    // zip pairs with any Iter.
+    assert_eq!(
+        one("print((0..3).iter().zip(\"ab\".chars()).to_list())"),
+        "[(0, 'a'), (1, 'b')]"
+    );
+    // A list for zip is its iter() now.
+    assert_eq!(
+        one("print([1].iter().zip([2]).to_list())"),
+        "type error: argument 1 of Iter.zip should be Iter<_>, not List<Int>"
+    );
+    // A cursor stays in its let, used as c.next().
+    for (input, error) in [
+        (
+            "fn f() { let c = [1].iter().cursor(); let d = c }",
+            "c is a cursor, used only as c.next(): it stays where it is made",
+        ),
+        (
+            "fn f() { let c = [1].iter().cursor(); print(c) }",
+            "c is a cursor, used only as c.next(): it stays where it is made",
+        ),
+        (
+            "fn f() { let c = [1].iter().cursor(); let g = fn() { c.next() } }",
+            "a function cannot capture the cursor c: use it where it is made",
+        ),
+        (
+            "fn f() { var c = [1].iter().cursor() }",
+            "c is a cursor, which stays where it is made, so it cannot be a var: let c = ...",
+        ),
+        (
+            "fn f() { print([1].iter().cursor().next()) }",
+            "a cursor is kept in a let of its own and used as c.next(): let c = it.cursor()",
+        ),
+        (
+            "fn f() { let o = Some([1].iter().cursor()) }",
+            "a cursor is kept in a let of its own and used as c.next(): let c = it.cursor()",
+        ),
+        (
+            "let c = [1].iter().cursor()",
+            "c would be a global cursor, but a cursor is a function's (or a block's): make it inside one",
+        ),
+        (
+            "print([1].next())",
+            "next: takes a cursor (it.cursor()), not List<Int>",
+        ),
+        ("print([1].cursor())", "cursor: takes an Iter, not List<Int>"),
+    ] {
+        assert_eq!(one(input), format!("type error: {error}"), "{input}");
+    }
+    // A cursor's Iter cannot suspend (not yet).
+    assert_eq!(
+        run("fn f() { let c = rows(3).cursor(); print(c.next()) }"),
+        ["type error: cursor: this Iter can suspend, and a cursor's Iter cannot suspend (not yet)"]
+    );
+    assert_eq!(
+        run("print(await [1].iter().zip(rows(2)).to_list())"),
+        [
+            "type error: argument 1 of Iter.zip: an Iter that can suspend cannot go where one that cannot goes (a cursor's, not yet)"
+        ]
+    );
+    assert_eq!(
+        run(
+            "fn pairs(it: Iter<Int>) -> Iter<(Int, Int)> { [1, 2].iter().zip(it) }\nprint(await pairs(rows(2)).to_list())"
+        ),
+        [
+            "type error: line 2: it goes where an Iter that cannot suspend goes (a cursor's, not yet), but it calls a function that can suspend (line 2), which can suspend"
+        ]
+    );
+    // A suspending Iter can still be zip's own.
+    assert_eq!(
+        run("print(await rows(3).zip([7, 8].iter()).to_list())"),
+        ["[(0, 7), (1, 8)]"]
+    );
+    // A built-in method's name can name a value.
+    assert_eq!(eval(&["let next = 1\nprint(next + 1)"]), ["next : Int", "2"]);
+}

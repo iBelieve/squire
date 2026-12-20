@@ -51,6 +51,10 @@ pub enum Value {
     /// An `Iter`: the call of the function that makes its items, which
     /// runs as they are asked for (once: the checker sees to that).
     Iter(Rc<IterCall>),
+    /// A cursor: an Iter whose items are asked for one at a time. The
+    /// block it was made in runs the Iter's code (see
+    /// [`crate::interp::Pull`]).
+    Cursor(Rc<crate::interp::Pull>),
 }
 
 /// The call an `Iter` is: the function whose result is the `Iter`, and
@@ -471,6 +475,7 @@ impl Value {
                 out.push(')');
             }
             Value::Iter(_) => out.push_str("Iter"),
+            Value::Cursor(_) => out.push_str("Cursor"),
             Value::Fn(f) => {
                 let params: Vec<_> = f.def.params.iter().map(|p| &*p.name).collect();
                 match &f.def.name {

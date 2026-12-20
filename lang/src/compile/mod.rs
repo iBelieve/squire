@@ -320,6 +320,8 @@ pub struct Compiler<'a> {
     main_suspends: bool,
     /// The frames of functions that can suspend, by their locals' types.
     frames: HashMap<Vec<ValType>, u32>,
+    /// Each cursor type's struct and pull function type, by item type.
+    cursors: HashMap<Ty, (u32, u32)>,
     /// What each closure environment struct captures, by field (from 2).
     env_fields: HashMap<u32, Vec<ValType>>,
     instances: HashMap<Inst, u32>,
@@ -409,6 +411,7 @@ impl<'a> Compiler<'a> {
             boxes: HashMap::new(),
             envs: HashMap::new(),
             frames: HashMap::new(),
+            cursors: HashMap::new(),
             main_suspends: false,
             env_fields: HashMap::new(),
             instances: HashMap::new(),
@@ -796,6 +799,7 @@ impl<'a> Compiler<'a> {
             Ty::Range => reference(rt::ty::range),
             // An Iter is no value: its code is compiled where it is used.
             Ty::Iter(..) => ValType::I32,
+            Ty::Cursor(item) => reference(self.cursor_types(item).0),
             Ty::List(_) => match self.lower(ty) {
                 Lowered::List { list, .. } => reference(list),
                 _ => unreachable!(),
@@ -1024,6 +1028,75 @@ impl<'a> Compiler<'a> {
         (closure, func)
     }
 
+    /// A cursor of `item`s: its struct (each cursor's is a subtype of it,
+    /// with a field for each local of its pull function after these) and
+    /// its pull function's type, which takes the cursor and gives the
+    /// next item as an `Option`.
+    pub fn cursor_types(&mut self, item: &Ty) -> (u32, u32) {
+        let item = item.erased();
+        if let Some(&types) = self.cursors.get(&item) {
+            return types;
+        }
+        let base = self.m.reserve_type();
+        let pull = self.m.reserve_type();
+        self.cursors.insert(item.clone(), (base, pull));
+        self.m.define_type(
+            base,
+            sub(
+                CompositeInnerType::Struct(StructType {
+                    fields: vec![
+                        field(reference(pull), false),
+                        field(ValType::I32, true),
+                        field(ValType::I32, true),
+                    ]
+                    .into(),
+                }),
+                false,
+                None,
+            ),
+        );
+        let ret = self.val(&Ty::option(item));
+        self.m.define_type(
+            pull,
+            sub(
+                CompositeInnerType::Func(wasm_encoder::FuncType::new([reference(base)], [ret])),
+                true,
+                None,
+            ),
+        );
+        (base, pull)
+    }
+
+    /// The struct of the cursor `base` made where its pull function keeps
+    /// locals of these types (see [`Self::cursor_types`]), at `index`
+    /// (reserved).
+    pub fn cursor_state(&mut self, index: u32, base: u32, locals: &[ValType]) {
+        let mut fields = vec![
+            field(reference(self.cursor_pull(base)), false),
+            field(ValType::I32, true),
+            field(ValType::I32, true),
+        ];
+        fields.extend(locals.iter().map(|v| field(*v, true)));
+        self.m.define_type(
+            index,
+            sub(
+                CompositeInnerType::Struct(StructType {
+                    fields: fields.into(),
+                }),
+                true,
+                Some(base),
+            ),
+        );
+    }
+
+    fn cursor_pull(&self, base: u32) -> u32 {
+        self.cursors
+            .values()
+            .find(|(b, _)| *b == base)
+            .map(|(_, pull)| *pull)
+            .expect("a cursor type")
+    }
+
     /// The struct a captured variable lives in.
     pub fn box_type(&mut self, val: ValType) -> u32 {
         if let Some(&index) = self.boxes.get(&val) {
@@ -1124,6 +1197,7 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
                 false => Eff::never(),
             },
         ),
+        Ty::Cursor(item) => Ty::Cursor(Rc::new(concrete_in(item, args, effs))),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| concrete_in(t, args, effs)).collect()),
         Ty::Fn(params, ret, eff) => Ty::func_eff(
             params.iter().map(|p| concrete_in(p, args, effs)).collect(),
@@ -1145,7 +1219,7 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
 /// `actual`'s (concrete), noting which effect parameters suspend.
 fn bind_effects(pattern: &Ty, actual: &Ty, out: &mut [bool]) {
     match (pattern, actual) {
-        (Ty::List(a), Ty::List(b)) => bind_effects(a, b, out),
+        (Ty::List(a), Ty::List(b)) | (Ty::Cursor(a), Ty::Cursor(b)) => bind_effects(a, b, out),
         (Ty::Iter(a, ae), Ty::Iter(b, be)) => {
             if let Eff::Params(ps) = ae
                 && be.suspends_with(&[])
@@ -1199,7 +1273,7 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
             }
         }
         (Ty::List(a), Ty::List(b)) => bind(a, b, out),
-        (Ty::Iter(a, _), Ty::Iter(b, _)) => bind(a, b, out),
+        (Ty::Iter(a, _), Ty::Iter(b, _)) | (Ty::Cursor(a), Ty::Cursor(b)) => bind(a, b, out),
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             for (a, b) in a.iter().zip(b.iter()) {
                 bind(a, b, out);
