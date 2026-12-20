@@ -182,6 +182,26 @@ impl FnGen {
         self.locals.len()
     }
 
+    /// The locals the code so far reads, and those it sets.
+    pub(super) fn locals_used(&self) -> (std::collections::HashSet<u32>, std::collections::HashSet<u32>) {
+        let (mut read, mut written) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for i in &self.code {
+            match i {
+                I::LocalGet(l) => {
+                    read.insert(*l);
+                }
+                I::LocalSet(l) => {
+                    written.insert(*l);
+                }
+                I::LocalTee(l) => {
+                    written.insert(*l);
+                }
+                _ => {}
+            }
+        }
+        (read, written)
+    }
+
     /// How many locals the function has, its parameters counted.
     pub(super) fn all_locals(&self) -> u32 {
         self.params + self.locals.len() as u32

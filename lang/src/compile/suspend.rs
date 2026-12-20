@@ -541,7 +541,14 @@ impl FnGen {
                 total - first
             ));
         }
-        for l in first..total {
+        // Only what the code reads needs taking back, and only what it
+        // also changes needs saving (the rest is in the cursor already);
+        // the mode and the item returned need neither.
+        let (read, written) = self.locals_used();
+        let restored: Vec<u32> = (first..total)
+            .filter(|&l| l != mode && l != out && read.contains(&l))
+            .collect();
+        for &l in restored.iter().filter(|l| written.contains(l)) {
             self.emit(I::LocalGet(st));
             self.emit(I::LocalGet(l));
             self.emit(I::StructSet {
@@ -554,7 +561,7 @@ impl FnGen {
         }
         self.emit(I::LocalGet(out));
         let mut code = prologue;
-        for l in first..total {
+        for &l in &restored {
             code.push(I::LocalGet(st));
             code.push(I::StructGet {
                 struct_type_index: state,
