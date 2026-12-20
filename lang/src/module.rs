@@ -1015,17 +1015,38 @@ pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, 
 /// Every error in `desc`'s file, for `squire check`: a syntax error alone,
 /// or every type error, in line order. An error about the world's exports
 /// is on line 1, where the file names the world.
+/// Then, once it has no other errors, every repeat of
+/// [`crate::dupes::LIMIT`] code lines or more.
 pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
+    match checked_file(desc) {
+        Ok(checked) => checked.diagnostics(),
+        Err(errors) => errors,
+    }
+}
+
+/// `desc`'s own code, as parsed (its file after the lines naming what it
+/// is, with a service's contracts written out) and checked; or its
+/// errors (and `todo()`s), as [`diagnostics`] gives them.
+pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
     let mut checker = Checker::default();
     let found = match check_world_in(desc, &mut checker, true) {
-        Ok(_) => Vec::new(),
+        Ok(mut checked) => {
+            let (_, source) = body(&desc.source).map_err(|e| vec![Diagnostic::from_message(&e)])?;
+            let program = checked.blocks.pop().expect("the file's own code");
+            let todos = crate::diag::with_todos(Vec::new(), &checker);
+            return Ok(crate::diag::Checked {
+                source,
+                program,
+                todos,
+            });
+        }
         Err(Found::All(diagnostics)) => diagnostics,
         Err(Found::Message(message)) => {
             let message = message.strip_prefix("type error: ").unwrap_or(&message);
             vec![Diagnostic::new(DiagKind::Type, 1, message.to_string())]
         }
     };
-    crate::diag::with_todos(found, &checker)
+    Err(crate::diag::with_todos(found, &checker))
 }
 
 /// What checking a world's file found.

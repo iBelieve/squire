@@ -205,7 +205,9 @@ impl Parser<'_> {
     fn stmt(&mut self) -> Parsed<Stmt> {
         let line = self.line();
         let kind = self.stmt_kind()?;
-        Ok(Stmt { line, kind })
+        // The line of its last token.
+        let end = self.tokens[self.at.saturating_sub(1)].line.max(line);
+        Ok(Stmt { line, end, kind })
     }
 
     fn stmt_kind(&mut self) -> Parsed<StmtKind> {
@@ -1034,6 +1036,7 @@ impl Parser<'_> {
                         0,
                         Stmt {
                             line,
+                            end: line,
                             kind: StmtKind::Unpack(pattern, Expr::Var(name.clone())),
                         },
                     );
