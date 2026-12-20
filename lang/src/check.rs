@@ -521,10 +521,6 @@ enum FnEffs {
     /// Each one an effect parameter of a trait's method, by number: in
     /// its parameters' types. How many so far.
     Count(u32),
-    /// In the parameters' types of the top-level function `name`, which
-    /// takes or makes an Iter: each Iter's effect is one of its effect
-    /// parameters (the nodes made so far), and each function's never.
-    IterFn(Rc<str>, Vec<u32>),
 }
 
 /// The largest type the checker builds, in nodes: generic calls can double
@@ -2100,19 +2096,18 @@ impl Checker {
 
     // Types as written.
 
-    /// The effect of a function type (or, if `iter`, an Iter) written
-    /// here, as [`Self::fn_effs`] says.
-    fn written_eff(&mut self, iter: bool) -> Eff {
+    /// The effect of a function type or an Iter written here, as
+    /// [`Self::fn_effs`] says.
+    fn written_eff(&mut self) -> Eff {
         match &mut self.fn_effs {
             FnEffs::Fresh => Eff::Node(self.effects.fresh()),
             FnEffs::Suspends => Eff::Suspends,
             FnEffs::Never => Eff::never(),
-            FnEffs::IterFn(..) if !iter => Eff::never(),
-            FnEffs::Params(f, nodes) | FnEffs::IterFn(f, nodes) => {
+            FnEffs::Params(f, nodes) => {
                 let f = f.clone();
                 let i = nodes.len() as u32;
                 let n = self.effects.labelled(&f, i);
-                if let FnEffs::Params(_, nodes) | FnEffs::IterFn(_, nodes) = &mut self.fn_effs {
+                if let FnEffs::Params(_, nodes) = &mut self.fn_effs {
                     nodes.push(n);
                 }
                 Eff::Node(n)
@@ -2130,7 +2125,7 @@ impl Checker {
                 Ty::Tuple(parts.iter().map(|p| self.type_expr(p)).collect::<Checked<_>>()?)
             }
             TypeExpr::Fn(params, ret) => {
-                let eff = self.written_eff(false);
+                let eff = self.written_eff();
                 Ty::func_eff(
                     params.iter().map(|p| self.type_expr(p)).collect::<Checked<_>>()?,
                     match ret {
@@ -2183,7 +2178,7 @@ impl Checker {
                     }
                     "Iter" => {
                         arity(1)?;
-                        let eff = self.written_eff(true);
+                        let eff = self.written_eff();
                         let item = self.type_expr(&args[0])?;
                         return Ok(Ty::iter_eff(item, eff));
                     }
@@ -3713,15 +3708,13 @@ impl Checker {
             _ => {}
         }
         self.fn_effs = match &sig {
-            // The functions an Iter's code is passed cannot suspend.
-            Sig::Top(name) if iter_fn => FnEffs::IterFn(name.clone(), Vec::new()),
             Sig::Top(name) => FnEffs::Params(name.clone(), Vec::new()),
             Sig::Local => FnEffs::Fresh,
             Sig::Trait => FnEffs::Count(0),
         };
         let params = self.signature_params(def);
         let (labelled, counted) = match std::mem::replace(&mut self.fn_effs, FnEffs::Fresh) {
-            FnEffs::Params(_, nodes) | FnEffs::IterFn(_, nodes) => (nodes, 0),
+            FnEffs::Params(_, nodes) => (nodes, 0),
             FnEffs::Count(n) => (Vec::new(), n),
             _ => (Vec::new(), 0),
         };

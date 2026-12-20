@@ -108,3 +108,21 @@ after a
 1
 2
 closing a
+---
+a looks at 1
+b looks at 1
+a looks at 2
+b looks at 2
+a looks at 3
+b looks at 3
+a [0, 2, 4]
+b [0, 2, 4]
+a Some(6)
+b Some(6)
+a 100
+b 100
+a 101
+b 101
+a 102
+b 102
+[66, 66]
