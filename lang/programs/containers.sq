@@ -70,15 +70,16 @@ print(early())
 // function doing it) ends.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
-fn set(xs: List<File>, n: Str) {
+fn set(own xs: List<File>, n: Str) -> List<File> {
     xs[0] = File { name: n }
     print("set {n}")
+    xs
 }
 {
     var xs = [File { name: "a" }, File { name: "b" }]
     xs[1] = File { name: "c" }
     print("assigned")
-    set(xs, "d")
+    xs = set(xs, "d")
     print("end")
 }
 ---
@@ -92,7 +93,7 @@ fn fill(own xs: List<File>) {
 }
 {
     let e: List<File> = []
-    let m = e
+    var m = e
     m.push(File { name: "late" })
     print("mid")
 }
@@ -123,7 +124,7 @@ print("after")
 // list's items.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
-resource Dir { name: Str, files: List<File> }
+resource Dir { name: Str, var files: List<File> }
 fn Dir.drop(self) { print("closing dir {self.name} with {self.files.len()}") }
 fn Dir.add(self, n: Str) { self.files.push(File { name: n }) }
 {
