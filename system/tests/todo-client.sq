@@ -3,7 +3,10 @@
 // system/tests/squire.graph and checks what it prints. It covers both
 // ways across a component boundary: its `run` export takes a list and
 // returns a result, and its imports pass records, results and lists.
-world squire:todo/client
+//
+// It names no world: its `use` line says it imports the to-do list, and
+// the build makes its world, the console app's plus that import.
+use squire:todo/Todos
 
 fn show(item: Item) -> Str {
     let mark = if item.done { "x" } else { " " }

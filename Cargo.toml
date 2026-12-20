@@ -44,6 +44,8 @@ wasmtime = { version = "=51.0.1", default-features = false }
 wit-bindgen = { version = "0.64.1", default-features = false }
 wit-component = "0.264.0"
 wit-parser = "0.264.0"
+# Versions of WIT packages, as wit-parser gives them.
+semver = "1.0.28"
 wasm-encoder = { version = "0.264.0", default-features = false, features = ["std"] }
 wasmparser = "0.264.0"
 wat = "1.264.0"

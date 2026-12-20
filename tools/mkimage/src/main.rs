@@ -31,7 +31,15 @@
 //! squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
 //! squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
 //! squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
+//! squire-mkimage wit [--check] <wit-dir> <file.sq>...
 //! ```
+//!
+//! `wit` writes the WIT package of each Squire service among the files
+//! (a file that starts with a `package` line and defines contracts in
+//! `interface` and `service Name` blocks) to `<wit-dir>/gen/NAMESPACE-NAME.wit`, where other
+//! components, in any language, find it. With `--check` it changes
+//! nothing and fails if a file there is not what it would write, or is
+//! left over from a service that is gone (`squire.rs`).
 //!
 //! `build` puts each `FILE` in the image at `PATH`, and precompiles each
 //! component at a `PATH` that `--precompile` names. For each component at a
@@ -46,8 +54,9 @@
 //! the WebAssembly text format, such as a hand-written test
 //! (`system/tests/gc.wat`), and goes in as binary WebAssembly, again
 //! packaging only. A `.sq` file is a Squire module, which goes in as a
-//! component of the WIT world it names (see `squire.rs`; `--squire` is the
-//! directory of WIT files the world is in), compiled to WebAssembly GC
+//! component of the WIT world it names, or of the app world its `use`
+//! lines make (see `squire.rs`; `--squire` is the directory of WIT files
+//! the world and interfaces are in), compiled to WebAssembly GC
 //! code; it must type-check. Other files go in as they are. It
 //! does nothing if `boot.img` was built from the same arguments (kept in
 //! `boot.img.inputs`) and is newer than all of the files and this tool.
@@ -95,7 +104,8 @@ use wasmtime::{Error, Result, bail};
 
 const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
        squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
-       squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]";
+       squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
+       squire-mkimage wit [--check] <wit-dir> <file.sq>...";
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -121,6 +131,16 @@ fn main() -> Result<()> {
             };
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
             build(compiler, out, &files, &precompile, &share, squire)
+        }
+        Some((cmd, args)) if cmd == "wit" => {
+            let (check, args) = match args {
+                [flag, rest @ ..] if flag == "--check" => (true, rest),
+                args => (false, args),
+            };
+            let [wit, files @ ..] = args else {
+                bail!("{USAGE}");
+            };
+            squire::wit(wit, files, check)
         }
         Some((cmd, mut args)) if cmd == "disk" => {
             let mut mib = disk::DEFAULT_MIB;
