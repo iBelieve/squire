@@ -113,7 +113,8 @@ for component in "${components[@]}"; do
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
 # Components written in Squire: mkimage checks each file against its WIT
-# world and compiles it to WebAssembly GC code.
+# world (or the one its use lines and exports make) and compiles it to
+# WebAssembly GC code.
 squire_files=(
     services/todo.wasm=components/todo.sq
     apps/hello.wasm=apps/hello.sq
