@@ -54,8 +54,8 @@ components=(
 # The TypeScript apps (tools/js/build.mjs): path in the image, world, main
 # module, and the WIT files of the world and the packages it uses.
 js_apps=(
-    "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
-    "apps/ts-greet.wasm squire:ts-demo/greet apps/ts-greet/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
+    "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/gen/squire-ping.wit"
+    "apps/ts-greet.wasm squire:ts-demo/greet apps/ts-greet/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/gen/squire-ping.wit"
 )
 
 # The components that carry a JavaScript engine (the TypeScript apps):

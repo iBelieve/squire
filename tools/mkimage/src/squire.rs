@@ -102,7 +102,6 @@ fn wit_in(root: &Path, wit_dir: &Path, files: &[PathBuf], check: bool) -> Result
 mod tests {
     use super::*;
     use lang::module::Module;
-    use lang::wit::{describe, load_wit};
 
     fn repo() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
@@ -200,21 +199,5 @@ mod tests {
         assert_eq!(names.exports, ["run"]);
         assert_eq!(desc.exports.len(), 1);
         lang::wit::component(source, &repo().join("wit")).unwrap();
-    }
-
-    #[test]
-    fn worlds_with_resources_are_described() {
-        let (resolve, packages) = load_wit(&repo().join("wit")).unwrap();
-        let world = resolve
-            .select_world(&packages, Some("squire:ping/ping-app"))
-            .unwrap();
-        let (desc, _) = describe(&resolve, world, String::new()).unwrap();
-        assert!(
-            desc.types
-                .iter()
-                .any(|t| matches!(t, lang::abi::TypeDef::Resource { imported: true, .. })),
-            "{:?}",
-            desc.types
-        );
     }
 }

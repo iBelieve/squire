@@ -23,3 +23,7 @@ arguments back, and check that both print the same.
   (`package`, `interface Forms`, `service Points`, and `service
   test:abi/Swapper` serving another package's): the test checks the WIT
   generated from it, then runs it both ways.
+- `ressvc.sq`: a service whose block defines a class and a resource,
+  which become WIT resources (constructor, methods, a static function,
+  lent and given): the test checks their WIT, then runs it both ways
+  with the harness of `res.sq`.
