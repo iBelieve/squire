@@ -150,3 +150,7 @@ closing for 1
 ---
 built
 dropped 100000
+---
+end
+closing b
+closing a

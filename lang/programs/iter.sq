@@ -245,7 +245,7 @@ fn early() -> Str {
 print(await early())
 ---
 // A list cannot change while an Iter walks it.
-let xs = [1, 2, 3]
+var xs = [1, 2, 3]
 print(xs.iter().map(fn(x) { x + 1 }).to_list())
 for x in xs.iter() {
     xs.push(x)
@@ -267,10 +267,10 @@ for (i, s) in (1..10).rev().zip(["x", "y"]) {
 }
 ---
 // rev walks a list where it is: it cannot change meanwhile.
-let xs = [1, 2, 3]
+var xs = [1, 2, 3]
 for x in xs.rev() {
     print(x)
-    xs.pop()
+    let _ = xs.pop()
 }
 ---
 // The prelude's functions can be redefined: count uses this iter.

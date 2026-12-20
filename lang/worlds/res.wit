@@ -1,0 +1,77 @@
+package test:res@0.1.0;
+
+/// Resources the test's host keeps, for the test that runs `res.sq`
+/// interpreted and compiled (`lang/src/compile/tests.rs`).
+interface host {
+  /// A running total the host keeps, numbered from 1.
+  resource tally {
+    constructor(start: u32);
+    /// Add `n`: the new total.
+    add: func(n: u32) -> u32;
+    /// Add `other`'s total to this one's, dropping `other`: the new total.
+    absorb: func(other: tally) -> u32;
+    /// The total of `t`, lent.
+    peek: static func(t: borrow<tally>) -> u32;
+  }
+
+  record pair {
+    name: string,
+    tally: tally,
+  }
+
+  /// `n` new tallies, at 0.
+  tallies: func(n: u32) -> list<tally>;
+  /// A new tally at 7, with a name.
+  named: func(name: string) -> pair;
+  /// A new tally at 3, if `yes`.
+  maybe: func(yes: bool) -> option<tally>;
+  /// Take `ts` for good: their totals, added.
+  sum: func(ts: list<tally>) -> u32;
+}
+
+/// Like `squire:console/console`: `print` prints here.
+interface console {
+  print: func(line: string);
+}
+
+interface api {
+  use host.{tally};
+
+  /// A class in the file.
+  resource counter {
+    constructor(start: u64);
+    /// Add `n`: the new total.
+    add: func(n: u64) -> u64;
+    /// A counter at 0.
+    zero: static func() -> counter;
+  }
+
+  /// A resource in the file: it says when it opens and closes.
+  resource file {
+    constructor(name: string);
+    name: func() -> string;
+  }
+
+  /// Use the host's tallies, printing what happens.
+  run: func();
+  /// The total of the host's `t`, lent.
+  peek: func(t: borrow<tally>) -> u32;
+  /// Keep the host's `t`, after adding 100: its total.
+  keep: func(t: tally) -> u32;
+  /// A new tally of the host's, given back to it.
+  make-tally: func(start: u32) -> tally;
+  /// The total of the counter `c`, lent.
+  total: func(c: borrow<counter>) -> u64;
+  /// Take back the counter `c`: its total.
+  give-back: func(c: counter) -> u64;
+  /// Take back the file `f`, which then closes: its name.
+  close: func(f: file) -> string;
+  /// Drop what `keep` kept.
+  forget: func();
+}
+
+world tester {
+  import console;
+  import host;
+  export api;
+}

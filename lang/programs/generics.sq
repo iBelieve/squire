@@ -10,7 +10,7 @@ print(b.value.byte_len())
 // Methods of a generic type take its type parameters first.
 record Pair<A, B> { first: A, second: B }
 fn Pair<A, B>.swap(self) -> Pair<B, A> { Pair { first: self.second, second: self.first } }
-fn Pair<A, B>.first_or<C>(self, other: C) -> A { self.first }
+fn Pair<A, B>.first_or<C>(self, _other: C) -> A { self.first }
 let p = Pair { first: 1, second: "one" }
 let q = p.swap()
 print(q)

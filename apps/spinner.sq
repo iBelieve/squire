@@ -15,7 +15,7 @@ fn progress(seconds: U64, rounds: U64) -> Str {
     "{seconds} s: {rounds} rounds"
 }
 
-fn run(args: List<Str>) -> Result<Nil, Str> {
+fn run(_args: List<Str>) -> Result<Nil, Str> {
     var next = Clock.now() + second
     var seconds: U64 = 0
     var rounds: U64 = 0
