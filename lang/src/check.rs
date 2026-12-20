@@ -124,6 +124,8 @@ pub struct TypeInfo {
     /// Their names, as its definition gives them (`T`, `E` for built-in
     /// types).
     pub generics: Rc<[Rc<str>]>,
+    /// The traits each type argument must have.
+    pub bounds: Bounds,
     pub body: Body,
     /// Whether it is a class (or a resource): an object that can change,
     /// not a value.
@@ -221,6 +223,11 @@ fn built_in_type(name: &str) -> Option<TypeInfo> {
             Rc::new(["T".into()])
         } else {
             Rc::new(["T".into(), "E".into()])
+        },
+        bounds: if name == "Option" {
+            Rc::new([Rc::new([])])
+        } else {
+            Rc::new([Rc::new([]), Rc::new([])])
         },
         body,
         class: false,
@@ -938,6 +945,7 @@ impl Checker {
             let new = &self.types[name];
             if old.body == new.body
                 && old.params == new.params
+                && old.bounds == new.bounds
                 && old.class == new.class
                 && old.resource == new.resource
                 && old.vars == new.vars
@@ -1990,6 +1998,7 @@ impl Checker {
         let holds = cases.iter().find(|(c, _)| **c == *name)?.1.as_ref();
         let holds = holds.map(|ty| replace_params(ty, &vars));
         self.use_type(&owner);
+        self.well_formed(&owner, &vars);
         Some((Ty::Named(owner, vars.into()), holds))
     }
 
@@ -2155,6 +2164,7 @@ impl Checker {
                             .map(|a| self.type_expr(a))
                             .collect::<Checked<Vec<_>>>()?;
                         self.use_type(name);
+                        self.well_formed(name, &args);
                         return Ok(Ty::Named(name.clone(), args.into()));
                     }
                 };
@@ -2171,6 +2181,7 @@ impl Checker {
     fn hoist(&mut self, block: &Block) -> Checked<()> {
         self.define_types(block)?;
         self.define_traits(block)?;
+        self.type_bounds_known(block)?;
         let mut names = BTreeSet::new();
         let mut impls = BTreeSet::new();
         for stmt in &block.stmts {
@@ -2890,6 +2901,7 @@ impl Checker {
                 TypeInfo {
                     params: def.generics.len(),
                     generics: def.generics.iter().cloned().collect(),
+                    bounds: def.bounds.iter().map(|b| b.iter().cloned().collect()).collect(),
                     body: Body::Record(Vec::new()),
                     class: matches!(def.body, TypeBody::Class(_) | TypeBody::Resource(_)),
                     resource: matches!(def.body, TypeBody::Resource(_)),
@@ -2925,10 +2937,7 @@ impl Checker {
             }
             // Its type parameters are in force in its fields' types.
             let saved = std::mem::replace(&mut self.generics, def.generics.iter().cloned().collect());
-            let saved_bounds = std::mem::replace(
-                &mut self.bounds,
-                def.generics.iter().map(|_| Rc::from([])).collect(),
-            );
+            let saved_bounds = std::mem::replace(&mut self.bounds, self.types[&def.name].bounds.clone());
             let body = self.type_body(def);
             self.generics = saved;
             self.bounds = saved_bounds;
@@ -3013,6 +3022,88 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    /// Check that the traits the block's types ask of their type
+    /// parameters are defined (traits are defined after types).
+    fn type_bounds_known(&mut self, block: &Block) -> Checked<()> {
+        for stmt in &block.stmts {
+            let StmtKind::Type(def) = &stmt.kind else {
+                continue;
+            };
+            for (param, bounds) in def.generics.iter().zip(&def.bounds) {
+                for bound in bounds {
+                    if !self.traits.contains_key(bound) {
+                        self.line = stmt.line;
+                        return Err(if self.type_info(bound).is_some() {
+                            format!(
+                                "{bound} is a type, not a trait: {param} must be a trait's, like {param}: Show"
+                            )
+                        } else {
+                            format!("unknown trait {bound}")
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Note that the type arguments `args` of the type `name` must have
+    /// the traits it asks of them: checked once the input is.
+    fn well_formed(&mut self, name: &str, args: &[Ty]) {
+        let Some(info) = self.type_info(name) else {
+            return;
+        };
+        for (arg, bounds) in args.iter().zip(info.bounds.iter()) {
+            for bound in bounds.iter() {
+                self.obligations.push(Obligation {
+                    ty: arg.clone(),
+                    trait_name: bound.clone(),
+                    line: self.line,
+                    user: if self.fns.is_empty() {
+                        User::Now
+                    } else {
+                        self.user.clone()
+                    },
+                    generics: self.generics.clone(),
+                    bounds: self.bounds.clone(),
+                });
+            }
+        }
+    }
+
+    /// The traits a function's type parameters have without saying so:
+    /// for each type it takes or makes that asks traits of its arguments,
+    /// those its type parameters are given as. `fn Map<K, V>.get(self,
+    /// key: K)` has `K: Key` if `record Map<K: Key, V>`.
+    fn implied_bounds(&self, te: &TypeExpr, generics: &[Rc<str>], out: &mut [Vec<Rc<str>>]) {
+        match te {
+            TypeExpr::Named(name, args) => {
+                if let Some(info) = self.types.get(name) {
+                    for (arg, bounds) in args.iter().zip(info.bounds.iter()) {
+                        if let TypeExpr::Named(g, inner) = arg
+                            && inner.is_empty()
+                            && let Some(i) = generics.iter().position(|x| x == g)
+                        {
+                            for bound in bounds.iter() {
+                                if !out[i].contains(bound) {
+                                    out[i].push(bound.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                args.iter().for_each(|a| self.implied_bounds(a, generics, out));
+            }
+            TypeExpr::Fn(params, ret) => {
+                params.iter().for_each(|p| self.implied_bounds(p, generics, out));
+                if let Some(ret) = ret {
+                    self.implied_bounds(ret, generics, out);
+                }
+            }
+            TypeExpr::Tuple(parts) => parts.iter().for_each(|p| self.implied_bounds(p, generics, out)),
+        }
     }
 
     /// A type in `ty` that holds the type `name` (or is it) and takes a
@@ -3429,16 +3520,23 @@ impl Checker {
         let kept: Vec<usize> = (0..def.generics.len())
             .filter(|&i| !known(&def.generics[i]))
             .collect();
-        let generics = kept.iter().map(|&i| def.generics[i].clone()).collect();
-        let bounds = kept
+        let generics: Vec<Rc<str>> = kept.iter().map(|&i| def.generics[i].clone()).collect();
+        let mut bounds: Vec<Vec<Rc<str>>> = kept
             .iter()
-            .map(|&i| {
-                def.bounds
-                    .get(i)
-                    .map_or_else(|| Rc::from([]), |b| b.iter().cloned().collect())
-            })
+            .map(|&i| def.bounds.get(i).cloned().unwrap_or_default())
             .collect();
-        (generics, bounds)
+        let written = def
+            .receiver
+            .iter()
+            .chain(def.params.iter().filter_map(|p| p.ty.as_ref()))
+            .chain(def.ret.iter());
+        for te in written {
+            self.implied_bounds(te, &generics, &mut bounds);
+        }
+        (
+            generics.into(),
+            bounds.into_iter().map(|b| b.into_iter().collect()).collect(),
+        )
     }
 
     /// Make `def`'s type parameters the ones in force, checking that the
@@ -4481,6 +4579,7 @@ impl Checker {
             .iter()
             .map(|(f, t)| (f.clone(), replace_params(t, &vars)))
             .collect();
+        self.well_formed(name, &vars);
         let ty = Ty::Named(name.clone(), vars.into());
         if info.class && !info.resource && info.params > 0 {
             self.class_args.push(ty.clone());

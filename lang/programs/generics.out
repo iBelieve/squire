@@ -26,3 +26,8 @@ false
 x
 closing a
 after
+---
+Some("two")
+None
+6
+Some(true)

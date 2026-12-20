@@ -3499,8 +3499,7 @@ fn generic_types() {
         ]),
         ["type error: item 1 of the list should be Box<Int>, not Box<Str>"]
     );
-    // Every type parameter is used, named apart from types, and has no
-    // traits of its own.
+    // Every type parameter is used, and named apart from types.
     assert_eq!(
         one("record Tag<T> { name: Str }"),
         "type error: Tag never uses its type parameter T: give a field or case a T, or leave T out"
@@ -3508,10 +3507,6 @@ fn generic_types() {
     assert_eq!(
         one("record Box<Int> { value: Int }"),
         "type error: Int is a type: name Box's type parameter something else, like Box<T>"
-    );
-    assert_eq!(
-        one("record Box<T: Show> { value: T }"),
-        "syntax error: a type's parameters take no traits: put T: Show on the functions and impls that need it, like fn Box<T: Show>.f(self)"
     );
     assert_eq!(
         one("record Box<T, T> { value: T }"),
@@ -3561,5 +3556,73 @@ fn generic_types() {
     assert_eq!(
         eval(&["record Box<T> { value: T }", ":show Box"]),
         ["record Box<T> { value: T }"]
+    );
+}
+
+#[test]
+fn a_generic_type_asks_traits_of_its_arguments() {
+    let key = "trait Key { fn key(self) -> Int }\nimpl Key for Int { fn key(self) -> Int { self } }\nimpl Key for Str { fn key(self) -> Int { self.byte_len() } }";
+    let map = "record Map<K: Key, V> { keys: List<K>, values: List<V> }";
+    // Its methods have the traits without saying so.
+    let get = "fn Map<K, V>.get(self, key: K) -> Option<V> {\n  for i in 0..self.keys.len() {\n    if self.keys[i].key() == key.key() { return Some(self.values[i]) }\n  }\n  None\n}";
+    assert_eq!(
+        eval(&[
+            key,
+            map,
+            get,
+            "Map { keys: [\"a\", \"bb\"], values: [1, 2] }.get(\"xy\")"
+        ]),
+        ["Some(2) : Option<Int>"]
+    );
+    // A Map whose keys lack them is wrong where it is written or made.
+    assert_eq!(
+        eval(&[key, map, "Map { keys: [1.5], values: [1] }"]),
+        ["type error: Float does not implement Key: impl Key for Float { ... } adds it"]
+    );
+    assert_eq!(
+        eval(&[key, map, "fn f(m: Map<Bool, Int>) -> Int { 0 }"]),
+        ["type error: Bool does not implement Key: impl Key for Bool { ... } adds it"]
+    );
+    // So do generic functions that take one, and their callers have it.
+    assert_eq!(
+        eval(&[
+            key,
+            map,
+            "fn size<K, V>(m: Map<K, V>) -> Int { m.keys.iter().map(fn(k) { k.key() }).sum() }",
+            "size(Map { keys: [3, 4], values: [\"x\", \"y\"] })"
+        ]),
+        ["7 : Int"]
+    );
+    // A type holding one asks the same of its own parameter.
+    assert_eq!(
+        eval(&[key, map, "record Index<K, V> { map: Map<K, V> }"]),
+        ["type error: K does not implement Key: require it, like <K: Key>"]
+    );
+    assert_eq!(
+        eval(&[key, map, "record Index<K: Key, V> { map: Map<K, V> }"]),
+        ["record Index<K, V>"]
+    );
+    // An enum's cases need them too.
+    assert_eq!(
+        eval(&[key, "enum Keyed<K: Key> { One(K), None2 }", "One(2.5)"]),
+        ["type error: Float does not implement Key: impl Key for Float { ... } adds it"]
+    );
+    assert_eq!(
+        one("record Box<T: Nope> { value: T }"),
+        "type error: unknown trait Nope"
+    );
+    assert_eq!(
+        eval(&["record P { x: Int }", "record Box<T: P> { value: T }"]),
+        ["type error: P is a type, not a trait: T must be a trait's, like T: Show"]
+    );
+    // Asking for other traits is a change.
+    assert_eq!(
+        eval(&[
+            key,
+            map,
+            "fn f(m: Map<Int, Int>) -> Int { 0 }",
+            "record Map<K, V> { keys: List<K>, values: List<V> }"
+        ]),
+        ["type error: Map would change, but f uses it: redefine it too, in the same input"]
     );
 }

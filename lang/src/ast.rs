@@ -216,6 +216,10 @@ pub struct TypeDef {
     pub name: Rc<str>,
     /// Its type parameters: `T` in `record Box<T> { value: T }`.
     pub generics: Vec<Rc<str>>,
+    /// The traits each type parameter must have: `record Map<K: Key, V>`.
+    /// Every `Map<X, Y>` written or made needs `X: Key`, and a function
+    /// that takes a `Map<K, V>` has `K: Key` without saying so.
+    pub bounds: Vec<Vec<Rc<str>>>,
     pub body: TypeBody,
     pub source: Rc<str>,
     pub line: u32,

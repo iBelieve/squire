@@ -305,18 +305,11 @@ impl Parser<'_> {
         let class = keyword == Tok::Class || resource;
         let record = keyword == Tok::Record || class;
         let name = self.name()?;
-        // `record Pair<A, B> { ... }`: its type parameters. Bounds go on
-        // the functions and impls that need them, not on the type.
+        // `record Map<K: Key, V> { ... }`: its type parameters, and the
+        // traits each must have.
         let mut generics = Vec::new();
         let mut bounds = Vec::new();
         self.type_params(&mut generics, &mut bounds)?;
-        if let Some((param, traits)) = generics.iter().zip(&bounds).find(|(_, b)| !b.is_empty()) {
-            return Err(self.wrong(format!(
-                "a type's parameters take no traits: put {param}: {} on the functions and impls that need it, like fn {name}<{param}: {}>.f(self)",
-                traits.join(" + "),
-                traits.join(" + "),
-            )));
-        }
         self.expect(&Tok::LBrace)?;
         let mut names: Vec<Rc<str>> = Vec::new();
         let mut fields = Vec::new();
@@ -358,6 +351,7 @@ impl Parser<'_> {
         Ok(Rc::new(TypeDef {
             name,
             generics,
+            bounds,
             body: if resource {
                 TypeBody::Resource(fields)
             } else if class {
