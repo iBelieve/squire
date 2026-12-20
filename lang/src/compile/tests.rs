@@ -1683,8 +1683,28 @@ fn a_service_s_exports_are_checked() {
             "a service block goes at the top level",
         ),
         (
-            "service P {\n    class C { x: Int }\n}\n",
-            "a class or resource in a contract",
+            "interface P {\n    class C { var x: Int }\n}\n",
+            "only a service block defines and serves a class or resource",
+        ),
+        (
+            "service P {\n    record R { x: Int }\n    fn R.f(self) -> Int { 1 }\n    fn g() {}\n}\n",
+            "line 4: R.f: a function of a type in service P is one of its own classes or resources",
+        ),
+        (
+            "service P {\n    class C { var x: Int }\n    fn C.new() -> Option<C> { None }\n}\n",
+            "C(...) makes a C, so C.new returns one",
+        ),
+        (
+            "service P {\n    fn f(own n: Int) {}\n}\n",
+            "n is own, so it holds resources of this package's contracts",
+        ),
+        (
+            "service P {\n    class C { var x: Int }\n    fn take(own c: C) {}\n}\n",
+            "line 4: P.take: c is a class, which is shared, not given: leave out own",
+        ),
+        (
+            "service P {\n    resource R { x: Int }\n    fn R.new() -> R { R { x: 1 } }\n    fn close_all(rs: List<R>) {}\n}\n",
+            "line 5: P.close_all: rs holds resources, which a call cannot lend inside a list or option: mark it own",
         ),
         (
             "service Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { Dot }\n}\n",
@@ -1995,7 +2015,8 @@ fn res_interpreted(source: &str, steps: &[RStep]) -> Vec<String> {
         }
     }
 
-    let (_, _, desc, _) = crate::wit::world(source, &world_dir()).expect("the world");
+    let (resolve, packages) = world_wit();
+    let (_, _, desc, _) = crate::wit::world_in(source, resolve, &packages).expect("the world");
     let desc = Rc::new(desc);
     let lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let tallies = Rc::new(RefCell::new(Tallies::default()));
@@ -2250,21 +2271,27 @@ fn res_compiled(source: &str, steps: &[RStep]) -> Vec<String> {
         total
     }
 
-    let wasm = crate::wit::component(source, &world_dir()).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let (resolve, packages) = world_wit();
+    let wasm =
+        crate::wit::component_in(source, resolve, &packages).unwrap_or_else(|e| panic!("it compiles: {e}"));
     let engine = engine();
     let component = Component::new(&engine, &wasm).expect("the component compiles");
     let mut linker = ComponentLinker::<Host>::new(&engine);
-    linker
-        .instance("test:res/console@0.1.0")
-        .unwrap()
-        .func_new("print", |mut store, _, params, _| {
-            let Val::String(line) = &params[0] else {
-                panic!("a string")
-            };
-            store.data_mut().lines.push(line.clone());
-            Ok(())
-        })
-        .unwrap();
+    // A world file prints through its world's console, a service
+    // through the system's.
+    for console in ["test:res/console@0.1.0", "squire:console/console@0.1.0"] {
+        linker
+            .instance(console)
+            .unwrap()
+            .func_new("print", |mut store, _, params, _| {
+                let Val::String(line) = &params[0] else {
+                    panic!("a string")
+                };
+                store.data_mut().lines.push(line.clone());
+                Ok(())
+            })
+            .unwrap();
+    }
     let mut host = linker.instance("test:res/host@0.1.0").unwrap();
     host.resource("tally", ResourceType::host::<Tally>(), |mut store, rep| {
         let data = store.data_mut();
@@ -2352,8 +2379,10 @@ fn res_compiled(source: &str, steps: &[RStep]) -> Vec<String> {
     let instance = linker
         .instantiate(&mut store, &component)
         .expect("it instantiates");
-    let api = instance
-        .get_export_index(&mut store, None, "test:res/api@0.1.0")
+    // The world file's interface, or the service's.
+    let api = ["test:res/api@0.1.0", "test:ressvc/store@0.1.0"]
+        .into_iter()
+        .find_map(|name| instance.get_export_index(&mut store, None, name))
         .expect("the api");
     let mut results: Vec<Val> = Vec::new();
     for (name, args) in steps {
@@ -2532,6 +2561,79 @@ fn a_world_passes_resources_both_ways() {
         "host: tally 10 dropped",
     ];
     assert_eq!(printed, expected);
+}
+
+/// A service's classes and resources are WIT resources: the WIT made
+/// from its block, and both engines handing them out alike.
+#[test]
+fn a_service_serves_resources() {
+    use RArg::*;
+    let source = std::fs::read_to_string(world_dir().join("ressvc.sq")).unwrap();
+    let (resolve, _) = world_wit();
+    let crate::module::Header::Service(package, uses) = crate::module::header(&source).unwrap().0 else {
+        panic!("a service")
+    };
+    let service = crate::wit::service(&source, "ressvc.sq", resolve, &package, &uses).unwrap();
+    let want = "\
+// Generated from ressvc.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change ressvc.sq and run it again.
+package test:ressvc@0.1.0;
+
+/// Counters and files, handed out as WIT resources.
+interface store {
+  /// A running total: a class, so the handle and the service share it.
+  resource counter {
+    constructor(start: u64);
+    /// Add `n`: the new total.
+    add: func(n: u64) -> u64;
+    zero: static func() -> counter;
+  }
+
+  /// A file: a resource, closed when its handle goes.
+  resource file {
+    constructor(name: string);
+    name: func() -> string;
+  }
+
+  /// A counter's total: the counter is lent for the call.
+  peek: func(c: borrow<counter>) -> u64;
+
+  /// Close a file, given for good.
+  close: func(f: file) -> string;
+
+  /// Close files, given for good: how many.
+  close-all: func(fs: list<file>) -> u32;
+}
+";
+    let wit = service.wit.unwrap();
+    assert_eq!(wit, want, "{wit}");
+    let steps: Vec<RStep> = vec![
+        ("[constructor]counter", vec![U64(5)]),
+        ("[method]counter.add", vec![Res(0), U64(2)]),
+        ("[static]counter.zero", vec![]),
+        ("peek", vec![Res(0)]),
+        ("[constructor]file", vec![Str("a")]),
+        ("[method]file.name", vec![Res(4)]),
+        ("close", vec![Res(4)]),
+        ("drop", vec![Res(0)]),
+        ("drop", vec![Res(2)]),
+        ("[constructor]file", vec![Str("b")]),
+        ("drop", vec![Res(9)]),
+    ];
+    let printed = res_agree(&source, &steps);
+    assert_eq!(
+        printed,
+        [
+            "[method]counter.add gave 7",
+            "peek gave 7",
+            "opening a",
+            "[method]file.name gave \"a\"",
+            "closing a",
+            "close gave \"closed a\"",
+            "opening b",
+            "closing b",
+        ]
+    );
 }
 
 #[test]
