@@ -26,6 +26,8 @@ pub(in crate::compile) struct IterCall {
     name: Rc<str>,
     def: Rc<FnDef>,
     subst: Rc<[Ty]>,
+    /// Whether each of its effect parameters suspends there.
+    effs: Rc<[bool]>,
     /// How each parameter is reached (an Iter parameter is an Iter).
     args: Vec<Binding>,
 }
@@ -48,6 +50,8 @@ struct CalleeDef {
     def: Rc<FnDef>,
     /// Its type arguments there.
     subst: Rc<[Ty]>,
+    /// Whether each of its effect parameters suspends there.
+    effs: Rc<[bool]>,
     /// Its parameters' types.
     params: Vec<Ty>,
 }
@@ -139,7 +143,12 @@ impl FnGen {
         receiver: Option<&Expr>,
         args: &[Expr],
     ) -> Result<Rc<IterCall>, String> {
-        let CalleeDef { def, subst, params } = self.callee(c, e, name)?;
+        let CalleeDef {
+            def,
+            subst,
+            effs,
+            params,
+        } = self.callee(c, e, name)?;
         let mut all: Vec<&Expr> = receiver.into_iter().collect();
         all.extend(args);
         let args = self.bind_args(c, &all, &params)?;
@@ -147,6 +156,7 @@ impl FnGen {
             name: name.clone(),
             def,
             subst,
+            effs,
             args,
         }))
     }
@@ -170,7 +180,13 @@ impl FnGen {
         };
         let params = params.to_vec();
         let subst: Rc<[Ty]> = c.type_args(name, &callee_ty).into();
-        Ok(CalleeDef { def, subst, params })
+        let effs: Rc<[bool]> = c.effect_args(name, &callee_ty).into();
+        Ok(CalleeDef {
+            def,
+            subst,
+            effs,
+            params,
+        })
     }
 
     /// Evaluate `args`, for parameters of types `params`, in order: how
@@ -178,7 +194,7 @@ impl FnGen {
     fn bind_args(&mut self, c: &mut Compiler, args: &[&Expr], params: &[Ty]) -> Result<Vec<Binding>, String> {
         let mut out = Vec::new();
         for (arg, ty) in args.iter().zip(params) {
-            if matches!(ty, Ty::Iter(_)) {
+            if matches!(ty, Ty::Iter(..)) {
                 out.push(Binding::Iter(self.iter_of(c, arg)?));
                 continue;
             }
@@ -303,7 +319,7 @@ impl FnGen {
         body: &Rc<Block>,
     ) -> Gen {
         let call = self.iter_of(c, iter)?;
-        let Ty::Iter(item) = self.ty(c, iter) else {
+        let Ty::Iter(item, _) = self.ty(c, iter) else {
             return Err("not an Iter".into());
         };
         self.frames.push(Vec::new());
@@ -339,7 +355,7 @@ impl FnGen {
             scopes: vec![Self::param_scope(&def, &call.args)],
             loops: Vec::new(),
             subst: call.subst.clone(),
-            effs: Rc::new([]),
+            effs: call.effs.clone(),
             ret: Ty::Nil,
             inline: Some(inline),
         });
@@ -402,6 +418,7 @@ impl FnGen {
         let item = self.local(c.val(&item_ty));
         self.emit(I::LocalSet(item));
         let inner = self.swap_ctx(expansion.outer);
+        let consumed = self.enter_consumer(consumer.level);
         let others = self.expansions.split_off(consumer.level);
         let next = self.open(I::Block(BlockType::Empty));
         self.loops.push((consumer.done, next, consumer.frames));
@@ -418,6 +435,7 @@ impl FnGen {
         self.loops.pop();
         self.close();
         self.expansions.extend(others);
+        self.leave_consumer(consumed);
         let outer = self.swap_ctx(inner);
         self.expansions.push(Expansion { consumer, outer });
         result?;
@@ -437,16 +455,24 @@ impl FnGen {
     ) -> Gen {
         // A call making an Iter is compiled where the Iter is used: here,
         // only its arguments.
-        if matches!(self.ty(c, e), Ty::Iter(_)) {
+        if matches!(self.ty(c, e), Ty::Iter(..)) {
             self.iter_of(c, e)?;
             self.emit(I::I32Const(0));
             return Ok(());
         }
-        self.inlining(name)?;
-        let CalleeDef { def, subst, params } = self.callee(c, e, name)?;
+        let CalleeDef {
+            def,
+            subst,
+            effs,
+            params,
+        } = self.callee(c, e, name)?;
         let mut all: Vec<&Expr> = receiver.into_iter().collect();
         all.extend(args);
         let bound = self.bind_args(c, &all, &params)?;
+        if self.count_at_once(c, name, &bound)? {
+            return Ok(());
+        }
+        self.inlining(name)?;
         let ret = self.ty(c, e);
         let result = self.local(c.val(&ret));
         let end = self.open(I::Block(BlockType::Empty));
@@ -454,7 +480,7 @@ impl FnGen {
             scopes: vec![Self::param_scope(&def, &bound)],
             loops: Vec::new(),
             subst,
-            effs: Rc::new([]),
+            effs,
             ret,
             inline: Some(Inline {
                 label: end,
@@ -462,7 +488,9 @@ impl FnGen {
                 frames: self.frames.len(),
             }),
         });
+        let memo = self.begin_inlined();
         let generated = self.block(c, &def.body);
+        self.end_inlined(memo);
         if generated.is_ok() {
             self.emit(I::LocalSet(result));
         }
@@ -472,6 +500,41 @@ impl FnGen {
         self.emit(I::LocalGet(result));
         self.inlined -= 1;
         Ok(())
+    }
+
+    /// `count` of the items of a list, a range or a string, as their
+    /// length, without walking them (nothing else happens as they are
+    /// walked, so it is the same). Whether it was one.
+    fn count_at_once(&mut self, c: &mut Compiler, name: &str, bound: &[Binding]) -> Result<bool, String> {
+        let [Binding::Iter(call)] = bound else {
+            return Ok(false);
+        };
+        // Only the prelude's own count and sources: a program may define
+        // its own.
+        let prelude = |name: &str| {
+            c.fns
+                .get(name)
+                .is_some_and(|def| c.prelude.contains(&Rc::as_ptr(def)))
+        };
+        if name != "Iter.count" || call.args.len() != 1 || !prelude(name) || !prelude(&call.name) {
+            return Ok(false);
+        }
+        let source = match &*call.name {
+            "List.iter" => match call.subst.first() {
+                Some(item) => Ty::list(item.clone()),
+                None => return Ok(false),
+            },
+            "Range.iter" => Ty::Range,
+            "Str.chars" => Ty::Str,
+            _ => return Ok(false),
+        };
+        self.get(&call.args[0]);
+        if source == Ty::Str {
+            crate::compile::builtins::char_len(self, c, &[source], &Ty::Int)?;
+        } else {
+            crate::compile::builtins::len(self, c, &[source], &Ty::Int)?;
+        }
+        Ok(true)
     }
 
     /// `return`, with its value on the stack, in a function compiled into

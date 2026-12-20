@@ -24,7 +24,7 @@
 //!          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" args "]" | block
 //!          | "fn" "(" params ")" ["->" type] block
 //!          | "if" expr block ["else" (block | if)] | "while" expr block
-//!          | "for" (NAME | tuple) "in" expr block
+//!          | "for" ["await"] (NAME | tuple) "in" expr block
 //!          | NAME "{" {NAME [":" expr] ","} [".." expr] "}"
 //!          | "match" expr "{" {pattern "=>" expr ","} "}"
 //! pattern  = "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
@@ -995,6 +995,12 @@ impl Parser<'_> {
             Tok::For => {
                 let line = self.line();
                 self.next();
+                // `for await x in it`: the loop can suspend as it asks
+                // for items (and its head, as `for x in await ...`).
+                let awaited = *self.peek() == Tok::Await;
+                if awaited {
+                    self.next();
+                }
                 let unpack = match self.peek() {
                     Tok::LParen => Some(self.unpack()?),
                     _ => None,
@@ -1005,7 +1011,10 @@ impl Parser<'_> {
                     None => self.name()?,
                 };
                 self.expect(&Tok::In)?;
-                let iter = self.head()?;
+                let mut iter = self.head()?;
+                if awaited {
+                    iter = Expr::Await(Box::new(iter));
+                }
                 let mut body = self.block()?;
                 if let Some(pattern) = unpack {
                     body.stmts.insert(
