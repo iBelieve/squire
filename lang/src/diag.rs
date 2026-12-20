@@ -8,7 +8,9 @@
 //! error and its explanation sit side by side. Every error the tests make
 //! must have a code of its own: `tests.rs` fails on [`OTHER`].
 
+use crate::ast::Block;
 use crate::check::{Checker, TypeError};
+use crate::dupes;
 use crate::lexer::SyntaxError;
 use crate::parser::parse;
 use crate::session::PRELUDE;
@@ -133,17 +135,25 @@ pub fn json_str(text: &str) -> String {
 
 /// Every error in `source`, a program (top-level code, no world line):
 /// a syntax error alone, or every type error, in line order.
+/// Then, once it has no other errors, every repeat of
+/// [`dupes::LIMIT`] code lines or more ([`dupes`]).
 pub fn check_program(source: &str) -> Vec<Diagnostic> {
-    let program = match parse(source) {
-        Ok(program) => program,
-        Err(e) => return vec![Diagnostic::syntax(&e)],
-    };
+    match checked_program(source) {
+        Ok(program) => dupes::diagnostics(source, &program),
+        Err(errors) => errors,
+    }
+}
+
+/// `source`, a program, parsed and checked; or its errors (a syntax
+/// error alone, or every type error, in line order).
+pub fn checked_program(source: &str) -> Result<Block, Vec<Diagnostic>> {
+    let program = parse(source).map_err(|e| vec![Diagnostic::syntax(&e)])?;
     let prelude = parse(PRELUDE).expect("the prelude parses");
     let mut checker = Checker::default();
     checker.check_program(&prelude).expect("the prelude checks");
     match checker.check_program_all(&program) {
-        Ok(_) => Vec::new(),
-        Err(errors) => errors.iter().map(Diagnostic::type_error).collect(),
+        Ok(_) => Ok(program),
+        Err(errors) => Err(errors.iter().map(Diagnostic::type_error).collect()),
     }
 }
 
@@ -213,6 +223,19 @@ pub static OTHER: Code = Code {
 /// The codes of type errors, most specific first: the first whose pattern
 /// a message contains is its code.
 static CODES: &[Code] = &[
+    Code {
+        name: "duplicate-code",
+        title: "the same code in two places",
+        explain: "Two runs of statements that do the same thing, 5 code lines or more, are an error: a fix made\n\
+                  to one copy is missed in the other. Copies match with their local names renamed and their\n\
+                  literals changed (1 and 2 are both an Int), so the fix is a function that both places\n\
+                  call, taking what differs as parameters; the message lists what differs. Blank lines and\n\
+                  comments do not count. The limit is fixed: squire health shows the repeats below it.\n\n\
+                  fn total(xs: List<Int>) -> Int { var n = 0; for x in xs { n += x }; n }\n\
+                  let a = total(prices)   // not the same loop written out twice\n\
+                  let b = total(taxes)",
+        patterns: &["code lines; a repeat may have at most"],
+    },
     Code {
         name: "world-export",
         title: "a world's export missing, or of the wrong type",
@@ -644,6 +667,10 @@ mod tests {
                 "control-flow",
             ),
             ("print is built in: pick another name", "reserved-name"),
+            (
+                "lines 9-14 repeat lines 2-7 (6 code lines; a repeat may have at most 4): move them into a function and call it from both places",
+                "duplicate-code",
+            ),
             ("anything new", "type"),
         ] {
             assert_eq!(code(message), want, "{message}");
