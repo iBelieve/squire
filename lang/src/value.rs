@@ -48,6 +48,16 @@ pub enum Value {
     Object(Rc<Object>),
     /// An enum's case, and the value it holds: `Some(1)`, `None`.
     Case(Rc<str>, Option<Rc<Held>>),
+    /// An `Iter`: the call of the function that makes its items, which
+    /// runs as they are asked for (once: the checker sees to that).
+    Iter(Rc<IterCall>),
+}
+
+/// The call an `Iter` is: the function whose result is the `Iter`, and
+/// its arguments until a loop takes them to run it.
+pub struct IterCall {
+    pub f: Value,
+    pub args: RefCell<Option<Vec<Value>>>,
 }
 
 /// A record's or object's fields, named, in the order its type defines
@@ -460,6 +470,7 @@ impl Value {
                 value.write_repr(out, depth + 1, lists);
                 out.push(')');
             }
+            Value::Iter(_) => out.push_str("Iter"),
             Value::Fn(f) => {
                 let params: Vec<_> = f.def.params.iter().map(|p| &*p.name).collect();
                 match &f.def.name {

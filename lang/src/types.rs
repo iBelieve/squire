@@ -22,6 +22,9 @@ pub enum Ty {
     /// `start..end`: a range of Ints.
     Range,
     List(Rc<Ty>),
+    /// `Iter<T>`: items made one at a time, as code asks for them, by a
+    /// function that yields them. It is used once, where it was made.
+    Iter(Rc<Ty>),
     /// `(Int, Str)`: two or more values, together.
     Tuple(Rc<[Ty]>),
     /// Parameters, result, and whether calling it can suspend the caller
@@ -219,6 +222,10 @@ impl Ty {
         Ty::List(Rc::new(item))
     }
 
+    pub fn iter(item: Ty) -> Ty {
+        Ty::Iter(Rc::new(item))
+    }
+
     pub fn tuple(parts: Vec<Ty>) -> Ty {
         Ty::Tuple(parts.into())
     }
@@ -239,6 +246,7 @@ impl Ty {
     pub fn erased(&self) -> Ty {
         match self {
             Ty::List(item) => Ty::list(item.erased()),
+            Ty::Iter(item) => Ty::iter(item.erased()),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(Ty::erased).collect()),
             Ty::Fn(params, ret, _) => Ty::func(params.iter().map(Ty::erased).collect(), ret.erased()),
             Ty::Named(name, args) => Ty::Named(name.clone(), args.iter().map(Ty::erased).collect()),
@@ -271,6 +279,7 @@ impl Ty {
         match self {
             Ty::Var(_) => true,
             Ty::List(item) => item.has_vars(),
+            Ty::Iter(item) => item.has_vars(),
             Ty::Tuple(parts) => parts.iter().any(Ty::has_vars),
             Ty::Fn(params, ret, _) => ret.has_vars() || params.iter().any(Ty::has_vars),
             Ty::Named(_, args) => args.iter().any(Ty::has_vars),
@@ -282,6 +291,7 @@ impl Ty {
     pub fn mentions(&self, name: &str) -> bool {
         match self {
             Ty::List(item) => item.mentions(name),
+            Ty::Iter(item) => item.mentions(name),
             Ty::Tuple(parts) => parts.iter().any(|p| p.mentions(name)),
             Ty::Fn(params, ret, _) => ret.mentions(name) || params.iter().any(|p| p.mentions(name)),
             Ty::Named(n, args) => **n == *name || args.iter().any(|a| a.mentions(name)),
@@ -318,6 +328,7 @@ impl fmt::Display for Show<'_> {
             Ty::Str => f.write_str("Str"),
             Ty::Range => f.write_str("Range"),
             Ty::List(item) => write!(f, "List<{}>", show(item)),
+            Ty::Iter(item) => write!(f, "Iter<{}>", show(item)),
             Ty::Tuple(parts) => {
                 f.write_str("(")?;
                 for (i, part) in parts.iter().enumerate() {

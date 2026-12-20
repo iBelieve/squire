@@ -61,7 +61,7 @@ pub mod rt;
 mod suspend;
 mod wit;
 
-use crate::ast::{Block, FnDef, StmtKind, TypeBody};
+use crate::ast::{Block, Expr, FnDef, Mutable, StmtKind, TypeBody, UnOp};
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::parse;
 use crate::session::PRELUDE;
@@ -290,6 +290,10 @@ pub struct Compiler<'a> {
     /// a value: a function can read a global before its `let` runs, which
     /// fails, as in the interpreter.
     pub global_set: HashMap<Rc<str>, u32>,
+    /// Top-level `let`s of an integer literal that has its value before
+    /// any code can run (only definitions come before it): each read is
+    /// that number, as the i64 it is held as.
+    pub consts: HashMap<Rc<str>, i64>,
     /// Binding sites whose variable lives in a box.
     pub boxed: HashSet<usize>,
     types: HashMap<Ty, Lowered>,
@@ -372,6 +376,7 @@ impl<'a> Compiler<'a> {
             defaults,
             globals: HashMap::new(),
             global_set: HashMap::new(),
+            consts: HashMap::new(),
             boxed,
             types: HashMap::new(),
             boxes: HashMap::new(),
@@ -436,6 +441,9 @@ impl<'a> Compiler<'a> {
                 self.global_set.insert(name.clone(), set);
             }
         }
+        self.consts = constants(program);
+        self.consts
+            .retain(|name, _| self.globals[name].1.width().is_some());
         // The top-level statements share nothing but globals, so a long
         // program's go in several functions, which `main` calls in turn:
         // each statement's temporaries are locals, and a function can
@@ -759,6 +767,8 @@ impl<'a> Compiler<'a> {
             Ty::Bytes => reference(rt::ty::buf),
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),
+            // An Iter is no value: its code is compiled where it is used.
+            Ty::Iter(_) => ValType::I32,
             Ty::List(_) => match self.lower(ty) {
                 Lowered::List { list, .. } => reference(list),
                 _ => unreachable!(),
@@ -1080,6 +1090,7 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
         Ty::Param(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Nil),
         Ty::Var(_) => Ty::Nil,
         Ty::List(item) => Ty::list(concrete_in(item, args, effs)),
+        Ty::Iter(item) => Ty::iter(concrete_in(item, args, effs)),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| concrete_in(t, args, effs)).collect()),
         Ty::Fn(params, ret, eff) => Ty::func_eff(
             params.iter().map(|p| concrete_in(p, args, effs)).collect(),
@@ -1102,6 +1113,7 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
 fn bind_effects(pattern: &Ty, actual: &Ty, out: &mut [bool]) {
     match (pattern, actual) {
         (Ty::List(a), Ty::List(b)) => bind_effects(a, b, out),
+        (Ty::Iter(a), Ty::Iter(b)) => bind_effects(a, b, out),
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             for (a, b) in a.iter().zip(b.iter()) {
                 bind_effects(a, b, out);
@@ -1143,6 +1155,7 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
             }
         }
         (Ty::List(a), Ty::List(b)) => bind(a, b, out),
+        (Ty::Iter(a), Ty::Iter(b)) => bind(a, b, out),
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             for (a, b) in a.iter().zip(b.iter()) {
                 bind(a, b, out);
@@ -1165,3 +1178,39 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
 
 #[cfg(test)]
 mod tests;
+
+/// The top-level `let`s of `program` that are integer constants: an
+/// integer literal, defined once, with only definitions before it, so no
+/// code can read it before it has its value.
+fn constants(program: &Block) -> HashMap<Rc<str>, i64> {
+    let mut defined: HashMap<&str, usize> = HashMap::new();
+    for stmt in &program.stmts {
+        let names = match &stmt.kind {
+            StmtKind::Let(name, ..) => vec![name],
+            StmtKind::Unpack(pattern, _) => pattern.names(),
+            _ => Vec::new(),
+        };
+        for name in names {
+            *defined.entry(&**name).or_default() += 1;
+        }
+    }
+    let mut consts = HashMap::new();
+    for stmt in &program.stmts {
+        match &stmt.kind {
+            StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Fn(_) => {}
+            StmtKind::Let(name, _, value, Mutable(false)) if defined[&**name] == 1 => {
+                let n = match value {
+                    Expr::Int(n, _) => *n,
+                    Expr::Unary(UnOp::Neg, inner) => match &**inner {
+                        Expr::Int(n, _) => -*n,
+                        _ => break,
+                    },
+                    _ => break,
+                };
+                consts.insert(name.clone(), ints::repr(n));
+            }
+            _ => break,
+        }
+    }
+    consts
+}

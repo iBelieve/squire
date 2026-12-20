@@ -131,7 +131,7 @@ for k in 0..300 {
     fs.push(fn() { await spin(k % 7) })
 }
 let results = await at_once(fs)
-print("{results.len()} tasks, {results.sum()} rounds")
+print("{results.len()} tasks, {results.iter().sum()} rounds")
 ---
 // at_once again and again, in a loop, in one task.
 fn round(k: Int) -> Int {

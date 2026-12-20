@@ -63,6 +63,12 @@ pub(super) struct Susp {
 pub(super) struct Suspending {
     pub(super) susp: Option<Susp>,
     memo: HashMap<*const Expr, bool>,
+    /// For each loop over an Iter whose function's code is being compiled
+    /// in place (innermost last): whether the loop's body holds a site,
+    /// and the memo of the code around it. Each `yield` there runs that
+    /// body, so it holds a site if the body does; and the same code
+    /// compiled for another loop may not, so each gets a memo of its own.
+    expansions: Vec<(bool, HashMap<*const Expr, bool>)>,
 }
 
 /// Whether calling something of type `ty` (concrete) can suspend.
@@ -96,6 +102,10 @@ impl FnGen {
     }
 
     fn sites_in(&mut self, c: &mut Compiler, e: &Expr) -> bool {
+        // An Iter a function hands on runs the loop's body too.
+        if self.yield_sites() && matches!(c.rec.exprs.get(&(e as *const Expr)), Some(Ty::Iter(_))) {
+            return true;
+        }
         match e {
             Expr::Nil
             | Expr::Char(_)
@@ -166,7 +176,29 @@ impl FnGen {
                     }
             }
             StmtKind::Return(Some(value)) => self.has_sites(c, value),
+            StmtKind::Yield(value) => self.yield_sites() | self.has_sites(c, value),
             _ => false,
+        }
+    }
+
+    /// Whether a `yield` in the code being compiled runs a loop body that
+    /// holds a site.
+    fn yield_sites(&self) -> bool {
+        self.suspending.expansions.last().is_some_and(|(sites, _)| *sites)
+    }
+
+    /// Start compiling, in place, the code of an Iter's function for a
+    /// loop whose body is `body`.
+    pub(super) fn begin_expansion(&mut self, c: &mut Compiler, body: &Block) {
+        let sites = self.can_suspend() && self.block_has_sites(c, body);
+        let memo = std::mem::take(&mut self.suspending.memo);
+        self.suspending.expansions.push((sites, memo));
+    }
+
+    /// End what [`begin_expansion`](Self::begin_expansion) started.
+    pub(super) fn end_expansion(&mut self) {
+        if let Some((_, memo)) = self.suspending.expansions.pop() {
+            self.suspending.memo = memo;
         }
     }
 

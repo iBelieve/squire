@@ -24,6 +24,8 @@ use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 type Gen = Result<(), String>;
 
+mod iter;
+
 /// How code reaches a name.
 #[derive(Clone)]
 pub(super) enum Binding {
@@ -41,11 +43,31 @@ pub(super) enum Binding {
         field: u32,
         boxed: u32,
     },
+    /// An Iter: no value, but the call making it (see [`iter`]).
+    Iter(Rc<iter::IterCall>),
+    /// A function literal passed to code compiled into its caller: its
+    /// value is in a local, and a call of it is its code (see [`iter`]).
+    Closure(Rc<iter::ClosureArg>),
 }
 
 /// The most locals a function may have: what engines accept
 /// (wasmparser's limit, which Wasmtime uses).
 const MAX_LOCALS: usize = 50_000;
+
+/// The runtime's functions that always fail (throw `$fail`).
+const NEVER_RETURN: [u32; 11] = [
+    rt::func::fail,
+    rt::func::fail_assert,
+    rt::func::fail_overflow,
+    rt::func::fail_div0,
+    rt::func::fail_index,
+    rt::func::fail_walked,
+    rt::func::fail_pop,
+    rt::func::fail_too_long,
+    rt::func::fail_too_long_in,
+    rt::func::fail_slice,
+    rt::func::fail_slice_in,
+];
 
 /// A list a loop walks: its local and struct type, and the local that is
 /// 1 until the walk ends.
@@ -102,6 +124,14 @@ pub struct FnGen {
     top: bool,
     /// Whether it can suspend, and how (see `suspend`).
     pub(super) suspending: Suspending,
+    /// In a function compiled into its caller, where `return` goes.
+    inline: Option<iter::Inline>,
+    /// The Iters whose code is being compiled here, the innermost last.
+    expansions: Vec<iter::Expansion>,
+    /// The Iter that the code of an Iter that does not yield hands on.
+    handed_on: Option<Rc<iter::IterCall>>,
+    /// How many functions' code is being compiled into this one.
+    inlined: u32,
 }
 
 impl FnGen {
@@ -127,6 +157,10 @@ impl FnGen {
             deferred: None,
             top,
             suspending: Suspending::default(),
+            inline: None,
+            expansions: Vec::new(),
+            handed_on: None,
+            inlined: 0,
         }
     }
 
@@ -148,7 +182,14 @@ impl FnGen {
     }
 
     pub(super) fn emit(&mut self, i: I<'static>) {
+        // A call that always fails does not come back: saying so keeps
+        // values the code around it uses out of the stack (Cranelift keeps
+        // what lives across a call in memory, even on a path rarely taken).
+        let fails = matches!(i, I::Call(func) if NEVER_RETURN.contains(&func));
         self.code.push(i);
+        if fails {
+            self.code.push(I::Unreachable);
+        }
     }
 
     /// How many instructions so far.
@@ -279,6 +320,10 @@ impl FnGen {
     /// Push the value of `binding`.
     fn get(&mut self, binding: &Binding) {
         match *binding {
+            // No value: the checker lets an Iter be used only where it is
+            // compiled away.
+            Binding::Iter(_) => self.emit(I::I32Const(0)),
+            Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
             Binding::Local(local) => self.emit(I::LocalGet(local)),
             Binding::Boxed(local, boxed) => {
                 self.emit(I::LocalGet(local));
@@ -316,6 +361,7 @@ impl FnGen {
     /// Store the value in local `value` to `binding`.
     fn set(&mut self, binding: &Binding, value: u32) {
         match *binding {
+            Binding::Iter(_) | Binding::Closure(_) => {}
             Binding::Local(local) => {
                 self.emit(I::LocalGet(value));
                 self.emit(I::LocalSet(local));
@@ -605,7 +651,8 @@ impl FnGen {
                 None if named => self.lookup(&format!(" box {name}")),
                 None => None,
             };
-            if let Some(binding) = binding {
+            // (A function cannot capture an Iter: the checker sees to it.)
+            if let Some(binding) = binding.filter(|b| !matches!(b, Binding::Iter(_))) {
                 captured.push((name, binding));
             }
         }
@@ -613,6 +660,8 @@ impl FnGen {
         for (_, binding) in &captured {
             vals.push(match binding {
                 Binding::Local(local) => self.local_type(*local),
+                Binding::Closure(f) => self.local_type(f.value),
+                Binding::Iter(_) => ValType::I32,
                 Binding::Captured { env, field, .. } => self.field_type(c, *env, *field),
                 Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => reference(*boxed),
             });
@@ -636,11 +685,13 @@ impl FnGen {
             bindings.push((
                 name.clone(),
                 match binding {
-                    Binding::Local(_) | Binding::Captured { .. } => Binding::Captured {
-                        local: env_local,
-                        env,
-                        field,
-                    },
+                    Binding::Local(_) | Binding::Iter(_) | Binding::Closure(_) | Binding::Captured { .. } => {
+                        Binding::Captured {
+                            local: env_local,
+                            env,
+                            field,
+                        }
+                    }
                     Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => Binding::CapturedBox {
                         local: env_local,
                         env,
@@ -663,6 +714,8 @@ impl FnGen {
         for (_, binding) in &captured {
             match *binding {
                 Binding::Local(local) => self.emit(I::LocalGet(local)),
+                Binding::Iter(_) => self.emit(I::I32Const(0)),
+                Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
                 Binding::Boxed(local, _) => self.emit(I::LocalGet(local)),
                 Binding::Captured { local, env, field }
                 | Binding::CapturedBox {
@@ -758,6 +811,9 @@ impl FnGen {
     /// Return the value on the stack: what the function owns drops first,
     /// then the fields its call replaced.
     fn leave(&mut self, c: &mut Compiler) -> Gen {
+        if self.leave_inline(c)? {
+            return Ok(());
+        }
         self.unwind(c, 0)?;
         self.settle_deferred(c);
         self.emit(I::Return);
@@ -1036,6 +1092,12 @@ impl FnGen {
         note(|| coverage::stmt(kind).into());
         match kind {
             StmtKind::Expr(e) => self.expr(c, e)?,
+            StmtKind::Yield(value) => self.yield_item(c, value)?,
+            StmtKind::Let(name, _, value, _) if matches!(self.ty(c, value), Ty::Iter(_)) => {
+                let call = self.iter_of(c, value)?;
+                self.bind(name, Binding::Iter(call));
+                self.emit(I::I32Const(0));
+            }
             StmtKind::Let(name, _, value, _) => {
                 self.take(c, value)?;
                 let site = key(kind);
@@ -1366,7 +1428,9 @@ impl FnGen {
                 self.expr(c, right)?;
                 // A number known here can make the check for overflow simpler.
                 let known = match &**right {
-                    Expr::Int(n, _) => i64::try_from(*n).ok(),
+                    // As the i64 it is held as (a U64's bits).
+                    Expr::Int(n, _) => Some(*n as i64),
+                    Expr::Var(name) if self.lookup(name).is_none() => c.consts.get(name).copied(),
                     _ => None,
                 };
                 self.binary_known(c, *op, &lty, &rty, known)?;
@@ -1710,6 +1774,11 @@ impl FnGen {
             self.get(&binding);
             return Ok(());
         }
+        // A constant is its value: it has one before any code can run.
+        if let Some(&n) = c.consts.get(name) {
+            self.emit(I::I64Const(n));
+            return Ok(());
+        }
         if c.globals.contains_key(name) {
             self.get_global(
                 c,
@@ -1791,6 +1860,9 @@ impl FnGen {
         );
         if !c.fns.contains_key(name) {
             return Err(format!("{name} is not a function the compiler knows"));
+        }
+        if iter::inlined(&c.fns[name]) {
+            return self.inline_call(c, e, name, receiver, args);
         }
         let type_args = c.type_args(name, &callee_ty);
         let effs = c.effect_args(name, &callee_ty);
@@ -1877,10 +1949,19 @@ impl FnGen {
     }
 
     fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[Expr]) -> Gen {
+        if let Expr::Var(name) = callee
+            && let Some(Binding::Closure(f)) = self.lookup(name)
+        {
+            note(|| "call fn literal in place".into());
+            return self.inline_closure(c, e, &f, args);
+        }
         if let Expr::Var(name) = callee {
             let is_local = self.lookup(name).is_some();
             let is_global_var = c.globals.contains_key(name);
             if !is_local && !is_global_var {
+                if c.fns.get(name).is_some_and(|def| iter::inlined(def)) {
+                    return self.inline_call(c, e, name, None, args);
+                }
                 if c.fns.contains_key(name) {
                     let callee_ty = self.concrete(
                         c.rec
@@ -2164,8 +2245,12 @@ impl FnGen {
         Ok(())
     }
 
-    fn for_loop(&mut self, c: &mut Compiler, e: &Expr, name: &Rc<str>, iter: &Expr, body: &Block) -> Gen {
+    fn for_loop(&mut self, c: &mut Compiler, e: &Expr, name: &Rc<str>, iter: &Expr, body: &Rc<Block>) -> Gen {
         let ty = self.ty(c, iter);
+        if let Ty::Iter(_) = ty {
+            note(|| "for Iter".into());
+            return self.for_iter(c, e, name, iter, body);
+        }
         note(|| format!("for {}", kind(c.checker, &ty)));
         // A list to walk (a range is walked as numbers).
         let (list_ty, item_ty) = match &ty {
@@ -2337,6 +2422,10 @@ impl FnGen {
         note(|| format!("binary {op} {} {}", kind(c.checker, ty), kind(c.checker, right)));
         if let (Some(width), Some(by)) = (ty.width(), right.width()) {
             if width == Width::S64 && by == Width::S64 && ints::inline_int(self, op, known) {
+                return Ok(());
+            }
+            if width != Width::S64 && matches!(op, Add | Sub | Mul | Div | Rem) {
+                ints::inline_sized(c, self, op, width, known);
                 return Ok(());
             }
             return ints::binary(c, self, op, width, by);
