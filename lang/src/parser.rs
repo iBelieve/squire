@@ -13,7 +13,7 @@
 //!          | "enum" NAME "{" {NAME ["(" type ")"] ","} "}"
 //!          | "trait" NAME "{" {method [block] ","} "}"
 //!          | "impl" [tparams] NAME "for" TYPE ["<" NAME {"," NAME} ">"] "{" {method block ","} "}"
-//!          | "return" [expr] | "break" | "continue"
+//!          | "return" [expr] | "yield" expr | "break" | "continue"
 //!          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 //! expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
 //! cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range]
@@ -24,7 +24,7 @@
 //!          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" args "]" | block
 //!          | "fn" "(" params ")" ["->" type] block
 //!          | "if" expr block ["else" (block | if)] | "while" expr block
-//!          | "for" (NAME | tuple) "in" expr block
+//!          | "for" ["await"] (NAME | tuple) "in" expr block
 //!          | NAME "{" {NAME [":" expr] ","} [".." expr] "}"
 //!          | "match" expr "{" {pattern "=>" expr ","} "}"
 //! pattern  = "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
@@ -252,6 +252,10 @@ impl Parser<'_> {
                 } else {
                     Ok(StmtKind::Return(Some(self.expr()?)))
                 }
+            }
+            Tok::Yield => {
+                self.next();
+                Ok(StmtKind::Yield(self.expr()?))
             }
             Tok::Break => {
                 self.next();
@@ -997,6 +1001,12 @@ impl Parser<'_> {
             Tok::For => {
                 let line = self.line();
                 self.next();
+                // `for await x in it`: the loop can suspend as it asks
+                // for items (and its head, as `for x in await ...`).
+                let awaited = *self.peek() == Tok::Await;
+                if awaited {
+                    self.next();
+                }
                 let unpack = match self.peek() {
                     Tok::LParen => Some(self.unpack()?),
                     _ => None,
@@ -1007,7 +1017,10 @@ impl Parser<'_> {
                     None => self.name()?,
                 };
                 self.expect(&Tok::In)?;
-                let iter = self.head()?;
+                let mut iter = self.head()?;
+                if awaited {
+                    iter = Expr::Await(Box::new(iter));
+                }
                 let mut body = self.block()?;
                 if let Some(pattern) = unpack {
                     body.stmts.insert(
@@ -1018,7 +1031,7 @@ impl Parser<'_> {
                         },
                     );
                 }
-                return Ok(Expr::For(name, Box::new(iter), body));
+                return Ok(Expr::For(name, Box::new(iter), Rc::new(body)));
             }
             _ => return Err(self.unexpected("an expression")),
         };

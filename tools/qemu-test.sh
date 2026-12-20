@@ -316,7 +316,7 @@ typist() {
     printf 'todo done 7\r'
     wait_for_line "todo: there is no item 7" || return 0
     # The Squire language's REPL: a function typed over three lines, then
-    # called through the prelude's map; a type error caught before
+    # called through the prelude's Iter map; a type error caught before
     # anything runs; endless recursion stopped before the stack runs out.
     # Then data types, and a class whose object changes.
     printf 'squire\r'
@@ -325,7 +325,7 @@ typist() {
     printf '  if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\r'
     printf '}\r'
     wait_for_line "fib : fn(Int) -> Int" || return 0
-    printf '[1, 2, 3].map(fn(x) { fib(x + 10) })\r'
+    printf '[1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()\r'
     wait_for_line "[89, 144, 233] : List<Int>" || return 0
     printf 'fib("x")\r'
     wait_for_line "type error: argument 1 of fib should be Int, not Str" || return 0
@@ -338,7 +338,7 @@ typist() {
     wait_for_line "record P" || return 0
     printf 'let ps = [P { name: "Ada", mail: Some("a@x") }, P { name: "Al", mail: None }]\r'
     wait_for_line "ps : List<P>" || return 0
-    printf 'ps.map(fn(p) { match p.mail { Some(m) => m, None => "{p.name}: none" } })\r'
+    printf 'ps.iter().map(fn(p) { match p.mail { Some(m) => m, None => "{p.name}: none" } }).to_list()\r'
     wait_for_line '["a@x", "Al: none"] : List<Str>' || return 0
     # Sized integers and Bytes: a UDP header decoded into a record, and
     # a U8 that overflows.
@@ -355,7 +355,7 @@ typist() {
     wait_for_line "trait Hi" || return 0
     printf 'impl Hi for P { fn hi(self) -> Str { "hi {self.name}" } }\r'
     wait_for_line "impl Hi for P" || return 0
-    printf 'fn his<T: Hi>(xs: List<T>) -> Str { xs.map(fn(x) { x.hi() }).join(", ") }\r'
+    printf 'fn his<T: Hi>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.hi() }).to_list().join(", ") }\r'
     wait_for_line "his : fn<T: Hi>(List<T>) -> Str" || return 0
     printf 'his(ps)\r'
     wait_for_line '"hi Ada, hi Al" : Str' || return 0

@@ -708,7 +708,7 @@ fn which_case<'v>(cases: &Cases, value: &'v Value) -> Result<(usize, Option<&'v 
     if let Value::Case(name, held) = value
         && let Some(case) = (0..cases.len()).find(|&c| cases.name(c) == &**name)
     {
-        return Ok((case, held.as_deref().map(|h| &h.0)));
+        return Ok((case, held.as_deref().map(Held::value)));
     }
     Err(format!("expected a case of the type, not {}", value.repr()))
 }

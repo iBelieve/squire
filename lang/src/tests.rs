@@ -65,16 +65,25 @@ fn definitions_last_and_show_their_types() {
 
 #[test]
 fn the_prelude_works() {
-    assert_eq!(one("[1, 2, 3].map(fn(x) { x * 10 })"), "[10, 20, 30] : List<Int>");
-    assert_eq!(one("list(0..10).filter(fn(x) { x % 2 == 0 }).sum()"), "20 : Int");
     assert_eq!(
-        one("[\"a\", \"b\"].map(fn(s) { s + \"!\" }).reverse()"),
+        one("[1, 2, 3].iter().map(fn(x) { x * 10 }).to_list()"),
+        "[10, 20, 30] : List<Int>"
+    );
+    assert_eq!(
+        one("list(0..10).iter().filter(fn(x) { x % 2 == 0 }).sum()"),
+        "20 : Int"
+    );
+    assert_eq!(
+        one("[\"a\", \"b\"].iter().map(fn(s) { s + \"!\" }).to_list().reverse()"),
         "[\"b!\", \"a!\"] : List<Str>"
     );
     assert_eq!(one("[1, 2].contains(2)"), "true : Bool");
-    assert!(one("[3, 1, 2].sort().map(str).join(\",\")").starts_with("type error: str is built in"));
+    assert!(
+        one("[3, 1, 2].sort().iter().map(str).to_list().join(\",\")")
+            .starts_with("type error: str is built in")
+    );
     assert_eq!(
-        one("[3, 1, 2].sort().map(fn(x) { str(x) }).join(\",\")"),
+        one("[3, 1, 2].sort().iter().map(fn(x) { str(x) }).to_list().join(\",\")"),
         "\"1,2,3\" : Str"
     );
 }
@@ -94,7 +103,7 @@ fn loops_and_closures() {
         }
         let adders = []
         for i in 0..3 { adders.push(fn(x: Int) { x + i }) }
-        print(total, n, adders.map(fn(f) { f(10) }))
+        print(total, n, adders.iter().map(fn(f) { f(10) }).to_list())
     ";
     assert_eq!(
         eval(&[program]),
@@ -238,7 +247,7 @@ fn run_time_errors_say_where() {
     assert_eq!(one("1 / 0"), "error: division by zero");
     assert_eq!(one("9223372036854775807 + 1"), "error: Int overflow in +");
     assert_eq!(
-        one("[0].filter(fn(x) { x > 0 }).pop()"),
+        one("[0].iter().filter(fn(x) { x > 0 }).to_list().pop()"),
         "error: pop: the list is empty"
     );
     assert_eq!(
@@ -353,7 +362,7 @@ fn commands() {
         ["fn sq(x: Int) -> Int {", "  x * x", "}"]
     );
     assert_eq!(lines(&mut session, ":show n"), ["let n: Int = 3"]);
-    assert!(lines(&mut session, ":show List.map")[0].starts_with("fn List<T>.map<U>"));
+    assert!(lines(&mut session, ":show Iter.map")[0].starts_with("fn Iter<T>.map<U>"));
     assert_eq!(lines(&mut session, ":type sq(n) > 2"), ["Bool"]);
     assert_eq!(lines(&mut session, ":type [].len()"), ["Int"]);
     assert_eq!(lines(&mut session, ":reset"), ["forgot your definitions"]);
@@ -476,11 +485,11 @@ fn big_copies_count_as_many_steps() {
     );
     // Constant-time built-ins stay cheap on long lists: map pushes 100000
     // times without paying for the list's length each time.
-    let lines = eval(&["let s = list(0..100000).map(fn(i) { \"x\" }).join(\"\")"]);
+    let lines = eval(&["let s = (0..100000).iter().map(fn(i) { \"x\" }).to_list().join(\"\")"]);
     assert_eq!(lines, ["s : Str"]);
     // A walk of a long string pays for its length.
     let lines = eval(&[
-        "let s = list(0..100000).map(fn(i) { \"x\" }).join(\"\")",
+        "let s = (0..100000).iter().map(fn(i) { \"x\" }).to_list().join(\"\")",
         "while true { s.char_len() }",
     ]);
     assert_eq!(
@@ -690,7 +699,11 @@ fn enums_and_match() {
     let area = "fn area(s: Shape) -> Float {\n  match s {\n    Circle(r) => 3.0 * r * r\n    Square(w) => w * w\n    Empty => 0.0\n  }\n}";
     assert_eq!(one(shape), "enum Shape");
     assert_eq!(
-        eval(&[shape, area, "[Circle(1.0), Square(2.0), Empty].map(area)"]),
+        eval(&[
+            shape,
+            area,
+            "[Circle(1.0), Square(2.0), Empty].iter().map(area).to_list()"
+        ]),
         ["[3.0, 4.0, 0.0] : List<Float>"]
     );
     assert_eq!(
@@ -763,7 +776,10 @@ fn enums_and_match() {
 
 #[test]
 fn option_result_and_the_question_mark() {
-    assert_eq!(one("[1, 2, 3].find(fn(x) { x > 1 })"), "Some(2) : Option<Int>");
+    assert_eq!(
+        one("[1, 2, 3].iter().find(fn(x) { x > 1 })"),
+        "Some(2) : Option<Int>"
+    );
     assert_eq!(one("[1, 2, 3].get(5).unwrap_or(0)"), "0 : Int");
     let parse = "fn digit(s: Str) -> Result<Int, Str> {\n  match s { \"0\" => Ok(0), \"1\" => Ok(1), _ => Err(\"not a digit: {s}\") }\n}";
     let sum = "fn add(a: Str, b: Str) -> Result<Int, Str> { Ok(digit(a)? + digit(b)?) }";
@@ -869,9 +885,9 @@ fn an_address_book_without_nil() {
         "record Contact { name: Str, email: Option<Str> }",
         "let book = [Contact { name: \"Ada\", email: Some(\"ada@example.com\") }]",
         "book.push(Contact { name: \"Alan\", email: None })",
-        "fn lookup(name: Str) -> Result<Contact, Str> {\n  match book.find(fn(c) { c.name == name }) {\n    Some(c) => Ok(c)\n    None => Err(\"no one named {name}\")\n  }\n}",
+        "fn lookup(name: Str) -> Result<Contact, Str> {\n  match book.iter().find(fn(c) { c.name == name }) {\n    Some(c) => Ok(c)\n    None => Err(\"no one named {name}\")\n  }\n}",
         "fn email(name: Str) -> Result<Str, Str> {\n  let c = lookup(name)?\n  match c.email {\n    Some(e) => Ok(e)\n    None => Err(\"{name} has no email\")\n  }\n}",
-        "[\"Ada\", \"Alan\", \"Bob\"].map(email)",
+        "[\"Ada\", \"Alan\", \"Bob\"].iter().map(email).to_list()",
     ]);
     assert_eq!(
         lines,
@@ -940,7 +956,7 @@ fn built_ins_are_called_one_way() {
         "type error: min is a function, not a method: write min(a, b)"
     );
     assert_eq!(
-        one("[[1]].map(len)"),
+        one("[[1]].iter().map(len).to_list()"),
         "type error: len is a built-in method: call it, or pass fn(x) { x.len() } instead"
     );
     assert_eq!(
@@ -983,8 +999,8 @@ fn methods_belong_to_their_type() {
         ["\"hi!\" : Str"]
     );
     assert_eq!(
-        one("[\"a\"].sum()"),
-        "type error: List.sum works on List<Int>, not List<Str>"
+        one("[\"a\"].iter().sum()"),
+        "type error: Iter.sum works on Iter<Int>, not Iter<Str>"
     );
     assert_eq!(
         eval(&[types, "Cat { name: \"Tom\" }.year()"]),
@@ -1157,7 +1173,7 @@ fn sized_integers() {
             "trait Size { fn size(self) -> Int }",
             "impl Size for U16 { fn size(self) -> Int { 2 } }",
             "impl Size for Bytes { fn size(self) -> Int { self.len() } }",
-            "fn total<T: Size>(xs: List<T>) -> Int { xs.map(fn(x) { x.size() }).sum() }",
+            "fn total<T: Size>(xs: List<T>) -> Int { xs.iter().map(fn(x) { x.size() }).sum() }",
             "[total([u16(1), 2]), total([bytes(3)])]"
         ]),
         ["[4, 3] : List<Int>"]
@@ -1353,7 +1369,7 @@ impl Show for Point {
 }
 impl Show for Int { fn show(self) -> Str { str(self) } }
 impl<T: Show> Show for List<T> {
-  fn show(self) -> Str { \"[\" + self.map(fn(x) { x.show() }).join(\", \") + \"]\" }
+  fn show(self) -> Str { \"[\" + self.iter().map(fn(x) { x.show() }).to_list().join(\", \") + \"]\" }
 }";
 
 #[test]
@@ -1418,7 +1434,7 @@ fn traits_give_types_methods() {
             SHOW,
             "class Counter { var n: Int }",
             "impl Show for Counter { fn show(self) -> Str { \"#{self.n}\" } }",
-            "fn all<T: Show>(xs: List<T>) -> Str { xs.map(fn(x) { x.loud() }).join(\" \") }",
+            "fn all<T: Show>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.loud() }).to_list().join(\" \") }",
             "let c = Counter { n: 1 }; c.n += 1; all([c, Counter { n: 5 }])"
         ]),
         ["c : Counter", "\"#2! #5!\" : Str"]
@@ -1441,7 +1457,8 @@ fn traits_give_types_methods() {
 
 #[test]
 fn bounds_let_generic_code_call_trait_methods() {
-    let all = "fn all<T: Show>(xs: List<T>) -> Str { xs.map(fn(x) { x.loud() }).join(\" \") }";
+    let all =
+        "fn all<T: Show>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.loud() }).to_list().join(\" \") }";
     assert_eq!(eval(&[SHOW, all]), ["all : fn<T: Show>(List<T>) -> Str"]);
     // Each value runs its own type's method.
     assert_eq!(
@@ -1804,7 +1821,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, List.contains, List.filter, List.find, List.get, List.map, List.reduce, List.reverse, List.sum, Option.unwrap_or, Str.byte_find, Str.byte_find_from, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
+            "and the prelude's: Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.rev, List.reverse, Option.unwrap_or, Range.iter, Range.rev, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
         ]
     );
 }
@@ -2748,13 +2765,17 @@ fn the_checker_works_out_which_functions_suspend() {
             "apply : fn(fn() -> Int) -> Int"
         ]
     );
-    // The prelude's methods too.
+    // Generic methods too.
+    let each = "fn List<T>.each<U>(self, f: fn(T) -> U) -> List<U> {\n  let out = []\n  for x in self { out.push(await f(x)) }\n  out\n}";
     assert_eq!(
-        one("fn m() -> List<Int> { await [1, 2].map(fn(x) { await yield_now(); x }) }"),
+        eval(&[
+            each,
+            "fn m() -> List<Int> { await [1, 2].each(fn(x) { await yield_now(); x }) }"
+        ])[0],
         "m : fn() -> List<Int>, suspends"
     );
     assert_eq!(
-        one("fn n() -> List<Int> { [1, 2].map(fn(x) { x }) }"),
+        eval(&[each, "fn n() -> List<Int> { [1, 2].each(fn(x) { x }) }"])[0],
         "n : fn() -> List<Int>"
     );
     // Through calls that go round.
@@ -2824,8 +2845,8 @@ fn calls_that_can_suspend_need_await_and_only_they() {
         ["type error: nothing after this `await` can suspend: remove the `await`"]
     );
     assert_eq!(
-        eval(&["await [1, 2].map(fn(x) { x })"]),
-        ["type error: nothing after this `await` can suspend: remove the `await`"]
+        eval(&["fn List<T>.each<U>(self, f: fn(T) -> U) -> List<U> { [] }\nawait [1, 2].each(fn(x) { x })"]),
+        ["type error: line 2: nothing after this `await` can suspend: remove the `await`"]
     );
     // A function of the same input that gives back a function: the one
     // it gives suspends if what it was passed does.
@@ -3030,6 +3051,75 @@ fn tuples_holding_resources_are_moved() {
 }
 
 #[test]
+fn a_list_cannot_change_while_a_loop_walks_it() {
+    // What the loop's own code does to the list is a type error.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.push(x) } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.pop() } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs[0] = x } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    // Giving the variable a new list leaves the one walked alone.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs = [x] }; print(xs) }"]),
+        ["[2]"]
+    );
+    // Nor is another variable of the same name the list walked, or a
+    // closure that changes it later.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { var xs = [x]; xs.push(0); print(xs) } }"]),
+        ["[1, 0]", "[2, 0]"]
+    );
+    assert_eq!(
+        eval(&[
+            "{ var xs = [1, 2]; var fs: List<fn() -> Nil> = []; for x in xs { fs.push(fn() { xs.push(x) }) }; for f in fs { f() }; print(xs) }"
+        ]),
+        ["[1, 2, 1, 2]"]
+    );
+    assert_eq!(
+        eval(&[
+            "class Bag { var items: List<Int> }",
+            "{ let b = Bag { items: [1] }; for x in b.items { b.items.push(x) } }"
+        ]),
+        ["type error: b.items cannot change inside a loop that walks it"]
+    );
+    // A resource holding the list walked is lent as usual.
+    assert_eq!(
+        eval(&[
+            "resource Conn { var log: List<Str> }",
+            "fn Conn.write(self, s: Str) { print(s) }",
+            "{ let c = Conn { log: [\"a\", \"b\"] }; for line in c.log { c.write(line) } }"
+        ]),
+        ["a", "b"]
+    );
+    // Other lists can.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; var ys = []; for x in xs { ys.push(x) }; print(ys) }"]),
+        ["[1, 2]"]
+    );
+    // What other names for it do fails as it runs, and once the loop has
+    // ended (even by failing), the list can change again.
+    let inputs = [
+        "var xs = [1, 2]",
+        "var alias = xs",
+        "for x in xs { alias.push(x) }",
+        "alias.push(3)",
+        "print(xs)",
+    ];
+    assert_eq!(
+        eval(&inputs[..3]),
+        ["error: push: the list cannot change while a loop walks it"]
+    );
+    assert_eq!(eval(&inputs), ["[1, 2, 3]"]);
+}
+
+#[test]
 fn what_a_function_passes_on_or_gives_back_keeps_its_effect() {
     let need = |f: &str| {
         format!(
@@ -3121,5 +3211,242 @@ fn what_a_function_passes_on_or_gives_back_keeps_its_effect() {
         [
             "type error: it goes where a function that cannot suspend goes, but it calls yield_now (line 1), which can suspend"
         ]
+    );
+}
+
+#[test]
+fn iterators_run_as_loops_ask() {
+    let evens = "fn evens(n: Int) -> Iter<Int> { for i in 0..n { if i % 2 == 0 { yield i } } }";
+    let twice = "fn twice(it: Iter<Int>) -> Iter<Int> { it.map(fn(x) { x * 2 }) }";
+    assert_eq!(one(evens), "evens : fn(Int) -> Iter<Int>");
+    assert_eq!(
+        eval(&[evens, "evens(10).to_list()"]),
+        ["[0, 2, 4, 6, 8] : List<Int>"]
+    );
+    assert_eq!(
+        eval(&[evens, twice, "twice(evens(7)).to_list()"]),
+        ["[0, 4, 8, 12] : List<Int>"]
+    );
+    assert_eq!(one("[1, 2, 3].iter().map(fn(x) { x * 10 }).sum()"), "60 : Int");
+    assert_eq!(one("\"héllo\".chars().count()"), "5 : Int");
+    assert_eq!(
+        one("[\"a\", \"b\"].iter().enumerate().to_list()"),
+        "[(0, \"a\"), (1, \"b\")] : List<(Int, Str)>"
+    );
+    // Items are made only as they are asked for: an endless one is fine.
+    assert_eq!(
+        eval(&[
+            "fn nat() -> Iter<Int> { var i = 0; while true { yield i; i += 1 } }",
+            "nat().map(fn(x) { x * x }).take(4).to_list()"
+        ]),
+        ["[0, 1, 4, 9] : List<Int>"]
+    );
+    assert_eq!(
+        one("{ var t = 0; for x in (0..100).iter() { if x == 5 { break }; t += x }; t }"),
+        "10 : Int"
+    );
+    assert_eq!(one("(0..1000000).iter().count()"), "1000000 : Int");
+    assert_eq!(
+        one("{ let xs = [1, 2]; for x in xs.iter() { xs.push(x) } }"),
+        "error: push: the list cannot change while a loop walks it"
+    );
+}
+
+#[test]
+fn iterators_are_used_once_where_they_are_made() {
+    let evens = "fn evens(n: Int) -> Iter<Int> { for i in 0..n { if i % 2 == 0 { yield i } } }";
+    let check = |input: &str| eval(&[evens, input]).remove(0);
+    assert_eq!(
+        check("{ let it = evens(4); it.sum() + it.sum() }"),
+        "type error: it is an Iter, and line 1 used it: an Iter is used once, so make another"
+    );
+    assert_eq!(
+        check("{ let it = evens(4); for i in 0..2 { print(it.sum()) } }"),
+        "type error: it is an Iter, used once, so a loop cannot use it: make it inside the loop"
+    );
+    assert_eq!(
+        check("{ let it = evens(4); [it] }"),
+        "type error: an Iter cannot be kept in a List<Iter<Int>>: use it where it is made, like xs.iter().map(f).sum()"
+    );
+    assert_eq!(
+        check("Some(evens(3))"),
+        "type error: an Iter cannot be kept in a Option<Iter<Int>>: use it where it is made, like xs.iter().map(f).sum()"
+    );
+    assert_eq!(
+        check("let it = evens(3)"),
+        "type error: it would be a global Iter, but an Iter is used where it is made: use it in the same statement"
+    );
+    assert_eq!(
+        check("{ var it = evens(3); it.sum() }"),
+        "type error: it is an Iter, used once, so it cannot be a var: let it = ..."
+    );
+    assert_eq!(
+        check("if true { evens(2) } else { evens(4) }"),
+        "type error: only a call makes an Iter: if, match and blocks cannot choose one (not yet)"
+    );
+    assert_eq!(
+        check("fn id<T>(x: T) -> T { x }\nid(evens(3))"),
+        "type error: line 2: generic functions cannot take an Iter (Iter<Int>): an Iter is used where it is made"
+    );
+    assert_eq!(
+        check("fn g(f: fn() -> Iter<Int>) -> Int { 0 }"),
+        "type error: an Iter cannot be kept in a fn() -> Iter<Int>: a function takes or makes an Iter itself"
+    );
+    assert_eq!(
+        check("print(evens(3))"),
+        "type error: print cannot take an Iter: use its items, like it.to_list()"
+    );
+    assert_eq!(
+        check("evens(3) == evens(3)"),
+        "type error: an Iter cannot be compared: compare its items, like a.to_list() == b.to_list()"
+    );
+    assert_eq!(
+        check("{ let it = evens(3); let f = fn() { it.sum() }; f() }"),
+        "type error: a function cannot capture the Iter it: use it where it is made"
+    );
+    // The functions a chain is given are compiled into its loop: they
+    // cannot suspend (not yet).
+    assert!(
+        check("[1, 2].iter().map(fn(x) { await yield_now(); x }).to_list()")
+            .starts_with("type error: it goes where a function that cannot suspend goes")
+    );
+    assert_eq!(
+        check("fn(x: Int) -> Iter<Int> { evens(x) }"),
+        "type error: a closure cannot take or make an Iter yet: use a named function"
+    );
+}
+
+#[test]
+fn functions_making_iterators_have_limits() {
+    assert_eq!(
+        one("fn bad() -> Iter<Int> { yield 1; return 2 }"),
+        "type error: this function yields its items, so return takes no value: return ends the Iter"
+    );
+    assert_eq!(
+        one("fn bad() -> Iter<Int> { yield 1; 2 }"),
+        "type error: bad yields its items, so its last line has no value, but it is Int"
+    );
+    assert_eq!(
+        one("fn f() -> Int { yield 1; 2 }"),
+        "type error: yield is for a function whose result is an Iter, like fn evens() -> Iter<Int>"
+    );
+    assert_eq!(
+        one("fn early(b: Bool) -> Iter<Int> { if b { return [1].iter() }; [2].iter() }"),
+        "type error: this function hands on the Iter on its last line, so it cannot return early (not yet)"
+    );
+    assert_eq!(
+        one("fn down(n: Int) -> Iter<Int> { yield n; for x in down(n - 1) { yield x } }"),
+        "type error: down takes or makes an Iter and calls itself, which its code cannot do (not yet): have it take a function to call for each item"
+    );
+    assert_eq!(
+        one("fn a(it: Iter<Int>) -> Int { b(it) }\nfn b(it: Iter<Int>) -> Int { a(it) }"),
+        "type error: line 1: a takes or makes an Iter and calls itself (through b), which its code cannot do (not yet): have it take a function to call for each item"
+    );
+    // Resources, and places that would keep an Iter (not yet).
+    let file = "resource File { name: Str }\nfn File.drop(self) { print(\"closing {self.name}\") }";
+    assert_eq!(
+        eval(&[file, "fn File.words(self) -> Iter<Str> { yield self.name }"]),
+        [
+            "type error: File.words takes or makes an Iter, so it cannot take a resource (File) (not yet): pass it what it needs from the resource"
+        ]
+    );
+    assert_eq!(
+        eval(&[file, "fn tag(own f: File, it: Iter<Int>) -> Int { it.count() }"]),
+        [
+            "type error: tag takes or makes an Iter, so it cannot take a resource (File) (not yet): pass it what it needs from the resource"
+        ]
+    );
+    assert_eq!(
+        one("fn outer() -> Int { fn inner(it: Iter<Int>) -> Int { it.sum() }; inner([1, 2].iter()) }"),
+        "type error: inner is defined inside a block, so it cannot take or make an Iter (not yet): define it at the top level"
+    );
+    assert_eq!(
+        one("print(\"{[1].iter()}\")"),
+        "type error: a string cannot show an Iter: use its items, like it.to_list()"
+    );
+    assert_eq!(
+        one("enum E { A(Iter<Int>), B }"),
+        "type error: E cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()"
+    );
+    assert_eq!(
+        one("record R { it: Iter<Int> }"),
+        "type error: R cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()"
+    );
+    assert_eq!(
+        one("trait T { fn t(self) -> Iter<Int> }"),
+        "type error: a trait's method cannot take or make an Iter (not yet)"
+    );
+    // map, filter and the rest moved from List to Iter: the error says how.
+    assert_eq!(
+        one("[1, 2].map(fn(x) { x })"),
+        "type error: List<Int> has no method map: map is a method of Iter, so write xs.iter().map(...).to_list() for a list"
+    );
+    assert_eq!(
+        one("[1, 2].sum()"),
+        "type error: List<Int> has no method sum: sum is a method of Iter, so write xs.iter().sum(...)"
+    );
+    assert_eq!(
+        one("\"ab\".count()"),
+        "type error: Str has no method count: count is a method of Iter, so write s.chars().count(...)"
+    );
+}
+
+#[test]
+fn iterators_can_suspend_as_they_make_items() {
+    let rows = "fn slow(n: Int) -> Int { await yield_now(); n }\nfn rows(n: Int) -> Iter<Int> { for i in 0..n { yield await slow(i) } }";
+    let run = |input: &str| eval(&[rows, input]);
+    // Its type says so; making one runs nothing, so it needs no await.
+    assert_eq!(
+        eval(&[rows]),
+        [
+            "slow : fn(Int) -> Int, suspends",
+            "rows : fn(Int) -> Iter<Int>, its items suspend"
+        ]
+    );
+    assert_eq!(
+        run("fn total() -> Int { var t = 0; for await x in rows(4) { t += x }; t }\nprint(await total())"),
+        ["total : fn() -> Int, suspends", "6"]
+    );
+    assert_eq!(run("print(await rows(4).map(fn(x) { x * 2 }).sum())"), ["12"]);
+    assert_eq!(
+        run("fn wrap(n: Int) -> Iter<Int> { rows(n).map(fn(x) { x + 1 }) }\nprint(await wrap(3).to_list())"),
+        ["wrap : fn(Int) -> Iter<Int>, its items suspend", "[1, 2, 3]"]
+    );
+    // A function taking an Iter suspends only if the Iter it is given does.
+    assert_eq!(
+        run(
+            "fn first(it: Iter<Int>) -> Int { for await x in it { return x }; -1 }\nprint(first([5].iter()), await first(rows(3)))"
+        ),
+        ["first : fn(Iter<Int>) -> Int", "5 0"]
+    );
+    assert_eq!(
+        run("print(await at_once([fn() { await rows(3).sum() }, fn() { await rows(4).sum() }]))"),
+        ["[3, 6]"]
+    );
+    // await exactly where it can suspend.
+    assert_eq!(
+        run("for x in rows(3) { print(x) }"),
+        [
+            "type error: this loop's Iter can suspend as it makes its items, so the loop needs `await`: for await x in ..."
+        ]
+    );
+    assert_eq!(
+        run("for await x in [1, 2] { print(x) }"),
+        ["type error: nothing after this `await` can suspend: remove the `await`"]
+    );
+    assert_eq!(
+        run("print(rows(2).sum())"),
+        [
+            "type error: Iter.sum can suspend, so its call needs `await` before it: other tasks may run while it waits"
+        ]
+    );
+    assert_eq!(
+        run("print(await [1, 2].iter().sum())")[0],
+        "type error: nothing after this `await` can suspend: remove the `await`"
+    );
+    // The functions passed to a chain still cannot suspend (not yet).
+    assert!(
+        run("print([1].iter().map(fn(x) { await slow(x) }).to_list())")[0]
+            .starts_with("type error: it goes where a function that cannot suspend goes")
     );
 }

@@ -61,7 +61,7 @@ pub mod rt;
 mod suspend;
 mod wit;
 
-use crate::ast::{Block, FnDef, StmtKind, TypeBody};
+use crate::ast::{Block, Expr, FnDef, Mutable, StmtKind, TypeBody, UnOp};
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::parse;
 use crate::session::PRELUDE;
@@ -268,6 +268,9 @@ pub struct Compiler<'a> {
     /// The top-level functions, by name (methods as `Type.name`, an
     /// impl's too).
     pub fns: HashMap<Rc<str>, Rc<FnDef>>,
+    /// The prelude's own functions (the first block's), which code may
+    /// redefine: those the compiler knows the meaning of.
+    pub prelude: std::collections::HashSet<*const FnDef>,
     /// The methods a type gets from a trait's default: the type the impl
     /// is for (with the impl's type parameters) and how many type
     /// parameters the impl has. The default's body was checked with
@@ -279,6 +282,10 @@ pub struct Compiler<'a> {
     /// a value: a function can read a global before its `let` runs, which
     /// fails, as in the interpreter.
     pub global_set: HashMap<Rc<str>, u32>,
+    /// Top-level `let`s of an integer literal that has its value before
+    /// any code can run (only definitions come before it): each read is
+    /// that number, as the i64 it is held as.
+    pub consts: HashMap<Rc<str>, i64>,
     /// Binding sites whose variable lives in a box.
     pub boxed: HashSet<usize>,
     types: HashMap<Ty, Lowered>,
@@ -353,14 +360,25 @@ impl<'a> Compiler<'a> {
             .iter()
             .flat_map(|b| &b.stmts)
             .any(|s| matches!(&s.kind, StmtKind::Type(def) if matches!(def.body, TypeBody::Resource(_))));
+        let prelude = blocks
+            .first()
+            .into_iter()
+            .flat_map(|block| &block.stmts)
+            .filter_map(|stmt| match &stmt.kind {
+                StmtKind::Fn(def) => Some(Rc::as_ptr(def)),
+                _ => None,
+            })
+            .collect();
         Compiler {
             checker,
             rec,
             m: ModuleBuilder::default(),
             fns,
+            prelude,
             defaults,
             globals: HashMap::new(),
             global_set: HashMap::new(),
+            consts: HashMap::new(),
             boxed,
             types: HashMap::new(),
             boxes: HashMap::new(),
@@ -425,6 +443,9 @@ impl<'a> Compiler<'a> {
                 self.global_set.insert(name.clone(), set);
             }
         }
+        self.consts = constants(program);
+        self.consts
+            .retain(|name, _| self.globals[name].1.width().is_some());
         // The top-level statements share nothing but globals, so a long
         // program's go in several functions, which `main` calls in turn:
         // each statement's temporaries are locals, and a function can
@@ -748,6 +769,8 @@ impl<'a> Compiler<'a> {
             Ty::Bytes => reference(rt::ty::buf),
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),
+            // An Iter is no value: its code is compiled where it is used.
+            Ty::Iter(..) => ValType::I32,
             Ty::List(_) => match self.lower(ty) {
                 Lowered::List { list, .. } => reference(list),
                 _ => unreachable!(),
@@ -808,7 +831,13 @@ impl<'a> Compiler<'a> {
                         list,
                         sub(
                             CompositeInnerType::Struct(StructType {
-                                fields: vec![field(ValType::I32, true), field(reference(array), true)].into(),
+                                fields: vec![
+                                    field(ValType::I32, true),
+                                    field(reference(array), true),
+                                    // How many loops are walking it.
+                                    field(ValType::I32, true),
+                                ]
+                                .into(),
                             }),
                             true,
                             None,
@@ -1063,6 +1092,13 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
         Ty::Param(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Nil),
         Ty::Var(_) => Ty::Nil,
         Ty::List(item) => Ty::list(concrete_in(item, args, effs)),
+        Ty::Iter(item, eff) => Ty::iter_eff(
+            concrete_in(item, args, effs),
+            match eff.suspends_with(effs) {
+                true => Eff::Suspends,
+                false => Eff::never(),
+            },
+        ),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| concrete_in(t, args, effs)).collect()),
         Ty::Fn(params, ret, eff) => Ty::func_eff(
             params.iter().map(|p| concrete_in(p, args, effs)).collect(),
@@ -1085,6 +1121,18 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
 fn bind_effects(pattern: &Ty, actual: &Ty, out: &mut [bool]) {
     match (pattern, actual) {
         (Ty::List(a), Ty::List(b)) => bind_effects(a, b, out),
+        (Ty::Iter(a, ae), Ty::Iter(b, be)) => {
+            if let Eff::Params(ps) = ae
+                && be.suspends_with(&[])
+            {
+                for p in ps.iter() {
+                    if let Some(slot) = out.get_mut(*p as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            bind_effects(a, b, out)
+        }
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             for (a, b) in a.iter().zip(b.iter()) {
                 bind_effects(a, b, out);
@@ -1126,6 +1174,7 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
             }
         }
         (Ty::List(a), Ty::List(b)) => bind(a, b, out),
+        (Ty::Iter(a, _), Ty::Iter(b, _)) => bind(a, b, out),
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             for (a, b) in a.iter().zip(b.iter()) {
                 bind(a, b, out);
@@ -1148,3 +1197,39 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
 
 #[cfg(test)]
 mod tests;
+
+/// The top-level `let`s of `program` that are integer constants: an
+/// integer literal, defined once, with only definitions before it, so no
+/// code can read it before it has its value.
+fn constants(program: &Block) -> HashMap<Rc<str>, i64> {
+    let mut defined: HashMap<&str, usize> = HashMap::new();
+    for stmt in &program.stmts {
+        let names = match &stmt.kind {
+            StmtKind::Let(name, ..) => vec![name],
+            StmtKind::Unpack(pattern, _) => pattern.names(),
+            _ => Vec::new(),
+        };
+        for name in names {
+            *defined.entry(&**name).or_default() += 1;
+        }
+    }
+    let mut consts = HashMap::new();
+    for stmt in &program.stmts {
+        match &stmt.kind {
+            StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Fn(_) => {}
+            StmtKind::Let(name, _, value, Mutable(false)) if defined[&**name] == 1 => {
+                let n = match value {
+                    Expr::Int(n, _) => *n,
+                    Expr::Unary(UnOp::Neg, inner) => match &**inner {
+                        Expr::Int(n, _) => -*n,
+                        _ => break,
+                    },
+                    _ => break,
+                };
+                consts.insert(name.clone(), ints::repr(n));
+            }
+            _ => break,
+        }
+    }
+    consts
+}

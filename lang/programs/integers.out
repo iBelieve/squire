@@ -306,3 +306,47 @@ error: s8: 9223372036854775807 does not fit in an S8 (-128 to 127)
 error: s16: 9223372036854775807 does not fit in an S16 (-32768 to 32767)
 ---
 error: s32: 9223372036854775807 does not fit in an S32 (-2147483648 to 2147483647)
+---
+9223372036854775806 -9223372036854775806 -3 1 -1 -1 807 -9223372036854775808
+-9223372036854775806 -9223372036854775808 9223372036854775807 -9223372036854775807 5 0 -5
+9223372036854775807 -9223372036854775808
+---
+error: Int overflow in *
+---
+error: Int overflow in *
+---
+error: Int overflow in *
+---
+-9223372036854775808
+---
+error: Int overflow in *
+---
+error: Int overflow in *
+---
+error: Int overflow in +
+---
+error: Int overflow in -
+---
+error: Int overflow in +
+---
+error: Int overflow in -
+---
+error: division by zero
+---
+error: division by zero
+---
+1810 4503599627374590 9223372036854775807 1
+12 8 2 28 200 0
+-2 3 -1 -2
+10240 3906250
+0 -16384 127
+---
+error: later has no value yet (its definition has not run)
+---
+error: division by zero
+---
+error: U64 overflow in +
+---
+error: S8 overflow in /
+---
+error: division by zero

@@ -354,6 +354,7 @@ impl<'d> Glue<'d> {
         f.close();
         f.emit(I::LocalGet(1));
         f.emit(I::LocalGet(items));
+        f.emit(I::I32Const(0));
         f.emit(I::StructNew(list));
         c.m.define_func(index, f.finish()?);
         Ok(index)

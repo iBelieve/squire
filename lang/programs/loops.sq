@@ -1,0 +1,125 @@
+// A for loop walks a list where it is, without copying it: the list
+// cannot change until the loop ends, however the loop ends.
+var xs = [1, 2, 3]
+var total = 0
+for a in xs {
+    for b in xs {
+        total += a * b
+    }
+}
+print("nested", total)
+fn first_big(ys: List<Int>) -> Int {
+    for y in ys {
+        if y > 1 {
+            return y
+        }
+    }
+    0
+}
+print("returned", first_big(xs))
+fn parsed(ys: List<Str>) -> Result<Int, Str> {
+    var sum = 0
+    for y in ys {
+        let n = parse(y)?
+        sum += n
+    }
+    Ok(sum)
+}
+fn parse(s: Str) -> Result<Int, Str> {
+    if s == "x" { Err("not a number") } else { Ok(s.byte_len()) }
+}
+var words = ["a", "x", "bb"]
+print("? left", parsed(words))
+words.push("ccc")
+for x in xs {
+    if x == 2 {
+        break
+    }
+}
+for x in xs {
+    if x == 1 {
+        continue
+    }
+}
+xs.push(4)
+xs[0] = 10
+print("after", xs, xs.pop(), words)
+---
+// Another name for the list cannot change it either.
+var xs = [1, 2, 3]
+var alias = xs
+for x in xs {
+    if x == 2 {
+        alias.push(9)
+    }
+}
+---
+var xs = [1, 2, 3]
+var alias = xs
+for x in xs {
+    print(x)
+    alias[0] = 5
+}
+---
+// Nor can a function the loop calls.
+var xs = [1, 2]
+fn shrink() {
+    xs.pop()
+}
+for x in xs {
+    shrink()
+}
+---
+// A list made for the loop is walked too.
+fn evens(n: Int) -> List<Int> {
+    var out = []
+    var i = 0
+    while i < n {
+        out.push(i)
+        i += 2
+    }
+    out
+}
+var seen = 0
+for x in evens(10) {
+    seen += x
+}
+print(seen)
+---
+// A loop that waits keeps its list locked: another task that changes the
+// list meanwhile fails.
+var xs = [1, 2]
+fn walk() -> Int {
+    for x in xs {
+        print("walk {x}")
+        await yield_now()
+    }
+    0
+}
+fn grow() -> Int {
+    await yield_now()
+    print("grow")
+    xs.push(3)
+    xs.len()
+}
+await at_once([fn() { await walk() }, fn() { await grow() }])
+---
+// Once the waiting loop is done, the list can change again.
+var xs = [1, 2]
+fn walk() -> Int {
+    for x in xs {
+        print("walk {x}")
+        await yield_now()
+    }
+    0
+}
+fn grow() -> Int {
+    await yield_now()
+    await yield_now()
+    await yield_now()
+    print("grow")
+    xs.push(3)
+    xs.len()
+}
+let n = await at_once([fn() { await walk() }, fn() { await grow() }])
+print("{n} {xs}")
