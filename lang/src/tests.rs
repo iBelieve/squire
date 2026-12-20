@@ -3440,6 +3440,14 @@ fn todo_fits_any_type_and_fails_when_it_runs() {
         eval(&["fn f(a: Int, b: Str) { let c = a; todo() }"]),
         ["f : fn(Int, Str)"]
     );
+    // An input that fails leaves no todo() behind for the next.
+    assert_eq!(
+        eval(&[
+            "fn f(xs: List<Int>) -> Int { let a = xs.len(); let b = [1, 2]; todo() }\nlet y: Str = 1",
+            ":type 1"
+        ]),
+        ["Int"]
+    );
     assert_eq!(
         eval(&["todo(1)"]),
         ["type error: todo: the note should be Str, not Int"]

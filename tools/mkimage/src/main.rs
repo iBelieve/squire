@@ -394,6 +394,9 @@ fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)], wit: Option<&Pa
             };
             squire::compile(file, wit)?
         } else {
+            if extension(file, "sq") {
+                squire::refuse_todos(file, wit)?;
+            }
             fs::read(file).with_context(|| format!("reading {}", file.display()))?
         };
         files.push((place.clone(), data));

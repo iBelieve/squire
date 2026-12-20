@@ -1306,6 +1306,7 @@ impl Checker {
     fn clear_vars(&mut self) {
         self.subst.clear();
         self.ints.clear();
+        self.todo_types.clear();
         self.lists.clear();
         self.literals.clear();
         self.negated.clear();
