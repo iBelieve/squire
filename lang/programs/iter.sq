@@ -1,0 +1,215 @@
+// Chains of Iter adapters and consumers over lists, ranges and strings.
+let xs = [3, 1, 4, 1, 5, 9, 2, 6]
+print(xs.iter().map(fn(x) { x * 10 }).sum())
+print(xs.iter().filter(fn(x) { x % 2 == 1 }).to_list())
+print((0..10).iter().map(fn(i) { i * i }).take(4).to_list())
+print((0..10).iter().skip(7).to_list())
+print(["a", "b", "c"].iter().enumerate().to_list())
+print("héllo wörld".chars().count())
+print("abc".chars().map(fn(c) { str(c) }).to_list())
+print(xs.iter().find(fn(x) { x > 4 }), xs.iter().find(fn(x) { x > 40 }))
+print(xs.iter().any(fn(x) { x == 9 }), xs.iter().all(fn(x) { x > 0 }), xs.iter().all(fn(x) { x > 1 }))
+print(xs.iter().reduce("", fn(acc, x) { "{acc}{x}" }))
+print(xs.iter().count(), [].iter().count(), (0..0).iter().sum())
+print((0..5).iter().take(0).to_list(), (0..5).iter().take(-1).to_list(), (0..3).iter().skip(9).to_list())
+print(xs.iter().map(fn(x) { x * 2 }).filter(fn(x) { x > 5 }).map(fn(x) { "<{x}>" }).take(3).to_list())
+---
+// Closures in a chain see and change the variables around them; named
+// functions and function values work too.
+fn double(x: Int) -> Int { x * 2 }
+var seen = 0
+let total = (1..6).iter().map(fn(x) { seen += 1; x + seen }).sum()
+print(total, seen)
+print((1..4).iter().map(double).to_list())
+let triple = fn(x: Int) -> Int { x * 3 }
+print((1..4).iter().map(triple).to_list())
+let base = 100
+print((1..4).iter().map(fn(x) { x + base }).filter(fn(x) { x != base + 2 }).to_list())
+---
+// A function whose result is an Iter yields its items: its body runs
+// as a loop asks for them, and return ends it.
+fn evens(n: Int) -> Iter<Int> {
+    for i in 0..n {
+        if i % 2 == 0 {
+            yield i
+        }
+    }
+}
+fn fib() -> Iter<Int> {
+    var a = 0
+    var b = 1
+    while true {
+        yield a
+        let next = a + b
+        a = b
+        b = next
+    }
+}
+fn upto(it: Iter<Int>, limit: Int) -> Iter<Int> {
+    for x in it {
+        if x > limit {
+            return
+        }
+        yield x
+    }
+}
+fn kinds(xs: List<Int>) -> Iter<Str> {
+    for x in xs {
+        match x % 3 {
+            0 => { yield "fizz" }
+            1 => {
+                yield "one"
+                yield "more"
+            }
+            _ => {}
+        }
+    }
+    yield "end"
+}
+print(evens(10).to_list())
+print(fib().take(10).to_list())
+print(upto(fib(), 50).to_list())
+print(kinds([1, 2, 3, 4]).to_list())
+for x in evens(7) {
+    print("even", x)
+}
+---
+// A function can hand on an Iter it makes from another (its last line).
+fn evens(n: Int) -> Iter<Int> {
+    for i in 0..n {
+        if i % 2 == 0 {
+            yield i
+        }
+    }
+}
+fn twice(it: Iter<Int>) -> Iter<Int> { it.map(fn(x) { x * 2 }) }
+fn small(n: Int) -> Iter<Int> { twice(evens(n)).filter(fn(x) { x < 10 }) }
+fn pairs(xs: List<Str>) -> Iter<Str> {
+    let it = xs.iter().enumerate()
+    it.map(fn(p) { "{p.0}={p.1}" })
+}
+print(twice(evens(7)).to_list())
+print(small(100).to_list())
+print(pairs(["a", "b"]).to_list())
+{
+    let it = small(20)
+    print(it.sum())
+}
+---
+// break, continue and return in a loop over an Iter, also in loops
+// nested inside the function that yields.
+fn grid(n: Int) -> Iter<(Int, Int)> {
+    for i in 0..n {
+        for j in 0..n {
+            yield (i, j)
+        }
+    }
+}
+var got = []
+for (i, j) in grid(4) {
+    if j == 0 {
+        continue
+    }
+    if i == 2 && j == 2 {
+        break
+    }
+    got.push(i * 10 + j)
+}
+print(got)
+fn first_big(limit: Int) -> Int {
+    for (i, j) in grid(10) {
+        if i * j > limit {
+            return i * 100 + j
+        }
+    }
+    -1
+}
+print(first_big(20), first_big(1000))
+var outer = 0
+for a in (0..3).iter() {
+    for b in (0..3).iter() {
+        if b > a {
+            break
+        }
+        outer += 1
+    }
+}
+print(outer)
+var n = 0
+while true {
+    for x in (0..100).iter() {
+        n += x
+        if x == 3 {
+            break
+        }
+    }
+    if n > 20 {
+        break
+    }
+}
+print(n)
+---
+// Iters over records, options, tuples and strings, and methods that make one.
+record Point { x: Int, y: Int }
+fn Point.coords(self) -> Iter<Int> {
+    yield self.x
+    yield self.y
+}
+let ps = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]
+print(ps.iter().map(fn(p) { p.x + p.y }).to_list())
+print(ps[1].coords().to_list())
+print([Some(1), None, Some(3)].iter().filter(fn(o) { o != None }).count())
+print([(1, "a"), (2, "b")].iter().map(fn(p) { p.1 }).reduce("", fn(a, s) { a + s }))
+print(["x", "yy", "zzz"].iter().map(fn(s) { s.byte_len() }).sum())
+---
+// A generator's resources end when it ends, also when the loop stops early.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn lines() -> Iter<Str> {
+    let f = File { name: "log" }
+    yield "{f.name}: 1"
+    yield "{f.name}: 2"
+    yield "{f.name}: 3"
+}
+for line in lines() {
+    print(line)
+}
+for line in lines() {
+    print(line)
+    break
+}
+fn first() -> Str {
+    for line in lines() {
+        return line
+    }
+    ""
+}
+print(first())
+print(lines().count())
+---
+// A loop over an Iter may suspend in its body.
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n
+}
+fn work(tag: Str) -> Int {
+    var total = 0
+    for x in (1..4).iter().map(fn(x) { x * 10 }) {
+        total += await slow(x)
+        print(tag, x)
+    }
+    total
+}
+print(await at_once([fn() { await work("a") }, fn() { await work("b") }]))
+---
+// A list cannot change while an Iter walks it.
+let xs = [1, 2, 3]
+print(xs.iter().map(fn(x) { x + 1 }).to_list())
+for x in xs.iter() {
+    xs.push(x)
+}
+---
+// An error in a closure of a chain stops it.
+let xs = [1, 2, 0, 4]
+print(xs.iter().map(fn(x) { 12 / x }).take(2).to_list())
+print(xs.iter().map(fn(x) { 12 / x }).sum())

@@ -58,4 +58,4 @@
         (local.set $b (local.get $t))
         (local.set $width (i32.shl (local.get $width) (i32.const 1)))
         (br $pass)))
-    (struct.new $list_{NAME} (local.get $len) (local.get $a)))
+    (struct.new $list_{NAME} (local.get $len) (local.get $a) (i32.const 0)))

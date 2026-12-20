@@ -19,15 +19,17 @@
 (module
   (type $bytes (array (mut i8)))
   (type $arr_str (array (mut (ref null $bytes))))
-  (type $list_str (struct (field $len (mut i32)) (field $items (mut (ref null $arr_str)))))
+  (type $list_str (struct (field $len (mut i32)) (field $items (mut (ref null $arr_str))) (field $walkers (mut i32))))
   (type $arr_int (array (mut i64)))
-  (type $list_int (struct (field $len (mut i32)) (field $items (mut (ref null $arr_int)))))
+  (type $list_int (struct (field $len (mut i32)) (field $items (mut (ref null $arr_int))) (field $walkers (mut i32))))
   (type $arr_float (array (mut f64)))
-  (type $list_float (struct (field $len (mut i32)) (field $items (mut (ref null $arr_float)))))
+  (type $list_float (struct (field $len (mut i32)) (field $items (mut (ref null $arr_float))) (field $walkers (mut i32))))
   ;; A Char is its code point.
   (type $arr_char (array (mut i32)))
-  (type $list_char (struct (field $len (mut i32)) (field $items (mut (ref null $arr_char)))))
+  (type $list_char (struct (field $len (mut i32)) (field $items (mut (ref null $arr_char))) (field $walkers (mut i32))))
   (type $range (struct (field $start i64) (field $end i64)))
+  ;; A list: its length, an array with room for more, and how many loops
+  ;; are walking it (while any is, it cannot change).
   ;; Bytes: like a list, its length and an array with room for more.
   (type $buf (struct (field $len (mut i32)) (field $items (mut (ref null $bytes)))))
   ;; What a program owes a drop to later: a resource (or a value holding
@@ -143,6 +145,8 @@
   (data $d_there_are " there are")
   (data $d_hex "0123456789abcdef")
   (data $d_hex_name "hex")
+  (data $d_join "join")
+  (data $d_walked "push: pop: the list cannot change while a loop walks it")
 
   ;; Strings and linear memory.
 
@@ -212,7 +216,7 @@
           (call $from_mem (i32.load (local.get $at)) (i32.load offset=4 (local.get $at))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $next)))
-    (struct.new $list_str (local.get $len) (local.get $items)))
+    (struct.new $list_str (local.get $len) (local.get $items) (i32.const 0)))
 
 ;; The canonical ABI, for a file's world (`src/compile/wit.rs`): what its
   ;; glue copies between GC values and linear memory. Memory a call takes
@@ -336,6 +340,18 @@
             (array.new_data $bytes $d_out_of_range (i32.const 0) (i32.const 32)))
           (call $int_to_str (local.get $len)))
         (array.new_data $bytes $d_close (i32.const 0) (i32.const 1)))))
+
+;; "push: the list cannot change while a loop walks it" for `what` 0,
+  ;; "pop: ..." for 1, and without a name for 2 (`xs[i] = x`).
+  (func $fail_walked (param $what i32)
+    (if (i32.eqz (local.get $what))
+      (then (throw $fail
+        (call $concat
+          (array.new_data $bytes $d_walked (i32.const 0) (i32.const 6))
+          (array.new_data $bytes $d_walked (i32.const 11) (i32.const 44))))))
+    (if (i32.eq (local.get $what) (i32.const 1))
+      (then (throw $fail (array.new_data $bytes $d_walked (i32.const 6) (i32.const 49)))))
+    (throw $fail (array.new_data $bytes $d_walked (i32.const 11) (i32.const 44))))
 
   (func $fail_pop
     (throw $fail (array.new_data $bytes $d_pop (i32.const 0) (i32.const 22))))
@@ -637,7 +653,7 @@
     (struct.set $list_str $len (local.get $list) (i32.add (local.get $len) (i32.const 1))))
 
   (func $empty_strs (result (ref null $list_str))
-    (struct.new $list_str (i32.const 0) (array.new_default $arr_str (i32.const 4))))
+    (struct.new $list_str (i32.const 0) (array.new_default $arr_str (i32.const 4)) (i32.const 0)))
 
 ;; The character whose UTF-8 starts at byte `at` of `s` (which is
   ;; UTF-8, and has one there), and its length in bytes: (c << 3) | len.
@@ -676,7 +692,7 @@
         (local.set $n (i32.add (local.get $n) (i32.const 1)))
         (local.set $at (i32.add (local.get $at) (i32.and (local.get $d) (i32.const 7))))
         (br $next)))
-    (struct.new $list_char (local.get $n) (local.get $out)))
+    (struct.new $list_char (local.get $n) (local.get $out) (i32.const 0)))
 
   ;; Whether `s` holds `sep` at byte `at`.
   (func $holds_at (param $s (ref null $bytes)) (param $at i32) (param $sep (ref null $bytes)) (result i32)
@@ -717,19 +733,40 @@
       (call $substr (local.get $s) (local.get $start) (array.len (local.get $s))))
     (local.get $out))
 
-  ;; `xs.join(sep)`.
+  ;; `xs.join(sep)`. Measures first, then copies each piece once, so it
+  ;; takes time in proportion to the result, not its square.
   (func $join (param $list (ref null $list_str)) (param $sep (ref null $bytes)) (result (ref null $bytes))
     (local $out (ref null $bytes)) (local $i i32) (local $len i32) (local $items (ref null $arr_str))
-    (local.set $out (array.new_default $bytes (i32.const 0)))
+    (local $total i64) (local $at i32) (local $piece (ref null $bytes))
     (local.set $len (struct.get $list_str $len (local.get $list)))
     (local.set $items (struct.get $list_str $items (local.get $list)))
+    (if (i32.gt_u (local.get $len) (i32.const 1))
+      (then (local.set $total
+        (i64.mul (i64.extend_i32_u (i32.sub (local.get $len) (i32.const 1)))
+          (i64.extend_i32_u (array.len (local.get $sep)))))))
+    (block $measured
+      (loop $measure
+        (br_if $measured (i32.ge_u (local.get $i) (local.get $len)))
+        (local.set $total (i64.add (local.get $total)
+          (i64.extend_i32_u (array.len (array.get $arr_str (local.get $items) (local.get $i))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $measure)))
+    (if (i64.gt_u (local.get $total) (i64.const 1048576))
+      (then (call $fail_too_long_in (array.new_data $bytes $d_join (i32.const 0) (i32.const 4)))))
+    (local.set $out (array.new_default $bytes (i32.wrap_i64 (local.get $total))))
+    (local.set $i (i32.const 0))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
         (if (i32.gt_u (local.get $i) (i32.const 0))
-          (then (local.set $out (call $concat (local.get $out) (local.get $sep)))))
-        (local.set $out
-          (call $concat (local.get $out) (array.get $arr_str (local.get $items) (local.get $i))))
+          (then
+            (array.copy $bytes $bytes (local.get $out) (local.get $at)
+              (local.get $sep) (i32.const 0) (array.len (local.get $sep)))
+            (local.set $at (i32.add (local.get $at) (array.len (local.get $sep))))))
+        (local.set $piece (array.get $arr_str (local.get $items) (local.get $i)))
+        (array.copy $bytes $bytes (local.get $out) (local.get $at)
+          (local.get $piece) (i32.const 0) (array.len (local.get $piece)))
+        (local.set $at (i32.add (local.get $at) (array.len (local.get $piece))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $next)))
     (local.get $out))
@@ -840,7 +877,7 @@
           (i64.add (local.get $start) (i64.extend_i32_u (local.get $i))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $next)))
-    (struct.new $list_int (i32.wrap_i64 (local.get $len)) (local.get $items)))
+    (struct.new $list_int (i32.wrap_i64 (local.get $len)) (local.get $items) (i32.const 0)))
 
   ;; `r[i]` for a range.
   (func $range_index (param $r (ref null $range)) (param $i i64) (result i64)
@@ -934,7 +971,7 @@
           (i64.extend_i32_u (array.get_u $bytes (struct.get $buf $items (local.get $b)) (local.get $i))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $next)))
-    (struct.new $list_int (local.get $len) (local.get $items)))
+    (struct.new $list_int (local.get $len) (local.get $items) (i32.const 0)))
 
   ;; Fail unless `0 <= i < b.len()`.
   (func $bytes_check (param $b (ref null $buf)) (param $i i64)
@@ -1172,6 +1209,10 @@
   (global $tail (mut (ref null $task)) (ref.null $task))
   ;; Which part of `main` runs (see `Compiler::main`).
   (global $main_part (mut i32) (i32.const 0))
+  ;; 1 while a task that will never run again (`dead`) rewinds: the place
+  ;; it suspended in fails instead of going on, so what the task's code
+  ;; does as a failure passes ends (as a loop's walk of a list).
+  (global $cancel (mut i32) (i32.const 0))
 
   (func $task_new (param $parent (ref null $task)) (param $index i32) (param $f anyref) (param $run funcref)
     (result (ref $task))
@@ -1237,9 +1278,15 @@
   ;; first (it always suspends: in `at_once`, the next function starts).
   (func $yield_now
     (if (i32.eq (global.get $mode) (i32.const 2))
-      (then (global.set $mode (i32.const 0)) (return)))
+      (then (call $resumed) (return)))
     (call $enqueue (global.get $current))
     (global.set $mode (i32.const 1)))
+
+  ;; The place a task suspended in sees it resume (mode 2): it goes on
+  ;; running, unless the task is being cancelled.
+  (func $resumed
+    (global.set $mode (i32.const 0))
+    (if (global.get $cancel) (then (throw $fail (ref.null $bytes)))))
 
   ;; Whether a task failed that `t` runs for: then `t` never runs again.
   (func $dead (param $t (ref null $task)) (result i32)
@@ -1290,7 +1337,22 @@
         (local.set $t (call $dequeue))
         (if (ref.is_null (local.get $t))
           (then (throw $fail (array.new_data $bytes $d_waiting (i32.const 0) (i32.const 49)))))
-        (br_if $find (call $dead (local.get $t))))
+        (if (call $dead (local.get $t))
+          (then
+            ;; It ends here: it rewinds and fails where it suspended.
+            (call $switch_to (local.get $t))
+            (global.set $mode (i32.const 2))
+            (global.set $cancel (i32.const 1))
+            (block $ended
+              (block $cancelled (result (ref null $bytes))
+                (try_table (catch $fail $cancelled)
+                  (call_ref $task_fn (local.get $t)
+                    (ref.cast (ref $task_fn) (struct.get $task $run (local.get $t)))))
+                (br $ended))
+              (drop))
+            (global.set $cancel (i32.const 0))
+            (global.set $mode (i32.const 0))
+            (br $find))))
       (call $switch_to (local.get $t))
       (global.set $mode (i32.const 2))
       (if (ref.eq (local.get $t) (local.get $program))

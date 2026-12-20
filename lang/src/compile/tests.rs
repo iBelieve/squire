@@ -204,13 +204,13 @@ print(xs, xs + [7], xs.sort(), xs.slice(1, 3), list(0..4), list(xs) == xs)
 let ys: List<Float> = []
 ys.push(2.5)
 ys.push(-1.0)
-print(ys.sort(), ys.map(fn(y) { y * 2.0 }), [[1], [2, 3]], [true, false], [nil])
+print(ys.sort(), ys.iter().map(fn(y) { y * 2.0 }).to_list(), [[1], [2, 3]], [true, false], [nil])
 var total = 0
 for x in xs { total += x }
-print(total, xs.sum(), xs.filter(fn(x) { x > 2 }), xs.contains(10), xs.reverse())
-print(xs.reduce(0, fn(a, b) { a * 10 + b }), xs.find(fn(x) { x > 100 }), xs.get(1), xs.get(9))
+print(total, xs.iter().sum(), xs.iter().filter(fn(x) { x > 2 }).to_list(), xs.contains(10), xs.reverse())
+print(xs.iter().reduce(0, fn(a, b) { a * 10 + b }), xs.iter().find(fn(x) { x > 100 }), xs.get(1), xs.get(9))
 let words = ["pear", "fig", "apple"]
-print(words.map(fn(w) { w.byte_len() }), words.sort(), [1, 2] == [1, 2], [1] != [1, 2])
+print(words.iter().map(fn(w) { w.byte_len() }).to_list(), words.sort(), [1, 2] == [1, 2], [1] != [1, 2])
 print((0..10).len(), (2..5)[1], list(5..2))
 "#,
     );
@@ -281,13 +281,13 @@ c()
 print(c(), make_counter()())
 fn adder(n: Int) -> fn(Int) -> Int { fn(x) { x + n } }
 let add5 = adder(5)
-print(add5(1), [1, 2, 3].map(adder(10)))
+print(add5(1), [1, 2, 3].iter().map(adder(10)).to_list())
 fn apply(f: fn(Int) -> Int, x: Int) -> Int { await f(x) }
 fn square(x: Int) -> Int { x * x }
 print(apply(square, 7), apply(fn(x) { x - 1 }, 7))
 let fs = []
 for i in 0..3 { fs.push(fn() { i * 100 }) }
-print(fs.map(fn(f) { f() }))
+print(fs.iter().map(fn(f) { f() }).to_list())
 fn outer() -> Int {
     fn even(n: Int) -> Bool { if n == 0 { true } else { odd(n - 1) } }
     fn odd(n: Int) -> Bool { if n == 0 { false } else { even(n - 1) } }
@@ -340,7 +340,7 @@ fn area(s: Shape) -> Float {
     }
 }
 let shapes = [Circle(1.0), Square(2.0), Empty]
-print(shapes, shapes.map(area), Circle(1.0) == Circle(1.0), Empty == Square(1.0))
+print(shapes, shapes.iter().map(area).to_list(), Circle(1.0) == Circle(1.0), Empty == Square(1.0))
 record Node { value: Int, next: Option<Node> }
 let chain = Node { value: 1, next: Some(Node { value: 2, next: None }) }
 print(chain)
@@ -447,7 +447,7 @@ for i in 0..3 {
     var j = i
     log.push(fn() { j += 10; j })
 }
-print(log.map(fn(f) { f() }), log.map(fn(f) { f() }))
+print(log.iter().map(fn(f) { f() }).to_list(), log.iter().map(fn(f) { f() }).to_list())
 record Op { name: Str, run: fn(Int) -> Int }
 let ops = [Op { name: "double", run: fn(x) { x * 2 } }, Op { name: "neg", run: fn(x) { -x } }]
 for op in ops {
@@ -480,9 +480,15 @@ fn bit_operators_on_int() {
 }
 
 #[test]
-fn loops_walk_a_copy() {
-    agree("let xs = [1, 2, 3]\nfor x in xs { xs[2] = 99\nprint(x) }\nprint(xs)");
-    agree("let xs = [1, 2, 3]\nfor x in xs { if x == 1 { xs.pop()\nxs.push(7) }\nprint(x) }\nprint(xs)");
+fn loops_walk_lists_in_place() {
+    // Changing the list through another name fails as it runs.
+    let (lines, error) = agree("var xs = [1, 2, 3]\nvar ys = xs\nfor x in xs { print(x)\nys[2] = 99 }");
+    assert_eq!(lines, ["1"]);
+    assert!(error.is_some());
+    let (_, error) = agree("var xs = [1, 2, 3]\nvar ys = xs\nfor x in xs { if x == 2 { ys.pop() } }");
+    assert!(error.is_some());
+    // Once the loop ends, it can change again.
+    agree("var xs = [1, 2, 3]\nvar ys = xs\nfor x in xs { if x == 2 { break } }\nys.push(4)\nprint(xs)");
 }
 
 #[test]
@@ -500,7 +506,7 @@ fn printing_has_the_interpreters_limits() {
     // Long text is cut at 64 KiB, quickly.
     agree("let s = str(list(0..200000))\nprint(s.byte_len(), s.byte_slice(s.byte_len() - 10, s.byte_len()))");
     agree(
-        "let s = str(list(0..30000).map(fn(i) { \"ü\" }))\nprint(s.char_len(), s.substring(s.char_len() - 5, s.char_len()))",
+        "let s = str((0..30000).iter().map(fn(i) { \"ü\" }).to_list())\nprint(s.char_len(), s.substring(s.char_len() - 5, s.char_len()))",
     );
     // Deep records and cases are cut at depth 100.
     agree(
@@ -576,13 +582,13 @@ impl Show for Point {
 }
 impl Show for Int { fn show(self) -> Str { str(self) } }
 impl<T: Show> Show for List<T> {
-  fn show(self) -> Str { "[" + self.map(fn(x) { x.show() }).join(", ") + "]" }
+  fn show(self) -> Str { "[" + self.iter().map(fn(x) { x.show() }).to_list().join(", ") + "]" }
 }
 print(Point { x: 1, y: 2 }.show(), Point { x: 1, y: 2 }.loud(), 3.loud())
 print([[1, 2], [3]].loud())
 class Counter { var n: Int }
 impl Show for Counter { fn show(self) -> Str { "#{self.n}" } }
-fn all<T: Show>(xs: List<T>) -> Str { xs.map(fn(x) { x.loud() }).join(" ") }
+fn all<T: Show>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.loud() }).to_list().join(" ") }
 let c = Counter { n: 1 }
 c.n += 1
 print(all([c, Counter { n: 5 }]), all([1, 2]), all([[Point { x: 0, y: 0 }]]))
@@ -690,7 +696,7 @@ print(depth(150))
 let xs = []
 for i in 0..100000 { xs.push(i * 7 % 1000) }
 let sorted = xs.sort()
-print(xs.len(), sorted[0], sorted[99999], xs.sum())
+print(xs.len(), sorted[0], sorted[99999], xs.iter().sum())
 var s = ""
 for i in 0..300 { s = s + str(i % 10) }
 print(s.byte_len(), s.byte_slice(290, 300))
@@ -1582,6 +1588,34 @@ fn an_async_export_runs_its_tasks_to_the_end() {
             "trap",
         ]
     );
+}
+
+#[test]
+fn many_sums_share_their_locals() {
+    // Each `+`, `-` and `xs[i]` needs locals: shared, they add a few to
+    // the one each assignment keeps (a function that can suspend saves
+    // them all at each pause).
+    let adds: String = (0..200).map(|_| "    a = a + xs[1] - 1\n").collect();
+    let source = format!(
+        "fn big(xs: List<Int>) -> Int {{\n    var a = 0\n    await yield_now()\n{adds}    a\n}}\nprint(await big([0, 2]))\n"
+    );
+    let wasm = super::module(&source).expect("it compiles");
+    let most = wasmparser::Parser::new(0)
+        .parse_all(&wasm)
+        .filter_map(|payload| match payload.unwrap() {
+            wasmparser::Payload::CodeSectionEntry(body) => Some(
+                body.get_locals_reader()
+                    .unwrap()
+                    .into_iter()
+                    .map(|l| l.unwrap().0)
+                    .sum::<u32>(),
+            ),
+            _ => None,
+        })
+        .max()
+        .unwrap();
+    assert!(most < 300, "a function keeps {most} locals");
+    assert_eq!(compiled(&source), interpret(&source));
 }
 
 #[test]

@@ -188,3 +188,9 @@ print(u64s.sort(), u64s)
 print(floats.sort(), floats)
 print(strs.sort(), strs)
 print([s8(3), -1, 2].sort(), [u16(3), 1].sort(), [2.0, -0.0, 0.0, -1.0].sort())
+---
+// join measures the result before it copies the pieces, so a result
+// over the size limit fails before any copying.
+let piece = (0..1000).iter().map(fn(i) { "ab" }).to_list().join("")
+print(piece.byte_len(), (0..500).iter().map(fn(i) { piece }).to_list().join(", ").byte_len())
+print((0..600).iter().map(fn(i) { piece }).to_list().join("").byte_len())
