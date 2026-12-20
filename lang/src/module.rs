@@ -1155,7 +1155,6 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         checker.top_never = what.is_empty().then(|| {
             "a module's top-level code runs when its first export is called, so it cannot suspend (not yet): move this into a function the export calls".to_string()
         });
-        checker.no_top_vars = what.is_empty();
         let checked = match what {
             "" if all => checker
                 .check_program_all(&block)

@@ -178,6 +178,20 @@ mod tests {
         );
         assert_ne!(waits, todo);
         assert_eq!(check_source(&waits, &wit()).unwrap(), []);
+        // A todo() in a service: an error of its own, and the others
+        // still show.
+        let unfinished = todo.replace(
+            "    fn all() -> Result<List<Item>, Str> {\n        Ok(items)\n",
+            "    fn all() -> Result<List<Item>, Str> {\n        todo()\n",
+        );
+        assert_ne!(unfinished, todo);
+        let found = check_source(&unfinished, &wit()).unwrap();
+        let lines: Vec<&str> = unfinished.lines().collect();
+        let codes: Vec<(&str, &str)> = found
+            .iter()
+            .map(|d| (lines[d.line as usize - 1].trim(), d.code))
+            .collect();
+        assert_eq!(codes, [("todo()", "todo")]);
         // A world's export missing, on the line that names the world.
         let found = check_source("world squire:console/app\nfn helper() -> Int { 1 }\n", &wit()).unwrap();
         assert_eq!(

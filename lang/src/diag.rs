@@ -244,15 +244,6 @@ static CODES: &[Code] = &[
         patterns: &["marks code not written yet"],
     },
     Code {
-        name: "top-level-var",
-        title: "a component's state in a top-level var",
-        explain: "A component's file (one that names a world, uses interfaces or serves a package) has no\n\
-                  top-level var: state that any function can change, unseen by its callers, is where bugs\n\
-                  hide. Keep it in a class, and pass that to the code that changes it. Programs (top-level\n\
-                  code) and the REPL can have top-level vars.",
-        patterns: &["state a component cannot hide in a global"],
-    },
-    Code {
         name: "world-export",
         title: "a world's export missing, or of the wrong type",
         explain: "A file that names a world (world squire:todo/service) defines each function the world\n\

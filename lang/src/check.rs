@@ -27,8 +27,8 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    BinOp, Block, Callee, Expr, FnDef, ImplDef, Mutable, Pattern, Piece, Stmt, StmtKind, Target, TraitDef,
-    TypeBody, TypeDef, TypeExpr, UnOp,
+    BinOp, Block, Callee, Expr, FnDef, ImplDef, Pattern, Piece, Stmt, StmtKind, Target, TraitDef, TypeBody,
+    TypeDef, TypeExpr, UnOp,
 };
 use crate::builtins;
 use crate::effects::{self, Effects, Why};
@@ -278,14 +278,6 @@ impl Local {
     }
 }
 
-/// Why a component's file cannot have the top-level `var` `name`, and
-/// what to do instead.
-fn top_var_error(name: &str) -> String {
-    format!(
-        "{name} is a top-level var, state a component cannot hide in a global: keep it in a class you pass to the code that changes it"
-    )
-}
-
 /// An integer literal (or pattern), whose type is known only once the
 /// whole input is checked: then it must fit that type, and the
 /// interpreter is told which it is.
@@ -415,9 +407,6 @@ pub struct Checker {
     /// Why the top-level code being checked must not suspend, if it must
     /// not: a module's.
     pub top_never: Option<String>,
-    /// Whether a top-level `var` is an error: in a component's file,
-    /// whose state is not hidden in globals its functions change.
-    pub no_top_vars: bool,
     /// While checking for every error (`check_program_all`): the errors
     /// found so far, each with its line. A top-level statement with an
     /// error is skipped, and checking goes on with the next.
@@ -797,13 +786,6 @@ impl Checker {
         used_at: &mut BTreeMap<Rc<str>, (usize, String)>,
     ) -> Checked<(Shown, Option<Ty>)> {
         self.line = stmt.line;
-        if let StmtKind::Let(name, _, _, Mutable(true)) = &stmt.kind
-            && self.no_top_vars
-        {
-            // Checked as it is all the same, so its users get no errors
-            // of their own.
-            self.strict.push((stmt.line, top_var_error(name)));
-        }
         self.uses.clear();
         // The globals this statement defines whose code reads what
         // it uses again later; none if code it stores could be
