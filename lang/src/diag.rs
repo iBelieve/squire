@@ -185,7 +185,7 @@ static CODES: &[Code] = &[
         title: "a world's export missing, or of the wrong type",
         explain: "A file that names a world (world squire:todo/service) defines each function the world\n\
                   exports, with the WIT type the world gives it; only an async func export can suspend.",
-        patterns: &["the world exports"],
+        patterns: &["the world exports", "the world gives", "the world lends"],
     },
     Code {
         name: "unused-name",
