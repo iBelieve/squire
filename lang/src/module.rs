@@ -1010,27 +1010,34 @@ pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, 
 /// [`crate::dupes::LIMIT`] code lines or more.
 pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
     match checked_file(desc) {
-        Ok((source, block)) => crate::dupes::diagnostics(&source, &block),
+        Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     }
 }
 
 /// `desc`'s own code, as parsed (its file after the lines naming what it
 /// is, with a service's contracts written out) and checked; or its
-/// errors, as [`diagnostics`] gives them.
-pub fn checked_file(desc: &Descriptor) -> Result<(String, Block), Vec<Diagnostic>> {
-    match check_world_in(desc, &mut Checker::default(), true) {
+/// errors (and `todo()`s), as [`diagnostics`] gives them.
+pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
+    let mut checker = Checker::default();
+    let found = match check_world_in(desc, &mut checker, true) {
         Ok(mut checked) => {
             let (_, source) = body(&desc.source).map_err(|e| vec![Diagnostic::from_message(&e)])?;
-            let block = checked.blocks.pop().expect("the file's own code");
-            Ok((source, block))
+            let program = checked.blocks.pop().expect("the file's own code");
+            let todos = crate::diag::with_todos(Vec::new(), &checker);
+            return Ok(crate::diag::Checked {
+                source,
+                program,
+                todos,
+            });
         }
-        Err(Found::All(diagnostics)) => Err(diagnostics),
+        Err(Found::All(diagnostics)) => diagnostics,
         Err(Found::Message(message)) => {
             let message = message.strip_prefix("type error: ").unwrap_or(&message);
-            Err(vec![Diagnostic::new(DiagKind::Type, 1, message.to_string())])
+            vec![Diagnostic::new(DiagKind::Type, 1, message.to_string())]
         }
-    }
+    };
+    Err(crate::diag::with_todos(found, &checker))
 }
 
 /// What checking a world's file found.

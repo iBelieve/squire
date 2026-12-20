@@ -756,8 +756,10 @@ mod tests {
     /// The repeats of 2 code lines or more: lines, and each copy's first
     /// line.
     fn repeats_in(source: &str) -> Vec<(u32, Vec<u32>)> {
-        let program = crate::diag::checked_program(source).expect("it checks");
-        repeats(source, &program, 2)
+        let Ok(checked) = crate::diag::checked_program(source) else {
+            panic!("it checks")
+        };
+        repeats(source, &checked.program, 2)
             .into_iter()
             .map(|r| (r.lines, r.copies.iter().map(|c| c.line).collect()))
             .collect()
@@ -990,6 +992,16 @@ print(a([1]) + b([2]) + c([3]))
             branch.replace("xs", "ys")
         );
         assert_eq!(errors(&source).len(), 1);
+    }
+
+    #[test]
+    fn todos_do_not_stop_the_check() {
+        let source = SUMS.replace(
+            "print(total",
+            "fn later() -> Int { todo() }\nprint(later() + total",
+        );
+        let codes: Vec<&str> = check_program(&source).iter().map(|d| d.code).collect();
+        assert_eq!(codes, ["duplicate-code", "todo"]);
     }
 
     #[test]

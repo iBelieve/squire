@@ -13,7 +13,8 @@
 //! against the WIT files in `--wit` (default `wit`). It prints
 //! every error, a line each (`file:3: type error[unused-name]: ...`), or
 //! with `--json` one JSON object a line, and exits with 1 if there were
-//! any (2 if a file could not be read). Each top-level definition shows
+//! any (2 if a file could not be read). A `todo()` (code `todo`) is listed
+//! too, but fails the check only in CI (`CI` set: `lang::diag::in_ci`). Each top-level definition shows
 //! its first error (and the unused names and the like found before it);
 //! the checks over a whole file (which calls need `await`, say) run once
 //! it has no other errors, so fixing these can show more. So does the
@@ -25,7 +26,6 @@
 //! with what differs between the copies. It exits with 1 if a file has
 //! errors or is over a limit.
 
-use lang::ast::Block;
 use lang::diag::{self, Diagnostic};
 use lang::dupes;
 use std::path::{Path, PathBuf};
@@ -98,23 +98,27 @@ fn read(file: &str, wit: &Path) -> Result<Checked, ExitCode> {
 
 fn check(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
+    let ci = diag::in_ci();
     for file in &options.files {
         let found = match read(file, &options.wit) {
-            Ok(Ok((source, block))) => lang::dupes::diagnostics(&source, &block),
+            Ok(Ok(checked)) => checked.diagnostics(),
             Ok(Err(errors)) => errors,
             Err(code) => return code,
         };
         for d in &found {
             println!("{}", if options.json { d.json(file) } else { d.show(file) });
         }
-        if !found.is_empty() {
+        // A todo() fails the check only in CI: see lang::diag::in_ci.
+        if found.iter().any(|d| d.code != "todo" || ci) {
             status = ExitCode::from(1);
-            let duplicates = found.iter().any(|d| d.code == "duplicate-code");
-            if !options.json && !duplicates && found.iter().all(|d| d.kind == diag::Kind::Type) {
-                eprintln!(
-                    "{file}: the checks over the whole file run once these are fixed, so more may follow"
-                );
-            }
+        }
+        // A todo() stops none of the checks, and duplicate code is
+        // looked for last.
+        let stopped = found.iter().all(|d| d.kind == diag::Kind::Type)
+            && found.iter().any(|d| d.code != "todo")
+            && !found.iter().any(|d| d.code == "duplicate-code");
+        if !options.json && stopped {
+            eprintln!("{file}: the checks over the whole file run once these are fixed, so more may follow");
         }
     }
     status
@@ -127,7 +131,7 @@ fn health(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     let most = dupes::LIMIT - 1;
     for file in &options.files {
-        let (source, block) = match read(file, &options.wit) {
+        let checked = match read(file, &options.wit) {
             Ok(Ok(checked)) => checked,
             Ok(Err(errors)) => {
                 status = ExitCode::from(1);
@@ -148,7 +152,7 @@ fn health(options: &Options) -> ExitCode {
             Err(code) => return code,
         };
         // Down to repeats of two lines, for the longest; of SHOWN, to list.
-        let repeats = dupes::repeats(&source, &block, 2);
+        let repeats = dupes::repeats(&checked.source, &checked.program, 2);
         let longest = repeats.first().map_or(0, |r| r.lines);
         let over = repeats.iter().filter(|r| r.lines > most).count();
         if over > 0 {
@@ -208,7 +212,7 @@ fn repeat_json(repeat: &dupes::Repeat) -> String {
 }
 
 /// A file's own code, parsed and checked; or its errors.
-type Checked = Result<(String, Block), Vec<Diagnostic>>;
+type Checked = Result<diag::Checked, Vec<Diagnostic>>;
 
 /// `source`, parsed and checked, as a program or as a component whose
 /// world is in `wit`; an error of its own if its world cannot be found.
@@ -217,7 +221,7 @@ fn checked_source(source: &str, wit: &Path) -> Result<Checked, String> {
         lang::module::header(source),
         Ok((lang::module::Header::Program, _))
     ) {
-        return Ok(diag::checked_program(source).map(|block| (source.to_string(), block)));
+        return Ok(diag::checked_program(source));
     }
     lang::wit::checked_file(source, wit)
 }
@@ -226,7 +230,7 @@ fn checked_source(source: &str, wit: &Path) -> Result<Checked, String> {
 #[cfg(test)]
 fn check_source(source: &str, wit: &Path) -> Result<Vec<Diagnostic>, String> {
     Ok(match checked_source(source, wit)? {
-        Ok((source, block)) => lang::dupes::diagnostics(&source, &block),
+        Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     })
 }
@@ -301,6 +305,20 @@ mod tests {
         );
         assert_ne!(waits, todo);
         assert_eq!(check_source(&waits, &wit()).unwrap(), []);
+        // A todo() in a service: an error of its own, and the others
+        // still show.
+        let unfinished = todo.replace(
+            "    fn all() -> Result<List<Item>, Str> {\n        Ok(items)\n",
+            "    fn all() -> Result<List<Item>, Str> {\n        todo()\n",
+        );
+        assert_ne!(unfinished, todo);
+        let found = check_source(&unfinished, &wit()).unwrap();
+        let lines: Vec<&str> = unfinished.lines().collect();
+        let codes: Vec<(&str, &str)> = found
+            .iter()
+            .map(|d| (lines[d.line as usize - 1].trim(), d.code))
+            .collect();
+        assert_eq!(codes, [("todo()", "todo")]);
         // A world's export missing, on the line that names the world.
         let found = check_source("world squire:console/app\nfn helper() -> Int { 1 }\n", &wit()).unwrap();
         assert_eq!(
@@ -366,10 +384,10 @@ mod tests {
     #[test]
     fn health_lists_repeats_below_the_limit() {
         let source = "fn f() {\n    print(1)\n    print(\"a\")\n    print(true)\n    print(2)\n    print(\"b\")\n    print(false)\n}\nf()\n";
-        let Ok(Ok((source, block))) = checked_source(source, &wit()) else {
+        let Ok(Ok(checked)) = checked_source(source, &wit()) else {
             panic!("it checks")
         };
-        let repeats = dupes::repeats(&source, &block, 2);
+        let repeats = dupes::repeats(&checked.source, &checked.program, 2);
         assert_eq!(repeats.len(), 1, "{repeats:?}");
         assert_eq!(repeats[0].lines, 3);
         assert_eq!(

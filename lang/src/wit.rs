@@ -81,11 +81,10 @@ pub fn diagnostics(source: &str, wit_dir: &Path) -> Result<Vec<crate::diag::Diag
 
 /// A world file's own code, parsed and checked against the WIT files in
 /// `wit_dir`, as [`crate::module::checked_file`] gives it; or its errors.
-#[allow(clippy::type_complexity)]
 pub fn checked_file(
     source: &str,
     wit_dir: &Path,
-) -> Result<Result<(String, crate::ast::Block), Vec<crate::diag::Diagnostic>>, String> {
+) -> Result<Result<crate::diag::Checked, Vec<crate::diag::Diagnostic>>, String> {
     Ok(match descriptor(source, wit_dir)? {
         Ok(desc) => crate::module::checked_file(&desc),
         Err(message) => Err(vec![crate::diag::Diagnostic::from_message(&message)]),

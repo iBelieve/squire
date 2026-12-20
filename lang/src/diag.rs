@@ -139,22 +139,81 @@ pub fn json_str(text: &str) -> String {
 /// [`dupes::LIMIT`] code lines or more ([`dupes`]).
 pub fn check_program(source: &str) -> Vec<Diagnostic> {
     match checked_program(source) {
-        Ok(program) => dupes::diagnostics(source, &program),
+        Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     }
 }
 
 /// `source`, a program, parsed and checked; or its errors (a syntax
-/// error alone, or every type error, in line order).
-pub fn checked_program(source: &str) -> Result<Block, Vec<Diagnostic>> {
+/// error alone, or every type error and `todo()`, in line order).
+pub fn checked_program(source: &str) -> Result<Checked, Vec<Diagnostic>> {
     let program = parse(source).map_err(|e| vec![Diagnostic::syntax(&e)])?;
     let prelude = parse(PRELUDE).expect("the prelude parses");
     let mut checker = Checker::default();
     checker.check_program(&prelude).expect("the prelude checks");
-    match checker.check_program_all(&program) {
-        Ok(_) => Ok(program),
-        Err(errors) => Err(errors.iter().map(Diagnostic::type_error).collect()),
+    let found = match checker.check_program_all(&program) {
+        Ok(_) => Vec::new(),
+        Err(errors) => errors.iter().map(Diagnostic::type_error).collect(),
+    };
+    let found = with_todos(found, &checker);
+    if found.iter().any(|d| d.code != "todo") {
+        return Err(found);
     }
+    Ok(Checked {
+        source: source.to_string(),
+        program,
+        todos: found,
+    })
+}
+
+/// A file's own code, parsed and checked with no errors: what the checks
+/// over the code as written (duplicate code) take.
+pub struct Checked {
+    /// The text the code was parsed from.
+    pub source: String,
+    pub program: Block,
+    /// The `todo()`s in it, which are no error outside CI.
+    pub todos: Vec<Diagnostic>,
+}
+
+impl Checked {
+    /// Every error in it: its `todo()`s and its repeats, in line order.
+    pub fn diagnostics(&self) -> Vec<Diagnostic> {
+        let mut found = self.todos.clone();
+        found.extend(dupes::diagnostics(&self.source, &self.program));
+        found.sort_by_key(|d| d.line);
+        found
+    }
+}
+
+/// What a `todo()` left in says: [`TODO`]'s message.
+pub const TODO_MESSAGE: &str = "todo() marks code not written yet: write it, then delete the todo()";
+
+/// `found` with an error for each `todo()` the checker saw in the last
+/// input, in line order.
+pub fn with_todos(mut found: Vec<Diagnostic>, checker: &Checker) -> Vec<Diagnostic> {
+    for &line in checker.todos() {
+        found.push(Diagnostic::new(Kind::Type, line, TODO_MESSAGE.into()));
+    }
+    found.sort_by_key(|d| d.line);
+    found
+}
+
+/// The error that stops a build in CI of code with a `todo()` in it, if
+/// the checker saw one in the last input.
+pub fn todo_error(checker: &Checker) -> Option<String> {
+    let line = checker.todos().first()?;
+    Some(format!("type error: line {line}: {TODO_MESSAGE} (CI refuses it)"))
+}
+
+/// Whether this runs in CI (`CI` is set, as GitHub Actions and most CI
+/// services set it, and is not `false` or `0`): there a `todo()` is an
+/// error that fails `squire check` and the build (squire-mkimage, and
+/// `squire build` on the host), so none ships. Elsewhere (on your
+/// machine, in the REPL, on the device) it builds and runs, and
+/// `squire check` lists it without failing.
+pub fn in_ci() -> bool {
+    std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0")
 }
 
 /// The code a message of `kind` has.
@@ -235,6 +294,16 @@ static CODES: &[Code] = &[
                   let a = total(prices)   // not the same loop written out twice\n\
                   let b = total(taxes)",
         patterns: &["code lines; a repeat may have at most"],
+    },
+    Code {
+        name: "todo",
+        title: "code not written yet",
+        explain: "todo() stands for code not written yet: it fits any type, so the code around it checks,\n\
+                  and it fails when it runs (todo(\"parse the header\") says what is missing). The REPL runs\n\
+                  it, and so does a local build; squire check lists each one. In CI (CI set) each is an error:\n\
+                  squire check fails and builds refuse them, so none ships.\n\n\
+                  fn parse(text: Str) -> Doc { todo(\"parse the header\") }",
+        patterns: &["marks code not written yet"],
     },
     Code {
         name: "world-export",
@@ -714,6 +783,19 @@ mod tests {
         );
         let d = Diagnostic::from_message("the world exports run, so the file needs a function run");
         assert_eq!((d.line, d.code), (1, "world-export"));
+    }
+
+    #[test]
+    fn each_todo_is_an_error_of_its_own() {
+        let source = "fn f(a: Int) -> Int {\n  todo()\n}\nlet x: Str = 1\nfn g() { todo(\"later\") }\n";
+        let found: Vec<(u32, &str)> = check_program(source).iter().map(|d| (d.line, d.code)).collect();
+        assert_eq!(found, [(2, "todo"), (4, "type-mismatch"), (5, "todo")]);
+        // A build in CI refuses it, so none ships; elsewhere it builds.
+        let unfinished = source.split("let x").next().unwrap();
+        let err = crate::compile::build(unfinished, true).unwrap_err();
+        assert_eq!(err, format!("type error: line 2: {TODO_MESSAGE} (CI refuses it)"));
+        assert_eq!(Diagnostic::from_message(&err).code, "todo");
+        assert!(crate::compile::build(unfinished, false).is_ok());
     }
 
     #[test]
