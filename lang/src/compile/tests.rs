@@ -32,8 +32,8 @@ fn engine() -> Engine {
 }
 
 fn compiled(source: &str) -> Run {
-    // A todo() runs (and fails) both ways: only building refuses it.
-    let wasm = match super::build(source, true) {
+    // A todo() runs (and fails) both ways: only a build in CI refuses it.
+    let wasm = match super::build(source, false) {
         Ok(wasm) => wasm,
         Err(e) => panic!("compiling failed: {e}\n{source}"),
     };
@@ -916,7 +916,7 @@ fn programs_cover_the_language() {
     coverage::watch();
     for (path, cases) in programs() {
         for (i, case) in cases.iter().enumerate() {
-            if let Err(e) = super::build(case, true) {
+            if let Err(e) = super::build(case, false) {
                 panic!("{}, case {}: {e}\n{case}", path.display(), i + 1);
             }
         }

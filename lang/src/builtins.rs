@@ -635,7 +635,7 @@ pub const BUILTINS: &[Builtin] = &[
         walks: false,
         method: false,
         compile: compiled::todo,
-        doc: "todo() or todo(note: Str)   code not written yet: fits any type, fails when it runs, and squire check and squire build report it",
+        doc: "todo() or todo(note: Str)   code not written yet: fits any type and fails when it runs; squire check lists it, and CI refuses it",
         check: |c, args| {
             if args.len() > 1 {
                 return Err(format!("takes a note or nothing, not {} arguments", args.len()));

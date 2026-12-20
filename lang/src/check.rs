@@ -419,8 +419,8 @@ pub struct Checker {
     /// The `await`s of this input: their lines.
     awaits: Vec<u32>,
     /// The lines of this input's `todo()` calls: code not written yet,
-    /// which runs (and fails there) but is reported by `squire check` and
-    /// refused by `squire build`.
+    /// which runs (and fails there), and which `squire check` lists and
+    /// CI refuses (see [`crate::diag::in_ci`]).
     todos: Vec<u32>,
     /// The types `todo()` calls gave: any the code does not pin down are
     /// `Nil` (a function whose body is only `todo()`, say).

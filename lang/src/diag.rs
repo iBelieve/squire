@@ -161,11 +161,21 @@ pub fn with_todos(mut found: Vec<Diagnostic>, checker: &Checker) -> Vec<Diagnost
     found
 }
 
-/// The error that stops `squire build` of code with a `todo()` in it,
-/// if the checker saw one in the last input.
+/// The error that stops a build in CI of code with a `todo()` in it, if
+/// the checker saw one in the last input.
 pub fn todo_error(checker: &Checker) -> Option<String> {
     let line = checker.todos().first()?;
-    Some(format!("type error: line {line}: {TODO_MESSAGE}"))
+    Some(format!("type error: line {line}: {TODO_MESSAGE} (CI refuses it)"))
+}
+
+/// Whether this runs in CI (`CI` is set, as GitHub Actions and most CI
+/// services set it, and is not `false` or `0`): there a `todo()` is an
+/// error that fails `squire check` and the build (squire-mkimage, and
+/// `squire build` on the host), so none ships. Elsewhere (on your
+/// machine, in the REPL, on the device) it builds and runs, and
+/// `squire check` lists it without failing.
+pub fn in_ci() -> bool {
+    std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0")
 }
 
 /// The code a message of `kind` has.
@@ -239,7 +249,8 @@ static CODES: &[Code] = &[
         title: "code not written yet",
         explain: "todo() stands for code not written yet: it fits any type, so the code around it checks,\n\
                   and it fails when it runs (todo(\"parse the header\") says what is missing). The REPL runs\n\
-                  it; squire check reports each one and squire build refuses them, so none ships.\n\n\
+                  it, and so does a local build; squire check lists each one. In CI (CI set) each is an error:\n\
+                  squire check fails and builds refuse them, so none ships.\n\n\
                   fn parse(text: Str) -> Doc { todo(\"parse the header\") }",
         patterns: &["marks code not written yet"],
     },
@@ -724,10 +735,12 @@ mod tests {
         let source = "fn f(a: Int) -> Int {\n  todo()\n}\nlet x: Str = 1\nfn g() { todo(\"later\") }\n";
         let found: Vec<(u32, &str)> = check_program(source).iter().map(|d| (d.line, d.code)).collect();
         assert_eq!(found, [(2, "todo"), (4, "type-mismatch"), (5, "todo")]);
-        // squire build refuses it: none ships.
-        let err = crate::compile::module(source.split("let x").next().unwrap()).unwrap_err();
-        assert_eq!(err, format!("type error: line 2: {TODO_MESSAGE}"));
+        // A build in CI refuses it, so none ships; elsewhere it builds.
+        let unfinished = source.split("let x").next().unwrap();
+        let err = crate::compile::build(unfinished, true).unwrap_err();
+        assert_eq!(err, format!("type error: line 2: {TODO_MESSAGE} (CI refuses it)"));
         assert_eq!(Diagnostic::from_message(&err).code, "todo");
+        assert!(crate::compile::build(unfinished, false).is_ok());
     }
 
     #[test]
