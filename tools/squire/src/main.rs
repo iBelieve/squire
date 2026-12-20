@@ -82,7 +82,10 @@ fn check(args: &[String]) -> ExitCode {
         }
         if !found.is_empty() {
             status = ExitCode::from(1);
-            if !json && found.iter().all(|d| d.kind == diag::Kind::Type) {
+            // A todo() stops none of the checks.
+            let stopped =
+                found.iter().all(|d| d.kind == diag::Kind::Type) && found.iter().any(|d| d.code != "todo");
+            if !json && stopped {
                 eprintln!(
                     "{file}: the checks over the whole file run once these are fixed, so more may follow"
                 );

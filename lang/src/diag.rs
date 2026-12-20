@@ -141,10 +141,31 @@ pub fn check_program(source: &str) -> Vec<Diagnostic> {
     let prelude = parse(PRELUDE).expect("the prelude parses");
     let mut checker = Checker::default();
     checker.check_program(&prelude).expect("the prelude checks");
-    match checker.check_program_all(&program) {
+    let found = match checker.check_program_all(&program) {
         Ok(_) => Vec::new(),
         Err(errors) => errors.iter().map(Diagnostic::type_error).collect(),
+    };
+    with_todos(found, &checker)
+}
+
+/// What a `todo()` left in says: [`TODO`]'s message.
+pub const TODO_MESSAGE: &str = "todo() marks code not written yet: write it, then delete the todo()";
+
+/// `found` with an error for each `todo()` the checker saw in the last
+/// input, in line order.
+pub fn with_todos(mut found: Vec<Diagnostic>, checker: &Checker) -> Vec<Diagnostic> {
+    for &line in checker.todos() {
+        found.push(Diagnostic::new(Kind::Type, line, TODO_MESSAGE.into()));
     }
+    found.sort_by_key(|d| d.line);
+    found
+}
+
+/// The error that stops `squire build` of code with a `todo()` in it,
+/// if the checker saw one in the last input.
+pub fn todo_error(checker: &Checker) -> Option<String> {
+    let line = checker.todos().first()?;
+    Some(format!("type error: line {line}: {TODO_MESSAGE}"))
 }
 
 /// The code a message of `kind` has.
@@ -213,6 +234,24 @@ pub static OTHER: Code = Code {
 /// The codes of type errors, most specific first: the first whose pattern
 /// a message contains is its code.
 static CODES: &[Code] = &[
+    Code {
+        name: "todo",
+        title: "code not written yet",
+        explain: "todo() stands for code not written yet: it fits any type, so the code around it checks,\n\
+                  and it fails when it runs (todo(\"parse the header\") says what is missing). The REPL runs\n\
+                  it; squire check reports each one and squire build refuses them, so none ships.\n\n\
+                  fn parse(text: Str) -> Doc { todo(\"parse the header\") }",
+        patterns: &["marks code not written yet"],
+    },
+    Code {
+        name: "top-level-var",
+        title: "a component's state in a top-level var",
+        explain: "A component's file (one that names a world, uses interfaces or serves a package) has no\n\
+                  top-level var: state that any function can change, unseen by its callers, is where bugs\n\
+                  hide. Keep it in a class, and pass that to the code that changes it. Programs (top-level\n\
+                  code) and the REPL can have top-level vars.",
+        patterns: &["state a component cannot hide in a global"],
+    },
     Code {
         name: "world-export",
         title: "a world's export missing, or of the wrong type",
@@ -687,6 +726,17 @@ mod tests {
         );
         let d = Diagnostic::from_message("the world exports run, so the file needs a function run");
         assert_eq!((d.line, d.code), (1, "world-export"));
+    }
+
+    #[test]
+    fn each_todo_is_an_error_of_its_own() {
+        let source = "fn f(a: Int) -> Int {\n  todo()\n}\nlet x: Str = 1\nfn g() { todo(\"later\") }\n";
+        let found: Vec<(u32, &str)> = check_program(source).iter().map(|d| (d.line, d.code)).collect();
+        assert_eq!(found, [(2, "todo"), (4, "type-mismatch"), (5, "todo")]);
+        // squire build refuses it: none ships.
+        let err = crate::compile::module(source.split("let x").next().unwrap()).unwrap_err();
+        assert_eq!(err, format!("type error: line 2: {TODO_MESSAGE}"));
+        assert_eq!(Diagnostic::from_message(&err).code, "todo");
     }
 
     #[test]

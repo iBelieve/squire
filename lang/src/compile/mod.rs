@@ -86,6 +86,13 @@ pub fn component(source: &str) -> Result<Vec<u8>, String> {
 /// imports the console's `print` and exports `run`, `memory` and
 /// `cabi_realloc` as the component model expects.
 pub fn module(source: &str) -> Result<Vec<u8>, String> {
+    build(source, false)
+}
+
+/// Compile `source` as [`module`] does; with `unfinished`, even with a
+/// `todo()` in it (which fails when it runs), for the tests that run
+/// every built-in both ways.
+fn build(source: &str, unfinished: bool) -> Result<Vec<u8>, String> {
     // A file that names a world is a component of that world, with
     // exports and imports (`crate::module`): squire-mkimage runs those with
     // the interpreter for now. Compiled, a program is its top-level code.
@@ -117,6 +124,9 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
     checker
         .check_program(&program)
         .map_err(|e| format!("type error: {e}"))?;
+    if !unfinished && let Some(error) = crate::diag::todo_error(&checker) {
+        return Err(error);
+    }
     let rec = checker.recorded().expect("recording");
     let mut c = Compiler::new(&checker, rec, &[&prelude, &program]);
     c.program(&program)?;
@@ -136,6 +146,9 @@ pub fn world_module(
     }
     let mut checker = Checker::recording();
     let checked = crate::module::check_world(desc, &mut checker)?;
+    if let Some(error) = crate::diag::todo_error(&checker) {
+        return Err(error);
+    }
     let rec = checker.recorded().expect("recording");
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
     let mut c = Compiler::new(&checker, rec, &blocks);

@@ -631,6 +631,26 @@ pub const BUILTINS: &[Builtin] = &[
         },
     },
     Builtin {
+        name: "todo",
+        walks: false,
+        method: false,
+        compile: compiled::todo,
+        doc: "todo() or todo(note: Str)   code not written yet: fits any type, fails when it runs, and squire check and squire build report it",
+        check: |c, args| {
+            if args.len() > 1 {
+                return Err(format!("takes a note or nothing, not {} arguments", args.len()));
+            }
+            if let Some(note) = args.first() {
+                c.want(note, &Ty::Str, "the note")?;
+            }
+            Ok(c.note_todo())
+        },
+        run: |_, args| match args.first() {
+            Some(note) => Err(note.display()),
+            None => Err("not written yet".into()),
+        },
+    },
+    Builtin {
         name: "yield_now",
         walks: false,
         method: false,

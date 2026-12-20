@@ -32,7 +32,8 @@ fn engine() -> Engine {
 }
 
 fn compiled(source: &str) -> Run {
-    let wasm = match super::module(source) {
+    // A todo() runs (and fails) both ways: only building refuses it.
+    let wasm = match super::build(source, true) {
         Ok(wasm) => wasm,
         Err(e) => panic!("compiling failed: {e}\n{source}"),
     };
@@ -915,7 +916,7 @@ fn programs_cover_the_language() {
     coverage::watch();
     for (path, cases) in programs() {
         for (i, case) in cases.iter().enumerate() {
-            if let Err(e) = super::module(case) {
+            if let Err(e) = super::build(case, true) {
                 panic!("{}, case {}: {e}\n{case}", path.display(), i + 1);
             }
         }

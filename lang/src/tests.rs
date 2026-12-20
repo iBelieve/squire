@@ -3418,6 +3418,38 @@ fn functions_making_iterators_have_limits() {
     );
 }
 
+/// `todo()`: code not written yet (`squire check` and `squire build`
+/// report it: see `diag` and `compile`).
+#[test]
+fn todo_fits_any_type_and_fails_when_it_runs() {
+    // The REPL runs code with a todo() in it: only calling it fails.
+    assert_eq!(
+        eval(&["fn parse(text: Str) -> Int { todo() }"]),
+        ["parse : fn(Str) -> Int"]
+    );
+    assert_eq!(
+        eval(&["fn parse(text: Str) -> Int { todo() }", "parse(\"x\") + 1"]),
+        ["error: todo: not written yet (in parse line 1)"]
+    );
+    assert_eq!(
+        eval(&["fn f() -> List<Str> { todo(\"split it\") }", "f().len()"]),
+        ["error: todo: split it (in f line 1)"]
+    );
+    // Names around it count as used; one left alone is Nil.
+    assert_eq!(
+        eval(&["fn f(a: Int, b: Str) { let c = a; todo() }"]),
+        ["f : fn(Int, Str)"]
+    );
+    assert_eq!(
+        eval(&["todo(1)"]),
+        ["type error: todo: the note should be Str, not Int"]
+    );
+    assert_eq!(
+        eval(&["todo(\"a\", \"b\")"]),
+        ["type error: todo: takes a note or nothing, not 2 arguments"]
+    );
+}
+
 /// The checker's own rules, so that no linter is needed on top: each
 /// is an error, never a warning.
 #[test]

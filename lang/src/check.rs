@@ -27,8 +27,8 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    BinOp, Block, Callee, Expr, FnDef, ImplDef, Pattern, Piece, Stmt, StmtKind, Target, TraitDef, TypeBody,
-    TypeDef, TypeExpr, UnOp,
+    BinOp, Block, Callee, Expr, FnDef, ImplDef, Mutable, Pattern, Piece, Stmt, StmtKind, Target, TraitDef,
+    TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::builtins;
 use crate::effects::{self, Effects, Why};
@@ -278,6 +278,14 @@ impl Local {
     }
 }
 
+/// Why a component's file cannot have the top-level `var` `name`, and
+/// what to do instead.
+fn top_var_error(name: &str) -> String {
+    format!(
+        "{name} is a top-level var, state a component cannot hide in a global: keep it in a class you pass to the code that changes it"
+    )
+}
+
 /// An integer literal (or pattern), whose type is known only once the
 /// whole input is checked: then it must fit that type, and the
 /// interpreter is told which it is.
@@ -407,6 +415,9 @@ pub struct Checker {
     /// Why the top-level code being checked must not suspend, if it must
     /// not: a module's.
     pub top_never: Option<String>,
+    /// Whether a top-level `var` is an error: in a component's file,
+    /// whose state is not hidden in globals its functions change.
+    pub no_top_vars: bool,
     /// While checking for every error (`check_program_all`): the errors
     /// found so far, each with its line. A top-level statement with an
     /// error is skipped, and checking goes on with the next.
@@ -418,6 +429,13 @@ pub struct Checker {
     sites: Vec<Site>,
     /// The `await`s of this input: their lines.
     awaits: Vec<u32>,
+    /// The lines of this input's `todo()` calls: code not written yet,
+    /// which runs (and fails there) but is reported by `squire check` and
+    /// refused by `squire build`.
+    todos: Vec<u32>,
+    /// The types `todo()` calls gave: any the code does not pin down are
+    /// `Nil` (a function whose body is only `todo()`, say).
+    todo_types: Vec<Ty>,
     /// Results of functions of this input called before their bodies
     /// were checked, unknown then, with the callee and the line.
     unknown_results: Vec<(Ty, Rc<str>, u32)>,
@@ -687,6 +705,8 @@ impl Checker {
         self.fns.clear();
         self.sites.clear();
         self.awaits.clear();
+        self.todos.clear();
+        self.todo_types.clear();
         self.unknown_results.clear();
         self.under.clear();
         self.top_loops = 0;
@@ -777,6 +797,13 @@ impl Checker {
         used_at: &mut BTreeMap<Rc<str>, (usize, String)>,
     ) -> Checked<(Shown, Option<Ty>)> {
         self.line = stmt.line;
+        if let StmtKind::Let(name, _, _, Mutable(true)) = &stmt.kind
+            && self.no_top_vars
+        {
+            // Checked as it is all the same, so its users get no errors
+            // of their own.
+            self.strict.push((stmt.line, top_var_error(name)));
+        }
         self.uses.clear();
         // The globals this statement defines whose code reads what
         // it uses again later; none if code it stores could be
@@ -1556,6 +1583,29 @@ impl Checker {
         Ok(())
     }
 
+    /// A `todo()` call, on the line being checked. The names defined
+    /// around it count as used: the code that will use them is what is
+    /// not written yet, and the todo is reported already.
+    pub fn note_todo(&mut self) -> Ty {
+        let ty = self.fresh();
+        self.todo_types.push(ty.clone());
+        if self.todos.last() != Some(&self.line) {
+            self.todos.push(self.line);
+        }
+        for scope in &mut self.scopes {
+            for local in scope.values_mut() {
+                local.used = true;
+            }
+        }
+        ty
+    }
+
+    /// The lines of the last input's `todo()` calls, in the order they
+    /// were checked.
+    pub fn todos(&self) -> &[u32] {
+        &self.todos
+    }
+
     pub fn fresh(&mut self) -> Ty {
         self.subst.push(None);
         self.ints.push(false);
@@ -1614,11 +1664,16 @@ impl Checker {
     }
 
     /// Once everything is checked: integer unknowns left unsolved are
-    /// `Int`, and each literal must fit its type.
+    /// `Int`, `todo()`'s are `Nil`, and each literal must fit its type.
     fn settle_ints(&mut self) -> Checked<()> {
         for v in 0..self.subst.len() {
             if self.ints[v] && self.subst[v].is_none() {
                 self.subst[v] = Some(Ty::Int);
+            }
+        }
+        for ty in std::mem::take(&mut self.todo_types) {
+            if let Ty::Var(v) = self.resolve(&ty) {
+                self.subst[v as usize] = Some(Ty::Nil);
             }
         }
         for literal in &self.literals {
