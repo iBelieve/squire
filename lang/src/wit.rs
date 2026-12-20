@@ -75,8 +75,14 @@ pub fn world_in(
 pub fn diagnostics(source: &str, wit_dir: &Path) -> Result<Vec<crate::diag::Diagnostic>, String> {
     let (resolve, packages) = load_wits_for(&[wit_dir], own_package(source).ok().flatten().as_deref())?;
     let desc = match header(source) {
+        // Which exports suspend comes from checking the code, which stops
+        // at its first error: if it has one, check it for every error
+        // with no export taken to suspend.
         Ok((Header::Service(package, uses), _)) => {
-            service_in(source, "the file", resolve, &package, &uses, false).map(|s| s.desc)
+            match service_in(source, "the file", resolve.clone(), &package, &uses, true) {
+                Ok(service) => Ok(service.desc),
+                Err(_) => service_in(source, "the file", resolve, &package, &uses, false).map(|s| s.desc),
+            }
         }
         _ => world_in(source, resolve, &packages).map(|(_, _, desc, _)| desc),
     };

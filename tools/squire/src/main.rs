@@ -12,7 +12,10 @@
 //! against the WIT files in `--wit` (default `wit`). It prints
 //! every error, a line each (`file:3: type error[unused-name]: ...`), or
 //! with `--json` one JSON object a line, and exits with 1 if there were
-//! any (2 if a file could not be read).
+//! any (2 if a file could not be read). Each top-level definition shows
+//! its first error (and the unused names and the like found before it);
+//! the checks over a whole file (which calls need `await`, say) run once
+//! it has no other errors, so fixing these can show more.
 
 use lang::diag::{self, Diagnostic};
 use std::path::PathBuf;
@@ -79,6 +82,11 @@ fn check(args: &[String]) -> ExitCode {
         }
         if !found.is_empty() {
             status = ExitCode::from(1);
+            if !json && found.iter().all(|d| d.kind == diag::Kind::Type) {
+                eprintln!(
+                    "{file}: the checks over the whole file run once these are fixed, so more may follow"
+                );
+            }
         }
     }
     status
@@ -160,6 +168,13 @@ mod tests {
                 ("let s: Str = 2", "type-mismatch")
             ]
         );
+        // An export that waits is an async func: no error.
+        let waits = todo.replace(
+            "    fn all() -> Result<List<Item>, Str> {\n",
+            "    fn all() -> Result<List<Item>, Str> {\n        await yield_now()\n",
+        );
+        assert_ne!(waits, todo);
+        assert_eq!(check_source(&waits, &wit()).unwrap(), []);
         // A world's export missing, on the line that names the world.
         let found = check_source("world squire:console/app\nfn helper() -> Int { 1 }\n", &wit()).unwrap();
         assert_eq!(

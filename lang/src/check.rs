@@ -663,6 +663,12 @@ impl Checker {
     /// a top-level statement (a function, say) with an error is skipped,
     /// and the next is checked. The errors come in line order. On success
     /// its globals are defined; on failure nothing changes.
+    ///
+    /// The checks over the whole input (which calls need `await`, integer
+    /// literals that fit no type, trait obligations, Iters that recurse)
+    /// run only once no statement has an error: a skipped statement
+    /// leaves them too little to go on, and they would report errors that
+    /// only follow from it.
     pub fn check_program_all(&mut self, program: &Block) -> Result<Vec<Shown>, Vec<TypeError>> {
         self.collected = Some(Vec::new());
         let result = self.check_top(program);
@@ -885,6 +891,9 @@ impl Checker {
         let line = self.line;
         if let Some(found) = &mut self.collected {
             found.push((line, error));
+            // Errors found in it before this one (a nested function's
+            // unused local, say) stand too.
+            found.append(&mut self.strict);
         }
         self.scopes.clear();
         self.strict.clear();
@@ -897,11 +906,26 @@ impl Checker {
         self.lent_places.clear();
         self.walked.clear();
         self.clear_generics();
+        // A type of any type, `<T> T`: each use gets a fresh one, so no
+        // two uses can disagree about it.
         if matches!(stmt.kind, StmtKind::Let(..) | StmtKind::Unpack(..)) {
             for name in defined_names(&stmt.kind) {
                 if !self.globals.contains_key(name) {
-                    let ty = self.fresh();
-                    let _ = self.define(name, ty, Kind::Let);
+                    self.globals.insert(
+                        name.clone(),
+                        Global {
+                            scheme: Scheme {
+                                params: Rc::new([Rc::from("T")]),
+                                bounds: Rc::new([Rc::new([]) as Rc<[Rc<str>]>]),
+                                ty: Ty::Param(0),
+                                effects: 0,
+                            },
+                            kind: Kind::Let,
+                            uses: BTreeSet::new(),
+                            static_fn: false,
+                            owns: Rc::new([]),
+                        },
+                    );
                 }
             }
         }
@@ -3423,10 +3447,12 @@ impl Checker {
         }
     }
 
-    /// Close the innermost scope: what moved in it is gone with it, and
-    /// each local in it must have been read, and each `var` changed.
-    fn pop_scope(&mut self) {
-        if let Some(scope) = self.scopes.last() {
+    /// Close the innermost scope: what moved in it is gone with it. If
+    /// it was checked to its end (`checked`), its locals nothing used,
+    /// or vars never changed, are errors; after an error they may only
+    /// look unused because the check stopped early.
+    fn pop_scope(&mut self, checked: bool) {
+        if let Some(scope) = self.scopes.last().filter(|_| checked) {
             for (name, local) in scope {
                 if is_ignored(name) || &**name == "self" {
                     continue;
@@ -3882,7 +3908,7 @@ impl Checker {
     fn block(&mut self, block: &Block) -> Checked<Ty> {
         self.scopes.push(HashMap::new());
         let ty = self.block_in_scope(block);
-        self.pop_scope();
+        self.pop_scope(ty.is_ok());
         ty
     }
 
@@ -4315,7 +4341,7 @@ impl Checker {
         let body = self.block_in_scope(&def.body);
         self.walked = walked;
         self.diverges = diverges;
-        self.pop_scope();
+        self.pop_scope(body.is_ok());
         self.fns.pop();
         self.under = under;
         let body = body?;
@@ -4712,7 +4738,7 @@ impl Checker {
                     let body = c
                         .in_loop(|c| c.block(body))
                         .and_then(|ty| c.block_value_unused(body, &ty));
-                    c.pop_scope();
+                    c.pop_scope(body.is_ok());
                     if walking {
                         c.walked.pop();
                     }
@@ -4792,7 +4818,7 @@ impl Checker {
                         c.consume(&arm.body, &ty)?;
                         Ok(ty)
                     });
-                    c.pop_scope();
+                    c.pop_scope(ty.is_ok());
                     if pushed {
                         c.lent_places.pop();
                     }

@@ -154,8 +154,23 @@ pub fn classify(kind: Kind, message: &str) -> &'static Code {
     }
     CODES
         .iter()
-        .find(|code| code.patterns.iter().any(|p| message.contains(p)))
+        .find(|code| code.patterns.iter().any(|p| contains_words(message, p)))
         .unwrap_or(&OTHER)
+}
+
+/// Whether `message` has `pattern` in it, and not as part of a longer
+/// name: `resource` is in "a resource cannot", not in "resource_count is
+/// not defined". A message holds the program's names, so a code must
+/// not depend on them.
+fn contains_words(message: &str, pattern: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let starts_word = pattern.starts_with(word);
+    let ends_word = pattern.ends_with(word);
+    message.match_indices(pattern).any(|(at, _)| {
+        let before = message[..at].chars().next_back();
+        let after = message[at + pattern.len()..].chars().next();
+        !(starts_word && before.is_some_and(word)) && !(ends_word && after.is_some_and(word))
+    })
 }
 
 /// The code named `name`.
@@ -391,6 +406,7 @@ static CODES: &[Code] = &[
                   closure, held by a class, kept in a global by a function, or left without an owner.",
         patterns: &[
             "resource",
+            "resources",
             "is a global, which the session keeps",
             "would end with",
             "is made just for this",
@@ -691,6 +707,15 @@ mod tests {
                 (5, "var-never-changes")
             ]
         );
+        // Each use of it, whatever its type.
+        let source = "let y = nope\nfn c() -> Int { y + 1 }\nfn d() -> Str { y }\n";
+        let found: Vec<(u32, &str)> = check_program(source).iter().map(|d| (d.line, d.code)).collect();
+        assert_eq!(found, [(1, "undefined")]);
+        // An error found in a function before the one that ends its check.
+        let source =
+            "fn f() -> Int {\n  fn g() -> Int {\n    let x = 1\n    2\n  }\n  let _ = g()\n  \"s\"\n}\n";
+        let found: Vec<(u32, &str)> = check_program(source).iter().map(|d| (d.line, d.code)).collect();
+        assert_eq!(found, [(3, "unused-name"), (7, "type-mismatch")]);
         let syntax = check_program("fn f( {");
         assert_eq!(
             (syntax.len(), syntax[0].kind, syntax[0].code),
