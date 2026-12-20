@@ -1554,6 +1554,647 @@ fn a_world_s_resources_drop_as_in_the_repl() {
     );
 }
 
+// Resources across the boundary (`lang/worlds/res.sq`): the host's
+// tallies, which the file imports, and the file's counters and files,
+// which it exports. Both ways, what the host and the file print shows
+// when each resource drops, and must be the same.
+
+/// An argument for a step of the resource test.
+#[derive(Clone, Copy)]
+enum RArg {
+    U32(u32),
+    U64(u64),
+    Str(&'static str),
+    /// What step `i` gave: a resource, moved or lent as the export's
+    /// parameter says.
+    Res(usize),
+}
+
+/// A call of an export (by its WIT name), or of the host's own:
+/// "new-tally" (a tally of the host's), "drop" (drop a resource a step
+/// gave the host).
+type RStep = (&'static str, Vec<RArg>);
+
+/// A borrow handle of the host's tally, in the interpreter's harness.
+const BORROWED: u32 = 0x8000_0000;
+
+/// The host's tallies.
+#[derive(Default)]
+struct Tallies {
+    totals: std::collections::BTreeMap<u32, u32>,
+    next: u32,
+}
+
+impl Tallies {
+    fn make(&mut self, start: u32, lines: &mut Vec<String>) -> u32 {
+        self.next += 1;
+        self.totals.insert(self.next, start);
+        lines.push(format!("host: tally {} at {start}", self.next));
+        self.next
+    }
+
+    fn add(&mut self, rep: u32, n: u32, lines: &mut Vec<String>) -> u32 {
+        let total = self.totals.get_mut(&rep).expect("a live tally");
+        *total += n;
+        lines.push(format!("host: tally {rep} + {n} = {total}"));
+        *total
+    }
+
+    fn drop(&mut self, rep: u32, lines: &mut Vec<String>) {
+        self.totals.remove(&rep).expect("a live tally");
+        lines.push(format!("host: tally {rep} dropped"));
+    }
+}
+
+fn res_source() -> String {
+    std::fs::read_to_string(world_dir().join("res.sq")).unwrap()
+}
+
+/// The resource test interpreted: the host's handles are the tallies'
+/// numbers (with [`BORROWED`] set when lent), and the file's are its
+/// representations plus 1000.
+fn res_interpreted(source: &str, steps: &[RStep]) -> Vec<String> {
+    use crate::abi::{Abi, AbiType, imported_handle, imported_resource};
+    use crate::module::{Boundary, Intrinsics};
+    use crate::value::Value;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Handles;
+    impl Intrinsics for Handles {
+        fn resource_new(&mut self, _: u32, rep: u32) -> Result<u32, String> {
+            Ok(rep + 1000)
+        }
+        fn resource_rep(&mut self, _: u32, handle: u32) -> Result<u32, String> {
+            Ok(handle - 1000)
+        }
+        fn resource_drop(&mut self, _: u32, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let (_, _, desc, _) = crate::wit::world(source, &world_dir()).expect("the world");
+    let desc = Rc::new(desc);
+    let lines = Rc::new(RefCell::new(Vec::<String>::new()));
+    let tallies = Rc::new(RefCell::new(Tallies::default()));
+    let mut module = crate::module::Module::check(&desc).unwrap_or_else(|e| panic!("it checks: {e}"));
+    let host: Rc<crate::interp::HostFn> = {
+        let (desc, lines, tallies) = (desc.clone(), lines.clone(), tallies.clone());
+        Rc::new(move |import, args: Vec<Value>| {
+            let func = &desc.imports[import as usize];
+            let mut lines = lines.borrow_mut();
+            let mut tallies = tallies.borrow_mut();
+            let handle = |v: &Value| imported_handle("Tally", v).expect("a tally");
+            let int = |v: &Value| v.int().expect("an int").1 as u32;
+            let u32_value = |n: u32| Value::of_int(crate::types::Width::U32, n.into()).unwrap();
+            let result = match (func.interface.as_deref(), func.name.as_str()) {
+                (Some("console"), "print") => {
+                    lines.push(args[0].display());
+                    Value::Nil
+                }
+                (_, "new") => imported_resource("Tally", tallies.make(int(&args[0]), &mut lines)),
+                (_, "add") => u32_value(tallies.add(handle(&args[0]) & !BORROWED, int(&args[1]), &mut lines)),
+                (_, "absorb") => {
+                    let other = handle(&args[1]);
+                    let n = tallies.totals[&other];
+                    tallies.drop(other, &mut lines);
+                    u32_value(tallies.add(handle(&args[0]) & !BORROWED, n, &mut lines))
+                }
+                (_, "peek") => u32_value(tallies.totals[&(handle(&args[0]) & !BORROWED)]),
+                (_, "drop") => {
+                    let h = handle(&args[0]);
+                    if h & BORROWED == 0 {
+                        tallies.drop(h, &mut lines);
+                    }
+                    Value::Nil
+                }
+                (_, "tallies") => Value::list(
+                    (0..int(&args[0]))
+                        .map(|_| imported_resource("Tally", tallies.make(0, &mut lines)))
+                        .collect(),
+                ),
+                (_, "named") => {
+                    let tally = imported_resource("Tally", tallies.make(7, &mut lines));
+                    let fields: Vec<(Rc<str>, Value)> =
+                        vec![("name".into(), args[0].clone()), ("tally".into(), tally)];
+                    Value::Record(Rc::new(crate::value::Record {
+                        name: "Pair".into(),
+                        fields: fields.into(),
+                        owns: true,
+                    }))
+                }
+                (_, "maybe") => match args[0] {
+                    Value::Bool(true) => Value::Case(
+                        "Some".into(),
+                        Some(crate::value::Held::new(imported_resource(
+                            "Tally",
+                            tallies.make(3, &mut lines),
+                        ))),
+                    ),
+                    _ => Value::Case("None".into(), None),
+                },
+                (_, "sum") => {
+                    let Value::List(ts) = &args[0] else {
+                        panic!("a list")
+                    };
+                    let mut sum = 0;
+                    for t in ts.borrow().iter() {
+                        let h = handle(t);
+                        sum += tallies.totals[&h];
+                        tallies.drop(h, &mut lines);
+                    }
+                    u32_value(sum)
+                }
+                (_, name) => panic!("no import {name}"),
+            };
+            // Through the boundary, as the import's result.
+            Ok(match &func.result {
+                Some(ty) => through(&desc, ty, &result).expect("a result of its type"),
+                None => result,
+            })
+        })
+    };
+    let print: Rc<dyn Fn(&str)> = {
+        let lines = lines.clone();
+        Rc::new(move |line: &str| lines.borrow_mut().extend(line.lines().map(without_place)))
+    };
+    let abi = Abi { defs: &desc.types };
+    let mut mem = Scratch::default();
+    // What each step gave the host: a handle, or a value.
+    let mut results: Vec<Result<u32, Value>> = Vec::new();
+    let mut started = false;
+    let fail = |e: String, lines: &RefCell<Vec<String>>| {
+        lines.borrow_mut().push(without_place(&e));
+        lines.borrow_mut().push("trap".into());
+    };
+    for (name, args) in steps {
+        match *name {
+            "new-tally" => {
+                let RArg::U32(start) = args[0] else {
+                    panic!("a start")
+                };
+                results.push(Ok(tallies.borrow_mut().make(start, &mut lines.borrow_mut())));
+                continue;
+            }
+            "drop" => {
+                let RArg::Res(i) = args[0] else {
+                    panic!("a resource")
+                };
+                let Ok(handle) = results[i] else {
+                    panic!("a handle")
+                };
+                if handle >= 1000 {
+                    let t = desc.exported_resources().next().expect("one").0;
+                    let (t, name) = desc
+                        .exported_resources()
+                        .find(|(t, _)| module.tables.get(*t, handle - 1000).is_ok())
+                        .unwrap_or((t, ""));
+                    if let Err(e) = module.dtor(t, name, handle - 1000) {
+                        fail(e, &lines);
+                        break;
+                    }
+                } else {
+                    tallies.borrow_mut().drop(handle, &mut lines.borrow_mut());
+                }
+                results.push(Err(Value::Nil));
+                continue;
+            }
+            _ => {}
+        }
+        if !started {
+            started = true;
+            if let Err(e) = module.start(host.clone(), print.clone()) {
+                fail(e, &lines);
+                break;
+            }
+        }
+        let index = desc
+            .exports
+            .iter()
+            .position(|f| f.squire_name(&desc) == res_export(name))
+            .unwrap_or_else(|| panic!("no export {name}"));
+        let func = desc.exports[index].clone();
+        let mut values = Vec::new();
+        for (ty, arg) in func.params.iter().zip(args) {
+            values.push(match (*arg, ty) {
+                (RArg::U32(n), _) => Value::of_int(crate::types::Width::U32, n.into()).unwrap(),
+                (RArg::U64(n), _) => Value::of_bits(crate::types::Width::U64, n),
+                (RArg::Str(s), _) => Value::str(s),
+                (RArg::Res(i), ty) => {
+                    let Ok(handle) = results[i] else {
+                        panic!("a handle")
+                    };
+                    let bits = match ty {
+                        AbiType::Borrow(t) if handle >= 1000 => {
+                            let _ = t;
+                            handle - 1000
+                        }
+                        AbiType::Borrow(_) => handle | BORROWED,
+                        _ => handle,
+                    };
+                    let mut boundary = Boundary {
+                        mem: &mut mem,
+                        tables: &mut module.tables,
+                        intrinsics: &mut Handles,
+                    };
+                    abi.lift_flat(&mut boundary, ty, &mut &[u64::from(bits)][..], false)
+                        .expect("a resource")
+                }
+            });
+        }
+        let outcome = module.call(index, values).and_then(|value| match &func.result {
+            Some(ty @ (AbiType::Own(_) | AbiType::Borrow(_))) => {
+                let mut boundary = Boundary {
+                    mem: &mut mem,
+                    tables: &mut module.tables,
+                    intrinsics: &mut Handles,
+                };
+                let mut flat = Vec::new();
+                abi.lower_flat(&mut boundary, ty, &value, &mut flat, &mut Vec::new())
+                    .map_err(|e| format!("{}: its result: {e}", func.name))?;
+                Ok(Ok(flat[0] as u32))
+            }
+            Some(ty) => {
+                let value =
+                    through(&desc, ty, &value).map_err(|e| format!("{}: its result: {e}", func.name))?;
+                lines.borrow_mut().push(format!("{name} gave {}", value.repr()));
+                Ok(Err(value))
+            }
+            None => Ok(Err(value)),
+        });
+        match outcome {
+            Ok(result) => results.push(result),
+            Err(e) => {
+                fail(e, &lines);
+                break;
+            }
+        }
+    }
+    lines.borrow().clone()
+}
+
+/// An export's Squire name, from the name a step calls it by.
+fn res_export(name: &str) -> String {
+    let squire = |s: &str| s.replace('-', "_");
+    if let Some(ty) = name.strip_prefix("[constructor]") {
+        return format!("{}.new", crate::module::type_name(ty));
+    }
+    if let Some(rest) = name
+        .strip_prefix("[method]")
+        .or_else(|| name.strip_prefix("[static]"))
+    {
+        let (ty, f) = rest.split_once('.').expect("type.name");
+        return format!("{}.{}", crate::module::type_name(ty), squire(f));
+    }
+    squire(name)
+}
+
+/// The resource test compiled, as a component in Wasmtime.
+fn res_compiled(source: &str, steps: &[RStep]) -> Vec<String> {
+    use wasmtime::component::{
+        Component, Linker as ComponentLinker, Resource, ResourceAny, ResourceType, Val,
+    };
+
+    struct Tally;
+
+    #[derive(Default)]
+    struct Host {
+        lines: Vec<String>,
+        tallies: Tallies,
+    }
+
+    fn own(store: &mut wasmtime::StoreContextMut<'_, Host>, rep: u32) -> Val {
+        let any =
+            ResourceAny::try_from_resource(Resource::<Tally>::new_own(rep), &mut *store).expect("a resource");
+        Val::Resource(any)
+    }
+
+    fn rep(store: &mut wasmtime::StoreContextMut<'_, Host>, val: &Val) -> (u32, bool) {
+        let Val::Resource(any) = val else {
+            panic!("a resource")
+        };
+        let owned = any.owned();
+        let r: Resource<Tally> = any.try_into_resource(&mut *store).expect("a tally");
+        (r.rep(), owned)
+    }
+
+    /// Drop the host's tally `val`, given to it.
+    fn drop_given(store: &mut wasmtime::StoreContextMut<'_, Host>, val: &Val) -> u32 {
+        let (rep, owned) = rep(store, val);
+        assert!(owned, "given for good");
+        let data = store.data_mut();
+        let total = data.tallies.totals[&rep];
+        data.tallies.drop(rep, &mut data.lines);
+        total
+    }
+
+    let wasm = crate::wit::component(source, &world_dir()).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let engine = engine();
+    let component = Component::new(&engine, &wasm).expect("the component compiles");
+    let mut linker = ComponentLinker::<Host>::new(&engine);
+    linker
+        .instance("test:res/console@0.1.0")
+        .unwrap()
+        .func_new("print", |mut store, _, params, _| {
+            let Val::String(line) = &params[0] else {
+                panic!("a string")
+            };
+            store.data_mut().lines.push(line.clone());
+            Ok(())
+        })
+        .unwrap();
+    let mut host = linker.instance("test:res/host@0.1.0").unwrap();
+    host.resource("tally", ResourceType::host::<Tally>(), |mut store, rep| {
+        let data = store.data_mut();
+        data.tallies.drop(rep, &mut data.lines);
+        Ok(())
+    })
+    .unwrap();
+    host.func_new("[constructor]tally", |mut store, _, params, results| {
+        let Val::U32(start) = params[0] else {
+            panic!("a u32")
+        };
+        let data = store.data_mut();
+        let rep = data.tallies.make(start, &mut data.lines);
+        results[0] = own(&mut store, rep);
+        Ok(())
+    })
+    .unwrap();
+    host.func_new("[method]tally.add", |mut store, _, params, results| {
+        let (rep, _) = rep(&mut store, &params[0]);
+        let Val::U32(n) = params[1] else { panic!("a u32") };
+        let data = store.data_mut();
+        results[0] = Val::U32(data.tallies.add(rep, n, &mut data.lines));
+        Ok(())
+    })
+    .unwrap();
+    host.func_new("[method]tally.absorb", |mut store, _, params, results| {
+        let (to, _) = rep(&mut store, &params[0]);
+        let n = drop_given(&mut store, &params[1]);
+        let data = store.data_mut();
+        results[0] = Val::U32(data.tallies.add(to, n, &mut data.lines));
+        Ok(())
+    })
+    .unwrap();
+    host.func_new("[static]tally.peek", |mut store, _, params, results| {
+        let (rep, _) = rep(&mut store, &params[0]);
+        results[0] = Val::U32(store.data().tallies.totals[&rep]);
+        Ok(())
+    })
+    .unwrap();
+    host.func_new("tallies", |mut store, _, params, results| {
+        let Val::U32(n) = params[0] else { panic!("a u32") };
+        let mut items = Vec::new();
+        for _ in 0..n {
+            let data = store.data_mut();
+            let rep = data.tallies.make(0, &mut data.lines);
+            items.push(own(&mut store, rep));
+        }
+        results[0] = Val::List(items);
+        Ok(())
+    })
+    .unwrap();
+    host.func_new("named", |mut store, _, params, results| {
+        let data = store.data_mut();
+        let rep = data.tallies.make(7, &mut data.lines);
+        let tally = own(&mut store, rep);
+        results[0] = Val::Record(vec![("name".into(), params[0].clone()), ("tally".into(), tally)]);
+        Ok(())
+    })
+    .unwrap();
+    host.func_new("maybe", |mut store, _, params, results| {
+        results[0] = Val::Option(match params[0] {
+            Val::Bool(true) => {
+                let data = store.data_mut();
+                let rep = data.tallies.make(3, &mut data.lines);
+                Some(Box::new(own(&mut store, rep)))
+            }
+            _ => None,
+        });
+        Ok(())
+    })
+    .unwrap();
+    host.func_new("sum", |mut store, _, params, results| {
+        let Val::List(ts) = &params[0] else {
+            panic!("a list")
+        };
+        let mut sum = 0;
+        for t in ts {
+            sum += drop_given(&mut store, t);
+        }
+        results[0] = Val::U32(sum);
+        Ok(())
+    })
+    .unwrap();
+    let mut store = wasmtime::Store::new(&engine, Host::default());
+    let instance = linker
+        .instantiate(&mut store, &component)
+        .expect("it instantiates");
+    let api = instance
+        .get_export_index(&mut store, None, "test:res/api@0.1.0")
+        .expect("the api");
+    let mut results: Vec<Val> = Vec::new();
+    for (name, args) in steps {
+        match *name {
+            "new-tally" => {
+                let RArg::U32(start) = args[0] else {
+                    panic!("a start")
+                };
+                let mut cx = wasmtime::AsContextMut::as_context_mut(&mut store);
+                let data = cx.data_mut();
+                let rep = data.tallies.make(start, &mut data.lines);
+                results.push(own(&mut cx, rep));
+                continue;
+            }
+            "drop" => {
+                let RArg::Res(i) = args[0] else {
+                    panic!("a resource")
+                };
+                let Val::Resource(any) = &results[i] else {
+                    panic!("a resource")
+                };
+                if any.resource_drop(&mut store).is_err() {
+                    store.data_mut().lines.push("trap".into());
+                    break;
+                }
+                results.push(Val::Bool(false));
+                continue;
+            }
+            _ => {}
+        }
+        let index = instance
+            .get_export_index(&mut store, Some(&api), name)
+            .unwrap_or_else(|| panic!("no export {name}"));
+        let func = instance.get_func(&mut store, index).expect("a function");
+        let args: Vec<Val> = args
+            .iter()
+            .map(|a| match *a {
+                RArg::U32(n) => Val::U32(n),
+                RArg::U64(n) => Val::U64(n),
+                RArg::Str(s) => Val::String(s.into()),
+                RArg::Res(i) => results[i].clone(),
+            })
+            .collect();
+        let mut out = vec![Val::Bool(false); func.ty(&store).results().len()];
+        match func.call(&mut store, &args, &mut out) {
+            Ok(()) => {
+                let result = out.pop().unwrap_or(Val::Bool(false));
+                if !out.is_empty() || !matches!(result, Val::Resource(_) | Val::Bool(false)) {
+                    let shown = match &result {
+                        Val::U32(n) => n.to_string(),
+                        Val::U64(n) => n.to_string(),
+                        Val::String(s) => format!("{s:?}"),
+                        other => format!("{other:?}"),
+                    };
+                    store.data_mut().lines.push(format!("{name} gave {shown}"));
+                }
+                results.push(result);
+            }
+            Err(_) => {
+                store.data_mut().lines.push("trap".into());
+                break;
+            }
+        }
+    }
+    store.into_data().lines
+}
+
+/// The resource test both ways: what it printed.
+fn res_agree(source: &str, steps: &[RStep]) -> Vec<String> {
+    let interpreted = {
+        let source = source.to_string();
+        let steps = steps.to_vec();
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || res_interpreted(&source, &steps))
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let compiled = res_compiled(source, steps);
+    assert_eq!(
+        interpreted, compiled,
+        "interpreted (left) and compiled (right) differ"
+    );
+    compiled
+}
+
+#[test]
+fn a_world_passes_resources_both_ways() {
+    use RArg::*;
+    let steps: Vec<RStep> = vec![
+        ("run", vec![]),
+        ("new-tally", vec![U32(40)]),
+        ("peek", vec![Res(1)]),
+        ("keep", vec![Res(1)]),
+        ("make-tally", vec![U32(9)]),
+        ("keep", vec![Res(4)]),
+        ("forget", vec![]),
+        ("[constructor]counter", vec![U64(5)]),
+        ("[method]counter.add", vec![Res(7), U64(3)]),
+        ("total", vec![Res(7)]),
+        ("[static]counter.zero", vec![]),
+        ("give-back", vec![Res(7)]),
+        ("total", vec![Res(10)]),
+        ("drop", vec![Res(10)]),
+        ("[constructor]file", vec![Str("a.txt")]),
+        ("[constructor]file", vec![Str("b.txt")]),
+        ("[method]file.name", vec![Res(14)]),
+        ("drop", vec![Res(14)]),
+        ("close", vec![Res(15)]),
+        ("make-tally", vec![U32(1)]),
+        ("drop", vec![Res(19)]),
+    ];
+    let printed = res_agree(&res_source(), &steps);
+    let expected = [
+        // run: tally 2 goes to tally 1; the list of three to sum; the
+        // Some's tally at its arm's end; t and n at run's end, the last
+        // first.
+        "host: tally 1 at 5",
+        "host: tally 1 + 2 = 7",
+        "added: 7",
+        "host: tally 2 at 10",
+        "host: tally 2 dropped",
+        "host: tally 1 + 10 = 17",
+        "absorbed: 17",
+        "peeked: 17",
+        "host: tally 3 at 0",
+        "host: tally 4 at 0",
+        "host: tally 5 at 0",
+        "host: tally 3 + 1 = 1",
+        "host: tally 4 + 1 = 1",
+        "host: tally 5 + 1 = 1",
+        "host: tally 3 dropped",
+        "host: tally 4 dropped",
+        "host: tally 5 dropped",
+        "sum: 3",
+        "host: tally 6 at 7",
+        "host: tally 6 + 1 = 8",
+        "n: 8",
+        "host: tally 7 at 3",
+        "host: tally 7 + 0 = 3",
+        "maybe: 3",
+        "host: tally 7 dropped",
+        "none",
+        "run ends",
+        "host: tally 6 dropped",
+        "host: tally 1 dropped",
+        // A tally lent stays the host's; one given is kept, until kept
+        // again or forgotten.
+        "host: tally 8 at 40",
+        "host: tally 8 + 0 = 40",
+        "peek gave 40",
+        "host: tally 8 + 100 = 140",
+        "keep gave 140",
+        "host: tally 9 at 9",
+        "host: tally 9 + 100 = 109",
+        "host: tally 8 dropped",
+        "keep gave 109",
+        "host: tally 9 dropped",
+        // The file's counters: a class, shared with the host.
+        "[method]counter.add gave 8",
+        "total gave 8",
+        "give-back gave 9",
+        "total gave 0",
+        // The file's files: a resource, which drops when the host drops
+        // it, or once the file took it back.
+        "opening a.txt",
+        "opening b.txt",
+        "[method]file.name gave \"a.txt\"",
+        "closing a.txt",
+        "closing it now",
+        "closing b.txt",
+        "close gave \"b.txt\"",
+        // A tally the file made, given to the host.
+        "host: tally 10 at 1",
+        "host: tally 10 dropped",
+    ];
+    assert_eq!(printed, expected);
+}
+
+#[test]
+fn a_resource_s_failing_drop_prints_and_traps() {
+    use RArg::*;
+    let source = res_source().replace(
+        "fn File.drop(self) {",
+        "fn File.drop(self) {\n    if self.name == \"bad\" { let _boom = [1][2] }",
+    );
+    let steps: Vec<RStep> = vec![
+        ("[constructor]file", vec![Str("bad")]),
+        ("drop", vec![Res(0)]),
+        ("run", vec![]),
+    ];
+    let printed = res_agree(&source, &steps);
+    assert_eq!(
+        printed,
+        [
+            "opening bad",
+            "File.drop: error: index 2 is out of range (the length is 1)",
+            "trap"
+        ]
+    );
+}
+
 #[test]
 fn an_async_export_runs_its_tasks_to_the_end() {
     let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
@@ -1588,6 +2229,60 @@ fn an_async_export_runs_its_tasks_to_the_end() {
             "trap",
         ]
     );
+}
+
+#[test]
+fn a_world_s_resources_are_checked() {
+    let source = res_source();
+    let cases = [
+        (
+            "fn keep(own t: Tally) -> U32 {\n    let total = t.add(u32(100))\n    kept = Some(t)\n    total",
+            "fn keep(t: Tally) -> U32 {\n    t.add(u32(100))",
+            "the world gives keep its parameter 1 for good: mark it own",
+        ),
+        (
+            "fn peek(t: Tally)",
+            "fn peek(own t: Tally)",
+            "the world lends peek its parameter 1: it cannot be own",
+        ),
+        (
+            "class Counter { var total: U64 }",
+            "record Counter { total: U64 }\nfn Counter.add2(self, n: U64) -> U64 { self.total + n }",
+            "the world exports the resource Counter, so the file needs a class or resource Counter",
+        ),
+        (
+            "fn Counter.zero() -> Counter {",
+            "fn Counter.zero(self) -> Counter {",
+            "the world exports Counter.zero, so the file needs a static function fn Counter.zero(...)",
+        ),
+        (
+            "fn make_tally(start: U32) -> Tally {\n    Tally(start)",
+            "fn make_tally(start: U32) -> Tally {\n    Tally { __handle: start }",
+            "Tally is a resource the world imports: make one with Tally(...), if it has a constructor",
+        ),
+        (
+            "fn peek(t: Tally) -> U32 {\n    t.add(u32(0))",
+            "fn peek(t: Tally) -> U32 {\n    t.__handle",
+            "__handle is the world's",
+        ),
+    ];
+    for (from, to, error) in cases {
+        assert!(source.contains(from), "{from}");
+        let source = source.replace(from, to);
+        // The record's add, so the file checks but for its kind.
+        let source = match to.contains("add2") {
+            true => source
+                .replace("fn Counter.add(self", "fn Counter.add0(self")
+                .replace("    self.total += n\n", "    let _ = n\n")
+                .replace("Counter.add2", "Counter.add"),
+            false => source,
+        };
+        let (_, _, desc, _) = crate::wit::world(&source, &world_dir()).expect("the world");
+        let err = crate::module::Module::check(&desc).err().expect("an error");
+        assert!(err.contains(error), "{err}");
+        let err = crate::wit::component(&source, &world_dir()).expect_err("an error");
+        assert!(err.contains(error), "{err}");
+    }
 }
 
 #[test]

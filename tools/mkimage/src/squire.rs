@@ -69,12 +69,18 @@ mod tests {
     }
 
     #[test]
-    fn worlds_squire_cannot_use_yet_are_refused() {
+    fn worlds_with_resources_are_described() {
         let (resolve, packages) = load_wit(&repo().join("wit")).unwrap();
         let world = resolve
             .select_world(&packages, Some("squire:ping/ping-app"))
             .unwrap();
-        let err = describe(&resolve, world, String::new()).err().unwrap();
-        assert!(format!("{err:#}").contains("resources yet"), "{err:#}");
+        let (desc, _) = describe(&resolve, world, String::new()).unwrap();
+        assert!(
+            desc.types
+                .iter()
+                .any(|t| matches!(t, lang::abi::TypeDef::Resource { imported: true, .. })),
+            "{:?}",
+            desc.types
+        );
     }
 }
