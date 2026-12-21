@@ -4,14 +4,14 @@
 // calls it, through a kernel link or a fused link, as init's graph
 // (system/demos.graph) says.
 //
-// Its package line and `service Pong` block define the interface, which
+// Its package line and `provide Pong` block define the interface, which
 // squire-mkimage generates the WIT of (wit/gen/squire-ping.wit).
 package squire:ping@0.1.0
 
 /// The pong service's interface. The `ping` app imports it and the `pong`
 /// component exports it, so ping can measure what a call from one component
 /// to another costs (milestone 4).
-service Pong {
+provide Pong {
     /// Do nothing: the cost of a call and nothing else.
     fn nop() {}
 

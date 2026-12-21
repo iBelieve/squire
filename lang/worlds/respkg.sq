@@ -1,11 +1,11 @@
-// A service that defines and serves resources (crate::export): a class
+// A package file that defines and serves resources (crate::export): a class
 // and a resource in its block are WIT resources, their `new` the
 // constructor, functions with `self` methods and the rest static, and a
 // resource's own `drop` stays out of the WIT.
-package test:ressvc@0.1.0
+package test:respkg@0.1.0
 
 /// Counters and files, handed out as WIT resources.
-service Store {
+provide Store {
     /// A running total: a class, so the handle and the service share it.
     class Counter { var total: U64 }
 
