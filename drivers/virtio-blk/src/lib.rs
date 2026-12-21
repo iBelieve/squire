@@ -4,11 +4,13 @@
 //!
 //! Like the entropy driver, it is an ordinary untrusted component in the
 //! `squire:block/driver` world (`wit/block.wit`): it gets the console and a
-//! virtio device (`device <- kernel virtio-blk`), and never sees a register
-//! or an address. A request is a chain of three buffers on the device's one
-//! queue: a header the device reads (what to do, and where), the data (the
-//! device writes it for a read, reads it for a write), and a status byte
-//! the device writes. The driver sends one request at a time.
+//! virtio block device (`device <- kernel virtio-blk`; its world says the
+//! import is for `virtio:blk`, and the kernel links nothing else), and
+//! never sees a register or an address. A request is a chain of three
+//! buffers on the device's one queue: a header the device reads (what to
+//! do, and where), the data (the device writes it for a read, reads it for
+//! a write), and a status byte the device writes. The driver sends one
+//! request at a time.
 
 wit_bindgen::generate!({
     path: ["../../wit/console.wit", "../../wit/virtio.wit", "../../wit/block.wit"],
@@ -22,9 +24,6 @@ use squire::virtio::device;
 use squire::virtio::dma::{self, Buffer};
 use squire::virtio::virtqueue::{Part, Queue};
 use std::cell::RefCell;
-
-/// The virtio device type of a block device.
-const BLOCK: u32 = 2;
 
 /// Feature bits (virtio 1.2, 5.2.3).
 const F_RO: u64 = 1 << 5;
@@ -71,10 +70,6 @@ thread_local! {
 impl Disk {
     /// Start the device: one queue, and the features the driver uses.
     fn open() -> Result<Disk, String> {
-        let device_type = device::device_type();
-        if device_type != BLOCK {
-            return Err(format!("not a block device: virtio type {device_type}"));
-        }
         let offered = device::features();
         let features = offered & (F_RO | F_FLUSH);
         let mut queues = device::start(features, &[QUEUE_SIZE])?;

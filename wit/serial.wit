@@ -17,7 +17,9 @@ interface port {
 /// A serial driver: drives a device the kernel gives it and serves its
 /// bytes.
 world driver {
-  include squire:hw/driver@0.1.0;
+  import squire:console/console@0.1.0;
+  @external-id("dt:arm,pl011")
+  import squire:hw/device@0.1.0;
   export port;
 }
 

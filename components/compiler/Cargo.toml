@@ -25,6 +25,9 @@ cranelift-codegen = { version = "=0.138.1", default-features = false, features =
 winch-codegen = { version = "=51.0.1", default-features = false, features = ["arm64"] }
 # Composing components (fused links between them), on the device.
 wac-graph = "0.12.1"
+# Keeping what the composed components' imports are for (src/ids.rs).
+wasm-encoder = { workspace = true, features = ["wasmparser", "component-model"] }
+wasmparser.workspace = true
 
 [dev-dependencies]
 wat = "1"
