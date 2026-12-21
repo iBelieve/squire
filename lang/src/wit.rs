@@ -47,6 +47,17 @@ pub fn world_in(
             let named = resolve
                 .select_world(packages, Some(&name))
                 .map_err(|e| format!("finding world {name}: {e:#}"))?;
+            for (key, item) in &resolve.worlds[named].imports {
+                let WorldItem::Interface { id, external_id: None, .. } = item else {
+                    continue;
+                };
+                if let Some(example) = needs_id(&resolve, *id) {
+                    return Err(format!(
+                        "world {name}: its import {} has to say what it is for, such as `@external-id(\"{example}\")`",
+                        resolve.name_world_key(key)
+                    ));
+                }
+            }
             let world = with_lifecycle(&mut resolve, named).map_err(|e| format!("world {name}: {e}"))?;
             let (desc, names) = describe(&resolve, world, source.to_string())
                 .map_err(|e| format!("world {name}: {e}"))?;
@@ -55,7 +66,7 @@ pub fn world_in(
         Header::Uses(uses) => {
             let (world, aliases) = file_world(&mut resolve, &uses, Base::App)?;
             let (desc, names) = describe_as(&resolve, world, source.to_string(), &aliases, false)?;
-            unused(&header(source)?.1, &resolve, &uses, &aliases, &desc)?;
+            unused(&header(source)?.1, &resolve, &uses, &desc)?;
             Ok((resolve, world, desc, names))
         }
         Header::Package(package, uses) => {
@@ -218,6 +229,18 @@ fn with_lifecycle(resolve: &mut Resolve, named: wit_parser::WorldId) -> Result<w
         .map_err(|e| format!("{e:#}"))
 }
 
+/// An ID that an import of `iface` could be for, if its WIT says that an
+/// import of it has to have one, by a line of its doc comment: `needs-id:
+/// virtio:rng`. (WIT has no attribute to say it with.) Without an ID,
+/// nobody would link such an import: the kernel gives a device only to one
+/// that says which device it is for.
+fn needs_id(resolve: &Resolve, iface: InterfaceId) -> Option<&str> {
+    let docs = resolve.interfaces[iface].docs.contents.as_deref()?;
+    docs.lines()
+        .find_map(|line| line.trim().strip_prefix("needs-id:"))
+        .map(str::trim)
+}
+
 /// What a file's world has besides its `use` lines' imports.
 enum Base {
     /// [`APP_WORLD`]: the file is an app.
@@ -227,8 +250,17 @@ enum Base {
 }
 
 /// Make the world of a file with `use` lines in `resolve`: `base` and
-/// each interface the lines name. Also the type name each one goes by in
-/// the file, where a line gives it one (`as Tasks`).
+/// each interface the lines name, with what a line says it is for as its
+/// `@external-id`.
+///
+/// A line's `as Tasks` is only the file's name for the interface, which it
+/// imports as itself, unless the import needs a name of its own to be told
+/// from others: when the file uses the interface on several lines, or says
+/// what this one is for. Then it is a named import (`import tablet:
+/// squire:virtio/device`), which the composition graph links by that name.
+///
+/// Also the type name each interface goes by in the file, where a line
+/// gives one to an interface imported as itself.
 fn file_world(
     resolve: &mut Resolve,
     uses: &[Use],
@@ -257,9 +289,8 @@ fn file_world(
         }
     }
     text.push_str(&format!("  export {};\n", lifecycle(resolve)?));
-    let mut aliases = HashMap::new();
-    let mut seen = HashMap::new();
-    let mut imports = Vec::new();
+    // Each interface the lines name, and what a line says of it.
+    let mut found = Vec::new();
     for one in uses {
         let at = |e: String| format!("line {}: {e}", one.line);
         let id = package(resolve, &one.package, one.version.as_deref()).map_err(at)?;
@@ -275,17 +306,55 @@ fn file_world(
                     has.join(", ")
                 )));
             };
-            if let Some(line) = seen.insert(iface, one.line) {
-                return Err(at(format!("{} is used on line {line} already", one.path(name))));
-            }
-            if let Some(alias) = alias {
-                aliases.insert(iface, alias.clone());
-            }
-            imports.push(path(resolve, id, name));
+            found.push((one, name, alias.as_ref(), id, iface));
         }
     }
-    for import in imports {
-        text.push_str(&format!("  import {import};\n"));
+    let mut aliases = HashMap::new();
+    let mut plain = HashMap::new();
+    let mut types = HashMap::new();
+    // Each line's import in the world, and what it is for.
+    let mut external_ids = Vec::new();
+    for &(one, name, alias, id, iface) in &found {
+        let at = |e: String| format!("line {}: {e}", one.line);
+        let times = found.iter().filter(|f| f.4 == iface).count();
+        if one.external_id.is_none()
+            && let Some(example) = needs_id(resolve, iface)
+        {
+            return Err(at(format!(
+                "{} has to say what it is for: add `for` and an ID to a use line of its own, such as `use {} for \"{example}\"`",
+                one.path(name),
+                one.path(name)
+            )));
+        }
+        let path = path(resolve, id, name);
+        let key = match alias {
+            Some(alias) if times > 1 || one.external_id.is_some() => {
+                let wit = crate::export::wit_name(alias).map_err(at)?;
+                text.push_str(&format!("  import {wit}: {path};\n"));
+                WorldKey::Name(wit)
+            }
+            _ => {
+                if let Some(line) = plain.insert(iface, one.line) {
+                    return Err(at(format!(
+                        "{} is used on line {line} already: to import it twice, give each a name with `as`",
+                        one.path(name)
+                    )));
+                }
+                if let Some(alias) = alias {
+                    aliases.insert(iface, alias.clone());
+                }
+                text.push_str(&format!("  import {path};\n"));
+                WorldKey::Interface(iface)
+            }
+        };
+        external_ids.push((key, &one.external_id));
+        // Two interfaces under one name would be one Squire type.
+        let ty = alias.cloned().unwrap_or_else(|| type_name(name));
+        if let Some(line) = types.insert(ty.clone(), one.line) {
+            return Err(at(format!(
+                "line {line} names an interface {ty} already: give this one another name with `as`"
+            )));
+        }
     }
     text.push_str("}\n");
     let package = resolve
@@ -294,6 +363,53 @@ fn file_world(
     let world = resolve
         .select_world(&[package], Some("file"))
         .map_err(|e| format!("the file's use lines: {e:#}"))?;
+    // Set here, not in the text: WIT drops an import's ID if an interface
+    // before it, whose types come from this one, has brought it already.
+    for (key, id) in external_ids {
+        let Some(WorldItem::Interface { external_id, .. }) = resolve.worlds[world].imports.get_mut(&key)
+        else {
+            unreachable!("the world imports what the lines name");
+        };
+        external_id.clone_from(id);
+    }
+    // Nor may a line name an interface as the world does another one: the
+    // console an app has.
+    for (key, item) in &resolve.worlds[world].imports {
+        let (WorldKey::Interface(_), WorldItem::Interface { id, .. }) = (key, item) else {
+            continue;
+        };
+        let iface = &resolve.interfaces[*id];
+        let Some(name) = iface.name.as_deref().map(type_name) else {
+            continue;
+        };
+        if !plain.contains_key(id)
+            && !iface.functions.is_empty()
+            && let Some(line) = types.get(&name)
+        {
+            return Err(format!(
+                "line {line}: the file has an interface {name} already, {}: give this one another name with `as`",
+                resolve.name_world_key(key)
+            ));
+        }
+    }
+    // Each import of an interface has resources of its own, which one
+    // Squire type cannot tell apart. (WIT may have added an import too: of
+    // an interface whose types another one uses.)
+    for (one, name, _, _, iface) in found {
+        let imports = resolve.worlds[world].imports.values();
+        let times = imports
+            .filter(|item| matches!(item, WorldItem::Interface { id, .. } if *id == iface))
+            .count();
+        let resources = resolve.interfaces[iface].types.values();
+        let mut resources = resources.filter(|t| matches!(resolve.types[**t].kind, TypeDefKind::Resource));
+        if times > 1 && resources.next().is_some() {
+            return Err(format!(
+                "line {}: {} is imported twice, and it defines resources: Squire cannot tell those of one import from the other's yet",
+                one.line,
+                one.path(name)
+            ));
+        }
+    }
     Ok((world, aliases))
 }
 
@@ -374,7 +490,7 @@ fn package_file_in(
             format!("{}:{}/{wit}{version}", name.namespace, name.name),
         );
     }
-    let make = |suspends: &dyn Fn(&str) -> bool| -> Result<(PackageFile, _), String> {
+    let make = |suspends: &dyn Fn(&str) -> bool| -> Result<PackageFile, String> {
         let mut resolve = resolve.clone();
         let wit = crate::export::wit(package, &exports, &program, suspends, path)?;
         if let Some(wit) = &wit {
@@ -422,18 +538,15 @@ fn package_file_in(
                 }
             }
         }
-        Ok((
-            PackageFile {
-                resolve,
-                world,
-                desc,
-                names,
-                wit,
-            },
-            aliases,
-        ))
+        Ok(PackageFile {
+            resolve,
+            world,
+            desc,
+            names,
+            wit,
+        })
     };
-    let (first, aliases) = make(&|_| false)?;
+    let first = make(&|_| false)?;
     // An exported function that can suspend is an `async func`.
     let globals: Vec<String> = first
         .desc
@@ -447,9 +560,9 @@ fn package_file_in(
     };
     let file = match suspending.iter().any(|s| *s) {
         false => first,
-        true => make(&|name| globals.iter().zip(&suspending).any(|(g, s)| *s && g == name))?.0,
+        true => make(&|name| globals.iter().zip(&suspending).any(|(g, s)| *s && g == name))?,
     };
-    unused(&code, &file.resolve, uses, &aliases, &file.desc)?;
+    unused(&code, &file.resolve, uses, &file.desc)?;
     Ok(file)
 }
 
@@ -460,25 +573,11 @@ pub fn load_wits_for(paths: &[&Path], skip: Option<&str>) -> Result<(Resolve, Ve
     load(paths, skip)
 }
 
-/// The type name an imported interface goes by in a file.
-fn interface_type(resolve: &Resolve, iface: InterfaceId, aliases: &HashMap<InterfaceId, String>) -> String {
-    match aliases.get(&iface) {
-        Some(alias) => alias.clone(),
-        None => type_name(resolve.interfaces[iface].name.as_deref().unwrap_or_default()),
-    }
-}
-
 /// Check a file's `use` lines against what it calls: an error for a
 /// line the file calls nothing of (a file asks for no more than it
 /// needs), and for a call of an interface the file does not use, saying
 /// which line to add.
-fn unused(
-    body: &str,
-    resolve: &Resolve,
-    uses: &[Use],
-    aliases: &HashMap<InterfaceId, String>,
-    desc: &Descriptor,
-) -> Result<(), String> {
+fn unused(body: &str, resolve: &Resolve, uses: &[Use], desc: &Descriptor) -> Result<(), String> {
     use crate::lexer::Tok;
     // A file that does not lex fails to check, with a better message.
     let Some(tokens) = crate::export::code_tokens(body) else {
@@ -490,10 +589,8 @@ fn unused(
             .any(|w| matches!(&w[0].tok, Tok::Ident(name) if **name == *ty) && w[1].tok == Tok::Dot)
     };
     for one in uses {
-        let id = package(resolve, &one.package, one.version.as_deref())?;
-        for (name, _) in &one.interfaces {
-            let iface = resolve.packages[id].interfaces[name.as_str()];
-            let ty = interface_type(resolve, iface, aliases);
+        for (name, alias) in &one.interfaces {
+            let ty = alias.clone().unwrap_or_else(|| type_name(name));
             if !called(&ty) {
                 return Err(format!(
                     "line {}: the file uses {} but never calls it ({ty}.name(...)): take the use line out, so the file asks only for what it needs",

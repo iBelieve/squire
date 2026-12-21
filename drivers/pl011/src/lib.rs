@@ -4,11 +4,12 @@
 //! It is in the `squire:serial/driver` world (`wit/serial.wit`): all it
 //! gets from the kernel is the console to log on and a device
 //! (`squire:hw/device` in `wit/hw.wit`), which init's composition graph
-//! links to the UART (`device <- kernel uart`). The device is the UART's
-//! registers, as many of them as the kernel shares (it keeps the line
-//! setup for its own console), and its interrupt line. With them it serves
-//! `squire:serial/port`: `read` waits for the interrupt and returns what
-//! was typed, `write` sends bytes.
+//! links to the UART (`device <- kernel uart`). Its world says that import
+//! is for a PL011 (`dt:arm,pl011`), and the kernel links it to nothing
+//! else. The device is the UART's registers, as many of them as the kernel
+//! shares (it keeps the line setup for its own console), and its interrupt
+//! line. With them it serves `squire:serial/port`: `read` waits for the
+//! interrupt and returns what was typed, `write` sends bytes.
 //!
 //! A driver that crashes must not take the system down, so this one can
 //! crash on purpose: typing Ctrl-\ makes it trap. The kernel then restarts
@@ -64,10 +65,6 @@ thread_local! {
 impl Uart {
     /// Take the device and turn on its receive interrupts.
     fn open() -> Uart {
-        let compatible = device::compatible();
-        if compatible != "arm,pl011" {
-            panic!("not a PL011: {compatible}");
-        }
         let uart = Uart {
             registers: device::mmio(),
             interrupt: device::interrupt(),

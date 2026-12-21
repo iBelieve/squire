@@ -3,11 +3,12 @@
 //!
 //! It is in the `squire:net/driver` world (`wit/net.wit`): all it gets from
 //! the kernel is the console to log on and a virtio network card, which
-//! init's graph links to it (`device <- kernel virtio-net`). As with every
-//! virtio driver, the kernel owns the card's queues and the memory it
-//! reads and writes: the driver hands it buffers by handle, and never sees
-//! an address. With that it serves `squire:net/link`: Ethernet frames in
-//! and out, for the network stack (`components/netstack`).
+//! init's graph links to it (`device <- kernel virtio-net`; its world says
+//! the import is for `virtio:net`, and the kernel links nothing else). As
+//! with every virtio driver, the kernel owns the card's queues and the
+//! memory it reads and writes: the driver hands it buffers by handle, and
+//! never sees an address. With that it serves `squire:net/link`: Ethernet
+//! frames in and out, for the network stack (`components/netstack`).
 //!
 //! The card has a receive queue, which the driver keeps full of empty
 //! buffers for the card to fill, and a transmit queue, which takes a
@@ -32,9 +33,6 @@ use squire::virtio::device;
 use squire::virtio::dma::{self, Buffer};
 use squire::virtio::virtqueue::{Part, Queue, Used};
 use std::cell::RefCell;
-
-/// The virtio device type of a network card.
-const NETWORK: u32 = 1;
 
 /// Feature bit: the card has a MAC address in its configuration.
 const F_MAC: u64 = 1 << 5;
@@ -77,10 +75,6 @@ impl Nic {
     /// Start the card: its MAC address, a receive and a transmit queue,
     /// and the receive queue filled with buffers.
     fn open() -> Result<Nic, String> {
-        let device_type = device::device_type();
-        if device_type != NETWORK {
-            return Err(format!("not a network card: virtio type {device_type}"));
-        }
         if device::features() & F_MAC == 0 {
             return Err("the network card has no MAC address".into());
         }

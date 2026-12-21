@@ -23,7 +23,9 @@ interface link {
 /// A network driver: drives a virtio network card the kernel gives it,
 /// and serves its frames.
 world driver {
-  include squire:virtio/driver@0.1.0;
+  import squire:console/console@0.1.0;
+  @external-id("virtio:net")
+  import squire:virtio/device@0.1.0;
   export link;
 }
 

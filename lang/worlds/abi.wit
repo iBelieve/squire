@@ -105,6 +105,24 @@ world quiet {
   export api;
 }
 
+/// Something an import has to say what it is for.
+///
+/// needs-id: test:gadget
+interface gadget {
+  poke: func();
+}
+
+/// It does not say.
+world no-id {
+  import gadget;
+}
+
+/// It does.
+world with-id {
+  @external-id("test:gadget")
+  import gadget;
+}
+
 interface waiter {
   /// Gives `n` back, after waiting (or not) for something outside.
   wait: async func(n: u32) -> u32;

@@ -34,7 +34,8 @@
 //! Init can also link a driver to a device (milestone 8): the device's
 //! registers and interrupt line, through `squire:hw/device` (see
 //! [`devices`]), or a virtio device, whose queues and DMA memory the kernel
-//! owns, through `squire:virtio/device` (see [`virtio`]). And it says what happens when an instance traps: the
+//! owns, through `squire:virtio/device` (see [`virtio`]). The driver's
+//! import says which device it is for, and gets no other. And it says what happens when an instance traps: the
 //! instance is gone, the call that trapped fails (its caller gets an error
 //! where the function has one), and the instance stays stopped or a fresh
 //! one takes its place, up to [`MAX_RESTARTS`] times a minute.
@@ -98,6 +99,12 @@ mod capabilities {
             "../../wit/init.wit",
         ],
         world: "squire:init/capabilities",
+        // A driver can import a device under a name of its own, and so
+        // several devices: each import is linked with its device's slot.
+        named_imports: {
+            "squire:hw/device": crate::devices::Slot,
+            "squire:virtio/device": crate::devices::Slot,
+        },
         imports: {
             "squire:clock/timer.wait-for": trappable,
             "squire:hw/irq.[method]line.wait": async | trappable,
@@ -207,7 +214,9 @@ const DEVICE: &str = "squire:hw/device@0.1.0";
 /// The interfaces of a device's resources, which the kernel provides with
 /// [`DEVICE`]: a driver imports them too, and the device's link covers
 /// them.
-const DEVICE_TYPES: [&str; 2] = ["squire:hw/mmio@0.1.0", "squire:hw/irq@0.1.0"];
+const DEVICE_TYPES: [&str; 2] = [MMIO, IRQ];
+const MMIO: &str = "squire:hw/mmio@0.1.0";
+const IRQ: &str = "squire:hw/irq@0.1.0";
 
 /// The virtio device interface, which the kernel provides with a virtio
 /// device.
@@ -215,7 +224,9 @@ const VIRTIO_DEVICE: &str = "squire:virtio/device@0.1.0";
 
 /// The interfaces of a virtio device's resources, which the kernel
 /// provides with [`VIRTIO_DEVICE`], as [`DEVICE_TYPES`] for [`DEVICE`].
-const VIRTIO_TYPES: [&str; 2] = ["squire:virtio/dma@0.1.0", "squire:virtio/virtqueue@0.1.0"];
+const VIRTIO_TYPES: [&str; 2] = [DMA, VIRTQUEUE];
+const DMA: &str = "squire:virtio/dma@0.1.0";
+const VIRTQUEUE: &str = "squire:virtio/virtqueue@0.1.0";
 
 /// The most times an instance restarts within [`RESTART_WINDOW_NS`]. After
 /// that it stays stopped: a component that traps whenever it starts would
@@ -368,15 +379,16 @@ pub unsafe fn boot(
 }
 
 /// A component instance's store data: its name, limits, kernel links, and
-/// the device it drives, if it is a driver.
+/// the devices it drives, if it is a driver.
 struct Guest {
     name: String,
     limits: Limits,
     links: Links<Guest>,
+    /// Its devices, one for each device it imports, by [`devices::Slot`].
     /// Declared before `buffers`, so a virtio device is reset before any
     /// of its memory goes back (the buffers in the table are not in
     /// flight, but this keeps the rule simple).
-    device: Option<devices::Claim>,
+    devices: Vec<devices::Claim>,
     /// A virtio driver's DMA buffers, by handle.
     buffers: table::Table<squire_virtio::Buffer>,
     /// The memory they take, in flight or not (see
@@ -403,7 +415,7 @@ impl Guest {
             name: name.into(),
             limits: Limits::new(budget),
             links: Links::new(scheduler.clone(), Default::default()),
-            device: None,
+            devices: Vec::new(),
             buffers: table::Table::new(virtio::MAX_BUFFERS),
             dma_used: 0,
             platform,
@@ -476,15 +488,18 @@ impl<T> capabilities::squire::clock::timer::HostWithStore<T> for HasSelf<Guest> 
     }
 }
 
-/// Link `interface` to the kernel's own implementation of it in `linker`.
-/// An error if the kernel does not provide it, or only with a device.
-fn link_to_kernel(linker: &mut Linker<Guest>, interface: &str) -> Result<()> {
+/// Link the import `name`, of `interface`, to the kernel's own
+/// implementation of it in `linker`. An error if the kernel does not provide
+/// it, or only with a device.
+fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Result<()> {
+    use capabilities::squire::{clock, launch};
+    let linker = &mut linker.instance(name)?;
     match interface {
-        CONSOLE => console::squire::console::console::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
-        CLOCK => capabilities::squire::clock::clock::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
-        TIMER => capabilities::squire::clock::timer::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
-        WALL_CLOCK => capabilities::squire::clock::wall_clock::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
-        LAUNCHER => capabilities::squire::launch::launcher::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
+        CONSOLE => console::squire::console::console::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        CLOCK => clock::clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        TIMER => clock::timer::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        WALL_CLOCK => clock::wall_clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        LAUNCHER => launch::launcher::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         DEVICE | VIRTIO_DEVICE => bail!("the kernel provides {interface} only with a device"),
         _ if DEVICE_TYPES.contains(&interface) || VIRTIO_TYPES.contains(&interface) => {
             bail!("the kernel provides {interface} with a device")
@@ -493,26 +508,39 @@ fn link_to_kernel(linker: &mut Linker<Guest>, interface: &str) -> Result<()> {
     }
 }
 
-/// Link `interface`, which must be the one `device` provides
-/// (`squire:hw/device` or `squire:virtio/device`), to the kernel's
-/// implementation of it in `linker`, with the interfaces of its resources.
-fn link_to_device(linker: &mut Linker<Guest>, device: &devices::Device, interface: &str) -> Result<()> {
-    use capabilities::squire::{hw, virtio};
-    let provided = device.interface();
-    if interface != provided {
-        bail!("{} provides {provided}, not {interface}", device.name);
-    }
+/// Link the import `name` to `device`, which is in `slot` of the guest's, in
+/// `linker`: `squire:hw/device` or `squire:virtio/device`, whichever the
+/// device provides.
+fn link_to_device(
+    linker: &mut Linker<Guest>,
+    name: &str,
+    device: &devices::Device,
+    slot: devices::Slot,
+) -> Result<()> {
+    use capabilities::named_imports::squire::{hw, virtio};
+    let linker = &mut linker.instance(name)?;
     match device.kind {
         devices::Kind::Registers { .. } => {
-            hw::mmio::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
-            hw::irq::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
-            hw::device::add_to_linker::<_, HasSelf<_>>(linker, |g| g)
+            hw::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
         }
         devices::Kind::Virtio { .. } => {
-            virtio::dma::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
-            virtio::virtqueue::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
-            virtio::device::add_to_linker::<_, HasSelf<_>>(linker, |g| g)
+            virtio::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
         }
+    }
+}
+
+/// Link the import `name`, of `interface`, which has the resources that
+/// devices hand out ([`DEVICE_TYPES`] and [`VIRTIO_TYPES`]), in `linker`.
+/// Their handles say which device they are of.
+fn link_device_types(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Result<()> {
+    use capabilities::squire::{hw, virtio};
+    let linker = &mut linker.instance(name)?;
+    match interface {
+        MMIO => hw::mmio::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        IRQ => hw::irq::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        DMA => virtio::dma::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        VIRTQUEUE => virtio::virtqueue::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        _ => bail!("no device provides {interface}"),
     }
 }
 
