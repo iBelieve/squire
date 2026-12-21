@@ -130,6 +130,7 @@ jobs:
         run: |
           npx playwright install --with-deps chromium
           npm run test:browser
+      # For .github/workflows/deploy-web.yml.
       - name: Upload the site
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: actions/upload-artifact@v6
@@ -137,42 +138,6 @@ jobs:
           name: web-repl
           path: web/public
           if-no-files-found: error
-
-  # Deploys the web REPL to Cloudflare Workers from master, once the
-  # repository has CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets.
-  deploy-web:
-    name: deploy web REPL
-    needs: web
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
-    concurrency:
-      group: deploy-web
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-    steps:
-      - uses: actions/checkout@v6
-        if: env.CLOUDFLARE_API_TOKEN != ''
-      - uses: actions/download-artifact@v8
-        if: env.CLOUDFLARE_API_TOKEN != ''
-        with:
-          name: web-repl
-          path: web/public
-      - uses: actions/setup-node@v7
-        if: env.CLOUDFLARE_API_TOKEN != ''
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Deploy
-        if: env.CLOUDFLARE_API_TOKEN != ''
-        working-directory: web
-        run: |
-          npm ci
-          npx wrangler deploy
-      - name: Skip
-        if: env.CLOUDFLARE_API_TOKEN == ''
-        run: echo "No CLOUDFLARE_API_TOKEN secret, so nothing to deploy to."
 
   qemu:
     name: boot in QEMU (${{ matrix.profile }})

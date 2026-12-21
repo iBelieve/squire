@@ -33,9 +33,11 @@ By hand: `npx wrangler login`, then `npm run build && npm run deploy`. It
 deploys a Worker named `squire-repl` (see `wrangler.jsonc`) to
 `squire-repl.<your-subdomain>.workers.dev`.
 
-From CI: add `CLOUDFLARE_API_TOKEN` (a token from the "Edit Cloudflare
-Workers" template) and `CLOUDFLARE_ACCOUNT_ID` as repository secrets, and
-every push to master deploys what the `web REPL` job built and tested.
+From CI: once CI passes on a push to master,
+`.github/workflows/deploy-web.yml` deploys what the `web REPL` job built and
+tested. It uses the `CLOUDFLARE_API_TOKEN` (Workers Scripts: Edit, Account
+Settings: Read, User Details: Read, Memberships: Read) and
+`CLOUDFLARE_ACCOUNT_ID` repository secrets.
 
 ## Files
 
