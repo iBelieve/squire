@@ -920,3 +920,175 @@ fn a_busy_callee_waits_its_turn() -> Result<()> {
         Ok(())
     })
 }
+
+/// A provider of `interface`: a `counter`, and two async functions, `make`,
+/// which makes one, and `take`, which consumes one and gives its value.
+fn async_provider(interface: &str) -> String {
+    format!(
+        r#"
+(component
+  (type $counter (resource (rep i32)))
+  (core func $new (canon resource.new $counter))
+  (core func $rep (canon resource.rep $counter))
+  (core func $drop (canon resource.drop $counter))
+  (core module $m
+    (import "" "new" (func $new (param i32) (result i32)))
+    (import "" "rep" (func $rep (param i32) (result i32)))
+    (import "" "drop" (func $drop (param i32)))
+    (func (export "make") (param i32) (result i32) (call $new (local.get 0)))
+    (func (export "take") (param i32) (result i32)
+      (call $rep (local.get 0))
+      (call $drop (local.get 0))))
+  (core instance $i (instantiate $m
+    (with "" (instance
+      (export "new" (func $new))
+      (export "rep" (func $rep))
+      (export "drop" (func $drop))))))
+  (func $make async (param "start" u32) (result (own $counter)) (canon lift (core func $i "make")))
+  (func $take async (param "c" (own $counter)) (result u32) (canon lift (core func $i "take")))
+  (component $api
+    (import "counter" (type $c (sub resource)))
+    (import "make" (func $make async (param "start" u32) (result (own $c))))
+    (import "take" (func $take async (param "c" (own $c)) (result u32)))
+    (export $e "counter" (type $c))
+    (export "make" (func $make) (func async (param "start" u32) (result (own $e))))
+    (export "take" (func $take) (func async (param "c" (own $e)) (result u32))))
+  (instance $api (instantiate $api
+    (with "counter" (type $counter))
+    (with "make" (func $make))
+    (with "take" (func $take))))
+  (export "{interface}" (instance $api))
+)
+"#
+    )
+}
+
+/// Calls `test:link/a`, which must take its time, and uses `test:link/b`
+/// while that call is under way: it notes b's counter, then a's.
+const ASYNC_CALLER: &str = r#"
+(component
+  (import "test:link/a" (instance $a
+    (export "counter" (type $counter (sub resource)))
+    (export "make" (func async (param "start" u32) (result (own $counter))))
+    (export "take" (func async (param "c" (own $counter)) (result u32)))))
+  (import "test:link/b" (instance $b
+    (export "counter" (type $counter (sub resource)))
+    (export "make" (func async (param "start" u32) (result (own $counter))))
+    (export "take" (func async (param "c" (own $counter)) (result u32)))))
+  (import "note" (func $note (param "n" u32)))
+  (core module $libc (memory (export "mem") 1))
+  (core instance $libc (instantiate $libc))
+  (alias core export $libc "mem" (core memory $mem))
+  (alias export $a "make" (func $make-a))
+  (alias export $a "take" (func $take-a))
+  (alias export $b "make" (func $make-b))
+  (alias export $b "take" (func $take-b))
+  (core func $make-a (canon lower (func $make-a) async (memory $mem)))
+  (core func $take-a (canon lower (func $take-a) async (memory $mem)))
+  (core func $make-b (canon lower (func $make-b) async (memory $mem)))
+  (core func $take-b (canon lower (func $take-b) async (memory $mem)))
+  (core func $note (canon lower (func $note)))
+  (core func $set-new (canon waitable-set.new))
+  (core func $set-wait (canon waitable-set.wait (memory $mem)))
+  (core func $join (canon waitable.join))
+  (core func $subtask-drop (canon subtask.drop))
+  (core module $m
+    (import "" "mem" (memory 1))
+    (import "" "make-a" (func $make-a (param i32 i32) (result i32)))
+    (import "" "take-a" (func $take-a (param i32 i32) (result i32)))
+    (import "" "make-b" (func $make-b (param i32 i32) (result i32)))
+    (import "" "take-b" (func $take-b (param i32 i32) (result i32)))
+    (import "" "note" (func $note (param i32)))
+    (import "" "set-new" (func $set-new (result i32)))
+    (import "" "set-wait" (func $set-wait (param i32 i32) (result i32)))
+    (import "" "join" (func $join (param i32 i32)))
+    (import "" "subtask-drop" (func $subtask-drop (param i32)))
+    (global $set (mut i32) (i32.const 0))
+    ;; Wait until the call with this status (state | subtask << 4) returned.
+    (func $finish (param $status i32)
+      (local $subtask i32)
+      (if (i32.eq (i32.and (local.get $status) (i32.const 15)) (i32.const 2)) (then (return)))
+      (local.set $subtask (i32.shr_u (local.get $status) (i32.const 4)))
+      (call $join (local.get $subtask) (global.get $set))
+      (loop $more
+        (drop (call $set-wait (global.get $set) (i32.const 100)))
+        (br_if $more (i32.ne (i32.load (i32.const 104)) (i32.const 2))))
+      (call $subtask-drop (local.get $subtask)))
+    (func (export "run")
+      (local $a i32)
+      (global.set $set (call $set-new))
+      (local.set $a (call $make-a (i32.const 40) (i32.const 0)))
+      (call $finish (call $make-b (i32.const 2) (i32.const 8)))
+      (call $finish (call $take-b (i32.load (i32.const 8)) (i32.const 8)))
+      (call $note (i32.load (i32.const 8)))
+      (call $finish (local.get $a))
+      (call $finish (call $take-a (i32.load (i32.const 0)) (i32.const 0)))
+      (call $note (i32.load (i32.const 0)))))
+  (core instance $i (instantiate $m
+    (with "" (instance
+      (export "mem" (memory $mem))
+      (export "make-a" (func $make-a))
+      (export "take-a" (func $take-a))
+      (export "make-b" (func $make-b))
+      (export "take-b" (func $take-b))
+      (export "note" (func $note))
+      (export "set-new" (func $set-new))
+      (export "set-wait" (func $set-wait))
+      (export "join" (func $join))
+      (export "subtask-drop" (func $subtask-drop))))))
+  (func (export "run") async (canon lift (core func $i "run")))
+)
+"#;
+
+#[test]
+fn calls_of_async_functions_overlap() -> Result<()> {
+    run(|scheduler| async move {
+        let engine = engine();
+        let mut links = Links::new(scheduler.clone(), Cleanups::default());
+        let caller = Component::new(&engine, ASYNC_CALLER)?;
+        let mut linker = Linker::<Caller>::new(&engine);
+        let mut callees = Vec::new();
+        for interface in ["test:link/a", "test:link/b"] {
+            let component = Component::new(&engine, async_provider(interface))?;
+            let (store, instance) = instantiate(&engine, &component).await?;
+            let callee = Callee::new(interface, store, instance, &component, None);
+            let id = links.add(callee.clone());
+            links.link(&mut linker, &caller, interface, id, |caller: &mut Caller| {
+                &mut caller.links
+            })?;
+            callees.push((id, callee));
+        }
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let noted = notes.clone();
+        linker.root().func_wrap("note", move |_, (n,): (u32,)| {
+            noted.lock().unwrap().push(n);
+            Ok(())
+        })?;
+        let mut store = store(&engine, Caller { links });
+        let instance = linker.instantiate_async(&mut store, &caller).await?;
+
+        // While a is busy, the calls to b are made and return.
+        let slow = callees[0].1.clone();
+        let busy = slow.try_lock()?;
+        let done = Arc::new(Mutex::new(None));
+        let out = done.clone();
+        scheduler.spawn(async move {
+            let result = call::<(), ()>(&mut store, &instance, "run", ()).await;
+            let links = &store.data().links;
+            let held: Vec<_> = callees.iter().map(|&(id, _)| links.handles(id)).collect();
+            *out.lock().unwrap() = Some(result.map(|()| held).map_err(|e| format!("{e:?}")));
+        });
+        for _ in 0..1000 {
+            squire_sched::yield_now().await;
+        }
+        assert_eq!(*notes.lock().unwrap(), [2]);
+        assert!(done.lock().unwrap().is_none(), "the call to a did not wait");
+        drop(busy);
+        while done.lock().unwrap().is_none() {
+            squire_sched::yield_now().await;
+        }
+        assert_eq!(done.lock().unwrap().take(), Some(Ok(vec![0, 0])));
+        assert_eq!(*notes.lock().unwrap(), [2, 40]);
+        Ok(())
+    })
+}

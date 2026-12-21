@@ -2006,7 +2006,7 @@ impl FnGen {
                     return Ok(());
                 }
                 if **name == *crate::module::HOST {
-                    return self.host(c, args);
+                    return self.host(c, e, args);
                 }
                 let args: Vec<&Expr> = args.iter().collect();
                 return self.builtin(c, e, name, &args);
@@ -2042,9 +2042,9 @@ impl FnGen {
         self.drop_all(c, &temps, true)
     }
 
-    /// `__host(i, args...)`, in the preamble of a world's file: call
-    /// import `i` (see `wit`).
-    fn host(&mut self, c: &mut Compiler, args: &[Expr]) -> Gen {
+    /// `__host(i, args...)`, in the preamble of a world's file (the call
+    /// `e`): call import `i` (see `wit`).
+    fn host(&mut self, c: &mut Compiler, e: &Expr, args: &[Expr]) -> Gen {
         let [Expr::Int(i, _), Expr::Int(owns, _), args @ ..] = args else {
             return Err("__host takes an import's index, then which arguments it owns".into());
         };
@@ -2058,6 +2058,7 @@ impl FnGen {
         let args: Vec<&Expr> = args.iter().collect();
         let temps = self.args(c, &args, &owns)?;
         self.emit(I::Call(glue));
+        self.site(c, e)?;
         self.drop_all(c, &temps, true)
     }
 

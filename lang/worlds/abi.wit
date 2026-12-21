@@ -105,14 +105,34 @@ world quiet {
   export api;
 }
 
+/// Something outside to wait for, on a clock of the tests' own: it moves
+/// only when nothing else can happen.
 interface waiter {
-  /// Gives `n` back, after waiting (or not) for something outside.
+  use types.{shape};
+
+  /// Gives `n` back `n` ticks later: at once, if that is 0.
   wait: async func(n: u32) -> u32;
+  /// Gives `names` back `after` ticks later.
+  fetch: async func(names: list<string>, after: u32) -> list<string>;
+  /// Gives `s` back `after` ticks later: more parameters than an async
+  /// call passes outside memory.
+  reshape: async func(after: u32, s: shape, note: string) -> shape;
+  /// Gives nothing back, `n` ticks later.
+  rest: async func(n: u32);
+  /// Done soon, whatever the clock says.
+  soon: async func();
 }
 
 interface tasker {
   /// Runs tasks, which wait on `waiter` and yield to each other.
   both: async func(n: u32) -> u32;
+  /// Waits for several calls at once, of each kind.
+  overlaps: async func() -> u32;
+  /// Keeps yielding until another task's call is done.
+  spins: async func() -> bool;
+  /// Fetches `rounds` times in each of two tasks, a call of one always
+  /// under way as the other's ends.
+  churns: async func(rounds: u32) -> u32;
   /// Fails in one of its tasks.
   fails: async func() -> u32;
 }

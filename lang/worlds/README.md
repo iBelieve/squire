@@ -15,8 +15,8 @@ arguments back, and check that both print the same.
   options), and the file's counters (a class) and files (a resource),
   which it exports. What the host and the file print shows when each
   one drops.
-- `tasks.sq`: an async export that runs tasks, which wait on an async
-  import.
+- `tasks.sq`: an async export that runs tasks, which wait on async imports:
+  while one waits, the others run.
 - `uses.sq`: an app that names no world, only `use` lines: its world is
   `squire:console/app` (from `wit/console.wit`) plus what they name.
 - `package.sq`: a package file that defines its contracts in Squire

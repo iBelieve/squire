@@ -9,7 +9,6 @@ members = [
     "crates/virtio",
     "crates/store",
     "components/compiler",
-    "apps/beat",
     "components/wasi-adapter",
     "drivers/pl011",
     "drivers/virtio-blk",

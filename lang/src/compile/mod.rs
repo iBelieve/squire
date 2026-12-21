@@ -160,7 +160,15 @@ pub fn world_module(
     let mut stubs = Vec::new();
     // Each exported resource's intrinsics, imported after the world's
     // functions.
-    let mut import_names = names.imports.clone();
+    let mut import_names: Vec<(String, String)> = names
+        .imports
+        .iter()
+        .zip(&desc.imports)
+        .map(|((module, name), func)| match func.is_async {
+            true => (module.clone(), format!("[async-lower]{name}")),
+            false => (module.clone(), name.clone()),
+        })
+        .collect();
     let mut intrinsics = HashMap::new();
     let mut intrinsic_stubs = Vec::new();
     for resource in &names.resources {
@@ -181,7 +189,7 @@ pub fn world_module(
     let glue = wit::Glue { desc, intrinsics };
     let mut glue_fns = Vec::new();
     for func in &desc.imports {
-        let (params, results) = glue.core_signature(func, true);
+        let (params, results) = glue.lowered_signature(func);
         stubs.push(wit::stub(&mut c, &params, &results));
         let squire: Vec<ValType> = func.params.iter().map(|t| c.val(&desc.squire_type(t))).collect();
         let ret = func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t));
@@ -234,6 +242,20 @@ pub fn world_module(
     let module = c.m.finish()?;
     let console = crate::module::console(desc);
     stubs.extend(intrinsic_stubs);
+    // What the runtime waits for async imports with.
+    if desc.imports.iter().any(|f| f.is_async) {
+        for (name, stub) in [
+            ("[waitable-set-new]", rt::func::waitable_set_new),
+            ("[waitable-set-wait]", rt::func::waitable_set_wait),
+            ("[waitable-set-poll]", rt::func::waitable_set_poll),
+            ("[waitable-join]", rt::func::waitable_join),
+            ("[subtask-drop]", rt::func::subtask_drop),
+            ("[thread-yield]", rt::func::thread_yield),
+        ] {
+            import_names.push(("$root".into(), name.into()));
+            stubs.push(stub);
+        }
+    }
     let linked = link::link(
         &module,
         &link::Imports {

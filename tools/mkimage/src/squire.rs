@@ -162,6 +162,7 @@ mod tests {
             "components/todo.sq",
             "system/tests/todo-client.sq",
             "apps/hello.sq",
+            "apps/beat.sq",
             "apps/spinner.sq",
             "apps/ping.sq",
             "components/pong.sq",
@@ -229,25 +230,5 @@ mod tests {
             .to_string();
         fs::remove_dir_all(&dir).unwrap();
         assert!(err.contains("are both in package test:one"), "{err}");
-    }
-
-    /// Async functions are lifted and lowered without the async ABI: a
-    /// Squire module's calls simply wait.
-    #[test]
-    fn async_imports_and_exports_are_called_plainly() {
-        let source = "world squire:demo/beat\n\n\
-            fn run(args: List<Str>) -> Result<Nil, Str> {\n\
-                await Timer.wait_for(u64(args.len()))\n\
-                Ok(nil)\n\
-            }\n";
-        let (_, _, desc, names) = lang::wit::world(source, &repo().join("wit")).unwrap();
-        assert!(
-            names
-                .imports
-                .contains(&("squire:clock/timer@0.1.0".to_string(), "wait-for".to_string()))
-        );
-        assert_eq!(names.exports, ["run"]);
-        assert_eq!(desc.exports.len(), 1);
-        lang::wit::component(source, &repo().join("wit")).unwrap();
     }
 }

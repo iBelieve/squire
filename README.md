@@ -190,7 +190,7 @@ spawn spinner-1
 spawn spinner-2
 ```
 
-Both spinners count in a loop that never ends and never waits, and both keep printing their progress, as does everything else (the QEMU test checks it). The kernel is also an async host for the component model, the ABI that WASI 0.3 is built on: apps export `run` as an `async func`, and the kernel's timer (`squire:clock/timer`, [`wit/clock.wit`](wit/clock.wit)) is one. `beat` ([`apps/beat`](apps/beat)) waits on it twice at once, a tick every 300 ms and a tock every 500 ms, so they interleave inside one component.
+Both spinners count in a loop that never ends and never waits, and both keep printing their progress, as does everything else (the QEMU test checks it). The kernel is also an async host for the component model, the ABI that WASI 0.3 is built on: apps export `run` as an `async func`, and the kernel's timer (`squire:clock/timer`, [`wit/clock.wit`](wit/clock.wit)) is one. `beat` ([`apps/beat.sq`](apps/beat.sq)), written in Squire, waits on it twice at once, a tick every 300 ms and a tock every 500 ms, so they interleave inside one component: a Squire program calls an `async func` as the component model means it, and its other tasks run while one waits. (Calls into a Squire component still take turns: one that waits holds up the next.)
 
 Milestone 5 made init ([`system/init`](system/init)) the one component the kernel starts, with an interface no other component gets ([`wit/init.wit`](wit/init.wit)): compile a component, compose components, start an instance with each import linked to the kernel or to another instance, and run or spawn it. Init follows the **composition graph** (the demos are in [`system/demos.graph`](system/demos.graph)), which is the boot configuration and the security policy in one: a component can use exactly what its links give it, and a component with an import left unlinked does not start. Take out hello's console link and hello cannot log (`system/tests/no-console.graph`, which the QEMU test checks).
 
@@ -222,7 +222,7 @@ See [kernel/README.md](kernel/README.md) for more.
 
 On the host, once per build:
 
-1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the Squire language's REPL (`lang`), the drivers (`drivers/pl011`, `drivers/virtio-net`, `drivers/virtio-blk`), the store (`system/store`), the apps (`apps/beat`, `apps/fetch`) and the services (`components/netstack`, `components/egress`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds. The TypeScript apps (`apps/ts-hello`, `apps/ts-greet`) are checked and componentized with StarlingMonkey by `tools/js/build.mjs`, and `mkimage` takes their shared JavaScript engine out of them into one module, precompiled once.
+1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the Squire language's REPL (`lang`), the drivers (`drivers/pl011`, `drivers/virtio-net`, `drivers/virtio-blk`), the store (`system/store`), the app `apps/fetch` and the services (`components/netstack`, `components/egress`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds. The TypeScript apps (`apps/ts-hello`, `apps/ts-greet`) are checked and componentized with StarlingMonkey by `tools/js/build.mjs`, and `mkimage` takes their shared JavaScript engine out of them into one module, precompiled once.
 2. `tools/mkimage` turns them into components (packaging, not compilation), compiles each Squire file (`components/todo.sq`, `components/pong.sq` and `drivers/virtio-rng.sq`, and the apps written in Squire, `apps/hello.sq`, `apps/spinner.sq` and `apps/ping.sq`) to a component of its world, precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), keeping both next to the image until the compiler or mkimage changes, and packs it with the other components, the composition graphs and a new key for sealing compiled code into `boot.img`, a tar archive. `squire-mkimage disk` makes a fresh ext4 disk with the store's layout and the apps the shell can run from it.
 
 On the device, every boot:
@@ -251,7 +251,7 @@ components/  Base components: on-device compiler, pong, the network stack and eg
 drivers/     Drivers, as components: the PL011 UART, virtio entropy, virtio network and virtio disks (today)
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers, the store, HTTP)
 system/      Higher-level OS: init, the composition graphs, the shell, the store and test components (today); file browser, providers (planned)
-apps/        Built-in apps (today: hello and spinner, written in Squire; ping, beat and fetch, in Rust; squire:console components; and ts-hello and ts-greet, in TypeScript)
+apps/        Built-in apps (today: hello, spinner, ping and beat, written in Squire; fetch, in Rust; squire:console components; and ts-hello and ts-greet, in TypeScript)
 lang/        The Squire language: its REPL component (parser, type checker, interpreter, compiler)
 tools/       Boot image builder (mkimage), TypeScript app builder (tools/js), QEMU runner, dev scripts
 docs/        Design notes (planned)

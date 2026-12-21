@@ -25,6 +25,11 @@
 //! meanwhile. Callers can only link to instances started before them, so
 //! calls cannot go round in a cycle and wait for each other forever.
 //!
+//! While a call of a function that is not async runs, its caller waits as a
+//! whole. An async function (`async func` in WIT) is called as the
+//! component model means it: the caller's other tasks run meanwhile, and
+//! may call other callees, so calls to two of them overlap.
+//!
 //! When a callee traps, it is gone: its store is dropped, and the call that
 //! trapped fails. Its caller gets an error result if the function returns
 //! a `result` whose error is a `string` or nothing (like the functions of
@@ -67,9 +72,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use squire_sched::{Handle, MutexGuard, OwnedMutexGuard};
 use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
 use wasmtime::component::{
-    Component, ComponentExportIndex, Instance, Linker, ResourceAny, ResourceDynamic, ResourceType, Val,
+    Accessor, Component, ComponentExportIndex, Instance, Linker, ResourceAny, ResourceDynamic, ResourceType,
+    Val,
 };
-use wasmtime::{Error, Result, Store, StoreContextMut, bail, format_err};
+use wasmtime::{AsContextMut, Error, Result, Store, StoreContextMut, bail, format_err};
 
 /// The most resources a caller may hold through one link at a time. Each
 /// takes a slot in the kernel's heap, so a caller that made resources in a
@@ -625,6 +631,14 @@ impl<U: Send + 'static> Links<U> {
                         bail!("{name} in {interface} has a different type in the provider");
                     }
                     let error = ErrorResult::of(&ty);
+                    if ty.async_() {
+                        linker.func_new_concurrent(name, move |caller, _, params, results| {
+                            Box::pin(call_with_resources(
+                                caller, get, provider, index, error, params, results,
+                            ))
+                        })?;
+                        continue;
+                    }
                     let resources = ty.params().any(|(_, ty)| has_resources(&ty))
                         || ty.results().any(|ty| has_resources(&ty));
                     if resources {
@@ -652,11 +666,32 @@ impl<U: Send + 'static> Links<U> {
     }
 }
 
-/// Call the function at `index` in `provider` for the caller whose store is
-/// `store`, swapping the caller's stand-in handles for the provider's
-/// resources on the way in and the other way round on the way out.
+/// How a call reaches its caller's store.
+trait Caller<T: 'static> {
+    /// Do `f` with the store.
+    fn with<R>(&mut self, f: impl FnOnce(StoreContextMut<'_, T>) -> R) -> R;
+}
+
+/// A call that has the store to itself until it returns.
+impl<T: 'static> Caller<T> for StoreContextMut<'_, T> {
+    fn with<R>(&mut self, f: impl FnOnce(StoreContextMut<'_, T>) -> R) -> R {
+        f(self.as_context_mut())
+    }
+}
+
+/// An async function's call: the caller's other tasks use the store too,
+/// between these.
+impl<T: 'static> Caller<T> for &Accessor<T> {
+    fn with<R>(&mut self, f: impl FnOnce(StoreContextMut<'_, T>) -> R) -> R {
+        Accessor::with(self, |mut access| f(access.as_context_mut()))
+    }
+}
+
+/// Call the function at `index` in `provider` for `caller`, swapping the
+/// caller's stand-in handles for the provider's resources on the way in and
+/// the other way round on the way out.
 async fn call_with_resources<T: 'static, U: Send + 'static>(
-    mut store: StoreContextMut<'_, T>,
+    mut caller: impl Caller<T>,
     get: fn(&mut T) -> &mut Links<U>,
     provider_id: ProviderId,
     index: usize,
@@ -667,44 +702,49 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
     // The caller's handles, as stand-ins (this needs the caller's store).
     let mut params = params.to_vec();
     let mut stand_ins = Vec::new();
-    for_each_resource(&mut params, &mut |resource| {
-        stand_ins.push(ResourceDynamic::try_from_resource_any(*resource, &mut store)?);
-        Ok(())
+    let callee = caller.with(|mut store| {
+        for_each_resource(&mut params, &mut |resource| {
+            stand_ins.push(ResourceDynamic::try_from_resource_any(*resource, &mut store)?);
+            Ok(())
+        })?;
+        Result::<_>::Ok(get(store.data_mut()).providers[provider_id.0].callee.clone())
     })?;
 
     // Wait for the provider first: a caller that goes while it waits must
     // not have taken resources out of its handles yet (they would leak).
-    let callee = get(store.data_mut()).providers[provider_id.0].callee.clone();
     let mut live = callee.lock().await;
 
     // Check every handle before taking any, so that a call that fails
     // here leaves them as they were.
-    let provider = &mut get(store.data_mut()).providers[provider_id.0];
     let mut swaps = Vec::with_capacity(stand_ins.len());
     let mut stale = false;
-    for stand_in in &stand_ins {
-        let Some(&(number, _)) = provider.types.iter().find(|&&(_, n)| n == stand_in.ty()) else {
-            bail!("a handle from another link");
-        };
-        let Some((resource, generation)) = provider.handles.get(stand_in.rep()) else {
-            bail!("an unknown handle");
-        };
-        match &live.running {
-            Some(running) if generation == live.generation => {
-                if resource.ty() != running.resources[number] {
-                    bail!("an unknown handle");
+    caller.with(|mut store| {
+        let provider = &mut get(store.data_mut()).providers[provider_id.0];
+        for stand_in in &stand_ins {
+            let Some(&(number, _)) = provider.types.iter().find(|&&(_, n)| n == stand_in.ty()) else {
+                bail!("a handle from another link");
+            };
+            let Some((resource, generation)) = provider.handles.get(stand_in.rep()) else {
+                bail!("an unknown handle");
+            };
+            match &live.running {
+                Some(running) if generation == live.generation => {
+                    if resource.ty() != running.resources[number] {
+                        bail!("an unknown handle");
+                    }
                 }
+                _ => stale = true,
             }
-            _ => stale = true,
+            swaps.push((stand_in.rep(), stand_in.owned(), resource, generation));
         }
-        swaps.push((stand_in.rep(), stand_in.owned(), resource, generation));
-    }
-    // Owned handles move to the provider, whatever happens next.
-    for &(rep, owned, ..) in &swaps {
-        if owned {
-            provider.handles.take(rep);
+        // Owned handles move to the provider, whatever happens next.
+        for &(rep, owned, ..) in &swaps {
+            if owned {
+                provider.handles.take(rep);
+            }
         }
-    }
+        Result::<_>::Ok(())
+    })?;
     if stale {
         // Those that are still in the provider go now, as the caller gave
         // them up.
@@ -737,24 +777,26 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
 
     // Keep the resources the provider returned, and hand the caller
     // stand-ins. (A call that failed returned none.)
-    let mut stand_ins = Vec::new();
-    if let Some(provider_types) = returned_by {
-        let provider = &mut get(store.data_mut()).providers[provider_id.0];
+    caller.with(|mut store| {
+        let mut stand_ins = Vec::new();
+        if let Some(provider_types) = returned_by {
+            let provider = &mut get(store.data_mut()).providers[provider_id.0];
+            for_each_resource(&mut returned, &mut |resource| {
+                let number = provider_types.iter().position(|&ty| ty == resource.ty());
+                let Some(&(_, ty)) = provider.types.iter().find(|&&(n, _)| Some(n) == number) else {
+                    bail!("the provider returned a resource of a type the caller does not import");
+                };
+                let slot = provider.handles.insert(*resource, generation)?;
+                stand_ins.push(ResourceDynamic::new_own(slot, ty));
+                Ok(())
+            })?;
+        }
+        let mut stand_ins = stand_ins.into_iter();
         for_each_resource(&mut returned, &mut |resource| {
-            let number = provider_types.iter().position(|&ty| ty == resource.ty());
-            let Some(&(_, ty)) = provider.types.iter().find(|&&(n, _)| Some(n) == number) else {
-                bail!("the provider returned a resource of a type the caller does not import");
-            };
-            let slot = provider.handles.insert(*resource, generation)?;
-            stand_ins.push(ResourceDynamic::new_own(slot, ty));
+            let stand_in = stand_ins.next().expect("one handle per resource");
+            *resource = stand_in.try_into_resource_any(&mut store)?;
             Ok(())
-        })?;
-    }
-    let mut stand_ins = stand_ins.into_iter();
-    for_each_resource(&mut returned, &mut |resource| {
-        let stand_in = stand_ins.next().expect("one handle per resource");
-        *resource = stand_in.try_into_resource_any(&mut store)?;
-        Ok(())
+        })
     })?;
     results.clone_from_slice(&returned);
     Ok(())
@@ -766,7 +808,8 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
 /// the caller's type is one in the provider's. (A handle is checked again
 /// per value, against the resource it stands in for.)
 fn same_func_type(a: &ComponentFunc, b: &ComponentFunc, same_resource: &Same<'_>) -> bool {
-    a.params().len() == b.params().len()
+    a.async_() == b.async_()
+        && a.params().len() == b.params().len()
         && a.results().len() == b.results().len()
         && a.params()
             .zip(b.params())
