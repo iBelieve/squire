@@ -238,8 +238,12 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                         "syntax error: line {at}: {why}: service names a contract of another package as Squire code calls it, like `service squire:hw/Rng {{`"
                     )
                 })?;
-                if path.interfaces.len() != 1 || path.interfaces[0].1.is_some() {
-                    return err(line, "a service block serves one interface, with no `as`");
+                if path.interfaces.len() != 1 || path.interfaces[0].1.is_some() || path.external_id.is_some()
+                {
+                    return err(
+                        line,
+                        "a service block serves one interface, with no `as` or `for`",
+                    );
                 }
                 Kind::Serves(path)
             }

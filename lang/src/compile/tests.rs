@@ -28,6 +28,8 @@ fn engine() -> Engine {
     config.wasm_gc(true);
     config.wasm_function_references(true);
     config.wasm_exceptions(true);
+    // `use` lines with `for`, or with an interface used twice.
+    config.wasm_component_model_implements(true);
     Engine::new(&config).expect("an engine")
 }
 
@@ -1351,37 +1353,40 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
             })
             .unwrap();
     }
-    let mut host = linker.instance("test:abi/host@0.1.0").unwrap();
-    for name in [
-        "echo-all",
-        "echo-shape",
-        "many",
-        "echo-color",
-        "echo-char",
-        "echo-f32",
-        "echo-s8",
-        "echo-names",
-        "maybe",
-        "nothing",
-    ] {
-        host.func_new(name, move |_, _, params, results| {
-            let ints: Vec<i128> = params
-                .iter()
-                .filter_map(|p| match p {
-                    Val::U8(n) => Some((*n).into()),
-                    _ => None,
-                })
-                .collect();
-            let yes = matches!(params.last(), Some(Val::Bool(true)));
-            if let Some(out) = results.first_mut() {
-                *out = match host_result(name, &ints, yes) {
-                    Some(n) => Val::U32(n as u32),
-                    None => params[0].clone(),
-                };
-            }
-            Ok(())
-        })
-        .unwrap();
+    // The names twice.sq imports it by too.
+    for import in ["test:abi/host@0.1.0", "left-side", "right"] {
+        let mut host = linker.instance(import).unwrap();
+        for name in [
+            "echo-all",
+            "echo-shape",
+            "many",
+            "echo-color",
+            "echo-char",
+            "echo-f32",
+            "echo-s8",
+            "echo-names",
+            "maybe",
+            "nothing",
+        ] {
+            host.func_new(name, move |_, _, params, results| {
+                let ints: Vec<i128> = params
+                    .iter()
+                    .filter_map(|p| match p {
+                        Val::U8(n) => Some((*n).into()),
+                        _ => None,
+                    })
+                    .collect();
+                let yes = matches!(params.last(), Some(Val::Bool(true)));
+                if let Some(out) = results.first_mut() {
+                    *out = match host_result(name, &ints, yes) {
+                        Some(n) => Val::U32(n as u32),
+                        None => params[0].clone(),
+                    };
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
     }
     linker
         .instance("test:abi/waiter@0.1.0")
@@ -1583,6 +1588,47 @@ fn a_file_s_use_lines_make_its_world() {
             .iter()
             .any(|f| f.interface.as_deref() == Some("Later"))
     );
+}
+
+/// An interface used under two names is two imports, each with what its
+/// line says it is for, and the file's calls reach the one they name.
+#[test]
+fn an_interface_can_be_imported_twice() {
+    use Arg::*;
+    let source = std::fs::read_to_string(world_dir().join("twice.sq")).unwrap();
+    let printed = worlds_agree(&source, &[("run", vec![Strs(vec!["twice", "ada"])])]);
+    assert_eq!(printed, ["left: ada", "right: ada", "char: q", "left again: ada"]);
+
+    let (resolve, packages) = world_wit();
+    let (_, _, desc, names) = crate::wit::world_in(&source, resolve.clone(), &packages).unwrap();
+    for (func, (module, _)) in desc.imports.iter().zip(&names.imports) {
+        let want = match func.interface.as_deref() {
+            Some("left_side") => "left-side",
+            Some("right") => "right",
+            Some("host") => "test:abi/host@0.1.0",
+            _ => continue,
+        };
+        assert_eq!(module, want);
+    }
+    let wasm = crate::wit::component_in(&source, resolve, &packages).unwrap();
+    let engine = engine();
+    let component = wasmtime::component::Component::new(&engine, wasm).unwrap();
+    let ty = component.component_type();
+    let import = |name: &str| {
+        let import = ty
+            .get_import(&engine, name)
+            .unwrap_or_else(|| panic!("no {name}"));
+        (
+            import.implements.map(str::to_string),
+            import.external_id.map(str::to_string),
+        )
+    };
+    let s = |x: &str| Some(x.to_string());
+    let host = "test:abi/host@0.1.0";
+    assert_eq!(import("left-side"), (s(host), s("test:left")));
+    // No `for`, but the interface is imported more than once.
+    assert_eq!(import("right"), (s(host), None));
+    assert_eq!(import(host), (None, s("test:plain one")));
 }
 
 /// A service defines its exports in Squire: the WIT is generated from
@@ -1857,7 +1903,19 @@ fn use_lines_are_checked() {
         ),
         (
             "use test:abi/Host\nuse test:abi/Host\n",
-            "line 2: test:abi/Host is used on line 1 already",
+            "line 2: test:abi/Host is used on line 1 already: to import it twice, give each a name with `as`",
+        ),
+        (
+            "use test:abi/Host as A\nuse test:abi/Host as A\n",
+            "line 2: line 1 names an interface A already",
+        ),
+        (
+            "use test:res/Host as A\nuse test:res/Host as B\n",
+            "line 1: test:res/Host is imported twice, and it defines resources",
+        ),
+        (
+            "use test:abi/{Host, Waiter} for \"x\"\n",
+            "`for` says what one interface is for, not a list",
         ),
         (
             "use test:abi/Waiter\nfn f() -> U32 { await Waiter.wait(u32(1)) }\n",
@@ -1998,7 +2056,7 @@ fn a_world_s_top_level_code_runs_as_it_starts() {
     crate::wit::component(&source, &world_dir()).unwrap();
     // Every file's component exports it: a named world's, an app's and
     // a service's.
-    for file in ["uses.sq", "service.sq", "ressvc.sq"] {
+    for file in ["uses.sq", "twice.sq", "service.sq", "ressvc.sq"] {
         let other = std::fs::read_to_string(world_dir().join(file)).unwrap();
         for source in [&source, &other] {
             let (resolve, packages) = world_wit();

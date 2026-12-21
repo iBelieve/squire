@@ -36,23 +36,18 @@ interface irq {
 /// The device a driver was given: init's composition graph links this
 /// import to the kernel with a device's name (`device <- kernel uart`). A
 /// device has one driver at a time.
+///
+/// The import says which device it is for, by the device's ID, and the
+/// kernel links it to no other: `@external-id("dt:arm,pl011")` in WIT, `use
+/// squire:hw/Device for "dt:arm,pl011"` in Squire. `dt:` and what the
+/// device tree calls it is the ID of a device found there.
 interface device {
   use mmio.{registers};
   use irq.{line};
-
-  /// What the device is, as the device tree says (`arm,pl011`).
-  compatible: func() -> string;
 
   /// Its registers.
   mmio: func() -> registers;
 
   /// Its interrupt line.
   interrupt: func() -> line;
-}
-
-/// A driver: a component that gets a device and nothing else from the
-/// kernel, except the console to log on.
-world driver {
-  import squire:console/console@0.1.0;
-  import device;
 }

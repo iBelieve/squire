@@ -4,7 +4,9 @@
 // All it gets from the kernel is the console to log on and a virtio
 // device (its `use` line: `squire:virtio/device` in wit/virtio.wit,
 // which brings DMA buffers and queues with it), which init's graph links
-// to a virtio-rng device (`device <- kernel virtio-rng`). It never sees a
+// to a virtio-rng device (`device <- kernel virtio-rng`). The line says
+// which device it is for, `virtio:rng`, and the kernel links it to no
+// other, so the driver need not check what it got. It never sees a
 // register or an address: it starts the device with one queue, allocates
 // a buffer, and hands the buffer to the queue for the device to fill. The
 // kernel writes the buffer's address into the ring, and gives the buffer
@@ -18,10 +20,8 @@
 // It never waits as an async function would: `wait` on the queue blocks
 // until the device is done, and the kernel runs other tasks meanwhile.
 package squire:virtio-rng@0.1.0
-use squire:virtio/{Device, Dma}
-
-// The virtio device type of an entropy source.
-let ENTROPY = u32(4)
+use squire:virtio/Device for "virtio:rng"
+use squire:virtio/Dma
 
 // The size of its one queue (requestq): one buffer at a time is plenty.
 let QUEUE_SIZE = u16(4)
@@ -46,10 +46,6 @@ service squire:random/Entropy {
 
 // Start the device: no features, one queue.
 fn open() -> Result<Queue, Str> {
-    let device_type = Device.device_type()
-    if device_type != ENTROPY {
-        return Err("not an entropy device: virtio type {device_type}")
-    }
     // A device starts once per driver: anything that fails from here on
     // fails the driver's start, and the kernel resets the device as it
     // drops the driver, rather than leave it started with no queue.
