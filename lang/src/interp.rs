@@ -10,7 +10,7 @@ use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, Stmt, StmtKi
 use crate::builtins;
 use crate::check::built_in_case;
 use crate::types::Width;
-use crate::value::{Closure, Held, Object, Record, Value, equal};
+use crate::value::{Closure, Held, IterCall, Object, Record, Value, equal};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
@@ -61,6 +61,12 @@ impl Scope {
 
     fn define(&self, name: &Rc<str>, value: Value) {
         let mut vars = self.vars.borrow_mut();
+        // Each `let _ = ...` keeps its value to the end of the scope, as
+        // compiled code does: it may be a resource to drop then.
+        if &**name == "_" {
+            vars.push((name.clone(), value));
+            return;
+        }
         match vars.iter_mut().find(|(n, _)| n == name) {
             Some((_, slot)) => *slot = value,
             None => vars.push((name.clone(), value)),
@@ -193,6 +199,111 @@ pub struct Interp {
     deferred: RefCell<Vec<Value>>,
     /// The tasks `at_once` started, and which may run.
     tasks: RefCell<Tasks>,
+    /// Where `yield` puts its item: the slot of each Iter whose code is
+    /// running, the innermost last.
+    yielding: RefCell<Vec<Rc<Slot>>>,
+}
+
+/// Where an Iter's code puts the item it yields, for the loop using it;
+/// and whether that loop ended, so that the Iter's code ends too.
+#[derive(Default)]
+struct Slot {
+    item: RefCell<Option<Value>>,
+    stop: Cell<bool>,
+}
+
+/// An Iter as a loop uses it: its function's code, run a piece at a time.
+struct Running<'a> {
+    run: Fut<'a, Eval>,
+    slot: Rc<Slot>,
+    done: bool,
+}
+
+/// What running an Iter's code until it yields gives.
+enum Next {
+    Item(Value),
+    Done(Eval),
+}
+
+impl<'a> Running<'a> {
+    /// Its next item, or `None` once its code is done.
+    async fn next(&mut self, interp: &Interp) -> Option<Result<Value, Flow>> {
+        if self.done {
+            return None;
+        }
+        match (Step {
+            running: self,
+            interp,
+        })
+        .await
+        {
+            Next::Item(item) => Some(Ok(item)),
+            Next::Done(result) => {
+                self.done = true;
+                match result {
+                    Ok(_) => None,
+                    Err(flow) => Some(Err(flow)),
+                }
+            }
+        }
+    }
+
+    /// The loop using it ended early: end its code, as if it returned
+    /// where it yielded.
+    async fn stop(&mut self, interp: &Interp) -> Result<(), Flow> {
+        self.slot.stop.set(true);
+        while !self.done {
+            if let Some(Err(flow)) = self.next(interp).await {
+                return Err(flow);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Run an Iter's code until it yields an item or is done.
+struct Step<'r, 'a> {
+    running: &'r mut Running<'a>,
+    interp: &'r Interp,
+}
+
+impl Future for Step<'_, '_> {
+    type Output = Next;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Next> {
+        let slot = self.running.slot.clone();
+        self.interp.yielding.borrow_mut().push(slot.clone());
+        let polled = self.running.run.as_mut().poll(cx);
+        self.interp.yielding.borrow_mut().pop();
+        match polled {
+            Poll::Ready(result) => Poll::Ready(Next::Done(result)),
+            Poll::Pending => match slot.item.borrow_mut().take() {
+                Some(item) => Poll::Ready(Next::Item(item)),
+                // It suspended: its task waits.
+                None => Poll::Pending,
+            },
+        }
+    }
+}
+
+/// `yield`: put the item in the slot and wait until the loop asks for
+/// the next (or ends, which ends the Iter's code as `return` would).
+struct Yield {
+    slot: Rc<Slot>,
+    item: Option<Value>,
+}
+
+impl Future for Yield {
+    type Output = Result<(), Flow>;
+    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Flow>> {
+        match self.item.take() {
+            Some(item) => {
+                *self.slot.item.borrow_mut() = Some(item);
+                Poll::Pending
+            }
+            None if self.slot.stop.get() => Poll::Ready(Err(Flow::Return(Value::Nil))),
+            None => Poll::Ready(Ok(())),
+        }
+    }
 }
 
 /// A module's way out: see [`Interp::host`].
@@ -217,6 +328,7 @@ impl Default for Interp {
             retired: RefCell::default(),
             deferred: RefCell::default(),
             tasks: RefCell::default(),
+            yielding: RefCell::default(),
         }
     }
 }
@@ -424,6 +536,7 @@ impl Interp {
             Value::Str(_) => "Str".into(),
             Value::Bytes(_) => "Bytes".into(),
             Value::List(_) => "List".into(),
+            Value::Iter(_) => "Iter".into(),
             Value::Range(..) => "Range".into(),
             Value::Record(record) => record.name.clone(),
             Value::Object(object) => object.name.clone(),
@@ -451,6 +564,10 @@ impl Interp {
         match result {
             Ok(value) => Ok(value),
             Err(Flow::Error(e)) => Err(e),
+            // A module's top-level `?` on an Err: its start fails.
+            Err(Flow::Return(Value::Case(name, Some(e)))) if &*name == "Err" => {
+                Err(self.error(e.value().display()))
+            }
             Err(Flow::Return(_) | Flow::Break | Flow::Continue) => {
                 Err(self.error("return, break or continue outside where it belongs".into()))
             }
@@ -606,7 +723,7 @@ impl Interp {
                             .filter(Value::holds_resource),
                     );
                 }
-                Value::Case(_, Some(held)) if held.holds_resource() => stack.push(held.0.clone()),
+                Value::Case(_, Some(held)) if held.holds_resource() => stack.push(held.value().clone()),
                 // Its fields, the last first.
                 Value::Record(record) if record.owns => {
                     stack.extend(
@@ -791,6 +908,9 @@ impl Interp {
                 let Value::List(items) = list else {
                     return self.fail("only lists can be assigned into".into());
                 };
+                if let Err(e) = items.changeable() {
+                    return self.fail(e);
+                }
                 let i = self.index(&index, items.borrow().len())?;
                 if let Some(op) = op {
                     let old = items.borrow()[i].clone();
@@ -830,9 +950,89 @@ impl Interp {
                 };
                 Err(Flow::Return(value))
             }
+            StmtKind::Yield(value) => {
+                let value = self.take(value, env).await?;
+                self.yield_item(value).await?;
+                Ok(Value::Nil)
+            }
             StmtKind::Break => Err(Flow::Break),
             StmtKind::Continue => Err(Flow::Continue),
         }
+    }
+
+    /// `for name in it { body }`, over an Iter: its code runs between
+    /// rounds, and ends with the loop, however the loop ends.
+    async fn for_iter(&self, name: &Rc<str>, it: &IterCall, body: &Block, env: &Option<Env>) -> Eval {
+        let mut running = self.start_iter(it)?;
+        while let Some(item) = running.next(self).await {
+            let item = item?;
+            let scope = Scope::new(env.clone());
+            scope.lent.borrow_mut().push(name.clone());
+            scope.define(name, item);
+            self.steps.set(self.steps.get() + 1);
+            let ended = match self.block(body, &Some(scope)).await {
+                Ok(value) => self.drop_value(value),
+                Err(Flow::Continue) => Ok(()),
+                Err(Flow::Break) => {
+                    running.stop(self).await?;
+                    break;
+                }
+                Err(flow) => Err(flow),
+            };
+            if let Err(flow) = ended {
+                running.stop(self).await?;
+                return Err(flow);
+            }
+        }
+        Ok(Value::Nil)
+    }
+
+    /// Hand `item` to the loop using the Iter whose function is running:
+    /// it goes on once the loop asks for the next, or ends (as `return`
+    /// would) if the loop ended instead.
+    async fn yield_item(&self, item: Value) -> Result<(), Flow> {
+        let Some(slot) = self.yielding.borrow().last().cloned() else {
+            return self.fail("yield outside an Iter's function".into());
+        };
+        Yield {
+            slot,
+            item: Some(item),
+        }
+        .await
+    }
+
+    /// Start running the Iter `it`: its function's code runs as the
+    /// items are asked for.
+    fn start_iter<'a>(&'a self, it: &IterCall) -> Result<Running<'a>, Flow> {
+        let Some(args) = it.args.borrow_mut().take() else {
+            return self.fail("this Iter was used already".into());
+        };
+        let f = it.f.clone();
+        Ok(Running {
+            run: Box::pin(async move { self.generate(f, args).await }),
+            slot: Rc::default(),
+            done: false,
+        })
+    }
+
+    /// Run the function `f` of an Iter: what it yields goes to the loop
+    /// using the Iter. One that does not yield hands on the Iter it
+    /// returns.
+    async fn generate(&self, f: Value, args: Vec<Value>) -> Eval {
+        let value = self.apply_now(&f, args).await?;
+        if let Value::Iter(inner) = value {
+            let mut inner = self.start_iter(&inner)?;
+            while let Some(item) = inner.next(self).await {
+                if let Err(flow) = self.yield_item(item?).await {
+                    inner.stop(self).await?;
+                    return match flow {
+                        Flow::Return(_) => Ok(Value::Nil),
+                        flow => Err(flow),
+                    };
+                }
+            }
+        }
+        Ok(Value::Nil)
     }
 
     // Expressions.
@@ -1055,11 +1255,17 @@ impl Interp {
                 let iterated = self.expr(iter, env).await?;
                 // A list of resources made just to loop over ends after
                 // the loop, however it ends; its items are lent to it.
-                let temp = (!is_place(iter) && iterated.holds_resource()).then(|| iterated.clone());
+                let temp = (!is_place(crate::ast::loop_head(iter)) && iterated.holds_resource())
+                    .then(|| iterated.clone());
+                // A list is walked where it is, and cannot change until
+                // the loop ends, however it ends.
+                let mut _walking = None;
                 let items: Box<dyn Iterator<Item = Value>> = match iterated {
-                    Value::List(items) => {
-                        self.charge(items.borrow().len())?;
-                        Box::new(items.borrow().clone().into_iter())
+                    Value::List(list) => {
+                        let len = list.borrow().len();
+                        self.charge(len)?;
+                        _walking = Some(Walking::new(list.clone()));
+                        Box::new((0..len).map(move |i| list.borrow()[i].clone()))
                     }
                     Value::Bytes(bytes) => {
                         self.charge(bytes.borrow().len())?;
@@ -1071,6 +1277,7 @@ impl Interp {
                         self.charge(s.len())?;
                         Box::new(s.chars().map(Value::Char).collect::<Vec<_>>().into_iter())
                     }
+                    Value::Iter(it) => return self.for_iter(name, &it, body, env).await,
                     _ => return self.fail("cannot loop over that".into()),
                 };
                 for item in items {
@@ -1254,7 +1461,7 @@ impl Interp {
                 return self.fail(format!("no arm of this match fits {}", subject.repr()));
             }
             Expr::Try(inner) => match self.take(inner, env).await? {
-                Value::Case(name, Some(value)) if matches!(&*name, "Some" | "Ok") => value.0.clone(),
+                Value::Case(name, Some(value)) if matches!(&*name, "Some" | "Ok") => value.value().clone(),
                 done @ Value::Case(..) => return Err(Flow::Return(done)),
                 _ => return self.fail("? works on an Option or a Result".into()),
             },
@@ -1347,7 +1554,7 @@ impl Interp {
             (Pattern::Case(name, inner), Value::Case(case, holds)) => {
                 name == case
                     && match (inner, holds) {
-                        (Some(inner), Some(holds)) => self.matches(inner, &holds.0, scope, unbound),
+                        (Some(inner), Some(holds)) => self.matches(inner, holds.value(), scope, unbound),
                         (None, _) => true,
                         (Some(_), None) => false,
                     }
@@ -1443,7 +1650,17 @@ impl Interp {
                 self.drop_value(value)?;
                 Ok(Value::Nil)
             } else {
-                let (values, temps) = self.args_for(args, |i| builtins::owns(name, i), env).await?;
+                // `__host(import, owns, args...)`: `owns` says which of the
+                // arguments the import takes for good.
+                let host_owns = match (name == crate::module::HOST, args.get(1)) {
+                    (true, Some(Expr::Int(owns, _))) => Some(*owns as u64),
+                    _ => None,
+                };
+                let owns = |i: usize| match host_owns {
+                    Some(owns) => i >= 2 && owns >> (i - 2).min(63) & 1 == 1,
+                    None => builtins::owns(name, i),
+                };
+                let (values, temps) = self.args_for(args, owns, env).await?;
                 let value = self.call_builtin(name, values).await?;
                 self.drop_all(temps)?;
                 Ok(value)
@@ -1476,7 +1693,7 @@ impl Interp {
     }
 
     /// Drop each of `values`, the last first.
-    fn drop_all(&self, values: Vec<Value>) -> Result<(), Flow> {
+    pub(crate) fn drop_all(&self, values: Vec<Value>) -> Result<(), Flow> {
         let mut first = Ok(());
         for value in values.into_iter().rev() {
             let dropped = self.drop_value(value);
@@ -1493,7 +1710,8 @@ impl Interp {
             && let Some(Value::Int(import)) = args.first()
         {
             let import = *import as u32;
-            args.remove(0);
+            // The import's index, and which arguments it owns.
+            args.drain(..2.min(args.len()));
             self.charge(args.iter().map(size).sum())?;
             return match host(import, args) {
                 Ok(value) => Ok(value),
@@ -1538,8 +1756,22 @@ impl Interp {
         }
     }
 
-    /// Call the function `f`.
+    /// Call the function `f`. One whose result is an Iter makes it, and
+    /// runs as it is used.
     async fn apply(&self, f: &Value, args: Vec<Value>) -> Eval {
+        if let Value::Fn(closure) = f
+            && makes_iter(&closure.def)
+        {
+            return Ok(Value::Iter(Rc::new(IterCall {
+                f: f.clone(),
+                args: RefCell::new(Some(args)),
+            })));
+        }
+        self.apply_now(f, args).await
+    }
+
+    /// Run the function `f`'s code.
+    async fn apply_now(&self, f: &Value, args: Vec<Value>) -> Eval {
         let Value::Fn(f) = f else {
             return self.fail("only functions can be called".into());
         };
@@ -1725,6 +1957,22 @@ impl Interp {
             return Err(format!("lists and strings can hold at most {MAX_LEN} items"));
         }
         Ok(())
+    }
+}
+
+/// A loop walking a list: the list cannot change until it is dropped.
+struct Walking(Rc<crate::value::List>);
+
+impl Walking {
+    fn new(list: Rc<crate::value::List>) -> Walking {
+        list.walkers.set(list.walkers.get() + 1);
+        Walking(list)
+    }
+}
+
+impl Drop for Walking {
+    fn drop(&mut self) {
+        self.0.walkers.set(self.0.walkers.get() - 1);
     }
 }
 
@@ -2048,4 +2296,9 @@ struct Kid<'a> {
     id: usize,
     call: Option<Fut<'a, Eval>>,
     value: Option<Value>,
+}
+
+/// Whether `def` makes an Iter: its declared result is one.
+pub fn makes_iter(def: &FnDef) -> bool {
+    matches!(&def.ret, Some(crate::ast::TypeExpr::Named(name, _)) if &**name == "Iter")
 }

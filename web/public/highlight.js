@@ -5,7 +5,7 @@
 
 const SQUIRE_KEYWORDS = new Set([
   "let", "var", "fn", "if", "else", "while", "for", "in", "return", "break", "continue", "match", "await",
-  "record", "class", "resource", "own", "enum", "trait", "impl", "self",
+  "record", "class", "resource", "own", "enum", "trait", "impl", "self", "use", "provide", "interface", "yield",
 ]);
 const SQUIRE_CONSTANTS = new Set(["true", "false", "nil"]);
 

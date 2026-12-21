@@ -297,6 +297,7 @@ pub const BUILTINS: &[Builtin] = &[
             let Value::List(items) = &args[0] else {
                 return Err("bad argument".into());
             };
+            items.changeable()?;
             let mut items = items.borrow_mut();
             Interp::check_len(items.len() + 1)?;
             items.push(item);
@@ -344,7 +345,10 @@ pub const BUILTINS: &[Builtin] = &[
             Ok(item)
         },
         run: |_, args| match &args[0] {
-            Value::List(items) => items.borrow_mut().pop().ok_or_else(|| "the list is empty".into()),
+            Value::List(items) => {
+                items.changeable()?;
+                items.borrow_mut().pop().ok_or_else(|| "the list is empty".into())
+            }
             Value::Bytes(bytes) => match bytes.borrow_mut().pop() {
                 Some(byte) => Ok(Value::of_bits(Width::U8, byte.into())),
                 None => Err("the Bytes are empty".into()),
@@ -624,6 +628,26 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, args| match (&args[0], &args[1]) {
             (Value::Bool(true), _) => Ok(Value::Nil),
             (_, why) => Err(why.display()),
+        },
+    },
+    Builtin {
+        name: "todo",
+        walks: false,
+        method: false,
+        compile: compiled::todo,
+        doc: "todo() or todo(note: Str)   code not written yet: fits any type and fails when it runs; squire check lists it, and CI refuses it",
+        check: |c, args| {
+            if args.len() > 1 {
+                return Err(format!("takes a note or nothing, not {} arguments", args.len()));
+            }
+            if let Some(note) = args.first() {
+                c.want(note, &Ty::Str, "the note")?;
+            }
+            Ok(c.note_todo())
+        },
+        run: |_, args| match args.first() {
+            Some(note) => Err(note.display()),
+            None => Err("not written yet".into()),
         },
     },
     Builtin {

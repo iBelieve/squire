@@ -1,33 +1,52 @@
 // A to-do list, kept in memory: the first service written in Squire.
-// squire-mkimage compiles this file to a component of the world on its
-// first line (wit/todo.wit), after checking it against the world, and the
-// shell's `todo` command calls it through the graph (system/boot.graph).
-// The world's exports are the functions below; its imports are static
-// functions of a type per interface, such as `Console.print`.
-world squire:todo/service
+// The shell's `todo` command calls it through the graph
+// (system/boot.graph), and system/tests/todo-client.sq uses it too.
+//
+// The file defines what it offers: its package line names the WIT
+// package, and `provide Todos` is the interface, with its types and its
+// code. squire-mkimage generates the WIT from it (wit/gen/squire-todo.wit, which
+// tools/gen-wit.sh writes and CI checks), so a component in any language
+// can import it, and compiles the file to a component that exports it.
+package squire:todo@0.1.0
 
 var items: List<Item> = []
 
-fn add(text: Str) -> Result<Item, Str> {
-    if text.byte_len() == 0 {
-        return Err("say what to do: todo add TEXT")
+/// A to-do list, kept in memory. Every function returns a result, even
+/// where it never fails, so that a caller gets an error, not a trap of its
+/// own, if the service traps.
+provide Todos {
+    /// One thing to do.
+    record Item {
+        /// Its number, from 1, in the order items were added.
+        id: U32,
+        text: Str,
+        done: Bool,
     }
-    let item = Item { id: u32(items.len() + 1), text: text, done: false }
-    items.push(item)
-    Console.print("added item {item.id}")
-    Ok(item)
-}
 
-fn finish(id: U32) -> Result<Item, Str> {
-    let i = int(id)
-    if i < 1 || i > items.len() {
-        return Err("there is no item {id}")
+    /// Add `text` to the list. An error if it is empty.
+    fn add(text: Str) -> Result<Item, Str> {
+        if text.byte_len() == 0 {
+            return Err("say what to do: todo add TEXT")
+        }
+        let item = Item { id: u32(items.len() + 1), text: text, done: false }
+        items.push(item)
+        print("added item {item.id}")
+        Ok(item)
     }
-    let item = Item { done: true, ..items[i - 1] }
-    items[i - 1] = item
-    Ok(item)
-}
 
-fn all() -> Result<List<Item>, Str> {
-    Ok(items)
+    /// Mark item `id` done. An error if there is no such item.
+    fn finish(id: U32) -> Result<Item, Str> {
+        let i = int(id)
+        if i < 1 || i > items.len() {
+            return Err("there is no item {id}")
+        }
+        let item = Item { done: true, ..items[i - 1] }
+        items[i - 1] = item
+        Ok(item)
+    }
+
+    /// Every item, in the order they were added.
+    fn all() -> Result<List<Item>, Str> {
+        Ok(items)
+    }
 }

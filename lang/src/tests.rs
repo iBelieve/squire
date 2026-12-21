@@ -8,11 +8,28 @@ fn eval(inputs: &[&str]) -> Vec<String> {
     let mut last = Vec::new();
     for input in inputs {
         match session.eval(input) {
-            Outcome::Done(lines) => last = lines,
+            Outcome::Done(lines) => {
+                for line in &lines {
+                    has_a_code(line);
+                }
+                last = lines
+            }
             Outcome::Incomplete => panic!("{input:?} is incomplete"),
         }
     }
     last
+}
+
+/// Every type error has a code of its own (see `crate::diag`).
+fn has_a_code(line: &str) {
+    let Some(message) = line.strip_prefix("type error: ") else {
+        return;
+    };
+    let code = crate::diag::classify(crate::diag::Kind::Type, message);
+    assert!(
+        !std::ptr::eq(code, &crate::diag::OTHER),
+        "no code for this error: add one in diag.rs: {message}"
+    );
 }
 
 fn one(input: &str) -> String {
@@ -65,16 +82,25 @@ fn definitions_last_and_show_their_types() {
 
 #[test]
 fn the_prelude_works() {
-    assert_eq!(one("[1, 2, 3].map(fn(x) { x * 10 })"), "[10, 20, 30] : List<Int>");
-    assert_eq!(one("list(0..10).filter(fn(x) { x % 2 == 0 }).sum()"), "20 : Int");
     assert_eq!(
-        one("[\"a\", \"b\"].map(fn(s) { s + \"!\" }).reverse()"),
+        one("[1, 2, 3].iter().map(fn(x) { x * 10 }).to_list()"),
+        "[10, 20, 30] : List<Int>"
+    );
+    assert_eq!(
+        one("list(0..10).iter().filter(fn(x) { x % 2 == 0 }).sum()"),
+        "20 : Int"
+    );
+    assert_eq!(
+        one("[\"a\", \"b\"].iter().map(fn(s) { s + \"!\" }).to_list().reverse()"),
         "[\"b!\", \"a!\"] : List<Str>"
     );
     assert_eq!(one("[1, 2].contains(2)"), "true : Bool");
-    assert!(one("[3, 1, 2].sort().map(str).join(\",\")").starts_with("type error: str is built in"));
+    assert!(
+        one("[3, 1, 2].sort().iter().map(str).to_list().join(\",\")")
+            .starts_with("type error: str is built in")
+    );
     assert_eq!(
-        one("[3, 1, 2].sort().map(fn(x) { str(x) }).join(\",\")"),
+        one("[3, 1, 2].sort().iter().map(fn(x) { str(x) }).to_list().join(\",\")"),
         "\"1,2,3\" : Str"
     );
 }
@@ -92,9 +118,9 @@ fn loops_and_closures() {
             n += 1
             if n > 10 { break }
         }
-        let adders = []
+        var adders = []
         for i in 0..3 { adders.push(fn(x: Int) { x + i }) }
-        print(total, n, adders.map(fn(f) { f(10) }))
+        print(total, n, adders.iter().map(fn(f) { f(10) }).to_list())
     ";
     assert_eq!(
         eval(&[program]),
@@ -238,7 +264,7 @@ fn run_time_errors_say_where() {
     assert_eq!(one("1 / 0"), "error: division by zero");
     assert_eq!(one("9223372036854775807 + 1"), "error: Int overflow in +");
     assert_eq!(
-        one("[0].filter(fn(x) { x > 0 }).pop()"),
+        one("[0].iter().filter(fn(x) { x > 0 }).to_list().pop()"),
         "error: pop: the list is empty"
     );
     assert_eq!(
@@ -276,7 +302,7 @@ fn runaway_programs_are_stopped() {
         eval(&["var xs = [0]; while true { xs = xs + xs }"]),
         ["xs : List<Int>", "error: lists can hold at most 1048576 items"]
     );
-    let lines = eval(&["for i in 0..100000 { print(\"spam\") }"]);
+    let lines = eval(&["for _ in 0..100000 { print(\"spam\") }"]);
     assert_eq!(lines.last().unwrap(), "error: print: printed more than 64 KiB");
     assert!(lines.len() < 15_000);
 }
@@ -353,7 +379,7 @@ fn commands() {
         ["fn sq(x: Int) -> Int {", "  x * x", "}"]
     );
     assert_eq!(lines(&mut session, ":show n"), ["let n: Int = 3"]);
-    assert!(lines(&mut session, ":show List.map")[0].starts_with("fn List<T>.map<U>"));
+    assert!(lines(&mut session, ":show Iter.map")[0].starts_with("fn Iter<T>.map<U>"));
     assert_eq!(lines(&mut session, ":type sq(n) > 2"), ["Bool"]);
     assert_eq!(lines(&mut session, ":type [].len()"), ["Int"]);
     assert_eq!(lines(&mut session, ":reset"), ["forgot your definitions"]);
@@ -386,16 +412,19 @@ fn a_name_is_defined_once_per_block() {
         one("fn f(x: Int) -> Int { let x = 2; x }"),
         "type error: x is already defined here: assign it with x = ..., or pick another name"
     );
-    // An inner block may shadow.
+    // An inner block may not hide it either.
     assert_eq!(
         one("{ let x = 1; let f = fn() { x }; { let x = \"s\" }; f() }"),
-        "1 : Int"
+        "type error: x is already defined on line 1: pick another name for this one"
     );
 }
 
 #[test]
 fn types_cannot_grow_without_bound() {
-    let mut inputs = vec!["fn d<T>(x: T) -> fn(T, T) -> T { fn(a, b) { x } }", "let v0 = 1"];
+    let mut inputs = vec![
+        "fn d<T>(x: T) -> fn(T, T) -> T { fn(_a, _b) { x } }",
+        "let v0 = 1",
+    ];
     let lets: Vec<String> = (1..20).map(|i| format!("let v{i} = d(v{})", i - 1)).collect();
     inputs.extend(lets.iter().map(String::as_str));
     let mut session = Session::default();
@@ -431,7 +460,7 @@ fn a_global_keeps_its_type_under_its_users() {
     assert_eq!(
         eval(&[
             "let y = 1",
-            "let fs: List<fn() -> Int> = []",
+            "var fs: List<fn() -> Int> = []",
             "fs.push(fn() { y })",
             "let y = \"s\""
         ]),
@@ -460,7 +489,7 @@ fn an_input_that_fails_defines_nothing() {
 fn nested_functions_keep_type_parameters() {
     assert_eq!(
         eval(&[
-            "fn outer<T>(x: T) -> T {\n  fn inner(y: Int) -> Int { y }\n  let z: T = x\n  z\n}",
+            "fn outer<T>(x: T) -> T {\n  fn inner(y: Int) -> Int { y }\n  let z: T = x\n  let _ = inner(1)\n  z\n}",
             "outer(\"a\")"
         ]),
         ["\"a\" : Str"]
@@ -469,19 +498,19 @@ fn nested_functions_keep_type_parameters() {
 
 #[test]
 fn big_copies_count_as_many_steps() {
-    let lines = eval(&["let xs = list(0..1000000)", "while true { xs + [] }"]);
+    let lines = eval(&["let xs = list(0..1000000)", "while true { let _ = xs + [] }"]);
     assert_eq!(
         lines,
         ["error: stopped after 10000000 steps: is there an endless loop?"]
     );
     // Constant-time built-ins stay cheap on long lists: map pushes 100000
     // times without paying for the list's length each time.
-    let lines = eval(&["let s = list(0..100000).map(fn(i) { \"x\" }).join(\"\")"]);
+    let lines = eval(&["let s = (0..100000).iter().map(fn(_) { \"x\" }).to_list().join(\"\")"]);
     assert_eq!(lines, ["s : Str"]);
     // A walk of a long string pays for its length.
     let lines = eval(&[
-        "let s = list(0..100000).map(fn(i) { \"x\" }).join(\"\")",
-        "while true { s.char_len() }",
+        "let s = (0..100000).iter().map(fn(_) { \"x\" }).to_list().join(\"\")",
+        "while true { let _ = s.char_len() }",
     ]);
     assert_eq!(
         lines,
@@ -548,8 +577,14 @@ fn let_names_a_value_and_var_a_variable() {
         one("for i in 0..3 { i = 0 }"),
         "type error: i cannot change: define it with var i = ... to make it a variable"
     );
-    // A list named by let can still change inside.
-    assert_eq!(eval(&["let xs = [1]", "xs.push(2); xs"]), ["[1, 2] : List<Int>"]);
+    // A list named by let cannot change inside either.
+    assert_eq!(
+        eval(&["let xs = [1]", "xs.push(2); xs"]),
+        [
+            "type error: xs is not a var, so the list in it cannot change: define it with var xs = ..., take it with own, or change a copy: var copy = list(xs)"
+        ]
+    );
+    assert_eq!(eval(&["var xs = [1]", "xs.push(2); xs"]), ["[1, 2] : List<Int>"]);
     assert_eq!(eval(&["var n = 1", ":show n"]), ["var n: Int = 1"]);
 }
 
@@ -580,7 +615,7 @@ fn strings_count_bytes_and_chars_are_their_own_type() {
     assert_eq!(
         eval(&[
             "let b = StrBuilder()",
-            "for i in 0..200000 { b.push_char('x'); b.push(\"\\n\") }",
+            "for _ in 0..200000 { b.push_char('x'); b.push(\"\\n\") }",
             "[b.byte_len(), b.to_str().lines().len()]"
         ]),
         ["[400000, 200000] : List<Int>"]
@@ -690,7 +725,11 @@ fn enums_and_match() {
     let area = "fn area(s: Shape) -> Float {\n  match s {\n    Circle(r) => 3.0 * r * r\n    Square(w) => w * w\n    Empty => 0.0\n  }\n}";
     assert_eq!(one(shape), "enum Shape");
     assert_eq!(
-        eval(&[shape, area, "[Circle(1.0), Square(2.0), Empty].map(area)"]),
+        eval(&[
+            shape,
+            area,
+            "[Circle(1.0), Square(2.0), Empty].iter().map(area).to_list()"
+        ]),
         ["[3.0, 4.0, 0.0] : List<Float>"]
     );
     assert_eq!(
@@ -763,7 +802,10 @@ fn enums_and_match() {
 
 #[test]
 fn option_result_and_the_question_mark() {
-    assert_eq!(one("[1, 2, 3].find(fn(x) { x > 1 })"), "Some(2) : Option<Int>");
+    assert_eq!(
+        one("[1, 2, 3].iter().find(fn(x) { x > 1 })"),
+        "Some(2) : Option<Int>"
+    );
     assert_eq!(one("[1, 2, 3].get(5).unwrap_or(0)"), "0 : Int");
     let parse = "fn digit(s: Str) -> Result<Int, Str> {\n  match s { \"0\" => Ok(0), \"1\" => Ok(1), _ => Err(\"not a digit: {s}\") }\n}";
     let sum = "fn add(a: Str, b: Str) -> Result<Int, Str> { Ok(digit(a)? + digit(b)?) }";
@@ -867,11 +909,11 @@ fn a_type_changes_along_with_its_users() {
 fn an_address_book_without_nil() {
     let lines = eval(&[
         "record Contact { name: Str, email: Option<Str> }",
-        "let book = [Contact { name: \"Ada\", email: Some(\"ada@example.com\") }]",
+        "var book = [Contact { name: \"Ada\", email: Some(\"ada@example.com\") }]",
         "book.push(Contact { name: \"Alan\", email: None })",
-        "fn lookup(name: Str) -> Result<Contact, Str> {\n  match book.find(fn(c) { c.name == name }) {\n    Some(c) => Ok(c)\n    None => Err(\"no one named {name}\")\n  }\n}",
+        "fn lookup(name: Str) -> Result<Contact, Str> {\n  match book.iter().find(fn(c) { c.name == name }) {\n    Some(c) => Ok(c)\n    None => Err(\"no one named {name}\")\n  }\n}",
         "fn email(name: Str) -> Result<Str, Str> {\n  let c = lookup(name)?\n  match c.email {\n    Some(e) => Ok(e)\n    None => Err(\"{name} has no email\")\n  }\n}",
-        "[\"Ada\", \"Alan\", \"Bob\"].map(email)",
+        "[\"Ada\", \"Alan\", \"Bob\"].iter().map(email).to_list()",
     ]);
     assert_eq!(
         lines,
@@ -940,7 +982,7 @@ fn built_ins_are_called_one_way() {
         "type error: min is a function, not a method: write min(a, b)"
     );
     assert_eq!(
-        one("[[1]].map(len)"),
+        one("[[1]].iter().map(len).to_list()"),
         "type error: len is a built-in method: call it, or pass fn(x) { x.len() } instead"
     );
     assert_eq!(
@@ -983,15 +1025,15 @@ fn methods_belong_to_their_type() {
         ["\"hi!\" : Str"]
     );
     assert_eq!(
-        one("[\"a\"].sum()"),
-        "type error: List.sum works on List<Int>, not List<Str>"
+        one("[\"a\"].iter().sum()"),
+        "type error: Iter.sum works on Iter<Int>, not Iter<Str>"
     );
     assert_eq!(
         eval(&[types, "Cat { name: \"Tom\" }.year()"]),
         ["type error: Cat has no method year: fn Cat.year(self) defines one"]
     );
     assert_eq!(
-        eval(&[types, "fn f(c: Cat) -> Int { 1 }", "Cat { name: \"Tom\" }.f()"]),
+        eval(&[types, "fn f(_c: Cat) -> Int { 1 }", "Cat { name: \"Tom\" }.f()"]),
         ["type error: Cat has no method f: f(x) calls the function f"]
     );
     // A built-in type's methods do not take a built-in method's name, so
@@ -1107,15 +1149,18 @@ fn sized_integers() {
         ["error: s8: 200 does not fit in an S8 (-128 to 127) (in z line 1)"]
     );
     assert_eq!(
-        eval(&["fn g() -> Int { var n = 7; let b = u8(n); n + int(b) }", "g()"]),
-        ["14 : Int"]
+        eval(&[
+            "fn g() -> Int { var n = 7; n += 1; let b = u8(n); n + int(b) }",
+            "g()"
+        ]),
+        ["16 : Int"]
     );
     // Negating an integer whose type is inferred later still needs a sign.
     assert_eq!(
-        one("fn h() -> U8 { var a = 1; -a }"),
+        one("fn h() -> U8 { let a = 1; -a }"),
         "type error: cannot negate a U8: it has no sign"
     );
-    assert_eq!(one("fn k() -> S8 { var a = 1; -a }"), "k : fn() -> S8");
+    assert_eq!(one("fn k() -> S8 { let a = 1; -a }"), "k : fn() -> S8");
     assert_eq!(
         one("int(u64(0xFFFF_FFFF_FFFF_FFFF))"),
         "error: int: 18446744073709551615 does not fit in an Int (-9223372036854775808 to 9223372036854775807)"
@@ -1157,7 +1202,7 @@ fn sized_integers() {
             "trait Size { fn size(self) -> Int }",
             "impl Size for U16 { fn size(self) -> Int { 2 } }",
             "impl Size for Bytes { fn size(self) -> Int { self.len() } }",
-            "fn total<T: Size>(xs: List<T>) -> Int { xs.map(fn(x) { x.size() }).sum() }",
+            "fn total<T: Size>(xs: List<T>) -> Int { xs.iter().map(fn(x) { x.size() }).sum() }",
             "[total([u16(1), 2]), total([bytes(3)])]"
         ]),
         ["[4, 3] : List<Int>"]
@@ -1235,7 +1280,7 @@ fn bytes() {
         ["bytes([0xab, 0x01]) : Bytes"]
     );
     assert_eq!(
-        eval(&["let b = bytes(2)", "b[1] = 256"]),
+        eval(&["var b = bytes(2)", "b[1] = 256"]),
         ["type error: 256 does not fit in a U8 (0 to 255)"]
     );
     assert_eq!(
@@ -1252,7 +1297,7 @@ fn bytes() {
     assert_eq!(one("bytes([0xde, 0xad, 1]).hex()"), "\"dead01\" : Str");
     assert_eq!(
         eval(&[
-            "let b = bytes(0)",
+            "var b = bytes(0)",
             "b.push(7)",
             "b.push(9)",
             "[b.len(), int(b.pop()), b.len()]"
@@ -1263,13 +1308,15 @@ fn bytes() {
         eval(&["var t = 0", "for x in bytes([1, 2, 3]) { t += int(x) }", "t"]),
         ["6 : Int"]
     );
-    // Bytes are shared and can change, like lists.
+    // Bytes can change, like lists, so a second name copies them.
     assert_eq!(
-        eval(&["let a = bytes(1)", "let b = a", "b[0] = 1", "a"]),
-        ["bytes([0x01]) : Bytes"]
+        eval(&["var a = bytes(1)", "var b = a"]),
+        [
+            "type error: b would share its list with a, so changing one would change both: copy it with bytes(a)"
+        ]
     );
     assert_eq!(
-        eval(&["let a = bytes(1)", "let b = bytes(a)", "b[0] = 1", "a"]),
+        eval(&["let a = bytes(1)", "var b = bytes(a)", "b[0] = 1", "a"]),
         ["bytes([0x00]) : Bytes"]
     );
     assert_eq!(one("bytes(-1)"), "error: bytes: cannot make -1 bytes");
@@ -1295,7 +1342,7 @@ fn numbers_in_bytes() {
     );
     assert_eq!(
         eval(&[
-            "let b = bytes(17)",
+            "var b = bytes(17)",
             "b.set_be(0, u16(0x1234))",
             "b.set_le(2, u16(0x1234))",
             "b.set_be(4, u32(0xdeadbeef))",
@@ -1307,11 +1354,11 @@ fn numbers_in_bytes() {
         ["\"12343412deadbeeffeffffffffffffffff\" : Str"]
     );
     assert_eq!(
-        eval(&["let b = bytes(4)", "b.set_be(0, 1)"]),
+        eval(&["var b = bytes(4)", "b.set_be(0, 1)"]),
         ["type error: set_be: cannot tell how many bytes to write: give the value a type, like u16(x)"]
     );
     assert_eq!(
-        eval(&["let b = bytes(4)", "b.set_be(2, u32(1))"]),
+        eval(&["var b = bytes(4)", "b.set_be(2, u32(1))"]),
         ["error: set_be: 4 bytes at 2 are not within the 4 there are"]
     );
 }
@@ -1353,7 +1400,7 @@ impl Show for Point {
 }
 impl Show for Int { fn show(self) -> Str { str(self) } }
 impl<T: Show> Show for List<T> {
-  fn show(self) -> Str { \"[\" + self.map(fn(x) { x.show() }).join(\", \") + \"]\" }
+  fn show(self) -> Str { \"[\" + self.iter().map(fn(x) { x.show() }).to_list().join(\", \") + \"]\" }
 }";
 
 #[test]
@@ -1406,7 +1453,7 @@ fn traits_give_types_methods() {
     assert_eq!(
         eval(&[
             "trait Each { fn each<U>(self, f: fn(Int) -> U) -> List<U> }",
-            "impl Each for Range {\n  fn each<U>(self, f: fn(Int) -> U) -> List<U> {\n    let out = []\n    for i in self { out.push(await f(i)) }\n    out\n  }\n}",
+            "impl Each for Range {\n  fn each<U>(self, f: fn(Int) -> U) -> List<U> {\n    var out = []\n    for i in self { out.push(await f(i)) }\n    out\n  }\n}",
             "fn strs<T: Each>(x: T) -> List<Str> { x.each(fn(i) { str(i) }) }",
             "[(0..3).each(fn(i) { i * 2 }).len(), strs(1..3).len()]"
         ]),
@@ -1418,7 +1465,7 @@ fn traits_give_types_methods() {
             SHOW,
             "class Counter { var n: Int }",
             "impl Show for Counter { fn show(self) -> Str { \"#{self.n}\" } }",
-            "fn all<T: Show>(xs: List<T>) -> Str { xs.map(fn(x) { x.loud() }).join(\" \") }",
+            "fn all<T: Show>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.loud() }).to_list().join(\" \") }",
             "let c = Counter { n: 1 }; c.n += 1; all([c, Counter { n: 5 }])"
         ]),
         ["c : Counter", "\"#2! #5!\" : Str"]
@@ -1441,7 +1488,8 @@ fn traits_give_types_methods() {
 
 #[test]
 fn bounds_let_generic_code_call_trait_methods() {
-    let all = "fn all<T: Show>(xs: List<T>) -> Str { xs.map(fn(x) { x.loud() }).join(\" \") }";
+    let all =
+        "fn all<T: Show>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.loud() }).to_list().join(\" \") }";
     assert_eq!(eval(&[SHOW, all]), ["all : fn<T: Show>(List<T>) -> Str"]);
     // Each value runs its own type's method.
     assert_eq!(
@@ -1563,7 +1611,7 @@ fn impls_must_match_their_trait() {
             SHOW,
             "trait Eq {}",
             "trait Each { fn each<U: Show + Eq>(self, u: U) }",
-            "impl Each for Point { fn each<U: Eq + Show>(self, u: U) {} }"
+            "impl Each for Point { fn each<U: Eq + Show>(self, _u: U) {} }"
         ]),
         ["impl Each for Point"]
     );
@@ -1707,10 +1755,10 @@ fn traits_and_impls_change_live() {
         eval(&[
             "trait Small {}\ntrait Big {}",
             "impl<T> Small for List<T> {}",
-            "fn f<T: Small>(x: T) -> Int { 1 }",
+            "fn f<T: Small>(_x: T) -> Int { 1 }",
             "fn g() -> Int { f([1]) }",
             "let k = fn() { f([2]) }",
-            "let fs = [fn() { f([3]) }]",
+            "var fs = [fn() { f([3]) }]",
             "fs.push(fn() { f([4]) })",
             "impl<T: Big> Small for List<T> {}"
         ]),
@@ -1726,7 +1774,7 @@ fn traits_and_impls_change_live() {
             "trait Small {}",
             "fn f<T: Show>(x: T) -> Str { x.show() }",
             "fn g() -> Str { f([Point { x: 1, y: 2 }]) }",
-            "impl<T: Show + Small> Show for List<T> { fn show(self) -> Str { \"\" } }\nfn f<T: Show>(x: T) -> Str { \"\" }"
+            "impl<T: Show + Small> Show for List<T> { fn show(self) -> Str { \"\" } }\nfn f<T: Show>(_x: T) -> Str { \"\" }"
         ]),
         [
             "type error: line 1: impl Show for List<T> would change, but g uses it: redefine it too, in the same input"
@@ -1737,7 +1785,7 @@ fn traits_and_impls_change_live() {
         eval(&[
             "trait Small {}\ntrait Big {}",
             "impl<T: Big> Small for List<T> {}",
-            "fn f<T: Small>(x: T) -> Int { 1 }",
+            "fn f<T: Small>(_x: T) -> Int { 1 }",
             "impl<T> Small for List<T> {}",
             "f([1])"
         ]),
@@ -1804,7 +1852,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, List.contains, List.filter, List.find, List.get, List.map, List.reduce, List.reverse, List.sum, Option.unwrap_or, Str.byte_find, Str.byte_find_from, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
+            "and the prelude's: Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.rev, List.reverse, Option.unwrap_or, Range.iter, Range.rev, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
         ]
     );
 }
@@ -2321,14 +2369,14 @@ fn ownership_holes_stay_closed() {
     assert_eq!(
         eval(&[
             FILE,
-            "fn h(own a: File, n: Str) { }",
+            "fn h(own a: File, _n: Str) { }",
             "{ let f = File { name: \"x\" }; h(f, f.name) }"
         ]),
         [moved]
     );
     assert_eq!(
         with_file(&[
-            "fn h(n: Str, own a: File) { }",
+            "fn h(_n: Str, own a: File) { }",
             "{ let f = File { name: \"x\" }; h(f.name, f); 1 }"
         ]),
         ["closing x", "1 : Int"]
@@ -2393,7 +2441,7 @@ fn ownership_holes_stay_closed() {
     // ? in a later argument drops what the call already took.
     assert_eq!(
         with_file(&[
-            "fn h(own f: File, n: Int) { }",
+            "fn h(own f: File, _n: Int) { }",
             "fn g(own f: File) -> Option<Int> { h(f, None?); Some(1) }",
             "g(File { name: \"q\" })"
         ]),
@@ -2674,7 +2722,7 @@ fn lists_and_records_hold_resources() {
         "fn h() { g.push(File { name: \"n\" }) }",
         "fn h() { g[0] = File { name: \"n\" } }",
     ] {
-        assert_eq!(with_file(&[FILES, "let g = files()", f]), [global], "{f}");
+        assert_eq!(with_file(&[FILES, "var g = files()", f]), [global], "{f}");
     }
     // Nothing holds itself.
     let itself = "type error: n is moved into a place inside itself: a resource cannot hold itself";
@@ -2686,7 +2734,7 @@ fn lists_and_records_hold_resources() {
     ] {
         assert_eq!(
             with_file(&[
-                "resource Node { name: Str, kids: List<Node>, var next: Option<Node> }",
+                "resource Node { name: Str, var kids: List<Node>, var next: Option<Node> }",
                 input
             ]),
             [itself],
@@ -2707,7 +2755,7 @@ fn lists_and_records_hold_resources() {
     assert_eq!(
         with_file(&[
             FILES,
-            "let g = files()",
+            "var g = files()",
             "g.push(File { name: \"z\" })",
             "let g = 1"
         ]),
@@ -2748,13 +2796,17 @@ fn the_checker_works_out_which_functions_suspend() {
             "apply : fn(fn() -> Int) -> Int"
         ]
     );
-    // The prelude's methods too.
+    // Generic methods too.
+    let each = "fn List<T>.each<U>(self, f: fn(T) -> U) -> List<U> {\n  var out = []\n  for x in self { out.push(await f(x)) }\n  out\n}";
     assert_eq!(
-        one("fn m() -> List<Int> { await [1, 2].map(fn(x) { await yield_now(); x }) }"),
+        eval(&[
+            each,
+            "fn m() -> List<Int> { await [1, 2].each(fn(x) { await yield_now(); x }) }"
+        ])[0],
         "m : fn() -> List<Int>, suspends"
     );
     assert_eq!(
-        one("fn n() -> List<Int> { [1, 2].map(fn(x) { x }) }"),
+        eval(&[each, "fn n() -> List<Int> { [1, 2].each(fn(x) { x }) }"])[0],
         "n : fn() -> List<Int>"
     );
     // Through calls that go round.
@@ -2824,8 +2876,8 @@ fn calls_that_can_suspend_need_await_and_only_they() {
         ["type error: nothing after this `await` can suspend: remove the `await`"]
     );
     assert_eq!(
-        eval(&["await [1, 2].map(fn(x) { x })"]),
-        ["type error: nothing after this `await` can suspend: remove the `await`"]
+        eval(&["fn List<T>.each<U>(self, _f: fn(T) -> U) -> List<U> { [] }\nawait [1, 2].each(fn(x) { x })"]),
+        ["type error: line 2: nothing after this `await` can suspend: remove the `await`"]
     );
     // A function of the same input that gives back a function: the one
     // it gives suspends if what it was passed does.
@@ -2966,7 +3018,7 @@ fn a_match_on_tuples_covers_every_combination() {
     let trues = vec!["true"; 40].join(", ");
     assert_eq!(
         one(&format!(
-            "fn f(t: ({wide})) -> Int {{ match t {{ ({trues}) => 1, x => 2 }} }}"
+            "fn f(t: ({wide})) -> Int {{ match t {{ ({trues}) => 1, _x => 2 }} }}"
         )),
         format!("f : fn(({wide})) -> Int")
     );
@@ -3027,6 +3079,77 @@ fn tuples_holding_resources_are_moved() {
         ]),
         ["closing d", "a : File", "closing a"]
     );
+}
+
+#[test]
+fn a_list_cannot_change_while_a_loop_walks_it() {
+    // What the loop's own code does to the list is a type error.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.push(x) } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.pop() } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs[0] = x } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    // Giving the variable a new list leaves the one walked alone.
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs = [x] }; print(xs) }"]),
+        ["[2]"]
+    );
+    // Nor is another variable the list walked, or a closure that changes
+    // it later.
+    assert_eq!(
+        eval(&["{ let xs = [1, 2]; for x in xs { var ys = [x]; ys.push(0); print(ys) } }"]),
+        ["[1, 0]", "[2, 0]"]
+    );
+    assert_eq!(
+        eval(&[
+            "{ var xs = [1, 2]; var fs: List<fn() -> Nil> = []; for x in xs { fs.push(fn() { xs.push(x) }) }; for f in fs { f() }; print(xs) }"
+        ]),
+        ["[1, 2, 1, 2]"]
+    );
+    assert_eq!(
+        eval(&[
+            "class Bag { var items: List<Int> }",
+            "{ let b = Bag { items: [1] }; for x in b.items { b.items.push(x) } }"
+        ]),
+        ["type error: b.items cannot change inside a loop that walks it"]
+    );
+    // A resource holding the list walked is lent as usual.
+    assert_eq!(
+        eval(&[
+            "resource Conn { var log: List<Str> }",
+            "fn Conn.write(self, s: Str) { print(s) }",
+            "{ let c = Conn { log: [\"a\", \"b\"] }; for line in c.log { c.write(line) } }"
+        ]),
+        ["a", "b"]
+    );
+    // Other lists can.
+    assert_eq!(
+        eval(&["{ let xs = [1, 2]; var ys = []; for x in xs { ys.push(x) }; print(ys) }"]),
+        ["[1, 2]"]
+    );
+    // What other names for it do (a function can give one back) fails as
+    // it runs, and once the loop has ended (even by failing), the list can
+    // change again.
+    let inputs = [
+        "fn same(xs: List<Int>) -> List<Int> { xs }",
+        "var xs = [1, 2]",
+        "var alias = same(xs)",
+        "for x in xs { alias.push(x) }",
+        "alias.push(3)",
+        "print(xs)",
+    ];
+    assert_eq!(
+        eval(&inputs[..4]),
+        ["error: push: the list cannot change while a loop walks it"]
+    );
+    assert_eq!(eval(&inputs), ["[1, 2, 3]"]);
 }
 
 #[test]
@@ -3103,7 +3226,7 @@ fn what_a_function_passes_on_or_gives_back_keeps_its_effect() {
     // it a default: it suspends as the impl's method does.
     assert_eq!(
         eval(&[
-            "trait Each { fn each(self, f: fn(Int)) -> Nil {} }\nimpl Each for Int { fn each(self, f: fn(Int)) -> Nil { await f(self) } }\nfn go<T: Each>(x: T) -> Nil { x.each(fn(i) { print(i) }) }"
+            "trait Each { fn each(self, _f: fn(Int)) -> Nil {} }\nimpl Each for Int { fn each(self, f: fn(Int)) -> Nil { await f(self) } }\nfn go<T: Each>(x: T) -> Nil { x.each(fn(i) { print(i) }) }"
         ]),
         ["trait Each", "impl Each for Int", "go : fn<T: Each>(T)"]
     );
@@ -3121,5 +3244,700 @@ fn what_a_function_passes_on_or_gives_back_keeps_its_effect() {
         [
             "type error: it goes where a function that cannot suspend goes, but it calls yield_now (line 1), which can suspend"
         ]
+    );
+}
+
+#[test]
+fn iterators_run_as_loops_ask() {
+    let evens = "fn evens(n: Int) -> Iter<Int> { for i in 0..n { if i % 2 == 0 { yield i } } }";
+    let twice = "fn twice(it: Iter<Int>) -> Iter<Int> { it.map(fn(x) { x * 2 }) }";
+    assert_eq!(one(evens), "evens : fn(Int) -> Iter<Int>");
+    assert_eq!(
+        eval(&[evens, "evens(10).to_list()"]),
+        ["[0, 2, 4, 6, 8] : List<Int>"]
+    );
+    assert_eq!(
+        eval(&[evens, twice, "twice(evens(7)).to_list()"]),
+        ["[0, 4, 8, 12] : List<Int>"]
+    );
+    assert_eq!(one("[1, 2, 3].iter().map(fn(x) { x * 10 }).sum()"), "60 : Int");
+    assert_eq!(one("\"héllo\".chars().count()"), "5 : Int");
+    assert_eq!(
+        one("[\"a\", \"b\"].iter().enumerate().to_list()"),
+        "[(0, \"a\"), (1, \"b\")] : List<(Int, Str)>"
+    );
+    // Items are made only as they are asked for: an endless one is fine.
+    assert_eq!(
+        eval(&[
+            "fn nat() -> Iter<Int> { var i = 0; while true { yield i; i += 1 } }",
+            "nat().map(fn(x) { x * x }).take(4).to_list()"
+        ]),
+        ["[0, 1, 4, 9] : List<Int>"]
+    );
+    assert_eq!(
+        one("{ var t = 0; for x in (0..100).iter() { if x == 5 { break }; t += x }; t }"),
+        "10 : Int"
+    );
+    assert_eq!(one("(0..1000000).iter().count()"), "1000000 : Int");
+    assert_eq!(
+        one("{ var xs = [1, 2]; for x in xs.iter() { xs.push(x) } }"),
+        "error: push: the list cannot change while a loop walks it"
+    );
+}
+
+#[test]
+fn iterators_are_used_once_where_they_are_made() {
+    let evens = "fn evens(n: Int) -> Iter<Int> { for i in 0..n { if i % 2 == 0 { yield i } } }";
+    let check = |input: &str| eval(&[evens, input]).remove(0);
+    assert_eq!(
+        check("{ let it = evens(4); it.sum() + it.sum() }"),
+        "type error: it is an Iter, and line 1 used it: an Iter is used once, so make another"
+    );
+    assert_eq!(
+        check("{ let it = evens(4); for i in 0..2 { print(it.sum()) } }"),
+        "type error: it is an Iter, used once, so a loop cannot use it: make it inside the loop"
+    );
+    assert_eq!(
+        check("{ let it = evens(4); [it] }"),
+        "type error: an Iter cannot be kept in a List<Iter<Int>>: use it where it is made, like xs.iter().map(f).sum()"
+    );
+    assert_eq!(
+        check("Some(evens(3))"),
+        "type error: an Iter cannot be kept in a Option<Iter<Int>>: use it where it is made, like xs.iter().map(f).sum()"
+    );
+    assert_eq!(
+        check("let it = evens(3)"),
+        "type error: it would be a global Iter, but an Iter is used where it is made: use it in the same statement"
+    );
+    assert_eq!(
+        check("{ var it = evens(3); it.sum() }"),
+        "type error: it is an Iter, used once, so it cannot be a var: let it = ..."
+    );
+    assert_eq!(
+        check("if true { evens(2) } else { evens(4) }"),
+        "type error: only a call makes an Iter: if, match and blocks cannot choose one (not yet)"
+    );
+    assert_eq!(
+        check("fn id<T>(x: T) -> T { x }\nid(evens(3))"),
+        "type error: line 2: generic functions cannot take an Iter (Iter<Int>): an Iter is used where it is made"
+    );
+    assert_eq!(
+        check("fn g(f: fn() -> Iter<Int>) -> Int { 0 }"),
+        "type error: an Iter cannot be kept in a fn() -> Iter<Int>: a function takes or makes an Iter itself"
+    );
+    assert_eq!(
+        check("print(evens(3))"),
+        "type error: print cannot take an Iter: use its items, like it.to_list()"
+    );
+    assert_eq!(
+        check("evens(3) == evens(3)"),
+        "type error: an Iter cannot be compared: compare its items, like a.to_list() == b.to_list()"
+    );
+    assert_eq!(
+        check("{ let it = evens(3); let f = fn() { it.sum() }; f() }"),
+        "type error: a function cannot capture the Iter it: use it where it is made"
+    );
+    assert_eq!(
+        check("fn(x: Int) -> Iter<Int> { evens(x) }"),
+        "type error: a closure cannot take or make an Iter yet: use a named function"
+    );
+}
+
+#[test]
+fn functions_making_iterators_have_limits() {
+    assert_eq!(
+        one("fn bad() -> Iter<Int> { yield 1; return 2 }"),
+        "type error: this function yields its items, so return takes no value: return ends the Iter"
+    );
+    assert_eq!(
+        one("fn bad() -> Iter<Int> { yield 1; 2 }"),
+        "type error: bad yields its items, so its last line has no value, but it is Int"
+    );
+    assert_eq!(
+        one("fn f() -> Int { yield 1; 2 }"),
+        "type error: yield is for a function whose result is an Iter, like fn evens() -> Iter<Int>"
+    );
+    assert_eq!(
+        one("fn early(b: Bool) -> Iter<Int> { if b { return [1].iter() }; [2].iter() }"),
+        "type error: this function hands on the Iter on its last line, so it cannot return early (not yet)"
+    );
+    assert_eq!(
+        one("fn down(n: Int) -> Iter<Int> { yield n; for x in down(n - 1) { yield x } }"),
+        "type error: down takes or makes an Iter and calls itself, which its code cannot do (not yet): have it take a function to call for each item"
+    );
+    assert_eq!(
+        one("fn a(it: Iter<Int>) -> Int { b(it) }\nfn b(it: Iter<Int>) -> Int { a(it) }"),
+        "type error: line 1: a takes or makes an Iter and calls itself (through b), which its code cannot do (not yet): have it take a function to call for each item"
+    );
+    // Resources, and places that would keep an Iter (not yet).
+    let file = "resource File { name: Str }\nfn File.drop(self) { print(\"closing {self.name}\") }";
+    assert_eq!(
+        eval(&[file, "fn File.words(self) -> Iter<Str> { yield self.name }"]),
+        [
+            "type error: File.words takes or makes an Iter, so it cannot take a resource (File) (not yet): pass it what it needs from the resource"
+        ]
+    );
+    assert_eq!(
+        eval(&[file, "fn tag(own f: File, it: Iter<Int>) -> Int { it.count() }"]),
+        [
+            "type error: tag takes or makes an Iter, so it cannot take a resource (File) (not yet): pass it what it needs from the resource"
+        ]
+    );
+    assert_eq!(
+        one("fn outer() -> Int { fn inner(it: Iter<Int>) -> Int { it.sum() }; inner([1, 2].iter()) }"),
+        "type error: inner is defined inside a block, so it cannot take or make an Iter (not yet): define it at the top level"
+    );
+    assert_eq!(
+        one("print(\"{[1].iter()}\")"),
+        "type error: a string cannot show an Iter: use its items, like it.to_list()"
+    );
+    assert_eq!(
+        one("enum E { A(Iter<Int>), B }"),
+        "type error: E cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()"
+    );
+    assert_eq!(
+        one("record R { it: Iter<Int> }"),
+        "type error: R cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()"
+    );
+    assert_eq!(
+        one("trait T { fn t(self) -> Iter<Int> }"),
+        "type error: a trait's method cannot take or make an Iter (not yet)"
+    );
+    // map, filter and the rest moved from List to Iter: the error says how.
+    assert_eq!(
+        one("[1, 2].map(fn(x) { x })"),
+        "type error: List<Int> has no method map: map is a method of Iter, so write xs.iter().map(...).to_list() for a list"
+    );
+    assert_eq!(
+        one("[1, 2].sum()"),
+        "type error: List<Int> has no method sum: sum is a method of Iter, so write xs.iter().sum(...)"
+    );
+    assert_eq!(
+        one("\"ab\".count()"),
+        "type error: Str has no method count: count is a method of Iter, so write s.chars().count(...)"
+    );
+}
+
+/// `todo()`: code not written yet (`squire check` and `squire build`
+/// report it: see `diag` and `compile`).
+#[test]
+fn todo_fits_any_type_and_fails_when_it_runs() {
+    // The REPL runs code with a todo() in it: only calling it fails.
+    assert_eq!(
+        eval(&["fn parse(text: Str) -> Int { todo() }"]),
+        ["parse : fn(Str) -> Int"]
+    );
+    assert_eq!(
+        eval(&["fn parse(text: Str) -> Int { todo() }", "parse(\"x\") + 1"]),
+        ["error: todo: not written yet (in parse line 1)"]
+    );
+    assert_eq!(
+        eval(&["fn f() -> List<Str> { todo(\"split it\") }", "f().len()"]),
+        ["error: todo: split it (in f line 1)"]
+    );
+    // Names around it count as used; one left alone is Nil.
+    assert_eq!(
+        eval(&["fn f(a: Int, b: Str) { let c = a; todo() }"]),
+        ["f : fn(Int, Str)"]
+    );
+    // An input that fails leaves no todo() behind for the next.
+    assert_eq!(
+        eval(&[
+            "fn f(xs: List<Int>) -> Int { let a = xs.len(); let b = [1, 2]; todo() }\nlet y: Str = 1",
+            ":type 1"
+        ]),
+        ["Int"]
+    );
+    assert_eq!(
+        eval(&["todo(1)"]),
+        ["type error: todo: the note should be Str, not Int"]
+    );
+    assert_eq!(
+        eval(&["todo(\"a\", \"b\")"]),
+        ["type error: todo: takes a note or nothing, not 2 arguments"]
+    );
+}
+
+/// The checker's own rules, so that no linter is needed on top: each
+/// is an error, never a warning.
+#[test]
+fn the_checker_is_strict_so_no_linter_is_needed() {
+    let cases: &[(&str, &str)] = &[
+        // A name nothing uses: the code it was for is missing, or it is
+        // left over. A name starting with _ is unused on purpose.
+        (
+            "fn f() -> Int { let x = 1; 2 }",
+            "type error: x is never used: use it, delete it, or name it _x",
+        ),
+        ("fn f() -> Int { let _x = 1; 2 }", "f : fn() -> Int"),
+        (
+            "fn f(a: Int) -> Int { 2 }",
+            "type error: a is never used: use it, delete it, or name it _a",
+        ),
+        (
+            "fn f() -> Int { fn g() -> Int { 1 }; 2 }",
+            "type error: g is never called: call it, or delete it",
+        ),
+        (
+            "{ let x = 1 }",
+            "type error: x is never used: use it, delete it, or name it _x",
+        ),
+        // A global in the REPL is used by later inputs.
+        ("let unused = 1", "unused : Int"),
+        // A var that never changes is a let.
+        (
+            "fn f() -> Int { var n = 1; n }",
+            "type error: n never changes: define it with let n = ...",
+        ),
+        ("fn f() -> Int { var n = 1; n += 1; n }", "f : fn() -> Int"),
+        // One name means one thing in a function: no hiding another.
+        (
+            "fn f() -> Int { let x = 1; { let x = 2; x } + x }",
+            "type error: x is already defined on line 1: pick another name for this one",
+        ),
+        (
+            "fn f(x: Int) -> Int { for x in 0..3 { print(x) }; x }",
+            "type error: x is already defined on line 1: pick another name for this one",
+        ),
+        (
+            "fn f(x: Int) -> fn(Int) -> Int { fn(x) { x } }",
+            "type error: x is already defined on line 1: pick another name for this one",
+        ),
+        ("fn f() -> Int { let _ = 1; let _ = 2; 3 }", "f : fn() -> Int"),
+        // A value nothing takes is a mistake (a dropped error, say),
+        // unless it is dropped on purpose.
+        (
+            "fn g() -> Result<Int, Str> { Ok(1) }\nfn f() -> Int { g(); 2 }",
+            "type error: line 2: the Result<Int, Str> g(...) gives is not used: use it, or drop it on purpose with let _ = ...",
+        ),
+        (
+            "fn f() -> Int { [1].len(); 2 }",
+            "type error: the Int .len(...) gives is not used: use it, or drop it on purpose with let _ = ...",
+        ),
+        ("fn f() -> Int { let _ = [1].len(); 2 }", "f : fn() -> Int"),
+        ("fn f() { print(1); nil }", "f : fn()"),
+        (
+            "fn f(b: Bool) { if b { 1 } }",
+            "type error: the Int this gives is not used: use it, or drop it on purpose with let _ = ...",
+        ),
+        (
+            "fn f() { for i in 0..3 { i } }",
+            "type error: the Int this gives is not used: use it, or drop it on purpose with let _ = ...",
+        ),
+        // Code that never runs.
+        (
+            "fn f() -> Int {\n  return 1\n  2\n}",
+            "type error: line 3: this never runs: the code on line 2 leaves the block first",
+        ),
+        (
+            "fn f() -> Int { while true { break; print(1) }; 2 }",
+            "type error: this never runs: the code on line 1 leaves the block first",
+        ),
+        // A list changes only through a var, an own parameter or a var
+        // field of a class.
+        (
+            "fn f() -> Int { let xs = [1]; xs.push(2); xs.len() }",
+            "type error: xs is not a var, so the list in it cannot change: define it with var xs = ..., take it with own, or change a copy: var copy = list(xs)",
+        ),
+        (
+            "fn f() -> Int { let xs = [1]; xs[0] = 2; xs[0] }",
+            "type error: xs is not a var, so the list in it cannot change: define it with var xs = ..., take it with own, or change a copy: var copy = list(xs)",
+        ),
+        (
+            "fn f(xs: List<Int>) -> Int { xs.push(2); xs.len() }",
+            "type error: xs is not a var, so the list in it cannot change: define it with var xs = ..., take it with own, or change a copy: var copy = list(xs)",
+        ),
+        (
+            "fn f(b: Bytes) { b[0] = 1 }",
+            "type error: b is not a var, so the list in it cannot change: define it with var b = ..., take it with own, or change a copy: var copy = bytes(b)",
+        ),
+        (
+            "fn f(own xs: List<Int>) -> Int { xs.push(2); xs.len() }",
+            "f : fn(List<Int>) -> Int",
+        ),
+        (
+            "class K { xs: List<Int> }\nfn K.add(self) { self.xs.push(1) }",
+            "type error: line 2: the field xs is not a var, so the list in it cannot change: declare it var xs",
+        ),
+        (
+            "class K { var xs: List<Int> }\nfn K.add(self) { self.xs.push(1) }",
+            "K.add : fn(K)",
+        ),
+        (
+            "record Q { xs: List<Int> }\nfn f(q: Q) { q.xs.push(1) }",
+            "type error: line 2: a record's fields do not change, so neither does the list in .xs: build a new record with a new list",
+        ),
+        // Two names for one list would see each other's changes.
+        (
+            "fn f() -> Int { var xs = [1]; var ys = xs; ys.push(2); xs.len() }",
+            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+        ),
+        (
+            "fn f() -> Int { var xs = [1]; var ys = [2]; ys = xs; ys.push(2); xs.len() }",
+            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+        ),
+        (
+            "fn f() -> Int { let xs = [1]; var ys = list(xs); ys.push(2); xs.len() }",
+            "f : fn() -> Int",
+        ),
+        // A frozen name for a list that can change would see it change.
+        (
+            "fn f() -> Int { var xs = [1]; let ys = xs; xs.push(2); ys.len() }",
+            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+        ),
+        (
+            "fn f(xs: List<Int>) -> Int { let ys = xs; ys.len() }",
+            "f : fn(List<Int>) -> Int",
+        ),
+        // Whichever branch or line gives the list.
+        (
+            "fn f(c: Bool) -> Int { let xs = [1]; var ys = if c { xs } else { [] }; ys.push(2); xs.len() }",
+            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+        ),
+        (
+            "fn f() -> Int { let xs = [1]; var ys = { xs }; ys.push(2); xs.len() }",
+            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+        ),
+        // A class's var field, and replace, are names that can change it.
+        (
+            "class K { var xs: List<Int> }\nfn f() -> K { let a = [1]; K { xs: a } }",
+            "type error: line 2: xs would share its list with a, so changing one would change both: copy it with list(a)",
+        ),
+        (
+            "class K { var xs: List<Int> }\nfn f(k: K) { let a = [1]; k.xs = a; print(a) }",
+            "type error: line 2: xs would share its list with a, so changing one would change both: copy it with list(a)",
+        ),
+        (
+            "fn f() { var ys = [0]; let xs = [1]; let _ = replace(ys, xs); ys.push(2); print(xs) }",
+            "type error: ys would share its list with xs, so changing one would change both: copy it with list(xs)",
+        ),
+        // An own parameter may change the list: the caller's name must
+        // be one that may change it too.
+        (
+            "fn grow(own xs: List<Int>) -> Int { xs.push(2); xs.len() }\nfn m() { let ys = [1]; print(grow(ys)) }",
+            "type error: line 2: ys is not a var, so the list in it cannot change: define it with var ys = ..., take it with own, or change a copy: var copy = list(ys)",
+        ),
+        (
+            "fn grow(own xs: List<Int>) -> Int { xs.push(2); xs.len() }\nfn m() { var ys = [1]; print(grow(ys)) }",
+            "m : fn()",
+        ),
+        // A tuple's parts do not change, as a record's fields do not.
+        (
+            "fn f() -> Int { var t = ([1], 2); t.0.push(3); t.0.len() }",
+            "type error: a tuple's parts do not change, so neither does the list in .0: build a new tuple with a new list",
+        ),
+        // take and replace read the variable they change.
+        (
+            "fn f() -> Int { var slot = Some(1); match take(slot) { Some(v) => v, None => 0 } }",
+            "f : fn() -> Int",
+        ),
+        (
+            "fn f() -> Int { var n = 1; let old = replace(n, 2); old }",
+            "f : fn() -> Int",
+        ),
+    ];
+    for (input, out) in cases {
+        // The last line: earlier ones show what the input defined first.
+        assert_eq!(eval(&[input]).last().map(String::as_str), Some(*out), "{input}");
+    }
+}
+
+#[test]
+fn iterators_can_suspend_as_they_make_items() {
+    let rows = "fn slow(n: Int) -> Int { await yield_now(); n }\nfn rows(n: Int) -> Iter<Int> { for i in 0..n { yield await slow(i) } }";
+    let run = |input: &str| eval(&[rows, input]);
+    // Its type says so; making one runs nothing, so it needs no await.
+    assert_eq!(
+        eval(&[rows]),
+        [
+            "slow : fn(Int) -> Int, suspends",
+            "rows : fn(Int) -> Iter<Int>, its items suspend"
+        ]
+    );
+    assert_eq!(
+        run("fn total() -> Int { var t = 0; for await x in rows(4) { t += x }; t }\nprint(await total())"),
+        ["total : fn() -> Int, suspends", "6"]
+    );
+    assert_eq!(run("print(await rows(4).map(fn(x) { x * 2 }).sum())"), ["12"]);
+    assert_eq!(
+        run("fn wrap(n: Int) -> Iter<Int> { rows(n).map(fn(x) { x + 1 }) }\nprint(await wrap(3).to_list())"),
+        ["wrap : fn(Int) -> Iter<Int>, its items suspend", "[1, 2, 3]"]
+    );
+    // A function taking an Iter suspends only if the Iter it is given does.
+    assert_eq!(
+        run(
+            "fn first(it: Iter<Int>) -> Int { for await x in it { return x }; -1 }\nprint(first([5].iter()), await first(rows(3)))"
+        ),
+        ["first : fn(Iter<Int>) -> Int", "5 0"]
+    );
+    assert_eq!(
+        run("print(await at_once([fn() { await rows(3).sum() }, fn() { await rows(4).sum() }]))"),
+        ["[3, 6]"]
+    );
+    // await exactly where it can suspend.
+    assert_eq!(
+        run("for x in rows(3) { print(x) }"),
+        [
+            "type error: this loop's Iter can suspend as it makes its items, so the loop needs `await`: for await x in ..."
+        ]
+    );
+    assert_eq!(
+        run("for await x in [1, 2] { print(x) }"),
+        ["type error: nothing after this `await` can suspend: remove the `await`"]
+    );
+    assert_eq!(
+        run("print(rows(2).sum())"),
+        [
+            "type error: Iter.sum can suspend, so its call needs `await` before it: other tasks may run while it waits"
+        ]
+    );
+    assert_eq!(
+        run("print(await [1, 2].iter().sum())")[0],
+        "type error: nothing after this `await` can suspend: remove the `await`"
+    );
+    // The functions passed to a chain may suspend too: then its Iter does.
+    assert_eq!(
+        run("print(await [1, 2].iter().map(fn(x) { await slow(x * 10) }).to_list())"),
+        ["[10, 20]"]
+    );
+    assert_eq!(
+        run("print([1].iter().map(fn(x) { await slow(x) }).to_list())"),
+        [
+            "type error: Iter.to_list can suspend, so its call needs `await` before it: other tasks may run while it waits"
+        ]
+    );
+    assert_eq!(
+        run(
+            "print(await (0..9).iter().filter(fn(x) { await slow(x) % 3 == 0 }).find(fn(x) { await slow(x) > 2 }))"
+        ),
+        ["Some(3)"]
+    );
+    assert_eq!(
+        run(
+            "fn f(it: Iter<Int>, g: fn(Int) -> Int) -> Iter<Int> { it.map(g) }\nprint(f([1].iter(), fn(x) { x }).to_list(), await f([2].iter(), fn(x) { await slow(x) }).to_list())"
+        ),
+        ["f : fn(Iter<Int>, fn(Int) -> Int) -> Iter<Int>", "[1] [2]"]
+    );
+}
+
+#[test]
+fn generic_types() {
+    let pair = "record Pair<A, B> { first: A, second: B }";
+    assert_eq!(one(pair), "record Pair<A, B>");
+    assert_eq!(
+        eval(&[pair, "Pair { first: 1, second: \"one\" }"]),
+        ["Pair { first: 1, second: \"one\" } : Pair<Int, Str>"]
+    );
+    assert_eq!(
+        eval(&[pair, "Pair { first: 1, second: 2 }.second + 1"]),
+        ["3 : Int"]
+    );
+    // The type arguments can come from where it goes.
+    assert_eq!(
+        eval(&[
+            "record Stack<T> { items: List<T> }",
+            "let s: Stack<Str> = Stack { items: [] }",
+            "s"
+        ]),
+        ["Stack { items: [] } : Stack<Str>"]
+    );
+    assert_eq!(
+        eval(&[
+            "enum Maybe<T> { Just(T), Nothing }",
+            "let m: Maybe<Bool> = Nothing",
+            "m"
+        ]),
+        ["Nothing : Maybe<Bool>"]
+    );
+    assert_eq!(
+        eval(&[pair, "let p: Pair<Int, Str> = Pair { first: 1, second: 2 }"]),
+        ["type error: p should be Pair<Int, Str>, not Pair<Int, Int>"]
+    );
+    assert_eq!(
+        eval(&[pair, "fn f(p: Pair<Int>) -> Int { p.first }"]),
+        ["type error: Pair takes 2 type arguments"]
+    );
+    assert_eq!(
+        eval(&[pair, "fn f(p: Pair) -> Int { p.first }"]),
+        ["type error: Pair takes 2 type arguments"]
+    );
+    assert_eq!(
+        eval(&[
+            "record Box<T> { value: T }",
+            "[Box { value: 1 }, Box { value: \"a\" }]"
+        ]),
+        ["type error: item 1 of the list should be Box<Int>, not Box<Str>"]
+    );
+    // Every type parameter is used, and named apart from types.
+    assert_eq!(
+        one("record Tag<T> { name: Str }"),
+        "type error: Tag never uses its type parameter T: give a field or case a T, or leave T out"
+    );
+    assert_eq!(
+        one("record Box<Int> { value: Int }"),
+        "type error: Int is a type: name Box's type parameter something else, like Box<T>"
+    );
+    assert_eq!(
+        one("record Box<T, T> { value: T }"),
+        "syntax error: two type parameters named T"
+    );
+    // A type that holds itself passes its parameters on as they are, so
+    // it has a end.
+    assert_eq!(
+        one("enum Tree<T> { Leaf(T), Branch(List<Tree<T>>) }"),
+        "enum Tree<T>"
+    );
+    assert_eq!(
+        one("enum Nest<T> { Flat(T), Deep(Nest<List<T>>) }"),
+        "type error: Nest holds Nest<List<T>>, which holds Nest again: a type that holds itself passes its type parameters on as they are, like Nest<T>"
+    );
+    assert_eq!(
+        one("enum A<T> { Hold(B<T>), Stop }\nrecord B<T> { a: A<(T, T)> }"),
+        "type error: line 2: B holds A<(T, T)>, which holds B again: a type that holds itself passes its type parameters on as they are, like B<T>"
+    );
+    // A class holds no resource, through a type argument either.
+    assert_eq!(
+        eval(&[
+            "resource File { name: Str }",
+            "class Cell<T> { var value: T }",
+            "let c = Cell { value: File { name: \"a\" } }"
+        ]),
+        ["type error: a class cannot hold a resource (Cell<File>): make Cell a resource to hold one"]
+    );
+    // A record holding a resource through one is moved like one.
+    assert_eq!(
+        eval(&[
+            "resource File { name: Str }",
+            "record Box<T> { value: T }",
+            "fn f() { let b = Box { value: File { name: \"a\" } }\nlet c = b\nprint(b.value.name) }"
+        ]),
+        ["type error: line 3: b was moved on line 2, so it cannot be used after that"]
+    );
+    // ..base copies, so it cannot copy a resource a type argument holds.
+    assert_eq!(
+        eval(&[
+            "resource File { name: Str }",
+            "record Pair<A, B> { first: A, second: B }",
+            "fn f() { let p = Pair { first: 1, second: File { name: \"a\" } }\nlet q = Pair { first: 2, ..p } }"
+        ]),
+        [
+            "type error: line 2: ..x copies the rest of x's fields, and a resource is not copied: give Pair every field"
+        ]
+    );
+    // Types that hold each other with fixed type arguments end.
+    assert_eq!(
+        eval(&[
+            "record Person { name: Str, groups: List<Group<Person>> }\nrecord Group<T> { members: List<T>, owner: Option<Person> }",
+        ]),
+        ["record Person", "record Group<T>"]
+    );
+    assert_eq!(one("enum Tree<T> { Leaf(T), Ints(Tree<Int>) }"), "enum Tree<T>");
+    // A change to its type parameters is a change.
+    assert_eq!(
+        eval(&[
+            "record Box<T> { value: T }",
+            "fn get(b: Box<Int>) -> Int { b.value }",
+            "record Box<T, U> { value: T, other: U }"
+        ]),
+        ["type error: Box would change, but get uses it: redefine it too, in the same input"]
+    );
+    assert_eq!(
+        eval(&["record Box<T> { value: T }", ":show Box"]),
+        ["record Box<T> { value: T }"]
+    );
+}
+
+#[test]
+fn a_generic_type_asks_traits_of_its_arguments() {
+    let key = "trait Key { fn key(self) -> Int }\nimpl Key for Int { fn key(self) -> Int { self } }\nimpl Key for Str { fn key(self) -> Int { self.byte_len() } }";
+    let map = "record Map<K: Key, V> { keys: List<K>, values: List<V> }";
+    // Its methods have the traits without saying so.
+    let get = "fn Map<K, V>.get(self, key: K) -> Option<V> {\n  for i in 0..self.keys.len() {\n    if self.keys[i].key() == key.key() { return Some(self.values[i]) }\n  }\n  None\n}";
+    assert_eq!(
+        eval(&[
+            key,
+            map,
+            get,
+            "Map { keys: [\"a\", \"bb\"], values: [1, 2] }.get(\"xy\")"
+        ]),
+        ["Some(2) : Option<Int>"]
+    );
+    // A Map whose keys lack them is wrong where it is written or made.
+    assert_eq!(
+        eval(&[key, map, "Map { keys: [1.5], values: [1] }"]),
+        ["type error: Float does not implement Key: impl Key for Float { ... } adds it"]
+    );
+    assert_eq!(
+        eval(&[key, map, "fn f(_m: Map<Bool, Int>) -> Int { 0 }"]),
+        ["type error: Bool does not implement Key: impl Key for Bool { ... } adds it"]
+    );
+    // So do generic functions that take one, and their callers have it.
+    assert_eq!(
+        eval(&[
+            key,
+            map,
+            "fn size<K, V>(m: Map<K, V>) -> Int { m.keys.iter().map(fn(k) { k.key() }).sum() }",
+            "size(Map { keys: [3, 4], values: [\"x\", \"y\"] })"
+        ]),
+        ["7 : Int"]
+    );
+    // A type holding one asks the same of its own parameter.
+    assert_eq!(
+        eval(&[key, map, "record Index<K, V> { map: Map<K, V> }"]),
+        ["type error: K does not implement Key: require it, like <K: Key>"]
+    );
+    assert_eq!(
+        eval(&[key, map, "record Index<K: Key, V> { map: Map<K, V> }"]),
+        ["record Index<K, V>"]
+    );
+    // An enum's cases need them too.
+    assert_eq!(
+        eval(&[key, "enum Keyed<K: Key> { One(K), None2 }", "One(2.5)"]),
+        ["type error: Float does not implement Key: impl Key for Float { ... } adds it"]
+    );
+    assert_eq!(
+        one("record Box<T: Nope> { value: T }"),
+        "type error: unknown trait Nope"
+    );
+    assert_eq!(
+        eval(&["record P { x: Int }", "record Box<T: P> { value: T }"]),
+        ["type error: P is a type, not a trait: T must be a trait's, like T: Show"]
+    );
+    // Asking for other traits is a change.
+    assert_eq!(
+        eval(&[
+            key,
+            map,
+            "fn f(_m: Map<Int, Int>) -> Int { 0 }",
+            "record Map<K, V> { keys: List<K>, values: List<V> }"
+        ]),
+        ["type error: Map would change, but f uses it: redefine it too, in the same input"]
+    );
+}
+
+#[test]
+fn explain_says_why_an_error_is_one() {
+    assert_eq!(
+        eval(&[":explain"]),
+        ["no error to explain yet: :explain CODE explains one (:explain all lists them)"]
+    );
+    let lines = eval(&["fn f() -> Int { let x = 1; 2 }", ":explain"]);
+    assert_eq!(
+        lines[0],
+        "unused-name: a local name (or type parameter) nothing uses"
+    );
+    assert!(lines.iter().any(|l| l.contains("start its name")), "{lines:?}");
+    assert_eq!(
+        eval(&["fn f( {", ":explain"])[0],
+        "syntax: the text is not Squire"
+    );
+    assert_eq!(
+        eval(&[":explain frozen-list"])[0],
+        "frozen-list: a list changed through a name that cannot change it"
+    );
+    assert!(eval(&[":explain all"]).iter().any(|l| l.contains("shared-list")));
+    assert_eq!(
+        eval(&[":explain nope"]),
+        ["no code named nope: :explain all lists them"]
     );
 }

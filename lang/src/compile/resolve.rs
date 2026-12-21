@@ -146,6 +146,7 @@ impl Resolver {
             | StmtKind::Impl(_)
             | StmtKind::Break
             | StmtKind::Continue => {}
+            StmtKind::Yield(value) => self.expr(value),
             StmtKind::Assign(target, _, value) => {
                 match target {
                     Target::Var(name) => self.use_name(name),

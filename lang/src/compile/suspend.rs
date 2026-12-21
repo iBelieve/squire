@@ -63,6 +63,19 @@ pub(super) struct Susp {
 pub(super) struct Suspending {
     pub(super) susp: Option<Susp>,
     memo: HashMap<*const Expr, bool>,
+    /// For each loop over an Iter whose function's code is being compiled
+    /// in place (innermost last): whether the loop's body holds a site,
+    /// and the memo of the code around it. Each `yield` there runs that
+    /// body, so it holds a site if the body does; and the same code
+    /// compiled for another loop may not, so each gets a memo of its own.
+    expansions: Vec<(bool, HashMap<*const Expr, bool>)>,
+}
+
+/// What [`FnGen::enter_consumer`] set aside.
+pub(super) struct Consumed {
+    sites: bool,
+    inner_memo: HashMap<*const Expr, bool>,
+    others: Vec<(bool, HashMap<*const Expr, bool>)>,
 }
 
 /// Whether calling something of type `ty` (concrete) can suspend.
@@ -96,6 +109,10 @@ impl FnGen {
     }
 
     fn sites_in(&mut self, c: &mut Compiler, e: &Expr) -> bool {
+        // An Iter a function hands on runs the loop's body too.
+        if self.yield_sites() && matches!(c.rec.exprs.get(&(e as *const Expr)), Some(Ty::Iter(..))) {
+            return true;
+        }
         match e {
             Expr::Nil
             | Expr::Char(_)
@@ -133,7 +150,13 @@ impl FnGen {
                     | otherwise.as_ref().is_some_and(|o| self.has_sites(c, o))
             }
             Expr::While(cond, body) => self.has_sites(c, cond) | self.block_has_sites(c, body),
-            Expr::For(_, iter, body) => self.has_sites(c, iter) | self.block_has_sites(c, body),
+            // A loop asking an Iter that suspends for items: its code is
+            // compiled in the loop.
+            Expr::For(_, iter, body) => {
+                matches!(self.ty(c, iter), Ty::Iter(_, Eff::Suspends))
+                    | self.has_sites(c, iter)
+                    | self.block_has_sites(c, body)
+            }
             Expr::Interp(pieces) => pieces.iter().any(|piece| match piece {
                 Piece::Code(e) => self.has_sites(c, e),
                 Piece::Text(_) => false,
@@ -166,13 +189,74 @@ impl FnGen {
                     }
             }
             StmtKind::Return(Some(value)) => self.has_sites(c, value),
+            StmtKind::Yield(value) => self.yield_sites() | self.has_sites(c, value),
             _ => false,
         }
+    }
+
+    /// Whether a `yield` in the code being compiled runs a loop body that
+    /// holds a site.
+    fn yield_sites(&self) -> bool {
+        self.suspending.expansions.last().is_some_and(|(sites, _)| *sites)
+    }
+
+    /// Start compiling, in place, the code of an Iter's function for a
+    /// loop whose body is `body`.
+    pub(super) fn begin_expansion(&mut self, c: &mut Compiler, body: &Block) {
+        let sites = self.can_suspend() && self.block_has_sites(c, body);
+        let memo = std::mem::take(&mut self.suspending.memo);
+        self.suspending.expansions.push((sites, memo));
+    }
+
+    /// End what [`begin_expansion`](Self::begin_expansion) started.
+    pub(super) fn end_expansion(&mut self) {
+        if let Some((_, memo)) = self.suspending.expansions.pop() {
+            self.suspending.memo = memo;
+        }
+    }
+
+    /// At a `yield`, back to the code of the loop of the innermost
+    /// expansion (`level` expansions in), to compile its body there; as
+    /// [`FnGen::yield_item`] does with the rest.
+    pub(super) fn enter_consumer(&mut self, level: usize) -> Consumed {
+        let top = self.suspending.expansions.pop();
+        let (sites, memo) = top.unwrap_or_default();
+        let inner_memo = std::mem::replace(&mut self.suspending.memo, memo);
+        let others = self
+            .suspending
+            .expansions
+            .split_off(level.min(self.suspending.expansions.len()));
+        Consumed {
+            sites,
+            inner_memo,
+            others,
+        }
+    }
+
+    /// Back from what [`enter_consumer`](Self::enter_consumer) did.
+    pub(super) fn leave_consumer(&mut self, consumed: Consumed) {
+        self.suspending.expansions.extend(consumed.others);
+        let memo = std::mem::replace(&mut self.suspending.memo, consumed.inner_memo);
+        self.suspending.expansions.push((consumed.sites, memo));
+    }
+
+    /// Compile a function taking an Iter into its caller, with its own
+    /// memo (whether its code holds sites depends on what it is given).
+    pub(super) fn begin_inlined(&mut self) -> HashMap<*const Expr, bool> {
+        std::mem::take(&mut self.suspending.memo)
+    }
+
+    pub(super) fn end_inlined(&mut self, memo: HashMap<*const Expr, bool>) {
+        self.suspending.memo = memo;
     }
 
     /// Whether the call `e` (a `Call` or a `Method`) can suspend: by the
     /// type of what it calls, or for a built-in, by which it is.
     pub(super) fn call_site(&mut self, c: &mut Compiler, e: &Expr) -> bool {
+        // A call making an Iter runs nothing yet.
+        if matches!(self.ty(c, e), Ty::Iter(..)) {
+            return false;
+        }
         if let Some(ty) = c.rec.callees.get(&(e as *const Expr)) {
             return suspends(&self.concrete(ty));
         }
@@ -473,6 +557,8 @@ fn at_once_in_turn(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.close();
             g.emit(I::LocalGet(n));
             g.emit(I::LocalGet(results));
+            // No loop is walking it yet.
+            g.emit(I::I32Const(0));
             g.emit(I::StructNew(p.out.0));
             Ok(())
         },
@@ -512,8 +598,7 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::I32Const(REWINDING));
             g.emit(I::I32Eq);
             g.open(I::If(BlockType::Empty));
-            g.emit(I::I32Const(0));
-            g.emit(I::GlobalSet(rt::global::mode));
+            g.emit(I::Call(rt::func::resumed));
             failed(g, parent);
             g.emit(I::LocalGet(parent));
             g.emit(I::StructGet {
@@ -524,6 +609,8 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::LocalTee(results));
             g.emit(I::ArrayLen);
             g.emit(I::LocalGet(results));
+            // No loop is walking it yet.
+            g.emit(I::I32Const(0));
             g.emit(I::StructNew(p.out.0));
             g.emit(I::Return);
             g.close();
@@ -630,6 +717,8 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.close();
             g.emit(I::LocalGet(n));
             g.emit(I::LocalGet(results));
+            // No loop is walking it yet.
+            g.emit(I::I32Const(0));
             g.emit(I::StructNew(p.out.0));
             Ok(())
         },

@@ -1,0 +1,11 @@
+// Generated from system/random.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change system/random.sq and run it again.
+package squire:random@0.1.0;
+
+/// A source of unpredictable bytes. A component gets entropy only
+/// through a link. If the provider traps, the kernel returns an error
+/// message to the caller.
+interface entropy {
+  /// Read `len` bytes of entropy. Return an error for lengths outside 1 to 4096.
+  read: func(len: u32) -> result<list<u8>, string>;
+}

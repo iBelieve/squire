@@ -29,9 +29,17 @@
 //!
 //! ```text
 //! squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
-//! squire-mkimage disk [--size MIB] <disk.img> [PLACE=FILE...]
+//! squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
 //! squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
+//! squire-mkimage wit [--check] <wit-dir> <file.sq>...
 //! ```
+//!
+//! `wit` writes the WIT package of each Squire package file among the files
+//! (a file that starts with a `package` line and defines contracts in
+//! `interface` and `provide Name` blocks) to `<wit-dir>/gen/NAMESPACE-NAME.wit`, where other
+//! components, in any language, find it. With `--check` it changes
+//! nothing and fails if a file there is not what it would write, or is
+//! left over from a package file that is gone (`squire.rs`).
 //!
 //! `build` puts each `FILE` in the image at `PATH`, and precompiles each
 //! component at a `PATH` that `--precompile` names. For each component at a
@@ -46,8 +54,9 @@
 //! the WebAssembly text format, such as a hand-written test
 //! (`system/tests/gc.wat`), and goes in as binary WebAssembly, again
 //! packaging only. A `.sq` file is a Squire module, which goes in as a
-//! component of the WIT world it names (see `squire.rs`; `--squire` is the
-//! directory of WIT files the world is in), compiled to WebAssembly GC
+//! component of the WIT world it names, or of the app world its `use`
+//! lines make (see `squire.rs`; `--squire` is the directory of WIT files
+//! the world and interfaces are in), compiled to WebAssembly GC
 //! code; it must type-check. Other files go in as they are. It
 //! does nothing if `boot.img` was built from the same arguments (kept in
 //! `boot.img.inputs`) and is newer than all of the files and this tool.
@@ -55,8 +64,10 @@
 //! for the virtio-blk driver: ext4, made by `mke2fs` from e2fsprogs, with
 //! Squire's store on it (`crates/store`) holding each `FILE` at `PLACE`:
 //! `user/PATH`, `system/PATH` or `apps/NAME/PATH`, turning `.wasm` files
-//! into components as `build` does. Like `build`, it does nothing if the
-//! image is up to date.
+//! into components as `build` does, and compiling a `.sq` file placed at a
+//! `.wasm` path as `build` does (with `--squire`); a `.sq` file placed at a
+//! `.sq` path stays source, for the shell's `squire build`. Like `build`,
+//! it does nothing if the image is up to date.
 //! `run` does on the host what the kernel does at boot, with the same code
 //! (`squire-runtime`, on the `squire-sched` scheduler): have the compiler
 //! compile init and start it with `arg...`. The compiler runs as native
@@ -92,8 +103,9 @@ use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
 const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
-       squire-mkimage disk [--size MIB] <disk.img> [PLACE=FILE...]
-       squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]";
+       squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
+       squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
+       squire-mkimage wit [--check] <wit-dir> <file.sq>...";
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -120,6 +132,16 @@ fn main() -> Result<()> {
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
             build(compiler, out, &files, &precompile, &share, squire)
         }
+        Some((cmd, args)) if cmd == "wit" => {
+            let (check, args) = match args {
+                [flag, rest @ ..] if flag == "--check" => (true, rest),
+                args => (false, args),
+            };
+            let [wit, files @ ..] = args else {
+                bail!("{USAGE}");
+            };
+            squire::wit(wit, files, check)
+        }
         Some((cmd, mut args)) if cmd == "disk" => {
             let mut mib = disk::DEFAULT_MIB;
             if let [flag, value, rest @ ..] = args
@@ -128,11 +150,15 @@ fn main() -> Result<()> {
                 mib = value.to_str().and_then(|v| v.parse().ok()).context(USAGE)?;
                 args = rest;
             }
+            let (wit, args) = match args {
+                [flag, wit, rest @ ..] if flag == "--squire" => (Some(wit.as_path()), rest),
+                args => (None, args),
+            };
             let [out, files @ ..] = args else {
                 bail!("{USAGE}");
             };
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
-            make_disk(out, mib, &files)
+            make_disk(out, mib, &files, wit)
         }
         Some((cmd, mut args)) if cmd == "run" => {
             let mut kind = Kind::Native;
@@ -339,16 +365,39 @@ fn cache_key() -> Result<Vec<u8>> {
 
 /// `disk`: make the disk image `out`, `mib` MiB, with `inputs` in its
 /// zones.
-fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)]) -> Result<()> {
-    let Some(manifest) = manifest(out, &format!("disk {mib} MiB"), inputs, &[])? else {
+fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)], wit: Option<&Path>) -> Result<()> {
+    let mut first = format!("disk {mib} MiB");
+    let mut extra = Vec::new();
+    if let Some(wit) = wit {
+        first += &format!("\nsquire {}", wit.display());
+        for entry in fs::read_dir(wit).with_context(|| format!("reading {}", wit.display()))? {
+            extra.push(entry?.path());
+        }
+    }
+    let Some(manifest) = manifest(out, &first, inputs, &extra)? else {
         return Ok(());
     };
     let mut files = Vec::new();
     for (place, file) in inputs {
         disk::parse_place(place)?;
-        let data = match file.extension().is_some_and(|e| e == "wasm") {
-            true => componentize(file)?,
-            false => fs::read(file).with_context(|| format!("reading {}", file.display()))?,
+        let extension = |p: &Path, e: &str| p.extension().is_some_and(|x| x == e);
+        let data = if extension(file, "wasm") {
+            componentize(file)?
+        } else if extension(file, "sq") && extension(Path::new(place), "wasm") {
+            // A Squire file placed as a component is compiled; placed as a
+            // `.sq` file, it is source for the shell's `squire build`.
+            let Some(wit) = wit else {
+                bail!(
+                    "{}: compiling a Squire file needs --squire\n{USAGE}",
+                    file.display()
+                );
+            };
+            squire::compile(file, wit)?
+        } else {
+            if extension(file, "sq") {
+                squire::refuse_todos(file, wit)?;
+            }
+            fs::read(file).with_context(|| format!("reading {}", file.display()))?
         };
         files.push((place.clone(), data));
     }

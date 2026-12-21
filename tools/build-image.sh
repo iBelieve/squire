@@ -36,13 +36,8 @@ mkdir -p "$(dirname "$out")"
 # The components that go into the image: crate name and path in the image.
 components=(
     init=system/init.wasm
-    hello=apps/hello.wasm
-    ping=apps/ping.wasm
-    pong=services/pong.wasm
-    spinner=apps/spinner.wasm
     beat=apps/beat.wasm
     pl011=drivers/pl011.wasm
-    virtio-rng=drivers/virtio-rng.wasm
     virtio-net=drivers/virtio-net.wasm
     netstack=services/netstack.wasm
     egress=services/egress.wasm
@@ -58,8 +53,8 @@ components=(
 # The TypeScript apps (tools/js/build.mjs): path in the image, world, main
 # module, and the WIT files of the world and the packages it uses.
 js_apps=(
-    "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
-    "apps/ts-greet.wasm squire:ts-demo/greet apps/ts-greet/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
+    "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/gen/squire-ping.wit"
+    "apps/ts-greet.wasm squire:ts-demo/greet apps/ts-greet/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/gen/squire-ping.wit"
 )
 
 # The components that carry a JavaScript engine (the TypeScript apps):
@@ -90,10 +85,12 @@ precompiled=(
     system/shell.wasm
 )
 
-# What a fresh disk holds: crate (or file in the repository) and place.
+# What a fresh disk holds: crate (or file in the repository) and place. A
+# Squire file placed at a .wasm path is compiled; at a .sq path it stays
+# source.
 disk_files=(
-    hello=user/apps/hello.wasm
-    spinner=user/apps/spinner.wasm
+    apps/hello.sq=user/apps/hello.wasm
+    apps/spinner.sq=user/apps/spinner.wasm
     system/disk-readme.txt=user/readme.txt
     lang/examples/fib.sq=user/fib.sq
 )
@@ -115,9 +112,15 @@ for component in "${components[@]}"; do
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
 # Components written in Squire: mkimage checks each file against its WIT
-# world and compiles it to WebAssembly GC code.
+# world (or the one its use lines and exports make) and compiles it to
+# WebAssembly GC code.
 squire_files=(
     services/todo.wasm=components/todo.sq
+    apps/hello.wasm=apps/hello.sq
+    apps/spinner.wasm=apps/spinner.sq
+    apps/ping.wasm=apps/ping.sq
+    services/pong.wasm=components/pong.sq
+    drivers/virtio-rng.wasm=drivers/virtio-rng.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
@@ -152,5 +155,5 @@ for file in "${disk_files[@]}"; do
         disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
     fi
 done
-"$target_dir/release/squire-mkimage" disk "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
+"$target_dir/release/squire-mkimage" disk --squire "$root/wit" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
 echo "$out"

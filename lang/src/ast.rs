@@ -39,7 +39,7 @@ pub enum Expr {
     Block(Block),
     If(Box<Expr>, Block, Option<Box<Expr>>),
     While(Box<Expr>, Block),
-    For(Rc<str>, Box<Expr>, Block),
+    For(Rc<str>, Box<Expr>, Rc<Block>),
     Fn(Rc<FnDef>),
     /// `"a {x} b"`.
     Interp(Vec<Piece>),
@@ -169,10 +169,11 @@ pub struct Block {
     pub stmts: Vec<Stmt>,
 }
 
-/// A statement and the line it starts on.
+/// A statement, the line it starts on and the line it ends on.
 #[derive(Debug)]
 pub struct Stmt {
     pub line: u32,
+    pub end: u32,
     pub kind: StmtKind,
 }
 
@@ -195,6 +196,9 @@ pub enum StmtKind {
     /// `target = value`, or `target op= value`.
     Assign(Target, Option<BinOp>, Expr),
     Return(Option<Expr>),
+    /// `yield value`: in a function whose result is an `Iter`, the next
+    /// item of the iterator it makes.
+    Yield(Expr),
     Break,
     Continue,
     Expr(Expr),
@@ -211,6 +215,12 @@ pub struct Mutable(pub bool);
 #[derive(Debug)]
 pub struct TypeDef {
     pub name: Rc<str>,
+    /// Its type parameters: `T` in `record Box<T> { value: T }`.
+    pub generics: Vec<Rc<str>>,
+    /// The traits each type parameter must have: `record Map<K: Key, V>`.
+    /// Every `Map<X, Y>` written or made needs `X: Key`, and a function
+    /// that takes a `Map<K, V>` has `K: Key` without saying so.
+    pub bounds: Vec<Vec<Rc<str>>>,
     pub body: TypeBody,
     pub source: Rc<str>,
     pub line: u32,
@@ -351,6 +361,172 @@ impl Pattern {
             Pattern::Case(_, Some(inner)) => inner.collect_names(out),
             Pattern::Tuple(parts) => parts.iter().for_each(|p| p.collect_names(out)),
             _ => {}
+        }
+    }
+}
+
+/// What a `for` loop walks: with `for await`, what the [`Expr::Await`]
+/// around it holds.
+pub fn loop_head(iter: &Expr) -> &Expr {
+    match iter {
+        Expr::Await(inner) => inner,
+        iter => iter,
+    }
+}
+
+/// Whether `block` yields: has a `yield` of its own (not one in a
+/// function inside it).
+pub fn yields(block: &Block) -> bool {
+    let mut found = false;
+    walk(block, false, &mut |node| {
+        if let Node::Stmt(StmtKind::Yield(_)) = node {
+            found = true;
+        }
+    });
+    found
+}
+
+/// The global functions `block` calls by name, in functions inside it
+/// too, as the checker chose them (a name may also be a local's).
+pub fn calls(block: &Block) -> Vec<Rc<str>> {
+    let mut out = Vec::new();
+    walk(block, true, &mut |node| match node {
+        Node::Expr(Expr::Call(callee, _, new)) => match (&**callee, &*new.borrow()) {
+            (_, Some(f)) => out.push(f.clone()),
+            (Expr::Var(name), None) => out.push(name.clone()),
+            _ => {}
+        },
+        Node::Expr(Expr::Method(_, _, _, chosen)) => {
+            if let Callee::Method(f) | Callee::Static(f) = &*chosen.borrow() {
+                out.push(f.clone());
+            }
+        }
+        _ => {}
+    });
+    out
+}
+
+/// A statement or an expression, as [`walk`] visits them.
+pub enum Node<'a> {
+    Stmt(&'a StmtKind),
+    Expr(&'a Expr),
+}
+
+/// Visit every statement and expression in `block`, and (if `into_fns`)
+/// in the functions defined in it.
+pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
+    for stmt in &block.stmts {
+        walk_stmt(&stmt.kind, into_fns, visit);
+    }
+}
+
+fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
+    visit(Node::Stmt(kind));
+    match kind {
+        StmtKind::Yield(value) | StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => {
+            walk_expr(value, into_fns, visit)
+        }
+        StmtKind::Assign(target, _, value) => {
+            match target {
+                Target::Var(_) => {}
+                Target::Index(list, index) => {
+                    walk_expr(list, into_fns, visit);
+                    walk_expr(index, into_fns, visit);
+                }
+                Target::Field(base, _) => walk_expr(base, into_fns, visit),
+            }
+            walk_expr(value, into_fns, visit);
+        }
+        StmtKind::Return(value) => {
+            if let Some(value) = value {
+                walk_expr(value, into_fns, visit);
+            }
+        }
+        StmtKind::Expr(expr) => walk_expr(expr, into_fns, visit),
+        StmtKind::Fn(def) if into_fns => walk(&def.body, into_fns, visit),
+        StmtKind::Type(_)
+        | StmtKind::Trait(_)
+        | StmtKind::Impl(_)
+        | StmtKind::Fn(_)
+        | StmtKind::Break
+        | StmtKind::Continue => {}
+    }
+}
+
+fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
+    visit(Node::Expr(expr));
+    let go = |e: &'a Expr, visit: &mut _| walk_expr(e, into_fns, visit);
+    match expr {
+        Expr::Nil
+        | Expr::Bool(_)
+        | Expr::Int(..)
+        | Expr::Float(_)
+        | Expr::Char(_)
+        | Expr::Str(_)
+        | Expr::Var(_) => {}
+        Expr::Fn(def) => {
+            if into_fns {
+                walk(&def.body, into_fns, visit);
+            }
+        }
+        Expr::List(items, _) | Expr::Tuple(items) => {
+            for item in items {
+                go(item, visit);
+            }
+        }
+        Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => go(e, visit),
+        Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Range(a, b) | Expr::Index(a, b) => {
+            go(a, visit);
+            go(b, visit);
+        }
+        Expr::Call(f, args, _) => {
+            go(f, visit);
+            for arg in args {
+                go(arg, visit);
+            }
+        }
+        Expr::Method(base, _, args, _) => {
+            go(base, visit);
+            for arg in args {
+                go(arg, visit);
+            }
+        }
+        Expr::Block(block) => walk(block, into_fns, visit),
+        Expr::If(cond, then, otherwise) => {
+            go(cond, visit);
+            walk(then, into_fns, visit);
+            if let Some(otherwise) = otherwise {
+                go(otherwise, visit);
+            }
+        }
+        Expr::While(cond, body) => {
+            go(cond, visit);
+            walk(body, into_fns, visit);
+        }
+        Expr::For(_, iter, body) => {
+            go(iter, visit);
+            walk(body, into_fns, visit);
+        }
+        Expr::Interp(pieces) => {
+            for piece in pieces {
+                if let Piece::Code(e) = piece {
+                    go(e, visit);
+                }
+            }
+        }
+        Expr::Record(_, fields, base) => {
+            for (_, e) in fields {
+                go(e, visit);
+            }
+            if let Some(base) = base {
+                go(base, visit);
+            }
+        }
+        Expr::Match(scrutinee, arms) => {
+            go(scrutinee, visit);
+            for arm in arms {
+                go(&arm.body, visit);
+            }
         }
     }
 }

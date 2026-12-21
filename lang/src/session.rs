@@ -26,6 +26,8 @@ pub struct Session {
     interp: Interp,
     /// The globals and types the prelude defined.
     prelude: BTreeSet<Rc<str>>,
+    /// The last syntax or type error shown, for `:explain`.
+    last_error: Option<(crate::diag::Kind, String)>,
 }
 
 impl Default for Session {
@@ -34,6 +36,7 @@ impl Default for Session {
             checker: Checker::default(),
             interp: Interp::default(),
             prelude: BTreeSet::new(),
+            last_error: None,
         };
         let block = parse(PRELUDE).expect("the prelude parses");
         let out = session.run(&block, true);
@@ -75,17 +78,23 @@ const HELP: &[&str] = &[
     "  let b: U8 = 0xff                sized integers: U8 U16 U32 U64 S8 S16 S32 (Int is 64 bits);",
     "                                  u8(x), int(x) and the like convert, overflow is an error",
     "  a & b  a | b  a ^ b  !a  a << n  a >> n    bits; a.wrapping_add(b) wraps around",
-    "  let p = bytes(8)  p[0]  p.u16_be(2)  p.set_le(4, u32(x))    Bytes, for binary data",
+    "  var p = bytes(8)  p[0]  p.u16_be(2)  p.set_le(4, u32(x))    Bytes, for binary data",
     "  'a'  '\\n'  for c in s { ... }  c.is_ascii_digit()    Char: one character (a code point)",
     "  s.byte_len()  s.byte_at(i)  s.byte_slice(i, j)  s.byte_find(t)    a Str's UTF-8 bytes (fast)",
     "  s.char_len()  s.char_at(i)  s.substring(i, j)  s.find(t)    its characters (walk it)",
     "  s.trim()  s.lines()  s.replace(a, b)  s.parse_int()  s.starts_with(t)  s.contains(t)",
     "  let b = StrBuilder(); b.push(s); b.push_char(c); b.to_str()    build a string in a loop",
+    "  xs.iter().map(f).filter(g).sum()    an Iter: items one at a time, as a loop asks",
+    "                                  (iter or rev on lists and ranges, s.chars(); map filter take skip",
+    "                                  enumerate zip, then sum count find any all reduce to_list)",
+    "  fn evens(n: Int) -> Iter<Int> { for i in 0..n { if i % 2 == 0 { yield i } } }",
+    "                                  a function making an Iter yields its items",
+    "  for await row in rows() { ... }    a loop over an Iter whose code can suspend",
     "  trait Show { fn show(self) -> Str }    methods a type can have (a body is a default)",
     "  impl Show for Point { fn show(self) -> Str { ... } }    gives Point the trait",
     "  impl<T: Show> Show for List<T> { ... }    for every List whose items have Show",
     "  fn show_all<T: Show>(xs: List<T>) -> Str { ... }    T must have Show: x.show()",
-    "  types: Nil Bool Int U8..S32 Float Char Str Bytes Range List<T> Option<T> Result<T, E> fn(T) -> U",
+    "  types: Nil Bool Int U8..S32 Float Char Str Bytes Range List<T> Iter<T> Option<T> Result<T, E> fn(T) -> U",
     "Redefine a function and every caller uses the new one; a global may change",
     "its type only while nothing else uses it.",
     "Built in:",
@@ -97,6 +106,7 @@ const COMMANDS: &[&str] = &[
     "  :defs        what you have defined, and their types",
     "  :show NAME   the source of a function",
     "  :type EXPR   the type of an expression, without running it",
+    "  :explain     why the last error is one, and how to fix it (:explain CODE, :explain all)",
     "  :reset       forget your definitions",
 ];
 
@@ -109,6 +119,20 @@ impl Session {
         if let Some(command) = trimmed.strip_prefix(':') {
             return Outcome::Done(self.command(command));
         }
+        let outcome = self.eval_code(source, trimmed);
+        if let Outcome::Done(lines) = &outcome {
+            for line in lines {
+                if let Some(message) = line.strip_prefix("type error: ") {
+                    self.last_error = Some((crate::diag::Kind::Type, message.into()));
+                } else if let Some(message) = line.strip_prefix("syntax error: ") {
+                    self.last_error = Some((crate::diag::Kind::Syntax, message.into()));
+                }
+            }
+        }
+        outcome
+    }
+
+    fn eval_code(&mut self, source: &str, trimmed: &str) -> Outcome {
         let multiline = trimmed.contains('\n');
         match parse(source) {
             Err(e) if e.incomplete && !source.ends_with('\n') => Outcome::Incomplete,
@@ -284,6 +308,28 @@ impl Session {
                 },
                 Err(e) => vec![format!("syntax error: {}", e.message)],
             },
+            "explain" => {
+                use crate::diag;
+                let code = match (arg, &self.last_error) {
+                    ("all", _) => {
+                        return diag::all()
+                            .map(|code| format!("  {:<18} {}", code.name, code.title))
+                            .collect();
+                    }
+                    ("", Some((kind, message))) => diag::classify(*kind, message),
+                    ("", None) => {
+                        return vec![
+                            "no error to explain yet: :explain CODE explains one (:explain all lists them)"
+                                .into(),
+                        ];
+                    }
+                    (name, _) => match diag::find(name) {
+                        Some(code) => code,
+                        None => return vec![format!("no code named {name}: :explain all lists them")],
+                    },
+                };
+                diag::explain(code).lines().map(String::from).collect()
+            }
             "reset" => {
                 self.interp.start();
                 let dropped = self.interp.drop_globals();

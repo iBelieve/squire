@@ -12,15 +12,15 @@ export const EXAMPLES = {
   ],
 
   lists: [
-    "let squares = list(1..11).map(fn(x) { x * x })",
-    "squares.filter(fn(x) { x % 2 == 0 }).sum()",
+    "let squares = (1..11).iter().map(fn(x) { x * x }).to_list()",
+    "squares.iter().filter(fn(x) { x % 2 == 0 }).sum()",
     `"pear apple fig".split(" ").sort().join(", ")`,
   ],
 
   records: [
     "record Contact { name: Str, email: Option<Str> }",
     `let book = [Contact { name: "Ada", email: Some("ada@example.com") }, Contact { name: "Alan", email: None }]`,
-    `book.map(fn(c) { match c.email { Some(e) => e, None => "{c.name} has none" } })`,
+    `book.iter().map(fn(c) { match c.email { Some(e) => e, None => "{c.name} has none" } }).to_list()`,
     "enum Shape { Circle(Float), Square(Float), Empty }",
     `fn Shape.area(self) -> Float {
   match self {
@@ -29,7 +29,7 @@ export const EXAMPLES = {
     Empty => 0.0,
   }
 }`,
-    "[Circle(1.0), Square(2.0), Empty].map(fn(s) { s.area() })",
+    "[Circle(1.0), Square(2.0), Empty].iter().map(fn(s) { s.area() }).to_list()",
   ],
 
   errors: [
@@ -37,7 +37,7 @@ export const EXAMPLES = {
   if b == 0 { Err("cannot divide {a} by zero") } else { Ok(a / b) }
 }`,
     `fn average(xs: List<Int>) -> Result<Int, Str> {
-  let total = xs.sum()
+  let total = xs.iter().sum()
   divide(total, xs.len())
 }`,
     `fn report(xs: List<Int>) -> Result<Str, Str> {
@@ -50,7 +50,7 @@ export const EXAMPLES = {
 
   live: [
     `fn greet(name: Str) -> Str { "Hello, {name}!" }`,
-    "fn greet_all(names: List<Str>) -> List<Str> { names.map(greet) }",
+    "fn greet_all(names: List<Str>) -> List<Str> { names.iter().map(greet).to_list() }",
     `greet_all(["Ada", "Alan"])`,
     `fn greet(name: Str) -> Str { "Hi there, {name}." }`,
     `greet_all(["Ada", "Alan"])`,
@@ -143,6 +143,6 @@ fn first_or<T>(xs: List<T>, default: T) -> T {
 print(twice(3, fn(x) { x * x }))
 print(twice("ab", fn(s) { s + s }))
 print(first_or([], 42))
-print([1, 2, 3].map(fn(x) { x * 10 }))
+print([1, 2, 3].iter().map(fn(x) { x * 10 }).to_list())
 `,
 };

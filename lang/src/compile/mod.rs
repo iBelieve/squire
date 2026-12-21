@@ -61,7 +61,7 @@ pub mod rt;
 mod suspend;
 mod wit;
 
-use crate::ast::{Block, FnDef, StmtKind, TypeBody};
+use crate::ast::{Block, Expr, FnDef, Mutable, StmtKind, TypeBody, UnOp};
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::parse;
 use crate::session::PRELUDE;
@@ -85,14 +85,37 @@ pub fn component(source: &str) -> Result<Vec<u8>, String> {
 /// Compile `source` to a core module: the runtime and the program, which
 /// imports the console's `print` and exports `run`, `memory` and
 /// `cabi_realloc` as the component model expects.
+///
+/// A `todo()` in it compiles (and fails when it runs), except in CI
+/// ([`crate::diag::in_ci`]), which refuses it.
 pub fn module(source: &str) -> Result<Vec<u8>, String> {
+    build(source, crate::diag::in_ci())
+}
+
+/// Compile `source` as [`module`] does; with `refuse_todo`, a `todo()`
+/// in it is an error.
+pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> {
     // A file that names a world is a component of that world, with
     // exports and imports (`crate::module`): squire-mkimage runs those with
     // the interpreter for now. Compiled, a program is its top-level code.
-    if let Ok((world, _)) = crate::module::world_of(source) {
-        return Err(format!(
-            "this file is a component of the world {world}: squire build compiles programs (top-level code, no world line) for now, and squire-mkimage compiles a world's file with the world"
-        ));
+    match crate::module::header(source)?.0 {
+        crate::module::Header::Program => {}
+        crate::module::Header::World(world) => {
+            return Err(format!(
+                "this file is a component of the world {world}: squire build compiles programs (top-level code, no world line) for now, and squire-mkimage compiles a world's file with the world"
+            ));
+        }
+        crate::module::Header::Uses(_) => {
+            return Err(
+                "this file uses interfaces, so it is an app with imports: squire build compiles programs (no use lines) for now, and squire-mkimage compiles a file with use lines"
+                    .into(),
+            );
+        }
+        crate::module::Header::Package(package, _) => {
+            return Err(format!(
+                "this file is a component in package {package}: squire build compiles programs for now, and squire-mkimage compiles a file with a package line"
+            ));
+        }
     }
     let prelude = parse(PRELUDE).map_err(|e| format!("the prelude: {}", e.message))?;
     let program = parse(source).map_err(|e| format!("syntax error: {e}"))?;
@@ -103,6 +126,9 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
     checker
         .check_program(&program)
         .map_err(|e| format!("type error: {e}"))?;
+    if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
+        return Err(error);
+    }
     let rec = checker.recorded().expect("recording");
     let mut c = Compiler::new(&checker, rec, &[&prelude, &program]);
     c.program(&program)?;
@@ -122,12 +148,37 @@ pub fn world_module(
     }
     let mut checker = Checker::recording();
     let checked = crate::module::check_world(desc, &mut checker)?;
+    if crate::diag::in_ci()
+        && let Some(error) = crate::diag::todo_error(&checker)
+    {
+        return Err(error);
+    }
     let rec = checker.recorded().expect("recording");
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
     let mut c = Compiler::new(&checker, rec, &blocks);
-    let glue = wit::Glue { desc };
     // The imports first: the file's top-level code may call them.
     let mut stubs = Vec::new();
+    // Each exported resource's intrinsics, imported after the world's
+    // functions.
+    let mut import_names = names.imports.clone();
+    let mut intrinsics = HashMap::new();
+    let mut intrinsic_stubs = Vec::new();
+    for resource in &names.resources {
+        use crate::abi::Core;
+        let sigs: [(&str, &[Core], &[Core]); 3] = [
+            ("resource-new", &[Core::I32], &[Core::I32]),
+            ("resource-rep", &[Core::I32], &[Core::I32]),
+            ("resource-drop", &[Core::I32], &[]),
+        ];
+        let made = sigs.map(|(what, params, results)| {
+            import_names.push((resource.module.clone(), format!("[{what}]{}", resource.name)));
+            let stub = wit::stub(&mut c, params, results);
+            intrinsic_stubs.push(stub);
+            stub
+        });
+        intrinsics.insert(resource.index, made);
+    }
+    let glue = wit::Glue { desc, intrinsics };
     let mut glue_fns = Vec::new();
     for func in &desc.imports {
         let (params, results) = glue.core_signature(func, true);
@@ -149,9 +200,16 @@ pub fn world_module(
     if c.main_suspends {
         return Err("a module's top-level code cannot suspend".into());
     }
-    let start = wit::start(&mut c, main);
+    let (start, try_start) = wit::start(&mut c, main);
+    // The top-level code also runs as the instance starts, if the world
+    // exports the lifecycle (as every file's does): its error fails it.
+    if let Some(name) = &names.lifecycle {
+        let (export, post) = glue.lifecycle(&mut c, try_start)?;
+        c.m.export_func(name, export);
+        c.m.export_func(&format!("cabi_post_{name}"), post);
+    }
     for (func, name) in desc.exports.iter().zip(&names.exports) {
-        let fn_name = Rc::from(func.name.as_str());
+        let fn_name = Rc::from(desc.export_name(func).as_str());
         let target = c.instance(&fn_name, vec![], vec![])?;
         // An async export that can suspend runs as tasks, to the end.
         let target = match checker.globals()[&fn_name].scheme.suspends() {
@@ -167,15 +225,20 @@ pub fn world_module(
         c.m.export_func(name, export);
         c.m.export_func(&format!("cabi_post_{name}"), post);
     }
+    for resource in &names.resources {
+        let dtor = glue.dtor(&mut c, resource.index)?;
+        c.m.export_func(&resource.dtor, dtor);
+    }
     while let Some(job) = c.jobs.pop() {
         c.generate(job)?;
     }
     let module = c.m.finish()?;
     let console = crate::module::console(desc);
+    stubs.extend(intrinsic_stubs);
     let linked = link::link(
         &module,
         &link::Imports {
-            names: &names.imports,
+            names: &import_names,
             stubs: &stubs,
             console,
         },
@@ -255,6 +318,9 @@ pub struct Compiler<'a> {
     /// The top-level functions, by name (methods as `Type.name`, an
     /// impl's too).
     pub fns: HashMap<Rc<str>, Rc<FnDef>>,
+    /// The prelude's own functions (the first block's), which code may
+    /// redefine: those the compiler knows the meaning of.
+    pub prelude: std::collections::HashSet<*const FnDef>,
     /// The methods a type gets from a trait's default: the type the impl
     /// is for (with the impl's type parameters) and how many type
     /// parameters the impl has. The default's body was checked with
@@ -266,6 +332,10 @@ pub struct Compiler<'a> {
     /// a value: a function can read a global before its `let` runs, which
     /// fails, as in the interpreter.
     pub global_set: HashMap<Rc<str>, u32>,
+    /// Top-level `let`s of an integer literal that has its value before
+    /// any code can run (only definitions come before it): each read is
+    /// that number, as the i64 it is held as.
+    pub consts: HashMap<Rc<str>, i64>,
     /// Binding sites whose variable lives in a box.
     pub boxed: HashSet<usize>,
     types: HashMap<Ty, Lowered>,
@@ -342,14 +412,25 @@ impl<'a> Compiler<'a> {
             .iter()
             .flat_map(|b| &b.stmts)
             .any(|s| matches!(&s.kind, StmtKind::Type(def) if matches!(def.body, TypeBody::Resource(_))));
+        let prelude = blocks
+            .first()
+            .into_iter()
+            .flat_map(|block| &block.stmts)
+            .filter_map(|stmt| match &stmt.kind {
+                StmtKind::Fn(def) => Some(Rc::as_ptr(def)),
+                _ => None,
+            })
+            .collect();
         Compiler {
             checker,
             rec,
             m: ModuleBuilder::default(),
             fns,
+            prelude,
             defaults,
             globals: HashMap::new(),
             global_set: HashMap::new(),
+            consts: HashMap::new(),
             boxed,
             types: HashMap::new(),
             boxes: HashMap::new(),
@@ -417,6 +498,9 @@ impl<'a> Compiler<'a> {
                 self.global_set.insert(name.clone(), set);
             }
         }
+        self.consts = constants(program);
+        self.consts
+            .retain(|name, _| self.globals[name].1.width().is_some());
         // The top-level statements share nothing but globals, so a long
         // program's go in several functions, which `main` calls in turn:
         // each statement's temporaries are locals, and a function can
@@ -757,6 +841,8 @@ impl<'a> Compiler<'a> {
             Ty::Bytes => reference(rt::ty::buf),
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),
+            // An Iter is no value: its code is compiled where it is used.
+            Ty::Iter(..) => ValType::I32,
             Ty::List(_) => match self.lower(ty) {
                 Lowered::List { list, .. } => reference(list),
                 _ => unreachable!(),
@@ -819,7 +905,13 @@ impl<'a> Compiler<'a> {
                         list,
                         sub(
                             CompositeInnerType::Struct(StructType {
-                                fields: vec![field(ValType::I32, true), field(reference(array), true)].into(),
+                                fields: vec![
+                                    field(ValType::I32, true),
+                                    field(reference(array), true),
+                                    // How many loops are walking it.
+                                    field(ValType::I32, true),
+                                ]
+                                .into(),
                             }),
                             true,
                             None,
@@ -1099,6 +1191,13 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
         Ty::Param(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Nil),
         Ty::Var(_) => Ty::Nil,
         Ty::List(item) => Ty::list(concrete_in(item, args, effs)),
+        Ty::Iter(item, eff) => Ty::iter_eff(
+            concrete_in(item, args, effs),
+            match eff.suspends_with(effs) {
+                true => Eff::Suspends,
+                false => Eff::never(),
+            },
+        ),
         Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| concrete_in(t, args, effs)).collect()),
         Ty::Fn(params, ret, eff) => Ty::func_eff(
             params.iter().map(|p| concrete_in(p, args, effs)).collect(),
@@ -1121,6 +1220,18 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
 fn bind_effects(pattern: &Ty, actual: &Ty, out: &mut [bool]) {
     match (pattern, actual) {
         (Ty::List(a), Ty::List(b)) => bind_effects(a, b, out),
+        (Ty::Iter(a, ae), Ty::Iter(b, be)) => {
+            if let Eff::Params(ps) = ae
+                && be.suspends_with(&[])
+            {
+                for p in ps.iter() {
+                    if let Some(slot) = out.get_mut(*p as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            bind_effects(a, b, out)
+        }
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             for (a, b) in a.iter().zip(b.iter()) {
                 bind_effects(a, b, out);
@@ -1162,6 +1273,7 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
             }
         }
         (Ty::List(a), Ty::List(b)) => bind(a, b, out),
+        (Ty::Iter(a, _), Ty::Iter(b, _)) => bind(a, b, out),
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             for (a, b) in a.iter().zip(b.iter()) {
                 bind(a, b, out);
@@ -1184,3 +1296,39 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
 
 #[cfg(test)]
 mod tests;
+
+/// The top-level `let`s of `program` that are integer constants: an
+/// integer literal, defined once, with only definitions before it, so no
+/// code can read it before it has its value.
+fn constants(program: &Block) -> HashMap<Rc<str>, i64> {
+    let mut defined: HashMap<&str, usize> = HashMap::new();
+    for stmt in &program.stmts {
+        let names = match &stmt.kind {
+            StmtKind::Let(name, ..) => vec![name],
+            StmtKind::Unpack(pattern, _) => pattern.names(),
+            _ => Vec::new(),
+        };
+        for name in names {
+            *defined.entry(&**name).or_default() += 1;
+        }
+    }
+    let mut consts = HashMap::new();
+    for stmt in &program.stmts {
+        match &stmt.kind {
+            StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Fn(_) => {}
+            StmtKind::Let(name, _, value, Mutable(false)) if defined[&**name] == 1 => {
+                let n = match value {
+                    Expr::Int(n, _) => *n,
+                    Expr::Unary(UnOp::Neg, inner) => match &**inner {
+                        Expr::Int(n, _) => -*n,
+                        _ => break,
+                    },
+                    _ => break,
+                };
+                consts.insert(name.clone(), ints::repr(n));
+            }
+            _ => break,
+        }
+    }
+    consts
+}

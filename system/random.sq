@@ -1,0 +1,9 @@
+package squire:random@0.1.0
+
+/// A source of unpredictable bytes. A component gets entropy only
+/// through a link. If the provider traps, the kernel returns an error
+/// message to the caller.
+interface Entropy {
+    /// Read `len` bytes of entropy. Return an error for lengths outside 1 to 4096.
+    fn read(len: U32) -> Result<Bytes, Str>
+}

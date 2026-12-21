@@ -25,6 +25,8 @@ use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 type Gen = Result<(), String>;
 
+mod iter;
+
 /// How code reaches a name.
 #[derive(Clone)]
 pub(super) enum Binding {
@@ -42,11 +44,41 @@ pub(super) enum Binding {
         field: u32,
         boxed: u32,
     },
+    /// An Iter: no value, but the call making it (see [`iter`]).
+    Iter(Rc<iter::IterCall>),
+    /// A function literal passed to code compiled into its caller: its
+    /// value is in a local, and a call of it is its code (see [`iter`]).
+    Closure(Rc<iter::ClosureArg>),
 }
 
 /// The most locals a function may have: what engines accept
 /// (wasmparser's limit, which Wasmtime uses).
 const MAX_LOCALS: usize = 50_000;
+
+/// The runtime's functions that always fail (throw `$fail`).
+const NEVER_RETURN: [u32; 12] = [
+    rt::func::fail,
+    rt::func::fail_assert,
+    rt::func::fail_todo,
+    rt::func::fail_overflow,
+    rt::func::fail_div0,
+    rt::func::fail_index,
+    rt::func::fail_walked,
+    rt::func::fail_pop,
+    rt::func::fail_too_long,
+    rt::func::fail_too_long_in,
+    rt::func::fail_slice,
+    rt::func::fail_slice_in,
+];
+
+/// A list a loop walks: its local and struct type, and the local that is
+/// 1 until the walk ends.
+#[derive(Clone, Copy)]
+struct Walk {
+    l: u32,
+    list: u32,
+    on: u32,
+}
 
 pub struct FnGen {
     /// What each type parameter stands for in this copy of the function.
@@ -70,6 +102,12 @@ pub struct FnGen {
     /// call whose arguments are running, what it has taken so far. Each
     /// is dropped the last first, as the interpreter's `drop_all`.
     frames: Vec<Vec<(u32, Ty)>>,
+    /// The lists loops are walking, innermost last: the frame of each
+    /// loop, and the list's [`Walk`]. Leaving the frame ends the walk, so
+    /// the list can change again.
+    walking: Vec<(usize, Walk)>,
+    /// Locals short code sequences share, by type (see [`Self::scratch`]).
+    scratch: Vec<(ValType, Vec<u32>)>,
     /// Locals lent a resource (parameters not marked `own`, and what a
     /// match that only looks binds): never moved or dropped here.
     lent: std::collections::HashSet<u32>,
@@ -92,6 +130,14 @@ pub struct FnGen {
     local_names: BTreeMap<u32, String>,
     /// Whether it can suspend, and how (see `suspend`).
     pub(super) suspending: Suspending,
+    /// In a function compiled into its caller, where `return` goes.
+    inline: Option<iter::Inline>,
+    /// The Iters whose code is being compiled here, the innermost last.
+    expansions: Vec<iter::Expansion>,
+    /// The Iter that the code of an Iter that does not yield hands on.
+    handed_on: Option<Rc<iter::IterCall>>,
+    /// How many functions' code is being compiled into this one.
+    inlined: u32,
 }
 
 impl FnGen {
@@ -108,6 +154,8 @@ impl FnGen {
             depth: 0,
             loops: Vec::new(),
             frames: Vec::new(),
+            walking: Vec::new(),
+            scratch: Vec::new(),
             lent: Default::default(),
             lending: false,
             unpacking: false,
@@ -117,6 +165,10 @@ impl FnGen {
             name: String::new(),
             local_names: BTreeMap::new(),
             suspending: Suspending::default(),
+            inline: None,
+            expansions: Vec::new(),
+            handed_on: None,
+            inlined: 0,
         }
     }
 
@@ -148,7 +200,14 @@ impl FnGen {
     }
 
     pub(super) fn emit(&mut self, i: I<'static>) {
+        // A call that always fails does not come back: saying so keeps
+        // values the code around it uses out of the stack (Cranelift keeps
+        // what lives across a call in memory, even on a path rarely taken).
+        let fails = matches!(i, I::Call(func) if NEVER_RETURN.contains(&func));
         self.code.push(i);
+        if fails {
+            self.code.push(I::Unreachable);
+        }
     }
 
     /// How many instructions so far.
@@ -170,6 +229,25 @@ impl FnGen {
     pub(super) fn local(&mut self, val: ValType) -> u32 {
         self.locals.push(val);
         self.params + self.locals.len() as u32 - 1
+    }
+
+    /// The `n`th scratch local of type `val`: shared by every short
+    /// sequence that sets and reads it with no other code (nor another
+    /// sequence) in between, so a long function needs a few, not one per
+    /// `+` (which a function that can suspend saves at each pause).
+    pub(super) fn scratch(&mut self, val: ValType, n: usize) -> u32 {
+        let at = match self.scratch.iter().position(|(ty, _)| *ty == val) {
+            Some(at) => at,
+            None => {
+                self.scratch.push((val, Vec::new()));
+                self.scratch.len() - 1
+            }
+        };
+        while self.scratch[at].1.len() <= n {
+            let l = self.local(val);
+            self.scratch[at].1.push(l);
+        }
+        self.scratch[at].1[n]
     }
 
     /// Open a block, loop or if: its label.
@@ -266,6 +344,10 @@ impl FnGen {
     /// Push the value of `binding`.
     fn get(&mut self, binding: &Binding) {
         match *binding {
+            // No value: the checker lets an Iter be used only where it is
+            // compiled away.
+            Binding::Iter(_) => self.emit(I::I32Const(0)),
+            Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
             Binding::Local(local) => self.emit(I::LocalGet(local)),
             Binding::Boxed(local, boxed) => {
                 self.emit(I::LocalGet(local));
@@ -303,6 +385,7 @@ impl FnGen {
     /// Store the value in local `value` to `binding`.
     fn set(&mut self, binding: &Binding, value: u32) {
         match *binding {
+            Binding::Iter(_) | Binding::Closure(_) => {}
             Binding::Local(local) => {
                 self.emit(I::LocalGet(value));
                 self.emit(I::LocalSet(local));
@@ -592,7 +675,8 @@ impl FnGen {
                 None if named => self.lookup(&format!(" box {name}")),
                 None => None,
             };
-            if let Some(binding) = binding {
+            // (A function cannot capture an Iter: the checker sees to it.)
+            if let Some(binding) = binding.filter(|b| !matches!(b, Binding::Iter(_))) {
                 captured.push((name, binding));
             }
         }
@@ -600,6 +684,8 @@ impl FnGen {
         for (_, binding) in &captured {
             vals.push(match binding {
                 Binding::Local(local) => self.local_type(*local),
+                Binding::Closure(f) => self.local_type(f.value),
+                Binding::Iter(_) => ValType::I32,
                 Binding::Captured { env, field, .. } => self.field_type(c, *env, *field),
                 Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => reference(*boxed),
             });
@@ -627,11 +713,13 @@ impl FnGen {
             bindings.push((
                 name.clone(),
                 match binding {
-                    Binding::Local(_) | Binding::Captured { .. } => Binding::Captured {
-                        local: env_local,
-                        env,
-                        field,
-                    },
+                    Binding::Local(_) | Binding::Iter(_) | Binding::Closure(_) | Binding::Captured { .. } => {
+                        Binding::Captured {
+                            local: env_local,
+                            env,
+                            field,
+                        }
+                    }
                     Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => Binding::CapturedBox {
                         local: env_local,
                         env,
@@ -653,6 +741,8 @@ impl FnGen {
         for (_, binding) in &captured {
             match *binding {
                 Binding::Local(local) => self.emit(I::LocalGet(local)),
+                Binding::Iter(_) => self.emit(I::I32Const(0)),
+                Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
                 Binding::Boxed(local, _) => self.emit(I::LocalGet(local)),
                 Binding::Captured { local, env, field }
                 | Binding::CapturedBox {
@@ -706,12 +796,51 @@ impl FnGen {
     /// own, which leave what is below them alone.
     fn close_frame(&mut self, c: &mut Compiler) -> Gen {
         let owned = self.frames.pop().expect("a frame");
+        let at = self.frames.len();
+        while let Some(&(frame, walk)) = self.walking.last()
+            && frame == at
+        {
+            self.walking.pop();
+            self.end_walk(walk);
+        }
         self.drop_all(c, &owned, true)
+    }
+
+    /// End `walk`, if it has not ended yet: code leaving the loop ends it,
+    /// and so does a failure passing through it (which may come after,
+    /// as what leaving drops fails).
+    fn end_walk(&mut self, walk: Walk) {
+        self.emit(I::LocalGet(walk.on));
+        self.open(I::If(BlockType::Empty));
+        self.walk(walk.l, walk.list, -1);
+        self.emit(I::I32Const(0));
+        self.emit(I::LocalSet(walk.on));
+        self.close();
+    }
+
+    /// Add `by` to the count of loops walking the list in local `l`, of
+    /// struct type `list`.
+    fn walk(&mut self, l: u32, list: u32, by: i32) {
+        self.emit(I::LocalGet(l));
+        self.emit(I::LocalGet(l));
+        self.emit(I::StructGet {
+            struct_type_index: list,
+            field_index: helpers::WALKERS,
+        });
+        self.emit(I::I32Const(by));
+        self.emit(I::I32Add);
+        self.emit(I::StructSet {
+            struct_type_index: list,
+            field_index: helpers::WALKERS,
+        });
     }
 
     /// Return the value on the stack: what the function owns drops first,
     /// then the fields its call replaced.
     fn leave(&mut self, c: &mut Compiler) -> Gen {
+        if self.leave_inline(c)? {
+            return Ok(());
+        }
         self.unwind(c, 0)?;
         self.settle_deferred(c);
         self.emit(I::Return);
@@ -721,8 +850,19 @@ impl FnGen {
     /// Drop what the frames from `from` up own, the innermost first, as
     /// code leaving them does (`return`, `break`, `continue`, `?`).
     fn unwind(&mut self, c: &mut Compiler, from: usize) -> Gen {
-        let frames: Vec<Vec<(u32, Ty)>> = self.frames[from..].iter().rev().cloned().collect();
-        for owned in frames {
+        let frames: Vec<(usize, Vec<(u32, Ty)>)> =
+            self.frames.iter().cloned().enumerate().skip(from).rev().collect();
+        for (at, owned) in frames {
+            let walked: Vec<Walk> = self
+                .walking
+                .iter()
+                .rev()
+                .filter(|(frame, _)| *frame == at)
+                .map(|&(_, walk)| walk)
+                .collect();
+            for walk in walked {
+                self.end_walk(walk);
+            }
             self.drop_all(c, &owned, true)?;
         }
         Ok(())
@@ -979,6 +1119,12 @@ impl FnGen {
         note(|| coverage::stmt(kind).into());
         match kind {
             StmtKind::Expr(e) => self.expr(c, e)?,
+            StmtKind::Yield(value) => self.yield_item(c, value)?,
+            StmtKind::Let(name, _, value, _) if matches!(self.ty(c, value), Ty::Iter(..)) => {
+                let call = self.iter_of(c, value)?;
+                self.bind(name, Binding::Iter(call));
+                self.emit(I::I32Const(0));
+            }
             StmtKind::Let(name, _, value, _) => {
                 self.take(c, value)?;
                 let site = key(kind);
@@ -1142,7 +1288,13 @@ impl FnGen {
                 self.emit(I::LocalSet(v));
                 let (get, set) = match list_ty {
                     Ty::Bytes => (rt::func::bytes_get, rt::func::bytes_set),
-                    _ => (helpers::list_get(c, &list_ty), helpers::list_set(c, &list_ty)),
+                    _ => {
+                        let Lowered::List { list, .. } = c.lower(&list_ty) else {
+                            return Err("not a list".into());
+                        };
+                        helpers::changeable(self, list, l, 2);
+                        (helpers::list_get(c, &list_ty), helpers::list_set(c, &list_ty))
+                    }
                 };
                 let v = match op {
                     Some(op) => {
@@ -1268,6 +1420,8 @@ impl FnGen {
                         array_size: items.len() as u32,
                     });
                 }
+                // No loop is walking it yet.
+                self.emit(I::I32Const(0));
                 self.emit(I::StructNew(list));
             }
             Expr::Var(name) => {
@@ -1299,7 +1453,14 @@ impl FnGen {
                 let (lty, rty) = (self.ty(c, left), self.ty(c, right));
                 self.expr(c, left)?;
                 self.expr(c, right)?;
-                self.binary_op(c, *op, &lty, &rty)?;
+                // A number known here can make the check for overflow simpler.
+                let known = match &**right {
+                    // As the i64 it is held as (a U64's bits).
+                    Expr::Int(n, _) => Some(*n as i64),
+                    Expr::Var(name) if self.lookup(name).is_none() => c.consts.get(name).copied(),
+                    _ => None,
+                };
+                self.binary_known(c, *op, &lty, &rty, known)?;
             }
             Expr::And(left, right) => {
                 self.expr(c, left)?;
@@ -1355,8 +1516,40 @@ impl FnGen {
                 self.expr(c, index)?;
                 match ty {
                     Ty::List(_) => {
+                        // Within the list, the item; otherwise the helper,
+                        // which fails saying why.
                         let get = helpers::list_get(c, &ty);
+                        let Lowered::List { list, array } = c.lower(&ty) else {
+                            return Err("not a list".into());
+                        };
+                        let Ty::List(item) = &ty else { unreachable!() };
+                        let item = c.val(item);
+                        // Base and index are on the stack already.
+                        let (l, i) = (self.scratch(reference(list), 0), self.scratch(ValType::I64, 0));
+                        self.emit(I::LocalSet(i));
+                        self.emit(I::LocalSet(l));
+                        self.emit(I::LocalGet(i));
+                        self.emit(I::LocalGet(l));
+                        self.emit(I::StructGet {
+                            struct_type_index: list,
+                            field_index: 0,
+                        });
+                        self.emit(I::I64ExtendI32U);
+                        self.emit(I::I64LtU);
+                        self.open(I::If(BlockType::Result(item)));
+                        self.emit(I::LocalGet(l));
+                        self.emit(I::StructGet {
+                            struct_type_index: list,
+                            field_index: 1,
+                        });
+                        self.emit(I::LocalGet(i));
+                        self.emit(I::I32WrapI64);
+                        self.emit(I::ArrayGet(array));
+                        self.emit(I::Else);
+                        self.emit(I::LocalGet(l));
+                        self.emit(I::LocalGet(i));
                         self.emit(I::Call(get));
+                        self.close();
                     }
                     Ty::Bytes => self.emit(I::Call(rt::func::bytes_get)),
                     Ty::Range => self.emit(I::Call(rt::func::range_index)),
@@ -1608,6 +1801,11 @@ impl FnGen {
             self.get(&binding);
             return Ok(());
         }
+        // A constant is its value: it has one before any code can run.
+        if let Some(&n) = c.consts.get(name) {
+            self.emit(I::I64Const(n));
+            return Ok(());
+        }
         if c.globals.contains_key(name) {
             self.get_global(
                 c,
@@ -1689,6 +1887,9 @@ impl FnGen {
         );
         if !c.fns.contains_key(name) {
             return Err(format!("{name} is not a function the compiler knows"));
+        }
+        if iter::inlined(&c.fns[name]) {
+            return self.inline_call(c, e, name, receiver, args);
         }
         let type_args = c.type_args(name, &callee_ty);
         let effs = c.effect_args(name, &callee_ty);
@@ -1775,10 +1976,19 @@ impl FnGen {
     }
 
     fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[Expr]) -> Gen {
+        if let Expr::Var(name) = callee
+            && let Some(Binding::Closure(f)) = self.lookup(name)
+        {
+            note(|| "call fn literal in place".into());
+            return self.inline_closure(c, e, &f, args);
+        }
         if let Expr::Var(name) = callee {
             let is_local = self.lookup(name).is_some();
             let is_global_var = c.globals.contains_key(name);
             if !is_local && !is_global_var {
+                if c.fns.get(name).is_some_and(|def| iter::inlined(def)) {
+                    return self.inline_call(c, e, name, None, args);
+                }
                 if c.fns.contains_key(name) {
                     let callee_ty = self.concrete(
                         c.rec
@@ -1861,15 +2071,18 @@ impl FnGen {
     /// `__host(i, args...)`, in the preamble of a world's file: call
     /// import `i` (see `wit`).
     fn host(&mut self, c: &mut Compiler, args: &[Expr]) -> Gen {
-        let Some((Expr::Int(i, _), args)) = args.split_first() else {
-            return Err("__host takes an import's index first".into());
+        let [Expr::Int(i, _), Expr::Int(owns, _), args @ ..] = args else {
+            return Err("__host takes an import's index, then which arguments it owns".into());
         };
         let glue = usize::try_from(*i)
             .ok()
             .and_then(|i| c.host_imports.get(i).copied())
             .ok_or_else(|| format!("the world has no import {i}"))?;
+        let owns: Vec<bool> = (0..args.len())
+            .map(|i| *owns as u64 >> i.min(63) & 1 == 1)
+            .collect();
         let args: Vec<&Expr> = args.iter().collect();
-        let temps = self.args(c, &args, &[])?;
+        let temps = self.args(c, &args, &owns)?;
         self.emit(I::Call(glue));
         self.drop_all(c, &temps, true)
     }
@@ -1892,6 +2105,39 @@ impl FnGen {
         });
         self.open(I::If(BlockType::Empty));
         let ret = self.ret.clone();
+        // A module's top-level code: an Err fails its start, with its
+        // message (the checker allows only a Str).
+        if self.top && !matches!(&ret, Ty::Named(name, _) if matches!(&**name, "Option" | "Result")) {
+            let Some((st, _)) = &cases[1].1 else {
+                return Err("? on a Result whose Err holds nothing".into());
+            };
+            self.emit(I::LocalGet(v));
+            self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
+            self.emit(I::StructGet {
+                struct_type_index: *st,
+                field_index: 1,
+            });
+            self.emit(I::Call(rt::func::fail));
+            self.emit(I::Unreachable);
+        } else {
+            self.try_return(c, &cases, v)?;
+        }
+        self.close();
+        let Some((st, _)) = &cases[0].1 else {
+            return Err("? on a type whose first case holds nothing".into());
+        };
+        self.emit(I::LocalGet(v));
+        self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
+        self.emit(I::StructGet {
+            struct_type_index: *st,
+            field_index: 1,
+        });
+        Ok(())
+    }
+
+    /// `?`'s early return of `v`'s None or Err (a case of `cases`).
+    fn try_return(&mut self, c: &mut Compiler, cases: &[super::Case], v: u32) -> Gen {
+        let ret = self.ret.clone();
         let Lowered::Enum {
             base: rbase,
             cases: rcases,
@@ -1912,18 +2158,7 @@ impl FnGen {
             }
             _ => self.emit(I::StructNew(rbase)),
         }
-        self.leave(c)?;
-        self.close();
-        let Some((st, _)) = &cases[0].1 else {
-            return Err("? on a type whose first case holds nothing".into());
-        };
-        self.emit(I::LocalGet(v));
-        self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
-        self.emit(I::StructGet {
-            struct_type_index: *st,
-            field_index: 1,
-        });
-        Ok(())
+        self.leave(c)
     }
 
     /// Whether a match on `subject` (or a `let` taking it apart) only
@@ -2059,8 +2294,12 @@ impl FnGen {
         Ok(())
     }
 
-    fn for_loop(&mut self, c: &mut Compiler, e: &Expr, name: &Rc<str>, iter: &Expr, body: &Block) -> Gen {
+    fn for_loop(&mut self, c: &mut Compiler, e: &Expr, name: &Rc<str>, iter: &Expr, body: &Rc<Block>) -> Gen {
         let ty = self.ty(c, iter);
+        if let Ty::Iter(..) = ty {
+            note(|| "for Iter".into());
+            return self.for_iter(c, e, name, iter, body);
+        }
         note(|| format!("for {}", kind(c.checker, &ty)));
         // A list to walk (a range is walked as numbers).
         let (list_ty, item_ty) = match &ty {
@@ -2071,6 +2310,7 @@ impl FnGen {
             ty => return Err(format!("cannot loop over a {ty}")),
         };
         let mut temp = None;
+        let mut walked = None;
         // i: the index (or for a range, the number); end: where it stops.
         let i = self.local(ValType::I64);
         let end = self.local(ValType::I64);
@@ -2101,9 +2341,7 @@ impl FnGen {
                 });
                 f.emit(I::LocalSet(end));
             } else {
-                // A copy of the items as the loop starts, as the interpreter
-                // walks a copy: what the body does to the list does not
-                // change what it walks.
+                // The list's items, walked by index.
                 let Lowered::List { list, array } = c.lower(&list_ty) else {
                     return Err("not a list".into());
                 };
@@ -2113,7 +2351,7 @@ impl FnGen {
                 f.emit(I::LocalTee(l));
                 // A list of resources made just to loop over ends after the
                 // loop, however it ends; its items are lent to it.
-                if !is_place(iter) && c.checker.affine(&ty) {
+                if !is_place(crate::ast::loop_head(iter)) && c.checker.affine(&ty) {
                     temp = Some(l);
                 }
                 f.emit(I::StructGet {
@@ -2126,29 +2364,21 @@ impl FnGen {
                 // From the start, each time the loop runs (in a loop).
                 f.emit(I::I64Const(0));
                 f.emit(I::LocalSet(i));
-                if fresh {
-                    f.emit(I::LocalGet(l));
-                    f.emit(I::StructGet {
-                        struct_type_index: list,
-                        field_index: 1,
-                    });
-                    f.emit(I::LocalSet(a));
-                } else {
-                    f.emit(I::LocalGet(n));
-                    f.emit(I::ArrayNewDefault(array));
-                    f.emit(I::LocalTee(a));
-                    f.emit(I::I32Const(0));
-                    f.emit(I::LocalGet(l));
-                    f.emit(I::StructGet {
-                        struct_type_index: list,
-                        field_index: 1,
-                    });
-                    f.emit(I::I32Const(0));
-                    f.emit(I::LocalGet(n));
-                    f.emit(I::ArrayCopy {
-                        array_type_index_dst: array,
-                        array_type_index_src: array,
-                    });
+                // The list is walked where it is: it cannot change until
+                // the loop ends (a string's or Bytes' new list cannot
+                // change at all). Resuming, the walk is under way already.
+                f.emit(I::LocalGet(l));
+                f.emit(I::StructGet {
+                    struct_type_index: list,
+                    field_index: 1,
+                });
+                f.emit(I::LocalSet(a));
+                if !fresh {
+                    f.walk(l, list, 1);
+                    let on = f.local(ValType::I32);
+                    f.emit(I::I32Const(1));
+                    f.emit(I::LocalSet(on));
+                    walked = Some(Walk { l, list, on });
                 }
                 items = Some((a, array));
             }
@@ -2156,6 +2386,22 @@ impl FnGen {
         })?;
         self.frames
             .push(temp.map(|l| (l, ty.clone())).into_iter().collect());
+        // A failure passing through the loop ends its walk too (the
+        // export or task it ends may not end the program).
+        let caught = walked.map(|walk| {
+            self.walking.push((self.frames.len() - 1, walk));
+            let ok = self.open(I::Block(BlockType::Empty));
+            self.open(I::Block(BlockType::Result(reference(rt::ty::bytes))));
+            self.open(I::TryTable(
+                BlockType::Empty,
+                vec![wasm_encoder::Catch::One {
+                    tag: rt::tag::fail,
+                    label: 0,
+                }]
+                .into(),
+            ));
+            (walk, ok)
+        });
         let done = self.open(I::Block(BlockType::Empty));
         let top = self.open(I::Loop(BlockType::Empty));
         self.scopes.push(Vec::new());
@@ -2196,6 +2442,17 @@ impl FnGen {
         self.br(top);
         self.close();
         self.close();
+        if let Some((walk, ok)) = caught {
+            self.close();
+            self.br(ok);
+            self.close();
+            let message = self.local(reference(rt::ty::bytes));
+            self.emit(I::LocalSet(message));
+            self.end_walk(walk);
+            self.emit(I::LocalGet(message));
+            self.emit(I::Call(rt::func::fail));
+            self.close();
+        }
         self.close_frame(c)?;
         self.emit(I::I32Const(0));
         Ok(())
@@ -2204,9 +2461,22 @@ impl FnGen {
     /// `op` on the two values on the stack, of types `ty` and (the right,
     /// which differs only for a shift) `right`.
     pub(super) fn binary_op(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, right: &Ty) -> Gen {
+        self.binary_known(c, op, ty, right, None)
+    }
+
+    /// [`Self::binary_op`], where the right operand is `known` to be that
+    /// number if it is `Some`.
+    fn binary_known(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, right: &Ty, known: Option<i64>) -> Gen {
         use BinOp::*;
         note(|| format!("binary {op} {} {}", kind(c.checker, ty), kind(c.checker, right)));
         if let (Some(width), Some(by)) = (ty.width(), right.width()) {
+            if width == Width::S64 && by == Width::S64 && ints::inline_int(self, op, known) {
+                return Ok(());
+            }
+            if width != Width::S64 && matches!(op, Add | Sub | Mul | Div | Rem) {
+                ints::inline_sized(c, self, op, width, known);
+                return Ok(());
+            }
             return ints::binary(c, self, op, width, by);
         }
         match op {

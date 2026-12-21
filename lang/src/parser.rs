@@ -13,7 +13,7 @@
 //!          | "enum" NAME "{" {NAME ["(" type ")"] ","} "}"
 //!          | "trait" NAME "{" {method [block] ","} "}"
 //!          | "impl" [tparams] NAME "for" TYPE ["<" NAME {"," NAME} ">"] "{" {method block ","} "}"
-//!          | "return" [expr] | "break" | "continue"
+//!          | "return" [expr] | "yield" expr | "break" | "continue"
 //!          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 //! expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
 //! cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range]
@@ -24,7 +24,7 @@
 //!          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" args "]" | block
 //!          | "fn" "(" params ")" ["->" type] block
 //!          | "if" expr block ["else" (block | if)] | "while" expr block
-//!          | "for" (NAME | tuple) "in" expr block
+//!          | "for" ["await"] (NAME | tuple) "in" expr block
 //!          | NAME "{" {NAME [":" expr] ","} [".." expr] "}"
 //!          | "match" expr "{" {pattern "=>" expr ","} "}"
 //! pattern  = "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
@@ -205,7 +205,9 @@ impl Parser<'_> {
     fn stmt(&mut self) -> Parsed<Stmt> {
         let line = self.line();
         let kind = self.stmt_kind()?;
-        Ok(Stmt { line, kind })
+        // The line of its last token.
+        let end = self.tokens[self.at.saturating_sub(1)].line.max(line);
+        Ok(Stmt { line, end, kind })
     }
 
     fn stmt_kind(&mut self) -> Parsed<StmtKind> {
@@ -236,6 +238,12 @@ impl Parser<'_> {
             Tok::Record | Tok::Class | Tok::Resource | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
             Tok::Trait => Ok(StmtKind::Trait(self.trait_def()?)),
             Tok::Impl => Ok(StmtKind::Impl(self.impl_def()?)),
+            Tok::Provide | Tok::Interface => Err(self.error(
+                "a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`".into(),
+            )),
+            Tok::Use => Err(self.error(
+                "a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)".into(),
+            )),
             Tok::Fn if matches!(self.tokens[self.at + 1].tok, Tok::Ident(_)) => {
                 Ok(StmtKind::Fn(self.function()?))
             }
@@ -246,6 +254,10 @@ impl Parser<'_> {
                 } else {
                     Ok(StmtKind::Return(Some(self.expr()?)))
                 }
+            }
+            Tok::Yield => {
+                self.next();
+                Ok(StmtKind::Yield(self.expr()?))
             }
             Tok::Break => {
                 self.next();
@@ -301,6 +313,11 @@ impl Parser<'_> {
         let class = keyword == Tok::Class || resource;
         let record = keyword == Tok::Record || class;
         let name = self.name()?;
+        // `record Map<K: Key, V> { ... }`: its type parameters, and the
+        // traits each must have.
+        let mut generics = Vec::new();
+        let mut bounds = Vec::new();
+        self.type_params(&mut generics, &mut bounds)?;
         self.expect(&Tok::LBrace)?;
         let mut names: Vec<Rc<str>> = Vec::new();
         let mut fields = Vec::new();
@@ -341,6 +358,8 @@ impl Parser<'_> {
         let end = self.tokens[self.at - 1].pos + 1;
         Ok(Rc::new(TypeDef {
             name,
+            generics,
+            bounds,
             body: if resource {
                 TypeBody::Resource(fields)
             } else if class {
@@ -991,6 +1010,12 @@ impl Parser<'_> {
             Tok::For => {
                 let line = self.line();
                 self.next();
+                // `for await x in it`: the loop can suspend as it asks
+                // for items (and its head, as `for x in await ...`).
+                let awaited = *self.peek() == Tok::Await;
+                if awaited {
+                    self.next();
+                }
                 let unpack = match self.peek() {
                     Tok::LParen => Some(self.unpack()?),
                     _ => None,
@@ -1001,18 +1026,22 @@ impl Parser<'_> {
                     None => self.name()?,
                 };
                 self.expect(&Tok::In)?;
-                let iter = self.head()?;
+                let mut iter = self.head()?;
+                if awaited {
+                    iter = Expr::Await(Box::new(iter));
+                }
                 let mut body = self.block()?;
                 if let Some(pattern) = unpack {
                     body.stmts.insert(
                         0,
                         Stmt {
                             line,
+                            end: line,
                             kind: StmtKind::Unpack(pattern, Expr::Var(name.clone())),
                         },
                     );
                 }
-                return Ok(Expr::For(name, Box::new(iter), body));
+                return Ok(Expr::For(name, Box::new(iter), Rc::new(body)));
             }
             _ => return Err(self.unexpected("an expression")),
         };

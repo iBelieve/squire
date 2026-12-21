@@ -1,0 +1,38 @@
+// The pong service, written in Squire: the callee in cross-component calls
+// (milestone 4). It imports nothing, so all it can do is answer calls:
+// `nop`, `echo` and a `Counter` resource. The `ping` app (apps/ping.sq)
+// calls it, through a kernel link or a fused link, as init's graph
+// (system/demos.graph) says.
+//
+// Its package line and `provide Pong` block define the interface, which
+// squire-mkimage generates the WIT of (wit/gen/squire-ping.wit).
+package squire:ping@0.1.0
+
+/// The pong service's interface. The `ping` app imports it and the `pong`
+/// component exports it, so ping can measure what a call from one component
+/// to another costs (milestone 4).
+provide Pong {
+    /// Do nothing: the cost of a call and nothing else.
+    fn nop() {}
+
+    /// Return `s` unchanged: the cost of copying a string into the callee
+    /// and back out.
+    fn echo(s: Str) -> Str {
+        s
+    }
+
+    /// A counter living in the pong component, so calls on a resource can
+    /// be measured too ("everything is a resource"). A class, so ping's
+    /// handle and pong's table share it.
+    class Counter { var total: U64 }
+
+    fn Counter.new(start: U64) -> Counter {
+        Counter { total: start }
+    }
+
+    /// Add `n` (wrapping around) and return the new total.
+    fn Counter.add(self, n: U64) -> U64 {
+        self.total = self.total.wrapping_add(n)
+        self.total
+    }
+}

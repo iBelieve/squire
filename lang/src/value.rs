@@ -48,6 +48,16 @@ pub enum Value {
     Object(Rc<Object>),
     /// An enum's case, and the value it holds: `Some(1)`, `None`.
     Case(Rc<str>, Option<Rc<Held>>),
+    /// An `Iter`: the call of the function that makes its items, which
+    /// runs as they are asked for (once: the checker sees to that).
+    Iter(Rc<IterCall>),
+}
+
+/// The call an `Iter` is: the function whose result is the `Iter`, and
+/// its arguments until a loop takes them to run it.
+pub struct IterCall {
+    pub f: Value,
+    pub args: RefCell<Option<Vec<Value>>>,
 }
 
 /// A record's or object's fields, named, in the order its type defines
@@ -84,6 +94,22 @@ impl Drop for Tuple {
 pub struct List {
     pub items: RefCell<Vec<Value>>,
     pub owns: bool,
+    /// How many loops are walking the list: while any is, it cannot
+    /// change, so loops need not copy it.
+    pub walkers: std::cell::Cell<u32>,
+}
+
+/// What a list that cannot change says when something tries.
+pub const WALKED: &str = "the list cannot change while a loop walks it";
+
+impl List {
+    /// Fail if a loop is walking the list.
+    pub fn changeable(&self) -> Result<(), String> {
+        match self.walkers.get() {
+            0 => Ok(()),
+            _ => Err(WALKED.into()),
+        }
+    }
 }
 
 impl std::ops::Deref for List {
@@ -144,18 +170,32 @@ impl Drop for Object {
 }
 
 /// The value a case holds: `1` in `Some(1)`.
-pub struct Held(pub Value);
+pub struct Held {
+    value: Value,
+    /// The value's [`Value::resource_ptr`], found once: a case can hold
+    /// another of its type (`S(S(S(Z)))`), and walking such a chain each
+    /// time made dropping or replacing one in a loop quadratic. What a
+    /// case holds never changes, and neither does whether a record, list
+    /// or object holds resources, so it stays right.
+    resource: Option<*const ()>,
+}
 
 impl Held {
     pub fn new(value: Value) -> Rc<Held> {
-        Rc::new(Held(value))
+        let resource = value.resource_ptr();
+        Rc::new(Held { value, resource })
+    }
+
+    /// The value held.
+    pub fn value(&self) -> &Value {
+        &self.value
     }
 }
 
 impl std::ops::Deref for Held {
     type Target = Value;
     fn deref(&self) -> &Value {
-        &self.0
+        &self.value
     }
 }
 
@@ -163,7 +203,7 @@ impl Drop for Held {
     /// Like a record, a case can hold another of its type
     /// (`S(S(S(Z)))`), so it drops in a loop too.
     fn drop(&mut self) {
-        drop_in_a_loop(vec![std::mem::replace(&mut self.0, Value::Nil)]);
+        drop_in_a_loop(vec![std::mem::replace(&mut self.value, Value::Nil)]);
     }
 }
 
@@ -191,7 +231,7 @@ fn drop_in_a_loop(mut stack: Vec<Value>) {
             }
             Value::Case(_, Some(held)) => {
                 if let Ok(mut held) = Rc::try_unwrap(held) {
-                    stack.push(std::mem::replace(&mut held.0, Value::Nil));
+                    stack.push(std::mem::replace(&mut held.value, Value::Nil));
                 }
             }
             Value::List(list) => {
@@ -223,16 +263,13 @@ impl Value {
     /// The resource this value is, or the record or list holding
     /// resources, to tell whether two values hold the same ones.
     pub fn resource_ptr(&self) -> Option<*const ()> {
-        let mut value = self;
-        loop {
-            match value {
-                Value::Object(object) if object.resource => return Some(Rc::as_ptr(object).cast()),
-                Value::Record(record) if record.owns => return Some(Rc::as_ptr(record).cast()),
-                Value::Tuple(tuple) if tuple.owns => return Some(Rc::as_ptr(tuple).cast()),
-                Value::List(list) if list.owns => return Some(Rc::as_ptr(list).cast()),
-                Value::Case(_, Some(held)) => value = &held.0,
-                _ => return None,
-            }
+        match self {
+            Value::Object(object) if object.resource => Some(Rc::as_ptr(object).cast()),
+            Value::Record(record) if record.owns => Some(Rc::as_ptr(record).cast()),
+            Value::Tuple(tuple) if tuple.owns => Some(Rc::as_ptr(tuple).cast()),
+            Value::List(list) if list.owns => Some(Rc::as_ptr(list).cast()),
+            Value::Case(_, Some(held)) => held.resource,
+            _ => None,
         }
     }
 
@@ -283,6 +320,7 @@ impl Value {
         Value::List(Rc::new(List {
             items: RefCell::new(items),
             owns,
+            walkers: Default::default(),
         }))
     }
 
@@ -432,6 +470,7 @@ impl Value {
                 value.write_repr(out, depth + 1, lists);
                 out.push(')');
             }
+            Value::Iter(_) => out.push_str("Iter"),
             Value::Fn(f) => {
                 let params: Vec<_> = f.def.params.iter().map(|p| &*p.name).collect();
                 match &f.def.name {
@@ -562,7 +601,7 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
                     if depth > MAX_RECORD_DEPTH {
                         return Err("values nested too deeply to compare".into());
                     }
-                    equal_at(&x.0, &y.0, depth + 1, lists, work)?
+                    equal_at(x.value(), y.value(), depth + 1, lists, work)?
                 }
                 _ => true,
             }

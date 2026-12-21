@@ -3,36 +3,6 @@
 
 // Lists.
 
-fn List<T>.map<U>(self, f: fn(T) -> U) -> List<U> {
-    let out = []
-    for x in self {
-        out.push(await f(x))
-    }
-    out
-}
-
-fn List<T>.filter(self, keep: fn(T) -> Bool) -> List<T> {
-    let out = []
-    for x in self {
-        if await keep(x) {
-            out.push(x)
-        }
-    }
-    out
-}
-
-fn List<T>.reduce<A>(self, start: A, f: fn(A, T) -> A) -> A {
-    var acc = start
-    for x in self {
-        acc = await f(acc, x)
-    }
-    acc
-}
-
-fn List<Int>.sum(self) -> Int {
-    self.reduce(0, fn(a, b) { a + b })
-}
-
 fn List<T>.contains(self, item: T) -> Bool {
     for x in self {
         if x == item {
@@ -43,7 +13,7 @@ fn List<T>.contains(self, item: T) -> Bool {
 }
 
 fn List<T>.reverse(self) -> List<T> {
-    let out = []
+    var out = []
     var i = self.len()
     while i > 0 {
         i -= 1
@@ -52,8 +22,141 @@ fn List<T>.reverse(self) -> List<T> {
     out
 }
 
-fn List<T>.find(self, test: fn(T) -> Bool) -> Option<T> {
+fn List<T>.get(self, i: Int) -> Option<T> {
+    if i >= 0 && i < self.len() { Some(self[i]) } else { None }
+}
+
+// Iterators: an Iter makes its items one at a time, as a loop asks for
+// them, so a chain like xs.iter().map(f).filter(g).sum() makes no lists
+// on the way (compiled, it is one loop). An Iter is used once, where it
+// is made.
+
+fn List<T>.iter(self) -> Iter<T> {
     for x in self {
+        yield x
+    }
+}
+
+fn Range.iter(self) -> Iter<Int> {
+    for i in self {
+        yield i
+    }
+}
+
+fn Str.chars(self) -> Iter<Char> {
+    for c in self {
+        yield c
+    }
+}
+
+// The items backwards.
+fn List<T>.rev(self) -> Iter<T> {
+    var i = self.len()
+    // Walking it (forwards, once per item) locks it, as iter does.
+    for _ in self {
+        i -= 1
+        yield self[i]
+    }
+}
+
+fn Range.rev(self) -> Iter<Int> {
+    var i = self.len()
+    while i > 0 {
+        i -= 1
+        yield self[i]
+    }
+}
+
+fn Iter<T>.map<U>(self, f: fn(T) -> U) -> Iter<U> {
+    for await x in self {
+        yield await f(x)
+    }
+}
+
+fn Iter<T>.filter(self, keep: fn(T) -> Bool) -> Iter<T> {
+    for await x in self {
+        if await keep(x) {
+            yield x
+        }
+    }
+}
+
+// The first n items.
+fn Iter<T>.take(self, n: Int) -> Iter<T> {
+    if n <= 0 {
+        return
+    }
+    var left = n
+    for await x in self {
+        yield x
+        left -= 1
+        if left == 0 {
+            return
+        }
+    }
+}
+
+// All but the first n items.
+fn Iter<T>.skip(self, n: Int) -> Iter<T> {
+    var left = n
+    for await x in self {
+        if left > 0 {
+            left -= 1
+        } else {
+            yield x
+        }
+    }
+}
+
+// Each item with its place: (0, a), (1, b), ...
+fn Iter<T>.enumerate(self) -> Iter<(Int, T)> {
+    var i = 0
+    for await x in self {
+        yield (i, x)
+        i += 1
+    }
+}
+
+// Each item with the item at the same place in other, as long as both
+// have one: (a0, b0), (a1, b1), ... It reads other by place, so other
+// may change meanwhile (it ends once other has no item there).
+fn Iter<T>.zip<U>(self, other: List<U>) -> Iter<(T, U)> {
+    var i = 0
+    for await x in self {
+        if i >= other.len() {
+            return
+        }
+        yield (x, other[i])
+        i += 1
+    }
+}
+
+fn Iter<T>.reduce<A>(self, start: A, f: fn(A, T) -> A) -> A {
+    var acc = start
+    for await x in self {
+        acc = await f(acc, x)
+    }
+    acc
+}
+
+fn Iter<Int>.sum(self) -> Int {
+    var total = 0
+    for await x in self {
+        total += x
+    }
+    total
+}
+
+fn Iter<T>.count(self) -> Int {
+    var n = 0
+    for await _ in self {
+        n += 1
+    }
+    n
+}
+
+fn Iter<T>.find(self, test: fn(T) -> Bool) -> Option<T> {
+    for await x in self {
         if await test(x) {
             return Some(x)
         }
@@ -61,8 +164,30 @@ fn List<T>.find(self, test: fn(T) -> Bool) -> Option<T> {
     None
 }
 
-fn List<T>.get(self, i: Int) -> Option<T> {
-    if i >= 0 && i < self.len() { Some(self[i]) } else { None }
+fn Iter<T>.any(self, test: fn(T) -> Bool) -> Bool {
+    for await x in self {
+        if await test(x) {
+            return true
+        }
+    }
+    false
+}
+
+fn Iter<T>.all(self, test: fn(T) -> Bool) -> Bool {
+    for await x in self {
+        if !await test(x) {
+            return false
+        }
+    }
+    true
+}
+
+fn Iter<T>.to_list(self) -> List<T> {
+    var out = []
+    for await x in self {
+        out.push(x)
+    }
+    out
 }
 
 // Option.
@@ -150,8 +275,8 @@ fn Char.len_utf8(self) -> Int {
 //     b.push(str(x))
 //     b.to_str()
 
-record StrBuilder {
-    bytes: Bytes,
+class StrBuilder {
+    var bytes: Bytes
 }
 
 fn StrBuilder.new() -> StrBuilder {
@@ -291,7 +416,7 @@ fn Str.trim(self) -> Str {
 // The string's lines: cut at each \n, without a \r before it, and with
 // no empty last line after a final \n.
 fn Str.lines(self) -> List<Str> {
-    let out = []
+    var out = []
     var start = 0
     var i = 0
     while i < self.byte_len() {
