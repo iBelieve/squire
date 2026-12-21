@@ -9,6 +9,9 @@
 //! `squire:init/kernel` (`wit/init.wit`), an interface no other component
 //! gets.
 //!
+//! `system/boot.graph` is generated: squire-mkimage works out its links from
+//! `system/init.graph` and what each service provides and uses.
+//!
 //! So the graph is both the boot configuration and the security policy:
 //! a component can do exactly what its links in the graph let it do. Take
 //! out its link to the console and it cannot log; in fact it cannot start,

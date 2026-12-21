@@ -379,7 +379,7 @@ typist() {
     printf 'echo back in the shell\r'
     wait_for_line "back in the shell" || return 0
     printf '\x1c'
-    wait_for_line "[serial] PL011 driver ready" 2 || return 0
+    wait_for_line "[pl011] PL011 driver ready" 2 || return 0
     printf 'echo still here\r'
     wait_for_line "still here" || return 0
     # Storage: the shell starts in the user's zone.
@@ -517,32 +517,32 @@ expected=(
     "wasm: starting init"
     "[init] following system/boot.graph"
     "wasm: virtio-blk ("
-    "[init] started disk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
+    "[init] started virtio-blk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
     "wasm: store ("
-    "[init] started store (restarts if it traps): console <- kernel, block-device <- disk"
+    "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel"
     "wasm: keeping compiled components on disk, through store"
-    "wasm: pl011 ("
-    "[init] started serial (restarts if it traps): console <- kernel, device <- kernel uart"
     # The entropy driver, written in Squire, sets its device up as it
     # starts: its top-level code, which the kernel runs before init's step
     # is done.
-    "[rng] virtio-rng driver ready (a queue of 4)"
-    "[init] started rng (restarts if it traps): console <- kernel, device <- kernel virtio-rng"
+    "[virtio-rng] virtio-rng driver ready (a queue of 4)"
+    "[init] started virtio-rng (restarts if it traps): console <- kernel, device <- kernel virtio-rng"
+    # The network: driver, stack, and the shell's egress, configured.
+    "wasm: virtio-net ("
+    "[init] started virtio-net (restarts if it traps): console <- kernel, device <- kernel virtio-net"
+    "wasm: netstack ("
+    "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, link <- virtio-net"
+    "wasm: egress ("
+    "[init] started shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
+    "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: lang ("
     "[init] started lang (restarts if it traps), with no links"
     # The to-do service, written in Squire.
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
-    # The network: driver, stack, and the shell's egress, configured.
-    "wasm: virtio-net ("
-    "[init] started nic (restarts if it traps): console <- kernel, device <- kernel virtio-net"
-    "wasm: netstack ("
-    "[init] started net (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng, link <- nic"
-    "wasm: egress ("
-    "[init] started shell-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng, sockets <- net"
-    "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
+    "wasm: pl011 ("
+    "[init] started pl011 (restarts if it traps): console <- kernel, device <- kernel uart"
     "wasm: shell ("
-    "[init] started shell: console <- kernel, port <- serial, entropy <- rng, egress <- shell-egress, repl <- lang, compiler <- lang, clock <- kernel, files <- store, zones <- store, launcher <- kernel, todos <- todo"
+    "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, egress <- shell-egress, entropy <- virtio-rng, files <- store, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
     "[init] spawned shell"
     # TypeScript (system/tests/ts.graph): each app composed with the WASI
     # adapter, and only that composition compiled, without SpiderMonkey,
@@ -737,11 +737,11 @@ expected=(
     '"hi Ada, hi Al" : Str'
     "back in the shell"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
-    "[serial] Ctrl-\\ typed: trapping on purpose"
-    "wasm: serial trapped: "
-    "wasm: restarted serial (1 of at most 5 restarts a minute), running "
-    "[shell] lost the serial port, trying again: serial trapped: "
-    "[serial] PL011 driver ready"
+    "[pl011] Ctrl-\\ typed: trapping on purpose"
+    "wasm: pl011 trapped: "
+    "wasm: restarted pl011 (1 of at most 5 restarts a minute), running "
+    "[shell] lost the serial port, trying again: pl011 trapped: "
+    "[pl011] PL011 driver ready"
     "still here"
     # storage
     "This is Squire's disk: an ext4 file system with Squire's store on it."
@@ -862,12 +862,12 @@ sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
     fail "expected 40 random bytes from the shell's random command"
 # The block driver and the store opened the disk (with nothing to
 # compile, init may start everything before either says so).
-for line in "[disk] virtio-blk driver ready: 256 MiB" "[store] opened the disk (256 MiB)"; do
+for line in "[virtio-blk] virtio-blk driver ready: 256 MiB" "[store] opened the disk (256 MiB)"; do
     has_line "$line" || fail "expected \"$line\""
 done
 # The driver started (and once more after its restart), and the shell
 # greeted.
-has_line "[serial] PL011 driver ready" 2 || fail "expected the driver to start twice"
+has_line "[pl011] PL011 driver ready" 2 || fail "expected the driver to start twice"
 has_line "Squire shell. Type help for the commands." || fail "expected the shell's greeting"
 # The shell's lines came out whole: the kernel's lines do not cut into
 # them.
@@ -875,7 +875,7 @@ for shell_line in "hello, squire" "still here" "unknown command: unknown (try he
     has_line "$shell_line" || fail "expected the shell's line \"$shell_line\" whole"
 done
 # The driver trapped once and was restarted once.
-[[ $(grep -c "^wasm: restarted serial " <<<"$serial") -eq 1 ]] || fail "expected one restart of the driver"
+[[ $(grep -c "^wasm: restarted pl011 " <<<"$serial") -eq 1 ]] || fail "expected one restart of the driver"
 # The rogue driver's buffer was in flight when it trapped on purpose (the
 # kernel counts what the driver has not taken back), and the kernel reset
 # the device before the trap was even reported.
@@ -933,7 +933,7 @@ wasm: memory trapped: wasm trap: out of bounds memory access
 wasm: divide trapped: wasm trap: integer divide by zero
 [init] line 19: divide failed: trapped: wasm trap: integer divide by zero
 wasm: init failed: 14 steps failed
-wasm: serial trapped: wasm trap: wasm \`unreachable\` instruction executed"
+wasm: pl011 trapped: wasm trap: wasm \`unreachable\` instruction executed"
 [[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
 $failures"
 
@@ -980,9 +980,9 @@ expected=(
     "wasm: virtio-blk ("
     "wasm: store ("
     "wasm: keeping compiled components on disk, through store"
-    "wasm: pl011 ("
     "wasm: virtio-rng ("
     "wasm: lang ("
+    "wasm: pl011 ("
     "wasm: shell ("
     "first"
     "wasm: hello ("

@@ -10,7 +10,7 @@ run hello Squire
 
 # ping calls pong, once over kernel links (pong is an instance of its own,
 # which other instances could share) ...
-component pong = services/pong.wasm
+component pong = apps/pong.wasm
 component ping = apps/ping.wasm
 instance pong = pong
 instance ping = ping
