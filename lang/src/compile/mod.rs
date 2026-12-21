@@ -85,7 +85,16 @@ pub fn component(source: &str) -> Result<Vec<u8>, String> {
 /// Compile `source` to a core module: the runtime and the program, which
 /// imports the console's `print` and exports `run`, `memory` and
 /// `cabi_realloc` as the component model expects.
+///
+/// A `todo()` in it compiles (and fails when it runs), except in CI
+/// ([`crate::diag::in_ci`]), which refuses it.
 pub fn module(source: &str) -> Result<Vec<u8>, String> {
+    build(source, crate::diag::in_ci())
+}
+
+/// Compile `source` as [`module`] does; with `refuse_todo`, a `todo()`
+/// in it is an error.
+pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> {
     // A file that names a world is a component of that world, with
     // exports and imports (`crate::module`): squire-mkimage runs those with
     // the interpreter for now. Compiled, a program is its top-level code.
@@ -102,9 +111,9 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
                     .into(),
             );
         }
-        crate::module::Header::Service(package, _) => {
+        crate::module::Header::Package(package, _) => {
             return Err(format!(
-                "this file is a service in package {package}: squire build compiles programs for now, and squire-mkimage compiles a service"
+                "this file is a component in package {package}: squire build compiles programs for now, and squire-mkimage compiles a file with a package line"
             ));
         }
     }
@@ -117,6 +126,9 @@ pub fn module(source: &str) -> Result<Vec<u8>, String> {
     checker
         .check_program(&program)
         .map_err(|e| format!("type error: {e}"))?;
+    if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
+        return Err(error);
+    }
     let rec = checker.recorded().expect("recording");
     let mut c = Compiler::new(&checker, rec, &[&prelude, &program]);
     c.program(&program)?;
@@ -136,6 +148,11 @@ pub fn world_module(
     }
     let mut checker = Checker::recording();
     let checked = crate::module::check_world(desc, &mut checker)?;
+    if crate::diag::in_ci()
+        && let Some(error) = crate::diag::todo_error(&checker)
+    {
+        return Err(error);
+    }
     let rec = checker.recorded().expect("recording");
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
     let mut c = Compiler::new(&checker, rec, &blocks);
@@ -182,7 +199,14 @@ pub fn world_module(
     if c.main_suspends {
         return Err("a module's top-level code cannot suspend".into());
     }
-    let start = wit::start(&mut c, main);
+    let (start, try_start) = wit::start(&mut c, main);
+    // The top-level code also runs as the instance starts, if the world
+    // exports the lifecycle (as every file's does): its error fails it.
+    if let Some(name) = &names.lifecycle {
+        let (export, post) = glue.lifecycle(&mut c, try_start)?;
+        c.m.export_func(name, export);
+        c.m.export_func(&format!("cabi_post_{name}"), post);
+    }
     for (func, name) in desc.exports.iter().zip(&names.exports) {
         let fn_name = Rc::from(desc.export_name(func).as_str());
         let target = c.instance(&fn_name, vec![], vec![])?;

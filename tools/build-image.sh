@@ -36,11 +36,8 @@ mkdir -p "$(dirname "$out")"
 # The components that go into the image: crate name and path in the image.
 components=(
     init=system/init.wasm
-    ping=apps/ping.wasm
-    pong=services/pong.wasm
     beat=apps/beat.wasm
     pl011=drivers/pl011.wasm
-    virtio-rng=drivers/virtio-rng.wasm
     virtio-net=drivers/virtio-net.wasm
     netstack=services/netstack.wasm
     egress=services/egress.wasm
@@ -56,8 +53,8 @@ components=(
 # The TypeScript apps (tools/js/build.mjs): path in the image, world, main
 # module, and the WIT files of the world and the packages it uses.
 js_apps=(
-    "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
-    "apps/ts-greet.wasm squire:ts-demo/greet apps/ts-greet/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/ping.wit"
+    "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/gen/squire-ping.wit"
+    "apps/ts-greet.wasm squire:ts-demo/greet apps/ts-greet/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/gen/squire-ping.wit"
 )
 
 # The components that carry a JavaScript engine (the TypeScript apps):
@@ -121,6 +118,9 @@ squire_files=(
     services/todo.wasm=components/todo.sq
     apps/hello.wasm=apps/hello.sq
     apps/spinner.wasm=apps/spinner.sq
+    apps/ping.wasm=apps/ping.sq
+    services/pong.wasm=components/pong.sq
+    drivers/virtio-rng.wasm=drivers/virtio-rng.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")

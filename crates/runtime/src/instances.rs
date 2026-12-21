@@ -22,6 +22,11 @@ use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, Instance, Linker};
 use wasmtime::{Error, Store, WasmBacktrace};
 
+/// The interface whose `start` an instance runs as it starts, if its
+/// component exports it (`wit/lifecycle.wit`): every compiled Squire
+/// file's does, its top-level code being its start.
+const LIFECYCLE: &str = "squire:lifecycle/lifecycle@0.1.0";
+
 /// The most instances alive at once, whoever started them, and whether
 /// they run in tasks of their own or not. Their memory is bounded by
 /// `INSTANCES_MEMORY`, which they share; this bounds the rest (stores,
@@ -509,7 +514,29 @@ async fn instantiate(
         .instantiate_async(&mut store, &component)
         .await
         .map_err(|e| format!("{}", e.root_cause()))?;
+    // It sets itself up before anyone can call it: if it cannot, it is
+    // dropped here, and with it any device it claimed.
+    lifecycle_start(&mut store, &instance).await?;
     Ok((store, instance, component))
+}
+
+/// Run the [`LIFECYCLE`] `start` of `instance`, if it exports it: what
+/// it failed with, or how it trapped.
+async fn lifecycle_start<T: Send + 'static>(store: &mut Store<T>, instance: &Instance) -> Result<(), String> {
+    let Some(interface) = instance.get_export_index(&mut *store, None, LIFECYCLE) else {
+        return Ok(());
+    };
+    let start = instance
+        .get_export_index(&mut *store, Some(&interface), "start")
+        .ok_or_else(|| format!("its {LIFECYCLE} has no start"))?;
+    let start = instance
+        .get_typed_func::<(), (Result<(), String>,)>(&mut *store, start)
+        .map_err(|e| format!("its {LIFECYCLE} start has the wrong type: {e}"))?;
+    match start.call_async(&mut *store, ()).await {
+        Ok((Ok(()),)) => Ok(()),
+        Ok((Err(e),)) => Err(format!("it failed to start: {e}")),
+        Err(trap) => Err(format!("it trapped as it started: {}", trap_report(&trap))),
+    }
 }
 
 /// An instance's supervisor: when it traps, report it, and restart it if
@@ -597,7 +624,64 @@ pub(crate) fn short_name(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{short_name, valid_name};
+    use super::{LIFECYCLE, Store, String, lifecycle_start, short_name, valid_name};
+
+    /// What [`lifecycle_start`] makes of a component whose lifecycle
+    /// start returns `start` (the body of a core function returning a
+    /// pointer to its result), or of one without it.
+    fn started(start: Option<&str>) -> Result<(), String> {
+        use wasmtime::component::{Component, Linker};
+        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let wat = match start {
+            Some(body) => alloc::format!(
+                r#"(component
+                    (core module $m
+                        (memory (export "memory") 1)
+                        ;; result<_, string>: the case, then the string's
+                        ;; pointer and length.
+                        (data (i32.const 16) "\01\00\00\00\20\00\00\00\05\00\00\00")
+                        (data (i32.const 32) "no go")
+                        (func (export "start") (result i32) {body}))
+                    (core instance $i (instantiate $m))
+                    (func $start (result (result (error string)))
+                        (canon lift (core func $i "start") (memory (core memory $i "memory"))))
+                    (instance $lifecycle (export "start" (func $start)))
+                    (export "{LIFECYCLE}" (instance $lifecycle)))"#
+            ),
+            None => "(component)".into(),
+        };
+        let component = Component::new(&engine, wat).unwrap();
+        let mut store = Store::new(&engine, ());
+        store.set_epoch_deadline(1);
+        let run = async {
+            let instance = Linker::new(&engine)
+                .instantiate_async(&mut store, &component)
+                .await
+                .unwrap();
+            lifecycle_start(&mut store, &instance).await
+        };
+        let mut run = core::pin::pin!(run);
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        loop {
+            if let core::task::Poll::Ready(started) = run.as_mut().poll(&mut cx) {
+                return started;
+            }
+        }
+    }
+
+    #[test]
+    fn an_instance_that_cannot_start_fails() {
+        // The case at 0 is ok, the one at 16 an error.
+        assert_eq!(started(Some("i32.const 0")), Ok(()));
+        assert_eq!(
+            started(Some("i32.const 16")),
+            Err("it failed to start: no go".into())
+        );
+        let trapped = started(Some("unreachable")).unwrap_err();
+        assert!(trapped.starts_with("it trapped as it started: "), "{trapped}");
+        // A component that does not export it just starts.
+        assert_eq!(started(None), Ok(()));
+    }
 
     #[test]
     fn short_names_drop_the_directory_and_extension() {

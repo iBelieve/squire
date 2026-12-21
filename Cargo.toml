@@ -9,12 +9,9 @@ members = [
     "crates/virtio",
     "crates/store",
     "components/compiler",
-    "apps/ping",
     "apps/beat",
-    "components/pong",
     "components/wasi-adapter",
     "drivers/pl011",
-    "drivers/virtio-rng",
     "drivers/virtio-blk",
     "drivers/virtio-net",
     "components/netstack",
@@ -27,6 +24,7 @@ members = [
     "lang",
     "system/tests/rogue-driver",
     "tools/mkimage",
+    "tools/squire",
 ]
 # The kernel and the WebAssembly crates only build for their own targets, so
 # a bare `cargo build` at the root builds just the host tools.

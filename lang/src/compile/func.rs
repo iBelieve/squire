@@ -55,9 +55,10 @@ pub(super) enum Binding {
 const MAX_LOCALS: usize = 50_000;
 
 /// The runtime's functions that always fail (throw `$fail`).
-const NEVER_RETURN: [u32; 11] = [
+const NEVER_RETURN: [u32; 12] = [
     rt::func::fail,
     rt::func::fail_assert,
+    rt::func::fail_todo,
     rt::func::fail_overflow,
     rt::func::fail_div0,
     rt::func::fail_index,
@@ -2078,6 +2079,39 @@ impl FnGen {
         });
         self.open(I::If(BlockType::Empty));
         let ret = self.ret.clone();
+        // A module's top-level code: an Err fails its start, with its
+        // message (the checker allows only a Str).
+        if self.top && !matches!(&ret, Ty::Named(name, _) if matches!(&**name, "Option" | "Result")) {
+            let Some((st, _)) = &cases[1].1 else {
+                return Err("? on a Result whose Err holds nothing".into());
+            };
+            self.emit(I::LocalGet(v));
+            self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
+            self.emit(I::StructGet {
+                struct_type_index: *st,
+                field_index: 1,
+            });
+            self.emit(I::Call(rt::func::fail));
+            self.emit(I::Unreachable);
+        } else {
+            self.try_return(c, &cases, v)?;
+        }
+        self.close();
+        let Some((st, _)) = &cases[0].1 else {
+            return Err("? on a type whose first case holds nothing".into());
+        };
+        self.emit(I::LocalGet(v));
+        self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
+        self.emit(I::StructGet {
+            struct_type_index: *st,
+            field_index: 1,
+        });
+        Ok(())
+    }
+
+    /// `?`'s early return of `v`'s None or Err (a case of `cases`).
+    fn try_return(&mut self, c: &mut Compiler, cases: &[super::Case], v: u32) -> Gen {
+        let ret = self.ret.clone();
         let Lowered::Enum {
             base: rbase,
             cases: rcases,
@@ -2098,18 +2132,7 @@ impl FnGen {
             }
             _ => self.emit(I::StructNew(rbase)),
         }
-        self.leave(c)?;
-        self.close();
-        let Some((st, _)) = &cases[0].1 else {
-            return Err("? on a type whose first case holds nothing".into());
-        };
-        self.emit(I::LocalGet(v));
-        self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
-        self.emit(I::StructGet {
-            struct_type_index: *st,
-            field_index: 1,
-        });
-        Ok(())
+        self.leave(c)
     }
 
     /// Whether a match on `subject` (or a `let` taking it apart) only

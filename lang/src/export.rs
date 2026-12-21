@@ -1,4 +1,4 @@
-//! A service's contracts and what it serves, defined in Squire. The file
+//! A package file's contracts and what it serves, defined in Squire. The file
 //! starts with a `package` line and holds blocks of three kinds:
 //!
 //! ```text
@@ -10,30 +10,39 @@
 //! }
 //!
 //! /// A contract the file defines and serves: its types and its code.
-//! service Todos {
+//! provide Todos {
 //!     /// One thing to do.
 //!     record Item { id: U32, text: Str, done: Bool }
 //!
 //!     /// Add `text` to the list.
 //!     fn add(text: Str) -> Result<Item, Str> { ... }
+//!
+//!     /// A list of its own: a WIT resource.
+//!     class List { var items: List<Item> }
+//!     fn List.new() -> List { ... }
+//!     fn List.add(self, text: Str) -> Item { ... }
 //! }
 //!
 //! /// A contract defined elsewhere, served here: only code.
-//! service squire:hw/Rng {
+//! provide squire:hw/Rng {
 //!     fn read(n: U32) -> Bytes { ... }
 //! }
 //! ```
 //!
-//! The build generates the WIT package of the `interface` and `service
+//! The build generates the WIT package of the `interface` and `provide
 //! Name` blocks ([`wit`]), so components in any language can import it,
-//! and the component exports the `service` blocks. A type a contract
+//! and the component exports the `provide` blocks. A type a contract
 //! uses lives in its block; one outside every block is the file's own.
 //!
 //! [`rewrite`] takes the blocks out of the file before the parser sees
 //! it, as code the language already knows: a block becomes a type of its
 //! name (`record Todos {}`), its types top-level types, and its functions
 //! static functions of that type (`fn Todos.add`), so the file calls them
-//! as its clients do, `Todos.add(text)`. A signature in an `interface`
+//! as its clients do, `Todos.add(text)`. A class or resource in a
+//! `provide` block is a WIT resource, its functions (`fn List.add`, which
+//! keep their names) the resource's: `new` its constructor, one with
+//! `self` a method, any other a static function; a resource's own `drop`
+//! is not the contract's. A signature in an `interface`
 //! gets a body that is never run, so the checker reads its types. Line
 //! numbers stay the same.
 
@@ -44,7 +53,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-/// What a service file defines and serves, and the doc comments on it.
+/// What a package file defines and serves, and the doc comments on it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Exports {
     /// The blocks, in the file's order.
@@ -74,9 +83,9 @@ pub enum Kind {
     /// `interface Archive { ... }`: a contract, which the file does not
     /// serve.
     Contract,
-    /// `service Todos { ... }`: a contract the file defines and serves.
-    Service,
-    /// `service squire:hw/Rng { ... }`: a contract of another package,
+    /// `provide Todos { ... }`: a contract the file defines and serves.
+    Provide,
+    /// `provide squire:hw/Rng { ... }`: a contract of another package,
     /// which the file serves. One interface, with no alias.
     Serves(Use),
 }
@@ -88,6 +97,11 @@ pub struct Interface {
     pub name: String,
     pub kind: Kind,
     pub fns: Vec<(String, u32)>,
+    /// The functions of its classes and resources (WIT resources), in the
+    /// file's order: type, name (`Counter`, `add`) and line. `new` is the
+    /// constructor, a function with `self` a method, any other a static
+    /// function, and a resource's `drop` its own, not the contract's.
+    pub methods: Vec<(String, String, u32)>,
     pub line: u32,
 }
 
@@ -160,7 +174,7 @@ fn closing(tokens: &[Token], open: usize) -> Option<usize> {
     None
 }
 
-/// Take a service file's blocks out of `body` (the file, its header
+/// Take a package file's blocks out of `body` (the file, its header
 /// lines blanked): see the module's documentation.
 pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
     let tokens = lex(body).map_err(|e| format!("syntax error: {e}"))?;
@@ -183,7 +197,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
     let mut depth = 0;
     let mut i = 0;
     while i < tokens.len() {
-        let service = match tokens[i].tok {
+        let provide = match tokens[i].tok {
             Tok::LBrace | Tok::LParen | Tok::LBracket => {
                 depth += 1;
                 i += 1;
@@ -194,7 +208,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                 i += 1;
                 continue;
             }
-            Tok::Service => true,
+            Tok::Provide => true,
             Tok::Interface => false,
             _ => {
                 i += 1;
@@ -202,9 +216,16 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             }
         };
         let line = tokens[i].line;
-        let word = if service { "service" } else { "interface" };
+        let (a, word) = if provide {
+            ("a", "provide")
+        } else {
+            ("an", "interface")
+        };
         if depth != 0 {
-            return err(line, &format!("a {word} block goes at the top level of the file"));
+            return err(
+                line,
+                &format!("{a} {word} block goes at the top level of the file"),
+            );
         }
         // The block's name, or a path, up to its `{` on the same line.
         let Some(open) = tokens[i..]
@@ -217,25 +238,25 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
         };
         let head = body[tokens[i].pos + word.len()..tokens[open].pos].trim();
         let kind = match head.contains(':') {
-            true if service => {
+            true if provide => {
                 let at = line as usize;
                 let path = crate::module::parse_path(head, at, &|why| {
                     format!(
-                        "syntax error: line {at}: {why}: service names a contract of another package as Squire code calls it, like `service squire:hw/Rng {{`"
+                        "syntax error: line {at}: {why}: provide names a contract of another package as Squire code calls it, like `provide squire:hw/Rng {{`"
                     )
                 })?;
                 if path.interfaces.len() != 1 || path.interfaces[0].1.is_some() {
-                    return err(line, "a service block serves one interface, with no `as`");
+                    return err(line, "a provide block serves one interface, with no `as`");
                 }
                 Kind::Serves(path)
             }
             true => {
                 return err(
                     line,
-                    "an interface block defines a contract, so it has a name, like interface Rng {: to serve a contract of another package, write service squire:hw/Rng {",
+                    "an interface block defines a contract, so it has a name, like interface Rng {: to serve a contract of another package, write provide squire:hw/Rng {",
                 );
             }
-            false if service => Kind::Service,
+            false if provide => Kind::Provide,
             false => Kind::Contract,
         };
         let name = match &kind {
@@ -248,7 +269,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     return err(
                         line,
                         &format!(
-                            "a {word} is a type, so Capitalized: {}",
+                            "{a} {word} block is named as a type, so Capitalized: {}",
                             crate::module::type_name(head)
                         ),
                     );
@@ -264,7 +285,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
         let Some(close) = closing(&tokens, open) else {
             return err(line, &format!("{word} {head} has no closing }}"));
         };
-        // `service Todos {` -> `record Todos {}`, keeping any line breaks
+        // `provide Todos {` -> `record Todos {}`, keeping any line breaks
         // in it, and the closing brace goes.
         let span = &body[tokens[i].pos..=tokens[open].pos];
         let breaks = "\n".repeat(span.matches('\n').count());
@@ -278,6 +299,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             name: name.clone(),
             kind,
             fns: Vec::new(),
+            methods: Vec::new(),
             line,
         };
         let mut j = open + 1;
@@ -286,6 +308,51 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             match &token.tok {
                 Tok::Newline | Tok::Semi => {
                     j += 1;
+                    continue;
+                }
+                Tok::Fn
+                    if matches!(
+                        (
+                            tokens.get(j + 1).map(|t| &t.tok),
+                            tokens.get(j + 2).map(|t| &t.tok),
+                            tokens.get(j + 3).map(|t| &t.tok),
+                        ),
+                        (Some(Tok::Ident(ty)), Some(Tok::Dot), Some(Tok::Ident(_)))
+                            if ty.starts_with(|c: char| c.is_ascii_uppercase())
+                    ) =>
+                {
+                    // `fn Counter.add(...)`: a function of a class or
+                    // resource of the block, a WIT resource's.
+                    let (Tok::Ident(ty), Tok::Ident(f)) = (&tokens[j + 1].tok, &tokens[j + 3].tok) else {
+                        unreachable!("matched above")
+                    };
+                    if !matches!(block.kind, Kind::Provide) {
+                        return err(
+                            token.line,
+                            &format!(
+                                "{ty}.{f}: only a provide block defines and serves a class or resource (a WIT resource) yet"
+                            ),
+                        );
+                    }
+                    if block.methods.iter().any(|(t, g, _)| t == &**ty && g == &**f) {
+                        return err(token.line, &format!("{name} has two functions named {ty}.{f}"));
+                    }
+                    block.methods.push((ty.to_string(), f.to_string(), token.line));
+                    doc(&mut exports, format!("{ty}.{f}"), token.line);
+                    let Some(params_open) = (j + 4..close).find(|&k| tokens[k].tok == Tok::LParen) else {
+                        return err(token.line, "expected the parameters");
+                    };
+                    let Some(params_end) = closing(&tokens, params_open) else {
+                        return err(token.line, "the parameters have no closing )");
+                    };
+                    let Some(body_open) = (params_end + 1..close).find(|&k| tokens[k].tok == Tok::LBrace)
+                    else {
+                        return err(
+                            token.line,
+                            &format!("{ty}.{f} has no body: a provide block serves its functions"),
+                        );
+                    };
+                    j = closing(&tokens, body_open).unwrap_or(close) + 1;
                     continue;
                 }
                 Tok::Fn => {
@@ -329,7 +396,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                             return err(
                                 token.line,
                                 &format!(
-                                    "an interface is a contract, so {f} has no body here: to define and serve it, write service {name} {{ ... }}"
+                                    "an interface is a contract, so {f} has no body here: to define and serve it, write provide {name} {{ ... }}"
                                 ),
                             );
                         }
@@ -366,7 +433,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                             return err(
                                 token.line,
                                 &format!(
-                                    "{name}.{f} has no body: a service serves its functions, so each has its code (a contract alone is interface {name} {{ ... }})"
+                                    "{name}.{f} has no body: a provide block serves its functions, so each has its code (a contract alone is interface {name} {{ ... }})"
                                 ),
                             );
                         }
@@ -378,7 +445,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     return err(
                         token.line,
                         &format!(
-                            "{name}'s types come with its contract: a service of another package's interface holds only functions"
+                            "{name}'s types come with its contract: a provide block for another package's interface holds only functions"
                         ),
                     );
                 }
@@ -420,10 +487,25 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     continue;
                 }
                 Tok::Class | Tok::Resource => {
-                    return err(
-                        token.line,
-                        "a class or resource in a contract (a WIT resource) is not supported yet: use records and enums",
-                    );
+                    if !matches!(block.kind, Kind::Provide) {
+                        return err(
+                            token.line,
+                            "only a provide block defines and serves a class or resource (a WIT resource) yet: an interface block holds records and enums",
+                        );
+                    }
+                    let Some(Tok::Ident(ty)) = tokens.get(j + 1).map(|t| &t.tok) else {
+                        return err(token.line, "expected the type's name");
+                    };
+                    let ty = ty.to_string();
+                    exports.types.push((ty.clone(), index));
+                    exports.lines.insert(ty.clone(), token.line);
+                    doc(&mut exports, ty.clone(), token.line);
+                    // Its fields are its own: a WIT resource has none.
+                    let Some(type_open) = (j + 2..close).find(|&k| tokens[k].tok == Tok::LBrace) else {
+                        return err(token.line, &format!("expected {{ after {ty}"));
+                    };
+                    j = closing(&tokens, type_open).unwrap_or(close) + 1;
+                    continue;
                 }
                 _ => {
                     return err(
@@ -436,8 +518,8 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             }
         }
         edits.push((tokens[close].pos, tokens[close].pos + 1, " ".into()));
-        if block.fns.is_empty() && block.served() {
-            return err(line, &format!("service {head} has no functions to serve"));
+        if block.fns.is_empty() && block.methods.is_empty() && block.served() {
+            return err(line, &format!("provide {head} has no functions to serve"));
         }
         exports.interfaces.push(block);
         i = close + 1;
@@ -662,7 +744,7 @@ impl<'a> Contract<'a> {
                     (name, 0) if self.types.contains_key(name) => wit_name(name)?,
                     (name, 0) if self.defined.contains(name) => {
                         return wrong(&format!(
-                            "{name} is the file's own type, outside every block: a type a contract uses goes inside its interface or service block"
+                            "{name} is the file's own type, outside every block: a type a contract uses goes inside its interface or provide block"
                         ));
                     }
                     (name, _) => return wrong(&format!("{name} is not a type a component can pass")),
@@ -684,9 +766,25 @@ impl<'a> Contract<'a> {
         }
     }
 
-    /// An exported type's WIT definition.
-    fn type_def(&self, out: &mut String, name: &str, indent: &str) -> Result<(), String> {
+    /// An exported type's WIT definition: for a class or resource, a WIT
+    /// resource with its functions (`methods`, as [`Interface::methods`]),
+    /// each async if `suspends` says it can suspend.
+    fn type_def(
+        &self,
+        out: &mut String,
+        name: &str,
+        indent: &str,
+        methods: &[(String, String, u32)],
+        suspends: &dyn Fn(&str) -> bool,
+    ) -> Result<(), String> {
         let def = self.types[name];
+        if !def.generics.is_empty() {
+            return Err(format!(
+                "line {}: {name}<{}>: a generic type cannot cross a component boundary (WIT has no type parameters): define it for the types it holds",
+                def.line,
+                def.generics.join(", ")
+            ));
+        }
         self.doc(out, name, indent);
         let member = |m: &str| format!("{name}.{m}");
         let inner = format!("{indent}  ");
@@ -718,13 +816,133 @@ impl<'a> Contract<'a> {
                 }
             }
             TypeBody::Class(_) | TypeBody::Resource(_) => {
-                return Err(format!(
-                    "{name}: a class or resource in a contract is not supported yet"
-                ));
+                let resource = matches!(def.body, TypeBody::Resource(_));
+                _ = writeln!(out, "{indent}resource {} {{", wit_name(name)?);
+                for (ty, f, line) in methods.iter().filter(|(t, ..)| t == name) {
+                    let full = format!("{ty}.{f}");
+                    let def = self
+                        .fns
+                        .get(full.as_str())
+                        .ok_or_else(|| format!("{full} is missing"))?;
+                    let at = |why: String| Err(format!("line {line}: {full}: {why}"));
+                    let method = def.params.first().is_some_and(|p| &*p.name == "self");
+                    if f == "drop" {
+                        if resource && method {
+                            // The resource's own drop, which runs when
+                            // the handle goes.
+                            continue;
+                        }
+                        return at("drop is the name of a resource's own drop: name it otherwise".into());
+                    }
+                    let (params, result) = self.signature(def, &full, *line)?;
+                    self.doc(out, &full, &inner);
+                    let wait = if suspends(&full) { "async " } else { "" };
+                    if f == "new" && !method {
+                        if !matches!(&def.ret, Some(TypeExpr::Named(n, a)) if **n == *name && a.is_empty()) {
+                            return at(format!(
+                                "{name}(...) makes a {name}, so {full} returns one: a WIT constructor cannot fail or return anything else"
+                            ));
+                        }
+                        if !wait.is_empty() {
+                            return at("a WIT constructor cannot wait".into());
+                        }
+                        _ = writeln!(out, "{inner}constructor({params});");
+                    } else {
+                        let kind = if method { "" } else { "static " };
+                        _ = writeln!(
+                            out,
+                            "{inner}{}: {kind}{wait}func({params}){result};",
+                            wit_name(f)?
+                        );
+                    }
+                }
             }
         }
         _ = writeln!(out, "{indent}}}");
         Ok(())
+    }
+
+    /// The WIT name of the class or resource `ty` is, if it is one of the
+    /// package's.
+    fn resource(&self, ty: &TypeExpr) -> Option<String> {
+        match ty {
+            TypeExpr::Named(name, args) if args.is_empty() => self
+                .types
+                .get(&**name)
+                .filter(|def| matches!(def.body, TypeBody::Class(_) | TypeBody::Resource(_)))
+                .and_then(|_| wit_name(name).ok()),
+            _ => None,
+        }
+    }
+
+    /// Whether `ty` is or holds a resource (not a class) of the
+    /// package's: what a call takes for good.
+    fn holds_resource(&self, ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Named(name, args) => {
+                self.types
+                    .get(&**name)
+                    .is_some_and(|def| matches!(def.body, TypeBody::Resource(_)))
+                    || args.iter().any(|a| self.holds_resource(a))
+            }
+            TypeExpr::Tuple(parts) => parts.iter().any(|p| self.holds_resource(p)),
+            TypeExpr::Fn(..) => false,
+        }
+    }
+
+    /// A function's WIT parameters (but `self`) and result (` -> ...`, or
+    /// nothing). A class or resource it lends is a `borrow`; one it takes
+    /// (`own`) and one it returns, a handle of its own.
+    fn signature(&self, def: &FnDef, full: &str, line: u32) -> Result<(String, String), String> {
+        let at = |why: String| format!("line {line}: {full}: {why}");
+        if !def.generics.is_empty() {
+            return Err(at("an exported function cannot be generic".into()));
+        }
+        let mut params = Vec::new();
+        for p in def.params.iter().filter(|p| &*p.name != "self") {
+            let Some(ty) = &p.ty else {
+                return Err(at(format!(
+                    "give {} its type: the contract says what each parameter is",
+                    p.name
+                )));
+            };
+            // What the function lends is a borrow; a resource it takes,
+            // or a list or option of them, it takes for good (`own`). A
+            // class is shared, so it is only ever lent.
+            let name = &p.name;
+            let ty = match (self.resource(ty), p.own) {
+                (Some(_), true) if !self.holds_resource(ty) => {
+                    return Err(at(format!(
+                        "{name} is a class, which is shared, not given: leave out own, and the call lends it"
+                    )));
+                }
+                (Some(handle), true) => handle,
+                (Some(handle), false) => format!("borrow<{handle}>"),
+                (None, own) => {
+                    if own != self.holds_resource(ty) {
+                        return Err(at(match own {
+                            true => {
+                                format!("{name} is own, so it holds resources of this package's contracts")
+                            }
+                            false => format!(
+                                "{name} holds resources, which a call cannot lend inside a list or option: mark it own"
+                            ),
+                        }));
+                    }
+                    self.wit_type(ty, &format!("line {line}: {full}'s {name}"))?
+                }
+            };
+            params.push(format!("{}: {ty}", wit_name(&p.name)?));
+        }
+        let result = match &def.ret {
+            None => String::new(),
+            Some(TypeExpr::Named(n, a)) if &**n == "Nil" && a.is_empty() => String::new(),
+            Some(ty) => format!(
+                " -> {}",
+                self.wit_type(ty, &format!("line {line}: {full}'s result"))?
+            ),
+        };
+        Ok((params.join(", "), result))
     }
 
     /// The function `Iface.f` of an interface, as a WIT function.
@@ -741,40 +959,10 @@ impl<'a> Contract<'a> {
             .fns
             .get(full.as_str())
             .ok_or_else(|| format!("{full} is missing"))?;
-        let at = |why: String| format!("line {line}: {full}: {why}");
-        if !def.generics.is_empty() {
-            return Err(at("an exported function cannot be generic".into()));
-        }
-        let mut params = Vec::new();
-        for p in &def.params {
-            if p.own {
-                return Err(at("an exported function takes no resources yet".into()));
-            }
-            let Some(ty) = &p.ty else {
-                return Err(at(format!(
-                    "give {} its type: the contract says what each parameter is",
-                    p.name
-                )));
-            };
-            let ty = self.wit_type(ty, &format!("line {line}: {full}'s {}", p.name))?;
-            params.push(format!("{}: {ty}", wit_name(&p.name)?));
-        }
-        let result = match &def.ret {
-            None => String::new(),
-            Some(TypeExpr::Named(n, a)) if &**n == "Nil" && a.is_empty() => String::new(),
-            Some(ty) => format!(
-                " -> {}",
-                self.wit_type(ty, &format!("line {line}: {full}'s result"))?
-            ),
-        };
+        let (params, result) = self.signature(def, &full, line)?;
         self.doc(out, &full, "  ");
         let kind = if suspends { "async func" } else { "func" };
-        _ = writeln!(
-            out,
-            "  {}: {kind}({}){result};",
-            wit_name(name)?,
-            params.join(", ")
-        );
+        _ = writeln!(out, "  {}: {kind}({params}){result};", wit_name(name)?);
         Ok(())
     }
 }
@@ -790,7 +978,7 @@ impl<'a, I: Iterator<Item = &'a (Rc<str>, Option<TypeExpr>)>> CaseTypes<'a> for 
     }
 }
 
-/// The WIT package of a service file's `interface` and `service Name`
+/// The WIT package of a package file's `interface` and `provide Name`
 /// blocks, if it has any: `package` is its line, `program` the file
 /// parsed after [`rewrite`], `suspends` whether the function of this
 /// global name (`Todos.add`) can suspend, and `source` the file's path,
@@ -805,7 +993,7 @@ pub fn wit(
 ) -> Result<Option<String>, String> {
     if exports.interfaces.is_empty() {
         return Err(format!(
-            "line {}: package {package} defines and serves nothing: add a block, like service Todos {{ fn add(text: Str) -> Item {{ ... }} }}",
+            "line {}: package {package} defines and serves nothing: add a block, like provide Todos {{ fn add(text: Str) -> Item {{ ... }} }}",
             package.line
         ));
     }
@@ -833,10 +1021,34 @@ pub fn wit(
                 iface.line, iface.name
             ));
         }
+        for (ty, f, line) in &iface.methods {
+            let ours = own.contains(&ty)
+                && contract
+                    .resource(&TypeExpr::Named(ty.as_str().into(), Vec::new()))
+                    .is_some();
+            if !ours {
+                return Err(format!(
+                    "line {line}: {ty}.{f}: a function of a type in provide {} is one of its own classes or resources (a WIT resource)",
+                    iface.name
+                ));
+            }
+        }
         // The types its functions and its own types name.
         let mut needed = Vec::new();
         for (f, _) in &iface.fns {
             if let Some(def) = contract.fns.get(format!("{}.{f}", iface.name).as_str()) {
+                for p in &def.params {
+                    if let Some(t) = &p.ty {
+                        contract.named(t, &mut needed);
+                    }
+                }
+                if let Some(t) = &def.ret {
+                    contract.named(t, &mut needed);
+                }
+            }
+        }
+        for (ty, f, _) in &iface.methods {
+            if let Some(def) = contract.fns.get(format!("{ty}.{f}").as_str()) {
                 for p in &def.params {
                     if let Some(t) = &p.ty {
                         contract.named(t, &mut needed);
@@ -880,7 +1092,9 @@ pub fn wit(
             if !first {
                 out.push('\n');
             }
-            contract.type_def(&mut out, ty, "  ")?;
+            let served = iface.served();
+            let suspending = |f: &str| served && suspends(f);
+            contract.type_def(&mut out, ty, "  ", &iface.methods, &suspending)?;
             first = false;
         }
         // WIT names an interface's types and functions alike.

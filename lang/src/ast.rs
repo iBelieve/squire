@@ -169,10 +169,11 @@ pub struct Block {
     pub stmts: Vec<Stmt>,
 }
 
-/// A statement and the line it starts on.
+/// A statement, the line it starts on and the line it ends on.
 #[derive(Debug)]
 pub struct Stmt {
     pub line: u32,
+    pub end: u32,
     pub kind: StmtKind,
 }
 
@@ -214,6 +215,12 @@ pub struct Mutable(pub bool);
 #[derive(Debug)]
 pub struct TypeDef {
     pub name: Rc<str>,
+    /// Its type parameters: `T` in `record Box<T> { value: T }`.
+    pub generics: Vec<Rc<str>>,
+    /// The traits each type parameter must have: `record Map<K: Key, V>`.
+    /// Every `Map<X, Y>` written or made needs `X: Key`, and a function
+    /// that takes a `Map<K, V>` has `K: Key` without saying so.
+    pub bounds: Vec<Vec<Rc<str>>>,
     pub body: TypeBody,
     pub source: Rc<str>,
     pub line: u32,

@@ -24,11 +24,11 @@ pub fn world(
     world_in(source, resolve, &packages)
 }
 
-/// The package a service file's exports are in (`squire:todo`), if it
+/// The package a package file's exports are in (`squire:todo`), if it
 /// is one.
 pub fn own_package(source: &str) -> Result<Option<String>, String> {
     Ok(match header(source)?.0 {
-        Header::Service(package, _) => Some(package.name),
+        Header::Package(package, _) => Some(package.name),
         _ => None,
     })
 }
@@ -44,9 +44,10 @@ pub fn world_in(
 ) -> Result<(Resolve, wit_parser::WorldId, Descriptor, CoreNames), String> {
     match header(source)?.0 {
         Header::World(name) => {
-            let world = resolve
+            let named = resolve
                 .select_world(packages, Some(&name))
                 .map_err(|e| format!("finding world {name}: {e:#}"))?;
+            let world = with_lifecycle(&mut resolve, named).map_err(|e| format!("world {name}: {e}"))?;
             let (desc, names) = describe(&resolve, world, source.to_string())
                 .map_err(|e| format!("world {name}: {e}"))?;
             Ok((resolve, world, desc, names))
@@ -57,14 +58,60 @@ pub fn world_in(
             unused(&header(source)?.1, &resolve, &uses, &aliases, &desc)?;
             Ok((resolve, world, desc, names))
         }
-        Header::Service(package, uses) => {
-            let service = service(source, "the file", resolve, &package, &uses)?;
-            Ok((service.resolve, service.world, service.desc, service.names))
+        Header::Package(package, uses) => {
+            let file = package_file(source, "the file", resolve, &package, &uses)?;
+            Ok((file.resolve, file.world, file.desc, file.names))
         }
         Header::Program => Err(
             "this file is a program: it names no world and uses no interface, so `squire build` compiles it as one (or start it with `use` lines to use services)".into(),
         ),
     }
+}
+
+/// Every error in a component's file `source` (one with a `world`, `use`
+/// or `package` line), with the WIT files in `wit_dir`, for `squire
+/// check`: every type error in its code, or else the one error there is
+/// (in its header lines, or with the world). An error only if the WIT
+/// files cannot be read.
+pub fn diagnostics(source: &str, wit_dir: &Path) -> Result<Vec<crate::diag::Diagnostic>, String> {
+    Ok(match descriptor(source, wit_dir)? {
+        Ok(desc) => crate::module::diagnostics(&desc),
+        Err(message) => vec![crate::diag::Diagnostic::from_message(&message)],
+    })
+}
+
+/// A world file's own code, parsed and checked against the WIT files in
+/// `wit_dir`, as [`crate::module::checked_file`] gives it; or its errors.
+pub fn checked_file(
+    source: &str,
+    wit_dir: &Path,
+) -> Result<Result<crate::diag::Checked, Vec<crate::diag::Diagnostic>>, String> {
+    Ok(match descriptor(source, wit_dir)? {
+        Ok(desc) => crate::module::checked_file(&desc),
+        Err(message) => Err(vec![crate::diag::Diagnostic::from_message(&message)]),
+    })
+}
+
+/// What a world file is (its world, imports and exports), or the error
+/// that says why it is not one; an error of its own if the WIT files in
+/// `wit_dir` cannot be read.
+fn descriptor(source: &str, wit_dir: &Path) -> Result<Result<Descriptor, String>, String> {
+    let (resolve, packages) = load_wits_for(&[wit_dir], own_package(source).ok().flatten().as_deref())?;
+    let desc = match header(source) {
+        // Which exports suspend comes from checking the code, which stops
+        // at its first error: if it has one, check it for every error
+        // with no export taken to suspend.
+        Ok((Header::Package(package, uses), _)) => {
+            match package_file_in(source, "the file", resolve.clone(), &package, &uses, true) {
+                Ok(file) => Ok(file.desc),
+                Err(_) => {
+                    package_file_in(source, "the file", resolve, &package, &uses, false).map(|s| s.desc)
+                }
+            }
+        }
+        _ => world_in(source, resolve, &packages).map(|(_, _, desc, _)| desc),
+    };
+    Ok(desc)
 }
 
 /// The world a file with `use` lines builds on: an app on the console,
@@ -124,12 +171,59 @@ fn package(resolve: &Resolve, name: &str, version: Option<&str>) -> Result<Packa
     Ok(found.last().expect("one at least").0)
 }
 
+/// The lifecycle's WIT, for a WIT folder without it.
+const LIFECYCLE_WIT: &str = include_str!("../../wit/lifecycle.wit");
+
+/// The full name of the interface whose `start` runs a file's top-level
+/// code ([`crate::module::LIFECYCLE`]), which every file's component
+/// exports: `squire:lifecycle/lifecycle@0.1.0`. A WIT folder need not have
+/// it: `resolve` gets Squire's own then.
+fn lifecycle(resolve: &mut Resolve) -> Result<String, String> {
+    let (package_name, iface) = crate::module::LIFECYCLE.split_once('/').expect("a path");
+    let id = match package(resolve, package_name, None) {
+        Ok(id) => id,
+        Err(_) => resolve
+            .push_str("wit/lifecycle.wit", LIFECYCLE_WIT)
+            .map_err(|e| format!("{e:#}"))?,
+    };
+    let name = &resolve.packages[id].name;
+    if !resolve.packages[id].interfaces.contains_key(iface) {
+        return Err(format!("{} has no interface {iface}", name));
+    }
+    Ok(match &name.version {
+        Some(v) => format!("{}@{v}", crate::module::LIFECYCLE),
+        None => crate::module::LIFECYCLE.to_string(),
+    })
+}
+
+/// The world `named`, which a file names, and the export that runs its
+/// top-level code: a world of its own that includes it.
+fn with_lifecycle(resolve: &mut Resolve, named: wit_parser::WorldId) -> Result<wit_parser::WorldId, String> {
+    let lifecycle = lifecycle(resolve)?;
+    let world = &resolve.worlds[named];
+    let package = world.package.ok_or("a world with no package")?;
+    let name = &resolve.packages[package].name;
+    let path = match &name.version {
+        Some(v) => format!("{}:{}/{}@{v}", name.namespace, name.name, world.name),
+        None => format!("{}:{}/{}", name.namespace, name.name, world.name),
+    };
+    let text = format!(
+        "package squire-build:named;\n\nworld file {{\n  include {path};\n  export {lifecycle};\n}}\n"
+    );
+    let package = resolve
+        .push_str("the file's world.wit", &text)
+        .map_err(|e| format!("{e:#}"))?;
+    resolve
+        .select_world(&[package], Some("file"))
+        .map_err(|e| format!("{e:#}"))
+}
+
 /// What a file's world has besides its `use` lines' imports.
 enum Base {
     /// [`APP_WORLD`]: the file is an app.
     App,
-    /// A service: the console, if it prints, and these exports.
-    Service { console: bool, exports: Vec<String> },
+    /// A package file: the console, if it prints, and these exports.
+    Package { console: bool, exports: Vec<String> },
 }
 
 /// Make the world of a file with `use` lines in `resolve`: `base` and
@@ -152,16 +246,17 @@ fn file_world(
     let mut text = "package squire-build:uses;\n\nworld file {\n".to_string();
     match &base {
         Base::App => text.push_str(&format!("  include {};\n", path(resolve, console, APP_WORLD.1))),
-        Base::Service { console: true, .. } => {
+        Base::Package { console: true, .. } => {
             text.push_str(&format!("  import {};\n", path(resolve, console, "console")));
         }
-        Base::Service { .. } => {}
+        Base::Package { .. } => {}
     }
-    if let Base::Service { exports, .. } = &base {
+    if let Base::Package { exports, .. } = &base {
         for export in exports {
             text.push_str(&format!("  export {export};\n"));
         }
     }
+    text.push_str(&format!("  export {};\n", lifecycle(resolve)?));
     let mut aliases = HashMap::new();
     let mut seen = HashMap::new();
     let mut imports = Vec::new();
@@ -202,29 +297,43 @@ fn file_world(
     Ok((world, aliases))
 }
 
-/// A service file's world, made from its exports ([`crate::export`]).
-pub struct Service {
+/// A package file's world, made from its exports ([`crate::export`]).
+pub struct PackageFile {
     pub resolve: Resolve,
     pub world: wit_parser::WorldId,
     pub desc: Descriptor,
     pub names: CoreNames,
-    /// The WIT package its `interface` and `service Name` blocks make, as
+    /// The WIT package its `interface` and `provide Name` blocks make, as
     /// `squire-mkimage wit` writes it, with `path` (the file's) in its
     /// header; none if it has none of those.
     pub wit: Option<String>,
 }
 
-/// The world of a service file `source` (at `path`, for the generated
+/// The world of a package file `source` (at `path`, for the generated
 /// WIT's header), with the package line `package` and `use` lines `uses`,
 /// from the WIT `resolve` holds, which must not hold the package (see
 /// [`load_wits_for`]).
-pub fn service(
+pub fn package_file(
     source: &str,
     path: &str,
     resolve: Resolve,
     package: &crate::module::Package,
     uses: &[Use],
-) -> Result<Service, String> {
+) -> Result<PackageFile, String> {
+    package_file_in(source, path, resolve, package, uses, true)
+}
+
+/// [`package_file`]; without `check`, the file's code is not checked to see
+/// which exports suspend (they are taken not to), so that
+/// [`diagnostics`] finds every error in it.
+fn package_file_in(
+    source: &str,
+    path: &str,
+    resolve: Resolve,
+    package: &crate::module::Package,
+    uses: &[Use],
+    check: bool,
+) -> Result<PackageFile, String> {
     use crate::lexer::{Tok, lex};
     let (code, exports) = crate::export::rewrite(&header(source)?.1)?;
     let program = crate::parser::parse(&code).map_err(|e| format!("syntax error: {e}"))?;
@@ -233,14 +342,14 @@ pub fn service(
         .windows(2)
         .any(|w| matches!(&w[0].tok, Tok::Ident(name) if &**name == "print") && w[1].tok == Tok::LParen);
     use crate::export::Kind;
-    // What `service squire:hw/Rng` blocks serve: `squire:hw/rng@0.1.0`.
+    // What `provide squire:hw/Rng` blocks serve: `squire:hw/rng@0.1.0`.
     let mut served = HashMap::new();
     for block in &exports.interfaces {
         let Kind::Serves(one) = &block.kind else { continue };
         let at = |e: String| format!("line {}: {e}", block.line);
         if one.package == package.name {
             return Err(at(format!(
-                "{} is this package's own: serve it with service {} {{ ... }}",
+                "{} is this package's own: serve it with provide {} {{ ... }}",
                 one.path(&one.interfaces[0].0),
                 block.name
             )));
@@ -265,7 +374,7 @@ pub fn service(
             format!("{}:{}/{wit}{version}", name.namespace, name.name),
         );
     }
-    let make = |suspends: &dyn Fn(&str) -> bool| -> Result<(Service, HashMap<InterfaceId, String>), String> {
+    let make = |suspends: &dyn Fn(&str) -> bool| -> Result<(PackageFile, _), String> {
         let mut resolve = resolve.clone();
         let wit = crate::export::wit(package, &exports, &program, suspends, path)?;
         if let Some(wit) = &wit {
@@ -290,14 +399,14 @@ pub fn service(
         let (world, aliases) = file_world(
             &mut resolve,
             uses,
-            Base::Service {
+            Base::Package {
                 console,
                 exports: exported,
             },
         )?;
         let (mut desc, names) = describe_as(&resolve, world, source.to_string(), &aliases, true)?;
         desc.defined = exports.type_names();
-        // A service of another package's interface has its functions, no
+        // A provide block for another package's interface has its functions, no
         // more.
         for block in exports.interfaces.iter().filter(|b| served.contains_key(&b.name)) {
             for (f, line) in &block.fns {
@@ -307,14 +416,14 @@ pub fn service(
                 });
                 if !known {
                     return Err(format!(
-                        "line {line}: {} has no function {f}: a service of it defines what its contract has",
+                        "line {line}: {} has no function {f}: a provide block for it defines what its contract has",
                         block.name
                     ));
                 }
             }
         }
         Ok((
-            Service {
+            PackageFile {
                 resolve,
                 world,
                 desc,
@@ -332,18 +441,21 @@ pub fn service(
         .iter()
         .map(|f| first.desc.export_name(f))
         .collect();
-    let suspending = crate::module::suspends(&first.desc, &globals)?;
-    let service = match suspending.iter().any(|s| *s) {
+    let suspending = match check {
+        true => crate::module::suspends(&first.desc, &globals)?,
+        false => vec![false; globals.len()],
+    };
+    let file = match suspending.iter().any(|s| *s) {
         false => first,
         true => make(&|name| globals.iter().zip(&suspending).any(|(g, s)| *s && g == name))?.0,
     };
-    unused(&code, &service.resolve, uses, &aliases, &service.desc)?;
-    Ok(service)
+    unused(&code, &file.resolve, uses, &aliases, &file.desc)?;
+    Ok(file)
 }
 
 /// Every WIT file in each of `paths` (as [`load_wits`]), but for those
 /// `squire-mkimage wit` generated for the package `skip` (`squire:todo`),
-/// which a service's own build makes again.
+/// which a package file's own build makes again.
 pub fn load_wits_for(paths: &[&Path], skip: Option<&str>) -> Result<(Resolve, Vec<PackageId>), String> {
     load(paths, skip)
 }
@@ -548,7 +660,7 @@ fn load(paths: &[&Path], skip: Option<&str>) -> Result<(Resolve, Vec<wit_parser:
         });
         if pending.len() == before {
             // Without the skipped package, the files that use it (or use
-            // those) cannot load; a service needs none of them.
+            // those) cannot load; a package file needs none of them.
             if skip.is_some() {
                 break;
             }
@@ -568,14 +680,14 @@ pub fn describe(
 }
 
 /// The world in Squire's terms, each interface in `aliases` going by the
-/// type name it gives; for a `service`, whose exports are static
+/// type name it gives; for a `package_file`, whose exports are static
 /// functions of their interfaces (`Todos.add`).
 pub fn describe_as(
     resolve: &Resolve,
     world_id: wit_parser::WorldId,
     source: String,
     aliases: &HashMap<InterfaceId, String>,
-    service: bool,
+    package_file: bool,
 ) -> Result<(Descriptor, CoreNames), String> {
     let world = &resolve.worlds[world_id];
     let exported_interfaces: Vec<InterfaceId> = world
@@ -594,7 +706,7 @@ pub fn describe_as(
     };
     let mut desc = Descriptor {
         source,
-        service,
+        package_file,
         ..Descriptor::default()
     };
     let mut names = CoreNames::default();
@@ -629,6 +741,11 @@ pub fn describe_as(
                 WorldItem::Interface { .. } => resolve.name_world_key(key),
                 _ => "$root".to_string(),
             };
+            // The top-level code's export: not the file's to define.
+            if !imports && module.split('@').next() == Some(crate::module::LIFECYCLE) {
+                names.lifecycle = Some(format!("{module}#start"));
+                continue;
+            }
             let interface = interface.as_deref().map(value_name).transpose()?;
             // Each resource the interface defines: a Squire type, and for
             // an imported one, its drop; for an exported one, its
@@ -711,7 +828,7 @@ pub fn describe_as(
                     names.imports.push((module.clone(), f.name.clone()));
                 } else {
                     // A file defines each export once, by its name in
-                    // Squire: a service's are named after their interface.
+                    // Squire: a package file's are named after their interface.
                     desc.types = types.defs.clone();
                     let squire = desc.export_name(&func);
                     if desc.exports.iter().any(|e| desc.export_name(e) == squire) {
