@@ -53,12 +53,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-/// The error for a block spelled as it was before it was `provide`.
-/// `service` is an ordinary name now, but a name right after it is not
-/// code.
-pub(crate) const OLD_SERVICE: &str =
-    "a service block is written provide now: provide Todos {, or provide squire:hw/Rng {";
-
 /// What a package file defines and serves, and the doc comments on it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Exports {
@@ -216,12 +210,6 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             }
             Tok::Provide => true,
             Tok::Interface => false,
-            Tok::Ident(ref word)
-                if **word == *"service"
-                    && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Ident(_))) =>
-            {
-                return err(tokens[i].line, OLD_SERVICE);
-            }
             _ => {
                 i += 1;
                 continue;

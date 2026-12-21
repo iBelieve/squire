@@ -1068,11 +1068,11 @@ fn programs_cover_the_language() {
 
 #[test]
 fn a_file_that_names_a_world_is_not_a_program() {
-    let err = super::module("// The to-do list.\nworld squire:todo/service\n\nfn all() -> Int { 1 }")
+    let err = super::module("// A spinner.\nworld squire:demo/spinner\n\nfn run() -> Int { 1 }")
         .err()
         .unwrap();
     assert!(
-        err.starts_with("this file is a component of the world squire:todo/service:"),
+        err.starts_with("this file is a component of the world squire:demo/spinner:"),
         "{err}"
     );
     let err = super::module("use squire:todo/Todos\n\nTodos.all()")
@@ -1752,14 +1752,6 @@ fn a_package_file_is_checked() {
         ),
         ("let x = 1\n", "defines and serves nothing"),
         (
-            "service P {\n    fn f() -> Int { 1 }\n}\n",
-            "line 2: a service block is written provide now: provide Todos {",
-        ),
-        (
-            "service test:abi/Swapper {\n    fn swap() {}\n}\n",
-            "line 2: a service block is written provide now",
-        ),
-        (
             "interface Rng {\n    fn read(n: U32) -> Bytes { Bytes() }\n}\n",
             "an interface is a contract, so read has no body here",
         ),
@@ -1838,22 +1830,6 @@ fn a_package_file_is_checked() {
         .err()
         .unwrap();
     assert!(err.contains("squire-mkimage"), "{err}");
-}
-
-/// `service` was the word for a `provide` block: a program that has one
-/// is told so, and otherwise it is an ordinary name.
-#[test]
-fn service_is_an_ordinary_name() {
-    let err = super::module("service P {\n    fn f() -> Int { 1 }\n}\n")
-        .err()
-        .unwrap();
-    assert!(err.contains("a service block is written provide now"), "{err}");
-    super::module("let service = 1\nprint(service)\n").unwrap();
-    let (resolve, packages) = world_wit();
-    let source =
-        "package test:pkg@0.1.0\nprovide P {\n    fn f(service: Int) -> Int {\n        service\n    }\n}\n";
-    let (_, _, desc, _) = crate::wit::world_in(source, resolve, &packages).unwrap();
-    crate::module::Module::check(&desc).unwrap();
 }
 
 /// What a file's `use` lines can get wrong, each with a message that

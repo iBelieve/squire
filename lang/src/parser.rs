@@ -241,11 +241,6 @@ impl Parser<'_> {
             Tok::Provide | Tok::Interface => Err(self.error(
                 "a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`".into(),
             )),
-            Tok::Ident(word)
-                if **word == *"service" && matches!(self.tokens[self.at + 1].tok, Tok::Ident(_)) =>
-            {
-                Err(self.error(crate::export::OLD_SERVICE.into()))
-            }
             Tok::Use => Err(self.error(
                 "a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)".into(),
             )),

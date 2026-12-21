@@ -8,7 +8,7 @@
 //! ```
 //!
 //! `check` reads a program (top-level code) or a component: a file whose
-//! first lines name a world (`world squire:todo/service`), the interfaces
+//! first lines name a world (`world squire:demo/spinner`), the interfaces
 //! it uses (`use squire:todo/Todos`) or the package it serves, checked
 //! against the WIT files in `--wit` (default `wit`). It prints
 //! every error, a line each (`file:3: type error[unused-name]: ...`), or

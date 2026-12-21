@@ -5,15 +5,11 @@
 //! (`Console.print("hi")`): an imported interface is not a value.
 //!
 //! ```text
-//! world squire:todo/service
+//! world squire:demo/spinner
 //!
-//! var items: List<Item> = []
-//!
-//! fn add(text: Str) -> Item {
-//!     let item = Item { id: u32(items.len() + 1), text: text, done: false }
-//!     items.push(item)
-//!     Console.print("added {item.id}")
-//!     item
+//! fn run(_args: List<Str>) -> Result<Nil, Str> {
+//!     Console.print("started at {Clock.now()}")
+//!     Ok(nil)
 //! }
 //! ```
 //!
@@ -237,7 +233,7 @@ pub enum Header {
     /// No `world` or `use` lines: a program, its top-level code being
     /// what it runs (`crate::compile::module`).
     Program,
-    /// `world squire:todo/service`: a component of that WIT world.
+    /// `world squire:demo/spinner`: a component of that WIT world.
     World(String),
     /// `use squire:todo/Todos` lines: an app (the `squire:console/app`
     /// world) that also imports each interface they name. Only those
@@ -515,13 +511,13 @@ pub fn header(source: &str) -> Result<(Header, String), String> {
 }
 
 /// The world a Squire file names on its first line (`world
-/// squire:todo/service`), and the file with that line blanked, so that
+/// squire:demo/spinner`), and the file with that line blanked, so that
 /// line numbers stay the same. Comments and blank lines may come first.
 pub fn world_of(source: &str) -> Result<(String, String), String> {
     match header(source)? {
         (Header::World(world), rest) => Ok((world, rest)),
         _ => Err(
-            "a Squire module starts with the world it implements, like `world squire:todo/service`".into(),
+            "a Squire module starts with the world it implements, like `world squire:demo/spinner`".into(),
         ),
     }
 }
@@ -1164,7 +1160,7 @@ fn check_file(desc: &Descriptor, checker: &mut Checker) -> Result<Vec<Block>, St
 fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<Vec<Block>, Found> {
     let (head, source) = body(&desc.source).map_err(Found::Message)?;
     if head == Header::Program {
-        return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:todo/service`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
+        return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:demo/spinner`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
     }
     let preamble = desc.preamble().map_err(Found::Message)?;
     let mut blocks = Vec::new();
@@ -1356,7 +1352,7 @@ mod tests {
     }
 
     const TODO: &str = "// A test.
-world squire:todo/service
+world test:todo/list
 
 var items: List<Item> = []
 Console.print(\"starting\")
