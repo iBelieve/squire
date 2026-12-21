@@ -54,7 +54,7 @@ fn todos(source: &str, wit_dir: Option<&Path>) -> Vec<u32> {
 }
 
 /// Write the WIT package of each service among `files` that defines a
-/// contract (an `interface` or `service Name` block) to
+/// contract (an `interface` or `provide Name` block) to
 /// `<wit_dir>/gen/NAMESPACE-NAME.wit`, or with `check`, fail if a file there is not
 /// what would be written, or is generated for no service of `files`.
 pub fn wit(wit_dir: &Path, files: &[PathBuf], check: bool) -> Result<()> {
@@ -220,9 +220,9 @@ mod tests {
         for wit in ["console.wit", "lifecycle.wit"] {
             fs::copy(repo().join("wit").join(wit), dir.join("wit").join(wit)).unwrap();
         }
-        let service = "package test:one@0.1.0\nservice P {\n    fn f() -> U32 { u32(1) }\n}\n";
+        let service = "package test:one@0.1.0\nprovide P {\n    fn f() -> U32 { u32(1) }\n}\n";
         fs::write(dir.join("a.sq"), service).unwrap();
-        fs::write(dir.join("b.sq"), service.replace("service P", "service Q")).unwrap();
+        fs::write(dir.join("b.sq"), service.replace("provide P", "provide Q")).unwrap();
         let files = [PathBuf::from("a.sq"), PathBuf::from("b.sq")];
         let err = wit_in(&dir, Path::new("wit"), &files, true)
             .unwrap_err()

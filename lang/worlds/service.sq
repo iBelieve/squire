@@ -1,6 +1,6 @@
 // A service that defines what it offers. Its package line names the WIT
 // package, and its blocks are of three kinds: `interface` is a contract
-// only, `service Name` a contract it defines and serves, and `service
+// only, `provide Name` a contract it defines and serves, and `provide
 // test:abi/Swapper` serves a contract of another package. The build
 // generates the WIT of the first two (crate::export::wit): each block's
 // types go in its interface, Points and Shapes use Forms' Form, and
@@ -23,7 +23,7 @@ interface Forms {
 var made = 0
 
 /// Points, and what the host gives back.
-service Points {
+provide Points {
     enum Hue { Warm, Cool }
 
     /// A point with a color.
@@ -67,7 +67,7 @@ service Points {
 }
 
 /// Shapes.
-service Shapes {
+provide Shapes {
     fn area(f: Form) -> U32 {
         match f {
             Tile(side) => side * side,
@@ -82,7 +82,7 @@ interface Archive {
     fn keep(p: Point, why: Option<Str>) -> Bool
 }
 
-service test:abi/Swapper {
+provide test:abi/Swapper {
     fn swap() {
         print("swapped")
     }

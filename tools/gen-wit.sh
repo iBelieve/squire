@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Write the WIT of every Squire service in the repository to wit/gen: each
 # file that starts with a `package` line and defines contracts in
-# `interface` and `service Name` blocks (see lang/src/export.rs). Other
-# components, in any
-# language, import a service through that WIT, so it is checked in; the
+# `interface` and `provide Name` blocks (see lang/src/export.rs). Other
+# components, in any language, import a service through that WIT, so it is checked in; the
 # unit tests fail if it is out of date (squire-mkimage's
 # generated_wit_is_up_to_date), and this script writes it again.
 #

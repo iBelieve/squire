@@ -5,7 +5,7 @@
 package test:ressvc@0.1.0
 
 /// Counters and files, handed out as WIT resources.
-service Store {
+provide Store {
     /// A running total: a class, so the handle and the service share it.
     class Counter { var total: U64 }
 

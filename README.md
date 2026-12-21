@@ -87,23 +87,29 @@ cargo run -p squire-cli -- explain unused-name     # why it is an error, and how
 cargo run -p squire-cli -- health app.sq           # app.sq: ok, longest repeat 3 code lines (at most 4)
 ```
 
-A **Squire file can be a component** too: its first line names the WIT world it implements, it defines a function for each function the world exports, and it calls the world's imports as static functions of a type per interface (`Console.print(...)`); an imported interface is not a value. The shell's `todo` command talks to a to-do service written that way ([`components/todo.sq`](components/todo.sq), world `squire:todo/service` in [`wit/todo.wit`](wit/todo.wit)), which `system/boot.graph` starts like any other component:
+A **Squire file can be a component** too. Its `package` line names the WIT package it defines, a `provide` block defines an interface and has its code, and `use` lines name the interfaces it calls, as static functions of a type per interface (`Todos.add(...)`); an imported interface is not a value. `provide squire:random/Entropy { ... }` serves an interface another package defines, as [`drivers/virtio-rng.sq`](drivers/virtio-rng.sq) does, and an `interface` block is a contract only, for others to serve. The shell's `todo` command talks to a to-do list written that way ([`components/todo.sq`](components/todo.sq)), which `system/boot.graph` starts like any other component:
 
 ```
-world squire:todo/service
+package squire:todo@0.1.0
 
 var items: List<Item> = []
 
-fn add(text: Str) -> Result<Item, Str> {
-    if text.len() == 0 {
-        return Err("say what to do: todo add TEXT")
+provide Todos {
+    record Item { id: U32, text: Str, done: Bool }
+
+    fn add(text: Str) -> Result<Item, Str> {
+        if text.byte_len() == 0 {
+            return Err("say what to do: todo add TEXT")
+        }
+        let item = Item { id: u32(items.len() + 1), text: text, done: false }
+        items.push(item)
+        print("added item {item.id}")
+        Ok(item)
     }
-    let item = Item { id: u32(items.len() + 1), text: text, done: false }
-    items.push(item)
-    Console.print("added item {item.id}")
-    Ok(item)
 }
 ```
+
+The build generates the interface's WIT from the block ([`wit/gen/squire-todo.wit`](wit/gen/squire-todo.wit), checked in), so a component in any language can import it. A file can also name a hand-written WIT world on its first line instead (`world squire:console/app`), and define a function for each function the world exports.
 
 `tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and compiles it with the WebAssembly GC compiler, with glue for each import and export that copies Squire's GC values to and from the component model's canonical ABI ([`lang/src/compile/wit.rs`](lang/src/compile/wit.rs)), to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`), `char` is `Char` and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. The file's top-level code runs as the instance starts, before anything can call it: every such component exports `squire:lifecycle/lifecycle`'s `start` ([`wit/lifecycle.wit`](wit/lifecycle.wit)), which the kernel calls right after it instantiates a component that exports it, and again for each fresh instance a restart makes. An error there fails the start (init's step fails with the message) or ends the restarts, so a driver that cannot set up its device stays stopped rather than restart again and again. `?` works in that top-level code on a `Result` whose `Err` is a `Str`: an `Err` fails the start with its message, so a driver writes `let queue = open()?` and its exports use `queue` directly. A run-time error in an export prints on the console and traps the component, so the kernel restarts it if its graph says so. The interpreter runs the same files the same way ([`lang/src/module.rs`](lang/src/module.rs)) as the reference the compiler is tested against: a test passes every WIT type both ways through each ([`lang/worlds`](lang/worlds)).
 

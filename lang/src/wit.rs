@@ -301,7 +301,7 @@ pub struct Service {
     pub world: wit_parser::WorldId,
     pub desc: Descriptor,
     pub names: CoreNames,
-    /// The WIT package its `interface` and `service Name` blocks make, as
+    /// The WIT package its `interface` and `provide Name` blocks make, as
     /// `squire-mkimage wit` writes it, with `path` (the file's) in its
     /// header; none if it has none of those.
     pub wit: Option<String>,
@@ -340,14 +340,14 @@ fn service_in(
         .windows(2)
         .any(|w| matches!(&w[0].tok, Tok::Ident(name) if &**name == "print") && w[1].tok == Tok::LParen);
     use crate::export::Kind;
-    // What `service squire:hw/Rng` blocks serve: `squire:hw/rng@0.1.0`.
+    // What `provide squire:hw/Rng` blocks serve: `squire:hw/rng@0.1.0`.
     let mut served = HashMap::new();
     for block in &exports.interfaces {
         let Kind::Serves(one) = &block.kind else { continue };
         let at = |e: String| format!("line {}: {e}", block.line);
         if one.package == package.name {
             return Err(at(format!(
-                "{} is this package's own: serve it with service {} {{ ... }}",
+                "{} is this package's own: serve it with provide {} {{ ... }}",
                 one.path(&one.interfaces[0].0),
                 block.name
             )));
@@ -414,7 +414,7 @@ fn service_in(
                 });
                 if !known {
                     return Err(format!(
-                        "line {line}: {} has no function {f}: a service of it defines what its contract has",
+                        "line {line}: {} has no function {f}: a provide block for it defines what its contract has",
                         block.name
                     ));
                 }

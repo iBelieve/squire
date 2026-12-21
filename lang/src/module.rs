@@ -36,12 +36,12 @@
 //! ```
 //!
 //! A service defines what it offers in Squire too: a `package` line, and
-//! blocks: `interface Rng { ... }` a contract only, `service Todos { ...
-//! }` a contract it defines and serves, `service squire:hw/Rng { ... }`
+//! blocks: `interface Rng { ... }` a contract only, `provide Todos { ...
+//! }` a contract it defines and serves, `provide squire:hw/Rng { ... }`
 //! another package's contract it serves. A served function is a static
 //! function of the interface's type (`Todos.add`). The build generates
 //! the WIT package of its contracts ([`crate::export`]), checked in under
-//! `wit/gen` for other components, and makes its world: its `service`
+//! `wit/gen` for other components, and makes its world: its `provide`
 //! blocks' exports, its `use` lines' imports, and the console if it
 //! prints.
 //!
@@ -105,13 +105,13 @@ pub struct Descriptor {
     pub types: Vec<TypeDef>,
     pub imports: Vec<Func>,
     pub exports: Vec<Func>,
-    /// Whether the file serves its exports in `service` blocks
+    /// Whether the file serves its exports in `provide` blocks
     /// ([`crate::export`]): then an interface's export `add` is the
     /// static function `Todos.add`, and the file defines the types of the
     /// contracts it defines itself.
     pub service: bool,
     /// In a service, the types of [`Descriptor::types`] the file defines:
-    /// those in its `interface` and `service` blocks.
+    /// those in its `interface` and `provide` blocks.
     pub defined: Vec<String>,
 }
 
@@ -201,7 +201,7 @@ const KEYWORDS: &[&str] = &[
     "trait",
     "impl",
     "use",
-    "service",
+    "provide",
     "interface",
 ];
 
@@ -244,7 +244,7 @@ pub enum Header {
     /// interfaces: a file cannot reach a service it does not `use`.
     Uses(Vec<Use>),
     /// `package squire:todo@0.1.0`, and any `use` lines: a service, which
-    /// exports the interfaces it serves (`service Todos { ... }`, see
+    /// exports the interfaces it serves (`provide Todos { ... }`, see
     /// [`crate::export`]) and imports what the lines name.
     Service(Package, Vec<Use>),
 }
@@ -346,7 +346,7 @@ fn interface_wit_name(name: &str) -> Option<String> {
 
 /// A colon path's text, `squire:todo/Todos@0.1` or `squire:clock/{Timer,
 /// WallClock}`, with any `as Name` after it: what `use` lines and
-/// `service squire:hw/Rng { ... }` blocks name. `bad` makes the error for
+/// `provide squire:hw/Rng { ... }` blocks name. `bad` makes the error for
 /// what is wrong.
 pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) -> Result<Use, String> {
     let text = text.trim();

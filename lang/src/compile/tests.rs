@@ -1691,110 +1691,118 @@ fn a_service_s_exports_are_checked() {
     let head = "package test:svc@0.1.0\n";
     let cases = [
         (
-            "service Points {\n    let x = 1\n}\n",
-            "line 3: service Points holds only its types and functions",
+            "provide Points {\n    let x = 1\n}\n",
+            "line 3: provide Points holds only its types and functions",
         ),
         (
-            "record P { x: Int }\nservice Points {\n    fn f() -> P { P { x: 1 } }\n}\n",
+            "record P { x: Int }\nprovide Points {\n    fn f() -> P { P { x: 1 } }\n}\n",
             "P is the file's own type, outside every block",
         ),
         (
-            "service Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",
+            "provide Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",
             "an exported function cannot be generic",
         ),
         (
-            "service Points {\n    record Box<T> { value: T }\n    fn f() -> Box<Int> { Box { value: 1 } }\n}\n",
+            "provide Points {\n    record Box<T> { value: T }\n    fn f() -> Box<Int> { Box { value: 1 } }\n}\n",
             "Box<T>: a generic type cannot cross a component boundary",
         ),
         (
-            "service Points {\n    fn f(g: fn(Int) -> Int) -> Int { 1 }\n}\n",
+            "provide Points {\n    fn f(g: fn(Int) -> Int) -> Int { 1 }\n}\n",
             "a function value cannot cross a component boundary",
         ),
         (
-            "service Points {\n    fn f() -> Int { \"no\" }\n}\n",
+            "provide Points {\n    fn f() -> Int { \"no\" }\n}\n",
             "type error",
         ),
         (
-            "service points {\n    fn f() -> Int { 1 }\n}\n",
-            "a service is a type, so Capitalized",
+            "provide points {\n    fn f() -> Int { 1 }\n}\n",
+            "a provide block is named as a type, so Capitalized",
         ),
         (
-            "fn f() {\n    service P {}\n}\n",
-            "a service block goes at the top level",
+            "fn f() {\n    provide P {}\n}\n",
+            "a provide block goes at the top level",
         ),
         (
             "interface P {\n    class C { var x: Int }\n}\n",
-            "only a service block defines and serves a class or resource",
+            "only a provide block defines and serves a class or resource",
         ),
         (
-            "service P {\n    record R { x: Int }\n    fn R.f(self) -> Int { 1 }\n    fn g() {}\n}\n",
-            "line 4: R.f: a function of a type in service P is one of its own classes or resources",
+            "provide P {\n    record R { x: Int }\n    fn R.f(self) -> Int { 1 }\n    fn g() {}\n}\n",
+            "line 4: R.f: a function of a type in provide P is one of its own classes or resources",
         ),
         (
-            "service P {\n    class C { var x: Int }\n    fn C.new() -> Option<C> { None }\n}\n",
+            "provide P {\n    class C { var x: Int }\n    fn C.new() -> Option<C> { None }\n}\n",
             "C(...) makes a C, so C.new returns one",
         ),
         (
-            "service P {\n    fn f(own n: Int) {}\n}\n",
+            "provide P {\n    fn f(own n: Int) {}\n}\n",
             "n is own, so it holds resources of this package's contracts",
         ),
         (
-            "service P {\n    class C { var x: Int }\n    fn take(own c: C) {}\n}\n",
+            "provide P {\n    class C { var x: Int }\n    fn take(own c: C) {}\n}\n",
             "line 4: P.take: c is a class, which is shared, not given: leave out own",
         ),
         (
-            "service P {\n    resource R { x: Int }\n    fn R.new() -> R { R { x: 1 } }\n    fn close_all(rs: List<R>) {}\n}\n",
+            "provide P {\n    resource R { x: Int }\n    fn R.new() -> R { R { x: 1 } }\n    fn close_all(rs: List<R>) {}\n}\n",
             "line 5: P.close_all: rs holds resources, which a call cannot lend inside a list or option: mark it own",
         ),
         (
-            "service Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { Dot }\n}\n",
+            "provide Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { Dot }\n}\n",
             "Points.shape and the type Shape would have the same WIT name, shape",
         ),
         ("let x = 1\n", "defines and serves nothing"),
+        (
+            "service P {\n    fn f() -> Int { 1 }\n}\n",
+            "line 2: a service block is written provide now: provide Todos {",
+        ),
+        (
+            "service test:abi/Swapper {\n    fn swap() {}\n}\n",
+            "line 2: a service block is written provide now",
+        ),
         (
             "interface Rng {\n    fn read(n: U32) -> Bytes { Bytes() }\n}\n",
             "an interface is a contract, so read has no body here",
         ),
         (
-            "service Rng {\n    fn read(n: U32) -> Bytes\n}\n",
+            "provide Rng {\n    fn read(n: U32) -> Bytes\n}\n",
             "Rng.read has no body",
         ),
-        ("service Rng {\n}\n", "service Rng has no functions to serve"),
+        ("provide Rng {\n}\n", "provide Rng has no functions to serve"),
         ("interface Rng {\n}\n", "interface Rng is empty"),
         (
             "interface test:abi/Swapper {\n    fn swap()\n}\n",
             "an interface block defines a contract, so it has a name",
         ),
         (
-            "service test:abi/Swapper {\n    fn swap() {}\n    fn twice() {}\n}\n",
+            "provide test:abi/Swapper {\n    fn swap() {}\n    fn twice() {}\n}\n",
             "line 4: Swapper has no function twice",
         ),
         (
-            "service test:abi/Swapper {\n    record R { x: Int }\n    fn swap() {}\n}\n",
+            "provide test:abi/Swapper {\n    record R { x: Int }\n    fn swap() {}\n}\n",
             "Swapper's types come with its contract",
         ),
         (
-            "service test:abi/Swapper {\n    fn swap(_n: Int) {}\n}\n",
+            "provide test:abi/Swapper {\n    fn swap(_n: Int) {}\n}\n",
             "the world exports Swapper.swap, so the file needs a static function fn Swapper.swap(...)",
         ),
         (
-            "service test:abi/Swapping {\n    fn swap() {}\n}\n",
+            "provide test:abi/Swapping {\n    fn swap() {}\n}\n",
             "line 2: test:abi@0.1.0 has no interface Swapping",
         ),
         (
-            "service test:abi/swapper {\n    fn swap() {}\n}\n",
+            "provide test:abi/swapper {\n    fn swap() {}\n}\n",
             "`swapper` is how WIT writes it",
         ),
         (
-            "service test:svc/Points {\n    fn swap() {}\n}\n",
-            "test:svc/Points is this package's own: serve it with service Points",
+            "provide test:svc/Points {\n    fn swap() {}\n}\n",
+            "test:svc/Points is this package's own: serve it with provide Points",
         ),
         (
-            "service Points {\n    fn f() -> Int { 1 }\n}\nservice Points {\n    fn g() -> Int { 1 }\n}\n",
+            "provide Points {\n    fn f() -> Int { 1 }\n}\nprovide Points {\n    fn g() -> Int { 1 }\n}\n",
             "the file has two blocks named Points",
         ),
         (
-            "interface Archive {\n    fn keep(n: U32) -> Bool\n}\nservice P {\n    fn f(n: U32) -> Str { \"{Archive.keep(n)}\" }\n}\n",
+            "interface Archive {\n    fn keep(n: U32) -> Bool\n}\nprovide P {\n    fn f(n: U32) -> Str { \"{Archive.keep(n)}\" }\n}\n",
             "line 6: Archive.keep is a contract only (interface Archive): nothing here serves it",
         ),
     ];
@@ -1810,7 +1818,7 @@ fn a_service_s_exports_are_checked() {
     // string, and have a contract function with no result; a comment
     // above a one-line type documents the type alone.
     let source = format!(
-        "{head}use test:abi/Host as H\n/// One.\ninterface Archive {{ fn clear() }}\nservice P {{\n    /// A point.\n    record Pt {{ x: U32, y: U32 }}\n    fn f(p: Pt) -> Str {{ \"{{p.x}}{{H.echo_char('q')}}\" }}\n}}\n"
+        "{head}use test:abi/Host as H\n/// One.\ninterface Archive {{ fn clear() }}\nprovide P {{\n    /// A point.\n    record Pt {{ x: U32, y: U32 }}\n    fn f(p: Pt) -> Str {{ \"{{p.x}}{{H.echo_char('q')}}\" }}\n}}\n"
     );
     let crate::module::Header::Service(package, uses) = crate::module::header(&source).unwrap().0 else {
         panic!("a service")
@@ -1826,10 +1834,26 @@ fn a_service_s_exports_are_checked() {
         wit.contains("  /// A point.\n  record pt {\n    x: u32,\n    y: u32,\n  }"),
         "{wit}"
     );
-    let err = super::module("package test:svc@0.1.0\nservice P {\n    fn f() -> Int { 1 }\n}\n")
+    let err = super::module("package test:svc@0.1.0\nprovide P {\n    fn f() -> Int { 1 }\n}\n")
         .err()
         .unwrap();
     assert!(err.contains("squire-mkimage"), "{err}");
+}
+
+/// `service` was the word for a `provide` block: a program that has one
+/// is told so, and otherwise it is an ordinary name.
+#[test]
+fn service_is_an_ordinary_name() {
+    let err = super::module("service P {\n    fn f() -> Int { 1 }\n}\n")
+        .err()
+        .unwrap();
+    assert!(err.contains("a service block is written provide now"), "{err}");
+    super::module("let service = 1\nprint(service)\n").unwrap();
+    let (resolve, packages) = world_wit();
+    let source =
+        "package test:svc@0.1.0\nprovide P {\n    fn f(service: Int) -> Int {\n        service\n    }\n}\n";
+    let (_, _, desc, _) = crate::wit::world_in(source, resolve, &packages).unwrap();
+    crate::module::Module::check(&desc).unwrap();
 }
 
 /// What a file's `use` lines can get wrong, each with a message that

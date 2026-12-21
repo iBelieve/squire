@@ -10,7 +10,7 @@
 //! }
 //!
 //! /// A contract the file defines and serves: its types and its code.
-//! service Todos {
+//! provide Todos {
 //!     /// One thing to do.
 //!     record Item { id: U32, text: Str, done: Bool }
 //!
@@ -24,14 +24,14 @@
 //! }
 //!
 //! /// A contract defined elsewhere, served here: only code.
-//! service squire:hw/Rng {
+//! provide squire:hw/Rng {
 //!     fn read(n: U32) -> Bytes { ... }
 //! }
 //! ```
 //!
-//! The build generates the WIT package of the `interface` and `service
+//! The build generates the WIT package of the `interface` and `provide
 //! Name` blocks ([`wit`]), so components in any language can import it,
-//! and the component exports the `service` blocks. A type a contract
+//! and the component exports the `provide` blocks. A type a contract
 //! uses lives in its block; one outside every block is the file's own.
 //!
 //! [`rewrite`] takes the blocks out of the file before the parser sees
@@ -39,7 +39,7 @@
 //! name (`record Todos {}`), its types top-level types, and its functions
 //! static functions of that type (`fn Todos.add`), so the file calls them
 //! as its clients do, `Todos.add(text)`. A class or resource in a
-//! `service` block is a WIT resource, its functions (`fn List.add`, which
+//! `provide` block is a WIT resource, its functions (`fn List.add`, which
 //! keep their names) the resource's: `new` its constructor, one with
 //! `self` a method, any other a static function; a resource's own `drop`
 //! is not the contract's. A signature in an `interface`
@@ -52,6 +52,12 @@ use crate::module::{Package, Use};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
+
+/// The error for a block spelled as it was before it was `provide`.
+/// `service` is an ordinary name now, but a name right after it is not
+/// code.
+pub(crate) const OLD_SERVICE: &str =
+    "a service block is written provide now: provide Todos {, or provide squire:hw/Rng {";
 
 /// What a service file defines and serves, and the doc comments on it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -83,9 +89,9 @@ pub enum Kind {
     /// `interface Archive { ... }`: a contract, which the file does not
     /// serve.
     Contract,
-    /// `service Todos { ... }`: a contract the file defines and serves.
-    Service,
-    /// `service squire:hw/Rng { ... }`: a contract of another package,
+    /// `provide Todos { ... }`: a contract the file defines and serves.
+    Provide,
+    /// `provide squire:hw/Rng { ... }`: a contract of another package,
     /// which the file serves. One interface, with no alias.
     Serves(Use),
 }
@@ -197,7 +203,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
     let mut depth = 0;
     let mut i = 0;
     while i < tokens.len() {
-        let service = match tokens[i].tok {
+        let provide = match tokens[i].tok {
             Tok::LBrace | Tok::LParen | Tok::LBracket => {
                 depth += 1;
                 i += 1;
@@ -208,17 +214,30 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                 i += 1;
                 continue;
             }
-            Tok::Service => true,
+            Tok::Provide => true,
             Tok::Interface => false,
+            Tok::Ident(ref word)
+                if **word == *"service"
+                    && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Ident(_))) =>
+            {
+                return err(tokens[i].line, OLD_SERVICE);
+            }
             _ => {
                 i += 1;
                 continue;
             }
         };
         let line = tokens[i].line;
-        let word = if service { "service" } else { "interface" };
+        let (a, word) = if provide {
+            ("a", "provide")
+        } else {
+            ("an", "interface")
+        };
         if depth != 0 {
-            return err(line, &format!("a {word} block goes at the top level of the file"));
+            return err(
+                line,
+                &format!("{a} {word} block goes at the top level of the file"),
+            );
         }
         // The block's name, or a path, up to its `{` on the same line.
         let Some(open) = tokens[i..]
@@ -231,25 +250,25 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
         };
         let head = body[tokens[i].pos + word.len()..tokens[open].pos].trim();
         let kind = match head.contains(':') {
-            true if service => {
+            true if provide => {
                 let at = line as usize;
                 let path = crate::module::parse_path(head, at, &|why| {
                     format!(
-                        "syntax error: line {at}: {why}: service names a contract of another package as Squire code calls it, like `service squire:hw/Rng {{`"
+                        "syntax error: line {at}: {why}: provide names a contract of another package as Squire code calls it, like `provide squire:hw/Rng {{`"
                     )
                 })?;
                 if path.interfaces.len() != 1 || path.interfaces[0].1.is_some() {
-                    return err(line, "a service block serves one interface, with no `as`");
+                    return err(line, "a provide block serves one interface, with no `as`");
                 }
                 Kind::Serves(path)
             }
             true => {
                 return err(
                     line,
-                    "an interface block defines a contract, so it has a name, like interface Rng {: to serve a contract of another package, write service squire:hw/Rng {",
+                    "an interface block defines a contract, so it has a name, like interface Rng {: to serve a contract of another package, write provide squire:hw/Rng {",
                 );
             }
-            false if service => Kind::Service,
+            false if provide => Kind::Provide,
             false => Kind::Contract,
         };
         let name = match &kind {
@@ -262,7 +281,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     return err(
                         line,
                         &format!(
-                            "a {word} is a type, so Capitalized: {}",
+                            "{a} {word} block is named as a type, so Capitalized: {}",
                             crate::module::type_name(head)
                         ),
                     );
@@ -278,7 +297,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
         let Some(close) = closing(&tokens, open) else {
             return err(line, &format!("{word} {head} has no closing }}"));
         };
-        // `service Todos {` -> `record Todos {}`, keeping any line breaks
+        // `provide Todos {` -> `record Todos {}`, keeping any line breaks
         // in it, and the closing brace goes.
         let span = &body[tokens[i].pos..=tokens[open].pos];
         let breaks = "\n".repeat(span.matches('\n').count());
@@ -319,11 +338,11 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     let (Tok::Ident(ty), Tok::Ident(f)) = (&tokens[j + 1].tok, &tokens[j + 3].tok) else {
                         unreachable!("matched above")
                     };
-                    if !matches!(block.kind, Kind::Service) {
+                    if !matches!(block.kind, Kind::Provide) {
                         return err(
                             token.line,
                             &format!(
-                                "{ty}.{f}: only a service block defines and serves a class or resource (a WIT resource) yet"
+                                "{ty}.{f}: only a provide block defines and serves a class or resource (a WIT resource) yet"
                             ),
                         );
                     }
@@ -342,7 +361,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     else {
                         return err(
                             token.line,
-                            &format!("{ty}.{f} has no body: a service serves its functions"),
+                            &format!("{ty}.{f} has no body: a provide block serves its functions"),
                         );
                     };
                     j = closing(&tokens, body_open).unwrap_or(close) + 1;
@@ -389,7 +408,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                             return err(
                                 token.line,
                                 &format!(
-                                    "an interface is a contract, so {f} has no body here: to define and serve it, write service {name} {{ ... }}"
+                                    "an interface is a contract, so {f} has no body here: to define and serve it, write provide {name} {{ ... }}"
                                 ),
                             );
                         }
@@ -426,7 +445,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                             return err(
                                 token.line,
                                 &format!(
-                                    "{name}.{f} has no body: a service serves its functions, so each has its code (a contract alone is interface {name} {{ ... }})"
+                                    "{name}.{f} has no body: a provide block serves its functions, so each has its code (a contract alone is interface {name} {{ ... }})"
                                 ),
                             );
                         }
@@ -438,7 +457,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     return err(
                         token.line,
                         &format!(
-                            "{name}'s types come with its contract: a service of another package's interface holds only functions"
+                            "{name}'s types come with its contract: a provide block for another package's interface holds only functions"
                         ),
                     );
                 }
@@ -480,10 +499,10 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     continue;
                 }
                 Tok::Class | Tok::Resource => {
-                    if !matches!(block.kind, Kind::Service) {
+                    if !matches!(block.kind, Kind::Provide) {
                         return err(
                             token.line,
-                            "only a service block defines and serves a class or resource (a WIT resource) yet: an interface block holds records and enums",
+                            "only a provide block defines and serves a class or resource (a WIT resource) yet: an interface block holds records and enums",
                         );
                     }
                     let Some(Tok::Ident(ty)) = tokens.get(j + 1).map(|t| &t.tok) else {
@@ -512,7 +531,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
         }
         edits.push((tokens[close].pos, tokens[close].pos + 1, " ".into()));
         if block.fns.is_empty() && block.methods.is_empty() && block.served() {
-            return err(line, &format!("service {head} has no functions to serve"));
+            return err(line, &format!("provide {head} has no functions to serve"));
         }
         exports.interfaces.push(block);
         i = close + 1;
@@ -737,7 +756,7 @@ impl<'a> Contract<'a> {
                     (name, 0) if self.types.contains_key(name) => wit_name(name)?,
                     (name, 0) if self.defined.contains(name) => {
                         return wrong(&format!(
-                            "{name} is the file's own type, outside every block: a type a contract uses goes inside its interface or service block"
+                            "{name} is the file's own type, outside every block: a type a contract uses goes inside its interface or provide block"
                         ));
                     }
                     (name, _) => return wrong(&format!("{name} is not a type a component can pass")),
@@ -971,7 +990,7 @@ impl<'a, I: Iterator<Item = &'a (Rc<str>, Option<TypeExpr>)>> CaseTypes<'a> for 
     }
 }
 
-/// The WIT package of a service file's `interface` and `service Name`
+/// The WIT package of a service file's `interface` and `provide Name`
 /// blocks, if it has any: `package` is its line, `program` the file
 /// parsed after [`rewrite`], `suspends` whether the function of this
 /// global name (`Todos.add`) can suspend, and `source` the file's path,
@@ -986,7 +1005,7 @@ pub fn wit(
 ) -> Result<Option<String>, String> {
     if exports.interfaces.is_empty() {
         return Err(format!(
-            "line {}: package {package} defines and serves nothing: add a block, like service Todos {{ fn add(text: Str) -> Item {{ ... }} }}",
+            "line {}: package {package} defines and serves nothing: add a block, like provide Todos {{ fn add(text: Str) -> Item {{ ... }} }}",
             package.line
         ));
     }
@@ -1021,7 +1040,7 @@ pub fn wit(
                     .is_some();
             if !ours {
                 return Err(format!(
-                    "line {line}: {ty}.{f}: a function of a type in service {} is one of its own classes or resources (a WIT resource)",
+                    "line {line}: {ty}.{f}: a function of a type in provide {} is one of its own classes or resources (a WIT resource)",
                     iface.name
                 ));
             }

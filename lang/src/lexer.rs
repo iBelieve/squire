@@ -36,9 +36,9 @@ pub enum Tok {
     /// `use`: only in a file's first lines (`crate::module::header`),
     /// which take it out before the parser sees the file.
     Use,
-    /// `service` and `interface`: a top-level block of a service file
+    /// `provide` and `interface`: a top-level block of a service file
     /// (`crate::export`, which takes them out before the parser sees it).
-    Service,
+    Provide,
     Interface,
     Match,
     Await,
@@ -122,7 +122,7 @@ impl fmt::Display for Tok {
             Tok::Trait => "trait",
             Tok::Impl => "impl",
             Tok::Use => "use",
-            Tok::Service => "service",
+            Tok::Provide => "provide",
             Tok::Interface => "interface",
             Tok::Match => "match",
             Tok::Await => "await",
@@ -415,7 +415,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                     "trait" => Tok::Trait,
                     "impl" => Tok::Impl,
                     "use" => Tok::Use,
-                    "service" => Tok::Service,
+                    "provide" => Tok::Provide,
                     "interface" => Tok::Interface,
                     "match" => Tok::Match,
                     "await" => Tok::Await,
