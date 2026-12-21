@@ -111,9 +111,9 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
                     .into(),
             );
         }
-        crate::module::Header::Service(package, _) => {
+        crate::module::Header::Package(package, _) => {
             return Err(format!(
-                "this file is a service in package {package}: squire build compiles programs for now, and squire-mkimage compiles a service"
+                "this file is a component in package {package}: squire build compiles programs for now, and squire-mkimage compiles a file with a package line"
             ));
         }
     }

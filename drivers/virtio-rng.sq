@@ -9,7 +9,7 @@
 // a buffer, and hands the buffer to the queue for the device to fill. The
 // kernel writes the buffer's address into the ring, and gives the buffer
 // back once the device is done. With that it serves
-// `squire:random/entropy` (system/random.sq) through its `service` block.
+// `squire:random/entropy` (system/random.sq) through its `provide` block.
 //
 // It sets the device up as it starts: the kernel runs a Squire file's
 // top-level code before anyone can call it (wit/lifecycle.wit). If that
@@ -33,7 +33,7 @@ let MAX_READ = 4096
 // cannot, the `?` fails the start with the message.
 let queue = open()?
 
-service squire:random/Entropy {
+provide squire:random/Entropy {
     /// `len` bytes of entropy, 1 to 4096.
     fn read(len: U32) -> Result<Bytes, Str> {
         let n = int(len)
