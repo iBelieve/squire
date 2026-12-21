@@ -120,7 +120,7 @@ impl FnGen {
                 Some(Binding::Iter(call)) => Ok(call),
                 _ => Err(format!("{name} is not an Iter here")),
             },
-            Expr::Call(callee, args, new) => match (&**callee, &*new.borrow()) {
+            Expr::Call(callee, args, new) => match (&callee.node, &*new.borrow()) {
                 (Expr::Var(name), None) => self.iter_call(c, e, name, None, args),
                 _ => Err("this call cannot make an Iter".into()),
             },
@@ -141,7 +141,7 @@ impl FnGen {
         e: &Expr,
         name: &Rc<str>,
         receiver: Option<&Expr>,
-        args: &[Expr],
+        args: &[At<Expr>],
     ) -> Result<Rc<IterCall>, String> {
         let CalleeDef {
             def,
@@ -150,7 +150,7 @@ impl FnGen {
             params,
         } = self.callee(c, e, name)?;
         let mut all: Vec<&Expr> = receiver.into_iter().collect();
-        all.extend(args);
+        all.extend(args.iter().map(|a| &a.node));
         let args = self.bind_args(c, &all, &params)?;
         Ok(Rc::new(IterCall {
             name: name.clone(),
@@ -246,7 +246,7 @@ impl FnGen {
         c: &mut Compiler,
         e: &Expr,
         f: &ClosureArg,
-        args: &[Expr],
+        args: &[At<Expr>],
     ) -> Gen {
         self.inlining("a function")?;
         let Ty::Fn(params, ret, _) = &f.ty else {
@@ -451,7 +451,7 @@ impl FnGen {
         e: &Expr,
         name: &Rc<str>,
         receiver: Option<&Expr>,
-        args: &[Expr],
+        args: &[At<Expr>],
     ) -> Gen {
         // A call making an Iter is compiled where the Iter is used: here,
         // only its arguments.
@@ -467,7 +467,7 @@ impl FnGen {
             params,
         } = self.callee(c, e, name)?;
         let mut all: Vec<&Expr> = receiver.into_iter().collect();
-        all.extend(args);
+        all.extend(args.iter().map(|a| &a.node));
         let bound = self.bind_args(c, &all, &params)?;
         if self.count_at_once(c, name, &bound)? {
             return Ok(());

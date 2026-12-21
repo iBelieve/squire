@@ -11,8 +11,9 @@
 //! first lines name a world (`world squire:demo/spinner`), the interfaces
 //! it uses (`use squire:todo/Todos`) or the package it serves, checked
 //! against the WIT files in `--wit` (default `wit`). It prints
-//! every error, a line each (`file:3: type error[unused-name]: ...`), or
-//! with `--json` one JSON object a line, and exits with 1 if there were
+//! every error, a line each (`file:3:9: type error[unused-name]: ...`,
+//! the column counted in characters), or with `--json` one JSON object
+//! a line, and exits with 1 if there were
 //! any (2 if a file could not be read). A `todo()` (code `todo`) is listed
 //! too, but fails the check only in CI (`CI` set: `lang::diag::in_ci`). Each top-level definition shows
 //! its first error (and the unused names and the like found before it);

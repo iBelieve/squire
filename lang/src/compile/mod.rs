@@ -1267,9 +1267,9 @@ fn constants(program: &Block) -> HashMap<Rc<str>, i64> {
         match &stmt.kind {
             StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Fn(_) => {}
             StmtKind::Let(name, _, value, Mutable(false)) if defined[&**name] == 1 => {
-                let n = match value {
+                let n = match &value.node {
                     Expr::Int(n, _) => *n,
-                    Expr::Unary(UnOp::Neg, inner) => match &**inner {
+                    Expr::Unary(UnOp::Neg, inner) => match &inner.node {
                         Expr::Int(n, _) => -*n,
                         _ => break,
                     },
