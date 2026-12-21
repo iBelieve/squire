@@ -100,3 +100,14 @@ print(xs, "text {xs[0]} and {p.x + 1}", "{{braces}}")
 assert(xs[0] == 10, "the first is 10")
 ---
 assert(1 > 2, "one is not more than two")
+---
+fn parse(text: Str) -> Int { todo() }
+fn later(n: Int) -> List<Str> {
+    let half = n / 2
+    todo("split {half} ways")
+}
+print("before")
+print(later(4).len())
+---
+fn parse(text: Str) -> Int { todo() }
+print("before", parse("x") + 1)

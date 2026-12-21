@@ -207,7 +207,9 @@ impl Parser<'_> {
     fn stmt(&mut self) -> Parsed<Stmt> {
         let pos = self.pos();
         let kind = self.stmt_kind()?;
-        Ok(Stmt { pos, kind })
+        // The line of its last token.
+        let end = self.tokens[self.at.saturating_sub(1)].line.max(pos.line);
+        Ok(Stmt { pos, end, kind })
     }
 
     fn stmt_kind(&mut self) -> Parsed<StmtKind> {
@@ -238,8 +240,8 @@ impl Parser<'_> {
             Tok::Record | Tok::Class | Tok::Resource | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
             Tok::Trait => Ok(StmtKind::Trait(self.trait_def()?)),
             Tok::Impl => Ok(StmtKind::Impl(self.impl_def()?)),
-            Tok::Service | Tok::Interface => Err(self.error(
-                "a service or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`".into(),
+            Tok::Provide | Tok::Interface => Err(self.error(
+                "a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`".into(),
             )),
             Tok::Use => Err(self.error(
                 "a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)".into(),
@@ -1062,6 +1064,7 @@ impl Parser<'_> {
                         0,
                         Stmt {
                             pos,
+                            end: pos.line,
                             kind: StmtKind::Unpack(pattern, At::new(pos, Expr::Var(name.clone()))),
                         },
                     );

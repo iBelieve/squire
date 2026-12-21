@@ -76,8 +76,11 @@ interface kernel {
     /// Every import needs exactly one link: a component can use nothing it
     /// was not given. A spawned instance cannot provide links (see
     /// `spawn`), and a name stays taken while an instance with it is alive,
-    /// spawned ones included. `on-trap` says what happens if it traps; a
-    /// restarted instance serves calls, but does not `run` again.
+    /// spawned ones included. If the component exports
+    /// `squire:lifecycle/lifecycle`, its `start` runs first: its error is
+    /// this call's. `on-trap` says what happens if it traps; a restarted
+    /// instance runs that `start` again (if it fails, the instance stays
+    /// stopped) and serves calls, but does not `run` again.
     start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<instance, string>;
 
     /// Call its `run` export (from the `squire:console/app` world) with

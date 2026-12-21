@@ -13,7 +13,7 @@ use super::ints;
 use super::{Compiler, Lowered, reference, rt};
 use crate::ast::BinOp;
 use crate::types::{Ty, Width};
-use wasm_encoder::{BlockType, Instruction as I, ValType};
+use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 type Gen = Result<(), String>;
 
@@ -104,6 +104,16 @@ pub fn assert(f: &mut FnGen, c: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
     f.close();
     let _ = c;
     f.emit(I::I32Const(0));
+    Ok(())
+}
+
+/// `todo()` or `todo(note)`: fail, as code not written yet. Nothing
+/// after it runs, so the stack holds whatever its type is.
+pub fn todo(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    if tys.is_empty() {
+        f.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)));
+    }
+    f.emit(I::Call(rt::func::fail_todo));
     Ok(())
 }
 

@@ -9,7 +9,11 @@
 // a buffer, and hands the buffer to the queue for the device to fill. The
 // kernel writes the buffer's address into the ring, and gives the buffer
 // back once the device is done. With that it serves
-// `squire:random/entropy` (wit/random.wit), its `service` block.
+// `squire:random/entropy` (system/random.sq) through its `provide` block.
+//
+// It sets the device up as it starts: the kernel runs a Squire file's
+// top-level code before anyone can call it (wit/lifecycle.wit). If that
+// fails, the driver fails to start, and is not restarted.
 //
 // It never waits as an async function would: `wait` on the queue blocks
 // until the device is done, and the kernel runs other tasks meanwhile.
@@ -25,25 +29,18 @@ let QUEUE_SIZE = u16(4)
 // The most bytes one `read` returns.
 let MAX_READ = 4096
 
-// The device's queue, once the driver has started it.
-var queue: Option<Queue> = None
-var started = false
+// The device's queue, which the driver sets up as it starts: if it
+// cannot, the `?` fails the start with the message.
+let queue = open()?
 
-service squire:random/Entropy {
+provide squire:random/Entropy {
     /// `len` bytes of entropy, 1 to 4096.
     fn read(len: U32) -> Result<Bytes, Str> {
         let n = int(len)
         if n < 1 || n > MAX_READ {
             return Err("entropy comes 1 to {MAX_READ} bytes at a time, not {len}")
         }
-        if !started {
-            queue = Some(open()?)
-            started = true
-        }
-        match queue {
-            Some(q) => fill(q, n),
-            None => Err("no queue"),
-        }
+        fill(queue, n)
     }
 }
 
@@ -54,8 +51,8 @@ fn open() -> Result<Queue, Str> {
         return Err("not an entropy device: virtio type {device_type}")
     }
     // A device starts once per driver: anything that fails from here on
-    // traps, so the kernel resets the device and restarts the driver,
-    // rather than leave it started with no queue.
+    // fails the driver's start, and the kernel resets the device as it
+    // drops the driver, rather than leave it started with no queue.
     var queues = Device.start(u64(0), [QUEUE_SIZE])?
     // The one queue asked for (if there were none, pop fails: a trap).
     let q = queues.pop()

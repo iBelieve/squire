@@ -564,6 +564,10 @@ impl Interp {
         match result {
             Ok(value) => Ok(value),
             Err(Flow::Error(e)) => Err(e),
+            // A module's top-level `?` on an Err: its start fails.
+            Err(Flow::Return(Value::Case(name, Some(e)))) if &*name == "Err" => {
+                Err(self.error(e.value().display()))
+            }
             Err(Flow::Return(_) | Flow::Break | Flow::Continue) => {
                 Err(self.error("return, break or continue outside where it belongs".into()))
             }

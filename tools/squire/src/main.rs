@@ -2,32 +2,43 @@
 //!
 //! ```text
 //! squire check [--json] [--wit DIR] FILE...   every error in each file
+//! squire health [--json] [--wit DIR] FILE...  how close each file is to the limits
 //! squire explain CODE                         why an error is one, and the fix
 //! squire explain                              every code
 //! ```
 //!
 //! `check` reads a program (top-level code) or a component: a file whose
-//! first lines name a world (`world squire:todo/service`), the interfaces
+//! first lines name a world (`world squire:demo/spinner`), the interfaces
 //! it uses (`use squire:todo/Todos`) or the package it serves, checked
 //! against the WIT files in `--wit` (default `wit`). It prints
 //! every error, a line each (`file:3:9: type error[unused-name]: ...`,
 //! the column counted in characters), or with `--json` one JSON object
 //! a line, and exits with 1 if there were
-//! any (2 if a file could not be read). Each top-level definition shows
+//! any (2 if a file could not be read). A `todo()` (code `todo`) is listed
+//! too, but fails the check only in CI (`CI` set: `lang::diag::in_ci`). Each top-level definition shows
 //! its first error (and the unused names and the like found before it);
 //! the checks over a whole file (which calls need `await`, say) run once
-//! it has no other errors, so fixing these can show more.
+//! it has no other errors, so fixing these can show more. So does the
+//! check for duplicate code (`duplicate-code`): a run of statements, 5
+//! code lines or more, that repeats another.
+//!
+//! `health` shows how close each file is to the limits the language
+//! fixes: its longest repeat, and each repeat of 3 code lines or more,
+//! with what differs between the copies. It exits with 1 if a file has
+//! errors or is over a limit.
 
 use lang::diag::{self, Diagnostic};
-use std::path::PathBuf;
+use lang::dupes;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
+const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("check") => check(&args[1..]),
+        Some("check") => files(&args[1..]).map_or_else(|e| e, |o| check(&o)),
+        Some("health") => files(&args[1..]).map_or_else(|e| e, |o| health(&o)),
         Some("explain") => explain(args.get(1).map(String::as_str)),
         _ => {
             eprintln!("{USAGE}");
@@ -36,73 +47,193 @@ fn main() -> ExitCode {
     }
 }
 
-fn check(args: &[String]) -> ExitCode {
-    let mut json = false;
-    let mut wit = PathBuf::from("wit");
-    let mut files = Vec::new();
+/// What `check` and `health` are asked.
+struct Options {
+    json: bool,
+    wit: PathBuf,
+    files: Vec<String>,
+}
+
+fn files(args: &[String]) -> Result<Options, ExitCode> {
+    let mut options = Options {
+        json: false,
+        wit: PathBuf::from("wit"),
+        files: Vec::new(),
+    };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--json" => json = true,
+            "--json" => options.json = true,
             "--wit" => match args.next() {
-                Some(dir) => wit = PathBuf::from(dir),
+                Some(dir) => options.wit = PathBuf::from(dir),
                 None => {
                     eprintln!("--wit needs a directory\n{USAGE}");
-                    return ExitCode::from(2);
+                    return Err(ExitCode::from(2));
                 }
             },
             flag if flag.starts_with("--") => {
                 eprintln!("unknown flag {flag}\n{USAGE}");
-                return ExitCode::from(2);
+                return Err(ExitCode::from(2));
             }
-            file => files.push(file.to_string()),
+            file => options.files.push(file.to_string()),
         }
     }
-    if files.is_empty() {
+    if options.files.is_empty() {
         eprintln!("{USAGE}");
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
+    Ok(options)
+}
+
+/// `file`, read, parsed and checked against the WIT files in `wit`; an
+/// error of its own (exit with 2) if it cannot be read or its world found.
+fn read(file: &str, wit: &Path) -> Result<Checked, ExitCode> {
+    let checked = std::fs::read_to_string(file)
+        .map_err(|e| e.to_string())
+        .and_then(|source| checked_source(&source, wit));
+    checked.map_err(|e| {
+        eprintln!("{file}: {e}");
+        ExitCode::from(2)
+    })
+}
+
+fn check(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
-    for file in &files {
-        let found = match std::fs::read_to_string(file) {
-            Ok(source) => check_source(&source, &wit),
-            Err(e) => {
-                eprintln!("{file}: {e}");
-                return ExitCode::from(2);
-            }
-        };
-        let found = match found {
-            Ok(found) => found,
-            Err(e) => {
-                eprintln!("{file}: {e}");
-                return ExitCode::from(2);
-            }
+    let ci = diag::in_ci();
+    for file in &options.files {
+        let found = match read(file, &options.wit) {
+            Ok(Ok(checked)) => checked.diagnostics(),
+            Ok(Err(errors)) => errors,
+            Err(code) => return code,
         };
         for d in &found {
-            println!("{}", if json { d.json(file) } else { d.show(file) });
+            println!("{}", if options.json { d.json(file) } else { d.show(file) });
         }
-        if !found.is_empty() {
+        // A todo() fails the check only in CI: see lang::diag::in_ci.
+        if found.iter().any(|d| d.code != "todo" || ci) {
             status = ExitCode::from(1);
-            if !json && found.iter().all(|d| d.kind == diag::Kind::Type) {
-                eprintln!(
-                    "{file}: the checks over the whole file run once these are fixed, so more may follow"
-                );
-            }
+        }
+        // A todo() stops none of the checks, and duplicate code is
+        // looked for last.
+        let stopped = found.iter().all(|d| d.kind == diag::Kind::Type)
+            && found.iter().any(|d| d.code != "todo")
+            && !found.iter().any(|d| d.code == "duplicate-code");
+        if !options.json && stopped {
+            eprintln!("{file}: the checks over the whole file run once these are fixed, so more may follow");
         }
     }
     status
 }
 
-/// Every error in `source`; an error of its own if its world cannot be
-/// found in `wit`.
-fn check_source(source: &str, wit: &std::path::Path) -> Result<Vec<Diagnostic>, String> {
+/// Repeats this long or longer are listed by `health`.
+const SHOWN: u32 = 3;
+
+fn health(options: &Options) -> ExitCode {
+    let mut status = ExitCode::SUCCESS;
+    let most = dupes::LIMIT - 1;
+    for file in &options.files {
+        let checked = match read(file, &options.wit) {
+            Ok(Ok(checked)) => checked,
+            Ok(Err(errors)) => {
+                status = ExitCode::from(1);
+                if options.json {
+                    println!(
+                        "{{\"file\":{},\"errors\":{}}}",
+                        diag::json_str(file),
+                        errors.len()
+                    );
+                } else {
+                    println!(
+                        "{file}: {} error(s), so its health is unknown: squire check lists them",
+                        errors.len()
+                    );
+                }
+                continue;
+            }
+            Err(code) => return code,
+        };
+        // Down to repeats of two lines, for the longest; of SHOWN, to list.
+        let repeats = dupes::repeats(&checked.source, &checked.program, 2);
+        let longest = repeats.first().map_or(0, |r| r.lines);
+        let over = repeats.iter().filter(|r| r.lines > most).count();
+        if over > 0 {
+            status = ExitCode::from(1);
+        }
+        let shown = repeats.iter().filter(|r| r.lines >= SHOWN);
+        if options.json {
+            let list: Vec<String> = shown.map(repeat_json).collect();
+            println!(
+                "{{\"file\":{},\"errors\":0,\"repeat_limit\":{most},\"longest_repeat\":{longest},\"repeats\":[{}]}}",
+                diag::json_str(file),
+                list.join(",")
+            );
+            continue;
+        }
+        let verdict = match over {
+            0 => "ok".to_string(),
+            n => format!("{n} repeat(s) over the limit"),
+        };
+        match longest {
+            0 => println!("{file}: {verdict}, no repeats (a repeat may have at most {most} code lines)"),
+            _ => println!("{file}: {verdict}, longest repeat {longest} code lines (at most {most})"),
+        }
+        for repeat in shown {
+            let copies: Vec<String> = repeat
+                .copies
+                .iter()
+                .map(|c| {
+                    let mut text = format!("{}-{}", c.line, c.end);
+                    if !c.differs.is_empty() {
+                        text.push_str(&format!(" ({})", c.differs.join(", ")));
+                    }
+                    text
+                })
+                .collect();
+            println!("  {} code lines at lines {}", repeat.lines, copies.join(", "));
+        }
+    }
+    status
+}
+
+fn repeat_json(repeat: &dupes::Repeat) -> String {
+    let copies: Vec<String> = repeat
+        .copies
+        .iter()
+        .map(|c| {
+            let differs: Vec<String> = c.differs.iter().map(|d| diag::json_str(d)).collect();
+            format!(
+                "{{\"line\":{},\"end\":{},\"differs\":[{}]}}",
+                c.line,
+                c.end,
+                differs.join(",")
+            )
+        })
+        .collect();
+    format!("{{\"lines\":{},\"copies\":[{}]}}", repeat.lines, copies.join(","))
+}
+
+/// A file's own code, parsed and checked; or its errors.
+type Checked = Result<diag::Checked, Vec<Diagnostic>>;
+
+/// `source`, parsed and checked, as a program or as a component whose
+/// world is in `wit`; an error of its own if its world cannot be found.
+fn checked_source(source: &str, wit: &Path) -> Result<Checked, String> {
     if matches!(
         lang::module::header(source),
         Ok((lang::module::Header::Program, _))
     ) {
-        return Ok(diag::check_program(source));
+        return Ok(diag::checked_program(source));
     }
-    lang::wit::diagnostics(source, wit)
+    lang::wit::checked_file(source, wit)
+}
+
+/// Every error in `source`, as `check` finds them.
+#[cfg(test)]
+fn check_source(source: &str, wit: &Path) -> Result<Vec<Diagnostic>, String> {
+    Ok(match checked_source(source, wit)? {
+        Ok(checked) => checked.diagnostics(),
+        Err(errors) => errors,
+    })
 }
 
 fn explain(name: Option<&str>) -> ExitCode {
@@ -129,7 +260,6 @@ fn explain(name: Option<&str>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn wit() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit")
@@ -145,7 +275,7 @@ mod tests {
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/todo.sq"))
                 .unwrap();
         assert_eq!(check_source(&todo, &wit()).unwrap(), []);
-        // Every error in a service's code, by its line in the file.
+        // Every error in a package file's code, by its line in the file.
         // (one in each function: a function's first error ends its check)
         let broken = todo
             .replace(
@@ -176,6 +306,20 @@ mod tests {
         );
         assert_ne!(waits, todo);
         assert_eq!(check_source(&waits, &wit()).unwrap(), []);
+        // A todo() in a package file: an error of its own, and the others
+        // still show.
+        let unfinished = todo.replace(
+            "    fn all() -> Result<List<Item>, Str> {\n        Ok(items)\n",
+            "    fn all() -> Result<List<Item>, Str> {\n        todo()\n",
+        );
+        assert_ne!(unfinished, todo);
+        let found = check_source(&unfinished, &wit()).unwrap();
+        let lines: Vec<&str> = unfinished.lines().collect();
+        let codes: Vec<(&str, &str)> = found
+            .iter()
+            .map(|d| (lines[d.line as usize - 1].trim(), d.code))
+            .collect();
+        assert_eq!(codes, [("todo()", "todo")]);
         // A world's export missing, on the line that names the world.
         let found = check_source("world squire:console/app\nfn helper() -> Int { 1 }\n", &wit()).unwrap();
         assert_eq!(
@@ -186,5 +330,74 @@ mod tests {
         // A world that is not there.
         let found = check_source("world squire:nope/none\n", &wit()).unwrap();
         assert_eq!((found.len(), found[0].line), (1, 1), "{found:?}");
+        // A world file's code repeated: an error, on the copy's line.
+        let copied = todo.replace(
+            "    fn add(text: Str) -> Result<Item, Str> {\n",
+            "    fn add(text: Str) -> Result<Item, Str> {\n        print(\"a\")\n        print(\"b\")\n        print(\"c\")\n        print(\"d\")\n        print(\"e\")\n        print(\"f\")\n        print(\"g\")\n        print(\"h\")\n        print(\"i\")\n        print(\"j\")\n",
+        );
+        let found = check_source(&copied, &wit()).unwrap();
+        let lines: Vec<&str> = copied.lines().collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            (lines[found[0].line as usize - 1].trim(), found[0].code),
+            ("print(\"f\")", "duplicate-code"),
+            "{found:?}"
+        );
+    }
+
+    /// The repository's own Squire files (not the test programs, which
+    /// hold errors on purpose, or the prelude, which the language's own
+    /// tests check): every error, duplicate code included.
+    #[test]
+    fn the_repository_checks_clean() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let skip = [
+            "target",
+            ".git",
+            "node_modules",
+            "lang/programs",
+            "lang/worlds",
+            "lang/src",
+        ];
+        let mut files = Vec::new();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let relative = path.strip_prefix(&root).unwrap();
+                if skip.iter().any(|s| relative == Path::new(s)) {
+                    continue;
+                }
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "sq") {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(files.len() >= 7, "{files:?}");
+        for file in files {
+            let source = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(check_source(&source, &wit()), Ok(vec![]), "{}", file.display());
+        }
+    }
+
+    #[test]
+    fn health_lists_repeats_below_the_limit() {
+        let source = "fn f() {\n    print(1)\n    print(\"a\")\n    print(true)\n    print(2)\n    print(\"b\")\n    print(false)\n}\nf()\n";
+        let Ok(Ok(checked)) = checked_source(source, &wit()) else {
+            panic!("it checks")
+        };
+        let repeats = dupes::repeats(&checked.source, &checked.program, 2);
+        assert_eq!(repeats.len(), 1, "{repeats:?}");
+        assert_eq!(repeats[0].lines, 3);
+        assert_eq!(
+            repeats[0].copies[1].differs,
+            ["1 vs 2", "\"a\" vs \"b\"", "true vs false"]
+        );
+        assert_eq!(
+            repeat_json(&repeats[0]),
+            r#"{"lines":3,"copies":[{"line":2,"end":4,"differs":[]},{"line":5,"end":7,"differs":["1 vs 2","\"a\" vs \"b\"","true vs false"]}]}"#
+        );
     }
 }

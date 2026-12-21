@@ -33,7 +33,7 @@
 //! code may not.
 //!
 //! A Squire file that names a WIT world, that starts with `use` lines
-//! naming the interfaces it imports, or that is a service defining its
+//! naming the interfaces it imports, or that is a package file defining its
 //! contracts and serving them in Squire ([`export`]), is a component of
 //! its own:
 //! `squire-mkimage` compiles it ([`compile::world_module`]), and
@@ -46,6 +46,7 @@ pub mod builtins;
 pub mod check;
 pub mod compile;
 pub mod diag;
+pub mod dupes;
 pub mod effects;
 pub mod export;
 pub mod interp;

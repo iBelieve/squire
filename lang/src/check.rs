@@ -424,6 +424,9 @@ pub struct Checker {
     /// Why the top-level code being checked must not suspend, if it must
     /// not: a module's.
     pub top_never: Option<String>,
+    /// Whether `?` on a `Result<_, Str>` works in the top-level code: a
+    /// module's, whose `Err` fails its start with the message.
+    pub top_fails: bool,
     /// While checking for every error (`check_program_all`): the errors
     /// found so far, each with its line. A top-level statement with an
     /// error is skipped, and checking goes on with the next.
@@ -435,6 +438,13 @@ pub struct Checker {
     sites: Vec<Site>,
     /// The `await`s of this input: their lines.
     awaits: Vec<Pos>,
+    /// The places of this input's `todo()` calls: code not written yet,
+    /// which runs (and fails there), and which `squire check` lists and
+    /// CI refuses (see [`crate::diag::in_ci`]).
+    todos: Vec<Pos>,
+    /// The types `todo()` calls gave: any the code does not pin down are
+    /// `Nil` (a function whose body is only `todo()`, say).
+    todo_types: Vec<Ty>,
     /// Results of functions of this input called before their bodies
     /// were checked, unknown then, with the callee and the line.
     unknown_results: Vec<(Ty, Rc<str>, Pos)>,
@@ -706,6 +716,8 @@ impl Checker {
         self.fns.clear();
         self.sites.clear();
         self.awaits.clear();
+        self.todos.clear();
+        self.todo_types.clear();
         self.unknown_results.clear();
         self.under.clear();
         self.top_loops = 0;
@@ -1310,6 +1322,7 @@ impl Checker {
     fn clear_vars(&mut self) {
         self.subst.clear();
         self.ints.clear();
+        self.todo_types.clear();
         self.lists.clear();
         self.literals.clear();
         self.negated.clear();
@@ -1569,6 +1582,29 @@ impl Checker {
         Ok(())
     }
 
+    /// A `todo()` call, where the code being checked is. The names defined
+    /// around it count as used: the code that will use them is what is
+    /// not written yet, and the todo is reported already.
+    pub fn note_todo(&mut self) -> Ty {
+        let ty = self.fresh();
+        self.todo_types.push(ty.clone());
+        if self.todos.last() != Some(&self.pos) {
+            self.todos.push(self.pos);
+        }
+        for scope in &mut self.scopes {
+            for local in scope.values_mut() {
+                local.used = true;
+            }
+        }
+        ty
+    }
+
+    /// Where the last input's `todo()` calls are, in the order they
+    /// were checked.
+    pub fn todos(&self) -> &[Pos] {
+        &self.todos
+    }
+
     pub fn fresh(&mut self) -> Ty {
         self.subst.push(None);
         self.ints.push(false);
@@ -1627,11 +1663,16 @@ impl Checker {
     }
 
     /// Once everything is checked: integer unknowns left unsolved are
-    /// `Int`, and each literal must fit its type.
+    /// `Int`, `todo()`'s are `Nil`, and each literal must fit its type.
     fn settle_ints(&mut self) -> Checked<()> {
         for v in 0..self.subst.len() {
             if self.ints[v] && self.subst[v].is_none() {
                 self.subst[v] = Some(Ty::Int);
+            }
+        }
+        for ty in std::mem::take(&mut self.todo_types) {
+            if let Ty::Var(v) = self.resolve(&ty) {
+                self.subst[v as usize] = Some(Ty::Nil);
             }
         }
         for literal in &self.literals {
@@ -4887,7 +4928,20 @@ impl Checker {
                 let ty = self.expr(inner)?;
                 self.consume(inner, &ty)?;
                 let Some(ret) = self.fns.last().map(|f| f.ret.clone()) else {
-                    return Err("? returns early, so it works only inside a function".into());
+                    if !self.top_fails {
+                        return Err("? returns early, so it works only inside a function".into());
+                    }
+                    // A module's top-level code: an Err fails its start.
+                    return match self.concrete(&ty) {
+                        Ty::Named(name, args) if &*name == "Result" && self.unify(&args[1], &Ty::Str) => {
+                            Ok(args[0].clone())
+                        }
+                        Ty::Var(_) => Err("cannot tell the type of this, for its ?: add a type".into()),
+                        ty => Err(format!(
+                            "? in the top-level code works on a Result whose Err is a Str, which fails the start with its message, not a {}",
+                            self.display(&ty)
+                        )),
+                    };
                 };
                 match self.concrete(&ty) {
                     Ty::Named(name, args) if &*name == "Option" => {

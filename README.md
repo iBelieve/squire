@@ -78,33 +78,40 @@ sq> book.iter().map(fn(c) { match c.email { Some(e) => e, None => "{c.name} has 
 
 Redefining a function changes it for every caller at once, the malleable-system way; a global may change its *type* only while no other global uses it, so callers stay checked. Limits on steps, nesting and output stop a runaway program with an error rather than hanging the shell; if the component traps anyway, the kernel restarts it (`restart` in [`system/boot.graph`](system/boot.graph)) and the shell opens a new session. The interpreter is 335 KB of WebAssembly and compiles with Winch in about 3 s under QEMU. `:help`, `:defs`, `:show NAME`, `:type EXPR`, `:explain` and `:reset` are REPL commands; `:quit` goes back to the shell.
 
-The checker is strict enough that no linter is needed, since Squire is written mostly by agents. A local nothing uses, a `var` that never changes, a name hiding another, a value nothing takes (a dropped `Result`), code after `return`, a list changed through a `let`, and two changeable names for one list are all errors, never warnings. Every error has a stable code (`unused-name`, `frozen-list`, ...) with an explanation and a fix: `:explain` in the REPL explains the last error. On the host, `squire check` reports the errors in every definition of a file at once, each at its line and column (the checks over the whole file, such as which calls need `await`, run once those are fixed), and `--json` prints one JSON object per error for tools:
+The checker is strict enough that no linter is needed, since Squire is written mostly by agents. A local nothing uses, a `var` that never changes, a name hiding another, a value nothing takes (a dropped `Result`), code after `return`, a list changed through a `let`, and two changeable names for one list are all errors, never warnings. Every error has a stable code (`unused-name`, `frozen-list`, ...) with an explanation and a fix: `:explain` in the REPL explains the last error. On the host, `squire check` reports the errors in every definition of a file at once, each at its line and column (the checks over the whole file, such as which calls need `await`, run once those are fixed), and `--json` prints one JSON object per error for tools. Once a file has no other errors, `squire check` looks for **duplicate code**: a run of statements, 5 code lines or more, that repeats another with its local names renamed and its literals changed is an error (`duplicate-code`), whose message lists what differs, the parameters of the function to extract. The limit is fixed, with no setting; `squire health` shows how close each file is to it, listing the shorter repeats:
 
 ```sh
 cargo run -p squire-cli -- check app.sq            # app.sq:3:9: type error[unused-name]: x is never used: ...
 cargo run -p squire-cli -- check --json app.sq     # {"file":"app.sq","line":3,"col":9,"kind":"type","code":"unused-name",...}
 cargo run -p squire-cli -- explain unused-name     # why it is an error, and how to fix it
+cargo run -p squire-cli -- health app.sq           # app.sq: ok, longest repeat 3 code lines (at most 4)
 ```
 
-A **Squire file can be a component** too: its first line names the WIT world it implements, it defines a function for each function the world exports, and it calls the world's imports as static functions of a type per interface (`Console.print(...)`); an imported interface is not a value. The shell's `todo` command talks to a to-do service written that way ([`components/todo.sq`](components/todo.sq), world `squire:todo/service` in [`wit/todo.wit`](wit/todo.wit)), which `system/boot.graph` starts like any other component:
+A **Squire file can be a component** too. Its `package` line names the WIT package it defines, a `provide` block defines an interface and has its code, and `use` lines name the interfaces it calls, as static functions of a type per interface (`Todos.add(...)`); an imported interface is not a value. `provide squire:random/Entropy { ... }` serves an interface another package defines, as [`drivers/virtio-rng.sq`](drivers/virtio-rng.sq) does, and an `interface` block is a contract only, for others to serve. The shell's `todo` command talks to a to-do list written that way ([`components/todo.sq`](components/todo.sq)), which `system/boot.graph` starts like any other component:
 
 ```
-world squire:todo/service
+package squire:todo@0.1.0
 
 var items: List<Item> = []
 
-fn add(text: Str) -> Result<Item, Str> {
-    if text.len() == 0 {
-        return Err("say what to do: todo add TEXT")
+provide Todos {
+    record Item { id: U32, text: Str, done: Bool }
+
+    fn add(text: Str) -> Result<Item, Str> {
+        if text.byte_len() == 0 {
+            return Err("say what to do: todo add TEXT")
+        }
+        let item = Item { id: u32(items.len() + 1), text: text, done: false }
+        items.push(item)
+        print("added item {item.id}")
+        Ok(item)
     }
-    let item = Item { id: u32(items.len() + 1), text: text, done: false }
-    items.push(item)
-    Console.print("added item {item.id}")
-    Ok(item)
 }
 ```
 
-`tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and compiles it with the WebAssembly GC compiler, with glue for each import and export that copies Squire's GC values to and from the component model's canonical ABI ([`lang/src/compile/wit.rs`](lang/src/compile/wit.rs)), to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`), `char` is `Char` and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. The file's top-level code runs on the first call; a run-time error prints on the console and traps the component, so the kernel restarts it if its graph says so. The interpreter runs the same files the same way ([`lang/src/module.rs`](lang/src/module.rs)) as the reference the compiler is tested against: a test passes every WIT type both ways through each ([`lang/worlds`](lang/worlds)).
+The build generates the interface's WIT from the block ([`wit/gen/squire-todo.wit`](wit/gen/squire-todo.wit), checked in), so a component in any language can import it. A file can also name a hand-written WIT world on its first line instead (`world squire:console/app`), and define a function for each function the world exports.
+
+`tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and compiles it with the WebAssembly GC compiler, with glue for each import and export that copies Squire's GC values to and from the component model's canonical ABI ([`lang/src/compile/wit.rs`](lang/src/compile/wit.rs)), to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`), `char` is `Char` and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. The file's top-level code runs as the instance starts, before anything can call it: every such component exports `squire:lifecycle/lifecycle`'s `start` ([`wit/lifecycle.wit`](wit/lifecycle.wit)), which the kernel calls right after it instantiates a component that exports it, and again for each fresh instance a restart makes. An error there fails the start (init's step fails with the message) or ends the restarts, so a driver that cannot set up its device stays stopped rather than restart again and again. `?` works in that top-level code on a `Result` whose `Err` is a `Str`: an `Err` fails the start with its message, so a driver writes `let queue = open()?` and its exports use `queue` directly. A run-time error in an export prints on the console and traps the component, so the kernel restarts it if its graph says so. The interpreter runs the same files the same way ([`lang/src/module.rs`](lang/src/module.rs)) as the reference the compiler is tested against: a test passes every WIT type both ways through each ([`lang/worlds`](lang/worlds)).
 
 The network ([`wit/net.wit`](wit/net.wit)): three untrusted components, and only the last one reaches anything outside.
 
@@ -132,7 +139,7 @@ The virtio foundation: safe DMA for driver components. Every device after the UA
 - The kernel drives the **virtio-mmio transport** itself: reset, feature negotiation (the driver picks the device's own feature bits, the kernel the transport's, so no indirect descriptors), queue setup. When a driver traps or goes away, the kernel **resets the device before it frees** any buffer the device still had.
 - Devices come from the device tree's `virtio,mmio` nodes, named by type (`virtio-rng`, `virtio-rng-2`), and the graph hands one to a driver like the UART: `device <- kernel virtio-rng`. Only device types whose requests carry no addresses of their own are handed out (not a GPU or a balloon, yet). Each driver gets at most 1 MiB of buffers.
 
-The first virtio driver is **virtio-rng** ([`drivers/virtio-rng.sq`](drivers/virtio-rng.sq), now written in Squire), which serves `squire:random/entropy` ([`wit/random.wit`](wit/random.wit)); the shell's new `random` command reads from it:
+The first virtio driver is **virtio-rng** ([`drivers/virtio-rng.sq`](drivers/virtio-rng.sq), now written in Squire), which serves `squire:random/entropy` ([`system/random.sq`](system/random.sq)); the shell's new `random` command reads from it. It starts its device as it starts (its top-level code), so a device it cannot set up fails its graph step:
 
 ```
 component virtio-rng = drivers/virtio-rng.wasm
@@ -239,7 +246,7 @@ Squire is a monorepo: the kernel, the system components, the shell, built-in app
 
 ```
 kernel/      Rust no_std kernel for aarch64 (boot, memory, interrupts, Wasmtime runtime, linker, scheduler)
-wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, devices, virtio, block devices, storage, the launcher, serial ports, entropy, the network, the language's REPL, the to-do service, the shell, init, the compiler, ping, demos, the WASI adapter), and WASI 0.3's (wit/wasi)
+wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, devices, virtio, block devices, storage, the launcher, serial ports, entropy, the network, the language's REPL, the to-do service, the shell, init, the lifecycle every Squire component exports, the compiler, ping, demos, the WASI adapter), and WASI 0.3's (wit/wasi)
 components/  Base components: on-device compiler, pong, the network stack and egress, the to-do service in Squire, the WASI adapter (today); console (planned)
 drivers/     Drivers, as components: the PL011 UART, virtio entropy, virtio network and virtio disks (today)
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers, the store, HTTP)
