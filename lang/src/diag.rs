@@ -1,4 +1,5 @@
-//! Diagnostics: an error with a stable code, a line and a message, for
+//! Diagnostics: an error with a stable code, a place (a line and a
+//! column) and a message, for
 //! tools and agents that act on them (`squire check --json`), and the
 //! explanation of each code (`squire explain CODE`, `:explain CODE` in the
 //! REPL).
@@ -11,7 +12,7 @@
 use crate::ast::Block;
 use crate::check::{Checker, TypeError};
 use crate::dupes;
-use crate::lexer::SyntaxError;
+use crate::lexer::{Pos, SyntaxError};
 use crate::parser::parse;
 use crate::session::PRELUDE;
 use std::fmt::Write;
@@ -50,15 +51,20 @@ pub struct Diagnostic {
     pub kind: Kind,
     pub code: &'static str,
     pub line: u32,
+    /// The column, in characters, from 1: where on the line the code the
+    /// error is about starts (an operator's own place, for one; the
+    /// name, for `x.f`). 1 for an error about a whole line.
+    pub col: u32,
     pub message: String,
 }
 
 impl Diagnostic {
-    pub fn new(kind: Kind, line: u32, message: String) -> Diagnostic {
+    pub fn new(kind: Kind, pos: Pos, message: String) -> Diagnostic {
         Diagnostic {
             kind,
             code: classify(kind, &message).name,
-            line,
+            line: pos.line,
+            col: pos.col,
             message,
         }
     }
@@ -76,24 +82,25 @@ impl Diagnostic {
             .and_then(|r| r.split_once(": "))
             .and_then(|(n, message)| Some((n.parse().ok()?, message)));
         match numbered {
-            Some((line, message)) => Diagnostic::new(kind, line, message.to_string()),
-            None => Diagnostic::new(kind, 1, rest.to_string()),
+            Some((line, message)) => Diagnostic::new(kind, Pos::line(line), message.to_string()),
+            None => Diagnostic::new(kind, Pos::line(1), rest.to_string()),
         }
     }
 
     pub fn syntax(error: &SyntaxError) -> Diagnostic {
-        Diagnostic::new(Kind::Syntax, error.line, error.message.clone())
+        Diagnostic::new(Kind::Syntax, error.at(), error.message.clone())
     }
 
     pub fn type_error(error: &TypeError) -> Diagnostic {
-        Diagnostic::new(Kind::Type, error.line, error.message.clone())
+        Diagnostic::new(Kind::Type, error.at(), error.message.clone())
     }
 
-    /// As a person reads it: `file:3: type error[unused-name]: ...`.
+    /// As a person reads it: `file:3:7: type error[unused-name]: ...`.
     pub fn show(&self, file: &str) -> String {
         format!(
-            "{file}:{}: {} error[{}]: {}",
+            "{file}:{}:{}: {} error[{}]: {}",
             self.line,
+            self.col,
             self.kind.name(),
             self.code,
             self.message
@@ -103,9 +110,10 @@ impl Diagnostic {
     /// As one JSON object, for tools.
     pub fn json(&self, file: &str) -> String {
         format!(
-            "{{\"file\":{},\"line\":{},\"kind\":\"{}\",\"code\":\"{}\",\"message\":{}}}",
+            "{{\"file\":{},\"line\":{},\"col\":{},\"kind\":\"{}\",\"code\":\"{}\",\"message\":{}}}",
             json_str(file),
             self.line,
+            self.col,
             self.kind.name(),
             self.code,
             json_str(&self.message)
@@ -181,7 +189,7 @@ impl Checked {
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
         let mut found = self.todos.clone();
         found.extend(dupes::diagnostics(&self.source, &self.program));
-        found.sort_by_key(|d| d.line);
+        found.sort_by_key(|d| (d.line, d.col));
         found
     }
 }
@@ -192,17 +200,17 @@ pub const TODO_MESSAGE: &str = "todo() marks code not written yet: write it, the
 /// `found` with an error for each `todo()` the checker saw in the last
 /// input, in line order.
 pub fn with_todos(mut found: Vec<Diagnostic>, checker: &Checker) -> Vec<Diagnostic> {
-    for &line in checker.todos() {
-        found.push(Diagnostic::new(Kind::Type, line, TODO_MESSAGE.into()));
+    for &pos in checker.todos() {
+        found.push(Diagnostic::new(Kind::Type, pos, TODO_MESSAGE.into()));
     }
-    found.sort_by_key(|d| d.line);
+    found.sort_by_key(|d| (d.line, d.col));
     found
 }
 
 /// The error that stops a build in CI of code with a `todo()` in it, if
 /// the checker saw one in the last input.
 pub fn todo_error(checker: &Checker) -> Option<String> {
-    let line = checker.todos().first()?;
+    let line = checker.todos().first()?.line;
     Some(format!("type error: line {line}: {TODO_MESSAGE} (CI refuses it)"))
 }
 
@@ -766,16 +774,16 @@ mod tests {
 
     #[test]
     fn diagnostics_show_and_print_as_json() {
-        let d = Diagnostic::new(Kind::Type, 3, "say \"hi\"\n\tand go".into());
+        let d = Diagnostic::new(Kind::Type, Pos::new(3, 7), "say \"hi\"\n\tand go".into());
         assert_eq!(d.code, "type");
-        assert_eq!(d.show("a.sq"), "a.sq:3: type error[type]: say \"hi\"\n\tand go");
+        assert_eq!(d.show("a.sq"), "a.sq:3:7: type error[type]: say \"hi\"\n\tand go");
         assert_eq!(
             d.json("a.sq"),
-            r#"{"file":"a.sq","line":3,"kind":"type","code":"type","message":"say \"hi\"\n\tand go"}"#
+            r#"{"file":"a.sq","line":3,"col":7,"kind":"type","code":"type","message":"say \"hi\"\n\tand go"}"#
         );
         assert_eq!(json_str("\u{1}é"), "\"\\u0001é\"");
         let d = Diagnostic::from_message("type error: line 4: x is never used: use it");
-        assert_eq!((d.kind, d.line, d.code), (Kind::Type, 4, "unused-name"));
+        assert_eq!((d.kind, d.line, d.col, d.code), (Kind::Type, 4, 1, "unused-name"));
         let d = Diagnostic::from_message("syntax error: line 2: expected )");
         assert_eq!(
             (d.kind, d.line, d.code, d.message.as_str()),
@@ -805,15 +813,18 @@ mod tests {
                       let y = nope\n\
                       fn c() -> Int { y + 1 }\n\
                       fn d() -> Int { var n = 1; n }\n";
-        let found: Vec<(u32, &str)> = check_program(source).iter().map(|d| (d.line, d.code)).collect();
+        let found: Vec<(u32, u32, &str)> = check_program(source)
+            .iter()
+            .map(|d| (d.line, d.col, d.code))
+            .collect();
         // y fits anything once its line fails: c has no error of its own.
         assert_eq!(
             found,
             [
-                (1, "unused-name"),
-                (2, "type-mismatch"),
-                (3, "undefined"),
-                (5, "var-never-changes")
+                (1, 17, "unused-name"),
+                (2, 17, "type-mismatch"),
+                (3, 9, "undefined"),
+                (5, 17, "var-never-changes")
             ]
         );
         // Each use of it, whatever its type.
@@ -827,9 +838,40 @@ mod tests {
         assert_eq!(found, [(3, "unused-name"), (7, "type-mismatch")]);
         let syntax = check_program("fn f( {");
         assert_eq!(
-            (syntax.len(), syntax[0].kind, syntax[0].code),
-            (1, Kind::Syntax, "syntax")
+            (syntax.len(), syntax[0].kind, syntax[0].code, syntax[0].col),
+            (1, Kind::Syntax, "syntax", 7)
         );
         assert!(check_program("print(1)").is_empty());
+    }
+
+    #[test]
+    fn errors_point_at_the_code_they_are_about() {
+        let at = |source: &str| -> Vec<(u32, u32, &'static str)> {
+            check_program(source)
+                .iter()
+                .map(|d| (d.line, d.col, d.code))
+                .collect()
+        };
+        // An operator: where it is.
+        assert_eq!(at("let s = 1 + \"a\"\nprint(s)"), [(1, 11, "type-mismatch")]);
+        // A name, deep in an expression.
+        assert_eq!(at("print([1, 2, nope].len())"), [(1, 14, "undefined")]);
+        // A method: its name.
+        assert_eq!(at("let n = \"abc\"\n  .nope()\nprint(n)"), [(2, 4, "undefined")]);
+        // An argument of the wrong type.
+        assert_eq!(
+            at("fn f(a: Int) -> Int { a }\nprint(f(\"x\"))"),
+            [(2, 9, "type-mismatch")]
+        );
+        // In a string's code, with characters (not bytes) counted.
+        assert_eq!(at("print(\"é {nope}\")"), [(1, 11, "undefined")]);
+        // In a string inside a string's code.
+        assert_eq!(
+            at("fn f(s: Str) -> Str { s }\nprint(\"ab {f(\"{nope}\")}\")"),
+            [(2, 16, "undefined")]
+        );
+        // Syntax errors too.
+        let syntax = check_program("let x = (1 +\n  ]");
+        assert_eq!((syntax[0].line, syntax[0].col), (2, 3));
     }
 }

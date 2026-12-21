@@ -21,9 +21,9 @@
 //! `squire health` lists the shorter repeats too, so a file's distance
 //! to the limit shows before it is reached.
 
-use crate::ast::{Block, Expr, FnDef, Node, Pattern, Piece, Stmt, StmtKind, Target, TypeExpr, walk};
+use crate::ast::{At, Block, Expr, FnDef, Node, Pattern, Piece, Stmt, StmtKind, Target, TypeExpr, walk};
 use crate::diag::{Diagnostic, Kind};
-use crate::lexer::{Tok, lex};
+use crate::lexer::{Pos, Tok, lex};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
@@ -101,7 +101,7 @@ pub fn repeats(source: &str, program: &Block, min_lines: u32) -> Vec<Repeat> {
                     break;
                 }
                 hasher.add(&items[last]);
-                let (line, end) = (stmts[first].line, stmts[last].end);
+                let (line, end) = (stmts[first].pos.line, stmts[last].end);
                 let lines = code_lines.count(line, end);
                 if lines >= min_lines {
                     by_hash
@@ -186,7 +186,11 @@ pub fn diagnostics(source: &str, program: &Block) -> Vec<Diagnostic> {
         .flat_map(|repeat| {
             let original = &repeat.copies[0];
             repeat.copies.iter().filter(|c| c.new).map(move |copy| {
-                Diagnostic::new(Kind::Type, copy.line, message(repeat.lines, original, copy))
+                Diagnostic::new(
+                    Kind::Type,
+                    Pos::line(copy.line),
+                    message(repeat.lines, original, copy),
+                )
             })
         })
         .collect();
@@ -581,7 +585,7 @@ impl Items<'_> {
         }
     }
 
-    fn exprs(&mut self, what: &str, exprs: &[Expr]) {
+    fn exprs(&mut self, what: &str, exprs: &[At<Expr>]) {
         self.label(format!("{what} {}", exprs.len()));
         for expr in exprs {
             self.expr(expr);
