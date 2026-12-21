@@ -322,7 +322,9 @@ fn file_world(
     }
     let mut aliases = HashMap::new();
     let mut plain = HashMap::new();
-    let mut named = HashMap::new();
+    let mut types = HashMap::new();
+    // Each line's import in the world, and what it is for.
+    let mut external_ids = Vec::new();
     for &(one, name, alias, id, iface) in &found {
         let at = |e: String| format!("line {}: {e}", one.line);
         let times = found.iter().filter(|f| f.4 == iface).count();
@@ -335,18 +337,12 @@ fn file_world(
                 one.path(name)
             )));
         }
-        if let Some(external_id) = &one.external_id {
-            // `parse_path` allows nothing in it that a WIT string escapes.
-            text.push_str(&format!("  @external-id(\"{external_id}\")\n"));
-        }
         let path = path(resolve, id, name);
-        match alias {
+        let key = match alias {
             Some(alias) if times > 1 || one.external_id.is_some() => {
                 let wit = crate::export::wit_name(alias).map_err(at)?;
-                if let Some(line) = named.insert(alias, one.line) {
-                    return Err(at(format!("line {line} names an interface {alias} already")));
-                }
                 text.push_str(&format!("  import {wit}: {path};\n"));
+                WorldKey::Name(wit)
             }
             _ => {
                 if let Some(line) = plain.insert(iface, one.line) {
@@ -359,7 +355,16 @@ fn file_world(
                     aliases.insert(iface, alias.clone());
                 }
                 text.push_str(&format!("  import {path};\n"));
+                WorldKey::Interface(iface)
             }
+        };
+        external_ids.push((key, &one.external_id));
+        // Two interfaces under one name would be one Squire type.
+        let ty = alias.cloned().unwrap_or_else(|| type_name(name));
+        if let Some(line) = types.insert(ty.clone(), one.line) {
+            return Err(at(format!(
+                "line {line} names an interface {ty} already: give this one another name with `as`"
+            )));
         }
     }
     text.push_str("}\n");
@@ -369,6 +374,35 @@ fn file_world(
     let world = resolve
         .select_world(&[package], Some("file"))
         .map_err(|e| format!("the file's use lines: {e:#}"))?;
+    // Set here, not in the text: WIT drops an import's ID if an interface
+    // before it, whose types come from this one, has brought it already.
+    for (key, id) in external_ids {
+        let Some(WorldItem::Interface { external_id, .. }) = resolve.worlds[world].imports.get_mut(&key)
+        else {
+            unreachable!("the world imports what the lines name");
+        };
+        external_id.clone_from(id);
+    }
+    // Nor may a line name an interface as the world does another one: the
+    // console an app has.
+    for (key, item) in &resolve.worlds[world].imports {
+        let (WorldKey::Interface(_), WorldItem::Interface { id, .. }) = (key, item) else {
+            continue;
+        };
+        let iface = &resolve.interfaces[*id];
+        let Some(name) = iface.name.as_deref().map(type_name) else {
+            continue;
+        };
+        if !plain.contains_key(id)
+            && !iface.functions.is_empty()
+            && let Some(line) = types.get(&name)
+        {
+            return Err(format!(
+                "line {line}: the file has an interface {name} already, {}: give this one another name with `as`",
+                resolve.name_world_key(key)
+            ));
+        }
+    }
     // Each import of an interface has resources of its own, which one
     // Squire type cannot tell apart. (WIT may have added an import too: of
     // an interface whose types another one uses.)

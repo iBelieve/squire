@@ -1656,6 +1656,17 @@ fn a_device_import_needs_an_id() {
         );
         world(" for \"test:any\"").unwrap();
     }
+    // `Device` takes types from `Dma`, so its line brings that in as well;
+    // it is still for what its own line says.
+    let source = "use squire:virtio/Device for \"virtio:rng\"\nuse squire:virtio/Dma for \"mem\"\nlet _ = Device.features()\nlet _ = Dma.allocate(1)\n";
+    let (resolve, world, ..) = crate::wit::world_in(source, resolve, &packages).unwrap();
+    let ids: Vec<String> = resolve.worlds[world]
+        .imports
+        .iter()
+        .filter_map(|(key, item)| resolve.external_id_value(key, item))
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(&"mem".into()), "{ids:?}");
     let (resolve, packages) = world_wit();
     crate::wit::world_in("world test:abi/with-id\n", resolve, &packages).unwrap();
 }
@@ -1930,7 +1941,15 @@ fn use_lines_are_checked() {
         ),
         (
             "use test:abi/Host as A\nuse test:abi/Host as A\n",
-            "line 2: line 1 names an interface A already",
+            "line 2: line 1 names an interface A already: give this one another name with `as`",
+        ),
+        (
+            "use test:abi/Host as Waiter for \"a\"\nuse test:abi/Waiter\n",
+            "line 2: line 1 names an interface Waiter already: give this one another name with `as`",
+        ),
+        (
+            "use test:abi/Host as Console\n",
+            "line 1: the file has an interface Console already, squire:console/console@0.1.0: give this one another name with `as`",
         ),
         (
             "use test:res/Host as A\nuse test:res/Host as B\n",

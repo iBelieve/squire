@@ -11,15 +11,23 @@ package squire:launch@0.1.0;
 /// So a launcher can pass on its own capabilities, never more (devices
 /// never: a device has one driver).
 interface launcher {
+  /// An import of a component.
+  record component-import {
+    /// What links name it by: its interface's full name, or the name the
+    /// component gave the import.
+    name: string,
+    /// Its interface's full name.
+    %interface: string,
+  }
+
   /// A compiled component.
   resource component {
     /// Compile the WebAssembly component `wasm` on the device, called
     /// `name` in the log.
     compile: static func(name: string, wasm: list<u8>) -> result<component, string>;
 
-    /// Its imports, by name: an interface's full name, or the name the
-    /// component gave the import.
-    imports: func() -> list<string>;
+    /// Its imports.
+    imports: func() -> list<component-import>;
   }
 
   /// A running instance its holder started.

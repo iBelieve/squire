@@ -495,8 +495,11 @@ impl Source {
             }
             // In a package, all but main.sq are for others to use.
             let shared = !self.packages.is_empty() && (i > 0 || self.library);
-            let block = crate::parser::parse_file(&code, *base as u32 + 1, shared)
-                .map_err(|e| Wrong::Syntax(Diagnostic::syntax(&e)))?;
+            let block = crate::parser::parse_file(&code, *base as u32 + 1, shared).map_err(|e| {
+                let mut d = Diagnostic::syntax(&e);
+                d.col = crate::export::unshift(&shifts, d.line, d.col);
+                Wrong::Syntax(d)
+            })?;
             blocks.push(block);
             while text.matches('\n').count() < *base {
                 text.push('\n');

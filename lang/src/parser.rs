@@ -1279,6 +1279,19 @@ impl Parser<'_> {
                     for token in &mut tokens {
                         token.line = at.line;
                         token.col += shift;
+                        // A string in the code: its code is here too.
+                        if let Tok::Interp(pieces) = &token.tok {
+                            let placed: Vec<lexer::Piece> = pieces
+                                .iter()
+                                .map(|piece| match piece {
+                                    lexer::Piece::Code(code, inner) => {
+                                        lexer::Piece::Code(code.clone(), Pos::new(at.line, inner.col + shift))
+                                    }
+                                    text => text.clone(),
+                                })
+                                .collect();
+                            token.tok = Tok::Interp(placed.into());
+                        }
                     }
                     let mut parser = Parser {
                         source: code,

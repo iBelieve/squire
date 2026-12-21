@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use wasmtime::component::Resource;
 use wasmtime::{Result, format_err};
 
-use capabilities::squire::launch::launcher::{self, InstanceInfo};
+use capabilities::squire::launch::launcher::{self, ComponentImport, InstanceInfo};
 
 /// The most components and instances one launcher may hold at once.
 const MAX_HANDLES: usize = 16;
@@ -137,12 +137,18 @@ impl launcher::HostComponent for Guest {
         }))
     }
 
-    async fn imports(&mut self, component: Resource<Component>) -> Result<Vec<String>> {
+    async fn imports(&mut self, component: Resource<Component>) -> Result<Vec<ComponentImport>> {
         let launcher = self.launcher()?;
         let loaded = &mut launcher.components.get_mut(&component)?.0;
         // Compiled already, by `compile`.
         let imports = loaded.imports(&launcher.context).await?.unwrap_or_default();
-        Ok(imports.into_iter().map(|i| i.name).collect())
+        Ok(imports
+            .into_iter()
+            .map(|i| ComponentImport {
+                name: i.name,
+                interface: i.interface,
+            })
+            .collect())
     }
 
     async fn drop(&mut self, component: Resource<Component>) -> Result<()> {

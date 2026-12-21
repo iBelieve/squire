@@ -925,6 +925,11 @@ mod tests {
         );
         // In a string's code, with characters (not bytes) counted.
         assert_eq!(at("print(\"é {nope}\")"), [(1, 11, "undefined")]);
+        // In a string inside a string's code.
+        assert_eq!(
+            at("fn f(s: Str) -> Str { s }\nprint(\"ab {f(\"{nope}\")}\")"),
+            [(2, 16, "undefined")]
+        );
         // Syntax errors too.
         let syntax = check_program("let x = (1 +\n  ]");
         assert_eq!((syntax[0].line, syntax[0].col), (2, 3));

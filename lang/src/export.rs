@@ -73,24 +73,30 @@ pub struct Exports {
 
 /// A change [`rewrite`] made within one line, which moves what follows it
 /// on the line: the line, the column where the changed text ends in the
-/// file, and how many characters longer it made it. In order.
-pub type Shift = (u32, u32, u32);
+/// file, and how many characters longer it made it (fewer than none if
+/// shorter). In order.
+pub type Shift = (u32, u32, i64);
 
 /// The file's column for column `col` of line `line` of the rewritten
 /// text: an error's place, as the person sees the file.
 pub fn unshift(shifts: &[Shift], line: u32, col: u32) -> u32 {
+    let col = i64::from(col);
+    // How far right the rewrite moved the text before the change.
     let mut moved = 0;
     for &(_, end, longer) in shifts.iter().filter(|s| s.0 == line) {
-        if col < end + moved {
-            break;
+        let end = i64::from(end);
+        if col >= end + moved + longer {
+            // After the change.
+            moved += longer;
+            continue;
         }
-        if col < end + moved + longer {
-            // In the text the rewrite put in: where the change is.
-            return end;
+        if col >= end + moved {
+            // In the text the rewrite put in: where the change ends.
+            return end as u32;
         }
-        moved += longer;
+        break;
     }
-    col - moved
+    (col - moved).max(1) as u32
 }
 
 impl Exports {
@@ -576,7 +582,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
     edits.sort_by_key(|(start, end, _)| (*start, *end));
     for (start, end, text) in &edits {
         let old = &body[*start..*end];
-        let longer = text.chars().count().saturating_sub(old.chars().count());
+        let longer = text.chars().count() as i64 - old.chars().count() as i64;
         if old.contains('\n') || text.contains('\n') || longer == 0 {
             continue;
         }
@@ -584,7 +590,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
         exports.shifts.push((
             body[..*start].matches('\n').count() as u32 + 1,
             body[line_start..*end].chars().count() as u32 + 1,
-            longer as u32,
+            longer,
         ));
     }
     for (start, end, text) in edits.into_iter().rev() {
@@ -1171,7 +1177,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn errors_keep_their_columns_in_service_blocks() {
+    fn errors_keep_their_columns_in_provide_blocks() {
         let file = "provide Todos {\n    fn add(x: Int) -> Int { x + \"s\" }\n}\n";
         let (code, exports) = rewrite(file).unwrap();
         assert!(code.contains("fn Todos.add(x: Int)"), "{code}");
@@ -1184,6 +1190,13 @@ mod tests {
         // In what the rewrite put in: where that is.
         assert_eq!(unshift(&exports.shifts, 2, 10), 8);
         assert_eq!(unshift(&exports.shifts, 2, 5), 5);
+        // A change that makes the line shorter.
+        let file = "provide   Todos   { fn add(x: Int) -> Int { x + \"s\" } }\n";
+        let (code, exports) = rewrite(file).unwrap();
+        let found = crate::diag::check_program(&code);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let d = &found[0];
+        assert_eq!(unshift(&exports.shifts, d.line, d.col), 47, "{code}");
     }
 
     #[test]
