@@ -1,0 +1,49 @@
+// The root: the only file with code that runs by itself. Its own names and
+// the modules' can be the same (`Point`, `describe`): none knows of the
+// others' but by a use line.
+use test:abi/Host
+use shapes/{Shape, Named, describe as describe_shape, area}
+use shapes/round/Circle
+use counts/{next, Tally, limits}
+use geometry/{Point, origin, Corner as Bend, middle}
+use text/{shout, Padded}
+
+record Unit { n: Int }
+
+fn describe(p: Point) -> Str {
+    "root's: {p}"
+}
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    print(describe(origin), Unit { n: 2 })
+    print(describe_shape(Square(3)), describe_shape(Round(Circle.new(2))), area(Square(4)))
+    let next_one = next
+    print(next(), next(), next_one())
+    let tally = Tally.new()
+    tally.add(2)
+    tally.add(3)
+    print(tally, tally.total(), limits)
+    let p = Point { x: 1, y: 2 }
+    print(p, p.norm(), p.plus(Point { x: 10, ..p }), p == origin, Point.parse("4,5"))
+    print(middle(p, Point.at(5, 6)), Left(p), corner(Left(p)), corner(Right))
+    print(shout("hi"), Padded { text: "x", width: 3 }.show(), Host.echo_char('q'))
+    print(Circle.new(9).name(), shapes_of([Square(1), Round(Circle.new(1))]))
+    print(shapes_of, name_of(Square(1)))
+    match args.get(1) {
+        Some(text) => Err(shout(text)),
+        None => Ok(nil),
+    }
+}
+
+fn name_of<T: Named>(x: T) -> Str { x.name() }
+
+fn corner(c: Bend) -> Str {
+    match c {
+        Left(at) => "left at {at.x}",
+        Right => "right",
+    }
+}
+
+fn shapes_of(all: List<Shape>) -> Str {
+    all.iter().map(fn(s) { s.name() }).to_list().join("+")
+}

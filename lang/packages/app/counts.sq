@@ -1,0 +1,27 @@
+// State: a module's lets and vars are set before the root's code runs, in
+// the order the modules use each other.
+use geometry/origin
+use test:abi/Host
+
+var count = origin.x + 10
+
+pub let limits: (Int, Int) = (count, count - 5)
+
+pub fn next() -> Int {
+    count += step()
+    count
+}
+
+fn step() -> Int { Host.echo_names(["one"]).len() }
+
+pub class Tally {
+    var all: List<Int>
+}
+
+pub fn Tally.new() -> Tally { Tally { all: [] } }
+
+pub fn Tally.add(self, n: Int) { self.keep(n) }
+
+fn Tally.keep(self, n: Int) { self.all.push(n) }
+
+pub fn Tally.total(self) -> Int { self.all.iter().sum() }

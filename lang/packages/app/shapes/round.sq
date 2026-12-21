@@ -1,0 +1,15 @@
+use shapes/Named
+use counts/limits
+
+pub class Circle { r: Int }
+
+pub fn Circle.new(r: Int) -> Circle {
+    Circle { r: min(r, limits.1) }
+}
+
+impl Named for Circle {
+    fn name(self) -> Str { "circle {self.r}" }
+}
+
+/// Of the square around it.
+pub fn area(c: Circle) -> Int { 4 * c.r * c.r }

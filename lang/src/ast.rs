@@ -202,6 +202,9 @@ pub struct Block {
 pub struct Stmt {
     pub pos: Pos,
     pub end: u32,
+    /// Whether it is marked `pub`: other files can use what it defines
+    /// ([`crate::package`]).
+    pub public: bool,
     pub kind: StmtKind,
 }
 

@@ -33,6 +33,7 @@ use crate::ast::{
 use crate::builtins;
 use crate::effects::{self, Effects, Why};
 use crate::interp::is_place;
+use crate::package::own_name;
 use crate::types::{Bounds, Eff, Scheme, Ty, Width};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -424,6 +425,8 @@ pub struct Checker {
     /// Why the top-level code being checked must not suspend, if it must
     /// not: a module's.
     pub top_never: Option<String>,
+    /// The methods only their own file can call, in a package.
+    pub private: crate::package::Private,
     /// Whether `?` on a `Result<_, Str>` works in the top-level code: a
     /// module's, whose `Err` fails its start with the message.
     pub top_fails: bool,
@@ -2198,7 +2201,7 @@ impl Checker {
     }
 
     fn define(&mut self, name: &Rc<str>, ty: Ty, kind: Kind) -> Checked<()> {
-        if builtins::find(name).is_some() {
+        if builtins::find(own_name(name)).is_some() {
             return Err(format!("{name} is built in: pick another name"));
         }
         if let Some((key, method)) = name.split_once('.') {
@@ -2620,10 +2623,10 @@ impl Checker {
                 return Err("traits are defined at the top level, not inside a block".into());
             }
             let name = &def.name;
-            if BUILT_IN_TYPES.contains(&&**name) || &**name == "Self" {
+            if BUILT_IN_TYPES.contains(&own_name(name)) || own_name(name) == "Self" {
                 return Err(format!("{name} is built in: pick another name"));
             }
-            if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            if !own_name(name).starts_with(|c: char| c.is_ascii_uppercase()) {
                 return Err(format!(
                     "trait names start with a capital letter, like {}",
                     capitalize(name)
@@ -3049,7 +3052,7 @@ impl Checker {
                 _ => None,
             })
             .collect();
-        let capital = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase());
+        let capital = |name: &str| own_name(name).starts_with(|c: char| c.is_ascii_uppercase());
         for (stmt, def) in &defs {
             self.pos = stmt.pos;
             if !self.scopes.is_empty() {
@@ -3058,7 +3061,7 @@ impl Checker {
                 );
             }
             let name = &def.name;
-            if BUILT_IN_TYPES.contains(&&**name) {
+            if BUILT_IN_TYPES.contains(&own_name(name)) {
                 return Err(format!("{name} is built in: pick another name"));
             }
             if !capital(name) {
@@ -3070,7 +3073,7 @@ impl Checker {
             if let Some(owner) = self.case_type(name) {
                 return Err(format!("{name} is a case of {owner}: pick another name"));
             }
-            if &**name == "Self" {
+            if own_name(name) == "Self" {
                 return Err(format!("{name} is built in: pick another name"));
             }
             if self.traits.contains_key(name) {
@@ -3385,7 +3388,7 @@ impl Checker {
             TypeBody::Enum(cases) => {
                 let mut out = Vec::new();
                 for (case, te) in cases {
-                    if !case.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    if !own_name(case).starts_with(|c: char| c.is_ascii_uppercase()) {
                         return Err(format!(
                             "case names start with a capital letter, like {}",
                             capitalize(case)
@@ -3394,7 +3397,7 @@ impl Checker {
                     if let Some(owner) = self.case_type(case) {
                         return Err(format!("{case} is already a case of {owner}: pick another name"));
                     }
-                    if self.globals.contains_key(case) || builtins::find(case).is_some() {
+                    if self.globals.contains_key(case) || builtins::find(own_name(case)).is_some() {
                         return Err(format!("{case} is already defined: pick another name"));
                     }
                     self.cases.insert(case.clone(), def.name.clone());
@@ -5378,6 +5381,7 @@ impl Checker {
                 ));
             }
             if !static_fn && let Some(scheme) = self.scheme_of(&method) {
+                self.visible(&method)?;
                 let ty = self.instantiate(&scheme, &method);
                 self.note_callee(call, &ty);
                 let owns = self.owns_of(&method);
@@ -5524,6 +5528,16 @@ impl Checker {
         Ok((**ret).clone())
     }
 
+    /// Fail if the method `f` is another file's own.
+    fn visible(&self, f: &str) -> Checked<()> {
+        match self.private.get(f) {
+            Some(lines) if !lines.contains(&self.pos.line) => Err(format!(
+                "{f} is private to the file it is in: mark it pub there to call it here"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// `ty_name.name(args)`: the static function `fn Type.name(...)`.
     fn static_call(
         &mut self,
@@ -5547,6 +5561,7 @@ impl Checker {
                 ));
             }
         }
+        self.visible(&f)?;
         let scheme = self.scheme_of(&f).expect("defined");
         let ty = self.instantiate(&scheme, &f);
         self.note_callee(call, &ty);

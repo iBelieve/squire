@@ -1,0 +1,19 @@
+pub record Point { x: Int, y: Int }
+
+pub enum Corner {
+    Left(Point),
+    Right,
+}
+
+pub fn Point.at(x: Int, y: Int) -> Point { Point { x: x, y: y } }
+
+pub fn Point.norm(self) -> Int { self.x.abs() + self.y.abs() }
+
+pub fn Point.plus(self, other: Point) -> Point {
+    Point { x: self.x + other.x, y: self.y + other.y }
+}
+
+pub fn half_way(a: Point, b: Point) -> Point {
+    let sum = a.plus(b)
+    Point { x: sum.x / 2, y: sum.y / 2 }
+}

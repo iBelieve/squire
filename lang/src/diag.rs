@@ -13,8 +13,10 @@ use crate::ast::Block;
 use crate::check::{Checker, TypeError};
 use crate::dupes;
 use crate::lexer::{Pos, SyntaxError};
+use crate::package::{Source, Wrong};
 use crate::parser::parse;
 use crate::session::PRELUDE;
+use std::collections::HashSet;
 use std::fmt::Write;
 
 /// A kind of error, named so that it never changes.
@@ -95,6 +97,11 @@ impl Diagnostic {
         Diagnostic::new(Kind::Type, error.at(), error.message.clone())
     }
 
+    /// As text, without a file: `type error: line 3: ...`.
+    pub fn text(&self) -> String {
+        format!("{} error: line {}: {}", self.kind.name(), self.line, self.message)
+    }
+
     /// As a person reads it: `file:3:7: type error[unused-name]: ...`.
     pub fn show(&self, file: &str) -> String {
         format!(
@@ -145,20 +152,23 @@ pub fn json_str(text: &str) -> String {
 /// a syntax error alone, or every type error, in line order.
 /// Then, once it has no other errors, every repeat of
 /// [`dupes::LIMIT`] code lines or more ([`dupes`]).
-pub fn check_program(source: &str) -> Vec<Diagnostic> {
+pub fn check_program(source: impl Into<Source>) -> Vec<Diagnostic> {
     match checked_program(source) {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     }
 }
 
-/// `source`, a program, parsed and checked; or its errors (a syntax
+/// `source`, a program (or a library), parsed and checked; or its errors (a syntax
 /// error alone, or every type error and `todo()`, in line order).
-pub fn checked_program(source: &str) -> Result<Checked, Vec<Diagnostic>> {
-    let program = parse(source).map_err(|e| vec![Diagnostic::syntax(&e)])?;
+pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnostic>> {
+    let source = source.into();
+    let read = source.read(&HashSet::new()).map_err(Wrong::diagnostics)?;
+    let program = read.block;
     let prelude = parse(PRELUDE).expect("the prelude parses");
     let mut checker = Checker::default();
     checker.check_program(&prelude).expect("the prelude checks");
+    checker.private = read.private;
     let found = match checker.check_program_all(&program) {
         Ok(_) => Vec::new(),
         Err(errors) => errors.iter().map(Diagnostic::type_error).collect(),
@@ -168,8 +178,8 @@ pub fn checked_program(source: &str) -> Result<Checked, Vec<Diagnostic>> {
         return Err(found);
     }
     Ok(Checked {
-        source: source.to_string(),
-        program,
+        source: read.text,
+        program: source.own_code(program),
         todos: found,
     })
 }
@@ -302,6 +312,56 @@ static CODES: &[Code] = &[
                   let a = total(prices)   // not the same loop written out twice\n\
                   let b = total(taxes)",
         patterns: &["code lines; a repeat may have at most"],
+    },
+    Code {
+        name: "private-item",
+        title: "a name another file keeps to itself",
+        explain: "What a package's file defines is its own, unless it is marked pub: then the package's other\n\
+                  files can use it, by a use line (use url/Url), and call its pub methods. A library offers\n\
+                  only what its lib.sq marks pub or passes on (pub use url/Url).\n\n\
+                  pub record Url { host: Str }\n\
+                  pub fn Url.parse(text: Str) -> Url { ... }",
+        patterns: &["is private to", "mark it pub", "nothing in it is pub"],
+    },
+    Code {
+        name: "module-use",
+        title: "a use line that names nothing usable, or a name no use line brings",
+        explain: "In a package (a folder with a file named package), a file names what it takes from another:\n\
+                  use commands/ls/run takes the item run of commands/ls.sq, always by the whole path from the\n\
+                  package's folder. main.sq (lib.sq in a library) is the root: it uses the others, and none\n\
+                  uses it. A line naming something the file never uses is an error.",
+        patterns: &[
+            "there is no module",
+            "a use line",
+            "the use line",
+            "this line out",
+            "has no item",
+            "is already a name in this file",
+            "is a case of both",
+            "which brings its cases along",
+            "the root, which",
+            "is an interface this file does not use",
+            "a package calls an interface the same",
+            "a package uses one",
+            "only a library's lib.sq passes on",
+            "and only what its lib.sq offers",
+        ],
+    },
+    Code {
+        name: "package-rules",
+        title: "something a package's file cannot do",
+        explain: "Only main.sq has code that runs by itself: the other files define things. A library's files\n\
+                  work with what they are passed, naming no interface of their own. A package gives methods to\n\
+                  its own types (a program's, to built-in ones too), and a trait to a type when one of the two\n\
+                  is its own, so two packages never do the same thing to one type.",
+        patterns: &[
+            "a module's top level only defines",
+            "a library uses no interfaces",
+            "a library cannot name",
+            "only a package's main.sq names a world",
+            "is not this package's",
+            "neither is this package's",
+        ],
     },
     Code {
         name: "todo",
