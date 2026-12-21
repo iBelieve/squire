@@ -261,7 +261,7 @@ impl FnGen {
             return suspends(&self.concrete(ty));
         }
         let (name, first) = match e {
-            Expr::Call(callee, args, _) => match &**callee {
+            Expr::Call(callee, args, _) => match &callee.node {
                 Expr::Var(name) => (name.clone(), args.first()),
                 callee => return suspends(&self.ty(c, callee)),
             },

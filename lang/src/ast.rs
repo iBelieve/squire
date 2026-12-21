@@ -1,9 +1,36 @@
 //! The syntax tree the parser builds and the interpreter walks.
 
+pub use crate::lexer::Pos;
 use crate::types::Width;
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::ops::Deref;
 use std::rc::Rc;
+
+/// A node of the tree and where it is: where an error about it points.
+/// For most expressions that is where they start; for an operator
+/// (`a + b`, `!a`, `x?`, `xs[i]`) it is the operator, and for `x.f` and
+/// `x.f(args)` it is the name `f`. It derefs to the node, so code that
+/// does not need the place can take `&Expr`.
+#[derive(Debug)]
+pub struct At<T> {
+    pub pos: Pos,
+    pub node: T,
+}
+
+impl<T> At<T> {
+    pub fn new(pos: Pos, node: T) -> At<T> {
+        At { pos, node }
+    }
+}
+
+impl<T> Deref for At<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.node
+    }
+}
 
 #[derive(Debug)]
 pub enum Expr {
@@ -17,41 +44,41 @@ pub enum Expr {
     Char(char),
     Str(Rc<str>),
     /// `[a, b]`, and whether its items are resources (the checker says).
-    List(Vec<Expr>, Rc<Cell<bool>>),
+    List(Vec<At<Expr>>, Rc<Cell<bool>>),
     Var(Rc<str>),
-    Unary(UnOp, Box<Expr>),
+    Unary(UnOp, Box<At<Expr>>),
     /// `await f(x)`: the calls in it may suspend. The checker requires it
     /// exactly where they can; it changes nothing when the code runs.
-    Await(Box<Expr>),
-    Binary(BinOp, Box<Expr>, Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
-    Range(Box<Expr>, Box<Expr>),
+    Await(Box<At<Expr>>),
+    Binary(BinOp, Box<At<Expr>>, Box<At<Expr>>),
+    And(Box<At<Expr>>, Box<At<Expr>>),
+    Or(Box<At<Expr>>, Box<At<Expr>>),
+    Range(Box<At<Expr>>, Box<At<Expr>>),
     /// `f(args)`. Calling a type's name, `Counter(args)`, runs its static
     /// function `new`: the checker notes its global name (`Counter.new`).
-    Call(Box<Expr>, Vec<Expr>, RefCell<Option<Rc<str>>>),
+    Call(Box<At<Expr>>, Vec<At<Expr>>, RefCell<Option<Rc<str>>>),
     /// `x.f(args)`: the method `f` of `x`'s type (`fn Type.f(self, ...)`),
     /// or else the built-in `f(x, args)`; or `Type.f(args)`, a static
     /// function (`fn Type.f(...)`, no self). The checker notes which, so
     /// that the code runs what it was checked against.
-    Method(Box<Expr>, Rc<str>, Vec<Expr>, RefCell<Callee>),
-    Index(Box<Expr>, Box<Expr>),
+    Method(Box<At<Expr>>, Rc<str>, Vec<At<Expr>>, RefCell<Callee>),
+    Index(Box<At<Expr>>, Box<At<Expr>>),
     Block(Block),
-    If(Box<Expr>, Block, Option<Box<Expr>>),
-    While(Box<Expr>, Block),
-    For(Rc<str>, Box<Expr>, Rc<Block>),
+    If(Box<At<Expr>>, Block, Option<Box<At<Expr>>>),
+    While(Box<At<Expr>>, Block),
+    For(Rc<str>, Box<At<Expr>>, Rc<Block>),
     Fn(Rc<FnDef>),
     /// `"a {x} b"`.
     Interp(Vec<Piece>),
     /// `Name { field: value, ..base }`.
-    Record(Rc<str>, Vec<(Rc<str>, Expr)>, Option<Box<Expr>>),
+    Record(Rc<str>, Vec<(Rc<str>, At<Expr>)>, Option<Box<At<Expr>>>),
     /// `x.field`.
-    Field(Box<Expr>, Rc<str>),
-    Match(Box<Expr>, Vec<Arm>),
+    Field(Box<At<Expr>>, Rc<str>),
+    Match(Box<At<Expr>>, Vec<Arm>),
     /// `x?`: the value in a `Some` or `Ok`, or return the `None` or `Err`.
-    Try(Box<Expr>),
+    Try(Box<At<Expr>>),
     /// `(a, b)`: a tuple, of two or more values.
-    Tuple(Vec<Expr>),
+    Tuple(Vec<At<Expr>>),
 }
 
 /// What `x.f(args)` calls, as the checker chose it.
@@ -75,15 +102,16 @@ pub enum Callee {
 #[derive(Debug)]
 pub enum Piece {
     Text(Rc<str>),
-    Code(Expr),
+    Code(At<Expr>),
 }
 
 /// `pattern => body`, in a match.
 #[derive(Debug)]
 pub struct Arm {
     pub pattern: Pattern,
-    pub body: Expr,
-    pub line: u32,
+    pub body: At<Expr>,
+    /// Where its pattern starts.
+    pub pos: Pos,
 }
 
 #[derive(Debug)]
@@ -169,10 +197,10 @@ pub struct Block {
     pub stmts: Vec<Stmt>,
 }
 
-/// A statement, the line it starts on and the line it ends on.
+/// A statement, where it starts and the line it ends on.
 #[derive(Debug)]
 pub struct Stmt {
-    pub line: u32,
+    pub pos: Pos,
     pub end: u32,
     pub kind: StmtKind,
 }
@@ -181,10 +209,10 @@ pub struct Stmt {
 pub enum StmtKind {
     /// `let name = value`, or `var name = value` (`mutable`), which can
     /// be assigned again.
-    Let(Rc<str>, Option<TypeExpr>, Expr, Mutable),
+    Let(Rc<str>, Option<TypeExpr>, At<Expr>, Mutable),
     /// `let (a, b) = value`: a tuple taken apart. The pattern is a
     /// [`Pattern::Tuple`] of names, `_`s and tuples, so it always fits.
-    Unpack(Pattern, Expr),
+    Unpack(Pattern, At<Expr>),
     /// `record`, `class`, `resource` or `enum`.
     Type(Rc<TypeDef>),
     /// `trait Name { ... }`.
@@ -194,14 +222,14 @@ pub enum StmtKind {
     /// `fn name(...) { ... }`.
     Fn(Rc<FnDef>),
     /// `target = value`, or `target op= value`.
-    Assign(Target, Option<BinOp>, Expr),
-    Return(Option<Expr>),
+    Assign(Target, Option<BinOp>, At<Expr>),
+    Return(Option<At<Expr>>),
     /// `yield value`: in a function whose result is an `Iter`, the next
     /// item of the iterator it makes.
-    Yield(Expr),
+    Yield(At<Expr>),
     Break,
     Continue,
-    Expr(Expr),
+    Expr(At<Expr>),
 }
 
 /// Whether a variable can be assigned: defined by `var`, not `let`.
@@ -223,7 +251,7 @@ pub struct TypeDef {
     pub bounds: Vec<Vec<Rc<str>>>,
     pub body: TypeBody,
     pub source: Rc<str>,
-    pub line: u32,
+    pub pos: Pos,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -246,7 +274,7 @@ pub struct TraitDef {
     pub name: Rc<str>,
     pub methods: Vec<TraitMethod>,
     pub source: Rc<str>,
-    pub line: u32,
+    pub pos: Pos,
 }
 
 #[derive(Debug)]
@@ -272,7 +300,7 @@ pub struct ImplDef {
     pub args: Vec<Rc<str>>,
     pub methods: Vec<Rc<FnDef>>,
     pub source: Rc<str>,
-    pub line: u32,
+    pub pos: Pos,
 }
 
 impl ImplDef {
@@ -289,9 +317,9 @@ impl ImplDef {
 #[derive(Debug)]
 pub enum Target {
     Var(Rc<str>),
-    Index(Expr, Expr),
+    Index(At<Expr>, At<Expr>),
     /// `x.field`: a class's `var` field.
-    Field(Expr, Rc<str>),
+    Field(At<Expr>, Rc<str>),
 }
 
 /// A function: named by a `fn` statement, or a value (`fn(x) { ... }`).
@@ -311,8 +339,8 @@ pub struct FnDef {
     pub body: Block,
     /// The function's own source text, for `:show`.
     pub source: Rc<str>,
-    /// The line it starts on.
-    pub line: u32,
+    /// Where it starts.
+    pub pos: Pos,
 }
 
 impl FnDef {
@@ -391,7 +419,7 @@ pub fn yields(block: &Block) -> bool {
 pub fn calls(block: &Block) -> Vec<Rc<str>> {
     let mut out = Vec::new();
     walk(block, true, &mut |node| match node {
-        Node::Expr(Expr::Call(callee, _, new)) => match (&**callee, &*new.borrow()) {
+        Node::Expr(Expr::Call(callee, _, new)) => match (&callee.node, &*new.borrow()) {
             (_, Some(f)) => out.push(f.clone()),
             (Expr::Var(name), None) => out.push(name.clone()),
             _ => {}

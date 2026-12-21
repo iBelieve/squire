@@ -47,10 +47,10 @@
 //! `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`.
 
 use crate::ast::{
-    Arm, BinOp, Block, Expr, FnDef, ImplDef, Mutable, Param, Pattern, Piece, Stmt, StmtKind, Target,
+    Arm, At, BinOp, Block, Expr, FnDef, ImplDef, Mutable, Param, Pattern, Piece, Stmt, StmtKind, Target,
     TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
-use crate::lexer::{self, SyntaxError, Tok, Token, lex};
+use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex};
 use std::rc::Rc;
 
 /// How deeply expressions and blocks may nest, so that parsing (and
@@ -93,6 +93,11 @@ impl Parser<'_> {
         self.tokens[self.at].line
     }
 
+    /// Where the current token starts.
+    fn pos(&self) -> Pos {
+        self.tokens[self.at].at()
+    }
+
     fn next(&mut self) -> Tok {
         let tok = self.tokens[self.at].tok.clone();
         if tok != Tok::Eof {
@@ -128,6 +133,7 @@ impl Parser<'_> {
     fn error(&self, message: String) -> SyntaxError {
         SyntaxError {
             line: self.line(),
+            col: self.tokens[self.at].col,
             message,
             incomplete: *self.peek() == Tok::Eof,
         }
@@ -167,11 +173,7 @@ impl Parser<'_> {
     fn nest(&mut self) -> Parsed<()> {
         self.nesting += 1;
         if self.nesting > MAX_NESTING {
-            return Err(SyntaxError {
-                line: self.line(),
-                message: format!("nested more than {MAX_NESTING} deep"),
-                incomplete: false,
-            });
+            return Err(self.wrong(format!("nested more than {MAX_NESTING} deep")));
         }
         Ok(())
     }
@@ -203,11 +205,11 @@ impl Parser<'_> {
     }
 
     fn stmt(&mut self) -> Parsed<Stmt> {
-        let line = self.line();
+        let pos = self.pos();
         let kind = self.stmt_kind()?;
         // The line of its last token.
-        let end = self.tokens[self.at.saturating_sub(1)].line.max(line);
-        Ok(Stmt { line, end, kind })
+        let end = self.tokens[self.at.saturating_sub(1)].line.max(pos.line);
+        Ok(Stmt { pos, end, kind })
     }
 
     fn stmt_kind(&mut self) -> Parsed<StmtKind> {
@@ -268,7 +270,6 @@ impl Parser<'_> {
                 Ok(StmtKind::Continue)
             }
             _ => {
-                let line = self.line();
                 let expr = self.expr()?;
                 let op = match self.peek() {
                     Tok::Assign => None,
@@ -285,13 +286,14 @@ impl Parser<'_> {
                 };
                 self.next();
                 self.skip_newlines();
-                let target = match expr {
+                let target = match expr.node {
                     Expr::Var(name) => Target::Var(name),
                     Expr::Index(list, index) => Target::Index(*list, *index),
                     Expr::Field(base, field) => Target::Field(*base, field),
                     _ => {
                         return Err(SyntaxError {
-                            line,
+                            line: expr.pos.line,
+                            col: expr.pos.col,
                             message: "can only assign to a variable, an element or a field, like x, xs[i] or c.count"
                                 .into(),
                             incomplete: false,
@@ -307,7 +309,7 @@ impl Parser<'_> {
     /// at the keyword.
     fn type_def(&mut self) -> Parsed<Rc<TypeDef>> {
         let start = self.tokens[self.at].pos;
-        let line = self.line();
+        let pos = self.pos();
         let keyword = self.next();
         let resource = keyword == Tok::Resource;
         let class = keyword == Tok::Class || resource;
@@ -370,7 +372,7 @@ impl Parser<'_> {
                 TypeBody::Enum(cases)
             },
             source: self.source[start..end].into(),
-            line,
+            pos,
         }))
     }
 
@@ -444,7 +446,7 @@ impl Parser<'_> {
     /// `fn [NAME] (params) [-> type] block`, at `fn`.
     fn function(&mut self) -> Parsed<Rc<FnDef>> {
         let start = self.tokens[self.at].pos;
-        let line = self.line();
+        let pos = self.pos();
         self.expect(&Tok::Fn)?;
         let mut name = match self.peek() {
             Tok::Ident(_) => Some(self.name()?),
@@ -484,7 +486,7 @@ impl Parser<'_> {
             ret,
             body,
             source: self.source[start..end].into(),
-            line,
+            pos,
         }))
     }
 
@@ -585,7 +587,7 @@ impl Parser<'_> {
     /// `trait NAME { fn ... }`, at `trait`.
     fn trait_def(&mut self) -> Parsed<Rc<TraitDef>> {
         let start = self.tokens[self.at].pos;
-        let line = self.line();
+        let pos = self.pos();
         self.expect(&Tok::Trait)?;
         let name = self.name()?;
         self.expect(&Tok::LBrace)?;
@@ -611,14 +613,14 @@ impl Parser<'_> {
             name,
             methods,
             source: self.source[start..end].into(),
-            line,
+            pos,
         }))
     }
 
     /// `impl [<T: Trait>] TRAIT for TYPE [<T>] { fn ... }`, at `impl`.
     fn impl_def(&mut self) -> Parsed<Rc<ImplDef>> {
         let start = self.tokens[self.at].pos;
-        let line = self.line();
+        let pos = self.pos();
         self.expect(&Tok::Impl)?;
         let mut generics = Vec::new();
         let mut bounds = Vec::new();
@@ -678,7 +680,7 @@ impl Parser<'_> {
             args,
             methods,
             source: self.source[start..end].into(),
-            line,
+            pos,
         }))
     }
 
@@ -695,7 +697,7 @@ impl Parser<'_> {
         need_body: bool,
     ) -> Parsed<(Rc<FnDef>, bool)> {
         let start = self.tokens[self.at].pos;
-        let line = self.line();
+        let pos = self.pos();
         self.expect(&Tok::Fn)?;
         let name = self.name()?;
         let mut generics = generics.to_vec();
@@ -725,38 +727,42 @@ impl Parser<'_> {
                 ret,
                 body: body.unwrap_or_default(),
                 source: self.source[start..end].trim_end().into(),
-                line,
+                pos,
             }),
             has_body,
         ))
     }
 
-    fn expr(&mut self) -> Parsed<Expr> {
+    fn expr(&mut self) -> Parsed<At<Expr>> {
         self.nest()?;
         let expr = self.or();
         self.nesting -= 1;
         expr
     }
 
-    fn or(&mut self) -> Parsed<Expr> {
+    fn or(&mut self) -> Parsed<At<Expr>> {
         let mut left = self.and()?;
-        while self.eat(&Tok::OrOr) {
+        while *self.peek() == Tok::OrOr {
+            let pos = self.pos();
+            self.next();
             self.skip_newlines();
-            left = Expr::Or(Box::new(left), Box::new(self.and()?));
+            left = At::new(pos, Expr::Or(Box::new(left), Box::new(self.and()?)));
         }
         Ok(left)
     }
 
-    fn and(&mut self) -> Parsed<Expr> {
+    fn and(&mut self) -> Parsed<At<Expr>> {
         let mut left = self.comparison()?;
-        while self.eat(&Tok::AndAnd) {
+        while *self.peek() == Tok::AndAnd {
+            let pos = self.pos();
+            self.next();
             self.skip_newlines();
-            left = Expr::And(Box::new(left), Box::new(self.comparison()?));
+            left = At::new(pos, Expr::And(Box::new(left), Box::new(self.comparison()?)));
         }
         Ok(left)
     }
 
-    fn comparison(&mut self) -> Parsed<Expr> {
+    fn comparison(&mut self) -> Parsed<At<Expr>> {
         let left = self.range()?;
         let op = match self.peek() {
             Tok::Eq => BinOp::Eq,
@@ -767,6 +773,7 @@ impl Parser<'_> {
             Tok::Ge => BinOp::Ge,
             _ => return Ok(left),
         };
+        let pos = self.pos();
         self.next();
         self.skip_newlines();
         let right = self.range()?;
@@ -776,14 +783,19 @@ impl Parser<'_> {
         ) {
             return Err(self.error("comparisons do not chain: use && between them".into()));
         }
-        Ok(Expr::Binary(op, Box::new(left), Box::new(right)))
+        Ok(At::new(pos, Expr::Binary(op, Box::new(left), Box::new(right))))
     }
 
-    fn range(&mut self) -> Parsed<Expr> {
+    fn range(&mut self) -> Parsed<At<Expr>> {
         let left = self.bit_or()?;
-        if self.eat(&Tok::DotDot) {
+        if *self.peek() == Tok::DotDot {
+            let pos = self.pos();
+            self.next();
             self.skip_newlines();
-            return Ok(Expr::Range(Box::new(left), Box::new(self.bit_or()?)));
+            return Ok(At::new(
+                pos,
+                Expr::Range(Box::new(left), Box::new(self.bit_or()?)),
+            ));
         }
         Ok(left)
     }
@@ -791,34 +803,39 @@ impl Parser<'_> {
     // Bit operators bind tighter than comparisons, as in Rust:
     // `flags & MASK == 0` is `(flags & MASK) == 0`.
 
-    fn bit_or(&mut self) -> Parsed<Expr> {
+    fn bit_or(&mut self) -> Parsed<At<Expr>> {
         self.binary_level(&[(Tok::Pipe, BinOp::BitOr)], Self::bit_xor)
     }
 
-    fn bit_xor(&mut self) -> Parsed<Expr> {
+    fn bit_xor(&mut self) -> Parsed<At<Expr>> {
         self.binary_level(&[(Tok::Caret, BinOp::BitXor)], Self::bit_and)
     }
 
-    fn bit_and(&mut self) -> Parsed<Expr> {
+    fn bit_and(&mut self) -> Parsed<At<Expr>> {
         self.binary_level(&[(Tok::Amp, BinOp::BitAnd)], Self::shift)
     }
 
-    fn shift(&mut self) -> Parsed<Expr> {
+    fn shift(&mut self) -> Parsed<At<Expr>> {
         self.binary_level(&[(Tok::Shl, BinOp::Shl), (Tok::Shr, BinOp::Shr)], Self::sum)
     }
 
     /// Operands from `next`, joined left to right by the operators `ops`.
-    fn binary_level(&mut self, ops: &[(Tok, BinOp)], next: fn(&mut Self) -> Parsed<Expr>) -> Parsed<Expr> {
+    fn binary_level(
+        &mut self,
+        ops: &[(Tok, BinOp)],
+        next: fn(&mut Self) -> Parsed<At<Expr>>,
+    ) -> Parsed<At<Expr>> {
         let mut left = next(self)?;
         while let Some((_, op)) = ops.iter().find(|(tok, _)| tok == self.peek()) {
+            let pos = self.pos();
             self.next();
             self.skip_newlines();
-            left = Expr::Binary(*op, Box::new(left), Box::new(next(self)?));
+            left = At::new(pos, Expr::Binary(*op, Box::new(left), Box::new(next(self)?)));
         }
         Ok(left)
     }
 
-    fn sum(&mut self) -> Parsed<Expr> {
+    fn sum(&mut self) -> Parsed<At<Expr>> {
         let mut left = self.product()?;
         loop {
             let op = match self.peek() {
@@ -826,13 +843,14 @@ impl Parser<'_> {
                 Tok::Minus => BinOp::Sub,
                 _ => return Ok(left),
             };
+            let pos = self.pos();
             self.next();
             self.skip_newlines();
-            left = Expr::Binary(op, Box::new(left), Box::new(self.product()?));
+            left = At::new(pos, Expr::Binary(op, Box::new(left), Box::new(self.product()?)));
         }
     }
 
-    fn product(&mut self) -> Parsed<Expr> {
+    fn product(&mut self) -> Parsed<At<Expr>> {
         let mut left = self.unary()?;
         loop {
             let op = match self.peek() {
@@ -841,13 +859,15 @@ impl Parser<'_> {
                 Tok::Percent => BinOp::Rem,
                 _ => return Ok(left),
             };
+            let pos = self.pos();
             self.next();
             self.skip_newlines();
-            left = Expr::Binary(op, Box::new(left), Box::new(self.unary()?));
+            left = At::new(pos, Expr::Binary(op, Box::new(left), Box::new(self.unary()?)));
         }
     }
 
-    fn unary(&mut self) -> Parsed<Expr> {
+    fn unary(&mut self) -> Parsed<At<Expr>> {
+        let pos = self.pos();
         let op = match self.peek() {
             Tok::Minus => UnOp::Neg,
             Tok::Bang => UnOp::Not,
@@ -856,7 +876,7 @@ impl Parser<'_> {
                 self.nest()?;
                 let operand = self.unary()?;
                 self.nesting -= 1;
-                return Ok(Expr::Await(Box::new(operand)));
+                return Ok(At::new(pos, Expr::Await(Box::new(operand))));
             }
             _ => return self.postfix(),
         };
@@ -865,13 +885,13 @@ impl Parser<'_> {
         let operand = self.unary()?;
         self.nesting -= 1;
         // `-128` is one number, so it can be an S8.
-        if let (UnOp::Neg, Expr::Int(n, _)) = (op, &operand) {
-            return Ok(Expr::int(-n));
+        if let (UnOp::Neg, Expr::Int(n, _)) = (op, &operand.node) {
+            return Ok(At::new(pos, Expr::int(-n)));
         }
-        Ok(Expr::Unary(op, Box::new(operand)))
+        Ok(At::new(pos, Expr::Unary(op, Box::new(operand))))
     }
 
-    fn args(&mut self, end: &Tok) -> Parsed<Vec<Expr>> {
+    fn args(&mut self, end: &Tok) -> Parsed<Vec<At<Expr>>> {
         let no_record = std::mem::replace(&mut self.no_record, false);
         let mut args = Vec::new();
         while self.peek() != end {
@@ -886,14 +906,14 @@ impl Parser<'_> {
     }
 
     /// An expression where `Name {` starts a block, not a record.
-    fn head(&mut self) -> Parsed<Expr> {
+    fn head(&mut self) -> Parsed<At<Expr>> {
         let no_record = std::mem::replace(&mut self.no_record, true);
         let expr = self.expr();
         self.no_record = no_record;
         expr
     }
 
-    fn postfix(&mut self) -> Parsed<Expr> {
+    fn postfix(&mut self) -> Parsed<At<Expr>> {
         let mut expr = self.primary()?;
         let mut depth = 0;
         loop {
@@ -901,35 +921,42 @@ impl Parser<'_> {
             if *self.peek() == Tok::Newline && *self.peek_past_newlines() == Tok::Dot {
                 self.skip_newlines();
             }
+            let pos = self.pos();
             expr = match self.peek() {
                 Tok::LParen => {
                     self.next();
-                    Expr::Call(Box::new(expr), self.args(&Tok::RParen)?, Default::default())
+                    // A call is where what it calls is: `f` in `f(x)`.
+                    let pos = expr.pos;
+                    let args = self.args(&Tok::RParen)?;
+                    At::new(pos, Expr::Call(Box::new(expr), args, Default::default()))
                 }
                 Tok::LBracket => {
                     self.next();
                     let index = self.expr()?;
                     self.expect(&Tok::RBracket)?;
-                    Expr::Index(Box::new(expr), Box::new(index))
+                    At::new(pos, Expr::Index(Box::new(expr), Box::new(index)))
                 }
                 Tok::Dot => {
                     self.next();
+                    // `x.f` and `x.f()` are where `f` is.
+                    let pos = self.pos();
                     // `pair.0`: a tuple's part.
                     if let Tok::Int(n) = *self.peek() {
                         self.next();
-                        Expr::Field(Box::new(expr), n.to_string().into())
+                        At::new(pos, Expr::Field(Box::new(expr), n.to_string().into()))
                     } else {
                         let name = self.name()?;
-                        if self.eat(&Tok::LParen) {
+                        let node = if self.eat(&Tok::LParen) {
                             Expr::Method(Box::new(expr), name, self.args(&Tok::RParen)?, Default::default())
                         } else {
                             Expr::Field(Box::new(expr), name)
-                        }
+                        };
+                        At::new(pos, node)
                     }
                 }
                 Tok::Question => {
                     self.next();
-                    Expr::Try(Box::new(expr))
+                    At::new(pos, Expr::Try(Box::new(expr)))
                 }
                 _ => break,
             };
@@ -941,7 +968,9 @@ impl Parser<'_> {
         Ok(expr)
     }
 
-    fn primary(&mut self) -> Parsed<Expr> {
+    fn primary(&mut self) -> Parsed<At<Expr>> {
+        let pos = self.pos();
+        let at = |node| Ok(At::new(pos, node));
         let expr = match self.peek().clone() {
             Tok::Int(n) => Expr::int(n.into()),
             Tok::Float(x) => Expr::Float(x),
@@ -952,7 +981,7 @@ impl Parser<'_> {
             Tok::Nil => Expr::Nil,
             Tok::Interp(pieces) => {
                 self.next();
-                return self.interpolation(&pieces);
+                return self.interpolation(pos, &pieces);
             }
             Tok::Ident(name)
                 if !self.no_record
@@ -961,7 +990,7 @@ impl Parser<'_> {
             {
                 self.next();
                 self.next();
-                return self.record(name);
+                return self.record(pos, name);
             }
             Tok::Ident(name) => Expr::Var(name),
             Tok::LParen => {
@@ -992,23 +1021,22 @@ impl Parser<'_> {
                 self.expect(&Tok::RParen)?;
                 self.nesting -= 1;
                 self.no_record = no_record;
-                return Ok(Expr::Tuple(parts));
+                return at(Expr::Tuple(parts));
             }
             Tok::LBracket => {
                 self.next();
-                return Ok(Expr::List(self.args(&Tok::RBracket)?, Rc::default()));
+                return at(Expr::List(self.args(&Tok::RBracket)?, Rc::default()));
             }
-            Tok::LBrace => return Ok(Expr::Block(self.block()?)),
-            Tok::Fn => return Ok(Expr::Fn(self.function()?)),
+            Tok::LBrace => return at(Expr::Block(self.block()?)),
+            Tok::Fn => return at(Expr::Fn(self.function()?)),
             Tok::If => return self.if_expr(),
             Tok::Match => return self.match_expr(),
             Tok::While => {
                 self.next();
                 let cond = self.head()?;
-                return Ok(Expr::While(Box::new(cond), self.block()?));
+                return at(Expr::While(Box::new(cond), self.block()?));
             }
             Tok::For => {
-                let line = self.line();
                 self.next();
                 // `for await x in it`: the loop can suspend as it asks
                 // for items (and its head, as `for x in await ...`).
@@ -1028,30 +1056,30 @@ impl Parser<'_> {
                 self.expect(&Tok::In)?;
                 let mut iter = self.head()?;
                 if awaited {
-                    iter = Expr::Await(Box::new(iter));
+                    iter = At::new(iter.pos, Expr::Await(Box::new(iter)));
                 }
                 let mut body = self.block()?;
                 if let Some(pattern) = unpack {
                     body.stmts.insert(
                         0,
                         Stmt {
-                            line,
-                            end: line,
-                            kind: StmtKind::Unpack(pattern, Expr::Var(name.clone())),
+                            pos,
+                            end: pos.line,
+                            kind: StmtKind::Unpack(pattern, At::new(pos, Expr::Var(name.clone()))),
                         },
                     );
                 }
-                return Ok(Expr::For(name, Box::new(iter), Rc::new(body)));
+                return at(Expr::For(name, Box::new(iter), Rc::new(body)));
             }
             _ => return Err(self.unexpected("an expression")),
         };
         self.next();
-        Ok(expr)
+        at(expr)
     }
 
     /// A record's fields, after `Name {`.
-    fn record(&mut self, name: Rc<str>) -> Parsed<Expr> {
-        let mut fields: Vec<(Rc<str>, Expr)> = Vec::new();
+    fn record(&mut self, pos: Pos, name: Rc<str>) -> Parsed<At<Expr>> {
+        let mut fields: Vec<(Rc<str>, At<Expr>)> = Vec::new();
         let mut base = None;
         self.items(&Tok::RBrace, |p| {
             if base.is_some() {
@@ -1061,6 +1089,7 @@ impl Parser<'_> {
                 base = Some(Box::new(p.expr()?));
                 return Ok(());
             }
+            let field_pos = p.pos();
             let field = p.name()?;
             if fields.iter().any(|(f, _)| *f == field) {
                 return Err(p.error(format!("{field} is given twice")));
@@ -1070,33 +1099,34 @@ impl Parser<'_> {
                 p.skip_newlines();
                 p.expr()?
             } else {
-                Expr::Var(field.clone())
+                At::new(field_pos, Expr::Var(field.clone()))
             };
             fields.push((field, value));
             Ok(())
         })?;
-        Ok(Expr::Record(name, fields, base))
+        Ok(At::new(pos, Expr::Record(name, fields, base)))
     }
 
     /// `match x { pattern => value, ... }`, at `match`.
-    fn match_expr(&mut self) -> Parsed<Expr> {
+    fn match_expr(&mut self) -> Parsed<At<Expr>> {
+        let pos = self.pos();
         self.expect(&Tok::Match)?;
         let subject = self.head()?;
         self.expect(&Tok::LBrace)?;
         let mut arms = Vec::new();
         self.items(&Tok::RBrace, |p| {
-            let line = p.line();
+            let pos = p.pos();
             let pattern = p.pattern()?;
             p.expect(&Tok::FatArrow)?;
             p.skip_newlines();
             let body = p.expr()?;
-            arms.push(Arm { pattern, body, line });
+            arms.push(Arm { pattern, body, pos });
             Ok(())
         })?;
         if arms.is_empty() {
             return Err(self.error("a match needs at least one arm: pattern => value".into()));
         }
-        Ok(Expr::Match(Box::new(subject), arms))
+        Ok(At::new(pos, Expr::Match(Box::new(subject), arms)))
     }
 
     fn pattern(&mut self) -> Parsed<Pattern> {
@@ -1181,15 +1211,36 @@ impl Parser<'_> {
     }
 
     /// The pieces of an interpolated string: its code parsed.
-    fn interpolation(&mut self, pieces: &[lexer::Piece]) -> Parsed<Expr> {
+    fn interpolation(&mut self, pos: Pos, pieces: &[lexer::Piece]) -> Parsed<At<Expr>> {
         let mut out = Vec::new();
         for piece in pieces {
             out.push(match piece {
                 lexer::Piece::Text(text) => Piece::Text(text.clone()),
-                lexer::Piece::Code(code, line) => {
-                    let mut tokens = lex(code).map_err(|e| SyntaxError { line: *line, ..e })?;
+                lexer::Piece::Code(code, at) => {
+                    // The code is lexed on its own: its places are
+                    // counted from where it is in the string.
+                    let shift = at.col - 1;
+                    let mut tokens = lex(code).map_err(|e| SyntaxError {
+                        line: at.line,
+                        col: e.col + shift,
+                        ..e
+                    })?;
                     for token in &mut tokens {
-                        token.line = *line;
+                        token.line = at.line;
+                        token.col += shift;
+                        // A string in the code: its code is here too.
+                        if let Tok::Interp(pieces) = &token.tok {
+                            let placed: Vec<lexer::Piece> = pieces
+                                .iter()
+                                .map(|piece| match piece {
+                                    lexer::Piece::Code(code, inner) => {
+                                        lexer::Piece::Code(code.clone(), Pos::new(at.line, inner.col + shift))
+                                    }
+                                    text => text.clone(),
+                                })
+                                .collect();
+                            token.tok = Tok::Interp(placed.into());
+                        }
                     }
                     let mut parser = Parser {
                         source: code,
@@ -1213,26 +1264,30 @@ impl Parser<'_> {
                 }
             });
         }
-        Ok(Expr::Interp(out))
+        Ok(At::new(pos, Expr::Interp(out)))
     }
 
     /// `if cond { ... } [else ...]`, at `if`.
-    fn if_expr(&mut self) -> Parsed<Expr> {
+    fn if_expr(&mut self) -> Parsed<At<Expr>> {
+        let pos = self.pos();
         self.expect(&Tok::If)?;
         let cond = self.head()?;
         let then = self.block()?;
         if *self.peek_past_newlines() != Tok::Else {
-            return Ok(Expr::If(Box::new(cond), then, None));
+            return Ok(At::new(pos, Expr::If(Box::new(cond), then, None)));
         }
         self.skip_newlines();
         self.next();
         self.nest()?;
         let otherwise = match self.peek() {
             Tok::If => self.if_expr()?,
-            _ => Expr::Block(self.block()?),
+            _ => At::new(self.pos(), Expr::Block(self.block()?)),
         };
         self.nesting -= 1;
-        Ok(Expr::If(Box::new(cond), then, Some(Box::new(otherwise))))
+        Ok(At::new(
+            pos,
+            Expr::If(Box::new(cond), then, Some(Box::new(otherwise))),
+        ))
     }
 }
 
