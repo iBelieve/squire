@@ -261,7 +261,7 @@ impl FnGen {
             return suspends(&self.concrete(ty));
         }
         let (name, first) = match e {
-            Expr::Call(callee, args, _) => match &**callee {
+            Expr::Call(callee, args, _) => match &callee.node {
                 Expr::Var(name) => (name.clone(), args.first()),
                 callee => return suspends(&self.ty(c, callee)),
             },
@@ -273,7 +273,7 @@ impl FnGen {
         };
         match &*name {
             "yield_now" => true,
-            crate::module::HOST => match first {
+            crate::module::HOST => match first.map(|a| &a.node) {
                 Some(Expr::Int(i, _)) => c.checker.host_async.get(*i as usize) == Some(&true),
                 _ => false,
             },
