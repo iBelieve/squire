@@ -21,8 +21,9 @@
 //! [`squire_virtio::MAX_QUEUE_SIZE`] descriptors.
 
 use crate::Guest;
-use crate::capabilities::squire::virtio::{device, dma, virtqueue};
-use crate::devices::{Device, Kind};
+use crate::capabilities::named_imports::squire::virtio::device;
+use crate::capabilities::squire::virtio::{dma, virtqueue};
+use crate::devices::{Device, Kind, Slot};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -40,9 +41,15 @@ pub const DMA_BUDGET: usize = 1 << 20;
 /// page, so the budget allows 256 anyway).
 pub const MAX_BUFFERS: usize = DMA_BUDGET / PAGE_SIZE;
 
-/// What `virtqueue.queue` handles stand for: the queue's index on the
-/// driver's device.
+/// What `virtqueue.queue` handles stand for: a queue of one of the
+/// driver's devices. A handle's representation is the device's [`Slot`]
+/// and the queue's index on it, [`QUEUE_BITS`] wide.
 pub struct QueueHandle;
+
+/// See [`QueueHandle`].
+const QUEUE_BITS: u32 = 8;
+
+const _: () = assert!(squire_virtio::MAX_QUEUES <= 1 << QUEUE_BITS);
 
 /// The bytes of memory `buffer` takes: whole pages.
 fn footprint(buffer: &Buffer) -> usize {
@@ -50,32 +57,32 @@ fn footprint(buffer: &Buffer) -> usize {
 }
 
 impl Guest {
-    /// The virtio device the guest drives: its claim's device, its
-    /// register window and its memory.
-    fn virtio(&self) -> Result<(&'static Device, &'static dyn Mmio, &'static dyn Dma)> {
-        let device = self.device()?;
+    /// The virtio device in `slot`, its register window and its memory.
+    fn virtio(&self, slot: Slot) -> Result<(&'static Device, &'static dyn Mmio, &'static dyn Dma)> {
+        let device = self.device(slot)?;
         match device.kind {
             Kind::Virtio { io, dma, .. } => Ok((device, io, dma)),
             Kind::Registers { .. } => bail!("{} is not a virtio device", device.name),
         }
     }
 
-    /// The device's session, once the driver started it.
-    fn session(&mut self) -> Result<&mut Session> {
+    /// The session of the device in `slot`, once the driver started it.
+    fn session(&mut self, slot: Slot) -> Result<&mut Session> {
         let name = self.name.clone();
-        self.device
-            .as_mut()
+        self.devices
+            .get_mut(slot.0 as usize)
             .and_then(|claim| claim.session.as_mut())
             .ok_or_else(|| format_err!("{name} has not started its device"))
     }
 
-    /// The queue that `handle` stands for, by index.
-    fn queue_index(&mut self, handle: &Resource<QueueHandle>) -> Result<usize> {
-        let index = handle.rep() as usize;
-        if index >= self.session()?.queues() {
+    /// The queue that `handle` stands for: its device, and its index there.
+    fn queue(&mut self, handle: &Resource<QueueHandle>) -> Result<(Slot, usize)> {
+        let slot = Slot(handle.rep() >> QUEUE_BITS);
+        let index = handle.rep() as usize & ((1 << QUEUE_BITS) - 1);
+        if index >= self.session(slot)?.queues() {
             bail!("an unknown queue");
         }
-        Ok(index)
+        Ok((slot, index))
     }
 
     /// Hand `used` back to the driver: its buffers become the driver's
@@ -92,11 +99,11 @@ impl Guest {
         })
     }
 
-    /// The next chain the device is done with on queue `index`. A device
+    /// The next chain the device in `slot` is done with on queue `index`. A device
     /// that hands back something that was not in flight traps its driver:
     /// the device is reset when the driver goes.
-    fn pop_used(&mut self, index: usize) -> Result<Option<virtqueue::Used>> {
-        match self.session()?.pop_used(index) {
+    fn pop_used(&mut self, slot: Slot, index: usize) -> Result<Option<virtqueue::Used>> {
+        match self.session(slot)?.pop_used(index) {
             Ok(Some(used)) => Ok(Some(self.give_back(used)?)),
             Ok(None) => Ok(None),
             Err(e) => bail!("{e}"),
@@ -105,31 +112,27 @@ impl Guest {
 }
 
 impl device::Host for Guest {
-    fn device_type(&mut self) -> Result<u32> {
-        match self.virtio()?.0.kind {
-            Kind::Virtio { device_type, .. } => Ok(device_type),
-            Kind::Registers { .. } => unreachable!("checked by virtio()"),
-        }
-    }
-
-    fn features(&mut self) -> Result<u64> {
-        let (_, io, _) = self.virtio()?;
+    fn features(&mut self, slot: Slot) -> Result<u64> {
+        let (_, io, _) = self.virtio(slot)?;
         Ok(transport::device_features(io) & transport::DEVICE_FEATURES_MASK)
     }
 
     fn start(
         &mut self,
+        slot: Slot,
         features: u64,
         sizes: Vec<u16>,
     ) -> Result<Result<Vec<Resource<QueueHandle>>, String>> {
-        let (device, io, dma) = self.virtio()?;
-        let claim = self.device.as_mut().expect("checked by virtio()");
+        let (device, io, dma) = self.virtio(slot)?;
+        let claim = &mut self.devices[slot.0 as usize];
         if claim.session.is_some() {
             return Ok(Err(format!("{} is started already", device.name)));
         }
         match Session::start(io, dma, features, &sizes) {
             Ok(session) => {
-                let queues = (0..session.queues() as u32).map(Resource::new_own).collect();
+                let queues = (0..session.queues() as u32)
+                    .map(|index| Resource::new_own(slot.0 << QUEUE_BITS | index))
+                    .collect();
                 claim.session = Some(session);
                 Ok(Ok(queues))
             }
@@ -137,13 +140,13 @@ impl device::Host for Guest {
         }
     }
 
-    fn config_generation(&mut self) -> Result<u32> {
-        let (_, io, _) = self.virtio()?;
+    fn config_generation(&mut self, slot: Slot) -> Result<u32> {
+        let (_, io, _) = self.virtio(slot)?;
         Ok(io.read32(transport::CONFIG_GENERATION))
     }
 
-    fn read_config(&mut self, offset: u32, width: u8) -> Result<u32> {
-        let (device, io, _) = self.virtio()?;
+    fn read_config(&mut self, slot: Slot, offset: u32, width: u8) -> Result<u32> {
+        let (device, io, _) = self.virtio(slot)?;
         transport::read_config(io, offset, width).ok_or_else(|| {
             format_err!(
                 "{}'s driver read {width} bytes at {offset:#x}, which is not a field of its configuration",
@@ -155,7 +158,15 @@ impl device::Host for Guest {
 
 impl dma::Host for Guest {
     fn allocate(&mut self, size: u32) -> Result<Result<Resource<Buffer>, String>> {
-        let (_, _, dma) = self.virtio()?;
+        // Every device's memory comes from the same place, so a buffer can
+        // go to any of the driver's.
+        let dma = self.devices.iter().find_map(|claim| match claim.device.kind {
+            Kind::Virtio { dma, .. } => Some(dma),
+            Kind::Registers { .. } => None,
+        });
+        let Some(dma) = dma else {
+            bail!("{} has no virtio device", self.name);
+        };
         let pages = (size as usize).div_ceil(PAGE_SIZE) * PAGE_SIZE;
         if self.dma_used + pages > DMA_BUDGET || self.buffers.is_full() {
             return Ok(Err(format!(
@@ -203,13 +214,15 @@ impl virtqueue::Host for Guest {}
 
 impl virtqueue::HostQueue for Guest {
     fn size(&mut self, queue: Resource<QueueHandle>) -> Result<u32> {
-        let index = self.queue_index(&queue)?;
-        Ok(u32::from(self.session()?.queue(index).expect("checked").size()))
+        let (slot, index) = self.queue(&queue)?;
+        Ok(u32::from(
+            self.session(slot)?.queue(index).expect("checked").size(),
+        ))
     }
 
     fn room(&mut self, queue: Resource<QueueHandle>) -> Result<u32> {
-        let index = self.queue_index(&queue)?;
-        Ok(self.session()?.queue(index).expect("checked").room() as u32)
+        let (slot, index) = self.queue(&queue)?;
+        Ok(self.session(slot)?.queue(index).expect("checked").room() as u32)
     }
 
     /// The chain's buffers become the queue's: the guest's handles to them
@@ -217,7 +230,7 @@ impl virtqueue::HostQueue for Guest {
     /// A chain the queue refuses traps the driver (`room` says how much
     /// fits; the rest are bugs).
     fn submit(&mut self, queue: Resource<QueueHandle>, chain: Vec<virtqueue::Part>) -> Result<u32> {
-        let index = self.queue_index(&queue)?;
+        let (slot, index) = self.queue(&queue)?;
         let mut parts = Vec::with_capacity(chain.len());
         for part in chain {
             parts.push(Part {
@@ -227,7 +240,7 @@ impl virtqueue::HostQueue for Guest {
             });
         }
         let name = self.name.clone();
-        match self.session()?.submit(index, parts) {
+        match self.session(slot)?.submit(index, parts) {
             Ok(token) => Ok(u32::from(token)),
             // The buffers go with the driver; still counted until then.
             Err((e, _)) => bail!("{name} submitted a bad chain: {e}"),
@@ -235,8 +248,8 @@ impl virtqueue::HostQueue for Guest {
     }
 
     fn poll(&mut self, queue: Resource<QueueHandle>) -> Result<Option<virtqueue::Used>> {
-        let index = self.queue_index(&queue)?;
-        self.pop_used(index)
+        let (slot, index) = self.queue(&queue)?;
+        self.pop_used(slot, index)
     }
 
     /// Wait for the device's interrupt until the queue has a chain to give
@@ -245,11 +258,11 @@ impl virtqueue::HostQueue for Guest {
     /// line is unmasked only while the driver waits, as for
     /// `squire:hw/irq`.
     async fn wait(&mut self, queue: Resource<QueueHandle>) -> Result<virtqueue::Used> {
-        let index = self.queue_index(&queue)?;
-        let device = self.device()?;
+        let (slot, index) = self.queue(&queue)?;
+        let device = self.device(slot)?;
         loop {
-            self.session()?.acknowledge_interrupt();
-            if let Some(used) = self.pop_used(index)? {
+            self.session(slot)?.acknowledge_interrupt();
+            if let Some(used) = self.pop_used(slot, index)? {
                 return Ok(used);
             }
             let wait = self.scheduler.wait(device.irq);
@@ -265,12 +278,12 @@ impl virtqueue::HostQueue for Guest {
         queue: Resource<QueueHandle>,
         timeout_ns: u64,
     ) -> Result<Option<virtqueue::Used>> {
-        let index = self.queue_index(&queue)?;
-        let device = self.device()?;
+        let (slot, index) = self.queue(&queue)?;
+        let device = self.device(slot)?;
         let deadline = self.scheduler.now_ns().saturating_add(timeout_ns);
         loop {
-            self.session()?.acknowledge_interrupt();
-            if let Some(used) = self.pop_used(index)? {
+            self.session(slot)?.acknowledge_interrupt();
+            if let Some(used) = self.pop_used(slot, index)? {
                 return Ok(Some(used));
             }
             if self.scheduler.now_ns() >= deadline {

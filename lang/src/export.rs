@@ -272,8 +272,12 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                         "syntax error: line {at}: {why}: provide names a contract of another package as Squire code calls it, like `provide squire:hw/Rng {{`"
                     )
                 })?;
-                if path.interfaces.len() != 1 || path.interfaces[0].1.is_some() {
-                    return err(line, "a provide block serves one interface, with no `as`");
+                if path.interfaces.len() != 1 || path.interfaces[0].1.is_some() || path.external_id.is_some()
+                {
+                    return err(
+                        line,
+                        "a provide block serves one interface, with no `as` or `for`",
+                    );
                 }
                 Kind::Serves(path)
             }
