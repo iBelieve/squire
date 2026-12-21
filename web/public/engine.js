@@ -14,6 +14,9 @@ export class WorkerEngine {
   start() {
     this.worker = new Worker(new URL("./repl-worker.js", import.meta.url), { type: "module" });
     this.ready = new Promise((resolve, reject) => {
+      // A restart before it loads rejects it, so a send() waiting on it
+      // does not wait for good.
+      this.rejectReady = reject;
       const onMessage = (event) => {
         if (event.data.ready) {
           this.worker.removeEventListener("message", onMessage);
@@ -46,6 +49,7 @@ export class WorkerEngine {
   /** Throw the worker and its session away, and start a new one. */
   restart(reason = "stopped") {
     this.worker.terminate();
+    this.rejectReady(new Failed(reason));
     for (const waiter of this.waiting.values()) {
       waiter.reject(new Failed(reason));
     }
@@ -66,10 +70,15 @@ export class WorkerEngine {
   }
 
   async send(message) {
+    const worker = this.worker;
     try {
       await this.ready;
     } catch (e) {
-      this.restart();
+      // Unless it was restarted already (stopped while loading), the
+      // worker did not load: start another for the next input.
+      if (this.worker === worker) {
+        this.restart();
+      }
       throw e;
     }
     const id = this.nextId++;

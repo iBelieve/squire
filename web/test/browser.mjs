@@ -147,6 +147,30 @@ try {
   await linked.waitForFunction(() => document.getElementById("wat").innerText.includes("(func $shout"));
   assert.equal(await linked.getAttribute("#tab-compile", "aria-selected"), "true");
 
+  // Stop while the component is still loading: the input comes back, and
+  // the next session works. The first load waits until Stop is clicked.
+  const loading = await browser.newPage();
+  loading.on("pageerror", (error) => problems.push(error.message));
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  let held = false;
+  await loading.route("**/lang/lang.core.wasm", async (route) => {
+    if (!held) {
+      held = true;
+      await released;
+    }
+    await route.continue();
+  });
+  await loading.goto(base);
+  await loading.locator("#input").fill("1 + 2");
+  await loading.locator("#input").press("Enter");
+  await loading.evaluate(() => document.getElementById("stop").click());
+  release();
+  await loading.waitForFunction(() => !document.getElementById("line").hidden);
+  await loading.locator("#input").fill("2 + 3");
+  await loading.locator("#input").press("Enter");
+  await loading.waitForFunction(() => document.getElementById("output").innerText.includes("5 : Int"));
+
   assert.deepEqual(problems, []);
   console.log("browser test passed");
 } finally {

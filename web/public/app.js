@@ -209,7 +209,9 @@ function selectTab(tab, focus = true) {
     document.getElementById(t.getAttribute("aria-controls")).hidden = !selected;
   }
   if (tab.id === "tab-compile") {
-    compileTab ??= new CompileTab(engine);
+    // A worker of its own, so a compiler failure, which restarts it,
+    // leaves the REPL session alone.
+    compileTab ??= new CompileTab(new WorkerEngine());
     compileTab.shown(focus);
   } else if (focus) {
     input.focus();
