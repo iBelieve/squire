@@ -274,7 +274,7 @@ mod tests {
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/todo.sq"))
                 .unwrap();
         assert_eq!(check_source(&todo, &wit()).unwrap(), []);
-        // Every error in a service's code, by its line in the file.
+        // Every error in a package file's code, by its line in the file.
         // (one in each function: a function's first error ends its check)
         let broken = todo
             .replace(
@@ -305,7 +305,7 @@ mod tests {
         );
         assert_ne!(waits, todo);
         assert_eq!(check_source(&waits, &wit()).unwrap(), []);
-        // A todo() in a service: an error of its own, and the others
+        // A todo() in a package file: an error of its own, and the others
         // still show.
         let unfinished = todo.replace(
             "    fn all() -> Result<List<Item>, Str> {\n        Ok(items)\n",

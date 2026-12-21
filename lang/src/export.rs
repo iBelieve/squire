@@ -1,4 +1,4 @@
-//! A service's contracts and what it serves, defined in Squire. The file
+//! A package file's contracts and what it serves, defined in Squire. The file
 //! starts with a `package` line and holds blocks of three kinds:
 //!
 //! ```text
@@ -59,7 +59,7 @@ use std::rc::Rc;
 pub(crate) const OLD_SERVICE: &str =
     "a service block is written provide now: provide Todos {, or provide squire:hw/Rng {";
 
-/// What a service file defines and serves, and the doc comments on it.
+/// What a package file defines and serves, and the doc comments on it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Exports {
     /// The blocks, in the file's order.
@@ -180,7 +180,7 @@ fn closing(tokens: &[Token], open: usize) -> Option<usize> {
     None
 }
 
-/// Take a service file's blocks out of `body` (the file, its header
+/// Take a package file's blocks out of `body` (the file, its header
 /// lines blanked): see the module's documentation.
 pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
     let tokens = lex(body).map_err(|e| format!("syntax error: {e}"))?;
@@ -990,7 +990,7 @@ impl<'a, I: Iterator<Item = &'a (Rc<str>, Option<TypeExpr>)>> CaseTypes<'a> for 
     }
 }
 
-/// The WIT package of a service file's `interface` and `provide Name`
+/// The WIT package of a package file's `interface` and `provide Name`
 /// blocks, if it has any: `package` is its line, `program` the file
 /// parsed after [`rewrite`], `suspends` whether the function of this
 /// global name (`Todos.add`) can suspend, and `source` the file's path,

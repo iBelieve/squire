@@ -34,12 +34,12 @@
 //! squire-mkimage wit [--check] <wit-dir> <file.sq>...
 //! ```
 //!
-//! `wit` writes the WIT package of each Squire service among the files
+//! `wit` writes the WIT package of each Squire package file among the files
 //! (a file that starts with a `package` line and defines contracts in
 //! `interface` and `provide Name` blocks) to `<wit-dir>/gen/NAMESPACE-NAME.wit`, where other
 //! components, in any language, find it. With `--check` it changes
 //! nothing and fails if a file there is not what it would write, or is
-//! left over from a service that is gone (`squire.rs`).
+//! left over from a package file that is gone (`squire.rs`).
 //!
 //! `build` puts each `FILE` in the image at `PATH`, and precompiles each
 //! component at a `PATH` that `--precompile` names. For each component at a

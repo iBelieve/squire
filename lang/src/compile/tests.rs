@@ -1397,7 +1397,7 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
     // With an async import, the store runs async, as the kernel's do.
     let instance = ready(linker.instantiate_async(&mut store, &component)).expect("it instantiates");
     // A file with `use` lines is an app: its `run` is the world's own.
-    // A service's harness calls its first interface.
+    // A package file's harness calls its first interface.
     let api = match crate::module::header(source).unwrap().0 {
         crate::module::Header::World(world) => Some(match world.as_str() {
             "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
@@ -1405,7 +1405,7 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
             "test:abi/tasks" => "test:abi/tasker@0.1.0",
             other => panic!("no harness for {other}"),
         }),
-        crate::module::Header::Service(..) => Some("test:svc/points@0.1.0"),
+        crate::module::Header::Package(..) => Some("test:pkg/points@0.1.0"),
         _ => None,
     };
     let api = api.map(|api| instance.get_export_index(&mut store, None, api).expect("the api"));
@@ -1585,21 +1585,21 @@ fn a_file_s_use_lines_make_its_world() {
     );
 }
 
-/// A service defines its exports in Squire: the WIT is generated from
+/// A package file defines its exports in Squire: the WIT is generated from
 /// them, and both engines run the file alike.
 #[test]
-fn a_service_s_exports_make_its_wit() {
+fn a_package_file_makes_its_wit() {
     use Arg::*;
-    let source = std::fs::read_to_string(world_dir().join("service.sq")).unwrap();
+    let source = std::fs::read_to_string(world_dir().join("package.sq")).unwrap();
     let (resolve, _) = world_wit();
-    let crate::module::Header::Service(package, uses) = crate::module::header(&source).unwrap().0 else {
-        panic!("a service")
+    let crate::module::Header::Package(package, uses) = crate::module::header(&source).unwrap().0 else {
+        panic!("a package file")
     };
-    let service = crate::wit::service(&source, "service.sq", resolve, &package, &uses).unwrap();
+    let file = crate::wit::package_file(&source, "package.sq", resolve, &package, &uses).unwrap();
     let want = "\
-// Generated from service.sq by squire-mkimage (squire-mkimage wit). Do not edit:
-// change service.sq and run it again.
-package test:svc@0.1.0;
+// Generated from package.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change package.sq and run it again.
+package test:pkg@0.1.0;
 
 /// The forms of a shape: types only.
 interface forms {
@@ -1658,10 +1658,10 @@ interface archive {
   keep: func(p: point, why: option<string>) -> bool;
 }
 ";
-    let wit = service.wit.unwrap();
+    let wit = file.wit.unwrap();
     assert_eq!(wit, want, "{wit}");
-    // It exports its services, its own and test:abi's, not its contracts.
-    let mut exported: Vec<&str> = service
+    // It exports what it provides, its own and test:abi's, not its contracts.
+    let mut exported: Vec<&str> = file
         .desc
         .exports
         .iter()
@@ -1684,11 +1684,11 @@ interface archive {
     assert_eq!(printed, ["made 1", "made 2"]);
 }
 
-/// What a service's exports can get wrong.
+/// What a package file's exports can get wrong.
 #[test]
-fn a_service_s_exports_are_checked() {
+fn a_package_file_is_checked() {
     let (resolve, packages) = world_wit();
-    let head = "package test:svc@0.1.0\n";
+    let head = "package test:pkg@0.1.0\n";
     let cases = [
         (
             "provide Points {\n    let x = 1\n}\n",
@@ -1794,8 +1794,8 @@ fn a_service_s_exports_are_checked() {
             "`swapper` is how WIT writes it",
         ),
         (
-            "provide test:svc/Points {\n    fn swap() {}\n}\n",
-            "test:svc/Points is this package's own: serve it with provide Points",
+            "provide test:pkg/Points {\n    fn swap() {}\n}\n",
+            "test:pkg/Points is this package's own: serve it with provide Points",
         ),
         (
             "provide Points {\n    fn f() -> Int { 1 }\n}\nprovide Points {\n    fn g() -> Int { 1 }\n}\n",
@@ -1814,18 +1814,18 @@ fn a_service_s_exports_are_checked() {
             .unwrap_or_else(|| panic!("{body:?} is refused"));
         assert!(err.contains(want), "{body:?}: {err}");
     }
-    // A service may name a used interface its own way, call it only in a
+    // A package file may name a used interface its own way, call it only in a
     // string, and have a contract function with no result; a comment
     // above a one-line type documents the type alone.
     let source = format!(
         "{head}use test:abi/Host as H\n/// One.\ninterface Archive {{ fn clear() }}\nprovide P {{\n    /// A point.\n    record Pt {{ x: U32, y: U32 }}\n    fn f(p: Pt) -> Str {{ \"{{p.x}}{{H.echo_char('q')}}\" }}\n}}\n"
     );
-    let crate::module::Header::Service(package, uses) = crate::module::header(&source).unwrap().0 else {
-        panic!("a service")
+    let crate::module::Header::Package(package, uses) = crate::module::header(&source).unwrap().0 else {
+        panic!("a package file")
     };
-    let service = crate::wit::service(&source, "p.sq", resolve.clone(), &package, &uses).unwrap();
-    crate::module::Module::check(&service.desc).unwrap();
-    let wit = service.wit.unwrap();
+    let file = crate::wit::package_file(&source, "p.sq", resolve.clone(), &package, &uses).unwrap();
+    crate::module::Module::check(&file.desc).unwrap();
+    let wit = file.wit.unwrap();
     assert!(
         wit.contains("/// One.\ninterface archive {\n  clear: func();"),
         "{wit}"
@@ -1834,7 +1834,7 @@ fn a_service_s_exports_are_checked() {
         wit.contains("  /// A point.\n  record pt {\n    x: u32,\n    y: u32,\n  }"),
         "{wit}"
     );
-    let err = super::module("package test:svc@0.1.0\nprovide P {\n    fn f() -> Int { 1 }\n}\n")
+    let err = super::module("package test:pkg@0.1.0\nprovide P {\n    fn f() -> Int { 1 }\n}\n")
         .err()
         .unwrap();
     assert!(err.contains("squire-mkimage"), "{err}");
@@ -1851,7 +1851,7 @@ fn service_is_an_ordinary_name() {
     super::module("let service = 1\nprint(service)\n").unwrap();
     let (resolve, packages) = world_wit();
     let source =
-        "package test:svc@0.1.0\nprovide P {\n    fn f(service: Int) -> Int {\n        service\n    }\n}\n";
+        "package test:pkg@0.1.0\nprovide P {\n    fn f(service: Int) -> Int {\n        service\n    }\n}\n";
     let (_, _, desc, _) = crate::wit::world_in(source, resolve, &packages).unwrap();
     crate::module::Module::check(&desc).unwrap();
 }
@@ -2021,8 +2021,8 @@ fn a_world_s_top_level_code_runs_as_it_starts() {
     );
     crate::wit::component(&source, &world_dir()).unwrap();
     // Every file's component exports it: a named world's, an app's and
-    // a service's.
-    for file in ["uses.sq", "service.sq", "ressvc.sq"] {
+    // a package file's.
+    for file in ["uses.sq", "package.sq", "respkg.sq"] {
         let other = std::fs::read_to_string(world_dir().join(file)).unwrap();
         for source in [&source, &other] {
             let (resolve, packages) = world_wit();
@@ -2419,7 +2419,7 @@ fn res_compiled(source: &str, steps: &[RStep]) -> Vec<String> {
     let engine = engine();
     let component = Component::new(&engine, &wasm).expect("the component compiles");
     let mut linker = ComponentLinker::<Host>::new(&engine);
-    // A world file prints through its world's console, a service
+    // A world file prints through its world's console, a package file
     // through the system's.
     for console in ["test:res/console@0.1.0", "squire:console/console@0.1.0"] {
         linker
@@ -2521,8 +2521,8 @@ fn res_compiled(source: &str, steps: &[RStep]) -> Vec<String> {
     let instance = linker
         .instantiate(&mut store, &component)
         .expect("it instantiates");
-    // The world file's interface, or the service's.
-    let api = ["test:res/api@0.1.0", "test:ressvc/store@0.1.0"]
+    // The world file's interface, or the package file's.
+    let api = ["test:res/api@0.1.0", "test:respkg/store@0.1.0"]
         .into_iter()
         .find_map(|name| instance.get_export_index(&mut store, None, name))
         .expect("the api");
@@ -2705,21 +2705,21 @@ fn a_world_passes_resources_both_ways() {
     assert_eq!(printed, expected);
 }
 
-/// A service's classes and resources are WIT resources: the WIT made
+/// A package file's classes and resources are WIT resources: the WIT made
 /// from its block, and both engines handing them out alike.
 #[test]
-fn a_service_serves_resources() {
+fn a_package_file_serves_resources() {
     use RArg::*;
-    let source = std::fs::read_to_string(world_dir().join("ressvc.sq")).unwrap();
+    let source = std::fs::read_to_string(world_dir().join("respkg.sq")).unwrap();
     let (resolve, _) = world_wit();
-    let crate::module::Header::Service(package, uses) = crate::module::header(&source).unwrap().0 else {
-        panic!("a service")
+    let crate::module::Header::Package(package, uses) = crate::module::header(&source).unwrap().0 else {
+        panic!("a package file")
     };
-    let service = crate::wit::service(&source, "ressvc.sq", resolve, &package, &uses).unwrap();
+    let file = crate::wit::package_file(&source, "respkg.sq", resolve, &package, &uses).unwrap();
     let want = "\
-// Generated from ressvc.sq by squire-mkimage (squire-mkimage wit). Do not edit:
-// change ressvc.sq and run it again.
-package test:ressvc@0.1.0;
+// Generated from respkg.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change respkg.sq and run it again.
+package test:respkg@0.1.0;
 
 /// Counters and files, handed out as WIT resources.
 interface store {
@@ -2747,7 +2747,7 @@ interface store {
   close-all: func(fs: list<file>) -> u32;
 }
 ";
-    let wit = service.wit.unwrap();
+    let wit = file.wit.unwrap();
     assert_eq!(wit, want, "{wit}");
     let steps: Vec<RStep> = vec![
         ("[constructor]counter", vec![U64(5)]),

@@ -36,7 +36,7 @@ pub enum Tok {
     /// `use`: only in a file's first lines (`crate::module::header`),
     /// which take it out before the parser sees the file.
     Use,
-    /// `provide` and `interface`: a top-level block of a service file
+    /// `provide` and `interface`: a top-level block of a package file
     /// (`crate::export`, which takes them out before the parser sees it).
     Provide,
     Interface,

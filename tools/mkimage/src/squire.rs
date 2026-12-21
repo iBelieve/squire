@@ -53,10 +53,10 @@ fn todos(source: &str, wit_dir: Option<&Path>) -> Vec<u32> {
         .collect()
 }
 
-/// Write the WIT package of each service among `files` that defines a
+/// Write the WIT package of each package file among `files` that defines a
 /// contract (an `interface` or `provide Name` block) to
 /// `<wit_dir>/gen/NAMESPACE-NAME.wit`, or with `check`, fail if a file there is not
-/// what would be written, or is generated for no service of `files`.
+/// what would be written, or is generated for no package file of `files`.
 pub fn wit(wit_dir: &Path, files: &[PathBuf], check: bool) -> Result<()> {
     wit_in(Path::new("."), wit_dir, files, check)
 }
@@ -74,15 +74,15 @@ fn wit_in(root: &Path, wit_dir: &Path, files: &[PathBuf], check: bool) -> Result
             fs::read_to_string(root.join(file)).with_context(|| format!("reading {}", file.display()))?;
         let at = |e: String| Error::msg(format!("{}: {e}", file.display()));
         let (header, _) = lang::module::header(&source).map_err(at)?;
-        let lang::module::Header::Service(package, uses) = header else {
+        let lang::module::Header::Package(package, uses) = header else {
             continue;
         };
         let (resolve, _) = lang::wit::load_wits_for(&[wit_dir], Some(&package.name)).map_err(at)?;
         let shown = file.display().to_string();
-        let service = lang::wit::service(&source, &shown, resolve, &package, &uses).map_err(at)?;
+        let made = lang::wit::package_file(&source, &shown, resolve, &package, &uses).map_err(at)?;
         // `squire:todo` -> `squire-todo.wit`: one file per package.
         let path = gen_dir.join(format!("{}.wit", package.name.replace(':', "-")));
-        if let Some(wit) = service.wit {
+        if let Some(wit) = made.wit {
             if let Some((_, _, other)) = wanted.iter().find(|(p, _, _)| *p == path) {
                 bail!(
                     "{} and {other} are both in package {}: a package's contracts are in one file for now",
@@ -107,7 +107,7 @@ fn wit_in(root: &Path, wit_dir: &Path, files: &[PathBuf], check: bool) -> Result
             }
         }
     }
-    // Generated files no service makes any more.
+    // Generated files no package file makes any more.
     if let Ok(entries) = fs::read_dir(&gen_dir) {
         for entry in entries {
             let path = entry?.path();
@@ -115,7 +115,7 @@ fn wit_in(root: &Path, wit_dir: &Path, files: &[PathBuf], check: bool) -> Result
                 continue;
             }
             match check {
-                true => stale.push(format!("{} is made by no service", path.display())),
+                true => stale.push(format!("{} is made by no package file", path.display())),
                 false => {
                     fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
                     println!("removed {}", path.display());
@@ -188,7 +188,7 @@ mod tests {
         }
     }
 
-    /// The WIT in wit/gen is what the services make: tools/gen-wit.sh
+    /// The WIT in wit/gen is what the package files make: tools/gen-wit.sh
     /// writes it again.
     #[test]
     fn generated_wit_is_up_to_date() {
@@ -220,9 +220,9 @@ mod tests {
         for wit in ["console.wit", "lifecycle.wit"] {
             fs::copy(repo().join("wit").join(wit), dir.join("wit").join(wit)).unwrap();
         }
-        let service = "package test:one@0.1.0\nprovide P {\n    fn f() -> U32 { u32(1) }\n}\n";
-        fs::write(dir.join("a.sq"), service).unwrap();
-        fs::write(dir.join("b.sq"), service.replace("provide P", "provide Q")).unwrap();
+        let file = "package test:one@0.1.0\nprovide P {\n    fn f() -> U32 { u32(1) }\n}\n";
+        fs::write(dir.join("a.sq"), file).unwrap();
+        fs::write(dir.join("b.sq"), file.replace("provide P", "provide Q")).unwrap();
         let files = [PathBuf::from("a.sq"), PathBuf::from("b.sq")];
         let err = wit_in(&dir, Path::new("wit"), &files, true)
             .unwrap_err()

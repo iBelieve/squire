@@ -4,7 +4,7 @@
 # when installed, and the QEMU end-to-end test.
 #
 #   tools/check.sh [--fix]    --fix applies rustfmt instead of checking it,
-#                             and writes the services' WIT (tools/gen-wit.sh)
+#                             and writes the package files' WIT (tools/gen-wit.sh)
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
