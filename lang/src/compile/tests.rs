@@ -1631,6 +1631,33 @@ fn an_interface_can_be_imported_twice() {
     assert_eq!(import(host), (None, s("test:plain one")));
 }
 
+/// The device interfaces say that an import needs an ID, and with one it is
+/// fine.
+#[test]
+fn a_device_import_needs_an_id() {
+    let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
+    let (resolve, packages) = crate::wit::load_wits(&[&wit]).unwrap();
+    for (path, call) in [
+        ("squire:virtio/Device", "Device.features()"),
+        ("squire:hw/Device", "Device.mmio()"),
+    ] {
+        let world = |id: &str| {
+            let source = format!(
+                "use {path}{id}\nfn run(_args: List<Str>) -> Result<Nil, Str> {{\n    let _ = {call}\n    Ok(nil)\n}}\n"
+            );
+            crate::wit::world_in(&source, resolve.clone(), &packages).map(drop)
+        };
+        let err = world("").unwrap_err();
+        assert!(
+            err.starts_with(&format!("line 1: {path} has to say what it is for")),
+            "{err}"
+        );
+        world(" for \"test:any\"").unwrap();
+    }
+    let (resolve, packages) = world_wit();
+    crate::wit::world_in("world test:abi/with-id\n", resolve, &packages).unwrap();
+}
+
 /// A package file defines its exports in Squire: the WIT is generated from
 /// them, and both engines run the file alike.
 #[test]
@@ -1916,6 +1943,22 @@ fn use_lines_are_checked() {
         (
             "use test:abi/{Host, Waiter} for \"x\"\n",
             "`for` says what one interface is for, not a list",
+        ),
+        (
+            "use test:abi/Host\nuse test:abi/Gadget\n",
+            "line 2: test:abi/Gadget has to say what it is for: add `for` and an ID to a use line of its own, such as `use test:abi/Gadget for \"test:gadget\"`",
+        ),
+        (
+            "use test:abi/{Host, Gadget}\n",
+            "line 1: test:abi/Gadget has to say what it is for",
+        ),
+        (
+            "use test:abi/Gadget as Toy\n",
+            "line 1: test:abi/Gadget has to say what it is for",
+        ),
+        (
+            "world test:abi/no-id\n",
+            "world test:abi/no-id: its import test:abi/gadget@0.1.0 has to say what it is for, such as `@external-id(\"test:gadget\")`",
         ),
         (
             "use test:abi/Waiter\nfn f() -> U32 { await Waiter.wait(u32(1)) }\n",

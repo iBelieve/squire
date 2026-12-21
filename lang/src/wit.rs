@@ -47,6 +47,17 @@ pub fn world_in(
             let named = resolve
                 .select_world(packages, Some(&name))
                 .map_err(|e| format!("finding world {name}: {e:#}"))?;
+            for (key, item) in &resolve.worlds[named].imports {
+                let WorldItem::Interface { id, external_id: None, .. } = item else {
+                    continue;
+                };
+                if let Some(example) = needs_id(&resolve, *id) {
+                    return Err(format!(
+                        "world {name}: its import {} has to say what it is for, such as `@external-id(\"{example}\")`",
+                        resolve.name_world_key(key)
+                    ));
+                }
+            }
             let world = with_lifecycle(&mut resolve, named).map_err(|e| format!("world {name}: {e}"))?;
             let (desc, names) = describe(&resolve, world, source.to_string())
                 .map_err(|e| format!("world {name}: {e}"))?;
@@ -218,6 +229,18 @@ fn with_lifecycle(resolve: &mut Resolve, named: wit_parser::WorldId) -> Result<w
         .map_err(|e| format!("{e:#}"))
 }
 
+/// An ID that an import of `iface` could be for, if its WIT says that an
+/// import of it has to have one, by a line of its doc comment: `needs-id:
+/// virtio:rng`. (WIT has no attribute to say it with.) Without an ID,
+/// nobody would link such an import: the kernel gives a device only to one
+/// that says which device it is for.
+fn needs_id(resolve: &Resolve, iface: InterfaceId) -> Option<&str> {
+    let docs = resolve.interfaces[iface].docs.contents.as_deref()?;
+    docs.lines()
+        .find_map(|line| line.trim().strip_prefix("needs-id:"))
+        .map(str::trim)
+}
+
 /// What a file's world has besides its `use` lines' imports.
 enum Base {
     /// [`APP_WORLD`]: the file is an app.
@@ -292,6 +315,15 @@ fn file_world(
     for &(one, name, alias, id, iface) in &found {
         let at = |e: String| format!("line {}: {e}", one.line);
         let times = found.iter().filter(|f| f.4 == iface).count();
+        if one.external_id.is_none()
+            && let Some(example) = needs_id(resolve, iface)
+        {
+            return Err(at(format!(
+                "{} has to say what it is for: add `for` and an ID to a use line of its own, such as `use {} for \"{example}\"`",
+                one.path(name),
+                one.path(name)
+            )));
+        }
         if let Some(external_id) = &one.external_id {
             // `parse_path` allows nothing in it that a WIT string escapes.
             text.push_str(&format!("  @external-id(\"{external_id}\")\n"));

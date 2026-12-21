@@ -91,6 +91,9 @@ interface virtqueue {
 /// `virtio:net`, `virtio:blk`, `virtio:console`, `virtio:rng` and
 /// `virtio:input`. A driver for two devices imports this twice, under
 /// names of its own (`import tablet: device`; `as Tablet` in Squire).
+/// The next line has the Squire compiler refuse an import without an ID:
+///
+/// needs-id: virtio:rng
 ///
 /// The kernel drives the virtio-mmio transport itself: resetting the
 /// device, agreeing on features, and setting up its queues. The driver

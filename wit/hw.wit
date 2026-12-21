@@ -40,7 +40,10 @@ interface irq {
 /// The import says which device it is for, by the device's ID, and the
 /// kernel links it to no other: `@external-id("dt:arm,pl011")` in WIT, `use
 /// squire:hw/Device for "dt:arm,pl011"` in Squire. `dt:` and what the
-/// device tree calls it is the ID of a device found there.
+/// device tree calls it is the ID of a device found there. The next line
+/// has the Squire compiler refuse an import without an ID:
+///
+/// needs-id: dt:arm,pl011
 interface device {
   use mmio.{registers};
   use irq.{line};
