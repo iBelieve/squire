@@ -42,6 +42,7 @@ use crate::types::{Bounds, Eff, Scheme, Ty, Width};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::ops::Range;
 use std::rc::Rc;
 
 /// Why a program does not type-check.
@@ -564,9 +565,9 @@ struct Site {
 
 #[derive(Default)]
 pub struct Checker {
-    /// Whether code may call [`crate::module::HOST`]: only the code a
-    /// module generates for its imports (see [`crate::module`]).
-    pub allow_host: bool,
+    /// The lines whose code may call [`crate::module::HOST`]: only the code
+    /// a module generates for its imports (see [`crate::module`]).
+    pub host_lines: Range<u32>,
     /// Types recorded for the compiler, if it asked: what this input
     /// recorded is solved and added to `recorded` when the input checks.
     recording: Option<(Recorded, Recorded)>,
@@ -3631,7 +3632,7 @@ impl Checker {
                     .map(|(f, _)| f)
                     .collect(),
             };
-            if !self.allow_host
+            if !self.host_lines.contains(&def.pos.line)
                 && let Some(field) = fields.iter().find(|f| f.starts_with("__"))
             {
                 return Err(format!(
@@ -6674,7 +6675,7 @@ impl Checker {
             self.consume(args[0], &holds)?;
             return Ok(ty);
         }
-        if !defined && self.allow_host && **name == *crate::module::HOST {
+        if !defined && self.host_lines.contains(&self.pos.line) && **name == *crate::module::HOST {
             // `__host(import, args...)`: its type is the import's, which
             // the generated function around it declares.
             // Then which arguments the import takes for good, as bits.
