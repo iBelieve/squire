@@ -1,7 +1,7 @@
 //! A REPL session: definitions that last from one input to the next.
 
 use crate::ast::{Block, StmtKind};
-use crate::builtins::BUILTINS;
+use crate::builtins::{BUILTINS, PRELUDE_ONLY};
 use crate::check::{Body, Checker, Kind, Shown};
 use crate::interp::{Interp, is_place};
 use crate::parser::parse;
@@ -238,7 +238,12 @@ impl Session {
             "help" => HELP
                 .iter()
                 .map(|line| line.to_string())
-                .chain(BUILTINS.iter().map(|b| format!("  {}", b.doc)))
+                .chain(
+                    BUILTINS
+                        .iter()
+                        .filter(|b| !PRELUDE_ONLY.contains(&b.name))
+                        .map(|b| format!("  {}", b.doc)),
+                )
                 .chain(COMMANDS.iter().map(|line| line.to_string()))
                 .collect(),
             "defs" => {

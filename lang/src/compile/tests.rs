@@ -896,6 +896,21 @@ fn programs_run_the_same_both_ways() {
     );
 }
 
+/// Keys picked to have one hash, so many that a Map would take minutes if
+/// each search went through them all.
+#[test]
+fn colliding_keys_do_not_make_a_map_slow() {
+    let (lines, error) = compiled(
+        "fn key(i: Int) -> (Int, Int) { (i, i.hash() ^ 5) }
+        var m = Map()
+        for i in 0..100000 { m[key(i)] = i }
+        var total = 0
+        for i in 0..100000 { total += m[key(i)] }
+        print(m.len(), total, m.contains_key((1, 1)))",
+    );
+    assert_eq!((lines, error), (vec!["100000 4999950000 false".into()], None));
+}
+
 /// What the language has that coverage counts, but the compiler does not
 /// compile yet, so the test programs cannot cover it.
 const NOT_YET: &[&str] = &[];
@@ -1014,6 +1029,12 @@ fn programs_cover_the_language() {
     }
     // ...and each built-in, by the kinds each argument can be (a built-in
     // taking any number of anything, like print, for one argument).
+    // A Map orders keys (key_order), of any type that has a hash.
+    for ty in &samples {
+        if (crate::builtins::find("hash").unwrap().check)(&mut checker, std::slice::from_ref(ty)).is_ok() {
+            wanted.insert(format!("order {}", kind(&checker, ty)));
+        }
+    }
     for builtin in crate::builtins::BUILTINS {
         let takes = |checker: &mut Checker, args: &[Ty]| (builtin.check)(checker, args).is_ok();
         let variadic = takes(&mut checker, &[]) && takes(&mut checker, &[Ty::Int, Ty::Int, Ty::Int]);

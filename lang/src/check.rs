@@ -247,7 +247,13 @@ const COLLECTION_CHANGES: &[&str] = &[
 
 /// Their methods that only their other methods call: they could break
 /// what the class keeps true.
-const COLLECTION_OWN: &[&str] = &["Map.entry_of", "Map.place", "Map.rebuild"];
+const COLLECTION_OWN: &[&str] = &[
+    "Map.entry_of",
+    "Map.place",
+    "Map.node",
+    "Map.graft",
+    "Map.rebuild",
+];
 
 /// Whether `name` is a method (or static function) of a Map or a Set.
 fn of_collection(name: &str) -> bool {
@@ -832,6 +838,11 @@ impl Checker {
         let result = self.check_top(program);
         self.collected = None;
         result
+    }
+
+    /// Whether this checks the prelude.
+    pub(crate) fn in_prelude(&self) -> bool {
+        self.in_prelude
     }
 
     fn check_top(&mut self, program: &Block) -> Result<Vec<Shown>, Vec<TypeError>> {

@@ -5,6 +5,7 @@ use crate::interp::Env;
 use crate::text;
 use crate::types::Width;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -543,7 +544,13 @@ struct Entries {
     keys: Rc<List>,
     values: Rc<List>,
     table: Rc<List>,
+    tree: Rc<List>,
+    root: usize,
 }
+
+/// How many places of a Map's table a search looks at, before the tree
+/// (as the prelude's `Map.entry_of` and `Map.place`).
+const MAX_PROBES: usize = 64;
 
 impl Entries {
     fn of(object: &Object) -> Option<Entries> {
@@ -568,6 +575,11 @@ impl Entries {
             keys: list("keys")?,
             values: list("values")?,
             table: list("table")?,
+            tree: list("tree")?,
+            root: match map.get("root") {
+                Some(Value::Int(root)) => root as usize,
+                _ => return None,
+            },
         })
     }
 
@@ -617,13 +629,28 @@ impl Entries {
         work: &mut usize,
     ) -> Result<Option<usize>, String> {
         let table = self.table.borrow();
-        let mut at = hash as usize & (table.len() - 1);
-        while let Value::Int(number @ 1..) = table[at] {
+        let start = hash as usize & (table.len() - 1);
+        for at in start..start + MAX_PROBES {
+            let Value::Int(number @ 1..) = table[at & (table.len() - 1)] else {
+                return Ok(None);
+            };
             let i = number as usize - 1;
             if self.hash(i) == hash && equal_at(key, &self.keys.borrow()[i], depth, lists, work)? {
                 return Ok(Some(i));
             }
-            at = (at + 1) & (table.len() - 1);
+        }
+        let mut number = self.root;
+        while number != 0 {
+            let i = number - 1;
+            let order = order_at(key, &self.keys.borrow()[i], depth, work)?;
+            let Value::Int(node) = self.tree.borrow()[number] else {
+                break;
+            };
+            number = match order {
+                Ordering::Less => node as usize & 0xfffff,
+                Ordering::Equal => return Ok((self.hash(i) >= 0).then_some(i)),
+                Ordering::Greater => (node >> 20) as usize & 0xfffff,
+            };
         }
         Ok(None)
     }
@@ -695,6 +722,58 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         | Value::Bytes(_) => {
             return Err("this value cannot be hashed".into());
         }
+    })
+}
+
+/// How `a` and `b`, of one type that has `Hash`, are ordered: `Equal`
+/// only if they are equal. A Map orders keys that collide by it; compiled
+/// programs do the same (`compile::helpers::order`). `work` counts what it
+/// looked at.
+pub fn order(a: &Value, b: &Value, work: &mut usize) -> Result<Ordering, String> {
+    order_at(a, b, 0, work)
+}
+
+fn order_at(a: &Value, b: &Value, depth: u32, work: &mut usize) -> Result<Ordering, String> {
+    *work += 1;
+    if *work > MAX_COMPARE {
+        return Err("these values are too big to compare".into());
+    }
+    if depth > MAX_RECORD_DEPTH {
+        return Err("values nested too deeply to compare".into());
+    }
+    let mut each = |parts: &mut dyn Iterator<Item = (&Value, &Value)>| {
+        for (a, b) in parts {
+            let order = order_at(a, b, depth + 1, work)?;
+            if order.is_ne() {
+                return Ok(order);
+            }
+        }
+        Ok::<_, String>(Ordering::Equal)
+    };
+    Ok(match (a, b) {
+        (Value::Nil, Value::Nil) => Ordering::Equal,
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (Value::Int(a), Value::Int(b)) => a.cmp(b),
+        (Value::Sized(width, a), Value::Sized(_, b)) => width.value(*a).cmp(&width.value(*b)),
+        (Value::Char(a), Value::Char(b)) => a.cmp(b),
+        (Value::Str(a), Value::Str(b)) => {
+            *work += a.len().min(b.len()) / 16;
+            a.as_bytes().cmp(b.as_bytes())
+        }
+        (Value::Range(a, b), Value::Range(c, d)) => (a, b).cmp(&(c, d)),
+        (Value::Tuple(a), Value::Tuple(b)) => each(&mut a.parts.iter().zip(b.parts.iter()))?,
+        (Value::Record(a), Value::Record(b)) => each(
+            &mut a
+                .fields
+                .iter()
+                .zip(b.fields.iter())
+                .map(|((_, a), (_, b))| (a, b)),
+        )?,
+        (Value::Case(a, x), Value::Case(b, y)) => match a.cmp(b) {
+            Ordering::Equal => each(&mut x.iter().zip(y.iter()).map(|(x, y)| (x.value(), y.value())))?,
+            order => order,
+        },
+        _ => return Err("these values have no order".into()),
     })
 }
 
@@ -847,6 +926,64 @@ mod tests {
         ]);
         assert_eq!(tuple.repr(), r#"(1, ("a", nil))"#);
         assert_eq!(equal(&tuple, &tuple.clone(), &mut 0), Ok(true));
+    }
+
+    /// The tree of a Map whose keys collide holds together, and stays
+    /// shallow: a node's level is one above that of the one before it,
+    /// and at least that of the one after it, but above the next after.
+    #[test]
+    fn colliding_keys_make_a_balanced_tree() {
+        // Every key has the same hash.
+        let mut session = crate::session::Session::default();
+        for input in [
+            "var m: Map<(Int, Int), Int> = Map()",
+            "fn key(i: Int) -> (Int, Int) { (i, i.hash() ^ 5) }",
+            "for i in 0..700 { m[key(i * 37 % 700)] = i }",
+            "for i in 0..100 { let _ = m.remove(key(i * 5)); if i % 2 == 0 { m[key(i * 5)] = i } }",
+        ] {
+            let crate::session::Outcome::Done(lines) = session.eval(input) else {
+                panic!("it is complete")
+            };
+            assert!(lines.iter().all(|line| !line.contains("error")), "{lines:?}");
+        }
+        let globals = session.interp.globals.borrow();
+        let Value::Object(map) = &globals["m"] else {
+            panic!("m is a Map")
+        };
+        let map = Entries::of(map).unwrap();
+        assert_eq!(map.numbers().count(), 650);
+        let node = |number: usize| match map.tree.borrow()[number] {
+            Value::Int(node) => (
+                node as usize & 0xfffff,
+                (node >> 20) as usize & 0xfffff,
+                node >> 40,
+            ),
+            _ => unreachable!(),
+        };
+        // Its numbers in order, each checked.
+        let mut inside = Vec::new();
+        let mut parts = vec![(map.root, false)];
+        while let Some((number, open)) = parts.pop() {
+            if number == 0 {
+                continue;
+            }
+            if open {
+                inside.push(number);
+                continue;
+            }
+            let (before, after, level) = node(number);
+            let past = node(after).1;
+            assert_eq!(node(before).2, level - 1);
+            assert!(node(after).2 == level || node(after).2 == level - 1);
+            assert!(node(past).2 < level);
+            parts.extend([(after, false), (number, true), (before, false)]);
+        }
+        assert!(inside.len() >= 650 - MAX_PROBES && node(map.root).2 <= 10);
+        for pair in inside.windows(2) {
+            let keys = map.keys.borrow();
+            let order = order(&keys[pair[0] - 1], &keys[pair[1] - 1], &mut 0);
+            assert_eq!(order, Ok(Ordering::Less));
+        }
     }
 
     #[test]

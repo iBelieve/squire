@@ -2561,7 +2561,6 @@ impl FnGen {
         Ok(())
     }
 
-    /// Whether the two values of type `ty` on the stack are equal, as an i32.
     /// Mix the value of `ty` on the stack into the hash under it.
     pub(super) fn hash(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
         match ty {
@@ -2579,6 +2578,24 @@ impl FnGen {
         Ok(())
     }
 
+    /// How the two values of `ty`, which has `Hash`, on the stack are
+    /// ordered: an i32 below 0, 0 or above 0.
+    pub(super) fn order(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
+        note(|| format!("order {}", kind(c.checker, ty)));
+        match ty {
+            Ty::Int | Ty::Sized(_) => self.emit(I::Call(rt::func::int_cmp)),
+            // Bools and code points: never negative.
+            Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => self.emit(I::I32Sub),
+            Ty::Str => self.emit(I::Call(rt::func::str_cmp)),
+            ty => {
+                let order = helpers::order(c, ty)?;
+                self.emit(I::Call(order));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the two values of type `ty` on the stack are equal, as an i32.
     pub(super) fn equal(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
         match ty {
             Ty::Int | Ty::Sized(_) => self.emit(I::I64Eq),

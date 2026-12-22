@@ -65,3 +65,16 @@ Map { "x": Map { 1: 'a', 2: 'b' } } b
 ---
 5 b z 1.5
 ['a', 'b', 'c'] a b
+---
+Int 90 64 6508
+(Int, Int) 90 64 6508
+U64 90 64 6508
+S32 90 64 6508
+the other integers 90 64 6508
+Char 90 64 6508
+Str 90 64 6508
+Range 90 64 6508
+Nil and Bool 90 64 6508
+Option 90 64 6508
+record 90 64 6508
+enum 91 63 6745

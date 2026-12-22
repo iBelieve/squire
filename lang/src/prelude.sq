@@ -207,13 +207,23 @@ class Map<K: Hash, V> {
     // Where each entry is, by hash: the entry's number plus one at its
     // hash's place, or at the first free place (0) after it. Its length
     // is a power of two, or 0 while the map has never held anything.
+    // A search looks at 64 places at most: whoever picks the keys can
+    // pick many with one hash, and each search would go through them all.
     var table: List<Int>
+    // The entries that found no free place that near, as a balanced
+    // binary tree by key (an AA tree), so finding one takes few steps
+    // whatever the keys are. tree[number] is the entry's node (see node),
+    // or 0 if it is not in the tree. A removed entry's node stays, until
+    // its key is put back or rebuild makes the tree again.
+    var tree: List<Int>
+    // The number of the tree's top entry, or 0.
+    var root: Int
     // How many entries are not removed.
     var count: Int
 }
 
 fn Map<K, V>.new() -> Map<K, V> {
-    Map { hashes: [], keys: [], values: [], table: [], count: 0 }
+    Map { hashes: [], keys: [], values: [], table: [], tree: [], root: 0, count: 0 }
 }
 
 // A map of (key, value) pairs, like Map.from(names.iter().zip(ages)). Of
@@ -238,12 +248,26 @@ fn Map<K, V>.entry_of(self, key: K) -> Int {
     let code = key.hash() & 9223372036854775807
     let mask = self.table.len() - 1
     var at = code & mask
-    while self.table[at] != 0 {
-        let i = self.table[at] - 1
+    let end = at + 64
+    while at < end {
+        let i = self.table[at & mask] - 1
+        if i < 0 {
+            return -1
+        }
         if self.hashes[i] == code && self.keys[i] == key {
             return i
         }
-        at = (at + 1) & mask
+        at += 1
+    }
+    // Every place near is taken, so it can be in the tree.
+    var number = self.root
+    while number != 0 {
+        let order = key.key_order(self.keys[number - 1])
+        if order == 0 {
+            return if self.hashes[number - 1] >= 0 { number - 1 } else { -1 }
+        }
+        let node = self.tree[number]
+        number = if order < 0 { node & 0xfffff } else { node >> 20 & 0xfffff }
     }
     -1
 }
@@ -315,14 +339,78 @@ fn Map<K, V>.clear(self) -> Nil {
     self.rebuild()
 }
 
-// Put the entry numbered number (from 1) in the table.
+// Put the entry numbered number (from 1) in the table, or in the tree if
+// the places near its hash's are taken.
 fn Map<K, V>.place(self, code: Int, number: Int) -> Nil {
     let mask = self.table.len() - 1
     var at = code & mask
-    while self.table[at] != 0 {
-        at = (at + 1) & mask
+    let end = at + 64
+    while at < end {
+        if self.table[at & mask] == 0 {
+            self.table[at & mask] = number
+            return
+        }
+        at += 1
     }
-    self.table[at] = number
+    while self.tree.len() <= number {
+        self.tree.push(0)
+    }
+    self.root = self.graft(self.root, number)
+}
+
+// A tree node: the numbers of the entries on top of the part before it
+// and of the part after it, or 0, which each fit 20 bits; and its level.
+// Levels keep the tree balanced: a node is one level above the one before
+// it, and above or level with the one after it, but never level with two
+// in a row. Nothing (0) has level 0.
+fn Map<K, V>.node(self, number: Int, before: Int, after: Int, level: Int) -> Nil {
+    self.tree[number] = before | after << 20 | level << 40
+}
+
+// Put the entry numbered number in the part of the tree with the entry
+// top on top: the number of the one on top now.
+fn Map<K, V>.graft(self, top: Int, number: Int) -> Int {
+    if top == 0 {
+        self.node(number, 0, 0, 1)
+        return number
+    }
+    let node = self.tree[top]
+    var before = node & 0xfffff
+    var after = node >> 20 & 0xfffff
+    let level = node >> 40
+    let order = self.keys[number - 1].key_order(self.keys[top - 1])
+    if order == 0 {
+        // The key was removed, and is back: its new entry takes the place.
+        self.tree[number] = node
+        self.tree[top] = 0
+        return number
+    }
+    if order < 0 {
+        before = self.graft(before, number)
+    } else {
+        after = self.graft(after, number)
+    }
+    // One before it that is level with it goes on top of it.
+    var on_top = top
+    let left = self.tree[before]
+    if left >> 40 == level {
+        self.node(top, left >> 20 & 0xfffff, after, level)
+        self.node(before, left & 0xfffff, top, level)
+        on_top = before
+    } else {
+        self.node(top, before, after, level)
+    }
+    // Of three level in a row, the middle one goes on top, a level up.
+    let first = self.tree[on_top]
+    let middle = first >> 20 & 0xfffff
+    let second = self.tree[middle]
+    let last = second >> 20 & 0xfffff
+    if self.tree[last] >> 40 == level {
+        self.node(on_top, first & 0xfffff, second & 0xfffff, level)
+        self.node(middle, on_top, last, level + 1)
+        on_top = middle
+    }
+    on_top
 }
 
 // Drop the removed entries, and make the table again, big enough for as
@@ -349,6 +437,8 @@ fn Map<K, V>.rebuild(self) -> Nil {
         table = table + table
     }
     self.table = table
+    self.tree = []
+    self.root = 0
     for i in 0..self.hashes.len() {
         self.place(self.hashes[i], i + 1)
     }
@@ -360,6 +450,8 @@ fn Map<K, V>.copy(self) -> Map<K, V> {
         keys: list(self.keys),
         values: list(self.values),
         table: list(self.table),
+        tree: list(self.tree),
+        root: self.root,
         count: self.count,
     }
 }

@@ -9,7 +9,7 @@ use crate::check::Checker;
 use crate::compile::builtins as compiled;
 use crate::interp::{Interp, range_len};
 use crate::types::{Ty, Width};
-use crate::value::{Held, Value, float_plain, hash, quote};
+use crate::value::{Held, Value, float_plain, hash, order, quote};
 
 /// A built-in function.
 ///
@@ -69,6 +69,9 @@ pub const PLACE_FORMS: &[(&str, usize)] = &[("take", 1), ("replace", 2)];
 pub fn is_place_form(name: &str, args: usize) -> bool {
     PLACE_FORMS.contains(&(name, args))
 }
+
+/// Built-ins that only the prelude calls: `:help` leaves them out.
+pub const PRELUDE_ONLY: &[&str] = &["key_order"];
 
 pub const BUILTINS: &[Builtin] = &[
     Builtin {
@@ -890,6 +893,30 @@ pub const BUILTINS: &[Builtin] = &[
             let hash = hash(&args[0], &mut work)?;
             interp.charge_builtin(work)?;
             Ok(Value::Int(hash))
+        },
+    },
+    Builtin {
+        name: "key_order",
+        walks: false,
+        method: true,
+        compile: compiled::key_order,
+        doc: "x.key_order(y) -> Int     below 0, 0 or above 0: an order for a Map's keys, whatever their type",
+        check: |c, args| {
+            arity(args, 2)?;
+            if !c.in_prelude() {
+                return Err("a Map's method is its own: compare with ==, or < on numbers and strings".into());
+            }
+            if !c.unify(&args[0], &args[1]) {
+                return Err("both keys must have one type".into());
+            }
+            c.require(&args[0], Auto::Hash)?;
+            Ok(Ty::Int)
+        },
+        run: |interp, args| {
+            let mut work = 0;
+            let order = order(&args[0], &args[1], &mut work)?;
+            interp.charge_builtin(work)?;
+            Ok(Value::Int(order as i64))
         },
     },
     Builtin {

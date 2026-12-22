@@ -560,6 +560,82 @@ pub fn hash(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     })
 }
 
+/// How two values of `ty`, which has `Hash`, are ordered: below 0, 0 or
+/// above 0. As `value::order` does, but for an enum's cases, which go by
+/// their place here and by name there: no program sees the order.
+pub fn order(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
+    let val = c.val(ty);
+    helper(c, "order", ty, vec![val, val], Some(ValType::I32), |c, f| {
+        let order = f.local(ValType::I32);
+        // Return the order on the stack, unless it is 0.
+        let decide = |f: &mut FnGen| {
+            f.emit(I::LocalTee(order));
+            f.open(I::If(BlockType::Empty));
+            f.emit(I::LocalGet(order));
+            f.emit(I::Return);
+            f.close();
+        };
+        let both = |f: &mut FnGen, st: u32, field: u32| {
+            for side in 0..2 {
+                f.emit(I::LocalGet(side));
+                f.emit(I::StructGet {
+                    struct_type_index: st,
+                    field_index: field,
+                });
+            }
+        };
+        match ty {
+            Ty::Range => {
+                for field in 0..2 {
+                    both(f, rt::ty::range, field);
+                    f.emit(I::Call(rt::func::int_cmp));
+                    decide(f);
+                }
+            }
+            Ty::Named(..) | Ty::Tuple(_) => match c.lower(ty) {
+                Lowered::Record { ty: st, fields } => {
+                    for (i, (_, fty)) in fields.iter().enumerate() {
+                        both(f, st, i as u32);
+                        f.order(c, fty)?;
+                        decide(f);
+                    }
+                }
+                Lowered::Enum { base, cases } => {
+                    both(f, base, 0);
+                    f.emit(I::I32Sub);
+                    decide(f);
+                    for (k, (_, holds)) in cases.iter().enumerate() {
+                        let Some((st, held)) = holds else { continue };
+                        f.emit(I::LocalGet(0));
+                        f.emit(I::StructGet {
+                            struct_type_index: base,
+                            field_index: 0,
+                        });
+                        f.emit(I::I32Const(k as i32));
+                        f.emit(I::I32Eq);
+                        f.open(I::If(BlockType::Empty));
+                        for side in 0..2 {
+                            f.emit(I::LocalGet(side));
+                            f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
+                            f.emit(I::StructGet {
+                                struct_type_index: *st,
+                                field_index: 1,
+                            });
+                        }
+                        f.order(c, held)?;
+                        f.emit(I::Return);
+                        f.close();
+                    }
+                }
+                _ => return Err(format!("cannot order {ty}s")),
+            },
+            ty => return Err(format!("cannot order {ty}s")),
+        }
+        f.emit(I::I32Const(0));
+        Ok(())
+    })
+}
+
 /// How a value of `ty` shows in `print` and `str`: like [`repr`], but a
 /// string as it is.
 pub fn show(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {

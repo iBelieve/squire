@@ -114,6 +114,12 @@ pub fn hash(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     f.hash(c, &tys[0])
 }
 
+pub fn key_order(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    f.order(c, &tys[0])?;
+    f.emit(I::I64ExtendI32S);
+    Ok(())
+}
+
 /// `todo()` or `todo(note)`: fail, as code not written yet. Nothing
 /// after it runs, so the stack holds whatever its type is.
 pub fn todo(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {

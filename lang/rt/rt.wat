@@ -497,6 +497,12 @@
         (br $next)))
     (i32.const 1))
 
+  ;; -1, 0 or 1 as `a` is below, equal to or above `b`.
+  (func $int_cmp (param $a i64) (param $b i64) (result i32)
+    (i32.sub
+      (i64.gt_s (local.get $a) (local.get $b))
+      (i64.lt_s (local.get $a) (local.get $b))))
+
   ;; -1, 0 or 1 as `a` sorts before, with or after `b`: byte by byte, as
   ;; Rust compares strings.
   (func $str_cmp (param $a (ref null $bytes)) (param $b (ref null $bytes)) (result i32)
