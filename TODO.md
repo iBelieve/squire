@@ -29,6 +29,13 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
 
+## USB
+
+- Wait for the serial port and the keyboard at once. The shell looks at the keyboard every 10 ms now, which keeps waking the CPU.
+- Keyboard layouts other than the US one, and Num Lock: the keypad always types digits.
+- Turn on a keyboard's lights, such as the one for Caps Lock.
+- Bulk transfers, which USB disks and network cards need. The kernel's USB core has only control requests and interrupt endpoints that send.
+
 ## System
 
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
