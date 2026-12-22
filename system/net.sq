@@ -145,6 +145,24 @@ interface Http {
         truncated: Bool,
     }
 
+    /// What a server answers before the body: as in `Response`.
+    record Head { status: U16, reason: Str, headers: List<Header> }
+
+    /// A response whose body still comes. Dropping it before its end closes
+    /// the connection.
+    resource Incoming
+
+    fn Incoming.head(self) -> Head
+
+    /// The next bytes of the body, as soon as some come, and none at its
+    /// end. An error if none come for half a minute, or the body stops too
+    /// soon.
+    fn Incoming.read(self) -> Result<Option<Bytes>, Str>
+
+    /// Send `request`, as `send` does, but return once the response's head
+    /// is there: for a body that comes bit by bit, or is long.
+    fn stream(request: Request) -> Result<Incoming, Str>
+
     /// Send `request`: a `Post` or `Patch` once, others maybe a second time
     /// if the connection closed before an answer came. A response with an
     /// error's status is a response; an error is a bad request, a host that

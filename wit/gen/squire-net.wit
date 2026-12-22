@@ -155,6 +155,27 @@ interface http {
     truncated: bool,
   }
 
+  /// What a server answers before the body: as in `Response`.
+  record head {
+    status: u16,
+    reason: string,
+    headers: list<header>,
+  }
+
+  /// A response whose body still comes. Dropping it before its end closes
+  /// the connection.
+  resource incoming {
+    head: func() -> head;
+    /// The next bytes of the body, as soon as some come, and none at its
+    /// end. An error if none come for half a minute, or the body stops too
+    /// soon.
+    read: func() -> result<option<list<u8>>, string>;
+  }
+
+  /// Send `request`, as `send` does, but return once the response's head
+  /// is there: for a body that comes bit by bit, or is long.
+  %stream: func(request: request) -> result<incoming, string>;
+
   /// Send `request`: a `Post` or `Patch` once, others maybe a second time
   /// if the connection closed before an answer came. A response with an
   /// error's status is a response; an error is a bad request, a host that
