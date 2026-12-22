@@ -239,19 +239,23 @@ fn manifest(
     extra: &[PathBuf],
 ) -> Result<Option<String>> {
     let mut manifest = format!("{first}\n");
+    let mut timestamps: Vec<PathBuf> = extra.to_vec();
     for (path, file) in inputs {
         manifest += &format!("{path}={}\n", file.display());
+        if is_squire(file) {
+            // Every file of a package, and of the libraries it uses.
+            for part in squire::load(file)?.paths() {
+                if part != *file {
+                    manifest += &format!("  {}\n", part.display());
+                }
+                timestamps.push(part);
+            }
+        } else {
+            timestamps.push(file.clone());
+        }
     }
     // The argument list, so adding or removing a file forces a rebuild.
     let same_inputs = fs::read_to_string(manifest_path(out)).is_ok_and(|m| m == manifest);
-    let mut timestamps: Vec<PathBuf> = extra.to_vec();
-    for (_, file) in inputs {
-        match is_squire(file) {
-            // Every file of a package, and of the libraries it uses.
-            true => timestamps.extend(squire::load(file)?.paths()),
-            false => timestamps.push(file.clone()),
-        }
-    }
     timestamps.push(std::env::current_exe()?);
     if same_inputs && is_up_to_date(out, &timestamps)? {
         eprintln!("{} is up to date", out.display());
