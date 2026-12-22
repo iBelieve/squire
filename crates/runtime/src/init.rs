@@ -267,7 +267,11 @@ impl kernel::HostInstance for Init {
         }
         let loaded = self.components.get_mut(&component)?;
         let restart = matches!(on_trap, OnTrap::Restart);
-        match self.context.start(name, loaded, providers, restart, false, 0).await? {
+        match self
+            .context
+            .start(name, loaded, providers, restart, false, 0)
+            .await?
+        {
             Ok(running) => self.instances.insert(running),
             Err(e) => Ok(Err(e)),
         }

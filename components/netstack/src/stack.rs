@@ -60,7 +60,7 @@ const TCP_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 /// How many connections a listener takes in before its caller accepts them.
-const BACKLOG: usize = 2;
+const BACKLOG: usize = 4;
 
 /// If nothing polled the stack for this long, frames may be waiting that
 /// change what is due.
@@ -690,7 +690,9 @@ fn listening(port: u16) -> tcp::Socket<'static> {
     );
     socket.set_timeout(Some(TCP_TIMEOUT));
     socket.set_keep_alive(Some(KEEP_ALIVE));
-    socket.listen(port).expect("a new socket, and a port that is not 0");
+    socket
+        .listen(port)
+        .expect("a new socket, and a port that is not 0");
     socket
 }
 

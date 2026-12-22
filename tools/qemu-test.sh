@@ -431,7 +431,7 @@ demos_typist() {
 # On the tests' machine there is nothing to type, but SSH to log in to.
 tests_typist() {
     wait_for_match "^wasm: init failed: " || return 0
-    "$root/tools/ssh-test.sh" "$SQUIRE_SSH_PORT" "$net/ssh-key" >"$net/ssh.log" 2>&1 || true
+    "$root/tools/ssh-test.sh" "$ssh_port" "$net/ssh-key" >"$net/ssh.log" 2>&1 || true
     touch "$typing/done"
     press_power_button
 }
@@ -899,6 +899,7 @@ $compiled"
 
 # Boot the machine $1 with a fresh disk, following the graphs $2, and check
 # what every machine must show, then the lines in the rest of the arguments.
+# $testnet has more options for QEMU's second network.
 # Sets $serial, and $ran: how many seconds the kernel ran after init.
 first_boot() {
     local machine=$1 graphs=$2
@@ -908,7 +909,7 @@ first_boot() {
     cp "${boot_image%.img}-fresh-disk.img" "$disk"
     boot "test-exit-after=$seconds -- $graphs" "${machine}_typist" \
         -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device \
-        -netdev "user,id=testnet" -device "virtio-net-device,netdev=testnet"
+        -netdev "user,id=testnet$testnet" -device "virtio-net-device,netdev=testnet"
     check_disk
     expect_in_order "${expected_boot[@]}" "$@" \
         "power button: powering off once the work in the background is done" "ran " "test run complete"
@@ -1092,10 +1093,12 @@ wasm: init failed: 2 steps failed"
 
 tests_machine() {
     local dns_asked request_line connections
-    SQUIRE_SSH_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-    export SQUIRE_SSH_PORT
+    # On the card that Squire takes for its first, which is QEMU's last.
+    ssh_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    testnet=",hostfwd=tcp:127.0.0.1:$ssh_port-:22"
     first_boot tests "$tests_graphs" "${expected_tests[@]}"
-    check_compiled "rogue-driver crash hello spinner" "fetch gc todo-client alarm alarm-client"
+    grep "^PASS: " "$net/ssh.log" || fail "the login over SSH: $(<"$net/ssh.log")"
+    check_compiled "rogue-driver crash" "fetch gc todo-client alarm alarm-client hello spinner"
     check_failures "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 [init] line 15: rogue failed: trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 wasm: rogue trapped: unknown handle index 2
@@ -1117,7 +1120,6 @@ wasm: memory trapped: wasm trap: out of bounds memory access
 wasm: divide trapped: wasm trap: integer divide by zero
 [init] line 19: divide failed: trapped: wasm trap: integer divide by zero
 wasm: init failed: 12 steps failed"
-    grep "^PASS: " "$net/ssh.log" || fail "the login over SSH: $(<"$net/ssh.log")"
     grep -qE "^\[ssh\] serving port 22 for 1 key: the host key is SHA256:" <<<"$serial" || fail "expected SSH to be served"
     grep -qE "^\[ssh\] test-key logged in from 10\.0\.2\.2:[0-9]+\$" <<<"$serial" || fail "expected the login on the console"
     # What a login runs shows there, and not on the console.
@@ -1148,6 +1150,7 @@ wasm: init failed: 12 steps failed"
 }
 
 # Boot the machines at the same time, and show what each did when it is done.
+testnet=
 results="$(mktemp -d -t squire-machines.XXXXXX)"
 machines=(shell demos tests)
 pids=()
