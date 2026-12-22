@@ -1912,7 +1912,7 @@ fn a_package_file_is_checked() {
         ),
         (
             "provide test:abi/Swapper {\n    resource R { x: Int }\n    fn swap() {}\n}\n",
-            "a provide block cannot serve the resources of another package's interface yet",
+            "line 3: Swapper has no resource R",
         ),
         (
             "provide P {\n    record R { x: Int }\n    fn R.f(self) -> Int { 1 }\n    fn g() {}\n}\n",
@@ -2936,10 +2936,10 @@ fn res_agree(source: &str, steps: &[RStep]) -> Vec<String> {
     compiled
 }
 
-#[test]
-fn a_world_passes_resources_both_ways() {
+/// What the tests of `res.sq` call.
+fn res_steps() -> Vec<RStep> {
     use RArg::*;
-    let steps: Vec<RStep> = vec![
+    vec![
         ("run", vec![]),
         ("new-tally", vec![U32(40)]),
         ("peek", vec![Res(1)]),
@@ -2961,8 +2961,120 @@ fn a_world_passes_resources_both_ways() {
         ("close", vec![Res(15)]),
         ("make-tally", vec![U32(1)]),
         ("drop", vec![Res(19)]),
+    ]
+}
+
+/// `res.sq` as a package file that serves the same interface, another
+/// package's: what it exports goes in a `provide` block.
+fn res_served() -> String {
+    let source = res_source();
+    let (_, code) = source.split_once("world test:res/tester\n").unwrap();
+    let kept = "var kept: Option<Tally> = None\n";
+    assert!(code.contains(kept));
+    let code = code.replace(kept, "");
+    format!("package test:served@0.1.0\nuse test:res/Host\n\n{kept}\nprovide test:res/Api {{\n{code}}}\n")
+}
+
+/// A provide block serves another package's resources, as the file of a
+/// world does.
+#[test]
+fn a_provide_block_serves_another_package_s_resources() {
+    let source = res_served();
+    let (resolve, _) = world_wit();
+    let file = crate::wit::package_file(&source, "served.sq", resolve).unwrap();
+    assert_eq!(file.wit, None);
+    let steps = res_steps();
+    assert_eq!(res_agree(&source, &steps), res_agree(&res_source(), &steps));
+}
+
+/// So does one of an interface whose resource has the interface's name, or
+/// no functions, as WASI's terminals.
+#[test]
+fn a_provide_block_serves_a_resource_named_as_its_interface() {
+    let (mut resolve, _) = world_wit();
+    let wit = "package test:named@0.1.0;
+interface error {
+  resource error { text: func() -> string; }
+  make: func() -> error;
+}
+interface terminal { resource terminal; }
+";
+    resolve.push_str("named.wit", wit).unwrap();
+    let source = "package test:served@0.1.0
+provide test:named/Error {
+    class Error { text: Str }
+    fn Error.text(self) -> Str { self.text }
+    fn make() -> Error { Error { text: \"no\" } }
+}
+provide test:named/Terminal {
+    class Terminal { number: Int }
+}
+";
+    let file = crate::wit::package_file(source, "served.sq", resolve).unwrap();
+    let core = crate::compile::world_module(&file.desc, &file.names).unwrap();
+    crate::wit::componentize(core, &file.resolve, file.world).unwrap();
+}
+
+/// What such a block can get wrong.
+#[test]
+fn a_provide_block_defines_the_contract_s_resources() {
+    let (resolve, _) = world_wit();
+    let source = res_served();
+    let cases = [
+        // Its resource is outside the block, or nowhere.
+        (
+            source.replace("resource File { name: Str }", ""),
+            "line 6: Api hands out a File, so its provide block has to say what one is: class File",
+        ),
+        (
+            source.replace("resource File { name: Str }", "").replace(
+                "provide test:res",
+                "resource File { name: Str }\nprovide test:res",
+            ),
+            "line 7: Api hands out a File, so its provide block has to say what one is",
+        ),
+        (
+            source.replace("resource File {", "class Folder { name: Str }\nresource File {"),
+            "Api has no resource Folder: a provide block for it defines what its contract has",
+        ),
+        (
+            source.replace(
+                "fn File.drop(",
+                "fn File.size(self) -> U32 { u32(1) }\nfn File.drop(",
+            ),
+            "Api has no function File.size: a provide block for it defines what its contract has",
+        ),
+        (
+            source.replace("fn Counter.zero() -> Counter {", "fn Counter.none() -> Counter {"),
+            "Api has no function Counter.none",
+        ),
+        (
+            source.replace(
+                "fn Counter.zero() -> Counter {",
+                "fn Counter.drop(self) {}\nfn Counter.zero() -> Counter {",
+            ),
+            "Api has no function Counter.drop",
+        ),
+        (
+            source.replace(
+                "fn File.name(self) -> Str {",
+                "fn File.name(self) -> U32 { u32(1) }\nfn x() -> Str {",
+            ),
+            "Api has no function x",
+        ),
     ];
-    let printed = res_agree(&res_source(), &steps);
+    for (source, want) in cases {
+        let err = crate::wit::package_file(&source, "served.sq", resolve.clone())
+            .and_then(|file| crate::module::Module::check(&file.desc).map(|_| ()))
+            .expect_err(want);
+        println!("{err}");
+        assert!(err.contains(want), "{err}\nis not: {want}");
+    }
+}
+
+#[test]
+fn a_world_passes_resources_both_ways() {
+    let printed = res_agree(&res_source(), &res_steps());
     let expected = [
         // run: tally 2 goes to tally 1; the list of three to sum; the
         // Some's tally at its arm's end; t and n at run's end, the last
