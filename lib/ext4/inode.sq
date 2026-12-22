@@ -91,7 +91,7 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, St
         modified: int(base.modified) + later,
         map: base.map,
         has_extents: base.flags & HAS_EXTENTS != 0,
-        attributes: raw.slice(fields, raw.len()),
+        attributes: raw[fields..raw.len()],
         attribute_block: int(base.attribute_block_low) | int(base.attribute_block_high) << 32,
     })
 }

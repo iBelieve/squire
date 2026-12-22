@@ -83,8 +83,8 @@ fn churns(rounds: U32) -> U32 {
         long = long + long
     }
     let totals = await at_once([
-        fn() { await churn(long, rounds, u32(2)) },
-        fn() { await churn(long, rounds, u32(3)) }
+        fn() { await churn(long, rounds, after: u32(2)) },
+        fn() { await churn(long, rounds, after: u32(3)) }
     ])
     print("churned {totals}")
     u32(totals[0] + totals[1])

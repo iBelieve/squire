@@ -66,7 +66,7 @@ fn fill(q: Queue, n: Int) -> Result<Bytes, Str> {
         let _ = q.submit([Part { buffer: buffer, len: want, device_writes: true }])
         let used = q.wait()
         for b in used.buffers {
-            out = out + b.read(u32(0), used.written)
+            out = out + b.read(offset: u32(0), len: used.written)
         }
     }
     Ok(out)

@@ -25,7 +25,7 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     print(tally, tally.total(), limits)
     let p = Point { x: 1, y: 2 }
     print(p, p.norm(), p.plus(Point { x: 10, ..p }), p == origin, Point.parse("4,5"))
-    print(middle(p, Point.at(5, 6)), Left(p), corner(Left(p)), corner(Right))
+    print(middle(p, Point.at(x: 5, y: 6)), Left(p), corner(Left(p)), corner(Right))
     print(shout("hi"), Padded { text: "x", width: 3 }.show(), Host.echo_char('q'))
     print(Circle.new(9).name(), shapes_of([Square(1), Round(Circle.new(1))]))
     print(shapes_of, name_of(Square(1)))
