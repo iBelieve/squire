@@ -10,6 +10,8 @@ publish.workspace = true
 # With Wasmtime's compilers: `run` has engines for baseline (Winch) code.
 squire-engine = { workspace = true, features = ["compiler"] }
 squire-runtime.workspace = true
+# A Squire package and its Rust crates, as one component (src/squire.rs).
+squire-compose.workspace = true
 # `disk` writes the store with the store's own code.
 squire-store.workspace = true
 squire-sched.workspace = true
