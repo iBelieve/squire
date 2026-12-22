@@ -84,11 +84,13 @@ impl Tier {
     /// The engine configuration for code of this tier: native code for
     /// `target`, or for the host if `None`.
     ///
-    /// Winch's code reports traps by faulting (an undefined instruction
-    /// where a trap is), so [`Tier::Baseline`] has signals-based traps:
-    /// the kernel hands such faults to Wasmtime. Cranelift's code checks
-    /// for traps and calls into Wasmtime instead, and needs nothing from
-    /// the kernel.
+    /// Native code reports traps by faulting (signals-based traps): on an
+    /// undefined instruction where a trap is, or, in Cranelift's code, by
+    /// reading through null. The kernel hands such faults to Wasmtime, and
+    /// keeps the page at address 0 unmapped. Winch cannot do without.
+    /// Cranelift could call into Wasmtime for each trap instead, but that
+    /// takes 24 bytes of code for every check, up to a third of a
+    /// component's code.
     pub fn config(self, target: Option<&str>) -> wasmtime::Result<Config> {
         let mut config = shared();
         // Loads and stores of many of a GC array's bytes at once: what a
@@ -101,7 +103,6 @@ impl Tier {
             config.target(target)?;
         }
         if self == Tier::Baseline {
-            config.signals_based_traps(true);
             // An engine with a compiler says it compiles with Winch; one
             // without (the kernel's) says it loads Winch's code. The
             // second needs Squire's Wasmtime fork (see the root Cargo.toml).
@@ -172,10 +173,8 @@ fn shared() -> Config {
     // The kernel gives Wasmtime no virtual memory tricks yet, so linear
     // memories are plain heap allocations: no address space reservation, no
     // guard pages, explicit bounds checks, and memories that move when they
-    // grow. Without signals, Cranelift's native code raises traps by
-    // calling into Wasmtime rather than by faulting (Winch's cannot: see
-    // `Tier::config`).
-    config.signals_based_traps(false);
+    // grow.
+    config.signals_based_traps(true);
     config.memory_reservation(0);
     config.memory_guard_size(0);
     config.memory_reservation_for_growth(1 << 20);

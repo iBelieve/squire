@@ -8,6 +8,9 @@
 //!   unaligned accesses, which Wasmtime makes.
 //! - W^X for the kernel: code is read-only, everything else non-executable.
 //! - Unmapped guard pages below the kernel stack and the exception stack.
+//! - Nothing at address 0: reading through null faults. Cranelift's code
+//!   counts on that to raise some of WebAssembly's traps, such as a call
+//!   through a null function reference, without a check of its own.
 //!
 //! - Memory made executable on purpose, page by page, for native code that
 //!   Wasmtime loads: the compiler component. It is read-only while

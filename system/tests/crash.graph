@@ -17,3 +17,28 @@ instance divide = crash
 run unreachable
 run memory past-the-end
 run divide by zero
+
+# The same in Cranelift's code (system/tests/crash-gc.wat), and the traps
+# it raises by reading through null, or that need GC types.
+component crash-gc = system/tests/crash-gc.wasm
+instance gc-unreachable = crash-gc
+    console <- kernel
+instance gc-memory = crash-gc
+    console <- kernel
+instance gc-divide = crash-gc
+    console <- kernel
+instance gc-null-struct = crash-gc
+    console <- kernel
+instance gc-null-call = crash-gc
+    console <- kernel
+instance gc-empty-entry = crash-gc
+    console <- kernel
+instance gc-recursion = crash-gc
+    console <- kernel
+run gc-unreachable
+run gc-memory one
+run gc-divide one two
+run gc-null-struct one two three
+run gc-null-call one two three four
+run gc-empty-entry one two three four five
+run gc-recursion one two three four five six

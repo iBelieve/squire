@@ -19,11 +19,10 @@
 //! heap, and [`CodeMemory`] has the MMU make those pages read-only and
 //! executable, and plain data again when Wasmtime is done with them.
 //!
-//! Traps: Cranelift's code (with signals-based traps off) checks for them
-//! and calls into Wasmtime to raise them. Winch's code faults
-//! instead (an undefined instruction where the trap is), and Wasmtime
-//! expects a signal handler to hand it such faults: [`redirect_fault`] does
-//! that from the exception handler.
+//! Traps: native code raises them by faulting (an undefined instruction
+//! where the trap is, or a read through null, whose page `mmu` leaves
+//! unmapped), and Wasmtime expects a signal handler to hand it such faults:
+//! [`redirect_fault`] does that from the exception handler.
 
 use crate::exceptions::TrapFrame;
 use crate::{arch, mmu, timer};
@@ -74,7 +73,7 @@ type TrapHandler = extern "C" fn(pc: usize, fp: usize, has_faulting_addr: bool, 
 static TRAP_HANDLER: Once<TrapHandler> = Once::new();
 
 /// Wasmtime gives the kernel its trap handler, once an engine with
-/// signals-based traps (the baseline one) is created.
+/// signals-based traps (those for native code) is created.
 #[unsafe(no_mangle)]
 extern "C" fn wasmtime_init_traps(handler: TrapHandler) -> i32 {
     TRAP_HANDLER.call_once(|| handler);
@@ -151,7 +150,7 @@ static mut TRAP_STACK: TrapStack = TrapStack([0; TRAP_STACK_SIZE]);
 /// kernel (`frame`): an undefined instruction, or a data abort at
 /// `fault_address` if there is one. If it was in native code that
 /// Wasmtime loaded, have the exception return to Wasmtime's trap handler
-/// rather than to the faulting instruction, and return true: Winch's code
+/// rather than to the faulting instruction, and return true: native code
 /// raises traps this way (signals-based traps).
 ///
 /// The handler cannot run in the exception handler: it does not return,
@@ -159,7 +158,7 @@ static mut TRAP_STACK: TrapStack = TrapStack([0; TRAP_STACK_SIZE]);
 /// kernel normally does (on SP_EL0, with the interrupt masks it had). So
 /// the exception returns to [`wasm_fault`], with the fault in its
 /// arguments, on a stack of its own: below the faulting code's stack
-/// pointer could be Winch's frames, which Wasmtime reads to find where the
+/// pointer could be the code's frames, which Wasmtime reads to find where the
 /// trap happened.
 pub fn redirect_fault(frame: &mut TrapFrame, fault_address: Option<u64>) -> bool {
     if TRAP_HANDLER.get().is_none() {
