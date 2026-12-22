@@ -927,8 +927,8 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
 [init] line 43: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
 [init] line 47: fetch failed: elsewhere.test is not granted
-wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131112 bytes
-[init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131112 bytes
+wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
+[init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
 wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 17: unreachable failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
 wasm: memory trapped: wasm trap: out of bounds memory access
