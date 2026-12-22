@@ -37,14 +37,15 @@ provide Points {
         x: S32,
         y: S32,
         label: Option<Str>,
-        hue: Hue,
+        /// What it is for: a field can be named like a keyword.
+        use: Hue,
     }
 
     /// A new point.
     fn make(x: S32, y: S32) -> Point {
         made += 1
         print("made {made}")
-        Point { x: x, y: y, label: None, hue: Warm }
+        Point { x: x, y: y, label: None, use: Warm }
     }
 
     fn shift(p: Point, by: S32) -> Point {

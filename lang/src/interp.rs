@@ -1370,14 +1370,14 @@ impl Interp {
                 }
                 Value::str(&text)
             }
-            Expr::Record(name, fields, base) => {
+            Expr::Record(name, fields, base, defaults) => {
                 let case_fields = self.types.case_fields.get(name);
                 let order = case_fields
                     .or_else(|| self.types.records.get(name))
                     .cloned()
                     .unwrap_or_else(|| Rc::new([]));
                 let mut values: Vec<Option<Value>> = vec![None; order.len()];
-                for (field, expr) in fields {
+                for (field, expr) in fields.iter().chain(defaults.get().into_iter().flatten()) {
                     let value = match self.take(expr, env).await {
                         Ok(value) => value,
                         Err(flow) => {
