@@ -2,7 +2,7 @@
 
 pub use crate::lexer::Pos;
 use crate::types::Width;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::ops::Deref;
 use std::rc::Rc;
@@ -70,8 +70,9 @@ pub enum Expr {
     Fn(Rc<FnDef>),
     /// `"a {x} b"`.
     Interp(Vec<Piece>),
-    /// `Name { field: value, ..base }`.
-    Record(Rc<str>, Vec<(Rc<str>, At<Expr>)>, Option<Box<At<Expr>>>),
+    /// `Name { field: value, ..base }`, and the fields left out that have
+    /// defaults, with those (the checker fills them in).
+    Record(Rc<str>, Fields, Option<Box<At<Expr>>>, OnceCell<Fields>),
     /// `x.field`.
     Field(Box<At<Expr>>, Rc<str>),
     Match(Box<At<Expr>>, Vec<Arm>),
@@ -80,6 +81,9 @@ pub enum Expr {
     /// `(a, b)`: a tuple, of two or more values.
     Tuple(Vec<At<Expr>>),
 }
+
+/// Values for a record's fields, by name.
+pub type Fields = Vec<(Rc<str>, At<Expr>)>;
 
 /// What `x.f(args)` calls, as the checker chose it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -164,6 +168,35 @@ impl Expr {
     /// An integer literal, of a type to be inferred.
     pub fn int(n: i128) -> Expr {
         Expr::Int(n, Rc::new(Cell::new(Width::S64)))
+    }
+
+    /// Another expression like this one, with nothing of what the checker
+    /// noted in it, if it is a constant: a literal, an enum's case, or a
+    /// list, tuple or record of them. `None` if it is not, or if a name in
+    /// it is not one `is_case` knows.
+    pub fn constant(&self, is_case: &impl Fn(&Rc<str>) -> bool) -> Option<Expr> {
+        let at = |e: &At<Expr>| Some(At::new(e.pos, e.node.constant(is_case)?));
+        let all = |items: &[At<Expr>]| items.iter().map(at).collect::<Option<Vec<_>>>();
+        Some(match self {
+            Expr::Nil => Expr::Nil,
+            Expr::Bool(b) => Expr::Bool(*b),
+            Expr::Int(n, _) => Expr::int(*n),
+            Expr::Float(x) => Expr::Float(*x),
+            Expr::Char(c) => Expr::Char(*c),
+            Expr::Str(s) => Expr::Str(s.clone()),
+            Expr::List(items, _) => Expr::List(all(items)?, Rc::default()),
+            Expr::Tuple(items) => Expr::Tuple(all(items)?),
+            Expr::Unary(op, e) => Expr::Unary(*op, Box::new(at(e)?)),
+            Expr::Var(name) if is_case(name) => Expr::Var(name.clone()),
+            Expr::Call(callee, args, _) if matches!(callee.node, Expr::Var(_)) => {
+                Expr::Call(Box::new(at(callee)?), all(args)?, RefCell::default())
+            }
+            Expr::Record(name, fields, None, _) => {
+                let fields = fields.iter().map(|(f, e)| Some((f.clone(), at(e)?)));
+                Expr::Record(name.clone(), fields.collect::<Option<_>>()?, None, OnceCell::new())
+            }
+            _ => return None,
+        })
     }
 }
 
@@ -253,6 +286,9 @@ pub struct TypeDef {
     /// that takes a `Map<K, V>` has `K: Key` without saying so.
     pub bounds: Vec<Vec<Rc<str>>>,
     pub body: TypeBody,
+    /// The values of the fields that can be left out:
+    /// `record Style { size: Int = 12 }`.
+    pub defaults: Fields,
     pub source: Rc<str>,
     pub pos: Pos,
 }
@@ -545,7 +581,7 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
                 }
             }
         }
-        Expr::Record(_, fields, base) => {
+        Expr::Record(_, fields, base, _) => {
             for (_, e) in fields {
                 go(e, visit);
             }

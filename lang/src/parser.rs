@@ -52,6 +52,7 @@ use crate::ast::{
     TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex, lex_from};
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 /// How deeply expressions and blocks may nest, so that parsing (and
@@ -374,6 +375,7 @@ impl Parser<'_> {
         let mut names: Vec<Rc<str>> = Vec::new();
         let mut fields = Vec::new();
         let mut cases = Vec::new();
+        let mut defaults = Vec::new();
         self.items(&Tok::RBrace, |p| {
             if record && !class && *p.peek() == Tok::Var {
                 return Err(p.error(format!(
@@ -392,7 +394,10 @@ impl Parser<'_> {
             names.push(item.clone());
             if record {
                 p.expect(&Tok::Colon)?;
-                fields.push((item, p.ty()?, Mutable(mutable)));
+                fields.push((item.clone(), p.ty()?, Mutable(mutable)));
+                if p.eat(&Tok::Assign) {
+                    defaults.push((item, p.expr()?));
+                }
             } else if p.eat(&Tok::LParen) {
                 let ty = p.ty()?;
                 if *p.peek() == Tok::Comma {
@@ -421,6 +426,7 @@ impl Parser<'_> {
             } else {
                 TypeBody::Enum(cases)
             },
+            defaults,
             source: self.source[start..end].into(),
             pos,
         }))
@@ -1155,7 +1161,7 @@ impl Parser<'_> {
             fields.push((field, value));
             Ok(())
         })?;
-        Ok(At::new(pos, Expr::Record(name, fields, base)))
+        Ok(At::new(pos, Expr::Record(name, fields, base, OnceCell::new())))
     }
 
     /// `match x { pattern => value, ... }`, at `match`.

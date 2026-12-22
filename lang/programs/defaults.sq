@@ -1,0 +1,37 @@
+// Fields that can be left out: they have a default.
+enum Align { Start, End(Int) }
+
+record Style {
+    size: Int = 12
+    scale: Float = -1.5
+    small: U8 = 255
+    name: Str = "plain"
+    align: Align = End(3)
+    tags: List<Str> = ["a", "b"]
+    next: Option<Int> = None
+    pair: (Int, Bool) = (1, true)
+}
+print(Style {})
+print(Style { size: 3, name: "big" })
+let one = Style { small: 7 }
+print(Style { size: 4, ..one })
+
+// Defaults made of records with defaults, in any order.
+record Page { title: Str, style: Style = Style { size: 20 }, border: Border = Border {} }
+record Border { width: Int = 1 }
+print(Page { title: "t" })
+
+// Each object gets a list of its own.
+class Bag { var items: List<Int> = [], name: Str }
+let a = Bag { name: "a" }
+let b = Bag { name: "b" }
+a.items.push(1)
+print(a.items, b.items)
+
+// A generic record's default is of the type it is made for.
+record Many<T> { items: List<T> = [], first: Option<T> = None }
+fn many<T>(x: T) -> Many<T> { Many { first: Some(x) } }
+print(many("x"))
+let ints: Many<Int> = Many {}
+print(ints)
+print(Many { items: [1.5] })

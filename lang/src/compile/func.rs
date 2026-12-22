@@ -1632,7 +1632,7 @@ impl FnGen {
                     self.emit(I::Call(rt::func::concat));
                 }
             }
-            Expr::Record(name, fields, base) => {
+            Expr::Record(name, fields, base, defaults) => {
                 let ty = self.ty(c, e);
                 let Lowered::Record {
                     ty: st,
@@ -1642,11 +1642,11 @@ impl FnGen {
                     return Err(format!("{name} is not a record"));
                 };
                 // The fields as written, in order (moved in), then the
-                // base. What is taken drops if a later field leaves.
+                // defaults or the base. What is taken drops if a later field leaves.
                 let mut values = Vec::new();
                 self.frames.push(Vec::new());
                 let mut result = Ok(());
-                for (field, value) in fields {
+                for (field, value) in fields.iter().chain(defaults.get().into_iter().flatten()) {
                     let fty = self.ty(c, value);
                     let val = c.val(&fty);
                     result = self.take(c, value);

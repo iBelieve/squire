@@ -1338,6 +1338,7 @@ impl Names<'_, '_> {
                 }
             }
         });
+        def.defaults.iter_mut().for_each(|(_, value)| self.expr(value));
         self.global(&mut def.name);
     }
 
@@ -1529,7 +1530,7 @@ impl Names<'_, '_> {
                     }
                 }
             }
-            Expr::Record(name, fields, base) => {
+            Expr::Record(name, fields, base, _) => {
                 self.global(name);
                 fields.iter_mut().for_each(|(_, value)| self.expr(value));
                 if let Some(base) = base {
