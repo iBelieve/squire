@@ -65,6 +65,8 @@ extern crate alloc;
 
 mod serve;
 
+pub use serve::{MAX_ARGUMENT_BYTES, MAX_CALLS, MAX_RESULT_BYTES};
+
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -87,14 +89,6 @@ use wasmtime::{AsContextMut, Error, Result, Store, StoreContextMut, bail, format
 /// loop would otherwise grow it without bound.
 pub const MAX_HANDLES: usize = 1 << 16;
 
-/// The most calls a caller may have under way through its links at a time:
-/// it can start calls of async functions without waiting for any, and the
-/// kernel keeps the arguments of each in its heap.
-pub const MAX_CALLS: usize = 256;
-
-/// The most bytes those arguments may take, if there is more than one call.
-pub const MAX_CALL_BYTES: usize = 16 << 20;
-
 /// An instance that serves calls through kernel links, in a store of its
 /// own, or the instances that take its place when it traps. Shared (through
 /// [`Arc`]) by every caller linked to it, and by whoever started it.
@@ -102,7 +96,7 @@ pub struct Callee<U: Send + 'static> {
     live: Arc<squire_sched::Mutex<Live<U>>>,
     /// What it is asked to do, if it exports async functions: then it
     /// serves many calls at once. Otherwise, each call locks `live`.
-    queue: Option<serve::Queue<U>>,
+    queue: Option<Arc<serve::Queue<U>>>,
     /// What it exports, by interface: functions and resources by name.
     /// The same for every instance of the component.
     exports: Vec<(String, Vec<(String, Export)>)>,
@@ -168,6 +162,16 @@ struct Running<U: 'static> {
     instance: Instance,
     /// Its resource types, by number.
     resources: Vec<ResourceType>,
+}
+
+impl<U: Send + 'static> Drop for Callee<U> {
+    /// It ends, with the calls it is serving: their callers are gone, for
+    /// they held it.
+    fn drop(&mut self) {
+        if let Some(queue) = &self.queue {
+            queue.close();
+        }
+    }
 }
 
 impl<U: Send + 'static> Callee<U> {
@@ -239,22 +243,23 @@ impl<U: Send + 'static> Callee<U> {
                 Export::Func(_, ty) => ty.async_(),
                 Export::Resource(_) => false,
             });
+        let live = Arc::new(squire_sched::Mutex::new(Live {
+            name: name.into(),
+            running: Some(Running {
+                store,
+                instance,
+                resources,
+            }),
+            stopped: String::new(),
+            generation: 0,
+            supervisor,
+            funcs,
+            resource_exports,
+            paths,
+        }));
         Arc::new(Callee {
-            live: Arc::new(squire_sched::Mutex::new(Live {
-                name: name.into(),
-                running: Some(Running {
-                    store,
-                    instance,
-                    resources,
-                }),
-                stopped: String::new(),
-                generation: 0,
-                supervisor,
-                funcs,
-                resource_exports,
-                paths,
-            })),
-            queue: serves.then(serve::Queue::default),
+            queue: serves.then(|| serve::Queue::new(live.clone())),
+            live,
             exports,
             resource_types,
         })
@@ -272,8 +277,9 @@ impl<U: Send + 'static> Callee<U> {
     }
 
     /// The callee, to call it directly, once its current call (and any
-    /// others waiting before this one) is done; if it serves many calls at
-    /// once, once none is left.
+    /// others waiting before this one) is done. If it serves many calls at
+    /// once, that is once none is left: it takes new ones meanwhile, as
+    /// those it is serving may wait for them.
     pub async fn lock(&self) -> MutexGuard<'_, Live<U>> {
         self.live.lock().await
     }
@@ -458,11 +464,8 @@ pub struct Links<U: Send + 'static> {
     /// The next host resource type number to stand in for a callee's
     /// resource type in the caller.
     next_type: u32,
-    /// How many calls are under way (but those of functions that are not
-    /// async and pass no resources: there is one at most), and the bytes
-    /// their arguments take. See [`MAX_CALLS`].
-    calls: usize,
-    call_bytes: usize,
+    /// What its calls of async functions take. (There is one other at most.)
+    counts: Arc<serve::Counts>,
     /// Where dropping the caller's leftover resources runs (see `Drop`).
     scheduler: Handle,
     cleanups: Cleanups,
@@ -546,38 +549,19 @@ async fn drop_resource<U: Send + 'static>(callee: &Arc<Callee<U>>, scheduler: &H
         resource, generation, ..
     } = held;
     match &callee.queue {
-        Some(queue) => queue.drop_resource(callee, scheduler, resource, generation).await,
+        Some(queue) => queue.drop_resource(scheduler, resource, generation).await,
         None => callee.lock().await.drop_resource(resource, generation).await,
     }
 }
 
 impl<U: Send + 'static> Links<U> {
-    /// The caller makes a call whose arguments take `bytes`.
-    fn begin_call(&mut self, bytes: usize) -> Result<()> {
-        if self.calls >= MAX_CALLS {
-            bail!("too many calls at once (at most {MAX_CALLS})");
-        }
-        if self.calls > 0 && self.call_bytes.saturating_add(bytes) > MAX_CALL_BYTES {
-            bail!("the arguments of the calls under way take more than {MAX_CALL_BYTES} bytes");
-        }
-        self.calls += 1;
-        self.call_bytes += bytes;
-        Ok(())
-    }
-
-    fn end_call(&mut self, bytes: usize) {
-        self.calls -= 1;
-        self.call_bytes -= bytes;
-    }
-
     /// No links yet. Dropping resources left over when the caller goes runs
     /// on `scheduler`, counted in `cleanups`.
     pub fn new(scheduler: Handle, cleanups: Cleanups) -> Self {
         Links {
             providers: Vec::new(),
             next_type: 0,
-            calls: 0,
-            call_bytes: 0,
+            counts: Arc::default(),
             scheduler,
             cleanups,
         }
@@ -744,12 +728,17 @@ impl<U: Send + 'static> Links<U> {
 
 /// How a call reaches its caller's store.
 trait Caller<T: 'static> {
+    /// Whether it can make more calls while this one is under way.
+    const CONCURRENT: bool;
+
     /// Do `f` with the store.
     fn with<R>(&mut self, f: impl FnOnce(StoreContextMut<'_, T>) -> R) -> R;
 }
 
 /// A call that has the store to itself until it returns.
 impl<T: 'static> Caller<T> for StoreContextMut<'_, T> {
+    const CONCURRENT: bool = false;
+
     fn with<R>(&mut self, f: impl FnOnce(StoreContextMut<'_, T>) -> R) -> R {
         f(self.as_context_mut())
     }
@@ -758,6 +747,8 @@ impl<T: 'static> Caller<T> for StoreContextMut<'_, T> {
 /// An async function's call: the caller's other tasks use the store too,
 /// between these.
 impl<T: 'static> Caller<T> for &Accessor<T> {
+    const CONCURRENT: bool = true;
+
     fn with<R>(&mut self, f: impl FnOnce(StoreContextMut<'_, T>) -> R) -> R {
         Accessor::with(self, |mut access| f(access.as_context_mut()))
     }
@@ -766,26 +757,8 @@ impl<T: 'static> Caller<T> for &Accessor<T> {
 /// Call the function at `index` in `provider` for `caller`, swapping the
 /// caller's stand-in handles for the provider's resources on the way in and
 /// the other way round on the way out.
-/// It counts as one of the caller's calls under way (see [`MAX_CALLS`]).
-async fn call_with_resources<T: 'static, U: Send + 'static>(
-    mut caller: impl Caller<T>,
-    get: fn(&mut T) -> &mut Links<U>,
-    provider_id: ProviderId,
-    index: usize,
-    error: Option<ErrorResult>,
-    params: &[Val],
-    results: &mut [Val],
-) -> Result<()> {
-    let bytes = size(params);
-    caller.with(|mut store| get(store.data_mut()).begin_call(bytes))?;
-    let result = call_begun(&mut caller, get, provider_id, index, error, params, results).await;
-    caller.with(|mut store| get(store.data_mut()).end_call(bytes));
-    result
-}
-
-/// The call itself.
-async fn call_begun<T: 'static, U: Send + 'static>(
-    caller: &mut impl Caller<T>,
+async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
+    mut caller: C,
     get: fn(&mut T) -> &mut Links<U>,
     provider_id: ProviderId,
     index: usize,
@@ -794,6 +767,14 @@ async fn call_begun<T: 'static, U: Send + 'static>(
     results: &mut [Val],
 ) -> Result<()> {
     // The caller's handles, as stand-ins (this needs the caller's store).
+    let counts = caller.with(|mut store| get(store.data_mut()).counts.clone());
+    let counted = match C::CONCURRENT
+        .then(|| serve::Counted::new(&counts, params))
+        .transpose()
+    {
+        Ok(counted) => counted,
+        Err(message) => return fail(error, results, message),
+    };
     let mut params = params.to_vec();
     let mut stand_ins = Vec::new();
     let (callee, scheduler) = caller.with(|mut store| {
@@ -810,7 +791,7 @@ async fn call_begun<T: 'static, U: Send + 'static>(
     let returned = if let Some(queue) = &callee.queue {
         let given = caller
             .with(|mut store| get(store.data_mut()).providers[provider_id.0].give(&stand_ins, &mut params))?;
-        let call = queue.call(&callee, &scheduler, index, params, given, results.len());
+        let call = queue.call(&scheduler, index, params, given, results.len(), counted);
         match call.await {
             Ok(returned) => returned,
             Err(message) => return fail(error, results, message),

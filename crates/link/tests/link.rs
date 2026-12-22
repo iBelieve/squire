@@ -1247,7 +1247,9 @@ const SERVER: &str = r#"
 
 /// Its `hold` makes a counter, holds it, and takes what that gives; `both`
 /// calls the server's `raise` itself while its call of `hold` is under way;
-/// `flood` starts as many as it is told, and waits for none. The others call
+/// `flood` starts as many as it is told, and waits for none; `cancel`
+/// cancels one, then drops the counter that it lent (0) or gives it away
+/// (1), and calls `raise`. The others call
 /// the server's.
 const SERVER_CALLER: &str = r#"
 (component
@@ -1275,6 +1277,7 @@ const SERVER_CALLER: &str = r#"
   (core func $set-wait (canon waitable-set.wait (memory $mem)))
   (core func $join (canon waitable.join))
   (core func $subtask-drop (canon subtask.drop))
+  (core func $subtask-cancel (canon subtask.cancel))
   (core module $m
     (import "" "mem" (memory 1))
     (import "" "start" (func $start (param i32 i32) (result i32)))
@@ -1282,6 +1285,7 @@ const SERVER_CALLER: &str = r#"
     (import "" "set-wait" (func $set-wait (param i32 i32) (result i32)))
     (import "" "join" (func $join (param i32 i32)))
     (import "" "subtask-drop" (func $subtask-drop (param i32)))
+    (import "" "subtask-cancel" (func $subtask-cancel (param i32) (result i32)))
     (import "" "make" (func $make (param i32) (result i32)))
     (import "" "take" (func $take (param i32) (result i32)))
     (import "" "hold" (func $hold (param i32) (result i32)))
@@ -1309,6 +1313,18 @@ const SERVER_CALLER: &str = r#"
       (call $subtask-drop (local.get $call))
       (call $drop (local.get $c))
       (call $take (i32.load (i32.const 0))))
+    (func (export "cancel") (param i32)
+      (local $c i32) (local $call i32)
+      (local.set $c (call $make (i32.const 1)))
+      (local.set $call (i32.shr_u (call $start (local.get $c) (i32.const 0)) (i32.const 4)))
+      ;; Once this returns, the server has started it.
+      (drop (call $drops))
+      (drop (call $subtask-cancel (local.get $call)))
+      (call $subtask-drop (local.get $call))
+      (if (local.get 0)
+        (then (drop (call $take (local.get $c))))
+        (else (call $drop (local.get $c))))
+      (call $raise (i32.const 10)))
     (func (export "flood") (param i32)
       (local $c i32)
       (local.set $c (call $make (i32.const 0)))
@@ -1328,6 +1344,7 @@ const SERVER_CALLER: &str = r#"
       (export "set-wait" (func $set-wait))
       (export "join" (func $join))
       (export "subtask-drop" (func $subtask-drop))
+      (export "subtask-cancel" (func $subtask-cancel))
       (export "make" (func $make))
       (export "take" (func $take))
       (export "hold" (func $hold))
@@ -1337,6 +1354,7 @@ const SERVER_CALLER: &str = r#"
       (export "drop" (func $drop))))))
   (func (export "hold") async (param "n" u32) (result u32) (canon lift (core func $i "hold")))
   (func (export "both") async (param "n" u32) (result u32) (canon lift (core func $i "both")))
+  (func (export "cancel") async (param "n" u32) (canon lift (core func $i "cancel")))
   (func (export "flood") async (param "n" u32) (canon lift (core func $i "flood")))
   (func (export "raise") (param "n" u32) (canon lift (core func $i "raise")))
   (func (export "drops") (result u32) (canon lift (core func $i "drops")))
@@ -1500,8 +1518,7 @@ fn calls_under_way_are_capped() -> Result<()> {
     run(|scheduler| async move {
         let engine = engine();
         let server = server(&engine).await?;
-        // (Its own call of raise is one more.)
-        for (calls, fails) in [(MAX_CALLS as u32 - 1, false), (MAX_CALLS as u32, true)] {
+        for (calls, fails) in [(MAX_CALLS as u32, false), (MAX_CALLS as u32 + 1, true)] {
             let (mut store, instance, _) =
                 link_to(&scheduler, &engine, server.clone(), SERVER_CALLER).await?;
             let mut flood = Box::pin(call::<(u32,), ()>(&mut store, &instance, "flood", (calls,)));
@@ -1527,6 +1544,77 @@ fn calls_under_way_are_capped() -> Result<()> {
         while server.try_lock().is_err() {
             squire_sched::yield_now().await;
         }
+        Ok(())
+    })
+}
+
+/// The server is still busy with a call that its caller cancelled, and with
+/// what that call was lent.
+#[test]
+fn a_cancelled_call_goes_on() -> Result<()> {
+    run(|scheduler| async move {
+        let engine = engine();
+        let server = server(&engine).await?;
+        let held = hold(&scheduler, &engine, &server, 1).await?;
+        a_while().await;
+        let (mut store, instance, _) = link_to(&scheduler, &engine, server.clone(), SERVER_CALLER).await?;
+        let error = call::<(u32,), ()>(&mut store, &instance, "cancel", (1,)).await;
+        let error = format!("{:?}", error.unwrap_err());
+        assert!(error.contains("still lent"), "{error}");
+        // That is no trap of the server's.
+        assert!(held.lock().unwrap().is_none());
+        let (mut store, instance, _) = link_to(&scheduler, &engine, server.clone(), SERVER_CALLER).await?;
+        call::<(u32,), ()>(&mut store, &instance, "cancel", (0,)).await?;
+        a_while().await;
+        assert_eq!(held.lock().unwrap().take(), Some(Ok(11)));
+        // Of each of the three calls: what it lent, and what came back.
+        assert_eq!(
+            call::<(), (u32,)>(&mut store, &instance, "drops", ()).await?,
+            (6,)
+        );
+        Ok(())
+    })
+}
+
+/// A callee nobody holds ends, with the calls it is serving.
+#[test]
+fn a_callee_ends_with_its_last_holder() -> Result<()> {
+    run(|scheduler| async move {
+        let engine = engine();
+        let ended = Arc::new(());
+        let component = Component::new(&engine, SERVER)?;
+        let mut provider = store(&engine, ended.clone());
+        let instance = Linker::new(&engine)
+            .instantiate_async(&mut provider, &component)
+            .await?;
+        let server = Callee::new("server", provider, instance, &component, None);
+        let mut links = Links::new(scheduler.clone(), Cleanups::default());
+        let id = links.add(server);
+        let caller = Component::new(&engine, SERVER_CALLER)?;
+        let mut linker = Linker::new(&engine);
+        links.link(
+            &mut linker,
+            &caller,
+            "test:link/server",
+            id,
+            |links: &mut Links<_>| links,
+        )?;
+        let mut store = store(&engine, links);
+        let instance = linker.instantiate_async(&mut store, &caller).await?;
+        let hold = instance.get_typed_func::<(u32,), (u32,)>(&mut store, "hold")?;
+        {
+            let mut held = Box::pin(hold.call_async(&mut store, (1,)));
+            for _ in 0..100 {
+                let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(held.as_mut().poll(cx))).await;
+                assert!(polled.is_pending());
+                squire_sched::yield_now().await;
+            }
+        }
+        assert_eq!(Arc::strong_count(&ended), 2);
+        drop(store);
+        drop(linker);
+        a_while().await;
+        assert_eq!(Arc::strong_count(&ended), 1);
         Ok(())
     })
 }
