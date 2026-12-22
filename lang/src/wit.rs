@@ -769,14 +769,8 @@ pub fn componentize(
         .map_err(|e| format!("making a component: {e:#}"))
 }
 
-/// Every WIT file in `dir`, each a package, pushed once the packages it
-/// uses are in.
-pub fn load_wit(dir: &Path) -> Result<(Resolve, Vec<wit_parser::PackageId>), String> {
-    load_wits(&[dir])
-}
-
-/// Every WIT file in each of `paths`, each a folder (as [`load_wit`]) or
-/// a WIT file.
+/// Every WIT file in each of `paths`, each a folder of them or a WIT
+/// file: each is a package, pushed once the packages it uses are in.
 pub fn load_wits(paths: &[&Path]) -> Result<(Resolve, Vec<wit_parser::PackageId>), String> {
     load(paths, None)
 }

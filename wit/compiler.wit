@@ -4,8 +4,6 @@ package squire:compiler@0.1.0;
 world compiler {
   /// What to compile a component to (`squire_engine::Tier`).
   enum tier {
-    /// Pulley bytecode, for Wasmtime's interpreter.
-    pulley,
     /// Native code from Winch: compiles fast, runs well.
     baseline,
     /// Native code from Cranelift: compiles slower, runs fastest.
@@ -14,7 +12,7 @@ world compiler {
 
   /// Compile a WebAssembly component to Wasmtime's precompiled format, as
   /// code of `tier`, for `target` (a target triple such as
-  /// `aarch64-unknown-none`; ignored for Pulley), with the engine
+  /// `aarch64-unknown-none`), with the engine
   /// configuration the kernel runs that tier with. Errors are
   /// human-readable messages, for instance when the component is invalid
   /// or the compiler has no backend for the target.
