@@ -1,12 +1,12 @@
 # Squire kernel
 
-A small `no_std` Rust kernel for aarch64, targeting QEMU's `virt` machine. It will host the Wasmtime runtime; everything else in Squire runs as WebAssembly components on top of it.
+A small `no_std` Rust kernel for aarch64, for QEMU's `virt` machine and the Raspberry Pi 4 (so far only as QEMU emulates it: the real board has no screen output yet). One kernel image runs on both: what differs between them comes from the device tree. It will host the Wasmtime runtime; everything else in Squire runs as WebAssembly components on top of it.
 
 ## What it does today
 
-1. `boot.s` starts on core 0, drops from EL2 to EL1 if needed, enables FP/SIMD, sets up the kernel and exception stacks, clears `.bss` and installs the exception vectors. The kernel carries a Linux arm64 `Image` header, so boot loaders (QEMU's included) load it 2 MiB into RAM and hand it a device tree and an initrd.
-2. Prints `hello from squire` on the PL011 UART.
-3. Reads RAM, the command line, the PSCI method and the boot image (initrd) location from the device tree.
+1. `boot.s` starts on core 0, drops from EL2 to EL1 if needed, enables FP/SIMD, sets up the kernel and exception stacks, relocates the kernel to where it was loaded, clears `.bss` and installs the exception vectors. The kernel carries a Linux arm64 `Image` header, so boot loaders (QEMU's included) load it 2 MiB into RAM and hand it a device tree and an initrd.
+2. Reads what machine it is on from the device tree: RAM and the reserved parts of it, the command line, the PSCI method, where the boot image (initrd) is, and where the UART, the interrupt controller and the other devices it drives have their registers.
+3. Prints `hello from squire` on the PL011 UART.
 4. Sets up a bitmap frame allocator over all of RAM.
 5. Turns on the MMU with an identity map: RAM is normal cacheable memory, kernel code is read-only and executable (W^X: nothing is ever writable and executable at once), devices are device memory, and unmapped guard pages sit below the kernel stack and the exception stack. The kernel runs on SP_EL0 and takes exceptions on SP_EL1, so a stack overflow panics cleanly.
 6. Gives the largest free run of RAM to the heap (so `alloc` works).
@@ -33,13 +33,12 @@ Wasmtime needs very little from the kernel (`wasm.rs`): a heap, two thread-local
 | `src/wasm.rs` | Wasmtime: platform hooks, the engines, executable code memory, and the console and clock for `squire-runtime` |
 | `src/uart.rs` | PL011 serial console, `print!` and `println!` |
 | `src/devices.rs` | The devices drivers can get: the UART's input registers and interrupt, and the virtio devices in the device tree, with DMA memory from the frame allocator |
-| `src/dtb.rs` | Device tree probing |
 | `src/frame.rs` | Physical frame allocator (on top of `bitmap.rs`) |
 | `src/heap.rs` | Global allocator |
 | `src/gic.rs`, `src/timer.rs` | Interrupt controller and timer |
 | `src/psci.rs` | Power off through PSCI |
-| `src/lib.rs`, `src/bitmap.rs`, `src/cmdline.rs`, `src/console.rs`, `src/paging.rs`, `src/bootimage.rs` | Hardware-independent code (frame bitmap, command line, showing untrusted text, translation tables, boot image tar reader), unit tested on the host |
-| `linker.ld` | Memory layout: the kernel is linked at `0x4020_0000`, sections page aligned |
+| `src/lib.rs`, `src/machine.rs`, `src/devicetree.rs`, `src/ranges.rs`, `src/bitmap.rs`, `src/cmdline.rs`, `src/console.rs`, `src/paging.rs`, `src/bootimage.rs` | Hardware-independent code (what machine this is, the device tree reader, memory ranges, frame bitmap, command line, showing untrusted text, translation tables, boot image tar reader), unit tested on the host |
+| `linker.ld` | Memory layout: the kernel is linked at `0x4020_0000`, where the `virt` machine loads it, as a position-independent executable; sections page aligned |
 
 ## Running
 
@@ -60,6 +59,7 @@ Debug builds compile the Pulley interpreter with optimizations (see the root `Ca
 
 - **Unit tests** cover the hardware-independent code in the library crate (`src/lib.rs`), built for the host: `cargo test --lib --target $(rustc -vV | sed -n 's/^host: //p')`. They also run under Miri in CI.
 - **End-to-end test:** `../tools/qemu-test.sh` boots the release build and the boot image with `test-exit-after=5` and checks the serial output: init compiled on the device follows `system/demos.graph` (`hello` greets the argument the graph gives it, `ping` calls `pong` over both kinds of link and prints a complete timing table each way, two `spinner`s start looping forever, and `beat`'s ticks and tocks interleave), then `system/tests/no-console.graph`, where `hello` has no console link and so cannot start, then `system/boot.graph`, the drivers and the shell, and `system/tests/virtio.graph`, where a virtio driver that misbehaves on purpose is refused every way it tries to misuse DMA. After init, the test types commands at the serial console and checks the shell's answers (one of them reads entropy through the virtio-rng driver), then types Ctrl-\ to crash the driver and checks that the kernel restarted it and the shell still answers. It also types storage commands (the machine has a fresh virtio disk): it saves and reverts a file, and runs `hello.wasm` and spawns and stops `spinner.wasm` from the disk; then e2fsck checks the disk, and a second boot from the same disk must load the drivers and the shell from it. Both spinners must keep making progress for the seconds the kernel counts. The kernel powers off through PSCI when done, or as soon as it panics.
+- **Raspberry Pi 4:** `../tools/pi-test.sh` boots the same kernel and boot image on QEMU's Raspberry Pi 4, with the real board's device tree, and checks that init gets through `system/boot.graph` with the serial driver running. Ubuntu's QEMU has no Raspberry Pi 4, so the first run builds one (`../tools/install-pi-qemu.sh`, about 5 minutes).
 - `../tools/check.sh` runs everything CI runs.
 
 Code that touches hardware lives in the binary crate (`src/main.rs` and its modules). Keep anything that can be tested without hardware in the library, so it gets unit tests.

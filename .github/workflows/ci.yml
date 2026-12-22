@@ -197,6 +197,24 @@ jobs:
           # Linux mounts the disk after the first boot too (sudo works here).
           SQUIRE_TEST_MOUNT: 1
         run: tools/qemu-test.sh ${{ matrix.profile == 'debug' && '--debug' || '' }}
+      # The same kernel and boot image on a Raspberry Pi 4. The release
+      # kernel is enough: what differs from the `virt` machine is small.
+      - name: Cache the Raspberry Pi 4 emulator
+        if: matrix.profile == 'release'
+        uses: actions/cache@v5
+        with:
+          path: target/pi
+          key: pi-qemu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/install-pi-qemu.sh') }}
+      - name: Install what the emulator needs
+        if: matrix.profile == 'release'
+        run: |
+          sudo apt-get install -y --no-install-recommends ninja-build python3-venv pkg-config \
+            flex bison libglib2.0-dev libpixman-1-dev libfdt-dev
+      - name: Boot test (Raspberry Pi 4)
+        if: matrix.profile == 'release'
+        env:
+          SQUIRE_TEST_LOG: ${{ runner.temp }}/serial.log.pi
+        run: tools/pi-test.sh
       - name: Save precompiled code
         if: matrix.profile == 'release' && github.ref == 'refs/heads/master'
         uses: actions/cache/save@v5
@@ -214,4 +232,5 @@ jobs:
           path: |
             ${{ runner.temp }}/serial.log
             ${{ runner.temp }}/serial.log.second
+            ${{ runner.temp }}/serial.log.pi
           if-no-files-found: ignore

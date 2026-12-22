@@ -19,12 +19,12 @@
 //! access explicitly.
 
 use crate::arch::read_sysreg;
-use crate::dtb::Machine;
-use crate::frame::{self, FRAME_SIZE};
+use crate::frame;
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::ops::Range;
 use spin::Mutex;
+use squire_kernel::machine::Machine;
 use squire_kernel::paging::{
     self, AddressSpace, MAIR, PAGE_SIZE, Permissions, Table, TableAllocator, Tlb, VA_BITS,
 };
@@ -43,10 +43,14 @@ unsafe extern "C" {
 }
 
 /// Most translation tables the identity map can need: the root, a level 2
-/// table per GiB of RAM (QEMU gives us one), level 3 tables for the kernel
-/// image, and a level 3 table for each 2 MiB block of the heap that
-/// executable code was loaded into (the native compiler takes about 25).
+/// table per GiB with RAM or devices in it, level 3 tables for the kernel
+/// image and the uneven ends of RAM, and a level 3 table for each 2 MiB
+/// block of the heap that executable code was loaded into (the native
+/// compiler takes about 25).
 const MAX_TABLES: usize = 128;
+
+/// Devices are mapped in blocks of this size, which need no table of pages.
+const DEVICE_BLOCK: usize = 2 << 20;
 
 /// The identity map, once the MMU is on.
 static SPACE: Mutex<Option<AddressSpace<PoolTables>>> = Mutex::new(None);
@@ -164,23 +168,35 @@ pub fn init(machine: &Machine) {
     };
     // SAFETY: as above.
     let (exception_stack, kernel_end) = unsafe { (addr(&__exception_stack_bottom), addr(&__kernel_end)) };
-    let ram = machine.ram.start..machine.ram.end & !(FRAME_SIZE - 1);
-    assert!(ram.start.is_multiple_of(FRAME_SIZE) && kernel_start >= ram.start && kernel_end <= ram.end);
+    let ram = machine.ram.as_slice();
+    let kernel_ram = ram
+        .iter()
+        .find(|r| r.start <= kernel_start && kernel_end <= r.end)
+        .expect("the kernel is not in RAM");
 
     let mut space = AddressSpace::new(PoolTables { count: 0 }).expect("no memory for translation tables");
     let regions = [
-        // QEMU's `virt` machine has all its devices below RAM.
-        (0, ram.start, Permissions::DEVICE),
-        (ram.start, kernel_start, Permissions::DATA),
+        (kernel_ram.start, kernel_start, Permissions::DATA),
         (kernel_start, text_end, Permissions::CODE),
         (rodata_start, rodata_end, Permissions::READ_ONLY),
         (data_start, guard, Permissions::DATA),
         // The stack guard pages stay unmapped.
         (stack, stack_top, Permissions::DATA),
         (exception_stack, kernel_end, Permissions::DATA),
-        (kernel_end, ram.end, Permissions::DATA),
+        (kernel_end, kernel_ram.end, Permissions::DATA),
     ];
-    for (start, end, perms) in regions {
+    let other_ram = ram
+        .iter()
+        .filter(|r| *r != kernel_ram)
+        .map(|r| (r.start, r.end, Permissions::DATA));
+    // Only what the kernel has a driver for (or a driver component's part
+    // of one), in whole blocks: what else is there stays unmapped.
+    let devices = machine.device_memory(DEVICE_BLOCK);
+    let devices = devices
+        .as_slice()
+        .iter()
+        .map(|r| (r.start, r.end, Permissions::DEVICE));
+    for (start, end, perms) in regions.into_iter().chain(other_ram).chain(devices) {
         if let Err(e) = space.map(start, start, end - start, perms) {
             panic!("cannot map {start:#x}..{end:#x}: {e}");
         }
@@ -199,10 +215,11 @@ pub fn init(machine: &Machine) {
     // Everything the kernel wrote so far went straight to memory (the caches
     // are off). Make sure no stale cache line from before the kernel started
     // (the boot loader's, say) can shadow it once the table walker and the
-    // CPU read through the caches: the tables, the kernel's data and stacks
-    // and the frame bitmap. This is what Linux does for its early tables.
+    // CPU read through the caches: the tables, the kernel's data (boot.s
+    // relocates pointers in the read-only data too) and stacks and the
+    // frame bitmap. This is what Linux does for its early tables.
     invalidate_dcache(pool_range());
-    invalidate_dcache(data_start..kernel_end);
+    invalidate_dcache(rodata_start..kernel_end);
     invalidate_dcache(frame::bitmap_range());
     // SAFETY: the tables identity map all of RAM, including this code, its
     // stack and its data, with the permissions they need, and the devices
@@ -235,7 +252,7 @@ pub fn init(machine: &Machine) {
     *SPACE.lock() = Some(space);
     println!(
         "mmu: on, {} MiB of RAM identity mapped, kernel code read-only, {} KiB pages",
-        (ram.end - ram.start) >> 20,
+        ram.iter().map(|r| r.len()).sum::<usize>() >> 20,
         paging::PAGE_SIZE >> 10
     );
 }
