@@ -44,6 +44,7 @@ pub fn build(rt_dir: &Path, out_dir: &Path) -> Result<()> {
             "(ref null $bytes)",
             "(i32.lt_s (call $str_cmp (local.get $x) (local.get $y)) (i32.const 0))",
         ),
+        ("char", "i32", "(i32.lt_u (local.get $x) (local.get $y))"),
     ]
     .iter()
     .map(|(name, val, less)| {

@@ -905,6 +905,15 @@ impl Interp {
                     bytes.borrow_mut()[i] = byte as u8;
                     return Ok(Value::Nil);
                 }
+                if let map @ Value::Object(_) = list {
+                    if let Some(op) = op {
+                        let old = self
+                            .call_method("Map.at", vec![map.clone(), index.clone()])
+                            .await?;
+                        value = self.binary(*op, old, value)?;
+                    }
+                    return self.call_method("Map.insert", vec![map, index, value]).await;
+                }
                 let Value::List(items) = list else {
                     return self.fail("only lists can be assigned into".into());
                 };
@@ -1218,6 +1227,7 @@ impl Interp {
                         }
                         _ => return self.fail("indexes are Ints".into()),
                     },
+                    map @ Value::Object(_) => self.call_method("Map.at", vec![map, index]).await?,
                     _ => return self.fail("cannot index that".into()),
                 }
             }
@@ -1666,6 +1676,14 @@ impl Interp {
                 Ok(value)
             }
         })
+    }
+
+    /// Call the method `name`, which the syntax being run stands for.
+    async fn call_method(&self, name: &str, args: Vec<Value>) -> Eval {
+        match self.global(name) {
+            Some(f) => Box::pin(self.apply(&f, args)).await,
+            None => self.fail(format!("no method {name}")),
+        }
     }
 
     /// Call the global function `name`.

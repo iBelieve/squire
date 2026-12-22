@@ -21,6 +21,9 @@
 //! name, and every trait method takes `self`. A trait changes only with
 //! its impls and the code that uses it, like a type.
 //!
+//! `Eq`, `Hash` and `Ord` are built in, and no impl gives them: a type has
+//! them by what it is made of ([`crate::auto_traits`]).
+//!
 //! Records and enums are shaped like WIT's types, so they can cross a
 //! component boundary as they are: a record is a WIT record, and an enum
 //! is a WIT `enum` if no case holds a value, or a WIT `variant` if some do
@@ -30,6 +33,7 @@ use crate::ast::{
     BinOp, Block, Callee, Expr, FnDef, ImplDef, Pattern, Piece, Stmt, StmtKind, Target, TraitDef, TypeBody,
     TypeDef, TypeExpr, UnOp,
 };
+use crate::auto_traits::Auto;
 use crate::builtins;
 use crate::effects::{self, Effects, Why};
 use crate::interp::is_place;
@@ -208,6 +212,72 @@ const BUILT_IN_TYPES: &[&str] = &[
     "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Char", "Str", "Bytes",
     "Range", "List", "Iter", "Option", "Result",
 ];
+
+/// The prelude's classes that are values, like a list: one that can
+/// change has one name at a time, and one held by `let` never changes
+/// (see [`collection`]).
+const COLLECTIONS: &[&str] = &["Map", "Set"];
+
+/// Their methods that change them, so that need one that may change.
+const COLLECTION_CHANGES: &[&str] = &[
+    "Map.insert",
+    "Map.remove",
+    "Map.clear",
+    "Set.insert",
+    "Set.remove",
+    "Set.clear",
+];
+
+/// What kind of thing holding others `ty` is, if it is one that can
+/// change in place and moves to a new name: a list, Bytes, a Map or a
+/// Set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Collection {
+    List,
+    Bytes,
+    Map,
+    Set,
+}
+
+impl Collection {
+    /// What messages call it.
+    fn noun(self) -> &'static str {
+        match self {
+            Collection::List => "list",
+            Collection::Bytes => "Bytes",
+            Collection::Map => "Map",
+            Collection::Set => "Set",
+        }
+    }
+
+    /// Code that copies the one `place` names.
+    fn copy(self, place: &str) -> String {
+        match self {
+            Collection::List => format!("list({place})"),
+            Collection::Bytes => format!("bytes({place})"),
+            Collection::Map | Collection::Set => format!("{place}.copy()"),
+        }
+    }
+}
+
+/// The kind of [`Collection`] the (resolved) type `ty` is.
+pub fn collection(ty: &Ty) -> Option<Collection> {
+    match ty {
+        Ty::List(_) => Some(Collection::List),
+        Ty::Bytes => Some(Collection::Bytes),
+        Ty::Named(name, _) if &**name == "Map" => Some(Collection::Map),
+        Ty::Named(name, _) if &**name == "Set" => Some(Collection::Set),
+        _ => None,
+    }
+}
+
+/// The key and value types of the (resolved) type `ty`, if it is a Map.
+pub fn map_types(ty: &Ty) -> Option<(Ty, Ty)> {
+    match (collection(ty), ty) {
+        (Some(Collection::Map), Ty::Named(_, args)) => Some((args[0].clone(), args[1].clone())),
+        _ => None,
+    }
+}
 
 /// The built-in enums: `Option<T>` and `Result<T, E>`.
 fn built_in_type(name: &str) -> Option<TypeInfo> {
@@ -1299,6 +1369,11 @@ impl Checker {
         }
     }
 
+    /// Whether `name` is a trait, built in ([`Auto`]) or defined.
+    fn is_trait(&self, name: &str) -> bool {
+        Auto::named(name).is_some() || self.traits.contains_key(name)
+    }
+
     /// Note that the code being checked uses the type `name`, if it is in a
     /// function: if the type changes, that code must change with it.
     fn use_type(&mut self, name: &Rc<str>) {
@@ -1907,6 +1982,14 @@ impl Checker {
         Some(scheme)
     }
 
+    /// Note that the code being checked calls the global `name`, which its
+    /// syntax does not name.
+    fn use_global(&mut self, name: &str) {
+        if !self.fns.is_empty() {
+            self.uses.insert(name.into());
+        }
+    }
+
     /// The static functions of the type `name` (`new` for `Counter.new`).
     fn statics_of(&self, name: &str) -> Vec<&str> {
         self.globals
@@ -2030,22 +2113,49 @@ impl Checker {
         self.instances.extend(vars.iter().cloned());
         for (var, bounds) in vars.iter().zip(scheme.bounds.iter()) {
             for bound in bounds.iter() {
-                self.obligations.push(Obligation {
-                    ty: var.clone(),
-                    trait_name: bound.clone(),
-                    line: self.line,
-                    // Only code in functions runs again later.
-                    user: if self.fns.is_empty() {
-                        User::Now
-                    } else {
-                        self.user.clone()
-                    },
-                    generics: self.generics.clone(),
-                    bounds: self.bounds.clone(),
-                });
+                self.oblige(var, bound);
             }
         }
         replace_params(&scheme.ty, &vars)
+    }
+
+    /// Note that `ty` must have the trait `trait_name`: checked once the
+    /// input is.
+    fn oblige(&mut self, ty: &Ty, trait_name: &Rc<str>) {
+        self.obligations.push(Obligation {
+            ty: ty.clone(),
+            trait_name: trait_name.clone(),
+            line: self.line,
+            // Only code in functions runs again later.
+            user: if self.fns.is_empty() {
+                User::Now
+            } else {
+                self.user.clone()
+            },
+            generics: self.generics.clone(),
+            bounds: self.bounds.clone(),
+        });
+    }
+
+    /// Fail unless `ty` has the built-in trait `which`: now if its type is
+    /// known, or else once the input is checked.
+    pub fn require(&mut self, ty: &Ty, which: Auto) -> Checked<()> {
+        let known = self.zonk(ty);
+        if !known.has_vars() {
+            which.check(self, &known, &self.generics, &self.bounds, &mut BTreeSet::new())?;
+        }
+        self.oblige(ty, &which.name().into());
+        Ok(())
+    }
+
+    /// Whether `<` orders values of `ty`: numbers, Chars and Strs, and a
+    /// type parameter with `Ord`.
+    pub fn is_ordered(&self, ty: &Ty) -> bool {
+        let ty = self.zonk(ty);
+        !matches!(ty, Ty::Var(_))
+            && Auto::Ord
+                .check(self, &ty, &self.generics, &self.bounds, &mut BTreeSet::new())
+                .is_ok()
     }
 
     /// Check that the types the input's generic calls chose have the
@@ -2083,6 +2193,12 @@ impl Checker {
         impls: &mut Vec<Rc<str>>,
     ) -> Checked<()> {
         let ty = self.zonk(ty);
+        if let Some(which) = Auto::named(trait_name) {
+            let mut looked = BTreeSet::new();
+            which.check(self, &ty, &o.generics, &o.bounds, &mut looked)?;
+            impls.extend(looked);
+            return Ok(());
+        }
         match &ty {
             Ty::Var(_) => Err(format!(
                 "cannot tell which type should implement {trait_name} here: add a type"
@@ -2132,14 +2248,11 @@ impl Checker {
                     ));
                 }
                 // A list that can change has one name at a time.
-                let copy = match self.resolve(&local.ty) {
-                    Ty::List(item) if !self.affine(&item) => Some("list"),
-                    Ty::Bytes => Some("bytes"),
-                    _ => None,
-                };
+                let copy = collection(&self.resolve(&local.ty)).filter(|_| !self.affine(&local.ty));
                 return Err(match copy {
                     Some(copy) => format!(
-                        "{name} was moved on line {line}, so it cannot be used after that: to keep using it, move a copy there: {copy}({name})"
+                        "{name} was moved on line {line}, so it cannot be used after that: to keep using it, move a copy there: {}",
+                        copy.copy(name)
                     ),
                     None => format!("{name} was moved on line {line}, so it cannot be used after that"),
                 });
@@ -2342,7 +2455,7 @@ impl Checker {
                         .clone()
                         .ok_or_else(|| "Self is the type a trait or impl is for: use it only in one".into());
                 }
-                if self.traits.contains_key(name) {
+                if self.is_trait(name) {
                     return Err(format!(
                         "{name} is a trait, not a type: take a type parameter that has it, like fn f<T: {name}>(x: T)"
                     ));
@@ -2589,6 +2702,22 @@ impl Checker {
         Some((path, depth))
     }
 
+    /// The list, Map or Set that the chain `iter` walks: `m` in
+    /// `m.keys().filter(f)`.
+    fn iter_source<'a>(&self, iter: &'a Expr) -> Option<&'a Expr> {
+        let Expr::Method(receiver, _, _, chosen) = iter else {
+            return None;
+        };
+        let Callee::Method(method) = &*chosen.borrow() else {
+            return None;
+        };
+        match &**method {
+            "List.iter" | "List.rev" | "Map.iter" | "Map.keys" | "Map.values" | "Set.iter" => Some(receiver),
+            method if method.starts_with("Iter.") => self.iter_source(receiver),
+            _ => None,
+        }
+    }
+
     /// Fail if the list `list` that code changes in place (a push, a pop,
     /// or an item assigned) is one a loop around it walks.
     fn not_walked(&self, list: &Expr) -> Checked<()> {
@@ -2644,7 +2773,7 @@ impl Checker {
                 return Err("traits are defined at the top level, not inside a block".into());
             }
             let name = &def.name;
-            if BUILT_IN_TYPES.contains(&&**name) || &**name == "Self" {
+            if BUILT_IN_TYPES.contains(&&**name) || Auto::named(name).is_some() || &**name == "Self" {
                 return Err(format!("{name} is built in: pick another name"));
             }
             if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
@@ -2774,7 +2903,7 @@ impl Checker {
             }
             name => {
                 let Some(info) = self.type_info(name) else {
-                    if self.traits.contains_key(name) {
+                    if self.is_trait(name) {
                         return Err(format!(
                             "{name} is a trait: an impl is for a type, like impl Show for Point"
                         ));
@@ -2816,6 +2945,11 @@ impl Checker {
         let Some(info) = self.traits.get(trait_name).cloned() else {
             if self.type_info(trait_name).is_some() {
                 return Err(format!("{trait_name} is a type, not a trait"));
+            }
+            if Auto::named(trait_name).is_some() {
+                return Err(format!(
+                    "{trait_name} is not implemented by hand: a type has it when everything it holds does"
+                ));
             }
             return Err(format!("unknown trait {trait_name}"));
         };
@@ -3082,7 +3216,9 @@ impl Checker {
                 );
             }
             let name = &def.name;
-            if BUILT_IN_TYPES.contains(&&**name) {
+            // (The prelude defines Map and Set, the first time.)
+            let in_use = COLLECTIONS.contains(&&**name) && self.types.contains_key(name);
+            if BUILT_IN_TYPES.contains(&&**name) || in_use {
                 return Err(format!("{name} is built in: pick another name"));
             }
             if !capital(name) {
@@ -3097,7 +3233,7 @@ impl Checker {
             if &**name == "Self" {
                 return Err(format!("{name} is built in: pick another name"));
             }
-            if self.traits.contains_key(name) {
+            if self.is_trait(name) {
                 return Err(format!("{name} is a trait: pick another name"));
             }
             for param in &def.generics {
@@ -3110,7 +3246,7 @@ impl Checker {
                         "{param} is a type: name {name}'s type parameter something else, like {name}<T>"
                     ));
                 }
-                if self.traits.contains_key(param) {
+                if self.is_trait(param) {
                     return Err(format!(
                         "{param} is a trait: name {name}'s type parameter something else, like {name}<T>"
                     ));
@@ -3268,7 +3404,7 @@ impl Checker {
             };
             for (param, bounds) in def.generics.iter().zip(&def.bounds) {
                 for bound in bounds {
-                    if !self.traits.contains_key(bound) {
+                    if !self.is_trait(bound) {
                         self.line = stmt.line;
                         return Err(if self.type_info(bound).is_some() {
                             format!(
@@ -3292,18 +3428,7 @@ impl Checker {
         };
         for (arg, bounds) in args.iter().zip(info.bounds.iter()) {
             for bound in bounds.iter() {
-                self.obligations.push(Obligation {
-                    ty: arg.clone(),
-                    trait_name: bound.clone(),
-                    line: self.line,
-                    user: if self.fns.is_empty() {
-                        User::Now
-                    } else {
-                        self.user.clone()
-                    },
-                    generics: self.generics.clone(),
-                    bounds: self.bounds.clone(),
-                });
+                self.oblige(arg, bound);
             }
         }
     }
@@ -3559,9 +3684,9 @@ impl Checker {
     /// variable, the variable is done with.
     fn consume(&mut self, expr: &Expr, ty: &Ty) -> Checked<()> {
         if !self.affine(ty)
-            && let Some(copy) = self.list_like(expr, ty)
+            && let Some(kind) = self.list_like(expr, ty)
         {
-            return self.move_list(expr, copy);
+            return self.move_list(expr, kind);
         }
         if !self.affine(ty) {
             // A lent variable of a type not known yet may turn out to be
@@ -3656,7 +3781,7 @@ impl Checker {
         self.consume(args[i], &params[i])?;
         // A list taken by `own` may change in the function: the caller's
         // name for it must be one that may change it too.
-        if !self.affine(&params[i]) && matches!(self.resolve(&params[i]), Ty::List(_) | Ty::Bytes) {
+        if !self.affine(&params[i]) && collection(&self.resolve(&params[i])).is_some() {
             self.list_may_change(args[i])?;
         }
         let Expr::Var(name) = args[i] else {
@@ -3725,10 +3850,10 @@ impl Checker {
                 return Err(lent_error(&name));
             }
             if let Some(lender) = lender
-                && let Ty::List(_) | Ty::Bytes = self.resolve(&ty)
+                && let Some(kind) = collection(&self.resolve(&ty))
             {
                 self.line = line;
-                return Err(lent_list_error(&name, &name, lender, self.copy_of(&ty), &name));
+                return Err(lent_list_error(&name, &name, lender, kind, &name));
             }
         }
         for (ty, name, line) in std::mem::take(&mut self.copies) {
@@ -3868,7 +3993,7 @@ impl Checker {
         let (generics, bounds) = self.generics_of(def);
         for (name, bounds) in generics.iter().zip(bounds.iter()) {
             for bound in bounds.iter() {
-                if !self.traits.contains_key(bound) {
+                if !self.is_trait(bound) {
                     return Err(if self.type_info(bound).is_some() {
                         format!("{bound} is a type, not a trait: {name} must be a trait's, like {name}: Show")
                     } else {
@@ -4084,10 +4209,8 @@ impl Checker {
         if !changes || self.affine(ty) {
             return Ok(());
         }
-        let copy = match self.resolve(ty) {
-            Ty::List(_) => "list",
-            Ty::Bytes => "bytes",
-            _ => return Ok(()),
+        let Some(kind) = collection(&self.resolve(ty)) else {
+            return Ok(());
         };
         for place in tails(value) {
             if self.list_frozen(place)?.is_none() {
@@ -4099,7 +4222,9 @@ impl Checker {
             let shown = show_path(&path);
             let arg = copy_arg(&path);
             return Err(format!(
-                "{name} would share its list with {shown}, so changing one would change both: copy it with {copy}({arg})"
+                "{name} would share its {} with {shown}, so changing one would change both: copy it with {}",
+                kind.noun(),
+                kind.copy(&arg)
             ));
         }
         Ok(())
@@ -4125,9 +4250,9 @@ impl Checker {
         })
     }
 
-    /// `ty` as a list (or Bytes) that is not a list of resources: the
-    /// function that copies it, `list` or `bytes`.
-    fn list_like(&self, expr: &Expr, ty: &Ty) -> Option<&'static str> {
+    /// The kind of collection `ty` is, if one that does not hold
+    /// resources.
+    fn list_like(&self, expr: &Expr, ty: &Ty) -> Option<Collection> {
         let ty = match self.resolve(ty) {
             // A variable's type may be known when the slot's is not yet.
             Ty::Var(_) => match expr {
@@ -4136,19 +4261,7 @@ impl Checker {
             },
             ty => ty,
         };
-        match ty {
-            Ty::List(item) if !self.affine(&item) => Some("list"),
-            Ty::Bytes => Some("bytes"),
-            _ => None,
-        }
-    }
-
-    /// The function that copies a value of `ty`: `bytes` or `list`.
-    fn copy_of(&self, ty: &Ty) -> &'static str {
-        match self.resolve(ty) {
-            Ty::Bytes => "bytes",
-            _ => "list",
-        }
+        collection(&ty).filter(|_| !self.affine(&ty))
     }
 
     /// The list (or Bytes) `expr` gives gets a second name: a variable,
@@ -4159,7 +4272,7 @@ impl Checker {
     /// can change (a global var, a class's var field, an item of a list
     /// that can change) stays there: copy it. A lent list cannot be kept.
     /// A list that never changes may have many names.
-    fn move_list(&mut self, expr: &Expr, copy: &str) -> Checked<()> {
+    fn move_list(&mut self, expr: &Expr, kind: Collection) -> Checked<()> {
         for place in tails(expr) {
             let Some(path) = place_path(place) else {
                 continue;
@@ -4170,13 +4283,14 @@ impl Checker {
             let arg = copy_arg(&path);
             if let Some((depth, local)) = self.local_at(root) {
                 if items_only && let Some(lender) = local.lends_list {
-                    return Err(lent_list_error(&shown, root, lender, copy, &arg));
+                    return Err(lent_list_error(&shown, root, lender, kind, &arg));
                 }
                 if fields.is_empty() && (local.kind == Kind::Var || local.own) {
                     if let Some(line) = local.captured {
                         return Err(format!(
-                            "{root} is used by the function on line {line}, which could still change it, so the {} cannot move out of {root}: keep a copy: {copy}({root})",
-                            noun(copy)
+                            "{root} is used by the function on line {line}, which could still change it, so the {} cannot move out of {root}: keep a copy: {}",
+                            kind.noun(),
+                            kind.copy(root)
                         ));
                     }
                     self.moved.insert((depth, root.clone()), self.line);
@@ -4186,14 +4300,15 @@ impl Checker {
             if self.list_frozen(place)?.is_some() {
                 continue;
             }
+            let copy = kind.copy(&arg);
             return Err(if self.local_at(root).is_none() && fields.is_empty() {
-                format!("{root} is a global var, so what it holds stays in it: keep a copy: {copy}({arg})")
+                format!("{root} is a global var, so what it holds stays in it: keep a copy: {copy}")
             } else if items_only {
                 format!(
-                    "{shown} is an item of a list that can change, so it stays there: keep a copy: {copy}({arg})"
+                    "{shown} is an item of a list that can change, so it stays there: keep a copy: {copy}"
                 )
             } else {
-                format!("{shown} is a var field, so what it holds stays in it: keep a copy: {copy}({arg})")
+                format!("{shown} is a var field, so what it holds stays in it: keep a copy: {copy}")
             });
         }
         Ok(())
@@ -4329,6 +4444,19 @@ impl Checker {
                     }
                     Target::Index(list, index) => {
                         let list_ty = self.expr(list)?;
+                        if let Some((key, item)) = map_types(&self.resolve(&list_ty)) {
+                            self.expect(index, &key, "the key")?;
+                            self.consume(index, &key)?;
+                            self.list_may_change(list)?;
+                            self.not_walked(list)?;
+                            self.assign(&item, *op, value, "the value")?;
+                            self.consume(value, &item)?;
+                            self.use_global("Map.insert");
+                            if op.is_some() {
+                                self.use_global("Map.at");
+                            }
+                            return Ok(Ty::Nil);
+                        }
                         let item = match self.resolve(&list_ty) {
                             Ty::List(item) => (*item).clone(),
                             Ty::Bytes => Ty::Sized(Width::U8),
@@ -4745,23 +4873,18 @@ impl Checker {
                         if self.affine(&l) {
                             return Err(format!("resources cannot be compared ({})", self.display(&l)));
                         }
-                        match self.resolve(&l) {
-                            Ty::Fn(..) => return Err("functions cannot be compared".into()),
-                            Ty::Iter(..) => {
-                                return Err("an Iter cannot be compared: compare its items, like a.to_list() == b.to_list()".into());
-                            }
-                            _ => {}
-                        }
+                        self.require(&l, Auto::Eq)?;
                         Ty::Bool
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         self.same(*op, &l, &r)?;
                         match self.resolve(&l) {
                             _ if self.is_integer(&l) => Ty::Bool,
-                            Ty::Float | Ty::Char | Ty::Str => Ty::Bool,
                             Ty::Var(_) => {
                                 return Err("cannot tell the type of the operands: add a type".into());
                             }
+                            ty if self.is_ordered(&ty) => Ty::Bool,
+                            ty @ Ty::Param(_) => return self.require(&ty, Auto::Ord).map(|()| Ty::Bool),
                             ty => return Err(format!("cannot order {}s with {op}", self.display(&ty))),
                         }
                     }
@@ -4819,6 +4942,12 @@ impl Checker {
             }
             Expr::Index(base, index) => {
                 let base_ty = self.expr(base)?;
+                // `m[key]`: the key's value, which must be there.
+                if let Some((key, value)) = map_types(&self.resolve(&base_ty)) {
+                    self.expect(index, &key, "the key")?;
+                    self.use_global("Map.at");
+                    return Ok(value);
+                }
                 self.expect(index, &Ty::Int, "the index")?;
                 match self.resolve(&base_ty) {
                     // A list made just for this would end, with its
@@ -4891,7 +5020,16 @@ impl Checker {
                     Ty::Range => Ty::Int,
                     Ty::Str => Ty::Char,
                     Ty::Var(_) => return Err("cannot tell what this loops over: add a type".into()),
-                    ty => return Err(format!("cannot loop over a {}", self.display(&ty))),
+                    ty => {
+                        let hint = match collection(&ty) {
+                            Some(Collection::Map) => {
+                                ": say what to loop over, like for (key, value) in m.iter(), or for key in m.keys()"
+                            }
+                            Some(_) => ": loop over its items, like for x in s.iter()",
+                            None => "",
+                        };
+                        return Err(format!("cannot loop over a {}{hint}", self.display(&ty)));
+                    }
                 };
                 // A list of resources lends each to the body, and stays put
                 // while it does; a list made just for the loop ends after it.
@@ -4907,12 +5045,15 @@ impl Checker {
                 // change it (a list of resources cannot change while lent).
                 let walked = match self.resolve(&iter_ty) {
                     Ty::List(_) if !owns => self.walked_place(iter),
+                    Ty::Iter(..) => self
+                        .iter_source(iter)
+                        .and_then(|source| self.walked_place(source)),
                     _ => None,
                 };
                 // An item that is itself a list, of a list that can change
                 // (or is lent), is lent to the body: it could change after.
                 let lends_list = match self.resolve(&iter_ty) {
-                    Ty::List(_) if !owns && matches!(self.resolve(&item), Ty::List(_) | Ty::Bytes) => {
+                    Ty::List(_) if !owns && collection(&self.resolve(&item)).is_some() => {
                         self.item_lender(iter)?
                     }
                     _ => None,
@@ -5119,6 +5260,11 @@ impl Checker {
                 "{name} is a resource the world imports: make one with {name}(...), if it has a constructor"
             ));
         }
+        if !self.may_look_into(name) {
+            return Err(format!(
+                "{name}'s fields are its own: make one with {name}() or {name}.from(...)"
+            ));
+        }
         self.use_type(name);
         // A generic record's type arguments: unknowns, found from its
         // fields (or from where it goes).
@@ -5174,6 +5320,14 @@ impl Checker {
         Ok(ty)
     }
 
+    /// Whether the code being checked may use the fields of the type
+    /// `name`: a Map's and a Set's are for their own methods.
+    fn may_look_into(&self, name: &str) -> bool {
+        !COLLECTIONS.contains(&name)
+            || matches!(&self.user, User::Global(user)
+                if user.strip_prefix(name).is_some_and(|rest| rest.starts_with('.')))
+    }
+
     /// `base.field`.
     fn field(&mut self, base: &Expr, field: &Rc<str>) -> Checked<Ty> {
         let ty = self.expr(base)?;
@@ -5198,6 +5352,11 @@ impl Checker {
         match self.concrete(&ty) {
             Ty::Named(name, args) => {
                 let info = self.type_info(&name).expect("a known type");
+                if !self.may_look_into(&name) {
+                    return Err(format!(
+                        "{name}'s fields are its own: use its methods, like x.len()"
+                    ));
+                }
                 match &info.body {
                     Body::Record(fields) => match fields.iter().find(|(f, _)| f == field) {
                         Some((_, field_ty)) => {
@@ -5643,6 +5802,10 @@ impl Checker {
             }
         }
         self.lent_once(method, &all, params)?;
+        if COLLECTION_CHANGES.contains(&method) {
+            self.list_may_change(receiver)?;
+            self.not_walked(receiver)?;
+        }
         Ok((**ret).clone())
     }
 
@@ -5883,14 +6046,16 @@ impl Checker {
             return Ok(None);
         };
         let Some(last) = path.iter().rposition(|f| &**f != "[]") else {
-            let copy = self.copy_fn(list);
+            let kind = self.kind_at(&root);
             if self.local_at(&root).is_some_and(|(_, local)| local.own) {
                 return Ok(None);
             }
             return Ok(match self.kind_of(&root) {
                 Some(Kind::Var) | None => None,
                 Some(_) => Some(format!(
-                    "{root} is not a var, so the list in it cannot change: define it with var {root} = ..., take it with own, or change a copy: var copy = {copy}({root})"
+                    "{root} is not a var, so the {} in it cannot change: define it with var {root} = ..., take it with own, or change a copy: var copy = {}",
+                    kind.noun(),
+                    kind.copy(&root)
                 )),
             });
         };
@@ -5906,12 +6071,17 @@ impl Checker {
             ty = match &**field {
                 "[]" => match self.resolve(&ty) {
                     Ty::List(item) => (*item).clone(),
-                    _ => return Ok(None),
+                    ty => match map_types(&ty) {
+                        Some((_, value)) => value,
+                        None => return Ok(None),
+                    },
                 },
                 _ => self.field_of(&ty, field)?,
             };
         }
         let field = &path[last];
+        let held = self.field_of(&ty, field)?;
+        let held = collection(&self.resolve(&held)).map_or("list", Collection::noun);
         let holder = self.resolve(&ty);
         let info = match &holder {
             Ty::Named(name, _) => self.type_info(name),
@@ -5920,27 +6090,25 @@ impl Checker {
         Ok(match info {
             Some(info) if info.class && info.vars.contains(field) => None,
             Some(info) if info.class => Some(format!(
-                "the field {field} is not a var, so the list in it cannot change: declare it var {field}"
+                "the field {field} is not a var, so the {held} in it cannot change: declare it var {field}"
             )),
             _ if matches!(holder, Ty::Tuple(_)) => Some(format!(
-                "a tuple's parts do not change, so neither does the list in .{field}: build a new tuple with a new list"
+                "a tuple's parts do not change, so neither does the {held} in .{field}: build a new tuple with a new {held}"
             )),
             _ => Some(format!(
-                "a record's fields do not change, so neither does the list in .{field}: build a new record with a new list"
+                "a record's fields do not change, so neither does the {held} in .{field}: build a new record with a new {held}"
             )),
         })
     }
 
-    /// The function that copies what `expr` holds: `list` or `bytes`.
-    fn copy_fn(&self, expr: &Expr) -> &'static str {
-        let ty = place_path(expr).and_then(|(root, _)| match self.local_at(&root) {
-            Some((_, local)) => Some(local.ty.clone()),
-            None => self.globals.get(&root).map(|g| g.scheme.ty.clone()),
-        });
-        match ty.map(|ty| self.resolve(&ty)) {
-            Some(Ty::Bytes) => "bytes",
-            _ => "list",
-        }
+    /// What kind of collection the variable `root` holds.
+    fn kind_at(&self, root: &str) -> Collection {
+        let ty = match self.local_at(root) {
+            Some((_, local)) => Some(&local.ty),
+            None => self.globals.get(root).map(|g| &g.scheme.ty),
+        };
+        ty.and_then(|ty| collection(&self.resolve(ty)))
+            .unwrap_or(Collection::List)
     }
 
     /// Fail if what was just moved into `place` was what holds it: a
@@ -6101,25 +6269,18 @@ fn lent_error(name: &str) -> String {
     format!("{name} is lent to this function, which cannot keep it or give it away: take it with own {name}")
 }
 
-/// `name`'s list (or Bytes, if `copy` is `bytes`) is lent, so it cannot
-/// be kept.
-fn lent_list_error(shown: &str, root: &str, lender: Lender, copy: &str, arg: &str) -> String {
+/// The list (or other collection) at `shown`, in `root`, is lent, so it
+/// cannot be kept.
+fn lent_list_error(shown: &str, root: &str, lender: Lender, kind: Collection, arg: &str) -> String {
+    let copy = kind.copy(arg);
     match lender {
         Lender::Caller => format!(
-            "{shown} is lent to this function, which cannot keep the {} or give it a second name: take it with own {root}, or keep a copy: {copy}({arg})",
-            noun(copy)
+            "{shown} is lent to this function, which cannot keep the {} or give it a second name: take it with own {root}, or keep a copy: {copy}",
+            kind.noun()
         ),
         Lender::Loop => format!(
-            "{root} is an item of a list that can change, so it cannot be kept or given a second name: keep a copy: {copy}({arg})"
+            "{root} is an item of a list that can change, so it cannot be kept or given a second name: keep a copy: {copy}"
         ),
-    }
-}
-
-/// What the function `copy` copies: a list, or Bytes.
-fn noun(copy: &str) -> &'static str {
-    match copy {
-        "bytes" => "Bytes",
-        _ => "list",
     }
 }
 

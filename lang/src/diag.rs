@@ -365,7 +365,7 @@ static CODES: &[Code] = &[
                   var xs = [1]; xs.push(2)\n\
                   fn add(own xs: List<Int>) -> List<Int> { xs.push(1); xs }\n\
                   var copy = list(xs); copy.push(2)",
-        patterns: &["so the list in it cannot change", "so neither does the list in"],
+        patterns: &["in it cannot change", "so neither does the"],
     },
     Code {
         name: "shared-list",
@@ -374,7 +374,7 @@ static CODES: &[Code] = &[
                   changes, so a var (or a class's var field) cannot be given it: copy it.\n\n\
                   let xs = [1]\n\
                   var ys = list(xs)   // not: var ys = xs",
-        patterns: &["would share its list"],
+        patterns: &["so changing one would change both"],
     },
     Code {
         name: "list-moved",
@@ -409,8 +409,7 @@ static CODES: &[Code] = &[
                   fn wrap(own xs: List<Int>) -> Foo { Foo { items: xs } }\n\
                   fn wrap(xs: List<Int>) -> Foo { Foo { items: list(xs) } }",
         patterns: &[
-            "which cannot keep the list",
-            "which cannot keep the Bytes",
+            "or give it a second name",
             "so it cannot be kept or given a second name",
         ],
     },
@@ -593,6 +592,21 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "auto-trait",
+        title: "a type that cannot be compared, ordered or used as a key",
+        explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. Nothing\n\
+                  implements them by hand: a type has Eq or Hash when everything it holds does, so the two\n\
+                  always agree. Functions have neither, and Floats and classes are no keys; only integers,\n\
+                  Floats, Chars and Strs have Ord. A generic function asks for the one it uses.\n\n\
+                  fn same<T: Eq>(a: T, b: T) -> Bool { a == b }",
+        patterns: &[
+            "does not implement Eq",
+            "does not implement Hash",
+            "does not implement Ord",
+            "is not implemented by hand",
+        ],
+    },
+    Code {
         name: "trait-rules",
         title: "a trait, an impl or a bound that does not fit",
         explain: "A type has a trait's methods once an impl gives them; a generic function asks for the\n\
@@ -686,6 +700,7 @@ static CODES: &[Code] = &[
             "is not a function",
             "is static",
             "calls the function",
+            "fields are its own",
             "is an enum, not a record",
             "takes own parameters, so it is only called",
             "Self is the type",
@@ -700,6 +715,7 @@ static CODES: &[Code] = &[
         patterns: &[
             "cannot match",
             "cannot order",
+            "cannot loop over",
             "but this function returns",
             "give different types",
             "but this matches",

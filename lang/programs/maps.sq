@@ -1,0 +1,206 @@
+// A map keeps the order its keys went in.
+var ages = Map()
+ages.insert("Ada", 36)
+ages.insert("Alan", 41)
+ages.insert("Ada", 37)
+ages["Grace"] = 85
+print(ages, ages.len())
+print(ages["Ada"], ages.get("Alan"), ages.get("Kurt"), ages.contains_key("Grace"))
+ages["Alan"] += 1
+print(ages.remove("Ada"), ages.remove("Ada"), ages)
+ages.insert("Ada", 1)
+for (name, age) in ages.iter() {
+    print(name, age)
+}
+print(ages.keys().to_list(), ages.values().sum())
+ages.clear()
+print(ages, ages.len(), ages.get("Ada"))
+ages["again"] = 2
+print(ages)
+---
+// Counting and grouping, changing values where they are.
+fn count(words: List<Str>) -> Map<Str, Int> {
+    var counts = Map()
+    for word in words {
+        counts.insert(word, counts.get(word).unwrap_or(0) + 1)
+    }
+    counts
+}
+fn by_length(words: List<Str>) -> Map<Int, List<Str>> {
+    var groups = Map()
+    for word in words {
+        let n = word.byte_len()
+        if !groups.contains_key(n) {
+            groups[n] = []
+        }
+        groups[n].push(word)
+    }
+    groups
+}
+let words = "the cat and the dog and a bird".split(" ")
+print(count(words))
+print(by_length(words))
+---
+// Any type whose parts all have Hash can be a key.
+record Point { x: Int, y: Int }
+enum Shape { Dot(Point), Named(Str), Nothing }
+var seen = Map()
+seen[Dot(Point { x: 1, y: 2 })] = "dot"
+seen[Named("a")] = "named"
+seen[Nothing] = "nothing"
+seen[Dot(Point { x: 1, y: 2 })] = "same dot"
+print(seen)
+print(seen.get(Dot(Point { x: 2, y: 1 })), seen[Nothing])
+var pairs = Map()
+pairs[(1, "a", 'b')] = true
+pairs[(1, "a", 'c')] = false
+print(pairs[(1, "a", 'c')], pairs)
+var lists = Map()
+lists[[1, 2]] = 1
+lists[[]] = 2
+lists[[2, 1]] = 3
+print(lists[[1, 2]], lists[[]], lists)
+var others = Map()
+others[(nil, true, 0..3, bytes("ab"))] = 1
+print(others, others.contains_key((nil, true, 0..3, bytes("ab"))), others.contains_key((nil, true, 0..4, bytes("ab"))))
+var maybe = Map()
+maybe[Some(1)] = 1
+maybe[None] = 0
+print(maybe)
+---
+// Hashes are the same both ways, and equal values have equal ones.
+record Point { x: Int, y: Int }
+enum Shape { Dot(Point), Named(Str), Nothing }
+let big: U64 = 0xffff_ffff_ffff_fff0
+let low: S8 = -5
+print((0).hash(), (1).hash(), (-1).hash(), big.hash(), low.hash(), 'é'.hash(), true.hash(), nil.hash())
+print("".hash(), "a".hash(), "héllo".hash(), bytes("a").hash(), (1..4).hash())
+let none: List<Int> = []
+print(none.hash(), [1, 2].hash(), ["a", "b"].hash(), (1, "a").hash())
+print(Point { x: 1, y: 2 }.hash(), Dot(Point { x: 1, y: 2 }).hash(), Named("a").hash(), Nothing.hash())
+let ok: Result<Int, Str> = Ok(1)
+let u8s: List<U8> = [1, 2]
+let u64s: List<U64> = [1, big]
+print(ok.hash(), u8(200).hash(), u16(200).hash(), u32(200).hash(), s16(-200).hash(), s32(-200).hash())
+print(u8s.hash(), u64s.hash(), ['a', 'b'].hash(), [Point { x: 1, y: 2 }].hash())
+print(Some(3).hash() == Some(3).hash(), Some(3).hash() == Some(4).hash())
+fn same_hash<T: Hash>(a: T, b: T) -> Bool { a == b && a.hash() == b.hash() }
+print(same_hash("ab", "a" + "b"), same_hash([1], [2]))
+---
+// Many keys, with some taken out again.
+var m = Map()
+for i in 0..3000 {
+    m[i * 7] = i
+}
+for i in 0..3000 {
+    if i % 3 != 0 {
+        let _ = m.remove(i * 7)
+    }
+}
+print(m.len(), m.get(21), m.get(7), m.keys().take(5).to_list())
+var total = 0
+for i in 0..3000 {
+    total += m.get(i * 7).unwrap_or(0)
+}
+print(total)
+for i in 0..100 {
+    m.insert(i, 0)
+}
+print(m.len(), m.keys().skip(995).take(10).to_list())
+---
+// Equal maps hold the same, in any order.
+var a = Map()
+a["x"] = [1]
+a["y"] = [2]
+var b = Map()
+b["y"] = [2]
+b["x"] = [1]
+print(a == b, a != b, a == a.copy())
+b["x"].push(3)
+print(a == b, a, b)
+let _ = b.remove("x")
+print(a == b, b)
+var empty = a.copy()
+empty.clear()
+print(empty == a, empty == Map(), [a.copy()] == [a.copy()], [a.copy()], (a.copy(), 1))
+---
+// Sets.
+var s = Set()
+s.insert(3)
+s.insert(1)
+s.insert(3)
+print(s, s.len(), s.contains(1), s.contains(2))
+print(s.remove(3), s.remove(3), s)
+let evens = Set.from((0..10).iter().filter(fn(n) { n % 2 == 0 }))
+let small = Set.from((0..5).iter())
+print(evens.union(small), evens.intersection(small), evens.difference(small))
+print(evens.intersection(small).is_subset(small), evens.is_subset(small))
+for x in small.iter() {
+    print(x)
+}
+print(evens == Set.from([8, 6, 4, 2, 0].iter()), evens == small, Set.from(["b", "a", "b"].iter()))
+s.clear()
+print(s, s.copy().len())
+---
+// From an Iter of pairs, and back.
+let m = Map.from(["a", "b", "c"].iter().enumerate())
+print(m)
+let flipped = Map.from(m.iter().map(fn(e) { (e.1, e.0) }))
+print(flipped, flipped["b"])
+---
+// A key that is not there.
+let m = Map.from([(1, "a")].iter())
+print(m[1])
+print(m[2])
+---
+// A map cannot change while a loop walks it, even through a function.
+var m = Map()
+m[1] = 1
+m[2] = 2
+fn grow() { m[3] = 3 }
+for k in m.keys() {
+    print(k)
+    grow()
+}
+---
+var m = Map()
+m[1] = 1
+fn shrink() { m.clear() }
+for (k, v) in m.iter() {
+    print(k, v)
+    shrink()
+}
+---
+// Maps in records, classes and maps; a map moves to its new name.
+record Index { by_name: Map<Str, Int> }
+class Counter { var hits: Map<Str, Int> }
+fn Counter.hit(self, name: Str) { self.hits.insert(name, self.hits.get(name).unwrap_or(0) + 1) }
+fn build() -> Index {
+    var m = Map()
+    m["one"] = 1
+    Index { by_name: m }
+}
+print(build().by_name["one"], build())
+let c = Counter { hits: Map() }
+c.hit("a")
+c.hit("a")
+c.hits["b"] = 5
+print(c.hits, c)
+var nested = Map()
+nested["x"] = Map()
+nested["x"][1] = 'a'
+nested["x"][2] = 'b'
+print(nested, nested["x"][2])
+---
+// Ord: what < and sort need, for any ordered type.
+fn largest<T: Ord>(xs: List<T>) -> T {
+    var best = xs[0]
+    for x in xs {
+        if x > best {
+            best = x
+        }
+    }
+    max(best, xs.sort()[0])
+}
+print(largest([1, 5, 3]), largest(["b", "a"]), largest(['x', 'z', 'y']), largest([1.5, 0.5]))
+print(['c', 'a', 'b'].sort(), min('a', 'b'), max('a', 'b'))

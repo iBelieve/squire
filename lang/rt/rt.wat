@@ -1081,6 +1081,34 @@
       (struct.get $buf $items (local.get $b)) (i32.const 0) (local.get $lb))
     (local.get $out))
 
+  ;; Hashing, as the interpreter's `value::hash`: mix `x` into the hash
+  ;; `h`.
+  (func $hash_mix (param $h i64) (param $x i64) (result i64)
+    (local.set $h (i64.mul (i64.xor (local.get $h) (local.get $x)) (i64.const 0x9e3779b97f4a7c15)))
+    (i64.xor (local.get $h) (i64.shr_u (local.get $h) (i64.const 32))))
+
+  ;; Mix the first `len` of `bytes` into the hash `h`, and `len`.
+  (func $hash_bytes (param $h i64) (param $bytes (ref null $bytes)) (param $len i32) (result i64)
+    (local $i i32)
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (local.set $h
+          (i64.mul
+            (i64.xor (local.get $h)
+              (i64.extend_i32_u (array.get_u $bytes (local.get $bytes) (local.get $i))))
+            (i64.const 0x100000001b3)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (call $hash_mix (local.get $h) (i64.extend_i32_u (local.get $len))))
+
+  (func $hash_str (param $h i64) (param $s (ref null $bytes)) (result i64)
+    (call $hash_bytes (local.get $h) (local.get $s) (array.len (local.get $s))))
+
+  (func $hash_buf (param $h i64) (param $b (ref null $buf)) (result i64)
+    (call $hash_bytes (local.get $h)
+      (struct.get $buf $items (local.get $b)) (struct.get $buf $len (local.get $b))))
+
   ;; `a == b`: the same bytes.
   (func $bytes_eq (param $a (ref null $buf)) (param $b (ref null $buf)) (result i32)
     (local $i i32) (local $len i32)

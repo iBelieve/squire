@@ -1441,9 +1441,9 @@ fn traits_give_types_methods() {
     // Self is the type the impl is for; in the trait, whichever type has it.
     assert_eq!(
         eval(&[
-            "trait Eq {\n  fn eq(self, other: Self) -> Bool\n  fn ne(self, other: Self) -> Bool { !self.eq(other) }\n}",
+            "trait Same {\n  fn eq(self, other: Self) -> Bool\n  fn ne(self, other: Self) -> Bool { !self.eq(other) }\n}",
             "enum Color { Red, Green }",
-            "impl Eq for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }",
+            "impl Same for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }",
             "[Red.eq(Red), Red.ne(Red), Red.ne(Green)]"
         ]),
         ["[true, false, true] : List<Bool>"]
@@ -1608,9 +1608,9 @@ fn impls_must_match_their_trait() {
     assert_eq!(
         eval(&[
             SHOW,
-            "trait Eq {}",
-            "trait Each { fn each<U: Show + Eq>(self, u: U) }",
-            "impl Each for Point { fn each<U: Eq + Show>(self, _u: U) {} }"
+            "trait Same {}",
+            "trait Each { fn each<U: Show + Same>(self, u: U) }",
+            "impl Each for Point { fn each<U: Same + Show>(self, _u: U) {} }"
         ]),
         ["impl Each for Point"]
     );
@@ -1851,7 +1851,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.rev, List.reverse, Option.unwrap_or, Range.iter, Range.rev, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
+            "and the prelude's: Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option.unwrap_or, Range.iter, Range.rev, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
         ]
     );
 }
@@ -3279,7 +3279,7 @@ fn iterators_run_as_loops_ask() {
     assert_eq!(one("(0..1000000).iter().count()"), "1000000 : Int");
     assert_eq!(
         one("{ var xs = [1, 2]; for x in xs.iter() { xs.push(x) } }"),
-        "error: push: the list cannot change while a loop walks it"
+        "type error: xs cannot change inside a loop that walks it"
     );
 }
 
@@ -3329,7 +3329,7 @@ fn iterators_are_used_once_where_they_are_made() {
     );
     assert_eq!(
         check("evens(3) == evens(3)"),
-        "type error: an Iter cannot be compared: compare its items, like a.to_list() == b.to_list()"
+        "type error: Iter<Int> does not implement Eq: an Iter cannot be compared: compare its items, like a.to_list() == b.to_list()"
     );
     assert_eq!(
         check("{ let it = evens(3); let f = fn() { it.sum() }; f() }"),
@@ -3547,7 +3547,7 @@ fn the_checker_is_strict_so_no_linter_is_needed() {
         ),
         (
             "fn f(b: Bytes) { b[0] = 1 }",
-            "type error: b is not a var, so the list in it cannot change: define it with var b = ..., take it with own, or change a copy: var copy = bytes(b)",
+            "type error: b is not a var, so the Bytes in it cannot change: define it with var b = ..., take it with own, or change a copy: var copy = bytes(b)",
         ),
         (
             "fn f(own xs: List<Int>) -> Int { xs.push(2); xs.len() }",
@@ -3995,25 +3995,25 @@ fn generic_types() {
 #[test]
 fn a_generic_type_asks_traits_of_its_arguments() {
     let key = "trait Key { fn key(self) -> Int }\nimpl Key for Int { fn key(self) -> Int { self } }\nimpl Key for Str { fn key(self) -> Int { self.byte_len() } }";
-    let map = "record Map<K: Key, V> { keys: List<K>, values: List<V> }";
+    let map = "record Table<K: Key, V> { keys: List<K>, values: List<V> }";
     // Its methods have the traits without saying so.
-    let get = "fn Map<K, V>.get(self, key: K) -> Option<V> {\n  for i in 0..self.keys.len() {\n    if self.keys[i].key() == key.key() { return Some(self.values[i]) }\n  }\n  None\n}";
+    let get = "fn Table<K, V>.get(self, key: K) -> Option<V> {\n  for i in 0..self.keys.len() {\n    if self.keys[i].key() == key.key() { return Some(self.values[i]) }\n  }\n  None\n}";
     assert_eq!(
         eval(&[
             key,
             map,
             get,
-            "Map { keys: [\"a\", \"bb\"], values: [1, 2] }.get(\"xy\")"
+            "Table { keys: [\"a\", \"bb\"], values: [1, 2] }.get(\"xy\")"
         ]),
         ["Some(2) : Option<Int>"]
     );
-    // A Map whose keys lack them is wrong where it is written or made.
+    // A Table whose keys lack them is wrong where it is written or made.
     assert_eq!(
-        eval(&[key, map, "Map { keys: [1.5], values: [1] }"]),
+        eval(&[key, map, "Table { keys: [1.5], values: [1] }"]),
         ["type error: Float does not implement Key: impl Key for Float { ... } adds it"]
     );
     assert_eq!(
-        eval(&[key, map, "fn f(_m: Map<Bool, Int>) -> Int { 0 }"]),
+        eval(&[key, map, "fn f(_m: Table<Bool, Int>) -> Int { 0 }"]),
         ["type error: Bool does not implement Key: impl Key for Bool { ... } adds it"]
     );
     // So do generic functions that take one, and their callers have it.
@@ -4021,18 +4021,18 @@ fn a_generic_type_asks_traits_of_its_arguments() {
         eval(&[
             key,
             map,
-            "fn size<K, V>(m: Map<K, V>) -> Int { m.keys.iter().map(fn(k) { k.key() }).sum() }",
-            "size(Map { keys: [3, 4], values: [\"x\", \"y\"] })"
+            "fn size<K, V>(m: Table<K, V>) -> Int { m.keys.iter().map(fn(k) { k.key() }).sum() }",
+            "size(Table { keys: [3, 4], values: [\"x\", \"y\"] })"
         ]),
         ["7 : Int"]
     );
     // A type holding one asks the same of its own parameter.
     assert_eq!(
-        eval(&[key, map, "record Index<K, V> { map: Map<K, V> }"]),
+        eval(&[key, map, "record Index<K, V> { map: Table<K, V> }"]),
         ["type error: K does not implement Key: require it, like <K: Key>"]
     );
     assert_eq!(
-        eval(&[key, map, "record Index<K: Key, V> { map: Map<K, V> }"]),
+        eval(&[key, map, "record Index<K: Key, V> { map: Table<K, V> }"]),
         ["record Index<K, V>"]
     );
     // An enum's cases need them too.
@@ -4053,10 +4053,10 @@ fn a_generic_type_asks_traits_of_its_arguments() {
         eval(&[
             key,
             map,
-            "fn f(_m: Map<Int, Int>) -> Int { 0 }",
-            "record Map<K, V> { keys: List<K>, values: List<V> }"
+            "fn f(_m: Table<Int, Int>) -> Int { 0 }",
+            "record Table<K, V> { keys: List<K>, values: List<V> }"
         ]),
-        ["type error: Map would change, but f uses it: redefine it too, in the same input"]
+        ["type error: Table would change, but f uses it: redefine it too, in the same input"]
     );
 }
 
@@ -4084,5 +4084,178 @@ fn explain_says_why_an_error_is_one() {
     assert_eq!(
         eval(&[":explain nope"]),
         ["no code named nope: :explain all lists them"]
+    );
+}
+
+#[test]
+fn maps_and_sets_are_values_like_lists() {
+    // One held by let never changes; one that can change moves.
+    assert_eq!(
+        one("{ let m = Map.from([(1, 2)].iter()); m.insert(2, 3); m.len() }"),
+        "type error: m is not a var, so the Map in it cannot change: define it with var m = ..., take it with own, or change a copy: var copy = m.copy()"
+    );
+    assert_eq!(
+        one("{ let m = Map.from([(1, 2)].iter()); m[1] = 3; m.len() }"),
+        "type error: m is not a var, so the Map in it cannot change: define it with var m = ..., take it with own, or change a copy: var copy = m.copy()"
+    );
+    assert_eq!(
+        one("{ var s = Set(); s.insert(1); let t = s; s.insert(2); t.len() }"),
+        "type error: s was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: s.copy()"
+    );
+    assert_eq!(
+        one("{ var s = Set(); s.insert(1); let t = s.copy(); s.insert(2); (s, t) }"),
+        "(Set { 1, 2 }, Set { 1 }) : (Set<Int>, Set<Int>)"
+    );
+    assert_eq!(
+        one("fn f(m: Map<Str, Int>) -> Map<Str, Int> { m }"),
+        "type error: m is lent to this function, which cannot keep the Map or give it a second name: take it with own m, or keep a copy: m.copy()"
+    );
+    assert_eq!(
+        one("fn f(m: Map<Str, Int>) { m.clear() }"),
+        "type error: m is not a var, so the Map in it cannot change: define it with var m = ..., take it with own, or change a copy: var copy = m.copy()"
+    );
+    assert_eq!(
+        eval(&[
+            "record Index { names: Map<Str, Int> }",
+            "{ var i = Index { names: Map() }; i.names[\"a\"] = 1; i = Index { names: Map() }; i }"
+        ]),
+        [
+            "type error: a record's fields do not change, so neither does the Map in .names: build a new record with a new Map"
+        ]
+    );
+    // A loop locks the one it walks.
+    assert_eq!(
+        one("{ var m = Map(); m[1] = 1; for k in m.keys() { m[k + 1] = 1 } }"),
+        "type error: m cannot change inside a loop that walks it"
+    );
+    assert_eq!(
+        one("{ var m = Map(); m[1] = 1; for k in m.keys().filter(fn(k) { k > 0 }) { let _ = m.remove(k) } }"),
+        "type error: m cannot change inside a loop that walks it"
+    );
+    assert_eq!(
+        one("{ var m = Map(); m[1] = 1; for x in m { print(x) } }"),
+        "type error: cannot loop over a Map<Int, Int>: say what to loop over, like for (key, value) in m.iter(), or for key in m.keys()"
+    );
+    // How they are kept is their own business.
+    assert_eq!(
+        one("{ var m = Map(); m[1] = 1; m.table.len() }"),
+        "type error: Map's fields are its own: use its methods, like x.len()"
+    );
+    assert_eq!(
+        one("Set { map: Map() }.len()"),
+        "type error: Set's fields are its own: make one with Set() or Set.from(...)"
+    );
+    assert_eq!(
+        one("record Map { x: Int }"),
+        "type error: Map is built in: pick another name"
+    );
+    assert_eq!(
+        one("{ var m = Map(); m[1] = 1; m[\"a\"] }"),
+        "type error: the key should be Int, not Str"
+    );
+}
+
+#[test]
+fn types_have_eq_hash_and_ord_by_what_they_hold() {
+    let error = |input: &str| {
+        eval(&[
+            "record Spot { x: Float }\nrecord Named { name: Str, spot: Option<Spot> }",
+            "class Cell { var n: Int }",
+            input,
+        ])
+        .remove(0)
+    };
+    assert_eq!(
+        error("fn f(_m: Map<Float, Int>) {}"),
+        "type error: Float does not implement Hash: Floats cannot be keys: NaN is not even equal to itself"
+    );
+    assert_eq!(
+        error("Set.from([Named { name: \"a\", spot: None }].iter())"),
+        "type error: Named does not implement Hash: it holds a Float, and Floats cannot be keys: NaN is not even equal to itself"
+    );
+    assert_eq!(
+        error("fn f(_s: Set<Cell>) {}"),
+        "type error: Cell does not implement Hash: an object of a class is equal only to itself, so it cannot be a key: use a field that names it, like an id"
+    );
+    assert_eq!(
+        error("[fn(x: Int) { x }] == []"),
+        "type error: List<fn(Int) -> Int> does not implement Eq: it holds a fn(Int) -> Int, and functions cannot be compared"
+    );
+    assert_eq!(
+        error("Named { name: \"a\", spot: None } == Named { name: \"a\", spot: None }"),
+        "true : Bool"
+    );
+    // Generic code asks for what it uses.
+    assert_eq!(
+        error("fn same<T>(a: T, b: T) -> Bool { a == b }"),
+        "type error: T does not implement Eq: require it, like <T: Eq>"
+    );
+    assert_eq!(
+        error("fn less<T: Hash>(a: T, b: T) -> Bool { a < b }"),
+        "type error: T does not implement Ord: require it, like <T: Ord>"
+    );
+    assert_eq!(
+        error("fn code_of<T: Eq>(a: T) -> Int { a.hash() }"),
+        "type error: hash: T does not implement Hash: require it, like <T: Hash>"
+    );
+    // Hash and Ord have Eq; what holds a Map<K, V> has K: Hash.
+    assert_eq!(
+        eval(&[
+            "fn same<T: Eq>(a: T, b: T) -> Bool { a == b }",
+            "fn both<K: Hash, O: Ord>(a: K, b: O) -> Bool { same(a, a) && same(b, b) }",
+            "fn has<K, V>(m: Map<K, V>, k: K) -> Bool { m.contains_key(k) }",
+            "(both(1, 'a'), has(Map.from([(1, 2)].iter()), 1))"
+        ]),
+        ["(true, true) : (Bool, Bool)"]
+    );
+    assert_eq!(
+        eval(&[
+            "fn biggest<T: Ord>(xs: List<T>) -> T { xs.sort()[xs.len() - 1] }",
+            "biggest([[1], [2]])"
+        ]),
+        ["type error: List<Int> does not implement Ord: only integers, Floats, Chars and Strs have an order"]
+    );
+    // Nobody gives them by hand, or takes their names.
+    assert_eq!(
+        error("impl Eq for Spot {}"),
+        "type error: Eq is not implemented by hand: a type has it when everything it holds does"
+    );
+    assert_eq!(
+        error("trait Hash {}"),
+        "type error: Hash is built in: pick another name"
+    );
+    assert_eq!(
+        error("fn f(_x: Ord) {}"),
+        "type error: Ord is a trait, not a type: take a type parameter that has it, like fn f<T: Ord>(x: T)"
+    );
+}
+
+#[test]
+fn a_key_type_stays_one_while_code_needs_it() {
+    let id = "record Id { n: Int }";
+    let user = "fn count(ids: List<Id>) -> Int { Set.from(ids.iter()).len() }";
+    // Code that keys by Id must still check when Id changes.
+    assert_eq!(
+        eval(&[
+            id,
+            user,
+            "record Id { n: Float }\nfn count(ids: List<Id>) -> Int { Set.from(ids.iter()).len() }"
+        ]),
+        [
+            "type error: line 2: Id does not implement Hash: it holds a Float, and Floats cannot be keys: NaN is not even equal to itself"
+        ]
+    );
+    assert_eq!(
+        eval(&[id, user, "record Id { n: Float }"]),
+        ["type error: Id would change, but count uses it: redefine it too, in the same input"]
+    );
+    // Also when what Id holds changes.
+    assert_eq!(
+        eval(&[
+            "record Inner { n: Int }\nrecord Id { inner: Inner }",
+            user,
+            "record Inner { n: Float }\nrecord Id { inner: Inner }"
+        ]),
+        ["type error: line 1: Inner would change, but count uses it: redefine it too, in the same input"]
     );
 }

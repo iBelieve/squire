@@ -16,7 +16,7 @@ use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{Compiler, Lowered, concrete_in, reference, rt};
 use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
-use crate::check::{built_in_case, type_key};
+use crate::check::{built_in_case, map_types, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
 use std::rc::Rc;
@@ -1244,9 +1244,11 @@ impl FnGen {
             StmtKind::Assign(Target::Index(list, index), op, value) => {
                 let list_ty = self.ty(c, list);
                 note(|| format!("index= {}", coverage::kind(c.checker, &list_ty)));
-                let item_ty = match &list_ty {
-                    Ty::List(item) => (**item).clone(),
-                    _ => Ty::Sized(Width::U8),
+                let map = map_types(&list_ty);
+                let (index_ty, item_ty) = match (&map, &list_ty) {
+                    (Some((key, value)), _) => (key.clone(), value.clone()),
+                    (None, Ty::List(item)) => (Ty::Int, (**item).clone()),
+                    _ => (Ty::Int, Ty::Sized(Width::U8)),
                 };
                 let value_ty = self.ty(c, value);
                 let list_val = c.val(&list_ty);
@@ -1255,12 +1257,16 @@ impl FnGen {
                 let l = self.local(list_val);
                 self.emit(I::LocalSet(l));
                 self.expr(c, index)?;
-                let i = self.local(ValType::I64);
+                let i = self.local(c.val(&index_ty));
                 self.emit(I::LocalSet(i));
                 self.take(c, value)?;
                 let v = self.local(c.val(&value_ty));
                 self.emit(I::LocalSet(v));
                 let (get, set) = match list_ty {
+                    _ if map.is_some() => (
+                        helpers::map_method(c, "Map.at", &list_ty)?,
+                        helpers::map_method(c, "Map.insert", &list_ty)?,
+                    ),
                     Ty::Bytes => (rt::func::bytes_get, rt::func::bytes_set),
                     _ => {
                         let Lowered::List { list, .. } = c.lower(&list_ty) else {
@@ -1298,7 +1304,10 @@ impl FnGen {
                 self.emit(I::LocalGet(i));
                 self.emit(I::LocalGet(v));
                 self.emit(I::Call(set));
-                self.emit(I::I32Const(0));
+                // Map.insert, a function like any other, gives a Nil itself.
+                if map.is_none() {
+                    self.emit(I::I32Const(0));
+                }
             }
             StmtKind::Return(value) => {
                 match value {
@@ -1488,6 +1497,11 @@ impl FnGen {
                 note(|| format!("index {}", kind(c.checker, &ty)));
                 self.expr(c, base)?;
                 self.expr(c, index)?;
+                if map_types(&ty).is_some() {
+                    let at = helpers::map_method(c, "Map.at", &ty)?;
+                    self.emit(I::Call(at));
+                    return Ok(());
+                }
                 match ty {
                     Ty::List(_) => {
                         // Within the list, the item; otherwise the helper,
@@ -2511,6 +2525,24 @@ impl FnGen {
     }
 
     /// Whether the two values of type `ty` on the stack are equal, as an i32.
+    /// Mix the value of `ty` on the stack into the hash under it.
+    pub(super) fn hash(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
+        match ty {
+            Ty::Int | Ty::Sized(_) => self.emit(I::Call(rt::func::hash_mix)),
+            Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => {
+                self.emit(I::I64ExtendI32U);
+                self.emit(I::Call(rt::func::hash_mix));
+            }
+            Ty::Str => self.emit(I::Call(rt::func::hash_str)),
+            Ty::Bytes => self.emit(I::Call(rt::func::hash_buf)),
+            ty => {
+                let hash = helpers::hash(c, ty)?;
+                self.emit(I::Call(hash));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn equal(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
         match ty {
             Ty::Int | Ty::Sized(_) => self.emit(I::I64Eq),
