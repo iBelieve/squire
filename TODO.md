@@ -26,6 +26,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
 - Give Option and Result the usual methods, such as `map` and `ok_or`, and lists `sort_by`.
+- Give Bytes `insert`. Only lists have it.
+- Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
+- Use `is_some`, `is_none`, `first` and `use` lists over several lines in `lang/parser`, once its seed is made by a compiler that has them.
 - Let a resource and an enum's case have the same name in a service. An interface can have both, but no service can then provide it.
 - Let a line start with an operator, such as `&&`.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
