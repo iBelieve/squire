@@ -42,6 +42,15 @@ impl Pl011 {
         Pl011(base)
     }
 
+    /// The PL011 at `base`, as it is.
+    ///
+    /// # Safety
+    ///
+    /// `base` must be the registers of one that [`Pl011::new`] set up.
+    pub unsafe fn at(base: usize) -> Pl011 {
+        Pl011(base)
+    }
+
     pub fn put_byte(&mut self, byte: u8) {
         // SAFETY: the PL011's registers.
         unsafe {

@@ -5,9 +5,9 @@
 use crate::framebuffer::Framebuffer;
 use crate::uart::Pl011;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
-use squire_kernel::{machine::Machine, terminal::Terminal};
+use squire_kernel::{machine::Uart, terminal::Terminal};
 
 struct Console {
     uart: Option<Pl011>,
@@ -36,14 +36,33 @@ impl Write for Console {
     }
 }
 
-/// Print to the serial console and the screen from now on; what was printed
-/// before went nowhere. Call with the MMU on, as nothing can take a lock
-/// before: on a Raspberry Pi, the atomic instructions only work on memory
-/// that is cached.
-pub fn init(machine: &Machine, framebuffer: Option<Framebuffer>) {
+/// Where the serial console's registers are, once it is set up (0: none).
+static UART: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether [`init`] ran.
+static READY: AtomicBool = AtomicBool::new(false);
+
+/// The serial console, if it is set up.
+fn uart() -> Option<Pl011> {
+    let base = UART.load(Ordering::Relaxed);
+    // SAFETY: `init_uart` set up the PL011 there.
+    (base != 0).then(|| unsafe { Pl011::at(base) })
+}
+
+/// Set up the serial console. Until [`init`], only a panic prints.
+pub fn init_uart(uart: &Uart) {
+    Pl011::new(uart);
+    UART.store(uart.registers.start, Ordering::Relaxed);
+}
+
+/// Print to the serial console and the screen from now on. Call with the MMU
+/// on, as nothing can take a lock before: on a Raspberry Pi, the atomic
+/// instructions that takes only work on memory that is cached.
+pub fn init(framebuffer: Option<Framebuffer>) {
     let mut console = CONSOLE.lock();
-    console.uart = machine.uart.as_ref().map(Pl011::new);
+    console.uart = uart();
     console.screen = framebuffer.and_then(Terminal::new);
+    READY.store(true, Ordering::Relaxed);
 }
 
 /// The screen's size in characters: columns and rows.
@@ -82,6 +101,13 @@ pub fn send_for_driver(byte: u8) {
 /// Only for a panic: that code must never run again.
 pub unsafe fn emergency_print(args: fmt::Arguments) {
     static PANICKED: AtomicBool = AtomicBool::new(false);
+    if !READY.load(Ordering::Relaxed) {
+        // Too early for locks, and for the screen.
+        if let Some(mut uart) = uart() {
+            uart.write_fmt(args).ok();
+        }
+        return;
+    }
     if CONSOLE.is_locked() {
         // SAFETY: whatever has the lock never runs again, says the caller.
         unsafe { CONSOLE.force_unlock() };

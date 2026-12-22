@@ -64,7 +64,7 @@ mod wasm;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::arch::global_asm;
-use squire_kernel::{bootimage::BootImage, cmdline, machine::Machine};
+use squire_kernel::{bootimage::BootImage, cmdline, machine, machine::Machine};
 use squire_sched::{Handle, Scheduler};
 
 global_asm!(include_str!("boot.s"));
@@ -80,11 +80,16 @@ const TICK_HZ: u64 = 100;
 extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     // SAFETY: `boot.s` passes what the boot loader passed it, and the frame
     // allocator keeps that memory reserved forever.
-    let machine = unsafe { Machine::probe(dtb_ptr) };
-    // Nothing can print, or take a lock, before the MMU is on (`output.rs`).
+    let tree = unsafe { machine::tree(dtb_ptr) };
+    // First of all, so that a panic from here on shows.
+    if let Some(uart) = machine::uart(&tree) {
+        output::init_uart(&uart);
+    }
+    let machine = Machine::new(tree, dtb_ptr);
+    // Nothing else can print, or take a lock, before the MMU is on (`output.rs`).
     let framebuffer = framebuffer::init(&machine);
     mmu::init(&machine, framebuffer.as_ref().map(|f| f.memory()));
-    output::init(&machine, framebuffer);
+    output::init(framebuffer);
     println!();
     println!("hello from squire");
 

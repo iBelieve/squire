@@ -41,10 +41,6 @@ pub fn init(machine: &Machine) {
 
     let mut taken = machine.reserved.clone();
     taken.insert((&raw const __kernel_start as usize)..(&raw const __kernel_end as usize));
-    if base == 0 {
-        // Address 0 is never handed out: it would make a null pointer.
-        taken.insert(0..FRAME_SIZE);
-    }
     let word_count = FrameBitmap::words_needed(frames);
     let storage = machine
         .ram

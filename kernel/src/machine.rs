@@ -49,7 +49,8 @@ pub struct VirtioSlot {
 }
 
 pub struct Machine {
-    /// RAM, in whole pages, without what nothing may map (`no-map`).
+    /// RAM, in whole pages, without what nothing may map (`no-map`,
+    /// and the page at address 0).
     pub ram: Ranges<16>,
     /// The parts of RAM that are taken: the device tree, the boot image, and
     /// what the firmware reserved. Not the kernel, which knows where it is.
@@ -72,29 +73,30 @@ pub struct Machine {
     tree: Tree<'static>,
 }
 
-impl Machine {
-    /// Read the device tree at `dtb_addr`.
-    ///
-    /// # Safety
-    ///
-    /// `dtb_addr` must be what the boot loader passed as the device tree's
-    /// address, and that memory must stay as it is forever.
-    pub unsafe fn probe(dtb_addr: usize) -> Machine {
-        assert!(
-            dtb_addr != 0 && dtb_addr.is_multiple_of(8),
-            "boot loader passed no device tree"
-        );
-        // SAFETY: the boot protocol puts the device tree's address in x0;
-        // it is RAM, readable with the MMU off, and 8-byte aligned.
-        let header = unsafe { (dtb_addr as *const [u8; 8]).read() };
-        let len = Tree::size(&header).unwrap_or_else(|| panic!("no device tree at {dtb_addr:#x}"));
-        // SAFETY: the header says the tree is this long, and the caller keeps
-        // this memory as it is, so the 'static borrow holds.
-        let blob = unsafe { core::slice::from_raw_parts(dtb_addr as *const u8, len) };
-        Machine::from_tree(Tree::new(blob).expect("invalid device tree"), dtb_addr)
-    }
+/// Read the device tree at `dtb_addr`.
+///
+/// # Safety
+///
+/// `dtb_addr` must be what the boot loader passed as the device tree's
+/// address, and that memory must stay as it is forever.
+pub unsafe fn tree(dtb_addr: usize) -> Tree<'static> {
+    assert!(
+        dtb_addr != 0 && dtb_addr.is_multiple_of(8),
+        "boot loader passed no device tree"
+    );
+    // SAFETY: the boot protocol puts the device tree's address in x0;
+    // it is RAM, readable with the MMU off, and 8-byte aligned.
+    let header = unsafe { (dtb_addr as *const [u8; 8]).read() };
+    let len = Tree::size(&header).unwrap_or_else(|| panic!("no device tree at {dtb_addr:#x}"));
+    // SAFETY: the header says the tree is this long, and the caller keeps
+    // this memory as it is, so the 'static borrow holds.
+    let blob = unsafe { core::slice::from_raw_parts(dtb_addr as *const u8, len) };
+    Tree::new(blob).expect("invalid device tree")
+}
 
-    fn from_tree(tree: Tree<'static>, dtb_addr: usize) -> Machine {
+impl Machine {
+    /// What `tree`, the device tree at `dtb_addr`, says.
+    pub fn new(tree: Tree<'static>, dtb_addr: usize) -> Machine {
         let dtb = dtb_addr..dtb_addr + tree.total_size();
 
         let chosen = tree.find("/chosen");
@@ -220,13 +222,15 @@ fn ram(tree: &Tree<'static>) -> Ranges<16> {
             ram.insert(region.start.next_multiple_of(PAGE)..region.end & !(PAGE - 1));
         }
     }
+    // Nothing may use address 0, so that a null pointer always faults.
+    ram.remove(0..PAGE);
     assert!(!ram.as_slice().is_empty(), "device tree has no memory");
     ram
 }
 
 /// The serial console: the UART `/chosen` names in `stdout-path`, if it is a
 /// PL011, else the first PL011 in use.
-fn uart(tree: &Tree<'static>) -> Option<Uart> {
+pub fn uart(tree: &Tree<'static>) -> Option<Uart> {
     let is_pl011 = |node: &Node| node.is("arm,pl011") && node.enabled();
     let stdout = || {
         let path = tree.find("/chosen")?.property("stdout-path")?.as_str()?;
@@ -349,7 +353,7 @@ mod tests {
         static BLOBS: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
         let blob: &'static [u8] = Box::leak(tree.finish().into_boxed_slice());
         BLOBS.lock().unwrap().push(blob);
-        Machine::from_tree(Tree::new(blob).unwrap(), 0x0800_0000)
+        Machine::new(Tree::new(blob).unwrap(), 0x0800_0000)
     }
 
     /// The parts of a Raspberry Pi 4's tree the kernel reads, as its
@@ -439,7 +443,7 @@ mod tests {
         let machine = raspberry_pi_4("serial0:115200n8");
         assert_eq!(
             machine.ram.as_slice(),
-            [0..0x300_0000, 0x300_2000..0x3b40_0000, 0x4000_0000..0x8000_0000]
+            [0x1000..0x300_0000, 0x300_2000..0x3b40_0000, 0x4000_0000..0x8000_0000]
         );
         assert_eq!(machine.dtb.start, 0x0800_0000);
         assert_eq!(

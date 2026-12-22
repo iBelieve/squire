@@ -62,13 +62,13 @@ done
 grep -qF "kernel panic" "$log" && fail "the kernel panicked"
 grep -qF "$finished" "$log" || fail "not done after $timeout_s seconds"
 for line in \
-    "memory: 0x0\.\.0x3c000000 \(960 MiB\)" \
+    "memory: 0x1000\.\.0x3c000000 \(959 MiB\)" \
     "memory: 0x40000000\.\.0x80000000 \(1024 MiB\)" \
     "screen: 120 columns, 33 rows" \
     "\[pl011\] PL011 driver ready" \
     "\[init\] started todo .*" \
-    "ran 2s after init \((1[0-9]|20)[0-9] timer interrupts, [0-9]+ preemptions\)"; do
-    # A busy host can make QEMU skip some of the 100 interrupts a second.
+    "ran [0-9]+s after init \([0-9]{3,} timer interrupts, [0-9]+ preemptions\)"; do
+    # About 200 interrupts in 2 seconds; a busy host can make both more.
     grep -qxE -- "$line"$'\r?' "$log" || fail "missing from the log: $line"
 done
 

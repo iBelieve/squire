@@ -4,6 +4,7 @@
 //! <https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface>.
 
 use crate::timer;
+use core::cell::UnsafeCell;
 use core::ops::Range;
 use core::ptr::{read_volatile, write_volatile};
 use squire_kernel::machine::Machine;
@@ -78,6 +79,15 @@ const GET_PITCH: u32 = 0x0004_0008;
 #[repr(C, align(16))]
 struct Message([u32; 32]);
 
+/// The message to the firmware, with its answers. Not on the stack: the
+/// firmware could still write to it after the kernel stopped waiting.
+struct MessageCell(UnsafeCell<Message>);
+
+// SAFETY: only `init` uses it, once, before there is anything else to run.
+unsafe impl Sync for MessageCell {}
+
+static MESSAGE: MessageCell = MessageCell(UnsafeCell::new(Message([0; 32])));
+
 struct Mailbox {
     registers: usize,
 }
@@ -103,7 +113,7 @@ impl Mailbox {
     /// Send the firmware one message of several requests, each a tag and the
     /// words that go with it, and put its answers in their place. `None` if
     /// it does not answer, or not all of them.
-    fn ask<const N: usize>(&self, mut requests: [(u32, [u32; 2]); N]) -> Option<[[u32; 2]; N]> {
+    fn ask<const N: usize>(&mut self, mut requests: [(u32, [u32; 2]); N]) -> Option<[[u32; 2]; N]> {
         // Per request: the tag, room for the answer in bytes, a word the
         // firmware sets, and the two words. Then an end tag, 0.
         const REQUEST: usize = 5;
@@ -114,18 +124,21 @@ impl Mailbox {
             message.0[2 + i * REQUEST..][..REQUEST].copy_from_slice(&[*tag, 8, 0, words[0], words[1]]);
         }
 
-        let address = &raw mut message as usize;
+        let shared = MESSAGE.0.get();
+        let address = shared as usize;
         if address + size_of::<Message>() > GIB {
             return None;
         }
         let mail = BUS_RAM | address as u32 | PROPERTY_CHANNEL;
         self.wait(WRITE_STATUS, STATUS_FULL)?;
-        // SAFETY: `message` is a whole message, and stays until the answer
-        // is in it. Barriers order the writes to it before the register's,
-        // and the reads after; the caches are off (see `init`), so both
-        // sides see the memory itself.
+        // SAFETY: `shared` is a whole message in a static, which the firmware
+        // has only from the register's write to its answer. (If that does
+        // not come, `init` gives up and never touches it again.) Barriers
+        // order the writes to it before the register's, and the reads
+        // after; the caches are off (see `init`), so both sides see the
+        // memory itself.
         let message = unsafe {
-            write_volatile(&raw mut message, Message(message.0));
+            write_volatile(shared, message);
             crate::arch::data_sync_barrier();
             write_volatile((self.registers + WRITE) as *mut u32, mail);
             loop {
@@ -135,7 +148,7 @@ impl Mailbox {
                 }
             }
             crate::arch::data_sync_barrier();
-            read_volatile(&raw const message)
+            read_volatile(shared)
         };
         if message.0[1] != RESPONSE_OK {
             return None;
@@ -155,7 +168,7 @@ impl Mailbox {
 /// there is no such firmware, or no display. Call before the MMU is on: the
 /// firmware reads and writes RAM without looking in this processor's caches.
 pub fn init(machine: &Machine) -> Option<Framebuffer> {
-    let mailbox = Mailbox {
+    let mut mailbox = Mailbox {
         registers: machine.firmware_mailbox.as_ref()?.start,
     };
     let [size] = mailbox.ask([(GET_DISPLAY_SIZE, [0, 0])])?;
