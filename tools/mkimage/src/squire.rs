@@ -200,6 +200,7 @@ mod tests {
             "system/tests/todo-client.sq",
             "apps/hello.sq",
             "apps/spinner.sq",
+            "system/init",
             "apps/ping.sq",
             "apps/fetch",
             "components/http",

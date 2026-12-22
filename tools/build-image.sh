@@ -48,7 +48,6 @@ mkdir -p "$(dirname "$out")"
 # A service's are in services/NAME/, and its drivers in services/NAME/drivers/:
 # the folder decides what a component may use (tools/mkimage/src/wiring.rs).
 components=(
-    init=system/init.wasm
     beat=apps/beat.wasm
     netstack=services/network/netstack.wasm
     egress=services/network/egress.wasm
@@ -106,6 +105,7 @@ done
 # world (or the one its use lines and exports make) and compiles it to
 # WebAssembly GC code.
 squire_files=(
+    system/init.wasm=system/init
     services/todo/todo.wasm=components/todo.sq
     services/network/http.wasm=components/http
     apps/hello.wasm=apps/hello.sq
