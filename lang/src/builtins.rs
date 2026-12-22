@@ -963,7 +963,7 @@ pub const BUILTINS: &[Builtin] = &[
                 Ty::Str | Ty::Bytes => {}
                 Ty::List(_) => c.want(&args[0], &Ty::list(Ty::Sized(Width::U8)), "the list")?,
                 _ if c.is_integer(&args[0]) => c.want(&args[0], &Ty::Int, "the length")?,
-                Ty::Var(_) => return Err("cannot tell what to make Bytes of: add a type".into()),
+                Ty::Var(_) if !c.is_char(&args[0]) => return Err("cannot tell what to make Bytes of: add a type".into()),
                 ty => {
                     return Err(format!(
                         "takes an Int, a List<U8>, a Str or Bytes, not {}",

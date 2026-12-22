@@ -2567,6 +2567,16 @@ fn a_character_literal_is_a_byte_where_one_is_wanted() {
         ["type error: n should be Int, not Char"]
     );
     assert_eq!(eval(&["'x' + 1"]), ["type error: cannot use + on Char and Int"]);
+    assert_eq!(
+        eval(&["1 << 'x'"]),
+        ["type error: << shifts by an integer, not a Char"]
+    );
+    // Where nothing says, it is a Char, in errors too.
+    assert_eq!(
+        eval(&["'x'()"]),
+        ["type error: this function is a Char, not a function"]
+    );
+    assert_eq!(eval(&["'x'[0]"]), ["type error: cannot index a Char"]);
 }
 
 #[test]

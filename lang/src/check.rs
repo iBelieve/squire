@@ -5869,7 +5869,7 @@ impl Checker {
                     return Ok(value);
                 }
                 self.expect(index, &Ty::Int, "the index")?;
-                match self.resolve(&base_ty) {
+                match self.concrete(&base_ty) {
                     // A list made just for this would end, with its
                     // resources, as soon as one is read.
                     Ty::List(item) if !is_place(base) && self.affine(&item) => {
@@ -5958,7 +5958,7 @@ impl Checker {
                 let iter_ty = self.loop_head(iter)?;
                 // `for await x in ...`: what the loop walks is inside.
                 let iter = crate::ast::loop_head(iter);
-                let item = match self.resolve(&iter_ty) {
+                let item = match self.concrete(&iter_ty) {
                     Ty::List(item) | Ty::Iter(item, _) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Range => Ty::Int,
@@ -6791,11 +6791,10 @@ impl Checker {
         );
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             // How far to shift can be any integer.
-            if !self.is_integer(r) && !matches!(self.resolve(r), Ty::Var(_)) {
+            let int = self.fresh_int();
+            if !self.unify(r, &int) {
                 return Err(format!("{op} shifts by an integer, not a {}", self.display(r)));
             }
-            let int = self.fresh_int();
-            self.unify(r, &int);
         } else {
             self.same(op, l, r)?;
         }
