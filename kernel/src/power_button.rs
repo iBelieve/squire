@@ -11,6 +11,7 @@
 
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use squire_kernel::machine::PowerButton;
 
 /// Which pins' edges are rising (1) rather than falling ones.
 const GPIOIEV: usize = 0x40c;
@@ -23,16 +24,19 @@ const GPIOIC: usize = 0x41c;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static PIN: AtomicUsize = AtomicUsize::new(0);
 
-/// Use the button on `pin` of the PL061 at `base`, from the device tree:
-/// count a press when the pin rises, and forget any press before now.
-pub fn init(button: Option<(usize, u32)>) {
-    let Some((base, pin)) = button else { return };
+/// Use `button`, from the device tree: count a press when its pin rises,
+/// and forget any press before now.
+pub fn init(button: Option<&PowerButton>) {
+    let Some(&PowerButton { ref registers, pin }) = button else {
+        return;
+    };
+    let base = registers.start;
     if pin >= 8 {
         return;
     }
     let mask = 1u32 << pin;
     // SAFETY: `base` is the PL061's register window from the device tree,
-    // identity mapped as device memory with the other devices below RAM;
+    // identity mapped as device memory;
     // these registers only configure and clear edge detection.
     unsafe {
         let iev = read_volatile((base + GPIOIEV) as *const u32);

@@ -41,10 +41,11 @@ pub struct ModuleBuilder {
     globals: Vec<(GlobalType, ConstExpr)>,
     /// The program's texts, one after another: its one data segment.
     texts: Vec<u8>,
-    /// Where each distinct text starts in `texts`.
-    text_at: HashMap<Vec<u8>, u32>,
-    /// The function that makes a string of a text ([`Self::text`]).
-    text_func: Option<u32>,
+    /// Each distinct text's number, and where it starts in `texts`.
+    text_at: HashMap<Vec<u8>, (u32, u32)>,
+    /// The function that gives a text's string ([`Self::text`]), and the
+    /// global with the strings made so far.
+    text_func: Option<(u32, u32)>,
     /// Functions that `ref.func` names: they must be declared.
     declared: BTreeSet<u32>,
     exports: Vec<(String, u32)>,
@@ -159,48 +160,77 @@ impl ModuleBuilder {
         rt::count::globals + self.globals.len() as u32 - 1
     }
 
-    /// Where the text `bytes` is among the program's texts (one of each
-    /// distinct text), and the function that makes a string of one, given
-    /// where it starts and its length.
+    /// The text `bytes` among the program's texts (one of each distinct
+    /// text): its number and where it starts, and the function that gives
+    /// its string, given those and its length.
     ///
-    /// Every string constant calls that one function. `array.new_data` in
-    /// its place would be shorter WebAssembly, but about 450 bytes of native
-    /// code each time: an allocation, a copy, and a check for each way they
-    /// can fail.
-    pub fn text(&mut self, bytes: &[u8]) -> (u32, u32) {
-        let at = match self.text_at.get(bytes) {
-            Some(&at) => at,
+    /// Every string constant calls that one function, which makes each
+    /// string once and keeps it: strings never change, so a constant is not
+    /// a new string each time code comes past it. `array.new_data` in its
+    /// place would be shorter WebAssembly, but about 450 bytes of native
+    /// code: an allocation, a copy, and a check for each way they can fail.
+    pub fn text(&mut self, bytes: &[u8]) -> (u32, u32, u32) {
+        let next = (self.text_at.len() as u32, self.texts.len() as u32);
+        let (number, at) = match self.text_at.get(bytes) {
+            Some(&place) => place,
             None => {
-                let at = self.texts.len() as u32;
                 self.texts.extend_from_slice(bytes);
-                self.text_at.insert(bytes.to_vec(), at);
-                at
+                self.text_at.insert(bytes.to_vec(), next);
+                next
             }
         };
-        (at, self.text_func())
+        (number, at, self.text_func())
     }
 
     fn text_func(&mut self) -> u32 {
-        if let Some(func) = self.text_func {
+        // The global's array holds each text's string, by number, or null
+        // until something first asks for it.
+        if let Some((func, _)) = self.text_func {
             return func;
         }
-        let ty = self.func_type(
-            vec![ValType::I32, ValType::I32],
-            vec![super::reference(rt::ty::bytes)],
+        let string = super::reference(rt::ty::bytes);
+        let made = self.add_global(
+            GlobalType {
+                val_type: super::reference(rt::ty::arr_str),
+                mutable: false,
+                shared: false,
+            },
+            // `finish` knows how many texts there are.
+            super::zero(super::reference(rt::ty::arr_str)),
         );
+        self.name_global(made, "texts");
+        let ty = self.func_type(vec![ValType::I32; 3], vec![string]);
         let func = self.add_func(ty);
+        let (number, at, len, text) = (0, 1, 2, 3);
         let code = [
-            Instruction::LocalGet(0),
-            Instruction::LocalGet(1),
+            Instruction::GlobalGet(made),
+            Instruction::LocalGet(number),
+            Instruction::ArrayGet(rt::ty::arr_str),
+            Instruction::LocalTee(text),
+            Instruction::RefIsNull,
+            Instruction::If(wasm_encoder::BlockType::Empty),
+            Instruction::GlobalGet(made),
+            Instruction::LocalGet(number),
+            Instruction::LocalGet(at),
+            Instruction::LocalGet(len),
             Instruction::ArrayNewData {
                 array_type_index: rt::ty::bytes,
                 array_data_index: rt::count::datas,
             },
+            Instruction::LocalTee(text),
+            Instruction::ArraySet(rt::ty::arr_str),
+            Instruction::End,
+            Instruction::LocalGet(text),
         ];
-        self.define_func(func, FuncBody::new([], &code));
-        self.name_func(func, "text.new");
-        self.name_locals(func, BTreeMap::from([(0, "at".into()), (1, "len".into())]));
-        self.text_func = Some(func);
+        self.define_func(func, FuncBody::new([string], &code));
+        self.name_func(func, "text");
+        self.name_locals(
+            func,
+            [(number, "number"), (at, "at"), (len, "len"), (text, "text")]
+                .map(|(local, name)| (local, name.to_string()))
+                .into(),
+        );
+        self.text_func = Some((func, made));
         func
     }
 
@@ -289,7 +319,13 @@ impl ModuleBuilder {
     }
 
     /// The finished module.
-    pub fn finish(self) -> Result<Vec<u8>, String> {
+    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        if let Some((_, made)) = self.text_func {
+            self.globals[(made - rt::count::globals) as usize].1 = ConstExpr::extended([
+                Instruction::I32Const(self.text_at.len() as i32),
+                Instruction::ArrayNewDefault(rt::ty::arr_str),
+            ]);
+        }
         let (live, live_data) = self.reached()?;
         let names = self.name_section(&live, &live_data);
         let mut types = TypeSection::new();
