@@ -17,6 +17,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
 - Make SHA-256 (`lib/sha256`) faster. It takes about 30 ms for 1 MiB, 8 times what Rust takes.
 - Let a Folder or File lead to the same folder or file after it moved. Now it is a path, so after a move it leads to whatever has that path, or nothing.
+- Check what is in a folder that moves: with a long new path, that can end up with paths too long to open (3,000 bytes) until the folder moves back.
 
 ## Language
 
@@ -38,6 +39,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## System
 
+- Learn the time from the network on machines without a real-time clock, such as the Raspberry Pi. Files saved there have no dates.
+- Show times in the user's time zone. `ls` shows UTC.
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
