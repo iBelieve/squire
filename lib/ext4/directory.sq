@@ -154,7 +154,7 @@ pub fn remove(own block: Bytes, name: Bytes) -> Result<Option<Bytes>, Str> {
 /// `parent`.
 pub fn first_block(inode: Int, parent: Int, size: Int) -> Bytes {
     let own_size = entry_size(1)
-    put(put(bytes(size), at: 0, end: own_size, bytes("."), inode, Folder), at: own_size, end: size, bytes(".."), parent, Folder)
+    put(put(bytes(size), at: 0, end: own_size, bytes("."), inode, .Folder), at: own_size, end: size, bytes(".."), parent, .Folder)
 }
 
 /// Another block of `size` bytes, with an entry.
@@ -172,21 +172,21 @@ fn put(own block: Bytes, at: Int, end: Int, name: Bytes, inode: Int, kind: Kind)
 
 fn code(kind: Kind) -> U8 {
     match kind {
-        File => 1,
-        Folder => 2,
-        Link => 7,
+        .File => 1,
+        .Folder => 2,
+        .Link => 7,
         // The disk tells devices, pipes and sockets apart. 0 is for not
         // knowing.
-        Special => 0,
+        .Special => 0,
     }
 }
 
 fn kind(code: Int) -> Kind {
     match code {
-        1 => File,
-        2 => Folder,
-        7 => Link,
-        _ => Special,
+        1 => .File,
+        2 => .Folder,
+        7 => .Link,
+        _ => .Special,
     }
 }
 
@@ -202,9 +202,9 @@ test "a block's entries, without itself, its parent and what was deleted" {
         entry(12, "a.txt", length: 16, code: 1) + entry(13, "docs", length: 20, code: 2) + entry(14, "tty", length: 12, code: 3)
     let found = entries(block)?
     assert_eq(found, [
-        Entry { name: "a.txt", inode: 12, kind: File },
-        Entry { name: "docs", inode: 13, kind: Folder },
-        Entry { name: "tty", inode: 14, kind: Special },
+        Entry { name: "a.txt", inode: 12, kind: .File },
+        Entry { name: "docs", inode: 13, kind: .Folder },
+        Entry { name: "tty", inode: 14, kind: .Special },
     ])
     assert_eq(inode_of(block, name: bytes("docs"))?, Some(13))
     assert_eq(inode_of(block, name: bytes(".."))?, Some(2))
@@ -231,23 +231,23 @@ test "entries go where there is room, and leave it to the one before them" {
     let block = first_block(inode: 12, parent: 2, size: 64)
     assert_eq(inode_of(block, name: bytes("."))?, Some(12))
     assert_eq(inode_of(block, name: bytes(".."))?, Some(2))
-    let one = add(block: bytes(block), name: bytes("abcde"), 13, File)?.unwrap_or(bytes(0))
+    let one = add(block: bytes(block), name: bytes("abcde"), 13, .File)?.unwrap_or(bytes(0))
     // The 24 bytes that are left take a name of up to 16.
-    assert_eq(add(block: bytes(one), name: bytes("a name of 17 byte"), 14, File)?, None)
-    let two = add(block: bytes(one), name: bytes("a name of 16 byt"), 14, Folder)?.unwrap_or(bytes(0))
+    assert_eq(add(block: bytes(one), name: bytes("a name of 17 byte"), 14, .File)?, None)
+    let two = add(block: bytes(one), name: bytes("a name of 16 byt"), 14, .Folder)?.unwrap_or(bytes(0))
     assert_eq(entries(two)?, [
-        Entry { name: "abcde", inode: 13, kind: File },
-        Entry { name: "a name of 16 byt", inode: 14, kind: Folder },
+        Entry { name: "abcde", inode: 13, kind: .File },
+        Entry { name: "a name of 16 byt", inode: 14, kind: .Folder },
     ])
-    assert_eq(add(block: bytes(two), name: bytes("x"), 15, File)?, None)
+    assert_eq(add(block: bytes(two), name: bytes("x"), 15, .File)?, None)
     let less = remove(block: bytes(two), name: bytes("abcde"))?.unwrap_or(bytes(0))
-    assert_eq(entries(less)?, [Entry { name: "a name of 16 byt", inode: 14, kind: Folder }])
+    assert_eq(entries(less)?, [Entry { name: "a name of 16 byt", inode: 14, kind: .Folder }])
     assert_eq(remove(block: bytes(less), name: bytes("abcde"))?, None)
-    assert(add(block: bytes(less), name: bytes("x"), 15, File)? != None, "the room is free again")
+    assert(add(block: bytes(less), name: bytes("x"), 15, .File)? != None, "the room is free again")
     // The first entry has none before it.
-    var alone = remove(block: next_block(bytes("x"), 15, File, 32), name: bytes("x"))?.unwrap_or(bytes(0))
+    var alone = remove(block: next_block(bytes("x"), 15, .File, 32), name: bytes("x"))?.unwrap_or(bytes(0))
     assert_eq(entries(alone)?, [])
-    let again = add(block: alone, name: bytes("a name of 24 bytes, whole"), 16, File)?
+    let again = add(block: alone, name: bytes("a name of 24 bytes, whole"), 16, .File)?
     assert_eq(again, None)
 }
 
