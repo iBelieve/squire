@@ -303,3 +303,96 @@ fn sum(p: Point) -> Int {
     x + y + more
 }
 print(await sum(Point { x: 1, y: 2 }))
+---
+// Small integers, Bools and Chars take only their own size in a field, and
+// the fields are kept in an order of the compiler's own: what a program sees
+// is the same. Every width, at its ends.
+record Small {
+    flag: Bool,
+    a: S8,
+    big: Int,
+    b: U8,
+    name: Str,
+    c: S16,
+    letter: Char,
+    d: U16,
+    nothing: Nil,
+    e: S32,
+    f: U32,
+    ratio: Float,
+    g: U64,
+}
+let least = Small {
+    flag: false, a: -128, big: -1, b: 0, name: "least", c: -32768, letter: '\0', d: 0,
+    nothing: nil, e: -2147483648, f: 0, ratio: -0.5, g: 0,
+}
+let most = Small {
+    flag: true, a: 127, big: 1, b: 255, name: "most", c: 32767, letter: 'é', d: 65535,
+    nothing: nil, e: 2147483647, f: 4294967295, ratio: 0.5, g: 18446744073709551615,
+}
+print(least)
+print(most)
+print(least == least, least == most, most == Small { flag: true, ..least })
+let changed = Small { a: -1, d: 1, ..most }
+print(changed.a, changed.b, changed.c, changed.d, changed.e, changed.f, changed.g)
+print(changed == most, Small { a: 127, d: 65535, ..changed } == most)
+match changed {
+    Small { a, b: 255, c, flag: true, letter, .. } => print("matched", a, c, letter),
+    _ => print("not matched"),
+}
+---
+// A class's small fields change, in place and with an operator, and stop
+// where their type does.
+class Counters { var on: Bool, var tiny: U8, var total: Int, var low: S16, var last: Option<U8> }
+fn Counters.step(self, by: U8) {
+    self.on = !self.on
+    self.tiny += by
+    self.total += int(self.tiny)
+    self.low -= s16(by) * 200
+    self.last = Some(by)
+}
+let c = Counters { on: false, tiny: 0, total: 0, low: 0, last: None }
+c.step(100)
+c.step(55)
+print(c)
+print(replace(c.tiny, 7), c.tiny, replace(c.low, -5), c.low)
+c.step(249)
+---
+// The same in tuples, and in what a case holds.
+enum Part {
+    Byte(U8),
+    Signed(S8),
+    Both { on: Bool, at: S16, wide: Int, text: Str, last: U8 },
+    Pair((U8, Int, S32)),
+}
+fn show(p: Part) -> Str {
+    match p {
+        Byte(200) => "two hundred",
+        Byte(b) => "byte {b}",
+        Signed(s) => "signed {s}",
+        Both { on, at, wide, text, last } => "{on} {at} {wide} {text} {last}",
+        Pair((a, b, c)) => "{a} {b} {c}",
+    }
+}
+let parts = [
+    Byte(200), Byte(255), Signed(-128),
+    Both { on: true, at: -300, wide: -9000000000, text: "x", last: 254 },
+    Pair((255, -1, -2147483648)),
+]
+for p in parts {
+    print(show(p), p)
+}
+print(parts[0] == Byte(200), parts[2] == Signed(-127), parts[4] == Pair((255, -1, -2147483648)))
+var keyed = Map()
+keyed[(u8(1), s16(-1), true)] = "a"
+keyed[(u8(1), s16(-1), false)] = "b"
+print(keyed[(u8(1), s16(-1), true)], keyed)
+---
+// Cases that hold a constant.
+enum Color { Red, Green }
+fn pick(n: Int) -> Option<Option<Color>> {
+    if n == 0 { None } else if n == 1 { Some(None) } else if n == 2 { Some(Some(Red)) } else { Some(Some(Green)) }
+}
+print(pick(0), pick(1), pick(2), pick(3), pick(3) == Some(Some(Green)), pick(2) == pick(3))
+fn yes(b: Bool) -> Result<Bool, Char> { if b { Ok(true) } else { Err('n') } }
+print(yes(true), yes(false), yes(true) == Ok(true), Some(false), Some(nil), Some('é'))
