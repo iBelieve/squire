@@ -1370,6 +1370,13 @@
         (br $next)))
     )
 
+  ;; `b.set_bytes(at, from)`. `from` can be `b`.
+  (func $bytes_set_bytes (param $b (ref null $buf)) (param $at i64) (param $from (ref null $buf)) (param $who (ref null $bytes))
+    (array.copy $bytes $bytes
+      (struct.get $buf $items (local.get $b))
+      (call $bytes_place (local.get $b) (local.get $at) (struct.get $buf $len (local.get $from)) (local.get $who))
+      (struct.get $buf $items (local.get $from)) (i32.const 0) (struct.get $buf $len (local.get $from))))
+
 
   ;; Tasks. A function that can suspend runs in one of three modes:
   ;; running (0); unwinding (1), as its task suspends: it saves its locals

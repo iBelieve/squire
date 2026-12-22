@@ -7191,7 +7191,7 @@ impl Checker {
     ) -> Checked<()> {
         if matches!(
             name,
-            "push" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le"
+            "push" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
         ) {
             self.list_may_change(list)?;
         }

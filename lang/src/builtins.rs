@@ -1147,6 +1147,33 @@ pub const BUILTINS: &[Builtin] = &[
         check: write_check,
         run: |_, args| write(&args, false),
     },
+    Builtin {
+        name: "set_bytes",
+        // It charges for what it copies.
+        walks: false,
+        method: true,
+        compile: compiled::set_bytes,
+        doc: "b.set_bytes(at, from)   write the Bytes from over those of b from byte at on",
+        check: |c, args| {
+            arity(args, 3)?;
+            c.want(&args[0], &Ty::Bytes, "the Bytes")?;
+            c.want(&args[1], &Ty::Int, "where to write")?;
+            c.want(&args[2], &Ty::Bytes, "the Bytes to write")?;
+            Ok(Ty::Nil)
+        },
+        run: |interp, args| {
+            let (Value::Bytes(bytes), Value::Bytes(from)) = (&args[0], &args[2]) else {
+                return Err("bad arguments".into());
+            };
+            interp.charge_builtin(from.borrow().len())?;
+            // A copy first: they can be the same Bytes.
+            let from = from.borrow().clone();
+            let mut bytes = bytes.borrow_mut();
+            let at = place(&bytes, &args[1], from.len())?;
+            bytes[at].copy_from_slice(&from);
+            Ok(Value::Nil)
+        },
+    },
 ];
 /// Why `s.len()` and `s.slice(...)` take no string: it has two units.
 const STR_UNITS: &str = "a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)";
