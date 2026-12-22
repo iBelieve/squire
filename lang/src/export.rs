@@ -27,9 +27,13 @@
 //!     fn List.add(self, text: Str) -> Item { ... }
 //! }
 //!
-//! /// A contract defined elsewhere, served here: only code.
+//! /// A contract defined elsewhere, served here: only code, and what the
+//! /// resources it hands out are made of.
 //! provide squire:hw/Rng {
 //!     fn read(n: U32) -> Bytes { ... }
+//!
+//!     class Stream { var left: U32 }
+//!     fn Stream.next(self) -> Option<U8> { ... }
 //! }
 //! ```
 //!
@@ -109,6 +113,14 @@ impl Exports {
     /// world's, though the world has them.
     pub fn type_names(&self) -> Vec<String> {
         self.types.iter().map(|(t, _)| t.clone()).collect()
+    }
+
+    /// The types defined in the block named `block`, with their lines.
+    pub fn types_of(&self, block: &str) -> impl Iterator<Item = (&str, u32)> {
+        let types = self.types.iter();
+        types
+            .filter(move |(_, i)| self.interfaces[*i].name == block)
+            .map(|(t, _)| (t.as_str(), self.lines[t]))
     }
 }
 
@@ -441,14 +453,6 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     let (Tok::Ident(ty), Tok::Ident(f)) = (&tokens[j + 1].tok, &tokens[j + 3].tok) else {
                         unreachable!("matched above")
                     };
-                    if matches!(block.kind, Kind::Serves(_)) {
-                        return err(
-                            token.line,
-                            &format!(
-                                "{ty}.{f}: a provide block cannot serve the resources of another package's interface yet"
-                            ),
-                        );
-                    }
                     if block.methods.iter().any(|(t, g, _)| t == &**ty && g == &**f) {
                         return err(token.line, &format!("{name} has two functions named {ty}.{f}"));
                     }
@@ -563,7 +567,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     return err(
                         token.line,
                         &format!(
-                            "{name}'s types come with its contract: a provide block for another package's interface holds only functions"
+                            "{name}'s types come with its contract: a provide block for another package's interface holds only functions, and the classes and resources it hands out"
                         ),
                     );
                 }
@@ -615,12 +619,6 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     continue;
                 }
                 Tok::Class | Tok::Resource => {
-                    if matches!(block.kind, Kind::Serves(_)) {
-                        return err(
-                            token.line,
-                            "a provide block cannot serve the resources of another package's interface yet",
-                        );
-                    }
                     let Some(Tok::Ident(ty)) = tokens.get(j + 1).map(|t| &t.tok) else {
                         return err(token.line, "expected the type's name");
                     };
@@ -1341,7 +1339,10 @@ pub fn wit(
                 && o != index
             {
                 if !exports.interfaces[o].generated() {
-                    return Err(format!("{ty} belongs to no contract of this package"));
+                    return Err(format!(
+                        "line {}: {} uses {ty}, which is in a contract of another package: a contract cannot use those yet",
+                        iface.line, iface.name
+                    ));
                 }
                 uses.entry(o).or_default().insert(wit_name(ty)?);
             }
