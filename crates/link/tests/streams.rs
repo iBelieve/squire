@@ -439,7 +439,7 @@ struct Data {
 fn engine() -> Engine {
     // The components' calls of the stream functions block, which takes less
     // text than waiting for them does. Squire's own do not use these.
-    let mut config = squire_engine::config();
+    let mut config = squire_engine::Tier::Optimized.config(None).unwrap();
     config.wasm_component_model_more_async_builtins(true);
     config.wasm_component_model_async_stackful(true);
     Engine::new(&config).unwrap()
