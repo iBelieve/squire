@@ -221,6 +221,12 @@ pub fn push_str(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
     Ok(())
 }
 
+pub fn push_bytes(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::bytes_push_bytes));
+    f.emit(I::I32Const(0));
+    Ok(())
+}
+
 pub fn pop(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &tys[0] {
         list @ Ty::List(_) => {

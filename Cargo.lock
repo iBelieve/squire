@@ -776,14 +776,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "784a4df722dc6267a04af36895398f59d21d07dce47232adf31ec0ff2fa45e67"
 
 [[package]]
-name = "fetch"
-version = "0.1.0"
-dependencies = [
- "squire-http",
- "wit-bindgen",
-]
-
-[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1800,7 +1792,6 @@ dependencies = [
 name = "shell"
 version = "0.1.0"
 dependencies = [
- "squire-http",
  "wit-bindgen",
 ]
 
@@ -1934,10 +1925,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "squire-http"
-version = "0.1.0"
-
-[[package]]
 name = "squire-kernel"
 version = "0.1.0"
 dependencies = [
@@ -2007,7 +1994,10 @@ name = "squire-store"
 version = "0.1.0"
 dependencies = [
  "ext4plus",
+ "lang",
  "sha2 0.11.3",
+ "squire-engine",
+ "wasmtime",
 ]
 
 [[package]]

@@ -1,0 +1,30 @@
+// fetch: GET an `https` URL and print the response (the network milestone).
+//
+// A console app: all it can reach of the network is HTTP, which init's
+// graph links it to, and through it only the hosts it was granted. It never
+// sees an address, a connection or a key.
+//
+//     run fetch https://example.com/
+use squire:net/Http
+use http/text_lines
+
+// The lines it prints, and how much of each.
+let MAX_LINES = 40
+let WIDTH = 120
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    if args.len() != 2 {
+        return Err("usage: fetch URL")
+    }
+    let response = Http.get(args[1])?
+    let cut = if response.truncated { ", cut short" } else { "" }
+    print("{response.status} {response.reason} ({response.body.len()} bytes{cut})")
+    let lines = text_lines(response.body, WIDTH)
+    for line in lines.iter().take(MAX_LINES) {
+        print(line)
+    }
+    if lines.len() > MAX_LINES {
+        print("({lines.len() - MAX_LINES} more lines)")
+    }
+    Ok(nil)
+}
