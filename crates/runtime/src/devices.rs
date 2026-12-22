@@ -138,15 +138,6 @@ impl Device {
         }
     }
 
-    /// The interfaces of the resources it hands out, which its driver
-    /// imports too: linking the driver to the device covers them.
-    pub fn resource_interfaces(&self) -> &'static [&'static str] {
-        match self.kind {
-            Kind::Registers { .. } => &crate::DEVICE_TYPES,
-            Kind::Virtio { .. } => &crate::VIRTIO_TYPES,
-        }
-    }
-
     /// The register at `offset`, if the driver may use it.
     fn register(&self, offset: u32) -> Result<&Register> {
         let Kind::Registers { registers, .. } = &self.kind else {
@@ -167,6 +158,17 @@ impl Device {
                 self.name
             ),
         }
+    }
+}
+
+/// The interfaces of the resources that `interface`, a device's (see
+/// [`Device::interface`]), hands out. A driver imports them too, and its
+/// link to the device covers them. Other interfaces have none.
+pub(crate) fn resource_interfaces(interface: &str) -> &'static [&'static str] {
+    match interface {
+        crate::DEVICE => &crate::DEVICE_TYPES,
+        crate::VIRTIO_DEVICE => &crate::VIRTIO_TYPES,
+        _ => &[],
     }
 }
 

@@ -81,7 +81,9 @@
 # boots the same disk again with only boot.graph: everything it starts
 # comes from the boot image, the file saved in the first boot is there,
 # and hello.wasm, run from the disk again, comes from the compile cache on
-# the disk rather than the compiler.
+# the disk rather than the compiler. A third boot is on a machine with no
+# network card and no disk: init leaves their drivers out, the shell starts
+# all the same, and `fetch` and `ls` say what is missing.
 #
 #   tools/qemu-test.sh [--debug]
 #
@@ -92,7 +94,8 @@
 #   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600;
 #                        1800 with --debug)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file);
-#                        the second boot's goes next to it (.second)
+#                        the second and third boots' go next to it
+#                        (.second, .third)
 #   SQUIRE_TEST_MOUNT=1  also mount the disk with Linux (needs sudo)
 set -euo pipefail
 
@@ -428,6 +431,20 @@ second_typist() {
     printf 'cd apps\r'
     printf 'run hello.wasm again\r'
     wait_for_line "hello finished" || return 0
+    touch "$typing/done"
+    press_power_button
+}
+
+# The third boot's typing: commands that need what the machine lacks, and
+# one that does not.
+third_typist() {
+    wait_for_line "Squire shell. Type help for the commands." || return 0
+    printf 'fetch https://example.com/\r'
+    wait_for_match "^fetch: .*virtio-net is not there: the machine has no virtio-net\$" || return 0
+    printf 'ls\r'
+    wait_for_line "ls: there is no storage" || return 0
+    printf 'random 8\r'
+    wait_for_match "^[0-9a-f]{16}\$" || return 0
     touch "$typing/done"
     press_power_button
 }
@@ -1031,6 +1048,24 @@ done
 failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$second" || true)
 [[ -z "$failures" ]] || fail "unexpected failures in the second boot:
 $failures"
+
+# Third boot, on a machine with no network card and no disk. Init leaves
+# out the two drivers, and starts what uses them.
+log="$first_log.third"
+SQUIRE_WITHOUT="net disk" boot "test-exit-after=60 -- system/boot.graph" third_typist
+third=$(tr -d '\r' <"$log")
+for want in \
+    "[init] left out virtio-blk: the machine has no virtio-blk" \
+    "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel" \
+    "[init] left out virtio-net: the machine has no virtio-net" \
+    "[init] shell-egress finished" \
+    "[init] spawned shell" \
+    "wasm: init finished"; do
+    grep -qxF -- "$want" <<<"$third" || fail "expected \"$want\" in the third boot's output"
+done
+failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$third" || true)
+[[ -z "$failures" ]] || fail "unexpected failures in the third boot:
+$failures"
 log=$first_log
 
-echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, written in Squire, linked ping to pong both ways and timed the calls, ran beat's two timers at once, ran two TypeScript apps on one SpiderMonkey engine precompiled in the boot image, one holding pong's counter with \`using\` and awaiting the timer, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; a driver was refused a device it is not for; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners, written in Squire, both made progress for the ${ran}s after init until the test pressed the power button, and the kernel powered off once its work in the background was done. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm and the TypeScript apps came from the compile cache on the disk"
+echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, written in Squire, linked ping to pong both ways and timed the calls, ran beat's two timers at once, ran two TypeScript apps on one SpiderMonkey engine precompiled in the boot image, one holding pong's counter with \`using\` and awaiting the timer, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; a driver was refused a device it is not for; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners, written in Squire, both made progress for the ${ran}s after init until the test pressed the power button, and the kernel powered off once its work in the background was done. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm and the TypeScript apps came from the compile cache on the disk; and a third boot, with no network card and no disk, reached the shell, whose fetch and ls said what was missing"

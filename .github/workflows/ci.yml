@@ -214,4 +214,5 @@ jobs:
           path: |
             ${{ runner.temp }}/serial.log
             ${{ runner.temp }}/serial.log.second
+            ${{ runner.temp }}/serial.log.third
           if-no-files-found: ignore

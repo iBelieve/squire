@@ -90,9 +90,9 @@
 //! epoch 100 times a second, as the kernel's timer does. It runs until every task is
 //! done, which is never if init spawned something that loops forever
 //! (Ctrl-C then). It is handy for debugging, and for timing compiles on the
-//! host. The host has no devices to give drivers, so `system/boot.graph`
-//! cannot start its serial driver or the shell there; `run boot.img
-//! system/demos.graph` runs the demos.
+//! host. The host has no devices to give drivers, so with
+//! `system/boot.graph` init leaves them all out, and the shell has nothing
+//! to read from; `run boot.img system/demos.graph` runs the demos.
 
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
