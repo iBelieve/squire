@@ -1768,7 +1768,7 @@ impl Module {
         }
         self.interp.start();
         let mut values = vec![Value::Nil; fns.len()];
-        self.interp.calls(fns, |i, result, last| {
+        self.interp.calls(fns, |i, result| {
             let name = &names[i];
             let temps = std::mem::take(&mut temps[i]);
             match result.and_then(|value| self.interp.drop_all(temps).map(|()| value)) {
@@ -1776,12 +1776,8 @@ impl Module {
                 Err(Flow::Error(e)) => return Err(format!("{name}: {}", e.report(true))),
                 Err(_) => return Err(format!("{name}: break or continue outside a loop")),
             }
-            // Globals the calls gave new values drop what they held, once
-            // none is open that may be lending it.
-            match last {
-                true => self.interp.finish().map_err(|e| format!("{name}: {e}")),
-                false => Ok(()),
-            }
+            // Globals the calls gave new values drop what they held.
+            self.interp.finish().map_err(|e| format!("{name}: {e}"))
         })?;
         Ok(values)
     }

@@ -1912,10 +1912,10 @@ impl Glue<'_> {
 /// If the file has resources, the function dropping what globals held
 /// before they were given new values (`helpers::Owed::Retired`), throwing
 /// the first failure: as the interpreter's module does after its
-/// top-level code and after each export call. If other calls of async
-/// exports are open, which may still be lending what a global held, the
-/// last to end does it. A world's file never ends, so what its globals hold
-/// now never drops.
+/// top-level code and after each export call. What calls of async exports
+/// that wait may still be lending stays, until they ended (`$unlent` in
+/// `rt.wat`). A world's file never ends, so what its globals hold now never
+/// drops.
 fn settle_retired(c: &mut Compiler) -> Option<u32> {
     if !c.resources {
         return None;
@@ -1930,11 +1930,7 @@ fn settle_retired(c: &mut Compiler) -> Option<u32> {
     c.wit_helpers.insert(key, index);
     let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, false);
     let first = f.local(reference(rt::ty::bytes));
-    f.emit(I::GlobalGet(rt::global::open));
-    f.open(I::If(BlockType::Empty));
-    f.emit(I::Return);
-    f.close();
-    f.emit(I::I32Const(0));
+    f.emit(I::Call(rt::func::unlent));
     f.emit(I::Call(settle));
     f.emit(I::LocalSet(first));
     f.throw_first(first);

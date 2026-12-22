@@ -190,6 +190,9 @@ interface tasker {
   glow: async func(ticks: u32) -> string;
   /// Puts another lamp in its place.
   swap: func(name: string);
+  /// The same for a lamp in an object's field.
+  glow-held: async func(ticks: u32) -> string;
+  swap-held: func(name: string);
   /// Done once `raise` is called.
   until-raised: async func();
   raise: func();

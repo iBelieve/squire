@@ -37,9 +37,10 @@
   ;; Bytes: like a list, its length and an array with room for more.
   (type $buf (struct (field $len (mut i32)) (field $items (mut (ref null $bytes)))))
   ;; What a program owes a drop to later: a resource (or a value holding
-  ;; one) and the function that drops it. Kept in lists the compiler makes.
+  ;; one), the function that drops it, and how many calls of async exports
+  ;; had begun by then ($opened). Kept in lists the compiler makes.
   (type $drop_fn (func (param anyref)))
-  (type $owed (struct (field $value anyref) (field $drop (ref $drop_fn))))
+  (type $owed (struct (field $value anyref) (field $drop (ref $drop_fn)) (field $opened i64)))
   (type $owed_list (array (mut (ref null $owed))))
   ;; Tasks (see `src/compile/suspend.rs`): the program, and each call
   ;; `at_once` starts. Each keeps the frames of its functions while it is
@@ -87,7 +88,9 @@
     (field $set (mut i32))
     (field $under_way (mut i32))
     ;; An export's arguments, for its glue to drop those lent to it.
-    (field $args (ref null $frames))))
+    (field $args (ref null $frames))
+    ;; Its number: how many had begun ($opened), it included.
+    (field $number i64)))
   (type $open_calls (array (mut (ref null $call))))
   ;; The type of the `run` export, which the component model lifts: it must
   ;; be in a recursion group of its own (the program's types share one).
@@ -119,8 +122,9 @@
 
   ;; What the program owes a drop to later (`src/compile/helpers.rs`,
   ;; `Owed`): each list and its length. Fields a call replaced (the running
-  ;; task's: each task keeps its own), globals a `let` replaced, and what
-  ;; a drop has left to drop; and the first failure of that drop.
+  ;; task's: each task keeps its own), what globals held before, with
+  ;; fields replaced while other calls wait, and what a drop has left to
+  ;; drop; and the first failure of that drop.
   (global $owed_deferred (mut (ref null $owed_list)) (ref.null $owed_list))
   (global $owed_deferred_len (mut i32) (i32.const 0))
   (global $owed_retired (mut (ref null $owed_list)) (ref.null $owed_list))
@@ -1461,7 +1465,8 @@
       (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (ref.null func))
       (ref.null $task) (ref.null $task) (ref.null $task)
       (i32.const 0) (i32.const 0)
-      (local.get $args))))
+      (local.get $args)
+      (global.get $opened))))
 
   ;; Run the new call's `main` until its task first suspends, then as
   ;; $go_on.
@@ -1551,9 +1556,11 @@
   (func $context_set (param i32) (unreachable))
 
   ;; The calls of async exports that are not done, each where its context
-  ;; says, and how many there are.
+  ;; says, how many of them wait for their turn (all but the running one),
+  ;; and how many ever began.
   (global $open_calls (mut (ref null $open_calls)) (ref.null $open_calls))
-  (global $open (mut i32) (i32.const 0))
+  (global $waiting (mut i32) (i32.const 0))
+  (global $opened (mut i64) (i64.const 0))
   ;; Where an event is written (0: no room made yet), and the task waiting
   ;; for each call of the host's that is under way, by its handle (a small
   ;; number: an index in the component's table of handles).
@@ -1563,6 +1570,7 @@
   ;; Begin a call of an async export that runs `main`: as $go_on.
   (func $open_call (param $main (ref null $main_fn)) (param $args (ref null $frames)) (result i32)
     (local $i i32) (local $n i32) (local $bigger (ref null $open_calls))
+    (global.set $opened (i64.add (global.get $opened) (i64.const 1)))
     (call $new_call (local.get $main) (local.get $args))
     (struct.set $call $turn (global.get $call)
       (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (ref.null func)))
@@ -1581,8 +1589,14 @@
       (global.set $open_calls (local.get $bigger)))
     (array.set $open_calls (global.get $open_calls) (local.get $i) (global.get $call))
     (call $context_set (local.get $i))
-    (global.set $open (i32.add (global.get $open) (i32.const 1)))
-    (call $begin))
+    (call $turn_over (call $begin)))
+
+  ;; The running call's turn is over with `next` ($go_on): unless it is
+  ;; done, it waits for its next.
+  (func $turn_over (param $next i32) (result i32)
+    (if (local.get $next)
+      (then (global.set $waiting (i32.add (global.get $waiting) (i32.const 1)))))
+    (local.get $next))
 
   ;; Go on with a call of an async export, which the component model calls
   ;; back with an event: none (0) as it goes on soon, or (1) that the
@@ -1591,6 +1605,7 @@
     (local $c (ref null $call))
     (local.set $c (array.get $open_calls (global.get $open_calls) (call $context_get)))
     (global.set $call (local.get $c))
+    (global.set $waiting (i32.sub (global.get $waiting) (i32.const 1)))
     ;; It did not wait: maybe a call is done all the same.
     (if (i32.eqz (local.get $event))
       (then (if (struct.get $call $under_way (local.get $c))
@@ -1608,15 +1623,37 @@
         (struct.set $call $under_way (local.get $c)
           (i32.sub (struct.get $call $under_way (local.get $c)) (i32.const 1)))))
     (call $enqueue (struct.get $call $turn (local.get $c)))
-    (call $go_on))
+    (call $turn_over (call $go_on)))
 
   ;; The running call of an async export is done.
   (func $close_call
     (if (struct.get $call $set (global.get $call))
       (then (call $waitable_set_drop (struct.get $call $set (global.get $call)))))
     (array.set $open_calls (global.get $open_calls) (call $context_get) (ref.null $call))
-    (global.set $open (i32.sub (global.get $open) (i32.const 1)))
     (global.set $call (ref.null $call)))
+
+  ;; As a call ends: how many of $owed_retired, from the first, no call that
+  ;; waits can be lending. Each was replaced before all of those began.
+  (func $unlent (result i32)
+    (local $i i32) (local $n i32) (local $first i64) (local $c (ref null $call))
+    (if (i32.eqz (global.get $waiting)) (then (return (global.get $owed_retired_len))))
+    (local.set $first (i64.const 0x7fffffffffffffff))
+    (loop $look
+      (local.set $c (array.get $open_calls (global.get $open_calls) (local.get $i)))
+      (if (i32.eqz (ref.is_null (local.get $c)))
+        (then (if (i64.lt_s (struct.get $call $number (local.get $c)) (local.get $first))
+          (then (local.set $first (struct.get $call $number (local.get $c)))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $look (i32.lt_u (local.get $i) (array.len (global.get $open_calls)))))
+    (block $lent
+      (loop $next
+        (br_if $lent (i32.ge_u (local.get $n) (global.get $owed_retired_len)))
+        (br_if $lent (i64.ge_s
+          (struct.get $owed $opened (array.get $owed_list (global.get $owed_retired) (local.get $n)))
+          (local.get $first)))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        (br $next)))
+    (local.get $n))
 
   ;; The running task made a call that is not done: `status` holds its
   ;; handle, above its 4-bit state, and `memory` is what it uses. The task

@@ -252,8 +252,15 @@ pub struct Interp {
     /// module's console. Then there is no limit on output.
     pub print_to: Option<Rc<PrintFn>>,
     /// Resources that globals held before the input defined them again,
-    /// dropped once it finishes (or put back if it fails).
-    pub retired: RefCell<Vec<Value>>,
+    /// dropped once it finishes; and fields a call of a module's export
+    /// replaced while others waited. Each with how many calls had begun
+    /// ([`Interp::opened`]): it drops once those have ended, as one that
+    /// waits may be lending it.
+    retired: RefCell<Vec<(u64, Value)>>,
+    /// How many calls of a module's exports ever began ([`Interp::calls`]),
+    /// and the numbers of those that wait for their turn.
+    opened: Cell<u64>,
+    waiting: RefCell<Vec<u64>>,
     /// Resources replaced in fields, dropped when the function call (or
     /// top-level statement) that replaced them ends: until then, it may
     /// still be lending them. The running task's: see [`Saved`].
@@ -418,6 +425,8 @@ impl Default for Interp {
             host: None,
             print_to: None,
             retired: RefCell::default(),
+            opened: Cell::default(),
+            waiting: RefCell::default(),
             deferred: RefCell::default(),
             tasks: RefCell::default(),
             yielding: RefCell::default(),
@@ -435,14 +444,30 @@ impl Interp {
         self.output_bytes.set(0);
         self.retired.borrow_mut().clear();
         self.deferred.borrow_mut().clear();
+        self.waiting.borrow_mut().clear();
         *self.tasks.borrow_mut() = Tasks::default();
     }
 
-    /// Drop what globals held before this input replaced them.
+    /// Drop `old`, which a global held, once this input (or call) ends.
+    pub(crate) fn retire(&self, old: Value) {
+        self.retired.borrow_mut().push((self.opened.get(), old));
+    }
+
+    /// Drop what globals held before this input replaced them, but what
+    /// calls that wait may be lending.
     pub fn finish(&self) -> Result<(), String> {
-        let retired = self.retired.take();
+        let oldest = self.waiting.borrow().iter().min().copied();
+        let retired = {
+            let mut retired = self.retired.borrow_mut();
+            let unlent = match oldest {
+                Some(oldest) => retired.partition_point(|(opened, _)| *opened < oldest),
+                None => retired.len(),
+            };
+            let lent = retired.split_off(unlent);
+            std::mem::replace(&mut *retired, lent)
+        };
         let mut first = Ok(());
-        for value in retired {
+        for (_, value) in retired {
             let dropped = self.finish_value(Some(value));
             if first.is_ok() {
                 first = dropped;
@@ -480,8 +505,8 @@ impl Interp {
     /// Drop what the globals held before they were defined again, then
     /// what they hold, as a program ends.
     pub fn end_program(&self) -> Result<(), String> {
-        let mut values = self.retired.take();
-        values.extend(self.held_globals());
+        let retired = self.retired.take().into_iter().map(|(_, value)| value);
+        let values = retired.chain(self.held_globals());
         let mut first = Ok(());
         for value in values {
             let dropped = self.drop_value(value).map_err(message);
@@ -494,7 +519,10 @@ impl Interp {
 
     /// Drop every global's resources, as the session forgets them.
     pub fn drop_globals(&self) -> Result<(), String> {
-        *self.retired.borrow_mut() = self.held_globals();
+        self.retired.take();
+        self.held_globals()
+            .into_iter()
+            .for_each(|value| self.retire(value));
         self.finish()
     }
 
@@ -618,7 +646,7 @@ impl Interp {
                 if let Some(old) = self.globals.borrow_mut().insert(name, closure(def, None))
                     && old.holds_resource()
                 {
-                    self.retired.borrow_mut().push(old);
+                    self.retire(old);
                 }
             }
         }
@@ -950,7 +978,7 @@ impl Interp {
                 if env.is_none()
                     && let Some(old) = self.global(name).filter(|v| v.holds_resource())
                 {
-                    self.retired.borrow_mut().push(old);
+                    self.retire(old);
                 }
                 self.define(name, value, env);
                 Ok(Value::Nil)
@@ -981,7 +1009,7 @@ impl Interp {
                     if env.is_none()
                         && let Some(old) = self.global(&name).filter(|v| v.holds_resource())
                     {
-                        self.retired.borrow_mut().push(old);
+                        self.retire(old);
                     }
                     self.define(&name, part, env);
                     if lends && let Some(scope) = env {
@@ -1008,7 +1036,7 @@ impl Interp {
                 let global = !is_local(name, env);
                 self.set(name, value, env);
                 match old {
-                    Some(old) if global && old.holds_resource() => self.retired.borrow_mut().push(old),
+                    Some(old) if global && old.holds_resource() => self.retire(old),
                     Some(old) => self.drop_value(old)?,
                     None => {}
                 }
@@ -2018,7 +2046,11 @@ impl Interp {
         };
         self.whole.set(outer);
         self.depth.set(self.depth.get() - 1);
-        let replaced = self.deferred.borrow_mut().split_off(deferred);
+        let mut replaced = self.deferred.borrow_mut().split_off(deferred);
+        if !self.waiting.borrow().is_empty() {
+            // Another call may be lending them too.
+            replaced.drain(..).rev().for_each(|old| self.retire(old));
+        }
         if !matches!(result, Err(Flow::Error(_)))
             && let Err(e) = self.drop_all(replaced)
         {
@@ -2388,6 +2420,8 @@ const STUCK: &str = "every task is waiting, and nothing will wake them";
 /// A call of a module's export that is not done.
 struct Open<'a> {
     call: Fut<'a, Eval>,
+    /// Its number: how many had begun, it included.
+    number: u64,
     started: bool,
     /// Its tasks and what the running one keeps, while it has no turn.
     tasks: Tasks,
@@ -2442,13 +2476,12 @@ impl Interp {
     /// callers don't wait for each other: each starts, in order, and has a
     /// turn until it is done or all its tasks that can run did; then they
     /// go on in turns, while the host finishes calls of theirs. As each is
-    /// done, `ended` gets its place in `calls`, what it gave, and whether
-    /// it is the last one open. The first error `ended` gives ends them
-    /// all, as a component traps.
+    /// done, `ended` gets its place in `calls` and what it gave. The first
+    /// error `ended` gives ends them all, as a component traps.
     pub fn calls(
         &self,
         calls: Vec<(Value, Vec<Value>)>,
-        mut ended: impl FnMut(usize, Eval, bool) -> Result<(), String>,
+        mut ended: impl FnMut(usize, Eval) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut open: Vec<Option<Open>> = Vec::new();
         let mut turn = |open: &mut Vec<Option<Open>>, i: usize, done| {
@@ -2456,11 +2489,13 @@ impl Interp {
                 return Ok(());
             };
             open[i] = None;
-            ended(i, result, open.iter().all(Option::is_none))
+            ended(i, result)
         };
         let count = calls.len();
         for (i, (f, args)) in calls.iter().enumerate() {
+            self.opened.set(self.opened.get() + 1);
             open.push(Some(Open {
+                number: self.opened.get(),
                 call: Box::pin(self.apply(f, args.clone())),
                 started: false,
                 tasks: Tasks::default(),
@@ -2485,7 +2520,7 @@ impl Interp {
                     })
                     .expect("a call under way"),
                 (None, Some(i)) => i,
-                (None, None) => return ended(any, self.fail(STUCK.into()), false),
+                (None, None) => return ended(any, self.fail(STUCK.into())),
             };
             last = i;
             turn(&mut open, i, done)?;
@@ -2497,6 +2532,7 @@ impl Interp {
     /// host's it made is `done`, if one is: its result, if that ends it.
     fn turn(&self, open: &mut Open, done: Option<(u32, Result<Value, String>)>) -> Option<Eval> {
         self.swap(open);
+        self.waiting.borrow_mut().retain(|number| *number != open.number);
         let mut start = !std::mem::replace(&mut open.started, true);
         if !start {
             let mut tasks = self.tasks.borrow_mut();
@@ -2534,6 +2570,9 @@ impl Interp {
             }
         };
         self.swap(open);
+        if result.is_none() {
+            self.waiting.borrow_mut().push(open.number);
+        }
         result
     }
 

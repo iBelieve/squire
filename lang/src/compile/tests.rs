@@ -3676,10 +3676,27 @@ fn calls_of_async_exports_overlap() {
                 ],
             ),
             ("swap", vec![Arg::Str("green")]),
+            (
+                TOGETHER,
+                vec![
+                    Call("glow", vec![U32(5)]),
+                    Call("swap", vec![Arg::Str("white")]),
+                    Call("glow", vec![U32(10)]),
+                ],
+            ),
+            (
+                TOGETHER,
+                vec![
+                    Call("glow-held", vec![U32(10)]),
+                    Call("swap-held", vec![Arg::Str("new")]),
+                    Call("swap-held", vec![Arg::Str("newer")]),
+                ],
+            ),
+            ("swap-held", vec![Arg::Str("newest")]),
             (TOGETHER, many),
             // Each call got its own result.
-            ("later", vec![Prev(9), U32(1)]),
-            ("later", vec![Prev(10), U32(1)]),
+            ("later", vec![Prev(16), U32(1)]),
+            ("later", vec![Prev(17), U32(1)]),
             (
                 TOGETHER,
                 vec![
@@ -3723,6 +3740,17 @@ fn calls_of_async_exports_overlap() {
             // Not before: until then a call lent it to a task.
             "red is out",
             "blue is out",
+            "green glows",
+            "white glows",
+            "green glowed",
+            // No call can lend it now, though another still waits.
+            "green is out",
+            "white glowed",
+            "old glows",
+            "old glowed",
+            "old is out",
+            "new is out",
+            "newer is out",
             "later: [\"a\"]",
             "later: [\"a\", \"b\"]",
             "later: [\"a\", \"b\", \"c\"]",

@@ -123,6 +123,16 @@ fn glow(ticks: U32) -> Str { await lit(lamp, ticks) }
 // While a call lends the old lamp to a task, it is not out yet.
 fn swap(name: Str) { lamp = Lamp { name: name } }
 
+resource Holder { var lamp: Lamp }
+
+fn Holder.swap(self, name: Str) { self.lamp = Lamp { name: name } }
+
+let holder = Holder { lamp: Lamp { name: "old" } }
+
+fn glow_held(ticks: U32) -> Str { await lit(holder.lamp, ticks) }
+
+fn swap_held(name: Str) { holder.swap(name) }
+
 var raised = false
 
 fn until_raised() {
