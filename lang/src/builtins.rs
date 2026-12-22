@@ -58,6 +58,18 @@ pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
 
+/// How many arguments the built-in function `name` takes where it is
+/// passed as a value (`xs.iter().map(u32)`), if it can be: not a method,
+/// nor one that is only for the call written with it.
+pub fn arity_as_value(name: &str) -> Option<usize> {
+    let builtin = find(name).filter(|b| !b.method)?;
+    match builtin.name {
+        "min" | "max" => Some(2),
+        "drop" | "assert" | "todo" | "yield_now" | "at_once" => None,
+        _ => Some(1),
+    }
+}
+
 /// Built-in functions that change the place their first argument names
 /// (a `var`, or a `var` field), with how many arguments each takes:
 /// `take(x.f)` gives back an Option's value and leaves None, and

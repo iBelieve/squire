@@ -746,6 +746,7 @@ impl<'d> Glue<'d> {
         let ptr = f.local(ValType::I32);
         let i = f.local(ValType::I32);
         let at = f.local(ValType::I32);
+        let items = f.local(reference(array));
         let value = f.local(c.val(&self.squire(item)));
         f.emit(I::LocalGet(0));
         f.emit(I::StructGet {
@@ -771,6 +772,12 @@ impl<'d> Glue<'d> {
         f.emit(I::I32Const(align as i32));
         f.emit(I::Call(rt::func::alloc));
         f.emit(I::LocalSet(ptr));
+        f.emit(I::LocalGet(0));
+        f.emit(I::StructGet {
+            struct_type_index: list,
+            field_index: 1,
+        });
+        f.emit(I::LocalSet(items));
         let done = f.open(I::Block(BlockType::Empty));
         let next = f.open(I::Loop(BlockType::Empty));
         f.emit(I::LocalGet(i));
@@ -783,11 +790,7 @@ impl<'d> Glue<'d> {
         f.emit(I::I32Mul);
         f.emit(I::I32Add);
         f.emit(I::LocalSet(at));
-        f.emit(I::LocalGet(0));
-        f.emit(I::StructGet {
-            struct_type_index: list,
-            field_index: 1,
-        });
+        f.emit(I::LocalGet(items));
         f.emit(I::LocalGet(i));
         f.emit(I::ArrayGet(array));
         f.emit(I::LocalSet(value));
