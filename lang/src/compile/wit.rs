@@ -34,7 +34,7 @@
 //! graph says so.
 
 use super::func::{FnGen, emit_zero};
-use super::{CaseBody, Compiler, Lowered, reference, rt};
+use super::{CaseBody, Compiler, Constant, Lowered, reference, rt};
 use crate::abi::{Abi, AbiType, Core, TypeDef};
 use crate::ast::Holds;
 use crate::module::{Descriptor, Func};
@@ -337,11 +337,11 @@ impl<'d> Glue<'d> {
                 // `Ok` and `Err` always hold a value in Squire: nil if
                 // WIT's has none.
                 (Some(body), None) => {
-                    let value = c.constant_case(base, body.ty, tag, true);
+                    let value = c.constant_case(base, body.ty, tag, Constant::Small(0));
                     f.emit(I::GlobalGet(value));
                 }
                 (None, _) => {
-                    let value = c.constant_case(base, base, tag, false);
+                    let value = c.constant_case(base, base, tag, Constant::Nothing);
                     f.emit(I::GlobalGet(value));
                 }
             }
@@ -457,7 +457,8 @@ impl<'d> Glue<'d> {
         f.emit(I::LocalGet(items));
         f.emit(I::I32Const(0));
         f.emit(I::StructNew(list));
-        c.m.define_func(index, f.finish()?);
+        let body = f.finish(c)?;
+        c.m.define_func(index, body);
         Ok(index)
     }
 
@@ -823,7 +824,8 @@ impl<'d> Glue<'d> {
             f.close();
         }
         f.emit(I::LocalGet(ptr));
-        c.m.define_func(index, f.finish()?);
+        let body = f.finish(c)?;
+        c.m.define_func(index, body);
         Ok(index)
     }
 
@@ -973,7 +975,8 @@ impl<'d> Glue<'d> {
                 g.emit(I::LocalGet(0));
                 g.emit(I::Call(drop));
                 g.emit(I::LocalGet(value));
-                c.m.define_func(index, g.finish()?);
+                let body = g.finish(c)?;
+                c.m.define_func(index, body);
                 index
             }
         };
@@ -1115,7 +1118,8 @@ impl<'d> Glue<'d> {
         f.emit(I::LocalGet(0));
         f.emit(I::ArraySet(array));
         f.emit(I::LocalGet(rep));
-        c.m.define_func(put, f.finish().expect("few locals"));
+        let body = f.finish(c).expect("few locals");
+        c.m.define_func(put, body);
 
         // get: the slot's value (a representation is always one handed
         // out, and not taken back while a handle has it).
@@ -1123,7 +1127,8 @@ impl<'d> Glue<'d> {
         f.emit(I::GlobalGet(items));
         f.emit(I::LocalGet(0));
         f.emit(I::ArrayGet(array));
-        c.m.define_func(get, f.finish().expect("few locals"));
+        let body = f.finish(c).expect("few locals");
+        c.m.define_func(get, body);
 
         // take: the slot's value, the slot then free.
         let mut f = FnGen::new(Rc::new([]), vec![ValType::I32], Ty::Nil, false);
@@ -1152,7 +1157,8 @@ impl<'d> Glue<'d> {
         f.emit(I::I32Add);
         f.emit(I::GlobalSet(nfree));
         f.emit(I::LocalGet(out));
-        c.m.define_func(take, f.finish().expect("few locals"));
+        let body = f.finish(c).expect("few locals");
+        c.m.define_func(take, body);
         Table { put, get, take }
     }
 
@@ -1196,7 +1202,8 @@ impl<'d> Glue<'d> {
             );
             f.close();
         }
-        c.m.define_func(index, f.finish()?);
+        let body = f.finish(c)?;
+        c.m.define_func(index, body);
         Ok(index)
     }
 
@@ -1305,7 +1312,8 @@ impl<'d> Glue<'d> {
         f.emit(I::LocalGet(mark));
         f.emit(I::Call(rt::func::heap_release));
         f.emit(I::LocalGet(value));
-        c.m.define_func(index, f.finish()?);
+        let body = f.finish(c)?;
+        c.m.define_func(index, body);
         Ok(())
     }
 
@@ -1464,13 +1472,15 @@ impl<'d> Glue<'d> {
             f.close();
             f.emit(I::LocalGet(out));
         }
-        c.m.define_func(index, f.finish()?);
+        let body = f.finish(c)?;
+        c.m.define_func(index, body);
 
         // Post-return: what the result took is the caller's no more.
         let mut f = FnGen::new(Rc::new([]), vals(&results), Ty::Nil, false);
         f.emit(I::I32Const(0));
         f.emit(I::Call(rt::func::heap_release));
-        c.m.define_func(post, f.finish()?);
+        let body = f.finish(c)?;
+        c.m.define_func(post, body);
         Ok((index, post))
     }
 }
@@ -1534,7 +1544,8 @@ fn try_start(c: &mut Compiler, main: u32) -> u32 {
     f.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)));
     f.emit(I::Return);
     f.close();
-    c.m.define_func(index, f.finish().expect("few locals"));
+    let body = f.finish(c).expect("few locals");
+    c.m.define_func(index, body);
     index
 }
 
@@ -1559,7 +1570,8 @@ pub(super) fn start(c: &mut Compiler, main: u32) -> (u32, u32) {
     f.emit(I::LocalGet(message));
     f.emit(I::RefAsNonNull);
     report(c, &mut f, "error: ");
-    c.m.define_func(index, f.finish().expect("few locals"));
+    let body = f.finish(c).expect("few locals");
+    c.m.define_func(index, body);
     (index, try_start)
 }
 
@@ -1602,13 +1614,15 @@ impl Glue<'_> {
         self.store(c, &mut f, &AbiType::String, text, out, 4)?;
         f.close();
         f.emit(I::LocalGet(out));
-        c.m.define_func(index, f.finish()?);
+        let body = f.finish(c)?;
+        c.m.define_func(index, body);
 
         // Post-return: what the result took is the caller's no more.
         let mut f = FnGen::new(Rc::new([]), vec![ValType::I32], Ty::Nil, false);
         f.emit(I::I32Const(0));
         f.emit(I::Call(rt::func::heap_release));
-        c.m.define_func(post, f.finish()?);
+        let body = f.finish(c)?;
+        c.m.define_func(post, body);
         Ok((index, post))
     }
 }
@@ -1636,7 +1650,8 @@ fn settle_retired(c: &mut Compiler) -> Option<u32> {
     f.emit(I::Call(settle));
     f.emit(I::LocalSet(first));
     f.throw_first(first);
-    c.m.define_func(index, f.finish().expect("few locals"));
+    let body = f.finish(c).expect("few locals");
+    c.m.define_func(index, body);
     Some(index)
 }
 
