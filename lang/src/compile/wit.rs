@@ -34,8 +34,9 @@
 //! graph says so.
 
 use super::func::{FnGen, emit_zero};
-use super::{Compiler, Lowered, reference, rt};
+use super::{CaseBody, Compiler, Lowered, reference, rt};
 use crate::abi::{Abi, AbiType, Core, TypeDef};
+use crate::ast::Holds;
 use crate::module::{Descriptor, Func};
 use crate::types::Ty;
 use std::collections::HashMap;
@@ -132,6 +133,40 @@ pub(super) struct Glue<'d> {
     pub intrinsics: HashMap<u32, [u32; 3]>,
 }
 
+/// A struct with a record's fields, in a local: a record, or a case with
+/// named fields, whose tag comes before them.
+#[derive(Clone, Copy)]
+struct Struct {
+    ty: u32,
+    local: u32,
+    /// Where its first field is.
+    first: u32,
+}
+
+impl Struct {
+    fn record(ty: u32, local: u32) -> Struct {
+        Struct { ty, local, first: 0 }
+    }
+
+    /// Push its field `index`.
+    fn get(self, f: &mut FnGen, index: usize) {
+        f.emit(I::LocalGet(self.local));
+        f.emit(I::StructGet {
+            struct_type_index: self.ty,
+            field_index: self.first + index as u32,
+        });
+    }
+}
+
+/// What a case being lowered holds.
+enum Payload<'a> {
+    None,
+    /// A value of this type, in this local.
+    One(&'a AbiType, u32),
+    /// Named fields: those of this record type, in this struct.
+    Fields(&'a AbiType, Struct),
+}
+
 /// A resource type's table's functions (see [`Glue::table`]).
 #[derive(Clone, Copy)]
 struct Table {
@@ -220,13 +255,7 @@ impl<'d> Glue<'d> {
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
                     unreachable!("a record is a Squire record")
                 };
-                let abi = self.abi();
-                let mut at = 0;
-                for (_, t) in fields {
-                    let n = abi.flat(t).len();
-                    self.lift_flat(c, f, t, &slots[at..at + n])?;
-                    at += n;
-                }
+                self.lift_fields(c, f, fields, slots)?;
                 f.emit(I::StructNew(st));
             }
             _ => {
@@ -235,25 +264,55 @@ impl<'d> Glue<'d> {
                 f.emit(I::I32WrapI64);
                 f.emit(I::LocalSet(tag));
                 let abi = self.abi();
-                self.lift_case(c, f, ty, tag, &mut |glue, c, f, payload| {
-                    let n = abi.flat(payload).len();
-                    glue.lift_flat(c, f, payload, &slots[1..1 + n])
+                self.lift_case(c, f, ty, tag, &mut |glue, c, f, payload, named| {
+                    let slots = &slots[1..1 + abi.flat(payload).len()];
+                    match named {
+                        true => glue.lift_fields(c, f, glue.fields(payload), slots),
+                        false => glue.lift_flat(c, f, payload, slots),
+                    }
                 })?;
             }
         }
         Ok(())
     }
 
+    /// Push the value of each of a record's `fields`, which the slots hold.
+    fn lift_fields(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        fields: &[(String, AbiType)],
+        slots: &[u32],
+    ) -> Gen {
+        let abi = self.abi();
+        let mut at = 0;
+        for (_, t) in fields {
+            let n = abi.flat(t).len();
+            self.lift_flat(c, f, t, &slots[at..at + n])?;
+            at += n;
+        }
+        Ok(())
+    }
+
+    /// The fields of the record `ty`.
+    fn fields(&self, ty: &AbiType) -> &'d [(String, AbiType)] {
+        match ty {
+            AbiType::Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => fields,
+            _ => unreachable!("a record holds a case's named fields"),
+        }
+    }
+
     /// Push the case of the variant `ty` whose ABI tag is in the local
-    /// `tag`, its payload pushed by `payload`; fail on a tag out of range,
-    /// as the interpreter: "case 7 is out of range".
+    /// `tag`, its payload pushed by `payload` (the fields of the record it
+    /// is, if told that the case has named fields); fail on a tag out of
+    /// range, as the interpreter: "case 7 is out of range".
     fn lift_case(
         &self,
         c: &mut Compiler,
         f: &mut FnGen,
         ty: &AbiType,
         tag: u32,
-        payload: &mut dyn FnMut(&Self, &mut Compiler, &mut FnGen, &AbiType) -> Gen,
+        payload: &mut dyn FnMut(&Self, &mut Compiler, &mut FnGen, &AbiType, bool) -> Gen,
     ) -> Gen {
         let (base, squire, abi_cases) = self.variant_parts(c, ty);
         let out = f.open(I::Block(BlockType::Result(reference(base))));
@@ -270,15 +329,15 @@ impl<'d> Glue<'d> {
             f.close();
             f.emit(I::I32Const(*squire_tag as i32));
             match (&squire[*squire_tag].1, held) {
-                (Some((st, _)), Some(t)) => {
-                    payload(self, c, f, t)?;
-                    f.emit(I::StructNew(*st));
+                (Some(body), Some(t)) => {
+                    payload(self, c, f, t, matches!(body.holds, Holds::Fields(_)))?;
+                    f.emit(I::StructNew(body.ty));
                 }
                 // `Ok` and `Err` always hold a value in Squire: nil if
                 // WIT's has none.
-                (Some((st, _)), None) => {
+                (Some(body), None) => {
                     f.emit(I::I32Const(0));
-                    f.emit(I::StructNew(*st));
+                    f.emit(I::StructNew(body.ty));
                 }
                 (None, _) => f.emit(I::StructNew(base)),
             }
@@ -343,7 +402,8 @@ impl<'d> Glue<'d> {
         if let Some(&index) = c.wit_helpers.get(&key) {
             return Ok(index);
         }
-        let list_ty = Ty::list(self.squire(item));
+        let item_ty = self.squire(item);
+        let list_ty = Ty::list(item_ty.clone());
         let Lowered::List { list, array } = c.lower(&list_ty) else {
             unreachable!("a list")
         };
@@ -356,32 +416,39 @@ impl<'d> Glue<'d> {
         let items = f.local(reference(array));
         let i = f.local(ValType::I32);
         let at = f.local(ValType::I32);
-        f.emit(I::LocalGet(1));
-        f.emit(I::ArrayNewDefault(array));
-        f.emit(I::LocalSet(items));
-        let done = f.open(I::Block(BlockType::Empty));
-        let next = f.open(I::Loop(BlockType::Empty));
-        f.emit(I::LocalGet(i));
-        f.emit(I::LocalGet(1));
-        f.emit(I::I32GeU);
-        f.br_if(done);
-        f.emit(I::LocalGet(0));
-        f.emit(I::LocalGet(i));
-        f.emit(I::I32Const(size as i32));
-        f.emit(I::I32Mul);
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(at));
-        f.emit(I::LocalGet(items));
-        f.emit(I::LocalGet(i));
-        self.load(c, &mut f, item, at, 0)?;
-        f.emit(I::ArraySet(array));
-        f.emit(I::LocalGet(i));
-        f.emit(I::I32Const(1));
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(i));
-        f.br(next);
-        f.close();
-        f.close();
+        if let Some((from_mem, _)) = held_alike(item).filter(|_| *item != AbiType::Char) {
+            f.emit(I::LocalGet(0));
+            f.emit(I::LocalGet(1));
+            f.emit(I::Call(from_mem));
+            f.emit(I::LocalSet(items));
+        } else {
+            f.emit(I::LocalGet(1));
+            f.emit(I::ArrayNewDefault(array));
+            f.emit(I::LocalSet(items));
+            let done = f.open(I::Block(BlockType::Empty));
+            let next = f.open(I::Loop(BlockType::Empty));
+            f.emit(I::LocalGet(i));
+            f.emit(I::LocalGet(1));
+            f.emit(I::I32GeU);
+            f.br_if(done);
+            f.emit(I::LocalGet(0));
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(size as i32));
+            f.emit(I::I32Mul);
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(at));
+            f.emit(I::LocalGet(items));
+            f.emit(I::LocalGet(i));
+            self.load(c, &mut f, item, at, 0)?;
+            f.array_set(array, &item_ty);
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(1));
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(i));
+            f.br(next);
+            f.close();
+            f.close();
+        }
         f.emit(I::LocalGet(1));
         f.emit(I::LocalGet(items));
         f.emit(I::I32Const(0));
@@ -394,7 +461,6 @@ impl<'d> Glue<'d> {
     /// plus `offset`.
     fn load(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, ptr: u32, offset: u32) -> Gen {
         use AbiType::*;
-        let abi = self.abi();
         f.emit(I::LocalGet(ptr));
         match ty {
             Bool => {
@@ -433,13 +499,7 @@ impl<'d> Glue<'d> {
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
                     unreachable!("a record is a Squire record")
                 };
-                let mut at = 0;
-                for (_, t) in fields {
-                    let (size, align) = abi.layout(t);
-                    at = align_to(at, align);
-                    self.load(c, f, t, ptr, offset + at)?;
-                    at += size;
-                }
+                self.load_fields(c, f, fields, ptr, offset)?;
                 f.emit(I::StructNew(st));
             }
             _ => {
@@ -452,10 +512,32 @@ impl<'d> Glue<'d> {
                 }
                 f.emit(I::LocalSet(tag));
                 let payload_at = offset + self.payload_offset(ty);
-                self.lift_case(c, f, ty, tag, &mut |glue, c, f, payload| {
-                    glue.load(c, f, payload, ptr, payload_at)
+                self.lift_case(c, f, ty, tag, &mut |glue, c, f, payload, named| match named {
+                    true => glue.load_fields(c, f, glue.fields(payload), ptr, payload_at),
+                    false => glue.load(c, f, payload, ptr, payload_at),
                 })?;
             }
+        }
+        Ok(())
+    }
+
+    /// Push the value of each of a record's `fields`, in memory at the
+    /// address in the local `ptr` plus `offset`.
+    fn load_fields(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        fields: &[(String, AbiType)],
+        ptr: u32,
+        offset: u32,
+    ) -> Gen {
+        let abi = self.abi();
+        let mut at = 0;
+        for (_, t) in fields {
+            let (size, align) = abi.layout(t);
+            at = align_to(at, align);
+            self.load(c, f, t, ptr, offset + at)?;
+            at += size;
         }
         Ok(())
     }
@@ -478,7 +560,6 @@ impl<'d> Glue<'d> {
     /// `ty` in the local `value`.
     fn lower_flat(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, value: u32, slots: &[u32]) -> Gen {
         use AbiType::*;
-        let abi = self.abi();
         f.emit(I::LocalGet(value));
         match ty {
             Bool => f.emit(I::I64ExtendI32U),
@@ -510,20 +591,7 @@ impl<'d> Glue<'d> {
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
                     unreachable!("a record is a Squire record")
                 };
-                let mut at = 0;
-                for (index, (_, t)) in fields.iter().enumerate() {
-                    let n = abi.flat(t).len();
-                    let field = f.local(c.val(&self.squire(t)));
-                    f.emit(I::LocalGet(value));
-                    f.emit(I::StructGet {
-                        struct_type_index: st,
-                        field_index: index as u32,
-                    });
-                    f.emit(I::LocalSet(field));
-                    self.lower_flat(c, f, t, field, &slots[at..at + n])?;
-                    at += n;
-                }
-                return Ok(());
+                return self.lower_fields(c, f, fields, Struct::record(st, value), slots);
             }
             _ => {
                 f.emit(I::Drop);
@@ -531,15 +599,14 @@ impl<'d> Glue<'d> {
                     f.emit(I::I64Const(0));
                     f.emit(I::LocalSet(s));
                 }
-                self.lower_case(c, f, ty, value, &mut |glue, c, f, case, payload, held| {
+                self.lower_case(c, f, ty, value, &mut |glue, c, f, case, payload| {
                     f.emit(I::I64Const(case as i64));
                     f.emit(I::LocalSet(slots[0]));
+                    let slots = |t| &slots[1..1 + glue.abi().flat(t).len()];
                     match payload {
-                        Some(t) => {
-                            let n = glue.abi().flat(t).len();
-                            glue.lower_flat(c, f, t, held, &slots[1..1 + n])
-                        }
-                        None => Ok(()),
+                        Payload::None => Ok(()),
+                        Payload::One(t, held) => glue.lower_flat(c, f, t, held, slots(t)),
+                        Payload::Fields(t, from) => glue.lower_fields(c, f, glue.fields(t), from, slots(t)),
                     }
                 })?;
                 return Ok(());
@@ -549,9 +616,31 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
+    /// Set the slots to the flat values of a record's `fields`, in the
+    /// struct `from`.
+    fn lower_fields(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        fields: &[(String, AbiType)],
+        from: Struct,
+        slots: &[u32],
+    ) -> Gen {
+        let abi = self.abi();
+        let mut at = 0;
+        for (index, (_, t)) in fields.iter().enumerate() {
+            let n = abi.flat(t).len();
+            let field = f.local(c.val(&self.squire(t)));
+            from.get(f, index);
+            f.emit(I::LocalSet(field));
+            self.lower_flat(c, f, t, field, &slots[at..at + n])?;
+            at += n;
+        }
+        Ok(())
+    }
+
     /// Branch on the case of the variant `ty` in the local `value`: for
-    /// each, `case` gets the ABI's tag, its payload type and a local
-    /// holding its payload (if it has one).
+    /// each, `case` gets the ABI's tag and its payload.
     #[allow(clippy::type_complexity)]
     fn lower_case(
         &self,
@@ -559,7 +648,7 @@ impl<'d> Glue<'d> {
         f: &mut FnGen,
         ty: &AbiType,
         value: u32,
-        case: &mut dyn FnMut(&Self, &mut Compiler, &mut FnGen, usize, Option<&AbiType>, u32) -> Gen,
+        case: &mut dyn FnMut(&Self, &mut Compiler, &mut FnGen, usize, Payload) -> Gen,
     ) -> Gen {
         let (base, squire, abi_cases) = self.variant_parts(c, ty);
         // Squire's tag to the ABI's case.
@@ -581,22 +670,32 @@ impl<'d> Glue<'d> {
         for tag in 0..squire.len() {
             f.close();
             let abi_case = by_tag[tag].expect("every Squire case is the world's");
-            let payload = abi_cases[abi_case].1.clone();
-            let held = match (&squire[tag].1, &payload) {
-                (Some((st, held_ty)), Some(_)) => {
-                    let local = f.local(c.val(held_ty));
+            let payload = match (&squire[tag].1, &abi_cases[abi_case].1) {
+                (Some(CaseBody { ty: st, holds }), Some(t)) => {
                     f.emit(I::LocalGet(value));
                     f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
-                    f.emit(I::StructGet {
-                        struct_type_index: *st,
-                        field_index: 1,
-                    });
-                    f.emit(I::LocalSet(local));
-                    local
+                    if let Holds::One(held) = holds {
+                        let local = f.local(c.val(held));
+                        f.emit(I::StructGet {
+                            struct_type_index: *st,
+                            field_index: 1,
+                        });
+                        f.emit(I::LocalSet(local));
+                        Payload::One(t, local)
+                    } else {
+                        let local = f.local(reference(*st));
+                        f.emit(I::LocalSet(local));
+                        let from = Struct {
+                            ty: *st,
+                            local,
+                            first: 1,
+                        };
+                        Payload::Fields(t, from)
+                    }
                 }
-                _ => 0,
+                _ => Payload::None,
             };
-            case(self, c, f, abi_case, payload.as_ref(), held)?;
+            case(self, c, f, abi_case, payload)?;
             f.br(out);
         }
         f.close();
@@ -642,7 +741,8 @@ impl<'d> Glue<'d> {
         if let Some(&index) = c.wit_helpers.get(&key) {
             return Ok(index);
         }
-        let list_ty = Ty::list(self.squire(item));
+        let item_ty = self.squire(item);
+        let list_ty = Ty::list(item_ty.clone());
         let Lowered::List { list, array } = c.lower(&list_ty) else {
             unreachable!("a list")
         };
@@ -655,6 +755,7 @@ impl<'d> Glue<'d> {
         let ptr = f.local(ValType::I32);
         let i = f.local(ValType::I32);
         let at = f.local(ValType::I32);
+        let items = f.local(reference(array));
         let value = f.local(c.val(&self.squire(item)));
         f.emit(I::LocalGet(0));
         f.emit(I::StructGet {
@@ -680,34 +781,43 @@ impl<'d> Glue<'d> {
         f.emit(I::I32Const(align as i32));
         f.emit(I::Call(rt::func::alloc));
         f.emit(I::LocalSet(ptr));
-        let done = f.open(I::Block(BlockType::Empty));
-        let next = f.open(I::Loop(BlockType::Empty));
-        f.emit(I::LocalGet(i));
-        f.emit(I::LocalGet(len));
-        f.emit(I::I32GeU);
-        f.br_if(done);
-        f.emit(I::LocalGet(ptr));
-        f.emit(I::LocalGet(i));
-        f.emit(I::I32Const(size as i32));
-        f.emit(I::I32Mul);
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(at));
         f.emit(I::LocalGet(0));
         f.emit(I::StructGet {
             struct_type_index: list,
             field_index: 1,
         });
-        f.emit(I::LocalGet(i));
-        f.emit(I::ArrayGet(array));
-        f.emit(I::LocalSet(value));
-        self.store(c, &mut f, item, value, at, 0)?;
-        f.emit(I::LocalGet(i));
-        f.emit(I::I32Const(1));
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(i));
-        f.br(next);
-        f.close();
-        f.close();
+        f.emit(I::LocalSet(items));
+        if let Some((_, to_mem)) = held_alike(item) {
+            f.emit(I::LocalGet(items));
+            f.emit(I::LocalGet(len));
+            f.emit(I::LocalGet(ptr));
+            f.emit(I::Call(to_mem));
+        } else {
+            let done = f.open(I::Block(BlockType::Empty));
+            let next = f.open(I::Loop(BlockType::Empty));
+            f.emit(I::LocalGet(i));
+            f.emit(I::LocalGet(len));
+            f.emit(I::I32GeU);
+            f.br_if(done);
+            f.emit(I::LocalGet(ptr));
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(size as i32));
+            f.emit(I::I32Mul);
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(at));
+            f.emit(I::LocalGet(items));
+            f.emit(I::LocalGet(i));
+            f.array_get(array, &item_ty);
+            f.emit(I::LocalSet(value));
+            self.store(c, &mut f, item, value, at, 0)?;
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(1));
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(i));
+            f.br(next);
+            f.close();
+            f.close();
+        }
         f.emit(I::LocalGet(ptr));
         c.m.define_func(index, f.finish()?);
         Ok(index)
@@ -717,32 +827,17 @@ impl<'d> Glue<'d> {
     /// address in the local `ptr` plus `offset`.
     fn store(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, value: u32, ptr: u32, offset: u32) -> Gen {
         use AbiType::*;
-        let abi = self.abi();
         match ty {
             Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => {
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
                     unreachable!("a record is a Squire record")
                 };
-                let mut at = 0;
-                for (index, (_, t)) in fields.iter().enumerate() {
-                    let (size, align) = abi.layout(t);
-                    at = align_to(at, align);
-                    let field = f.local(c.val(&self.squire(t)));
-                    f.emit(I::LocalGet(value));
-                    f.emit(I::StructGet {
-                        struct_type_index: st,
-                        field_index: index as u32,
-                    });
-                    f.emit(I::LocalSet(field));
-                    self.store(c, f, t, field, ptr, offset + at)?;
-                    at += size;
-                }
-                return Ok(());
+                return self.store_fields(c, f, fields, Struct::record(st, value), ptr, offset);
             }
             Option(_) | Result(..) | Named(_) => {
                 let disc = discriminant_size(cases(self.desc, ty).len());
                 let payload_at = offset + self.payload_offset(ty);
-                return self.lower_case(c, f, ty, value, &mut |glue, c, f, case, payload, held| {
+                return self.lower_case(c, f, ty, value, &mut |glue, c, f, case, payload| {
                     f.emit(I::LocalGet(ptr));
                     f.emit(I::I32Const(case as i32));
                     match disc {
@@ -751,8 +846,11 @@ impl<'d> Glue<'d> {
                         _ => f.emit(I::I32Store(mem(offset, 2))),
                     }
                     match payload {
-                        Some(t) => glue.store(c, f, t, held, ptr, payload_at),
-                        None => Ok(()),
+                        Payload::None => Ok(()),
+                        Payload::One(t, held) => glue.store(c, f, t, held, ptr, payload_at),
+                        Payload::Fields(t, from) => {
+                            glue.store_fields(c, f, glue.fields(t), from, ptr, payload_at)
+                        }
                     }
                 });
             }
@@ -788,6 +886,31 @@ impl<'d> Glue<'d> {
                 f.emit(I::I32Store(mem(offset + 4, 2)));
             }
             _ => unreachable!("handled above"),
+        }
+        Ok(())
+    }
+
+    /// Store a record's `fields`, in the struct `from`, in memory at the
+    /// address in the local `ptr` plus `offset`.
+    fn store_fields(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        fields: &[(String, AbiType)],
+        from: Struct,
+        ptr: u32,
+        offset: u32,
+    ) -> Gen {
+        let abi = self.abi();
+        let mut at = 0;
+        for (index, (_, t)) in fields.iter().enumerate() {
+            let (size, align) = abi.layout(t);
+            at = align_to(at, align);
+            let field = f.local(c.val(&self.squire(t)));
+            from.get(f, index);
+            f.emit(I::LocalSet(field));
+            self.store(c, f, t, field, ptr, offset + at)?;
+            at += size;
         }
         Ok(())
     }
@@ -1546,4 +1669,18 @@ fn int_from_bits(f: &mut FnGen, ty: &AbiType) {
         }
         _ => {}
     }
+}
+
+/// For `item`s that a list's array holds as linear memory does: the
+/// functions copying many at once from there and to there.
+fn held_alike(item: &AbiType) -> Option<(u32, u32)> {
+    use rt::func::*;
+    Some(match item {
+        AbiType::U8 | AbiType::S8 => (from_mem, start_to_mem),
+        AbiType::U16 | AbiType::S16 => (from_mem_16, to_mem_16),
+        AbiType::U32 | AbiType::S32 | AbiType::Char => (from_mem_32, to_mem_32),
+        AbiType::U64 | AbiType::S64 => (from_mem_int, to_mem_int),
+        AbiType::F64 => (from_mem_float, to_mem_float),
+        _ => return None,
+    })
 }

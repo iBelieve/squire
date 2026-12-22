@@ -1,9 +1,18 @@
 // The prelude: Squire's standard library, written in Squire and loaded
 // into every session. Redefine any of it to change it live.
 
+// Tests.
+
+// In a test: stop with an error showing both unless got == want.
+fn assert_eq<T: Eq>(got: T, want: T) -> Nil {
+    // In a list, a Str shows its quotes.
+    let shown = "got {[got]}, want {[want]}"
+    assert(got == want, shown)
+}
+
 // Lists.
 
-fn List<T>.contains(self, item: T) -> Bool {
+fn List<T: Eq>.contains(self, item: T) -> Bool {
     for x in self {
         if x == item {
             return true
@@ -46,6 +55,25 @@ fn Range.iter(self) -> Iter<Int> {
 fn Str.chars(self) -> Iter<Char> {
     for c in self {
         yield c
+    }
+}
+
+fn Bytes.iter(self) -> Iter<U8> {
+    for b in self {
+        yield b
+    }
+}
+
+// The bytes n at a time, each chunk new Bytes; the last has what is left.
+fn Bytes.chunks(self, n: Int) -> Iter<Bytes> {
+    assert(n > 0, "chunks of {n}: ask for at least 1")
+    // As iter does, go through the bytes as they are now.
+    let all = bytes(self)
+    var at = 0
+    while at < all.len() {
+        let end = if n < all.len() - at { at + n } else { all.len() }
+        yield all.slice(at, end)
+        at = end
     }
 }
 
@@ -105,6 +133,22 @@ fn Iter<T>.skip(self, n: Int) -> Iter<T> {
         } else {
             yield x
         }
+    }
+}
+
+// The items n at a time, as lists; the last has what is left.
+fn Iter<T>.chunks(self, n: Int) -> Iter<List<T>> {
+    assert(n > 0, "chunks of {n}: ask for at least 1")
+    var chunk = []
+    for await x in self {
+        chunk.push(x)
+        if chunk.len() == n {
+            yield chunk
+            chunk = []
+        }
+    }
+    if chunk.len() > 0 {
+        yield chunk
     }
 }
 
@@ -188,6 +232,311 @@ fn Iter<T>.to_list(self) -> List<T> {
         out.push(x)
     }
     out
+}
+
+// Maps and sets. Both keep the order things went in, so a program does
+// the same each time it runs. A key's type needs Hash, which a type has
+// when everything it holds does (Floats, functions, classes and lists do not).
+// Like a list, one that can change is held by a var, and moves when it
+// gets a second name: m.copy() makes another. m[key] is the value of a
+// key that is there, and m[key] = value puts one in.
+
+class Map<K: Hash, V> {
+    // Entry i, in the order they went in, is keys[i] with values[i].
+    // hashes[i] is the key's hash, or -1 once the entry is removed: its
+    // key and value go when rebuild next packs the entries.
+    var hashes: List<Int>
+    var keys: List<K>
+    var values: List<V>
+    // Where each entry is, by hash: the entry's number plus one at its
+    // hash's place, or at the first free place (0) after it. Its length
+    // is a power of two, or 0 while the map has never held anything.
+    var table: List<Int>
+    // How many entries are not removed.
+    var count: Int
+}
+
+fn Map<K, V>.new() -> Map<K, V> {
+    Map { hashes: [], keys: [], values: [], table: [], count: 0 }
+}
+
+// A map of (key, value) pairs, like Map.from(names.iter().zip(ages)). Of
+// two pairs with one key, the later value counts.
+fn Map<K, V>.from(pairs: Iter<(K, V)>) -> Map<K, V> {
+    var out = Map()
+    for await (key, value) in pairs {
+        out.insert(key, value)
+    }
+    out
+}
+
+fn Map<K, V>.len(self) -> Int {
+    self.count
+}
+
+// The number of the key's entry, or -1 if it has none.
+fn Map<K, V>.entry_of(self, key: K) -> Int {
+    if self.count == 0 {
+        return -1
+    }
+    let code = key.hash() & 9223372036854775807
+    let mask = self.table.len() - 1
+    var at = code & mask
+    while self.table[at] != 0 {
+        let i = self.table[at] - 1
+        if self.hashes[i] == code && self.keys[i] == key {
+            return i
+        }
+        at = (at + 1) & mask
+    }
+    -1
+}
+
+fn Map<K, V>.contains_key(self, key: K) -> Bool {
+    self.entry_of(key) >= 0
+}
+
+fn Map<K, V>.get(self, key: K) -> Option<V> {
+    let i = self.entry_of(key)
+    if i >= 0 { Some(self.values[i]) } else { None }
+}
+
+// The value of a key that must be there: what m[key] is.
+fn Map<K, V>.at(self, key: K) -> V {
+    let i = self.entry_of(key)
+    if i < 0 {
+        assert(false, "the map has no key {key}")
+    }
+    self.values[i]
+}
+
+// Give the key this value: a new key goes last, and one already there
+// keeps its place. m[key] = value does this.
+fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
+    let i = self.entry_of(key)
+    if i >= 0 {
+        self.values[i] = value
+        return
+    }
+    if self.count >= 600000 {
+        assert(false, "a Map can hold at most 600000 keys")
+    }
+    let code = key.hash() & 9223372036854775807
+    // The hashes first: if a loop is walking the map this fails, with
+    // nothing changed yet.
+    self.hashes.push(code)
+    self.keys.push(key)
+    self.values.push(value)
+    self.count += 1
+    // At least a quarter of the table stays free, so searches are short.
+    if self.hashes.len() * 4 > self.table.len() * 3 {
+        self.rebuild()
+    } else {
+        self.place(code, self.hashes.len())
+    }
+}
+
+// Take the key out, for the value it had.
+fn Map<K, V>.remove(self, key: K) -> Option<V> {
+    let i = self.entry_of(key)
+    if i < 0 {
+        return None
+    }
+    self.hashes[i] = -1
+    self.count -= 1
+    let value = self.values[i]
+    if self.count * 2 < self.hashes.len() {
+        self.rebuild()
+    }
+    Some(value)
+}
+
+fn Map<K, V>.clear(self) -> Nil {
+    for i in 0..self.hashes.len() {
+        self.hashes[i] = -1
+    }
+    self.count = 0
+    self.rebuild()
+}
+
+// Put the entry numbered number (from 1) in the table.
+fn Map<K, V>.place(self, code: Int, number: Int) -> Nil {
+    let mask = self.table.len() - 1
+    var at = code & mask
+    while self.table[at] != 0 {
+        at = (at + 1) & mask
+    }
+    self.table[at] = number
+}
+
+// Drop the removed entries, and make the table again, big enough for as
+// many entries more.
+fn Map<K, V>.rebuild(self) -> Nil {
+    if self.count < self.hashes.len() {
+        var hashes = []
+        var keys = []
+        var values = []
+        for i in 0..self.hashes.len() {
+            if self.hashes[i] >= 0 {
+                hashes.push(self.hashes[i])
+                keys.push(self.keys[i])
+                values.push(self.values[i])
+            }
+        }
+        self.hashes = hashes
+        self.keys = keys
+        self.values = values
+    }
+    var table = [0, 0, 0, 0, 0, 0, 0, 0]
+    // A list holds at most 1048576 items.
+    while table.len() < self.count * 2 && table.len() < 1048576 {
+        table = table + table
+    }
+    self.table = table
+    for i in 0..self.hashes.len() {
+        self.place(self.hashes[i], i + 1)
+    }
+}
+
+fn Map<K, V>.copy(self) -> Map<K, V> {
+    Map {
+        hashes: list(self.hashes),
+        keys: list(self.keys),
+        values: list(self.values),
+        table: list(self.table),
+        count: self.count,
+    }
+}
+
+// Each key with its value, in the order the keys went in:
+// for (key, value) in m.iter().
+fn Map<K, V>.iter(self) -> Iter<(K, V)> {
+    var i = 0
+    for code in self.hashes {
+        if code >= 0 {
+            yield (self.keys[i], self.values[i])
+        }
+        i += 1
+    }
+}
+
+fn Map<K, V>.keys(self) -> Iter<K> {
+    var i = 0
+    for code in self.hashes {
+        if code >= 0 {
+            yield self.keys[i]
+        }
+        i += 1
+    }
+}
+
+fn Map<K, V>.values(self) -> Iter<V> {
+    var i = 0
+    for code in self.hashes {
+        if code >= 0 {
+            yield self.values[i]
+        }
+        i += 1
+    }
+}
+
+// Whether both have the same keys with the same values, in any order:
+// what a == b is.
+fn Map<K, V: Eq>.same(self, other: Map<K, V>) -> Bool {
+    if self.count != other.count {
+        return false
+    }
+    for (key, value) in self.iter() {
+        let i = other.entry_of(key)
+        if i < 0 || other.values[i] != value {
+            return false
+        }
+    }
+    true
+}
+
+class Set<T: Hash> {
+    // Its items are the keys.
+    var map: Map<T, Nil>
+}
+
+fn Set<T>.new() -> Set<T> {
+    Set { map: Map() }
+}
+
+// A set of an Iter's items: Set.from(xs.iter()).
+fn Set<T>.from(items: Iter<T>) -> Set<T> {
+    var out = Set()
+    for await item in items {
+        out.insert(item)
+    }
+    out
+}
+
+fn Set<T>.len(self) -> Int {
+    self.map.len()
+}
+
+fn Set<T>.contains(self, item: T) -> Bool {
+    self.map.contains_key(item)
+}
+
+// Put the item in, last, unless it is there already.
+fn Set<T>.insert(self, own item: T) -> Nil {
+    self.map.insert(item, nil)
+}
+
+// Take the item out: whether it was there.
+fn Set<T>.remove(self, item: T) -> Bool {
+    self.map.remove(item) == Some(nil)
+}
+
+fn Set<T>.clear(self) -> Nil {
+    self.map.clear()
+}
+
+fn Set<T>.copy(self) -> Set<T> {
+    Set { map: self.map.copy() }
+}
+
+// Its items, in the order they went in.
+fn Set<T>.iter(self) -> Iter<T> {
+    self.map.keys()
+}
+
+// The items in either.
+fn Set<T>.union(self, other: Set<T>) -> Set<T> {
+    var out = self.copy()
+    for x in other.iter() {
+        out.insert(x)
+    }
+    out
+}
+
+// The items in both.
+fn Set<T>.intersection(self, other: Set<T>) -> Set<T> {
+    var out = Set()
+    for x in self.iter() {
+        if other.contains(x) {
+            out.insert(x)
+        }
+    }
+    out
+}
+
+// The items that are not in other.
+fn Set<T>.difference(self, other: Set<T>) -> Set<T> {
+    var out = Set()
+    for x in self.iter() {
+        if !other.contains(x) {
+            out.insert(x)
+        }
+    }
+    out
+}
+
+fn Set<T>.is_subset(self, other: Set<T>) -> Bool {
+    self.iter().all(fn(x) { other.contains(x) })
 }
 
 // Option.

@@ -3,9 +3,17 @@
 //! ```text
 //! squire check [--json] [--wit DIR] FILE...   every error in each file
 //! squire health [--json] [--wit DIR] FILE...  how close each file is to the limits
+//! squire test [--json] [--wit DIR] [--only TEXT] FILE...   run its tests
 //! squire explain CODE                         why an error is one, and the fix
 //! squire explain                              every code
 //! ```
+//!
+//! FILE can be a package's folder (one with a `package.sqd`: see
+//! `lang::package`), or a file in one, which checks the whole package.
+//! `check` also takes data files (`.sqd`: see `lang::data`), and checks
+//! one against its schema, which its name says (`service.sqd`) or its
+//! first line (`schema acme:backup/Settings`, a record of a package in the
+//! same repository). Of one that says neither, it checks the syntax.
 //!
 //! `check` reads a program (top-level code) or a component: a file whose
 //! first lines name a world (`world squire:demo/spinner`), the interfaces
@@ -26,19 +34,28 @@
 //! fixes: its longest repeat, and each repeat of 3 code lines or more,
 //! with what differs between the copies. It exits with 1 if a file has
 //! errors or is over a limit.
+//!
+//! `test` runs the `test "name" { ... }` blocks of each file or package
+//! (with `--only`, those with TEXT in their name): see [`test`]. For it,
+//! FILE can also be any folder, for every program in it.
 
+use lang::data::{self, Schema};
 use lang::diag::{self, Diagnostic};
 use lang::dupes;
+use lang::package::{MANIFEST, Manifest, Source};
+mod test;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
+const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire explain [CODE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("check") => files(&args[1..]).map_or_else(|e| e, |o| check(&o)),
         Some("health") => files(&args[1..]).map_or_else(|e| e, |o| health(&o)),
+        Some("test") => test_options(&args[1..]).map_or_else(|e| e, |(o, only)| test::run(o, only)),
         Some("explain") => explain(args.get(1).map(String::as_str)),
         _ => {
             eprintln!("{USAGE}");
@@ -47,11 +64,25 @@ fn main() -> ExitCode {
     }
 }
 
-/// What `check` and `health` are asked.
+/// What `check`, `health` and `test` are asked.
 struct Options {
     json: bool,
     wit: PathBuf,
     files: Vec<String>,
+}
+
+/// What `test` is asked: as [`files`], and the text of `--only`.
+fn test_options(args: &[String]) -> Result<(Options, Option<String>), ExitCode> {
+    let mut args = args.to_vec();
+    let mut only = None;
+    if let Some(at) = args.iter().position(|a| a == "--only") {
+        if at + 1 == args.len() {
+            eprintln!("--only needs some of a test's name\n{USAGE}");
+            return Err(ExitCode::from(2));
+        }
+        only = args.drain(at..at + 2).nth(1);
+    }
+    Ok((files(&args)?, only))
 }
 
 fn files(args: &[String]) -> Result<Options, ExitCode> {
@@ -87,27 +118,73 @@ fn files(args: &[String]) -> Result<Options, ExitCode> {
 
 /// `file`, read, parsed and checked against the WIT files in `wit`; an
 /// error of its own (exit with 2) if it cannot be read or its world found.
-fn read(file: &str, wit: &Path) -> Result<Checked, ExitCode> {
-    let checked = std::fs::read_to_string(file)
-        .map_err(|e| e.to_string())
-        .and_then(|source| checked_source(&source, wit));
-    checked.map_err(|e| {
-        eprintln!("{file}: {e}");
+fn read(file: &str, wit: &Path) -> Result<(Source, Checked), ExitCode> {
+    let failed = |e: String| {
+        eprintln!("{e}");
         ExitCode::from(2)
-    })
+    };
+    if is_data(file) {
+        return Err(failed(format!("{file} is a data file, with no code in it")));
+    }
+    let source = Source::load(Path::new(file)).map_err(failed)?;
+    let checked = checked_source(&source, wit).map_err(|e| failed(format!("{file}: {e}")))?;
+    Ok((source, checked))
+}
+
+/// Whether `file` is a data file.
+fn is_data(file: &str) -> bool {
+    Path::new(file).extension().is_some_and(|e| e == data::EXTENSION)
+}
+
+/// Every error in the data file `file`, which holds `text`, and whether
+/// it has a schema to check it against.
+fn check_data(file: &Path, text: &str) -> (Vec<Diagnostic>, bool) {
+    // A manifest's names have rules of their own.
+    if file.file_name().is_some_and(|name| name == MANIFEST) {
+        return (Manifest::parse(text).err().unwrap_or_default(), true);
+    }
+    match Schema::find(file, text) {
+        Ok(Some(schema)) => (data::read(text, &schema).err().unwrap_or_default(), true),
+        Ok(None) => (data::check_syntax(text).err().into_iter().collect(), false),
+        Err(error) => (vec![error], true),
+    }
 }
 
 fn check(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     let ci = diag::in_ci();
     for file in &options.files {
-        let found = match read(file, &options.wit) {
-            Ok(Ok(checked)) => checked.diagnostics(),
-            Ok(Err(errors)) => errors,
+        if is_data(file) {
+            let text = match std::fs::read_to_string(file) {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("reading {file}: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let (found, has_schema) = check_data(Path::new(file), &text);
+            for d in &found {
+                println!("{}", if options.json { d.json(file) } else { d.show(file) });
+                status = ExitCode::from(1);
+            }
+            if !has_schema && !options.json {
+                eprintln!(
+                    "{file}: only its syntax is checked: it has no line like `schema acme:backup/Settings`"
+                );
+            }
+            continue;
+        }
+        let (source, checked) = match read(file, &options.wit) {
+            Ok(read) => read,
             Err(code) => return code,
         };
+        let found = match checked {
+            Ok(checked) => checked.diagnostics(),
+            Err(errors) => errors,
+        };
         for d in &found {
-            println!("{}", if options.json { d.json(file) } else { d.show(file) });
+            let (path, d) = source.place(d);
+            println!("{}", if options.json { d.json(path) } else { d.show(path) });
         }
         // A todo() fails the check only in CI: see lang::diag::in_ci.
         if found.iter().any(|d| d.code != "todo" || ci) {
@@ -132,9 +209,13 @@ fn health(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     let most = dupes::LIMIT - 1;
     for file in &options.files {
-        let checked = match read(file, &options.wit) {
-            Ok(Ok(checked)) => checked,
-            Ok(Err(errors)) => {
+        let (source, checked) = match read(file, &options.wit) {
+            Ok(read) => read,
+            Err(code) => return code,
+        };
+        let checked = match checked {
+            Ok(checked) => checked,
+            Err(errors) => {
                 status = ExitCode::from(1);
                 if options.json {
                     println!(
@@ -150,7 +231,6 @@ fn health(options: &Options) -> ExitCode {
                 }
                 continue;
             }
-            Err(code) => return code,
         };
         // Down to repeats of two lines, for the longest; of SHOWN, to list.
         let repeats = dupes::repeats(&checked.source, &checked.program, 2);
@@ -161,7 +241,7 @@ fn health(options: &Options) -> ExitCode {
         }
         let shown = repeats.iter().filter(|r| r.lines >= SHOWN);
         if options.json {
-            let list: Vec<String> = shown.map(repeat_json).collect();
+            let list: Vec<String> = shown.map(|r| repeat_json(r, &source)).collect();
             println!(
                 "{{\"file\":{},\"errors\":0,\"repeat_limit\":{most},\"longest_repeat\":{longest},\"repeats\":[{}]}}",
                 diag::json_str(file),
@@ -182,7 +262,11 @@ fn health(options: &Options) -> ExitCode {
                 .copies
                 .iter()
                 .map(|c| {
-                    let mut text = format!("{}-{}", c.line, c.end);
+                    let ((path, line), (_, end)) = (source.place_line(c.line), source.place_line(c.end));
+                    let mut text = format!("{line}-{end}");
+                    if path != file {
+                        text = format!("{path}:{text}");
+                    }
                     if !c.differs.is_empty() {
                         text.push_str(&format!(" ({})", c.differs.join(", ")));
                     }
@@ -195,16 +279,17 @@ fn health(options: &Options) -> ExitCode {
     status
 }
 
-fn repeat_json(repeat: &dupes::Repeat) -> String {
+/// `repeat`, in `source`: each copy with the file it is in.
+fn repeat_json(repeat: &dupes::Repeat, source: &Source) -> String {
     let copies: Vec<String> = repeat
         .copies
         .iter()
         .map(|c| {
             let differs: Vec<String> = c.differs.iter().map(|d| diag::json_str(d)).collect();
+            let ((path, line), (_, end)) = (source.place_line(c.line), source.place_line(c.end));
             format!(
-                "{{\"line\":{},\"end\":{},\"differs\":[{}]}}",
-                c.line,
-                c.end,
+                "{{\"file\":{},\"line\":{line},\"end\":{end},\"differs\":[{}]}}",
+                diag::json_str(path),
                 differs.join(",")
             )
         })
@@ -217,11 +302,8 @@ type Checked = Result<diag::Checked, Vec<Diagnostic>>;
 
 /// `source`, parsed and checked, as a program or as a component whose
 /// world is in `wit`; an error of its own if its world cannot be found.
-fn checked_source(source: &str, wit: &Path) -> Result<Checked, String> {
-    if matches!(
-        lang::module::header(source),
-        Ok((lang::module::Header::Program, _))
-    ) {
+fn checked_source(source: &Source, wit: &Path) -> Result<Checked, String> {
+    if matches!(source.header(), Ok(lang::module::Header::Program)) {
         return Ok(diag::checked_program(source));
     }
     lang::wit::checked_file(source, wit)
@@ -229,8 +311,8 @@ fn checked_source(source: &str, wit: &Path) -> Result<Checked, String> {
 
 /// Every error in `source`, as `check` finds them.
 #[cfg(test)]
-fn check_source(source: &str, wit: &Path) -> Result<Vec<Diagnostic>, String> {
-    Ok(match checked_source(source, wit)? {
+fn check_source(source: impl Into<Source>, wit: &Path) -> Result<Vec<Diagnostic>, String> {
+    Ok(match checked_source(&source.into(), wit)? {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     })
@@ -266,6 +348,62 @@ mod tests {
     }
 
     #[test]
+    fn data_files_are_checked_by_their_schemas() {
+        let dir = std::env::temp_dir().join(format!("squire-check-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        write("backup/package.sqd", "package: \"acme:backup@0.1.0\"");
+        write(
+            "backup/lib.sq",
+            "pub record Settings { hours: Int, on: Day = Monday }\npub enum Day { Monday, Friday }\nrecord Own { a: Int }\n",
+        );
+        let check = |path: &str, text: &str| {
+            let (found, has_schema) = check_data(&dir.join(path), text);
+            let found: Vec<String> = found
+                .iter()
+                .map(|d| format!("{}: {}", d.line, d.message))
+                .collect();
+            (found.join("\n"), has_schema)
+        };
+        let named = "schema acme:backup/Settings\nhours: 6\n";
+        assert_eq!(
+            check("etc/a.sqd", &format!("{named}on: Friday")),
+            (String::new(), true)
+        );
+        assert_eq!(
+            check("etc/a.sqd", &format!("{named}on: Sunday")).0,
+            "3: on should be one of Monday, Friday, not Sunday"
+        );
+        assert_eq!(check("etc/a.sqd", "hours: 6"), (String::new(), false));
+        assert_eq!(
+            check("etc/a.sqd", "hours 6 6").0,
+            "1: expected the end of the line, found 6"
+        );
+        assert!(
+            check("etc/a.sqd", "schema acme:backup/Own")
+                .0
+                .contains("has no `pub record Own`")
+        );
+        assert!(
+            check("etc/a.sqd", "schema acme:mail/Settings")
+                .0
+                .contains("there is no package acme:mail")
+        );
+        assert_eq!(check("etc/service.sqd", "provide Files"), (String::new(), true));
+        assert!(check("etc/service.sqd", named).0.contains("is read as a Service"));
+        assert!(
+            check("etc/package.sqd", "package: \"acme\"")
+                .0
+                .contains("has no version")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn programs_and_world_files_report_every_error() {
         let found = check_source("fn f() -> Int { let x = 1; 2 }\nlet y: Str = 1\n", &wit()).unwrap();
         let codes: Vec<(u32, &str)> = found.iter().map(|d| (d.line, d.code)).collect();
@@ -275,6 +413,8 @@ mod tests {
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/todo.sq"))
                 .unwrap();
         assert_eq!(check_source(&todo, &wit()).unwrap(), []);
+        // Its tests call what is changed below.
+        let todo = todo.split("\ntest \"").next().unwrap();
         // Every error in a package file's code, by its line in the file.
         // (one in each function: a function's first error ends its check)
         let broken = todo
@@ -304,12 +444,12 @@ mod tests {
             "    fn all() -> Result<List<Item>, Str> {\n",
             "    fn all() -> Result<List<Item>, Str> {\n        await yield_now()\n",
         );
-        assert_ne!(waits, todo);
+        assert_ne!(waits, *todo);
         assert_eq!(check_source(&waits, &wit()).unwrap(), []);
         // A todo() in a package file: an error of its own, and the others
         // still show.
         let unfinished = todo.replace(
-            "    fn all() -> Result<List<Item>, Str> {\n        Ok(items)\n",
+            "    fn all() -> Result<List<Item>, Str> {\n        Ok(list(items))\n",
             "    fn all() -> Result<List<Item>, Str> {\n        todo()\n",
         );
         assert_ne!(unfinished, todo);
@@ -357,27 +497,14 @@ mod tests {
             "node_modules",
             "lang/programs",
             "lang/worlds",
+            "lang/packages",
             "lang/src",
         ];
-        let mut files = Vec::new();
-        let mut dirs = vec![root.clone()];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                let relative = path.strip_prefix(&root).unwrap();
-                if skip.iter().any(|s| relative == Path::new(s)) {
-                    continue;
-                }
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.extension().is_some_and(|e| e == "sq") {
-                    files.push(path);
-                }
-            }
-        }
+        let skip = |path: &Path| skip.iter().any(|s| path == root.join(s));
+        let files = lang::package::sources(&root, &skip).unwrap();
         assert!(files.len() >= 7, "{files:?}");
         for file in files {
-            let source = std::fs::read_to_string(&file).unwrap();
+            let source = Source::load(&file).unwrap();
             assert_eq!(check_source(&source, &wit()), Ok(vec![]), "{}", file.display());
         }
     }
@@ -385,7 +512,8 @@ mod tests {
     #[test]
     fn health_lists_repeats_below_the_limit() {
         let source = "fn f() {\n    print(1)\n    print(\"a\")\n    print(true)\n    print(2)\n    print(\"b\")\n    print(false)\n}\nf()\n";
-        let Ok(Ok(checked)) = checked_source(source, &wit()) else {
+        let source = Source::from(source);
+        let Ok(Ok(checked)) = checked_source(&source, &wit()) else {
             panic!("it checks")
         };
         let repeats = dupes::repeats(&checked.source, &checked.program, 2);
@@ -396,8 +524,8 @@ mod tests {
             ["1 vs 2", "\"a\" vs \"b\"", "true vs false"]
         );
         assert_eq!(
-            repeat_json(&repeats[0]),
-            r#"{"lines":3,"copies":[{"line":2,"end":4,"differs":[]},{"line":5,"end":7,"differs":["1 vs 2","\"a\" vs \"b\"","true vs false"]}]}"#
+            repeat_json(&repeats[0], &source),
+            r#"{"lines":3,"copies":[{"file":"","line":2,"end":4,"differs":[]},{"file":"","line":5,"end":7,"differs":["1 vs 2","\"a\" vs \"b\"","true vs false"]}]}"#
         );
     }
 }

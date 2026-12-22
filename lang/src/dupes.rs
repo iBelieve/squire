@@ -336,7 +336,7 @@ impl CodeLines {
 fn is_definition(kind: &StmtKind) -> bool {
     matches!(
         kind,
-        StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_)
+        StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Test(..)
     )
 }
 
@@ -578,6 +578,7 @@ impl Items<'_> {
             }
             StmtKind::Break => self.label("break"),
             StmtKind::Continue => self.label("continue"),
+            StmtKind::Test(name, _) => self.label(format!("test {name}")),
             StmtKind::Expr(expr) => {
                 self.label("expr");
                 self.expr(expr);
@@ -690,7 +691,7 @@ impl Items<'_> {
                     }
                 }
             }
-            Expr::Record(name, fields, base) => {
+            Expr::Record(name, fields, base, _) => {
                 self.label(format!("record {name} {} {}", fields.len(), base.is_some()));
                 for (field, value) in fields {
                     self.label(format!("field {field}"));
@@ -726,6 +727,13 @@ impl Items<'_> {
                 self.label(format!("case {case} {}", inner.is_some()));
                 if let Some(inner) = inner {
                     self.pattern(inner);
+                }
+            }
+            Pattern::Fields(p) => {
+                self.label(format!("fields pattern {} {} {}", p.name, p.fields.len(), p.rest));
+                for (field, pattern) in &p.fields {
+                    self.label(format!("field {field}"));
+                    self.pattern(pattern);
                 }
             }
             Pattern::Tuple(parts) => {
@@ -850,7 +858,7 @@ fn b(xs: List<Int>) -> Int {
 print(a([1]) + b([2]))
 ";
         assert!(check_program(other).is_empty());
-        assert!(check_program(&other.replace("n += triple(x)", "n -= double(x)")).is_empty());
+        assert!(check_program(other.replace("n += triple(x)", "n -= double(x)")).is_empty());
         // The same call: a copy.
         assert_eq!(
             errors(&other.replace("triple(x)\n    }", "double(x)\n    }")).len(),

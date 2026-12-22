@@ -16,7 +16,7 @@
 //! | Char | i32, its code point |
 //! | Str | a GC array of UTF-8 bytes |
 //! | Bytes | a GC struct: its length, and a GC array of bytes with room for more |
-//! | `List<T>` | a GC struct: its length, and a GC array with room for more |
+//! | `List<T>` | a GC struct: its length, and a GC array with room for more; small integers take only their own size in it (`List<U16>` has an array of i16) |
 //! | a function value | a GC struct with a typed function reference and how it prints, and a subtype per closure holding what it captured |
 //! | a record | a GC struct |
 //! | an enum, Option, Result | a GC struct holding a tag, and a subtype for each case that holds a value |
@@ -61,11 +61,11 @@ pub mod rt;
 mod suspend;
 mod wit;
 
-use crate::ast::{Block, Expr, FnDef, Mutable, StmtKind, TypeBody, UnOp};
+use crate::ast::{Block, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, UnOp};
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::parse;
 use crate::session::PRELUDE;
-use crate::types::{Eff, Ty};
+use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
 use module::{FuncBody, ModuleBuilder, sub};
 use std::collections::{HashMap, HashSet};
@@ -246,6 +246,88 @@ pub fn world_module(
     Ok(linked)
 }
 
+/// Compile the last of `blocks` (all checked by `checker`, which recorded
+/// them) to run its `tests`: a core module like a program's ([`module`]),
+/// but instead of `run` it exports [`test_export`]`(i)` for each test,
+/// which sets the file's `let`s and `var`s and then runs that test, each
+/// in an instance of its own.
+///
+/// `imports` are those of the file's world. Nothing stands in for one, so
+/// calling it fails the test, but a top-level `let` that needs one (a
+/// driver's device) only stays unset: see [`crate::testing`].
+pub(crate) fn test_module(
+    checker: &Checker,
+    blocks: &[Block],
+    tests: &[&Stmt],
+    imports: &[TestImport],
+) -> Result<Vec<u8>, String> {
+    let rec = checker.recorded().expect("recording");
+    let all: Vec<&Block> = blocks.iter().collect();
+    let mut c = Compiler::new(checker, rec, &all);
+    c.missing_imports(imports);
+    let file = blocks.last().expect("the file");
+    let lets = crate::testing::lets(file);
+    c.define_globals(&lets);
+    let mut setup = Parts::default();
+    for stmt in lets {
+        let mut one = c.parts(&[stmt], "let")?;
+        for part in &mut one.funcs {
+            *part = c.unless_missing(*part, stmt)?;
+        }
+        setup.extend(one);
+    }
+    let end = c.drop_part()?;
+    for (i, test) in tests.iter().enumerate() {
+        let mut parts = setup.clone();
+        parts.extend(c.parts(&[*test], &format!("test.{i}"))?);
+        parts.funcs.extend(end);
+        let suspends = parts.suspends;
+        let main = c.join(&format!("test.{i}"), parts);
+        c.run_export(&test_export(i), main, suspends);
+    }
+    while let Some(job) = c.jobs.pop() {
+        c.generate(job)?;
+    }
+    c.m.finish()
+}
+
+/// The names a top-level `let` or `var` defines.
+pub(crate) fn let_names(stmt: &Stmt) -> Vec<&Rc<str>> {
+    match &stmt.kind {
+        StmtKind::Let(name, ..) => vec![name],
+        StmtKind::Unpack(pattern, _) => pattern.names(),
+        _ => Vec::new(),
+    }
+}
+
+/// The export of a [`test_module`] that runs test `i`, of `run`'s type.
+pub fn test_export(i: usize) -> String {
+    format!("test-{i}")
+}
+
+/// An import of a file's world, for [`test_module`]: what it takes and
+/// gives, and the error calling it is.
+pub(crate) struct TestImport {
+    pub params: Vec<Ty>,
+    pub result: Ty,
+    pub error: String,
+}
+
+/// The functions a program's top-level statements are compiled to, to be
+/// called in turn, and whether one can suspend.
+#[derive(Clone, Default)]
+struct Parts {
+    funcs: Vec<u32>,
+    suspends: bool,
+}
+
+impl Parts {
+    fn extend(&mut self, more: Parts) {
+        self.funcs.extend(more.funcs);
+        self.suspends |= more.suspends;
+    }
+}
+
 /// Wrap a compiled core module in a component (see [`component`]). The
 /// component's other parts are the same for every program: `build.rs`
 /// makes them with `wit-component` around a stand-in module, and this puts
@@ -284,14 +366,36 @@ pub enum Lowered {
     Fn { closure: u32, func: u32 },
     /// A record, class or resource, or a tuple (its fields named 0, 1, ...).
     Record { ty: u32, fields: Vec<(Rc<str>, Ty)> },
-    /// An enum: the struct holding the tag, and for each case its name and,
-    /// if it holds a value, its subtype and the value's type.
+    /// An enum: the struct holding the tag, and its cases.
     Enum { base: u32, cases: Vec<Case> },
 }
 
-/// An enum's case: its name, and if it holds a value, its subtype and the
-/// value's type.
-pub type Case = (Rc<str>, Option<(u32, Ty)>);
+/// An enum's case: its name, and what it holds, if it holds anything.
+pub type Case = (Rc<str>, Option<CaseBody>);
+
+/// What a case holds: its subtype of the enum's struct has, after the
+/// tag, a field for each value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaseBody {
+    /// The subtype.
+    pub ty: u32,
+    pub holds: Holds<Ty>,
+}
+
+impl CaseBody {
+    /// Each value it holds: its field in the subtype, and its type.
+    pub fn fields(&self) -> impl Iterator<Item = (u32, &Ty)> {
+        (1..).zip(self.holds.types())
+    }
+
+    /// The type of the one value it holds, if it has no named fields.
+    pub fn one(&self) -> Result<&Ty, String> {
+        match &self.holds {
+            Holds::One(ty) => Ok(ty),
+            _ => Err("a case with named fields, where one value goes".into()),
+        }
+    }
+}
 
 /// How many locals one part of `main` gets before the next part starts.
 const MAIN_PART_LOCALS: usize = 1000;
@@ -332,6 +436,13 @@ pub struct Compiler<'a> {
     /// a value: a function can read a global before its `let` runs, which
     /// fails, as in the interpreter.
     pub global_set: HashMap<Rc<str>, u32>,
+    /// In a [`test_module`] whose file has imports, the global set to 1 by
+    /// an error a `let` may stay unset for: calling an import, or reading
+    /// a global that is unset for that.
+    missing: Option<u32>,
+    /// There, for each top-level variable, a global: whether it is unset
+    /// for that.
+    pub unset: HashMap<Rc<str>, u32>,
     /// Top-level `let`s of an integer literal that has its value before
     /// any code can run (only definitions come before it): each read is
     /// that number, as the i64 it is held as.
@@ -430,6 +541,8 @@ impl<'a> Compiler<'a> {
             defaults,
             globals: HashMap::new(),
             global_set: HashMap::new(),
+            missing: None,
+            unset: HashMap::new(),
             consts: HashMap::new(),
             boxed,
             types: HashMap::new(),
@@ -455,24 +568,33 @@ impl<'a> Compiler<'a> {
     /// `run` export calls it, returning what it threw as its error.
     fn program(&mut self, program: &Block) -> Result<(), String> {
         let main = self.main(program, true)?;
-        self.run_export(main);
+        self.run_export("run", main, self.main_suspends);
         while let Some(job) = self.jobs.pop() {
             self.generate(job)?;
         }
         Ok(())
     }
 
-    /// `main`, running the program's top-level statements, and then, if
-    /// `drop_globals` (the program ends there), dropping what its globals
-    /// hold.
+    /// `main`, running the program's top-level statements (its tests are
+    /// left out), and then, if `drop_globals` (the program ends there),
+    /// dropping what its globals hold.
     fn main(&mut self, program: &Block, drop_globals: bool) -> Result<u32, String> {
-        for stmt in &program.stmts {
-            let names = match &stmt.kind {
-                StmtKind::Let(name, ..) => vec![name],
-                StmtKind::Unpack(pattern, _) => pattern.names(),
-                _ => Vec::new(),
-            };
-            for name in names {
+        let is_test = |s: &&Stmt| matches!(s.kind, StmtKind::Test(..));
+        let stmts: Vec<&Stmt> = program.stmts.iter().filter(|s| !is_test(s)).collect();
+        self.define_globals(&stmts);
+        let mut parts = self.parts(&stmts, "main")?;
+        // Then what the globals hold drops.
+        if drop_globals {
+            parts.funcs.extend(self.drop_part()?);
+        }
+        self.main_suspends |= parts.suspends;
+        Ok(self.join("main", parts))
+    }
+
+    /// The globals the top-level statements `stmts` define.
+    fn define_globals(&mut self, stmts: &[&Stmt]) {
+        for stmt in stmts {
+            for name in let_names(stmt) {
                 let ty = self.checker.globals()[name].scheme.ty.clone();
                 let ty = concrete(&ty, &[]);
                 let val = self.val(&ty);
@@ -496,54 +618,72 @@ impl<'a> Compiler<'a> {
                 );
                 self.m.name_global(set, format!("{name}.set"));
                 self.global_set.insert(name.clone(), set);
+                if self.missing.is_some() {
+                    let unset = self.flag(&format!("{name}.unset"));
+                    self.unset.insert(name.clone(), unset);
+                }
             }
         }
-        self.consts = constants(program);
+        self.consts = constants(stmts);
         self.consts
             .retain(|name, _| self.globals[name].1.width().is_some());
+    }
+
+    /// Functions running `stmts`, top-level statements, named after `name`.
+    fn parts(&mut self, mut stmts: &[&Stmt], name: &str) -> Result<Parts, String> {
         // The top-level statements share nothing but globals, so a long
         // program's go in several functions, which `main` calls in turn:
         // each statement's temporaries are locals, and a function can
         // have only so many.
         let main_ty = self.m.func_type(vec![], vec![]);
-        let mut parts = Vec::new();
-        let mut stmts = &program.stmts[..];
-        let mut suspends = false;
+        let mut parts = Parts::default();
         while !stmts.is_empty() {
             let part = self.m.add_func(main_ty);
             let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
-            f.name = format!("main.{}", parts.len() + 1);
+            f.name = format!("{name}.{}", parts.funcs.len() + 1);
             // A part that may hold code that suspends can.
             if stmts.iter().any(|s| f.stmt_has_sites(self, &s.kind)) {
                 f.begin_suspending();
             }
             let mut n = 0;
             while n < stmts.len() && f.locals() < MAIN_PART_LOCALS {
-                f.top_level(self, &stmts[n..n + 1])?;
+                f.top_level(self, std::slice::from_ref(stmts[n]))?;
                 n += 1;
             }
             stmts = &stmts[n..];
             if f.can_suspend() {
                 f.end_suspending(self, None)?;
-                suspends = true;
+                parts.suspends = true;
             }
             f.define(self, part)?;
-            parts.push(part);
+            parts.funcs.push(part);
         }
-        // Then what the globals hold drops.
-        if self.resources && drop_globals {
-            let part = self.m.add_func(main_ty);
-            let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
-            f.name = "main.drop".into();
-            f.drop_globals(self)?;
-            f.define(self, part)?;
-            parts.push(part);
+        Ok(parts)
+    }
+
+    /// A function dropping what the globals hold, if they can hold a
+    /// resource.
+    fn drop_part(&mut self) -> Result<Option<u32>, String> {
+        if !self.resources {
+            return Ok(None);
         }
+        let ty = self.m.func_type(vec![], vec![]);
+        let part = self.m.add_func(ty);
+        let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
+        f.name = "main.drop".into();
+        f.drop_globals(self)?;
+        f.define(self, part)?;
+        Ok(Some(part))
+    }
+
+    /// A function named `name` calling `parts` in turn.
+    fn join(&mut self, name: &str, parts: Parts) -> u32 {
+        let Parts { funcs, suspends } = parts;
         // Of the runtime's type, which `run_program` calls.
         let main = self.m.add_func(rt::ty::main_fn);
-        self.m.name_func(main, "main");
+        self.m.name_func(main, name);
         let mut code = Vec::new();
-        for (k, part) in parts.into_iter().enumerate() {
+        for (k, part) in funcs.into_iter().enumerate() {
             use wasm_encoder::{BlockType, Instruction as I};
             if !suspends {
                 code.push(I::Call(part));
@@ -570,9 +710,87 @@ impl<'a> Compiler<'a> {
         self.m.define_func(main, FuncBody::new([], &code));
         if suspends {
             self.m.declare(main);
-            self.main_suspends = true;
         }
-        Ok(main)
+        main
+    }
+
+    /// For [`test_module`], a function for each of `imports` that fails
+    /// with its error, having set the global `missing`.
+    fn missing_imports(&mut self, imports: &[TestImport]) {
+        use wasm_encoder::Instruction as I;
+        if imports.is_empty() {
+            return;
+        }
+        let missing = self.flag("test.missing");
+        self.missing = Some(missing);
+        for import in imports {
+            let params = import.params.iter().map(|t| self.val(t)).collect();
+            let result = self.val(&import.result);
+            let ty = self.m.func_type(params, vec![result]);
+            let index = self.m.add_func(ty);
+            let text = self.m.data(import.error.as_bytes());
+            let code = [
+                I::I32Const(1),
+                I::GlobalSet(missing),
+                I::I32Const(0),
+                I::I32Const(import.error.len() as i32),
+                I::ArrayNewData {
+                    array_type_index: rt::ty::bytes,
+                    array_data_index: text,
+                },
+                I::Call(rt::func::fail),
+                I::Unreachable,
+            ];
+            self.m.define_func(index, FuncBody::new([], &code));
+            self.host_imports.push(index);
+        }
+    }
+
+    /// A global that is 0 or 1, and starts as 0.
+    fn flag(&mut self, name: &str) -> u32 {
+        let flag = self.m.add_global(
+            GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            zero(ValType::I32),
+        );
+        self.m.name_global(flag, name);
+        flag
+    }
+
+    /// A function calling `part`, the code of the `let` `stmt`, which fails
+    /// if `part` does, unless that set `missing`: then the `let` stays
+    /// unset.
+    fn unless_missing(&mut self, part: u32, stmt: &Stmt) -> Result<u32, String> {
+        use wasm_encoder::{BlockType, Instruction as I};
+        let Some(missing) = self.missing else {
+            return Ok(part);
+        };
+        let ty = self.m.func_type(vec![], vec![]);
+        let index = self.m.add_func(ty);
+        let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, true);
+        f.name = "let.try".into();
+        let failed = f.local(reference(rt::ty::bytes));
+        f.guarded(self, failed, |f| {
+            f.emit(I::Call(part));
+            Ok(())
+        })?;
+        f.emit(I::GlobalGet(missing));
+        f.emit(I::I32Eqz);
+        f.open(I::If(BlockType::Empty));
+        f.throw_first(failed);
+        f.emit(I::Else);
+        for name in let_names(stmt) {
+            f.emit(I::I32Const(1));
+            f.emit(I::GlobalSet(self.unset[name]));
+        }
+        f.close();
+        f.emit(I::I32Const(0));
+        f.emit(I::GlobalSet(missing));
+        f.define(self, index)?;
+        Ok(index)
     }
 
     /// A function of the runtime's type for `run_program` that calls
@@ -607,13 +825,14 @@ impl<'a> Compiler<'a> {
         AsTask { run, args, result }
     }
 
+    /// The export `name`, running `main`:
     /// `run(args: list<string>) -> result<_, string>`, as the canonical ABI
     /// lowers it: the arguments' address and length in, the result's
     /// address out.
-    fn run_export(&mut self, main: u32) {
+    fn run_export(&mut self, name: &str, main: u32, suspends: bool) {
         use wasm_encoder::{BlockType, Catch, Instruction as I};
         let run = self.m.add_func(rt::ty::run);
-        self.m.name_func(run, "run");
+        self.m.name_func(run, name);
         let bytes = ValType::Ref(RefType {
             nullable: true,
             heap_type: HeapType::Concrete(rt::ty::bytes),
@@ -630,7 +849,7 @@ impl<'a> Compiler<'a> {
             ),
         ];
         // A program that can suspend runs as tasks.
-        if self.main_suspends {
+        if suspends {
             code.extend([I::RefFunc(main), I::Call(rt::func::run_program)]);
         } else {
             code.push(I::Call(main));
@@ -643,7 +862,7 @@ impl<'a> Compiler<'a> {
             I::Call(rt::func::err_result),
         ]);
         self.m.define_func(run, FuncBody::new([], &code));
-        self.m.export_func("run", run);
+        self.m.export_func(name, run);
     }
 
     /// The function for the top-level function `name` with type arguments
@@ -775,7 +994,7 @@ impl<'a> Compiler<'a> {
         }
         let func = self.trampoline(name, key.1.clone(), ty)?;
         let (closure, _) = self.fn_types(ty);
-        let text = fn_text(&self.fns[name]);
+        let text = self.fns[name].shown();
         // The global names it: it is kept even if no code calls it.
         self.m.keep(func);
         let mut init = vec![wasm_encoder::Instruction::RefFunc(func)];
@@ -869,18 +1088,25 @@ impl<'a> Compiler<'a> {
                     list: rt::ty::list_str,
                     array: rt::ty::arr_str,
                 },
-                // Sized integers are i64s too.
-                Ty::Int | Ty::Sized(_) => Lowered::List {
+                Ty::Sized(Width::U8 | Width::S8) => Lowered::List {
+                    list: rt::ty::list_8,
+                    array: rt::ty::bytes,
+                },
+                Ty::Sized(Width::U16 | Width::S16) => Lowered::List {
+                    list: rt::ty::list_16,
+                    array: rt::ty::arr_16,
+                },
+                Ty::Char | Ty::Sized(Width::U32 | Width::S32) => Lowered::List {
+                    list: rt::ty::list_32,
+                    array: rt::ty::arr_32,
+                },
+                Ty::Int | Ty::Sized(Width::U64 | Width::S64) => Lowered::List {
                     list: rt::ty::list_int,
                     array: rt::ty::arr_int,
                 },
                 Ty::Float => Lowered::List {
                     list: rt::ty::list_float,
                     array: rt::ty::arr_float,
-                },
-                Ty::Char => Lowered::List {
-                    list: rt::ty::list_char,
-                    array: rt::ty::arr_char,
                 },
                 item => {
                     let list = self.m.reserve_type();
@@ -995,33 +1221,38 @@ impl<'a> Compiler<'a> {
                         // before any type they hold is lowered.
                         let mut out = Vec::new();
                         for (case, holds) in cases {
-                            let holds = holds
-                                .as_ref()
-                                .map(|t| (self.m.reserve_type(), replace_params(t, args)));
-                            out.push((case.clone(), holds));
+                            let body = (*holds != Holds::Nothing).then(|| CaseBody {
+                                ty: self.m.reserve_type(),
+                                holds: holds.map(|t| replace_params(t, args)),
+                            });
+                            out.push((case.clone(), body));
                         }
                         let lowered = Lowered::Enum {
                             base,
                             cases: out.clone(),
                         };
                         self.m.name_type(base, ty.to_string(), &["tag"]);
-                        for (case, holds) in &out {
-                            if let Some((index, _)) = holds {
-                                self.m
-                                    .name_type(*index, format!("{ty}.{case}"), &["tag", "value"]);
+                        for (case, body) in &out {
+                            if let Some(body) = body {
+                                let mut names = vec!["tag"];
+                                match &body.holds {
+                                    Holds::Fields(fields) => names.extend(fields.iter().map(|(f, _)| &**f)),
+                                    _ => names.push("value"),
+                                }
+                                self.m.name_type(body.ty, format!("{ty}.{case}"), &names);
                             }
                         }
                         self.types.insert(ty.clone(), lowered.clone());
-                        for (_, holds) in &out {
-                            if let Some((index, held)) = holds {
-                                let val = self.val(held);
+                        for (_, body) in &out {
+                            if let Some(body) = body {
+                                let mut vals = vec![field(ValType::I32, false)];
+                                for held in body.holds.types() {
+                                    vals.push(field(self.val(held), false));
+                                }
                                 self.m.define_type(
-                                    *index,
+                                    body.ty,
                                     sub(
-                                        CompositeInnerType::Struct(StructType {
-                                            fields: vec![field(ValType::I32, false), field(val, false)]
-                                                .into(),
-                                        }),
+                                        CompositeInnerType::Struct(StructType { fields: vals.into() }),
                                         true,
                                         Some(base),
                                     ),
@@ -1130,16 +1361,6 @@ impl<'a> Compiler<'a> {
     /// The type of field `field` of the closure environment `env`.
     pub fn env_field(&self, env: u32, field: u32) -> ValType {
         self.env_fields[&env][field as usize - 2]
-    }
-}
-
-/// How a function value prints, as in the interpreter: `fn name(a, b)`,
-/// or `fn(a, b)` for one without a name.
-pub fn fn_text(def: &crate::ast::FnDef) -> String {
-    let params: Vec<&str> = def.params.iter().map(|p| &*p.name).collect();
-    match &def.name {
-        Some(name) => format!("fn {name}({})", params.join(", ")),
-        None => format!("fn({})", params.join(", ")),
     }
 }
 
@@ -1297,12 +1518,12 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
 #[cfg(test)]
 mod tests;
 
-/// The top-level `let`s of `program` that are integer constants: an
+/// The top-level `let`s of a program (`stmts`) that are integer constants: an
 /// integer literal, defined once, with only definitions before it, so no
 /// code can read it before it has its value.
-fn constants(program: &Block) -> HashMap<Rc<str>, i64> {
+fn constants(stmts: &[&Stmt]) -> HashMap<Rc<str>, i64> {
     let mut defined: HashMap<&str, usize> = HashMap::new();
-    for stmt in &program.stmts {
+    for stmt in stmts {
         let names = match &stmt.kind {
             StmtKind::Let(name, ..) => vec![name],
             StmtKind::Unpack(pattern, _) => pattern.names(),
@@ -1313,7 +1534,7 @@ fn constants(program: &Block) -> HashMap<Rc<str>, i64> {
         }
     }
     let mut consts = HashMap::new();
-    for stmt in &program.stmts {
+    for stmt in stmts {
         match &stmt.kind {
             StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Fn(_) => {}
             StmtKind::Let(name, _, value, Mutable(false)) if defined[&**name] == 1 => {

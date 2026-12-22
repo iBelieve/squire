@@ -257,6 +257,67 @@ fn every_call_returns_within_a_slice() {
 }
 
 #[test]
+fn what_arrived_is_known_without_waiting() {
+    let mut stack = stack();
+    stack.link_mut().listen();
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    until(|| Ok(stack.tcp_established(connection)?.then_some(())));
+    let before = stack.link_mut().now_ns;
+    assert!(!stack.tcp_arrived(connection).unwrap());
+    let waited = stack.link_mut().now_ns - before;
+    assert!(waited < crate::stack::SLICE_NS, "waited {waited} ns");
+    // Bytes.
+    stack.tcp_send(connection, b"abc").unwrap();
+    until(|| Ok(stack.tcp_arrived(connection)?.then_some(())));
+    assert_eq!(stack.tcp_receive(connection, 16).unwrap().unwrap(), b"abc");
+    assert!(!stack.tcp_arrived(connection).unwrap());
+    // The end.
+    let network = stack.link_mut();
+    network.sockets.get_mut::<tcp::Socket>(network.tcp).close();
+    until(|| Ok(stack.tcp_arrived(connection)?.then_some(())));
+    assert_eq!(stack.tcp_receive(connection, 16).unwrap(), None);
+}
+
+#[test]
+fn an_unused_connection_ends_after_a_while() {
+    let mut stack = stack();
+    stack.link_mut().listen();
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    until(|| Ok(stack.tcp_established(connection)?.then_some(())));
+    stack.tcp_send(connection, b"abc").unwrap();
+    until(|| Ok(stack.tcp_arrived(connection)?.then_some(())));
+    stack.tcp_receive(connection, 16).unwrap();
+    stack.link_mut().now_ns += 25_000_000_000;
+    assert!(!stack.tcp_arrived(connection).unwrap());
+    // TCP_TIMEOUT without a word from the peer.
+    stack.link_mut().now_ns += 10_000_000_000;
+    assert!(stack.tcp_arrived(connection).unwrap());
+    assert_eq!(stack.tcp_receive(connection, 16).unwrap(), None);
+}
+
+#[test]
+fn connections_that_are_over_make_room() {
+    let mut stack = stack();
+    stack.link_mut().listen();
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    until(|| Ok(stack.tcp_established(connection)?.then_some(())));
+    for _ in 1..crate::stack::MAX_SOCKETS {
+        stack.udp_bind().unwrap();
+    }
+    assert!(stack.udp_bind().unwrap_err().contains("sockets open already"));
+    // It times out, and its caller still has it.
+    stack.link_mut().now_ns += 35_000_000_000;
+    let socket = stack.udp_bind().unwrap();
+    assert!(stack.udp_bind().is_err());
+    assert!(stack.tcp_arrived(connection).unwrap());
+    assert_eq!(stack.tcp_receive(connection, 16).unwrap(), None);
+    assert!(stack.tcp_send(connection, b"abc").is_err());
+    stack.tcp_drop(connection);
+    stack.udp_drop(socket);
+    stack.udp_bind().unwrap();
+}
+
+#[test]
 fn udp_datagrams_go_both_ways() {
     let mut stack = stack();
     let socket = stack.udp_bind().unwrap();

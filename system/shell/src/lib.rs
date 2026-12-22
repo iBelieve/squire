@@ -14,9 +14,9 @@
 //!
 //! It also imports entropy (`squire:shell/shell` in `wit/shell.wit`),
 //! which the graph links to the virtio-rng driver component, for its
-//! `random` command (the virtio foundation milestone), and egress, for its
-//! `fetch` command (the network milestone): it reaches the hosts its
-//! egress instance was granted, and nothing else.
+//! `random` command (the virtio foundation milestone), and HTTP, for its `fetch`
+//! command (the network milestone): it reaches the hosts the shell was
+//! granted, and nothing else.
 //!
 //! Its `squire` command starts the Squire language's REPL, a component the
 //! graph links to the shell (`squire:lang/repl`, see `repl.rs`), and
@@ -49,11 +49,11 @@ wit_bindgen::generate!({
         "../../wit/clock.wit",
         "../../wit/hw.wit",
         "../../wit/virtio.wit",
-        "../../wit/serial.wit",
+        "../../wit/gen/squire-serial.wit",
         "../../wit/gen/squire-random.wit",
-        "../../wit/net.wit",
+        "../../wit/gen/squire-net.wit",
         "../../wit/lang.wit",
-        "../../wit/block.wit",
+        "../../wit/gen/squire-block.wit",
         "../../wit/storage.wit",
         "../../wit/launch.wit",
         "../../wit/gen/squire-todo.wit",
@@ -268,7 +268,7 @@ impl State {
             "echo" => Ok(vec![args.join(" ")]),
             "random" => Ok(random(args.first().copied(), &mut entropy::read)),
             "fetch" => match args {
-                [url] => Ok(fetch::lines(url, &mut fetch::get)),
+                [url] => Ok(fetch::lines(url, &mut squire::net::http::get)),
                 _ => Ok(vec!["fetch takes one URL".into()]),
             },
             "uptime" => Ok(vec![uptime(clock::now())]),

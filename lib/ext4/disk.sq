@@ -1,0 +1,74 @@
+/// What a file system is on: sectors of 512 bytes.
+pub trait Disk {
+    /// How many sectors it has.
+    fn sectors(self) -> Result<Int, Str>
+
+    /// `count` sectors from sector `sector`: 1 to 128.
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str>
+}
+
+pub let SECTOR = 512
+
+/// The most bytes one read of a Disk gives.
+let MAX_REQUEST = 65536
+
+/// How many blocks a Blocks keeps.
+let KEPT = 64
+
+/// A disk in blocks. It keeps the last few blocks of the file system's own
+/// structures it read: finding files reads the same ones again and again.
+pub class Blocks<D: Disk> {
+    disk: D,
+    /// A block's size in bytes: a power of 2, from 1 KiB to 32 KiB.
+    size: Int,
+    /// How many there are.
+    count: Int,
+    /// The blocks kept by their number, the one read first at the front.
+    var kept: Map<Int, Bytes>,
+}
+
+pub fn Blocks<D>.new(disk: D, size: Int, count: Int) -> Blocks<D> {
+    Blocks { disk: disk, size: size, count: count, kept: Map() }
+}
+
+/// Whether the disk has all of the `count` blocks from block `start`, other
+/// than block 0: nothing points there but by mistake.
+pub fn Blocks<D>.has(self, start: Int, count: Int) -> Bool {
+    start > 0 && count >= 0 && start <= self.count - count
+}
+
+/// A copy of block `number`, which is kept for the next time.
+pub fn Blocks<D>.block(self, number: Int) -> Result<Bytes, Str> {
+    if !self.kept.contains_key(number) {
+        if self.kept.len() >= KEPT {
+            match self.kept.keys().find(fn(_) { true }) {
+                Some(first) => { let _ = self.kept.remove(first) }
+                None => {}
+            }
+        }
+        self.kept.insert(number, self.read(number, 1)?)
+    }
+    Ok(bytes(self.kept[number]))
+}
+
+/// The `count` blocks from block `start`, not kept.
+pub fn Blocks<D>.read(self, start: Int, count: Int) -> Result<Bytes, Str> {
+    if !self.has(start, count) {
+        return Err("the file system is damaged: it points to block {start}, which the disk does not have")
+    }
+    read_bytes(self.disk, start * self.size, count * self.size)
+}
+
+/// The `count` bytes from byte `start` of `disk`, both whole sectors.
+pub fn read_bytes<D: Disk>(disk: D, start: Int, count: Int) -> Result<Bytes, Str> {
+    var data = bytes(0)
+    while data.len() < count {
+        let more = min(count - data.len(), MAX_REQUEST)
+        let part = disk.read((start + data.len()) / SECTOR, more / SECTOR)?
+        if part.len() != more {
+            return Err("the disk gave {part.len()} bytes, not {more}")
+        }
+        data.push_bytes(part)
+    }
+    Ok(data)
+}

@@ -17,7 +17,14 @@ pub trait Transport {
 
     /// Some bytes, waiting for them. None at the end of the stream.
     fn receive(&mut self) -> Result<Option<Vec<u8>>, String>;
+
+    /// Whether `receive` has something to return now, without waiting.
+    fn arrived(&mut self) -> Result<bool, String>;
 }
+
+/// The most times [`Session::is_quiet`] takes what arrived: a server that
+/// keeps sending is not quiet.
+const QUIET_READS: usize = 16;
 
 /// A TLS session.
 pub struct Session<T> {
@@ -31,7 +38,7 @@ pub struct Session<T> {
     plaintext: Vec<u8>,
     /// The peer sent `close_notify`.
     peer_closed: bool,
-    /// We sent `close_notify`.
+    /// We sent `close_notify`, or sending failed: we send nothing more.
     we_closed: bool,
 }
 
@@ -135,8 +142,7 @@ impl<T: Transport> Session<T> {
                     None
                 }
                 ConnectionState::TransmitTlsData(transmit) => {
-                    self.transport.send(&self.outgoing)?;
-                    self.outgoing.clear();
+                    transmit_records(&mut self.transport, &mut self.outgoing, &mut self.we_closed)?;
                     transmit.done();
                     None
                 }
@@ -157,8 +163,7 @@ impl<T: Transport> Session<T> {
                         }
                     }
                     if !self.outgoing.is_empty() {
-                        self.transport.send(&self.outgoing)?;
-                        self.outgoing.clear();
+                        transmit_records(&mut self.transport, &mut self.outgoing, &mut self.we_closed)?;
                     }
                     Some(Progress::Done)
                 }
@@ -214,6 +219,27 @@ impl<T: Transport> Session<T> {
         }
     }
 
+    /// Whether the session is open and the peer has sent nothing to read,
+    /// without waiting. It takes in what else arrived (session tickets).
+    pub fn is_quiet(&mut self) -> bool {
+        for _ in 0..QUIET_READS {
+            if self.process(Action::Nothing).is_err()
+                || self.peer_closed
+                || self.we_closed
+                || !self.plaintext.is_empty()
+            {
+                return false;
+            }
+            match self.transport.arrived() {
+                // Part of a record is something too.
+                Ok(false) => return self.incoming.is_empty(),
+                Ok(true) if self.receive().is_ok() => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Send `close_notify`, once.
     pub fn close(&mut self) -> Result<(), String> {
         while !self.we_closed {
@@ -225,6 +251,20 @@ impl<T: Transport> Session<T> {
         }
         Ok(())
     }
+}
+
+/// Send the records in `outgoing`. If that fails, a part of them may be
+/// gone, so nothing can follow them: they are dropped and `closed` is set.
+/// What the peer sent can still be read.
+fn transmit_records(
+    transport: &mut impl Transport,
+    outgoing: &mut Vec<u8>,
+    closed: &mut bool,
+) -> Result<(), String> {
+    let sent = transport.send(outgoing);
+    outgoing.clear();
+    *closed |= sent.is_err();
+    sent
 }
 
 /// What went wrong, in words: rustls without `std` describes some errors

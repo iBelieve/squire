@@ -10,7 +10,7 @@
 //! gets.
 //!
 //! `system/boot.graph` is generated: squire-mkimage works out its links from
-//! `system/init.graph` and what each service provides and uses.
+//! `system/init.sqd` and what each service provides and uses.
 //!
 //! So the graph is both the boot configuration and the security policy:
 //! a component can do exactly what its links in the graph let it do. Take

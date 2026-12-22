@@ -45,23 +45,21 @@ xs.push(4)
 xs[0] = 10
 print("after", xs, xs.pop(), words)
 ---
-// Another name for the list cannot change it either. (A var cannot
-// share a list with another name, but a function can hand one back.)
-fn same(xs: List<Int>) -> List<Int> { xs }
-var xs = [1, 2, 3]
-var alias = same(xs)
-for x in xs {
+// Another name for the list cannot change it either. (A list that can
+// change has one name, but a copy of a list of lists shares its lists.)
+var rows = [[1, 2, 3]]
+var copy = list(rows)
+for x in rows[0] {
     if x == 2 {
-        alias.push(9)
+        copy[0].push(9)
     }
 }
 ---
-fn same(xs: List<Int>) -> List<Int> { xs }
-var xs = [1, 2, 3]
-var alias = same(xs)
-for x in xs {
+var rows = [[1, 2, 3]]
+var copy = list(rows)
+for x in rows[0] {
     print(x)
-    alias[0] = 5
+    copy[0][0] = 5
 }
 ---
 // Nor can a function the loop calls.

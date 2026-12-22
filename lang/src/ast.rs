@@ -2,7 +2,7 @@
 
 pub use crate::lexer::Pos;
 use crate::types::Width;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::ops::Deref;
 use std::rc::Rc;
@@ -70,8 +70,9 @@ pub enum Expr {
     Fn(Rc<FnDef>),
     /// `"a {x} b"`.
     Interp(Vec<Piece>),
-    /// `Name { field: value, ..base }`.
-    Record(Rc<str>, Vec<(Rc<str>, At<Expr>)>, Option<Box<At<Expr>>>),
+    /// `Name { field: value, ..base }`, and the fields left out that have
+    /// defaults, with those (the checker fills them in).
+    Record(Rc<str>, Fields, Option<Box<At<Expr>>>, OnceCell<Fields>),
     /// `x.field`.
     Field(Box<At<Expr>>, Rc<str>),
     Match(Box<At<Expr>>, Vec<Arm>),
@@ -80,6 +81,9 @@ pub enum Expr {
     /// `(a, b)`: a tuple, of two or more values.
     Tuple(Vec<At<Expr>>),
 }
+
+/// Values for a record's fields, by name.
+pub type Fields = Vec<(Rc<str>, At<Expr>)>;
 
 /// What `x.f(args)` calls, as the checker chose it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -127,8 +131,33 @@ pub enum Pattern {
     Bool(bool),
     /// `Case` or `Case(pattern)`.
     Case(Rc<str>, Option<Box<Pattern>>),
+    /// `Point { x, y: 0, .. }`: a record's fields, or those of a case with
+    /// named fields.
+    Fields(FieldsPattern),
     /// `(a, b)`: a tuple's parts.
     Tuple(Vec<Pattern>),
+}
+
+/// `Name { field: pattern, ... }`, in a pattern.
+#[derive(Debug)]
+pub struct FieldsPattern {
+    /// The record's or the case's name.
+    pub name: Rc<str>,
+    /// The fields it names, as written: `x` alone is `x: x`.
+    pub fields: Vec<(Rc<str>, Pattern)>,
+    /// Whether it ends in `..`: it leaves out some fields.
+    pub rest: bool,
+}
+
+impl FieldsPattern {
+    /// The pattern for `field`: `_` if it leaves it out.
+    pub fn field(&self, field: &str) -> &Pattern {
+        const ANY: &Pattern = &Pattern::Any;
+        self.fields
+            .iter()
+            .find(|(f, _)| **f == *field)
+            .map_or(ANY, |(_, p)| p)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +194,71 @@ impl Expr {
     pub fn int(n: i128) -> Expr {
         Expr::Int(n, Rc::new(Cell::new(Width::S64)))
     }
+
+    /// Another expression like this one, with nothing of what the checker
+    /// noted in it, if it is a constant: a literal, an enum's case, or a
+    /// list, tuple or record of them. `None` if it is not, or if a name in
+    /// it is not one `is_case` knows.
+    pub fn constant(&self, is_case: &impl Fn(&Rc<str>) -> bool) -> Option<Expr> {
+        let at = |e: &At<Expr>| Some(At::new(e.pos, e.node.constant(is_case)?));
+        let all = |items: &[At<Expr>]| items.iter().map(at).collect::<Option<Vec<_>>>();
+        Some(match self {
+            Expr::Nil => Expr::Nil,
+            Expr::Bool(b) => Expr::Bool(*b),
+            Expr::Int(n, _) => Expr::int(*n),
+            Expr::Float(x) => Expr::Float(*x),
+            Expr::Char(c) => Expr::Char(*c),
+            Expr::Str(s) => Expr::Str(s.clone()),
+            Expr::List(items, _) => Expr::List(all(items)?, Rc::default()),
+            Expr::Tuple(items) => Expr::Tuple(all(items)?),
+            Expr::Unary(UnOp::Neg, e) if matches!(e.node, Expr::Float(_)) => {
+                Expr::Unary(UnOp::Neg, Box::new(at(e)?))
+            }
+            Expr::Var(name) if is_case(name) => Expr::Var(name.clone()),
+            Expr::Call(callee, args, _) if matches!(callee.node, Expr::Var(_)) => {
+                Expr::Call(Box::new(at(callee)?), all(args)?, RefCell::default())
+            }
+            Expr::Record(name, fields, None, _) => {
+                let fields = fields.iter().map(|(f, e)| Some((f.clone(), at(e)?)));
+                Expr::Record(
+                    name.clone(),
+                    fields.collect::<Option<_>>()?,
+                    None,
+                    OnceCell::new(),
+                )
+            }
+            _ => return None,
+        })
+    }
+
+    /// Whether this [`Expr::constant`] is the same as `other`, wherever
+    /// each is.
+    pub fn same_constant(&self, other: &Expr) -> bool {
+        let all = |a: &[At<Expr>], b: &[At<Expr>]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_constant(b))
+        };
+        match (self, other) {
+            (Expr::Nil, Expr::Nil) => true,
+            (Expr::Bool(a), Expr::Bool(b)) => a == b,
+            (Expr::Int(a, _), Expr::Int(b, _)) => a == b,
+            (Expr::Float(a), Expr::Float(b)) => a.to_bits() == b.to_bits(),
+            (Expr::Char(a), Expr::Char(b)) => a == b,
+            (Expr::Str(a), Expr::Str(b)) | (Expr::Var(a), Expr::Var(b)) => a == b,
+            (Expr::List(a, _), Expr::List(b, _)) | (Expr::Tuple(a), Expr::Tuple(b)) => all(a, b),
+            (Expr::Unary(a, x), Expr::Unary(b, y)) => a == b && x.same_constant(y),
+            (Expr::Call(f, a, _), Expr::Call(g, b, _)) => f.same_constant(g) && all(a, b),
+            (Expr::Record(a, x, ..), Expr::Record(b, y, ..)) => a == b && same_constants(x, y),
+            _ => false,
+        }
+    }
+}
+
+/// Whether two records' constant fields are the same, in the same order.
+pub fn same_constants(a: &Fields, b: &Fields) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((f, x), (g, y))| f == g && x.same_constant(y))
 }
 
 impl fmt::Display for BinOp {
@@ -202,6 +296,9 @@ pub struct Block {
 pub struct Stmt {
     pub pos: Pos,
     pub end: u32,
+    /// Whether it is marked `pub`: other files can use what it defines
+    /// ([`crate::package`]).
+    pub public: bool,
     pub kind: StmtKind,
 }
 
@@ -210,8 +307,10 @@ pub enum StmtKind {
     /// `let name = value`, or `var name = value` (`mutable`), which can
     /// be assigned again.
     Let(Rc<str>, Option<TypeExpr>, At<Expr>, Mutable),
-    /// `let (a, b) = value`: a tuple taken apart. The pattern is a
-    /// [`Pattern::Tuple`] of names, `_`s and tuples, so it always fits.
+    /// `let (a, b) = value` or `let Point { x, y } = value`: a tuple or a
+    /// record taken apart. The pattern is a [`Pattern::Tuple`] or a
+    /// [`Pattern::Fields`] of names, `_`s, tuples and records, so it always
+    /// fits.
     Unpack(Pattern, At<Expr>),
     /// `record`, `class`, `resource` or `enum`.
     Type(Rc<TypeDef>),
@@ -230,6 +329,10 @@ pub enum StmtKind {
     Break,
     Continue,
     Expr(At<Expr>),
+    /// `test "name" { ... }`, at the top level: a unit test, its body an
+    /// [`Expr::Block`]. It is checked with the program, but is no part of
+    /// it: only [`crate::testing`] and the REPL run it.
+    Test(Rc<str>, At<Expr>),
 }
 
 /// Whether a variable can be assigned: defined by `var`, not `let`.
@@ -239,7 +342,7 @@ pub struct Mutable(pub bool);
 /// A type definition: `record Point { x: Int, y: Int }`,
 /// `class Counter { name: Str, var count: Int }`,
 /// `resource Log { conn: Conn, var lines: Int }`, or
-/// `enum Shape { Circle(Float), Empty }`.
+/// `enum Shape { Circle(Float), Rect { width: Float, height: Float }, Empty }`.
 #[derive(Debug)]
 pub struct TypeDef {
     pub name: Rc<str>,
@@ -250,6 +353,9 @@ pub struct TypeDef {
     /// that takes a `Map<K, V>` has `K: Key` without saying so.
     pub bounds: Vec<Vec<Rc<str>>>,
     pub body: TypeBody,
+    /// The values of the fields that can be left out:
+    /// `record Style { size: Int = 12 }`.
+    pub defaults: Fields,
     pub source: Rc<str>,
     pub pos: Pos,
 }
@@ -262,8 +368,62 @@ pub enum TypeBody {
     Class(Vec<(Rc<str>, TypeExpr, Mutable)>),
     /// A resource's fields, as a class's.
     Resource(Vec<(Rc<str>, TypeExpr, Mutable)>),
-    /// Its cases, and the type of the value each holds, if any.
-    Enum(Vec<(Rc<str>, Option<TypeExpr>)>),
+    /// Its cases, and what each holds.
+    Enum(Vec<(Rc<str>, Holds<TypeExpr>)>),
+}
+
+/// What an enum's case holds, by type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Holds<T> {
+    /// `Empty`.
+    Nothing,
+    /// `Circle(Float)`.
+    One(T),
+    /// `Rect { width: Float, height: Float }`: fields of its own, as a
+    /// record's.
+    Fields(Vec<(Rc<str>, T)>),
+}
+
+impl<T> Holds<T> {
+    /// The types it holds, in order.
+    pub fn types(&self) -> impl Iterator<Item = &T> {
+        let (one, fields) = match self {
+            Holds::Nothing => (None, &[][..]),
+            Holds::One(ty) => (Some(ty), &[][..]),
+            Holds::Fields(fields) => (None, &fields[..]),
+        };
+        one.into_iter().chain(fields.iter().map(|(_, ty)| ty))
+    }
+
+    /// The types it holds, in order, to change.
+    pub fn types_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        let (one, fields) = match self {
+            Holds::Nothing => (None, &mut [][..]),
+            Holds::One(ty) => (Some(ty), &mut [][..]),
+            Holds::Fields(fields) => (None, &mut fields[..]),
+        };
+        one.into_iter().chain(fields.iter_mut().map(|(_, ty)| ty))
+    }
+
+    /// The same, each type changed by `f`, which can fail.
+    pub fn try_map<U, E>(&self, mut f: impl FnMut(&T) -> Result<U, E>) -> Result<Holds<U>, E> {
+        Ok(match self {
+            Holds::Nothing => Holds::Nothing,
+            Holds::One(ty) => Holds::One(f(ty)?),
+            Holds::Fields(fields) => Holds::Fields(
+                fields
+                    .iter()
+                    .map(|(name, ty)| Ok((name.clone(), f(ty)?)))
+                    .collect::<Result<_, E>>()?,
+            ),
+        })
+    }
+
+    /// The same, each type changed by `f`.
+    pub fn map<U>(&self, mut f: impl FnMut(&T) -> U) -> Holds<U> {
+        let Ok(holds) = self.try_map(|ty| Ok::<U, std::convert::Infallible>(f(ty)));
+        holds
+    }
 }
 
 /// A trait: `trait Show { fn show(self) -> Str }`. Its methods are
@@ -341,9 +501,25 @@ pub struct FnDef {
     pub source: Rc<str>,
     /// Where it starts.
     pub pos: Pos,
+    /// The built-in it stands for, if it was written as only its name:
+    /// `u32` in `xs.iter().map(u32)`.
+    pub builtin: Option<Rc<str>>,
 }
 
 impl FnDef {
+    /// How it prints: `fn add(a, b)`, `fn(x)`, or a built-in's name.
+    pub fn shown(&self) -> String {
+        if let Some(name) = &self.builtin {
+            return name.to_string();
+        }
+        let params: Vec<&str> = self.params.iter().map(|p| &*p.name).collect();
+        let params = params.join(", ");
+        match &self.name {
+            Some(name) => format!("fn {}({params})", crate::package::own_name(name)),
+            None => format!("fn({params})"),
+        }
+    }
+
     /// A method's own name: `show` in `Point.show`.
     pub fn method_name(&self) -> &str {
         let name = self.name.as_deref().unwrap_or("");
@@ -388,6 +564,9 @@ impl Pattern {
             Pattern::Bind(name) => out.push(name),
             Pattern::Case(_, Some(inner)) => inner.collect_names(out),
             Pattern::Tuple(parts) => parts.iter().for_each(|p| p.collect_names(out)),
+            Pattern::Fields(FieldsPattern { fields, .. }) => {
+                fields.iter().for_each(|(_, p)| p.collect_names(out));
+            }
             _ => {}
         }
     }
@@ -441,7 +620,8 @@ pub enum Node<'a> {
 }
 
 /// Visit every statement and expression in `block`, and (if `into_fns`)
-/// in the functions defined in it.
+/// in the functions defined in it. A test's code is not the program's: it
+/// is left out.
 pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
     for stmt in &block.stmts {
         walk_stmt(&stmt.kind, into_fns, visit);
@@ -475,6 +655,7 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
         StmtKind::Type(_)
         | StmtKind::Trait(_)
         | StmtKind::Impl(_)
+        | StmtKind::Test(..)
         | StmtKind::Fn(_)
         | StmtKind::Break
         | StmtKind::Continue => {}
@@ -542,7 +723,7 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
                 }
             }
         }
-        Expr::Record(_, fields, base) => {
+        Expr::Record(_, fields, base, _) => {
             for (_, e) in fields {
                 go(e, visit);
             }

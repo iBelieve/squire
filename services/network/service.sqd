@@ -1,0 +1,7 @@
+description: "The one way out to the network, by the host's name: HTTP, and TLS connections"
+
+// Each client was allowed its own hosts, so it gets an egress instance of
+// its own, and HTTP on top of that one. The network card's driver and the
+// TCP/IP stack are private: nothing but egress reaches them.
+provide Http { per_app: true }
+provide Egress { per_app: true }

@@ -1,8 +1,7 @@
 //! Egress: the one way out to the network (the network milestone).
 //!
-//! It is in the `squire:net/service` world (`wit/net.wit`): it imports the
-//! network stack's sockets, the clocks and entropy, and exports
-//! `squire:net/egress`, which hands out TLS connections to hosts by name.
+//! It imports the network stack's sockets, the clocks and entropy, and
+//! exports `squire:net/egress` (`system/net.sq`), which hands out TLS connections to hosts by name.
 //! A client never gets a socket, an address, or a byte in the clear:
 //!
 //! 1. A client asks for a host by name (or IPv4 address). Egress checks it
@@ -35,14 +34,25 @@ mod grants;
 mod tls;
 
 wit_bindgen::generate!({
+    inline: "
+        package squire:egress;
+
+        world egress {
+          include squire:console/app@0.1.0;
+          import squire:clock/clock@0.1.0;
+          import squire:clock/wall-clock@0.1.0;
+          import squire:random/entropy@0.1.0;
+          import squire:net/sockets@0.1.0;
+          export squire:net/egress@0.1.0;
+        }
+    ",
     path: [
         "../../wit/console.wit",
         "../../wit/clock.wit",
-        "../../wit/virtio.wit",
         "../../wit/gen/squire-random.wit",
-        "../../wit/net.wit",
+        "../../wit/gen/squire-net.wit",
     ],
-    world: "squire:net/service",
+    world: "squire:egress/egress",
     generate_all,
     // `run` is async in WIT; egress only reads its arguments in it.
     sync: ["export:run"],
@@ -54,7 +64,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, RootCertStore};
 use squire::clock::{clock, wall_clock};
 use squire::console::console::print;
-use squire::net::sockets::{self, TcpConnection};
+use squire::net::sockets::{self, Ipv4Address, TcpConnection};
 use squire::random::entropy;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -230,6 +240,15 @@ fn past(deadline: u64) -> bool {
     clock::now() >= deadline
 }
 
+fn to_wit(address: Ipv4Addr) -> Ipv4Address {
+    let [a, b, c, d] = address.octets();
+    Ipv4Address { a, b, c, d }
+}
+
+fn from_wit(Ipv4Address { a, b, c, d }: Ipv4Address) -> Ipv4Addr {
+    Ipv4Addr::new(a, b, c, d)
+}
+
 /// The stack's settings, once it has an address (from DHCP).
 fn network_settings(until: u64) -> Result<sockets::Settings, String> {
     loop {
@@ -250,8 +269,8 @@ fn dns_server(
     if let Some(server) = config {
         return Ok(server);
     }
-    let (a, b, c, d) = *settings.dns_servers.first().ok_or("DHCP gave no DNS server")?;
-    Ok((Ipv4Addr::new(a, b, c, d), DNS_PORT))
+    let server = *settings.dns_servers.first().ok_or("DHCP gave no DNS server")?;
+    Ok((from_wit(server), DNS_PORT))
 }
 
 /// `name`'s IPv4 addresses, from `server`.
@@ -269,19 +288,18 @@ fn resolve(name: &str, server: (Ipv4Addr, u16), until: u64) -> Result<Vec<Ipv4Ad
     }
     let (address, port) = server;
     let socket = sockets::udp_bind()?;
-    let octets = address.octets();
-    let address_tuple = (octets[0], octets[1], octets[2], octets[3]);
+    let to = to_wit(address);
     for _ in 0..DNS_TRIES {
         let mut id = [0; 2];
         random(&mut id).map_err(|_| "no entropy for a DNS query")?;
         let id = u16::from_le_bytes(id);
-        socket.send_to(address_tuple, port, &dns::query(id, name))?;
+        socket.send_to(to, port, &dns::query(id, name))?;
         let reply_by = deadline(DNS_TIMEOUT_NS).min(until);
         while !past(reply_by) {
             let Some(datagram) = socket.receive_from()? else {
                 continue;
             };
-            if datagram.address != address_tuple || datagram.port != port {
+            if from_wit(datagram.address) != address || datagram.port != port {
                 continue;
             }
             if let Some(answer) = dns::answer(&datagram.data, id, name)? {
@@ -305,8 +323,7 @@ fn resolve(name: &str, server: (Ipv4Addr, u16), until: u64) -> Result<Vec<Ipv4Ad
 
 /// A TCP connection to `address` on `port`, established.
 fn tcp_connect(address: Ipv4Addr, port: u16, until: u64) -> Result<TcpConnection, String> {
-    let [a, b, c, d] = address.octets();
-    let connection = sockets::tcp_connect((a, b, c, d), port)?;
+    let connection = sockets::tcp_connect(to_wit(address), port)?;
     while !connection.established()? {
         if past(until) {
             return Err(format!("connecting to {address}:{port} timed out"));
@@ -320,11 +337,13 @@ struct Tcp(TcpConnection);
 
 impl tls::Transport for Tcp {
     fn send(&mut self, mut bytes: &[u8]) -> Result<(), String> {
+        // For all of them: a peer that takes a byte now and then does not
+        // hold the caller for ever.
         let until = deadline(IO_TIMEOUT_NS);
         while !bytes.is_empty() {
             let sent = self.0.send(bytes)? as usize;
             bytes = &bytes[sent..];
-            if sent == 0 && past(until) {
+            if !bytes.is_empty() && past(until) {
                 return Err("sending timed out".into());
             }
         }
@@ -342,18 +361,21 @@ impl tls::Transport for Tcp {
             }
         }
     }
+
+    fn arrived(&mut self) -> Result<bool, String> {
+        self.0.arrived()
+    }
 }
 
 /// Connect to `host` on `port` with TLS, if `config` grants it.
-fn connect(config: &Config, host: &str, port: u16) -> Result<tls::Session<Tcp>, String> {
-    let host = Host::parse(host)?;
+fn connect(config: &Config, host: &Host, port: u16) -> Result<tls::Session<Tcp>, String> {
     if port == 0 {
         return Err("port 0 is no port".into());
     }
-    config.grants.check(&host, &client_labels())?;
+    config.grants.check(host, &client_labels())?;
     let until = deadline(CONNECT_TIMEOUT_NS);
     let settings = network_settings(until)?;
-    let addresses = match &host {
+    let addresses = match host {
         Host::Address(address) => vec![*address],
         Host::Name(name) => resolve(name, dns_server(config.dns, &settings)?, until)?,
     };
@@ -393,38 +415,56 @@ impl egress::Guest for Egress {
     type Connection = Connection;
 
     fn connect(host: String, port: u16) -> Result<egress::Connection, String> {
-        CONFIG.with(|config| {
-            let config = config.borrow();
-            let config = config
-                .as_ref()
-                .ok_or("egress has no configuration, so it grants nothing")?;
-            let session = connect(config, &host, port)?;
-            Ok(egress::Connection::new(Connection(RefCell::new(session))))
-        })
+        let host = Host::parse(&host)?;
+        let session = with_config(|config| connect(config, &host, port))?;
+        Ok(egress::Connection::new(Connection {
+            host,
+            session: RefCell::new(session),
+        }))
     }
 }
 
+/// Run `f` with what init's graph configured.
+fn with_config<T>(f: impl FnOnce(&Config) -> Result<T, String>) -> Result<T, String> {
+    CONFIG.with(|config| {
+        let config = config.borrow();
+        f(config
+            .as_ref()
+            .ok_or("egress has no configuration, so it grants nothing")?)
+    })
+}
+
 /// A client's TLS connection.
-pub struct Connection(RefCell<tls::Session<Tcp>>);
+pub struct Connection {
+    host: Host,
+    session: RefCell<tls::Session<Tcp>>,
+}
 
 impl GuestConnection for Connection {
     fn write(&self, bytes: Vec<u8>) -> Result<(), String> {
-        self.0.borrow_mut().write(&bytes)
+        // On every write, not only as it connects: a client keeps
+        // connections, and its data may have more labels by now.
+        with_config(|config| config.grants.check(&self.host, &client_labels()).map(|_| ()))?;
+        self.session.borrow_mut().write(&bytes)
     }
 
     fn read(&self) -> Result<Option<Vec<u8>>, String> {
-        self.0.borrow_mut().read()
+        self.session.borrow_mut().read()
+    }
+
+    fn is_quiet(&self) -> bool {
+        self.session.borrow_mut().is_quiet()
     }
 
     fn close(&self) -> Result<(), String> {
-        self.0.borrow_mut().close()
+        self.session.borrow_mut().close()
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
         // Best effort: the TCP connection closes either way.
-        let _ = self.0.get_mut().close();
+        let _ = self.session.get_mut().close();
     }
 }
 

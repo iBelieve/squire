@@ -1,0 +1,120 @@
+// Extended attributes: names and values a file has besides its contents.
+// They are in the rest of its inode, and in a block of their own when they
+// do not all fit there. In both, entries with the names come first, up to
+// four zero bytes, and say where their values are.
+
+/// An extended attribute, such as `user.squire.labels`.
+pub record Attribute {
+    name: Str,
+    value: Bytes,
+}
+
+let MAGIC = u32(0xea020000)
+
+/// The size of an entry without its name.
+let HEAD = 16
+
+/// The header of a block of attributes, and of those in an inode.
+let BLOCK_HEADER = 32
+let INODE_HEADER = 4
+
+/// What a name starts with is a number on the disk.
+let PREFIXES = [
+    "",
+    "user.",
+    "system.posix_acl_access",
+    "system.posix_acl_default",
+    "trusted.",
+    "",
+    "security.",
+    "system.",
+    "system.richacl",
+]
+
+fn damaged<T>() -> Result<T, Str> {
+    Err("the file system is damaged: a file's attributes make no sense")
+}
+
+/// The attributes in `rest`, the part of an inode after its fields.
+pub fn in_inode(rest: Bytes) -> Result<List<Attribute>, Str> {
+    if rest.len() < INODE_HEADER || rest.u32_le(0) != MAGIC {
+        return Ok([])
+    }
+    // The values' places are counted from the first entry.
+    parse(rest.slice(INODE_HEADER, rest.len()), 0)
+}
+
+/// The attributes in `block`, a block of them.
+pub fn in_block(block: Bytes) -> Result<List<Attribute>, Str> {
+    if block.u32_le(0) != MAGIC {
+        return damaged()
+    }
+    parse(block, BLOCK_HEADER)
+}
+
+/// The attributes whose entries start at byte `first` of `area`, from whose
+/// start the values' places are counted.
+fn parse(area: Bytes, first: Int) -> Result<List<Attribute>, Str> {
+    var found = []
+    var at = first
+    while at + 4 <= area.len() && area.u32_le(at) != 0 {
+        if at + HEAD > area.len() {
+            return damaged()
+        }
+        let prefix = PREFIXES.get(int(area[at + 1]))
+        let name_end = at + HEAD + int(area[at])
+        let value_at = int(area.u16_le(at + 2))
+        let in_other_inode = area.u32_le(at + 4) != 0
+        let value_end = value_at + int(area.u32_le(at + 8))
+        if name_end > area.len() || value_end > area.len() || in_other_inode {
+            return damaged()
+        }
+        match (prefix, area.slice(at + HEAD, name_end).utf8()) {
+            (Some(start), Some(rest)) => found.push(Attribute {
+                name: start + rest,
+                value: area.slice(value_at, value_end),
+            }),
+            _ => { return damaged() }
+        }
+        // Entries start at multiples of 4.
+        at = (name_end + 3) / 4 * 4
+    }
+    Ok(found)
+}
+
+/// For the tests: an entry for the value of `size` bytes at byte `value_at`.
+fn entry(prefix: Int, name: Str, value_at: Int, size: Int) -> Bytes {
+    var made = bytes([u8(name.byte_len()), u8(prefix)]) + bytes(HEAD - 2) + bytes(name)
+    made.set_le(2, u16(value_at))
+    made.set_le(8, u32(size))
+    made + bytes((4 - made.len() % 4) % 4)
+}
+
+/// For the tests: the part of an inode that holds `area`.
+fn inode_part(area: Bytes) -> Bytes {
+    var header = bytes(INODE_HEADER)
+    header.set_le(0, MAGIC)
+    header + area
+}
+
+test "attributes have the name their prefix gives, and their value" {
+    // Entries of 20 and 24 bytes, four zeros, and the values.
+    let area = entry(1, "tag", 48, 4) + entry(6, "capable", 52, 2) + bytes(4) + bytes("blue") + bytes("ok")
+    assert_eq(area.len(), 54)
+    assert_eq(in_inode(inode_part(area))?, [
+        Attribute { name: "user.tag", value: bytes("blue") },
+        Attribute { name: "security.capable", value: bytes("ok") },
+    ])
+}
+
+test "an inode need not have attributes, but a block of them does" {
+    assert_eq(in_inode(bytes(0))?, [])
+    assert_eq(in_inode(bytes(32))?, [])
+    assert_eq(in_block(bytes(1024)), damaged())
+}
+
+test "an attribute that is not where it says is damage" {
+    for wrong in [entry(1, "tag", 48, 100), entry(1, "tag", 200, 1), entry(9, "tag", 0, 1)] {
+        assert_eq(in_inode(inode_part(wrong + bytes(40))), damaged())
+    }
+}

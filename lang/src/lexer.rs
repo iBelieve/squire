@@ -33,6 +33,8 @@ pub enum Tok {
     Enum,
     Trait,
     Impl,
+    /// `pub`: before what a module lets others use (`crate::package`).
+    Pub,
     /// `use`: only in a file's first lines (`crate::module::header`),
     /// which take it out before the parser sees the file.
     Use,
@@ -122,6 +124,7 @@ impl fmt::Display for Tok {
             Tok::Trait => "trait",
             Tok::Impl => "impl",
             Tok::Use => "use",
+            Tok::Pub => "pub",
             Tok::Provide => "provide",
             Tok::Interface => "interface",
             Tok::Match => "match",
@@ -265,13 +268,52 @@ impl fmt::Display for SyntaxError {
     }
 }
 
+/// The keyword `word`, if it is one.
+pub fn keyword(word: &str) -> Option<Tok> {
+    Some(match word {
+        "let" => Tok::Let,
+        "var" => Tok::Var,
+        "record" => Tok::Record,
+        "class" => Tok::Class,
+        "resource" => Tok::Resource,
+        "own" => Tok::Own,
+        "enum" => Tok::Enum,
+        "trait" => Tok::Trait,
+        "impl" => Tok::Impl,
+        "use" => Tok::Use,
+        "pub" => Tok::Pub,
+        "provide" => Tok::Provide,
+        "interface" => Tok::Interface,
+        "match" => Tok::Match,
+        "await" => Tok::Await,
+        "fn" => Tok::Fn,
+        "if" => Tok::If,
+        "else" => Tok::Else,
+        "while" => Tok::While,
+        "for" => Tok::For,
+        "in" => Tok::In,
+        "return" => Tok::Return,
+        "yield" => Tok::Yield,
+        "break" => Tok::Break,
+        "continue" => Tok::Continue,
+        "true" => Tok::True,
+        "false" => Tok::False,
+        "nil" => Tok::Nil,
+        _ => return None,
+    })
+}
+
 /// Split `source` into tokens, ending with [`Tok::Eof`].
 pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
+    lex_from(source, 1)
+}
+
+/// [`lex`], with `source`'s first line being number `line`.
+pub fn lex_from(source: &str, mut line: u32) -> Result<Vec<Token>, SyntaxError> {
     let bytes = source.as_bytes();
     let mut tokens: Vec<Token> = Vec::new();
     // The open brackets: newlines count inside braces and at the top only.
     let mut open: Vec<u8> = Vec::new();
-    let mut line = 1;
     let mut i = 0;
     // The column of `counted`, a byte offset on this line: each token's
     // column counts on from the last one's.
@@ -463,35 +505,14 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                let tok = match &source[start..i] {
-                    "let" => Tok::Let,
-                    "var" => Tok::Var,
-                    "record" => Tok::Record,
-                    "class" => Tok::Class,
-                    "resource" => Tok::Resource,
-                    "own" => Tok::Own,
-                    "enum" => Tok::Enum,
-                    "trait" => Tok::Trait,
-                    "impl" => Tok::Impl,
-                    "use" => Tok::Use,
-                    "provide" => Tok::Provide,
-                    "interface" => Tok::Interface,
-                    "match" => Tok::Match,
-                    "await" => Tok::Await,
-                    "fn" => Tok::Fn,
-                    "if" => Tok::If,
-                    "else" => Tok::Else,
-                    "while" => Tok::While,
-                    "for" => Tok::For,
-                    "in" => Tok::In,
-                    "return" => Tok::Return,
-                    "yield" => Tok::Yield,
-                    "break" => Tok::Break,
-                    "continue" => Tok::Continue,
-                    "true" => Tok::True,
-                    "false" => Tok::False,
-                    "nil" => Tok::Nil,
-                    name => Tok::Ident(name.into()),
+                // Before a colon or after a dot, a name is a field's (or a
+                // parameter's), and can be any word: `{ provide: x }`.
+                let field = source[i..].trim_start_matches([' ', '\t']).starts_with(':')
+                    || matches!(tokens.last(), Some(Token { tok: Tok::Dot, .. }));
+                let word = &source[start..i];
+                let tok = match keyword(word) {
+                    Some(tok) if !field => tok,
+                    _ => Tok::Ident(word.into()),
                 };
                 push(&mut tokens, tok);
             }
@@ -775,5 +796,22 @@ mod tests {
                 Tok::Eof
             ]
         );
+    }
+
+    #[test]
+    fn a_field_can_have_any_name() {
+        let name = |name: &str| Tok::Ident(name.into());
+        assert_eq!(
+            toks("use : x.provide"),
+            [
+                name("use"),
+                Tok::Colon,
+                name("x"),
+                Tok::Dot,
+                name("provide"),
+                Tok::Eof
+            ]
+        );
+        assert_eq!(toks("0..match"), [Tok::Int(0), Tok::DotDot, Tok::Match, Tok::Eof]);
     }
 }

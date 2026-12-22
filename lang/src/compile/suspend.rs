@@ -161,7 +161,7 @@ impl FnGen {
                 Piece::Code(e) => self.has_sites(c, e),
                 Piece::Text(_) => false,
             }),
-            Expr::Record(_, fields, base) => {
+            Expr::Record(_, fields, base, _) => {
                 fields.iter().any(|(_, value)| self.has_sites(c, value))
                     | base.as_ref().is_some_and(|b| self.has_sites(c, b))
             }
@@ -177,9 +177,10 @@ impl FnGen {
 
     pub(super) fn stmt_has_sites(&mut self, c: &mut Compiler, kind: &StmtKind) -> bool {
         match kind {
-            StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) | StmtKind::Expr(value) => {
-                self.has_sites(c, value)
-            }
+            StmtKind::Let(_, _, value, _)
+            | StmtKind::Unpack(_, value)
+            | StmtKind::Expr(value)
+            | StmtKind::Test(_, value) => self.has_sites(c, value),
             StmtKind::Assign(target, _, value) => {
                 self.has_sites(c, value)
                     | match target {
@@ -511,10 +512,10 @@ fn call_item(f: &mut FnGen, p: &Parts, fs: u32, i: u32) {
 /// `at_once` for functions that never suspend: call each in turn.
 fn at_once_in_turn(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
     let p = parts(c, f, ret)?;
-    let item = match ret {
-        Ty::List(item) => c.val(item),
-        _ => return Err("not a list".into()),
+    let Ty::List(item_ty) = ret else {
+        return Err("not a list".into());
     };
+    let item = c.val(item_ty);
     helper(
         c,
         "at_once in turn",
@@ -547,7 +548,7 @@ fn at_once_in_turn(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::LocalGet(results));
             g.emit(I::LocalGet(i));
             g.emit(I::LocalGet(value));
-            g.emit(I::ArraySet(p.out.1));
+            g.array_set(p.out.1, item_ty);
             g.emit(I::LocalGet(i));
             g.emit(I::I32Const(1));
             g.emit(I::I32Add);
@@ -572,11 +573,11 @@ fn at_once_in_turn(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
 /// fails ends the rest (`dead`), and the caller fails with its error.
 fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
     let p = parts(c, f, ret)?;
-    let item = match ret {
-        Ty::List(item) => c.val(item),
-        _ => return Err("not a list".into()),
+    let Ty::List(item_ty) = ret else {
+        return Err("not a list".into());
     };
-    let run = run_task(c, f, &p, item)?;
+    let item = c.val(item_ty);
+    let run = run_task(c, f, &p, item_ty)?;
     let task = reference(rt::ty::task);
     let bytes = reference(rt::ty::bytes);
     helper(
@@ -681,7 +682,7 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::LocalGet(results));
             g.emit(I::LocalGet(i));
             g.emit(I::LocalGet(value));
-            g.emit(I::ArraySet(p.out.1));
+            g.array_set(p.out.1, item_ty);
             g.close();
             g.emit(I::LocalGet(parent));
             g.emit(I::Call(rt::func::switch_to));
@@ -728,7 +729,8 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
 /// How the run loop runs (or resumes) a task `at_once` started, for
 /// functions of type `f`: call it, and if it is done, put its result in
 /// place.
-fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item: ValType) -> Result<u32, String> {
+fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item_ty: &Ty) -> Result<u32, String> {
+    let item = c.val(item_ty);
     let index = c.helpers.get(&("run task", f.clone())).copied();
     if let Some(index) = index {
         return Ok(index);
@@ -781,7 +783,7 @@ fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item: ValType) -> Result<u32, S
         field_index: TASK_INDEX,
     });
     g.emit(I::LocalGet(value));
-    g.emit(I::ArraySet(p.out.1));
+    g.array_set(p.out.1, item_ty);
     g.emit(I::LocalGet(0));
     g.emit(I::Call(rt::func::child_done));
     g.define(c, index)?;

@@ -13,8 +13,10 @@ use crate::ast::Block;
 use crate::check::{Checker, TypeError};
 use crate::dupes;
 use crate::lexer::{Pos, SyntaxError};
+use crate::package::{Source, Wrong};
 use crate::parser::parse;
 use crate::session::PRELUDE;
+use std::collections::HashSet;
 use std::fmt::Write;
 
 /// A kind of error, named so that it never changes.
@@ -69,6 +71,17 @@ impl Diagnostic {
         }
     }
 
+    /// An error whose code does not come from its message.
+    pub fn coded(kind: Kind, code: &Code, pos: Pos, message: String) -> Diagnostic {
+        Diagnostic {
+            kind,
+            code: code.name,
+            line: pos.line,
+            col: pos.col,
+            message,
+        }
+    }
+
     /// An error that came as text: `type error: line 3: ...`, `syntax
     /// error: ...` or any other (a type error on line 1, where a
     /// component's file names what it is).
@@ -93,6 +106,11 @@ impl Diagnostic {
 
     pub fn type_error(error: &TypeError) -> Diagnostic {
         Diagnostic::new(Kind::Type, error.at(), error.message.clone())
+    }
+
+    /// As text, without a file: `type error: line 3: ...`.
+    pub fn text(&self) -> String {
+        format!("{} error: line {}: {}", self.kind.name(), self.line, self.message)
     }
 
     /// As a person reads it: `file:3:7: type error[unused-name]: ...`.
@@ -145,20 +163,23 @@ pub fn json_str(text: &str) -> String {
 /// a syntax error alone, or every type error, in line order.
 /// Then, once it has no other errors, every repeat of
 /// [`dupes::LIMIT`] code lines or more ([`dupes`]).
-pub fn check_program(source: &str) -> Vec<Diagnostic> {
+pub fn check_program(source: impl Into<Source>) -> Vec<Diagnostic> {
     match checked_program(source) {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     }
 }
 
-/// `source`, a program, parsed and checked; or its errors (a syntax
+/// `source`, a program (or a library), parsed and checked; or its errors (a syntax
 /// error alone, or every type error and `todo()`, in line order).
-pub fn checked_program(source: &str) -> Result<Checked, Vec<Diagnostic>> {
-    let program = parse(source).map_err(|e| vec![Diagnostic::syntax(&e)])?;
+pub fn checked_program(source: impl Into<Source>) -> Result<Checked, Vec<Diagnostic>> {
+    let source = source.into();
+    let read = source.read(&HashSet::new()).map_err(Wrong::diagnostics)?;
+    let program = read.block;
     let prelude = parse(PRELUDE).expect("the prelude parses");
     let mut checker = Checker::default();
     checker.check_program(&prelude).expect("the prelude checks");
+    checker.private = read.private;
     let found = match checker.check_program_all(&program) {
         Ok(_) => Vec::new(),
         Err(errors) => errors.iter().map(Diagnostic::type_error).collect(),
@@ -168,8 +189,8 @@ pub fn checked_program(source: &str) -> Result<Checked, Vec<Diagnostic>> {
         return Err(found);
     }
     Ok(Checked {
-        source: source.to_string(),
-        program,
+        source: read.text,
+        program: source.own_code(program),
         todos: found,
     })
 }
@@ -254,6 +275,7 @@ fn contains_words(message: &str, pattern: &str) -> bool {
 pub fn find(name: &str) -> Option<&'static Code> {
     std::iter::once(&SYNTAX)
         .chain(CODES.iter())
+        .chain(std::iter::once(&DATA_FILE))
         .chain(std::iter::once(&OTHER))
         .find(|code| code.name == name)
 }
@@ -262,6 +284,7 @@ pub fn find(name: &str) -> Option<&'static Code> {
 pub fn all() -> impl Iterator<Item = &'static Code> {
     std::iter::once(&SYNTAX)
         .chain(CODES.iter())
+        .chain(std::iter::once(&DATA_FILE))
         .chain(std::iter::once(&OTHER))
 }
 
@@ -287,9 +310,32 @@ pub static OTHER: Code = Code {
     patterns: &[],
 };
 
+/// The code of the errors in data files, which [`crate::data`] finds.
+pub static DATA_FILE: Code = Code {
+    name: "data-file",
+    title: "a data file (.sqd) that is not what its schema says",
+    explain: "A data file holds one record, its schema: each line sets a field, as `field: value`, or\n\
+              adds an item to one that is a List, as `field value`. If the items are records, that value is\n\
+              the field called name, and the others go in braces. A field without a default must be set,\n\
+              once, to a value of its type.\n\n\
+              description: \"Files on the disk\"\n\
+              provide Files\n\
+              provide Zones { restricted: true }",
+    patterns: &[],
+};
+
 /// The codes of type errors, most specific first: the first whose pattern
 /// a message contains is its code.
 static CODES: &[Code] = &[
+    Code {
+        name: "field-default",
+        title: "a field's default that cannot be one",
+        explain: "A field's default is a constant of its type: a literal, an enum's case, or a list, tuple or\n\
+                  record of them. Each record made without the field gets one of its own.\n\n\
+                  record Style { size: Int = 12, tags: List<Str> = [] }\n\
+                  Style {}   // Style { size: 12, tags: [] }",
+        patterns: &["the default of", "is made with that default again"],
+    },
     Code {
         name: "duplicate-code",
         title: "the same code in two places",
@@ -302,6 +348,67 @@ static CODES: &[Code] = &[
                   let a = total(prices)   // not the same loop written out twice\n\
                   let b = total(taxes)",
         patterns: &["code lines; a repeat may have at most"],
+    },
+    Code {
+        name: "private-item",
+        title: "a name another file keeps to itself",
+        explain: "What a package's file defines is its own, unless it is marked pub: then the package's other\n\
+                  files can use it, by a use line (use @/url/Url), and call its pub methods. A library offers\n\
+                  only what its lib.sq marks pub or passes on (pub use @/url/Url).\n\n\
+                  pub record Url { host: Str }\n\
+                  pub fn Url.parse(text: Str) -> Url { ... }",
+        patterns: &["is private to", "mark it pub", "nothing in it is pub"],
+    },
+    Code {
+        name: "module-use",
+        title: "a use line that names nothing usable, or a name no use line brings",
+        explain: "In a package (a folder with a package.sqd), a file names what it takes from another:\n\
+                  use @/commands/ls/run takes the item run of commands/ls.sq: @ is the package's folder. use http/Url\n\
+                  takes what a library offers, by the name the manifest gives it. main.sq (lib.sq in a library) is the root: it uses the others, and none\n\
+                  uses it. A line naming something the file never uses is an error.",
+        patterns: &[
+            "there is no module",
+            "there is no library ",
+            "names no module",
+            "a use line",
+            "the use line",
+            "this line out",
+            "has no item",
+            "is already a name in this file",
+            "is a case of both",
+            "which brings its cases along",
+            "the root, which",
+            "is an interface this file does not use",
+            "a package calls an interface the same",
+            "a package uses one",
+            "only a library's lib.sq passes on",
+            "and only what its lib.sq offers",
+        ],
+    },
+    Code {
+        name: "package-rules",
+        title: "something a package's file cannot do",
+        explain: "Only main.sq has code that runs by itself: the other files define things. A library's files\n\
+                  work with what they are passed, naming no interface of their own. A package gives methods to\n\
+                  its own types (a program's, to built-in ones too), and a trait to a type when one of the two\n\
+                  is its own, so two packages never do the same thing to one type.",
+        patterns: &[
+            "a module's top level only defines",
+            "a library uses no interfaces",
+            "a library cannot name",
+            "only a package's main.sq names a world",
+            "is not this package's",
+            "neither is this package's",
+        ],
+    },
+    Code {
+        name: "set-later",
+        title: "a let that needs a later one",
+        explain: "A module's lets and vars are set in order, and those of the modules a module\n\
+                  uses are set before its own. One whose value calls a function that reads a later one would\n\
+                  find nothing there: define that one first. If two modules use each other, move what both\n\
+                  need as they start to a third.",
+        patterns: &["is set before ", "is not set yet when"],
     },
     Code {
         name: "todo",
@@ -373,15 +480,54 @@ static CODES: &[Code] = &[
                   var xs = [1]; xs.push(2)\n\
                   fn add(own xs: List<Int>) -> List<Int> { xs.push(1); xs }\n\
                   var copy = list(xs); copy.push(2)",
-        patterns: &["so the list in it cannot change", "so neither does the list in"],
+        patterns: &["in it cannot change", "so neither does the"],
     },
     Code {
         name: "shared-list",
-        title: "two names for one list that can change",
-        explain: "A list is one object: two names for it see each other's changes. A list that can change\n\
-                  has one name; copy it to get a second.\n\n\
+        title: "a frozen list given a name that could change it",
+        explain: "A list is one object: two names for it see each other's changes. A list held by let never\n\
+                  changes, so a var (or a class's var field) cannot be given it: copy it.\n\n\
+                  let xs = [1]\n\
                   var ys = list(xs)   // not: var ys = xs",
-        patterns: &["would share its list"],
+        patterns: &["so changing one would change both"],
+    },
+    Code {
+        name: "list-moved",
+        title: "a list used after it moved to a new name",
+        explain: "A list (or Bytes) that can change has one name at a time. Giving the list in a var or an\n\
+                  own parameter a second name (let, a field, a push, an own argument, a return) moves it:\n\
+                  the old name cannot be used until it is assigned again. Move a copy to keep using it.\n\n\
+                  out.push(Chunk { items: row })\n\
+                  row = []            // a new list for row\n\
+                  let r = Foo { items: list(out) }   // out stays usable",
+        patterns: &["move a copy there"],
+    },
+    Code {
+        name: "list-stays",
+        title: "a list moved out of a place that keeps it",
+        explain: "A list (or Bytes) in a global var, a class's var field, an item of a list that can change,\n\
+                  or a var a function uses can still change there, so it cannot get a second name: keep a\n\
+                  copy.\n\n\
+                  fn all() -> List<Item> { list(items) }   // items is a global var",
+        patterns: &[
+            "so what it holds stays in it",
+            "so it stays there: keep a copy",
+            "which could still change it, so the",
+        ],
+    },
+    Code {
+        name: "list-lent",
+        title: "a lent list kept or given a second name",
+        explain: "A plain parameter's list (or Bytes) is lent for the call: the caller may change it after.\n\
+                  So is an item of a list of lists that can change, in a loop over it. The function can\n\
+                  read it and lend it on, but not keep it: take it with own, or keep a copy.\n\n\
+                  fn wrap(own xs: List<Int>) -> Foo { Foo { items: xs } }\n\
+                  fn wrap(xs: List<Int>) -> Foo { Foo { items: list(xs) } }",
+        patterns: &[
+            "or give it a second name",
+            "so it cannot be kept or given a second name",
+            "a list lent to the function around it",
+        ],
     },
     Code {
         name: "loop-walk",
@@ -478,7 +624,10 @@ static CODES: &[Code] = &[
         name: "resource-moved",
         title: "a resource used after it moved",
         explain: "A resource has one owner. let, a return, a field or an own parameter moves it, and the old\n\
-                  name cannot be used after that. Lend it (a plain parameter) to keep it.",
+                  name cannot be used after that. Lend it (a plain parameter) to keep it. A resource also\n\
+                  moves out of a field of a record you own, which moves the record: read its other fields\n\
+                  first.\n\n\
+                  let n = used.written; let back = used.buffers",
         patterns: &[
             "was moved on line",
             "is moved inside a loop",
@@ -536,8 +685,16 @@ static CODES: &[Code] = &[
         name: "not-exhaustive",
         title: "a match that misses a case",
         explain: "A match covers every value: name each enum case (no _ for an enum's cases), so adding a\n\
-                  case makes every match on it an error until it handles the new one.",
-        patterns: &["does not cover", "add an arm"],
+                  case makes every match on it an error until it handles the new one. A pattern of a\n\
+                  record or a case names every field, or ends with .. to ignore the rest. let and for\n\
+                  have no other arms, so they take apart only tuples and records.",
+        patterns: &[
+            "does not cover",
+            "add an arm",
+            "this pattern leaves out",
+            "ignores nothing",
+            "only what always fits",
+        ],
     },
     Code {
         name: "control-flow",
@@ -559,6 +716,21 @@ static CODES: &[Code] = &[
             "defined at the top level",
             "only top-level functions",
             "defined inside a block",
+        ],
+    },
+    Code {
+        name: "auto-trait",
+        title: "a type that cannot be compared, ordered or used as a key",
+        explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. Nothing\n\
+                  implements them by hand: a type has Eq or Hash when everything it holds does, so the two\n\
+                  always agree. Functions have neither, and Floats, classes and what can change (a list, say) are no keys; only integers,\n\
+                  Floats, Chars and Strs have Ord. A generic function asks for the one it uses.\n\n\
+                  fn same<T: Eq>(a: T, b: T) -> Bool { a == b }",
+        patterns: &[
+            "does not implement Eq",
+            "does not implement Hash",
+            "does not implement Ord",
+            "is not implemented by hand",
         ],
     },
     Code {
@@ -652,10 +824,15 @@ static CODES: &[Code] = &[
             "is a type",
             "is a trait",
             "holds a value",
+            "a pattern looks into records",
+            "is a case, not a record",
             "is not a function",
             "is static",
             "calls the function",
+            "is its own",
+            "fields are its own",
             "is an enum, not a record",
+            "is an enum: match on it",
             "takes own parameters, so it is only called",
             "Self is the type",
             "first parameter is self",
@@ -669,6 +846,7 @@ static CODES: &[Code] = &[
         patterns: &[
             "cannot match",
             "cannot order",
+            "cannot loop over",
             "but this function returns",
             "give different types",
             "but this matches",
@@ -734,6 +912,22 @@ mod tests {
             (
                 "f was moved on line 1, so it cannot be used after that",
                 "resource-moved",
+            ),
+            (
+                "xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
+                "list-moved",
+            ),
+            (
+                "k.xs is a var field, so what it holds stays in it: keep a copy: list(k.xs)",
+                "list-stays",
+            ),
+            (
+                "xs is lent to this function, which cannot keep the list or give it a second name: take it with own xs, or keep a copy: list(xs)",
+                "list-lent",
+            ),
+            (
+                "row is an item of a list that can change, so it cannot be kept or given a second name: keep a copy: list(row)",
+                "list-lent",
             ),
             (
                 "this match does not cover None: add an arm for it",

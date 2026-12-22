@@ -163,7 +163,7 @@ impl Resolver {
                     self.expr(value);
                 }
             }
-            StmtKind::Expr(e) => self.expr(e),
+            StmtKind::Expr(e) | StmtKind::Test(_, e) => self.expr(e),
         }
     }
 
@@ -172,6 +172,7 @@ impl Resolver {
             Pattern::Bind(name) => self.bind(name, key(pattern), false),
             Pattern::Case(_, Some(inner)) => self.pattern(inner),
             Pattern::Tuple(parts) => parts.iter().for_each(|p| self.pattern(p)),
+            Pattern::Fields(p) => p.fields.iter().for_each(|(_, p)| self.pattern(p)),
             _ => {}
         }
     }
@@ -225,7 +226,7 @@ impl Resolver {
                     }
                 }
             }
-            Expr::Record(_, fields, base) => {
+            Expr::Record(_, fields, base, _) => {
                 fields.iter().for_each(|(_, e)| self.expr(e));
                 if let Some(base) = base {
                     self.expr(base);
@@ -324,7 +325,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
                 }
             }
         }
-        Expr::Record(_, fields, base) => {
+        Expr::Record(_, fields, base, _) => {
             fields.iter().for_each(|(_, e)| walk(e, add));
             if let Some(base) = base {
                 walk(base, add);
