@@ -425,19 +425,26 @@ impl FnGen {
             return Err("yield outside an Iter's code".into());
         };
         let consumer = expansion.consumer.clone();
-        let mut item_ty = self.ty(c, value);
+        let value_ty = self.ty(c, value);
         self.take(c, value)?;
+        let mut item = self.local(c.val(&value_ty));
+        self.emit(I::LocalSet(item));
         if let Some(width) = consumer.list_of {
+            let list = self.local(c.val(&Ty::list(width.ty())));
             let from = Source {
-                of: item_ty,
+                of: value_ty,
                 item: Width::U8,
                 to: Some(width),
             };
-            item_ty = Ty::list(width.ty());
-            self.list_at_once(c, &from)?;
+            // As the loop's body resumes, it has its list.
+            self.resumable(c, false, None, |f, c| {
+                f.emit(I::LocalGet(item));
+                f.list_at_once(c, &from)?;
+                f.emit(I::LocalSet(list));
+                Ok(())
+            })?;
+            item = list;
         }
-        let item = self.local(c.val(&item_ty));
-        self.emit(I::LocalSet(item));
         let inner = self.swap_ctx(expansion.outer);
         let consumed = self.enter_consumer(consumer.level);
         let others = self.expansions.split_off(consumer.level);
