@@ -485,18 +485,17 @@ fn bit_operators_on_int() {
 #[test]
 fn loops_walk_lists_in_place() {
     // Changing the list through another name fails as it runs.
-    let (lines, error) = agree(
-        "fn same(xs: List<Int>) -> List<Int> { xs }\nvar xs = [1, 2, 3]\nvar ys = same(xs)\nfor x in xs { print(x)\nys[2] = 99 }",
-    );
+    let (lines, error) =
+        agree("var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { print(x)\nys[0][2] = 99 }");
     assert_eq!(lines, ["1"]);
     assert!(error.is_some());
     let (_, error) = agree(
-        "fn same(xs: List<Int>) -> List<Int> { xs }\nvar xs = [1, 2, 3]\nvar ys = same(xs)\nfor x in xs { if x == 2 { let _ = ys.pop() } }",
+        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { let _ = ys[0].pop() } }",
     );
     assert!(error.is_some());
     // Once the loop ends, it can change again.
     agree(
-        "fn same(xs: List<Int>) -> List<Int> { xs }\nvar xs = [1, 2, 3]\nvar ys = same(xs)\nfor x in xs { if x == 2 { break } }\nys.push(4)\nprint(xs)",
+        "var xss = [[1, 2, 3]]\nvar ys = list(xss)\nfor x in xss[0] { if x == 2 { break } }\nys[0].push(4)\nprint(xss)",
     );
 }
 
