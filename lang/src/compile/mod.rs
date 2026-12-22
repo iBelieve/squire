@@ -758,16 +758,13 @@ impl<'a> Compiler<'a> {
             let result = self.val(&import.result);
             let ty = self.m.func_type(params, vec![result]);
             let index = self.m.add_func(ty);
-            let text = self.m.data(import.error.as_bytes());
+            let (at, make) = self.m.text(import.error.as_bytes());
             let code = [
                 I::I32Const(1),
                 I::GlobalSet(missing),
-                I::I32Const(0),
+                I::I32Const(at as i32),
                 I::I32Const(import.error.len() as i32),
-                I::ArrayNewData {
-                    array_type_index: rt::ty::bytes,
-                    array_data_index: text,
-                },
+                I::Call(make),
                 I::Call(rt::func::fail),
                 I::Unreachable,
             ];
