@@ -8,11 +8,3 @@ world spinner {
   include squire:console/app@0.1.0;
   import squire:clock/clock@0.1.0;
 }
-
-/// Beat: a console app that waits on the timer, two beats at once, with the
-/// component model's async ABI: one task of the component waits while its
-/// other task runs (milestone 6).
-world beat {
-  include squire:console/app@0.1.0;
-  import squire:clock/timer@0.1.0;
-}
