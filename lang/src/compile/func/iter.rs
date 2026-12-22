@@ -77,12 +77,12 @@ pub(super) struct Consumer {
 /// What names mean in the code being compiled, and where `break`,
 /// `continue` and `return` go.
 pub(super) struct Ctx {
-    scopes: Vec<Vec<(Rc<str>, Binding)>>,
-    loops: Vec<(u32, u32, usize)>,
-    subst: Rc<[Ty]>,
-    effs: Rc<[bool]>,
-    ret: Ty,
-    inline: Option<Inline>,
+    pub(super) scopes: Vec<Vec<(Rc<str>, Binding)>>,
+    pub(super) loops: Vec<(u32, u32, usize)>,
+    pub(super) subst: Rc<[Ty]>,
+    pub(super) effs: Rc<[bool]>,
+    pub(super) ret: Ty,
+    pub(super) inline: Option<Inline>,
 }
 
 /// Where `return` goes in a function compiled into its caller: the label
@@ -90,9 +90,9 @@ pub(super) struct Ctx {
 /// whose `return` ends it), and how many frames were open outside it.
 #[derive(Clone, Copy)]
 pub(super) struct Inline {
-    label: u32,
-    result: Option<u32>,
-    frames: usize,
+    pub(super) label: u32,
+    pub(super) result: Option<u32>,
+    pub(super) frames: usize,
 }
 
 /// An Iter's code being compiled for `consumer`, and the code around it.
@@ -103,7 +103,7 @@ pub(super) struct Expansion {
 
 impl FnGen {
     /// Put `ctx` in place, giving back the one it replaces.
-    fn swap_ctx(&mut self, ctx: Ctx) -> Ctx {
+    pub(super) fn swap_ctx(&mut self, ctx: Ctx) -> Ctx {
         Ctx {
             scopes: std::mem::replace(&mut self.scopes, ctx.scopes),
             loops: std::mem::replace(&mut self.loops, ctx.loops),
