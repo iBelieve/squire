@@ -18,9 +18,11 @@ let OWN_HEADERS = [
     "host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer", "expect",
 ]
 
-/// The bytes that go before its body. The connection closes after the
-/// response. An error if the method, the URL or a header is not one that
-/// HTTP can send, or the body is one the method does not have.
+/// The bytes that go before its body. The server may keep the
+/// connection open for another request after its response
+/// (`ResponseReader.leaves_open`). An error if the method, the URL or a
+/// header is not one that HTTP can send, or the body is one the method does
+/// not have.
 pub fn Request.head(self) -> Result<Bytes, Str> {
     if !is_token(self.method) {
         return Err("a bad method: {printable(self.method)}")
@@ -56,8 +58,14 @@ pub fn Request.head(self) -> Result<Bytes, Str> {
     if self.body.len() > 0 || may_have_body {
         out.push("Content-Length: {self.body.len()}\r\n")
     }
-    out.push("Connection: close\r\n\r\n")
+    out.push("\r\n")
     Ok(bytes(out.to_str()))
+}
+
+/// Whether sending it twice does what sending it once does (RFC 9110,
+/// section 9.2.2).
+pub fn Request.may_repeat(self) -> Bool {
+    self.method != "POST" && self.method != "PATCH"
 }
 
 fn Request.has(self, name: Str) -> Bool {
@@ -80,7 +88,7 @@ let HOST = "HTTP/1.1\r\nHost: squire.test:8443\r\n"
 let USUAL = "User-Agent: Squire\r\nAccept: */*\r\n"
 
 test "a request says where it goes and who sends it" {
-    assert_eq(written("GET", [], "")?, "GET /hello {HOST}{USUAL}Connection: close\r\n\r\n")
+    assert_eq(written("GET", [], "")?, "GET /hello {HOST}{USUAL}\r\n")
 }
 
 test "a port of 443 is not named" {
@@ -92,7 +100,7 @@ test "a port of 443 is not named" {
 test "a body comes with its length in bytes, and headers replace the usual ones" {
     assert_eq(
         written("POST", [("Content-Type", "text/plain"), ("accept", "text/html"), ("User-Agent", "me")], "hé")?,
-        "POST /hello {HOST}Content-Type: text/plain\r\naccept: text/html\r\nUser-Agent: me\r\nContent-Length: 3\r\nConnection: close\r\n\r\n",
+        "POST /hello {HOST}Content-Type: text/plain\r\naccept: text/html\r\nUser-Agent: me\r\nContent-Length: 3\r\n\r\n",
     )
 }
 
@@ -130,4 +138,11 @@ test "a URL made by hand is checked too" {
     let url = Url { host: "h\r\nX: y", port: 443, path: "/" }
     let request = Request { method: "GET", url: url, headers: [], body: bytes(0) }
     assert_eq(request.head(), Err("not a host name: h??X: y"))
+}
+
+test "only what may happen twice may be sent twice" {
+    let url = Url.parse("https://squire.test/")?
+    for (method, may) in [("GET", true), ("HEAD", true), ("PUT", true), ("DELETE", true), ("POST", false), ("PATCH", false)] {
+        assert_eq(Request { method: method, url: url, headers: [], body: bytes(0) }.may_repeat(), may)
+    }
 }
