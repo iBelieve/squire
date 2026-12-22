@@ -320,6 +320,7 @@ mod tests {
             "drivers/usb-keyboard.sq",
             "drivers/pi-ethernet.sq",
             "drivers/pi-rng.sq",
+            "drivers/pi-sd-card",
         ] {
             let source = load(&repo().join(file)).unwrap();
             let (_, _, desc, names) =

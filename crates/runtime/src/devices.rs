@@ -458,7 +458,7 @@ impl irq::HostLine for Guest {
 
 #[cfg(test)]
 mod tests {
-    use super::{Claim, Device, DeviceIo, Interrupt, Kind, Register};
+    use super::{Claim, Device, DeviceIo, Interrupt, Kind, MAX_EACH, Register, check_len};
     use core::sync::atomic::{AtomicU32, Ordering};
     use squire_sched::Signal;
 
@@ -550,6 +550,16 @@ mod tests {
             err.starts_with("its import port does not say which device it is for"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn data_moves_in_whole_registers_and_not_too_much_at_once() {
+        for len in [0, 4, 512, 4 * MAX_EACH] {
+            assert!(check_len(&DEVICE, len).is_ok(), "{len}");
+        }
+        for len in [1, 511, 4 * MAX_EACH + 4] {
+            assert!(check_len(&DEVICE, len).is_err(), "{len}");
+        }
     }
 
     #[test]

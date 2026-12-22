@@ -120,6 +120,7 @@ squire_files=(
     services/network/drivers/virtio-net.wasm=drivers/virtio-net.sq
     services/network/drivers/pi-ethernet.wasm=drivers/pi-ethernet.sq
     services/storage/drivers/virtio-blk.wasm=drivers/virtio-blk.sq
+    services/storage/drivers/pi-sd-card.wasm=drivers/pi-sd-card
     services/shell/drivers/pl011.wasm=drivers/pl011.sq
     services/shell/drivers/usb-keyboard.wasm=drivers/usb-keyboard.sq
     services/shell/shell.wasm=system/shell

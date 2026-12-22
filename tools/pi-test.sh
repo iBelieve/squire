@@ -7,14 +7,16 @@
 # off. (QEMU does not run the real firmware: it loads the files itself and
 # answers the kernel's requests for a framebuffer.) Three machines:
 #
-# - The first must follow system/boot.graph to its end, and leave out what
-#   needs a device that is not there: the disk, and virtio's network and
-#   entropy. Its own network card has a network (tools/pi-net-peer.py), where
+# - The first has the card in its slot. It must follow system/boot.graph to
+#   its end, and leave out what needs a device that is not there: virtio's
+#   disk, network and entropy. It must keep a file on the card, in Squire's
+#   partition and nowhere else. Its own network card has a network (tools/pi-net-peer.py), where
 #   it must get an address. The test types into the shell on a USB keyboard,
 #   which is plugged into a hub, as everything is on the real board; the
 #   screen must show the same lines as the serial console, and so must
 #   tools/pi-log.py, over the network.
-# - The second hangs, and its watchdog must restart it.
+# - The second has no card, which must not keep it from starting. Then it
+#   hangs, and its watchdog must restart it.
 # - The third has an option that makes its kernel panic. tools/pi-log.py must
 #   show that, and be able to restart it.
 #
@@ -50,6 +52,18 @@ cleanup() {
 trap cleanup EXIT
 SQUIRE_CMDLINE="log-to-network restart-from-network" "$root/tools/make-pi-card.sh" "$work/card.img"
 mcopy -i "$work/card.img@@1M" ::/kernel8.img ::/squire.img ::/bcm2711-rpi-4-b.dtb ::/cmdline.txt "$work/"
+# The slot takes cards of whole powers of 2. (The image is smaller than the
+# card on a real board too.)
+truncate -s 4G "$work/card.img"
+# Where Squire's partition is: after the boot partition, to the last MiB.
+storage_mib=513
+storage_size_mib=256
+# What is on the card but for that.
+others() {
+    head -c "${storage_mib}M" "$work/card.img" | sha256sum
+    tail -c "+$((((storage_mib + storage_size_mib) << 20) + 1))" "$work/card.img" | head -c 16M | sha256sum
+}
+others_before=$(others)
 
 # Boot a Raspberry Pi with the serial log $1, the kernel's options $2, and
 # more arguments for QEMU.
@@ -99,12 +113,13 @@ pi_log=$!
 started+=("$pi_log")
 boot "$log" "$(cat "$work/cmdline.txt")" -initrd "$work/squire.img" "${network[@]}" \
     -global bcm2835-fb.xres=1920 -global bcm2835-fb.yres=1080 \
+    -drive "if=sd,format=raw,file=$work/card.img" \
     -device qemu-xhci,bus=pcie.1 -device usb-hub,port=1 -device usb-kbd,port=1.3 \
     -qmp "unix:$work/qmp.sock,server=on,wait=off"
 first=$!
 
 wait_for "$log" "squire> "
-"$root/tools/type-keys.py" "$work/qmp.sock" 'echo Typed onn\b a "USB" keyboard!\nrandom 4\nfetch https://example.com/\nuptime\n'
+"$root/tools/type-keys.py" "$work/qmp.sock" 'echo Typed onn\b a "USB" keyboard!\nrandom 4\nwrite pi.txt on the card\ncat pi.txt\nfetch https://example.com/\nuptime\n'
 wait_for "$log" 'Typed on a "USB" keyboard!'
 wait_for "$log" "up 0:00:[0-9]{2}"
 for line in \
@@ -114,6 +129,10 @@ for line in \
     "screen: 120 columns, 33 rows" \
     "usb: a controller, interrupt 175" \
     "\[pl011\] PL011 driver ready" \
+    "sd-card: a slot, interrupt 158" \
+    "\[pi-sd-card\] SD card driver ready: 256 MiB for Squire, on a card of 4096 MiB" \
+    "\[store\] opened the disk \(256 MiB\)" \
+    "on the card" \
     "ethernet: a port, interrupt 189" \
     "\[pi-rng\] random number generator ready" \
     "\[pi-ethernet\] Ethernet driver ready: MAC 52:54:00:12:34:56, .*" \
@@ -155,9 +174,25 @@ stop() {
 }
 stop "$pi_log" "$first" "$first_network"
 
+# The file is on the card, in a file system that is whole once its journal
+# is done, as Linux does when it mounts it, and the rest of the card is as it
+# was.
+[[ "$(others)" == "$others_before" ]] || fail "something wrote to the card outside Squire's partition"
+PATH="$PATH:/sbin:/usr/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/opt/e2fsprogs/sbin"
+dd if="$work/card.img" of="$work/storage.img" bs=1M skip="$storage_mib" count="$storage_size_mib" conv=sparse status=none
+e2fsck -y -E journal_only "$work/storage.img" >"$work/e2fsck" 2>&1 || [[ $? -eq 1 ]] ||
+    fail "e2fsck could not do the journal of the card's file system: $(cat "$work/e2fsck")"
+e2fsck -fn "$work/storage.img" >"$work/e2fsck" 2>&1 ||
+    fail "the card's file system is damaged: $(cat "$work/e2fsck")"
+blob=$(debugfs -R "cat /squire/zones/user/pi.txt" "$work/storage.img" 2>/dev/null | tail -n 1 | cut -d' ' -f1)
+[[ "$(debugfs -R "cat /squire/blobs/${blob:0:2}/$blob" "$work/storage.img" 2>/dev/null)" == "on the card" ]] ||
+    fail "the file the shell wrote is not on the card"
+
 # The kernel's first line comes again after the hang.
 wait_for "$log.hang" "hanging, as test-hang-after says"
 wait_for "$log.hang" "$banner" 2
+grep -qF "there is no SD card that works: the SD card does not answer" "$log.hang" ||
+    fail "the machine without a card does not say so" "$log.hang"
 
 connect "$work/panic"
 boot "$log.panic" "log-to-network restart-from-network test-hang-after=never" "${network[@]}"
@@ -167,4 +202,4 @@ wait_for "$log.panic" "kernel panic.*"
 wait_for "$log.panic" "$banner" 2
 grep -q "kernel panic" "$work/log" || fail "tools/pi-log.py does not show the panic" "$log.panic"
 
-echo "PASS: an emulated Raspberry Pi 4 boots, takes typing, sends its log, and restarts (serial log: $log)"
+echo "PASS: an emulated Raspberry Pi 4 boots, takes typing, keeps a file on its SD card, sends its log, and restarts (serial log: $log)"

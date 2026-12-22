@@ -2,14 +2,16 @@
 //
 // It is one of the kind that the SD Association's "SD Host Controller
 // Simplified Specification" 3.00 describes ("SDHCI"), as in most computers.
-// The chapters here are of that document. This one is the Raspberry Pi 4's:
-// its registers can only be written 32 bits at a time, so what the document
-// has as two registers of 16 bits is one here.
+// This one is the Raspberry Pi 4's: its registers can only be written 32 bits
+// at a time, so what the document has as two registers of 16 bits is one
+// here.
 //
 // It could move sectors to and from memory by itself, but the kernel does
 // not let the driver tell it an address (kernel/src/devices.rs), so every
 // byte goes through the driver.
 use squire:hw/Device for "dt:brcm,bcm2711-emmc2"
+use @/card/Card
+use @/storage/example
 
 pub let SECTOR = 512
 
@@ -59,6 +61,10 @@ let THEN_STOP = 1 << 2
 let READS = 1 << 4
 let SEVERAL = 1 << 5
 let HAS_DATA = 1 << 21
+
+// The command that ends a transfer, and what tells the controller that.
+let STOP = 12
+let ABORTS = 0b11 << 22
 
 /// What the card answers a command with: nothing, 32 bits, 32 bits without a
 /// checksum, 128 bits, or 32 bits and then it can be busy for a while.
@@ -136,7 +142,8 @@ pub fn Host.command(self, index: Int, argument: U32, answer: Int) -> Result<List
 }
 
 fn Host.try_command(self, index: Int, argument: U32, answer: Int) -> Result<List<U32>, Str> {
-    self.send(index, argument, answer << 16)?
+    let aborts = if index == STOP { ABORTS } else { 0 }
+    self.send(index, argument, answer << 16 | aborts)?
     if answer == THEN_BUSY {
         self.wait_for(OVER)?
     }
@@ -197,7 +204,7 @@ fn Host.stop_if_failed<T>(self, own result: Result<T, Str>) -> Result<T, Str> {
     if let Err(_) = result {
         self.reset(RESET_LINES)?
         // It fails if the card stopped by itself, which is as good.
-        let _ = self.command(12, argument: u32(0), answer: THEN_BUSY)
+        let _ = self.command(STOP, argument: u32(0), answer: THEN_BUSY)
     }
     result
 }
@@ -280,7 +287,8 @@ pub fn Host.pause(self, ns: Int) {
 
 /// A controller with a card in it, which does each command as it is sent.
 fake Device {
-    /// The card's sectors that were written, by their number.
+    /// The card's sectors that were written, by their number. The others are
+    /// zeros, but for the first three, which say what partitions it has.
     var stored: Map<Int, Bytes> = Map()
     /// Whether there is a card.
     var present = true
@@ -290,6 +298,8 @@ fake Device {
     var protected = false
     /// The next sector that moves fails with these bits.
     var fails = u32(0)
+    /// The next command that moves data never gets anywhere.
+    var stuck = false
     /// What the card says of its state after a write.
     var status = u32(0x900)
     /// The commands it got.
@@ -353,7 +363,10 @@ fake Device {
 
     fn Registers.read_bytes(self, offset: U32, len: U32) -> Bytes {
         assert(offset == DATA && int(len) == SECTOR && left > 0, "nothing to read")
-        let data = bytes(stored.get(at).unwrap_or(bytes(SECTOR)))
+        let data = match stored.get(at) {
+            Some(written) => bytes(written),
+            None => if at < 3 { example(1)[at * SECTOR..(at + 1) * SECTOR] } else { bytes(SECTOR) },
+        }
         Device.moved(CAN_READ)
         data
     }
@@ -422,7 +435,81 @@ fake Device {
         at = if old { int(argument) / SECTOR } else { int(argument) }
         left = blocks
         let event = if index < 20 { CAN_READ } else { CAN_WRITE }
-        happened = happened | (if fails != 0 { fails } else { event })
+        happened = happened | (if stuck { u32(0) } else if fails != 0 { fails } else { event })
         fails = u32(0)
     }
+}
+
+/// `count` sectors of data, no two of which are the same.
+fn pattern(count: Int) -> Bytes {
+    var data = bytes(count * SECTOR)
+    for i in 0..data.len() { data[i] = u8(i % 251) }
+    data
+}
+
+test "what is written is read back, and nothing around it changes" {
+    let card = Card.start()?
+    assert_eq(card.sectors, 16 * 1024 * 1024)
+    assert(!card.read_only, "nothing protects it")
+    for (sector, count) in [(7, 1), (100, 128), (card.sectors - 2, 2)] {
+        card.write(sector, pattern(count))?
+        assert_eq(card.read(sector: sector, count: count)?, pattern(count))
+    }
+    assert_eq(stored.len(), 131)
+    assert_eq(card.read(sector: 6, count: 1)?, bytes(SECTOR))
+}
+
+test "an old card counts in bytes" {
+    old = true
+    let card = Card.start()?
+    assert_eq(card.sectors, 2 * 1024 * 1024)
+    card.write(card.sectors - 2, pattern(2))?
+    assert_eq(card.read(sector: card.sectors - 2, count: 2)?, pattern(2))
+    assert_eq(stored.keys().to_list(), [card.sectors - 2, card.sectors - 1])
+}
+
+test "a card can be protected" {
+    protected = true
+    assert(Card.start()?.read_only, "the card says so")
+}
+
+test "without a card, it does not start" {
+    present = false
+    match Card.start() {
+        Ok(_) => assert(false, "it started"),
+        Err(why) => assert_eq(why, "there is no SD card that works: the SD card does not answer"),
+    }
+}
+
+test "after a transfer that failed, the card is told to stop, and the next one works" {
+    let card = Card.start()?
+    for (bits, why) in [(1 << 21, "the SD card failed (error 32)"), (1 << 16, "the SD card does not answer")] {
+        fails = u32(bits)
+        assert_eq(card.read(sector: 7, count: 2), Err(why))
+        assert_eq(commands[commands.len() - 1], 12)
+        fails = u32(bits)
+        assert_eq(card.write(7, pattern(2)), Err(why))
+        assert_eq(stored.len(), 0)
+    }
+    card.write(7, pattern(2))?
+    assert_eq(card.read(sector: 7, count: 2)?, pattern(2))
+}
+
+test "a card that never says it is through does not hang the driver" {
+    let card = Card.start()?
+    stuck = true
+    assert_eq(card.read(sector: 7, count: 1), Err("the SD card takes too long"))
+}
+
+test "a write is over only once the card says it went well" {
+    let card = Card.start()?
+    // It could not write.
+    status = u32(1) << 19 | 0x900
+    match card.write(7, pattern(1)) {
+        Ok(_) => assert(false, "it was written"),
+        Err(why) => assert(why.contains("could not write"), why),
+    }
+    // It is still at it.
+    status = u32(0xe00)
+    assert_eq(card.write(7, pattern(1)), Err("the SD card does not finish writing"))
 }

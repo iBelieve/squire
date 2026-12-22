@@ -34,3 +34,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
+
+## The Raspberry Pi 4's SD card (`drivers/pi-sd-card`)
+
+- Let Squire's partition fill the card. It has the size of the image it came in, 256 MiB.
+- Use a card that is put in after the driver started. It only looks once.
+- Run the card's clock at more than 25 MHz, and have the controller move the data (DMA) with the kernel in charge of the memory. The driver copies every byte now.
+- Try a transfer again when it fails. A bad contact can spoil one now and then.
