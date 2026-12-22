@@ -7,6 +7,10 @@
 //! /// A contract only: signatures, for others to implement.
 //! interface Archive {
 //!     fn keep(item: Item)
+//!
+//!     /// A box of items: a WIT resource, with no fields here.
+//!     resource Box
+//!     fn Box.add(self, item: Item) -> Result<Nil, Str>
 //! }
 //!
 //! /// A contract the file defines and serves: its types and its code.
@@ -39,12 +43,13 @@
 //! name (`record Todos {}`), its types top-level types, and its functions
 //! static functions of that type (`fn Todos.add`), so the file calls them
 //! as its clients do, `Todos.add(text)`. A class or resource in a
-//! `provide` block is a WIT resource, its functions (`fn List.add`, which
-//! keep their names) the resource's: `new` its constructor, one with
-//! `self` a method, any other a static function; a resource's own `drop`
-//! is not the contract's. A signature in an `interface`
-//! gets a body that is never run, so the checker reads its types. Line
-//! numbers stay the same.
+//! `provide` block, or a resource in an `interface`, is a WIT resource, its
+//! functions (`fn List.add`, which keep their names) the resource's: `new`
+//! its constructor, one with `self` a method, any other a static function;
+//! a resource's own `drop` is not the contract's. A signature in an
+//! `interface` gets a body that is never run, so the checker reads its
+//! types, and a resource there gets no fields: whoever serves it has them.
+//! Line numbers stay the same.
 
 use crate::ast::{Block, FnDef, StmtKind, TypeBody, TypeDef, TypeExpr};
 use crate::lexer::{Tok, Token, lex};
@@ -207,6 +212,46 @@ fn closing(tokens: &[Token], open: usize) -> Option<usize> {
     None
 }
 
+/// The index of the token that ends a function's signature, whose
+/// parameters close at `params_end`: past the result type, its body's `{`,
+/// the line's end, or the block's `close`.
+fn signature_end(tokens: &[Token], params_end: usize, close: usize) -> usize {
+    let mut k = params_end + 1;
+    while k < close {
+        match tokens[k].tok {
+            Tok::LParen | Tok::LBracket => k = closing(tokens, k).unwrap_or(close),
+            Tok::LBrace | Tok::Newline | Tok::Semi => break,
+            _ => {}
+        }
+        k += 1;
+    }
+    k.min(close)
+}
+
+/// What goes at the end of a contract's signature (its parameters from
+/// `open` to `end`, all of it to `k`), so that the checker reads its types:
+/// a body, never run, that calls the function itself, as `call`.
+fn stand_in(tokens: &[Token], open: usize, end: usize, k: usize, call: &str) -> String {
+    let mut args = Vec::new();
+    for p in open + 1..end {
+        if let (Tok::Ident(a), Some(Tok::Colon)) = (&tokens[p].tok, tokens.get(p + 1).map(|t| &t.tok))
+            && matches!(
+                tokens[p - 1].tok,
+                Tok::LParen | Tok::Comma | Tok::Newline | Tok::Own
+            )
+        {
+            args.push(a.to_string());
+        }
+    }
+    // With no result, it returns Nil, not what the call of itself would
+    // make it.
+    let result = match (end..k).any(|p| tokens[p].tok == Tok::Arrow) {
+        true => "",
+        false => " -> Nil",
+    };
+    format!("{result} {{ {call}({}) }}", args.join(", "))
+}
+
 /// Take a package file's blocks out of `body` (the file, its header
 /// lines blanked): see the module's documentation.
 pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
@@ -227,6 +272,9 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
     };
     // The functions of `interface` blocks, which nothing here serves.
     let mut contracts: Vec<(String, String)> = Vec::new();
+    // Their resources, each with its block's name, and the blocks' lines.
+    let mut contract_resources: Vec<(String, String)> = Vec::new();
+    let mut contract_lines = Vec::new();
     let mut depth = 0;
     let mut i = 0;
     while i < tokens.len() {
@@ -363,11 +411,11 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     let (Tok::Ident(ty), Tok::Ident(f)) = (&tokens[j + 1].tok, &tokens[j + 3].tok) else {
                         unreachable!("matched above")
                     };
-                    if !matches!(block.kind, Kind::Provide) {
+                    if matches!(block.kind, Kind::Serves(_)) {
                         return err(
                             token.line,
                             &format!(
-                                "{ty}.{f}: only a provide block defines and serves a class or resource (a WIT resource) yet"
+                                "{ty}.{f}: a provide block cannot serve the resources of another package's interface yet"
                             ),
                         );
                     }
@@ -382,14 +430,47 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     let Some(params_end) = closing(&tokens, params_open) else {
                         return err(token.line, "the parameters have no closing )");
                     };
-                    let Some(body_open) = (params_end + 1..close).find(|&k| tokens[k].tok == Tok::LBrace)
-                    else {
-                        return err(
-                            token.line,
-                            &format!("{ty}.{f} has no body: a provide block serves its functions"),
-                        );
-                    };
-                    j = closing(&tokens, body_open).unwrap_or(close) + 1;
+                    let k = signature_end(&tokens, params_end, close);
+                    let has_body = k < close && tokens[k].tok == Tok::LBrace;
+                    match (&block.kind, has_body) {
+                        (Kind::Contract, true) => {
+                            return err(
+                                token.line,
+                                &format!(
+                                    "an interface is a contract, so {ty}.{f} has no body here: to define and serve it, write provide {name} {{ ... }}"
+                                ),
+                            );
+                        }
+                        (Kind::Contract, false) => {
+                            if &**f == "drop" {
+                                return err(
+                                    token.line,
+                                    &format!(
+                                        "{ty}.drop is not the contract's: a {ty} drops when its handle goes, and whoever serves it says what that does"
+                                    ),
+                                );
+                            }
+                            let first = match tokens[params_open + 1].tok {
+                                Tok::Own => params_open + 2,
+                                _ => params_open + 1,
+                            };
+                            let method = matches!(&tokens[first].tok, Tok::Ident(p) if &**p == "self");
+                            let call = match method {
+                                true => format!("self.{f}"),
+                                false => format!("{ty}.{f}"),
+                            };
+                            let body = stand_in(&tokens, params_open, params_end, k, &call);
+                            edits.push((tokens[k].pos, tokens[k].pos, body));
+                            j = k;
+                        }
+                        (_, false) => {
+                            return err(
+                                token.line,
+                                &format!("{ty}.{f} has no body: a provide block serves its functions"),
+                            );
+                        }
+                        (_, true) => j = closing(&tokens, k).unwrap_or(close) + 1,
+                    }
                     continue;
                 }
                 Tok::Fn => {
@@ -416,17 +497,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     let Some(params_end) = closing(&tokens, params_open) else {
                         return err(token.line, "the parameters have no closing )");
                     };
-                    // Past the result type, to the body's `{` or the
-                    // line's end.
-                    let mut k = params_end + 1;
-                    while k < close {
-                        match tokens[k].tok {
-                            Tok::LParen | Tok::LBracket => k = closing(&tokens, k).unwrap_or(close),
-                            Tok::LBrace | Tok::Newline | Tok::Semi => break,
-                            _ => {}
-                        }
-                        k += 1;
-                    }
+                    let k = signature_end(&tokens, params_end, close);
                     let has_body = k < close && tokens[k].tok == Tok::LBrace;
                     match (&block.kind, has_body) {
                         (Kind::Contract, true) => {
@@ -438,31 +509,9 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                             );
                         }
                         (Kind::Contract, false) => {
-                            // A body the checker reads, never run: a call
-                            // of itself.
-                            let mut args = Vec::new();
-                            for p in params_open + 1..params_end {
-                                if let (Tok::Ident(a), Some(Tok::Colon)) =
-                                    (&tokens[p].tok, tokens.get(p + 1).map(|t| &t.tok))
-                                    && matches!(
-                                        tokens[p - 1].tok,
-                                        Tok::LParen | Tok::Comma | Tok::Newline | Tok::Own
-                                    )
-                                {
-                                    args.push(a.to_string());
-                                }
-                            }
-                            // With no result, it returns Nil, not what the
-                            // call of itself would make it.
-                            let result = match (params_end..k).any(|p| tokens[p].tok == Tok::Arrow) {
-                                true => "",
-                                false => " -> Nil",
-                            };
-                            edits.push((
-                                tokens[k].pos,
-                                tokens[k].pos,
-                                format!("{result} {{ {name}.{f}({}) }}", args.join(", ")),
-                            ));
+                            let call = format!("{name}.{f}");
+                            let body = stand_in(&tokens, params_open, params_end, k, &call);
+                            edits.push((tokens[k].pos, tokens[k].pos, body));
                             contracts.push((name.clone(), f.to_string()));
                             j = k;
                         }
@@ -524,10 +573,10 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     continue;
                 }
                 Tok::Class | Tok::Resource => {
-                    if !matches!(block.kind, Kind::Provide) {
+                    if matches!(block.kind, Kind::Serves(_)) {
                         return err(
                             token.line,
-                            "only a provide block defines and serves a class or resource (a WIT resource) yet: an interface block holds records and enums",
+                            "a provide block cannot serve the resources of another package's interface yet",
                         );
                     }
                     let Some(Tok::Ident(ty)) = tokens.get(j + 1).map(|t| &t.tok) else {
@@ -537,6 +586,29 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     exports.types.push((ty.clone(), index));
                     exports.lines.insert(ty.clone(), token.line);
                     doc(&mut exports, ty.clone(), token.line);
+                    if matches!(block.kind, Kind::Contract) {
+                        if token.tok == Tok::Class {
+                            return err(
+                                token.line,
+                                &format!(
+                                    "an interface hands out a {ty} as a handle, so write resource {ty}: whoever serves it can make it a class"
+                                ),
+                            );
+                        }
+                        if !matches!(tokens[j + 2].tok, Tok::Newline | Tok::Semi | Tok::RBrace) {
+                            return err(
+                                token.line,
+                                &format!(
+                                    "an interface is a contract, so its resource is only a name, resource {ty}, and its functions, like fn {ty}.close(self): its fields are for whoever serves it"
+                                ),
+                            );
+                        }
+                        let end = tokens[j + 1].pos + ty.len();
+                        edits.push((end, end, " {}".into()));
+                        contract_resources.push((ty, name.clone()));
+                        j += 2;
+                        continue;
+                    }
                     // Its fields are its own: a WIT resource has none.
                     let Some(type_open) = (j + 2..close).find(|&k| tokens[k].tok == Tok::LBrace) else {
                         return err(token.line, &format!("expected {{ after {ty}"));
@@ -558,13 +630,31 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
         if block.fns.is_empty() && block.methods.is_empty() && block.served() {
             return err(line, &format!("provide {head} has no functions to serve"));
         }
+        if matches!(block.kind, Kind::Contract) {
+            contract_lines.push(line..=tokens[close].line);
+        }
         exports.interfaces.push(block);
         i = close + 1;
     }
     // A contract's function has no code here, so the file cannot call it.
-    if !contracts.is_empty()
+    if !(contracts.is_empty() && contract_resources.is_empty())
         && let Some(all) = code_tokens(body)
     {
+        // Nor has it any of a contract's resources: only contracts name
+        // them.
+        for t in &all {
+            if let Tok::Ident(ty) = &t.tok
+                && let Some((_, iface)) = contract_resources.iter().find(|(r, _)| **r == **ty)
+                && !contract_lines.iter().any(|lines| lines.contains(&t.line))
+            {
+                return err(
+                    t.line,
+                    &format!(
+                        "{ty} is a resource of a contract only (interface {iface}): nothing here serves it, so only an interface block can name it"
+                    ),
+                );
+            }
+        }
         for w in all.windows(3) {
             if let (Tok::Ident(ty), Tok::Dot, Tok::Ident(f)) = (&w[0].tok, &w[1].tok, &w[2].tok)
                 && contracts.iter().any(|(c, g)| **c == **ty && **g == **f)
@@ -948,6 +1038,11 @@ impl<'a> Contract<'a> {
         if !def.generics.is_empty() {
             return Err(at("an exported function cannot be generic".into()));
         }
+        if def.params.iter().any(|p| &*p.name == "self" && p.own) {
+            return Err(at(
+                "self is own, but a WIT method only borrows it: make it a function of the interface that takes one".into(),
+            ));
+        }
         let mut params = Vec::new();
         for p in def.params.iter().filter(|p| &*p.name != "self") {
             let Some(ty) = &p.ty else {
@@ -1078,8 +1173,14 @@ pub fn wit(
                     .is_some();
             if !ours {
                 return Err(format!(
-                    "line {line}: {ty}.{f}: a function of a type in provide {} is one of its own classes or resources (a WIT resource)",
-                    iface.name
+                    "line {line}: {ty}.{f}: a function of a type in {} {} is one of its own {} (a WIT resource)",
+                    if iface.served() { "provide" } else { "interface" },
+                    iface.name,
+                    if iface.served() {
+                        "classes or resources"
+                    } else {
+                        "resources"
+                    },
                 ));
             }
         }

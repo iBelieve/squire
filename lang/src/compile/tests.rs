@@ -1729,8 +1729,23 @@ interface shapes {
 interface archive {
   use points.{point};
 
+  /// A shelf of points: whoever serves it says what it holds.
+  resource shelf {
+    constructor(name: string);
+    /// Put `p` on it.
+    put: func(p: point) -> result<_, string>;
+    /// Move what is on `other` here, and give both back as one.
+    merge: func(other: borrow<shelf>, last: shelf) -> shelf;
+    clear: func();
+    all: static func() -> list<shelf>;
+  }
+
   /// Keep `p`; whether there was room.
   keep: func(p: point, why: option<string>) -> bool;
+
+  find: func(name: string) -> result<shelf, string>;
+
+  burn: func(shelves: list<shelf>);
 }
 ";
     let wit = file.wit.unwrap();
@@ -1799,7 +1814,39 @@ fn a_package_file_is_checked() {
         ),
         (
             "interface P {\n    class C { var x: Int }\n}\n",
-            "only a provide block defines and serves a class or resource",
+            "line 3: an interface hands out a C as a handle, so write resource C",
+        ),
+        (
+            "interface P {\n    resource R { x: Int }\n}\n",
+            "line 3: an interface is a contract, so its resource is only a name, resource R,",
+        ),
+        (
+            "interface P {\n    resource R\n    fn R.f(self) -> Int { 1 }\n}\n",
+            "line 4: an interface is a contract, so R.f has no body here",
+        ),
+        (
+            "interface P {\n    resource R\n    fn R.drop(self)\n}\n",
+            "line 4: R.drop is not the contract's",
+        ),
+        (
+            "interface P {\n    resource R\n    fn R.f(own self)\n}\n",
+            "line 4: R.f: self is own, but a WIT method only borrows it",
+        ),
+        (
+            "interface P {\n    resource R\n    fn R.new() -> Result<R, Str>\n}\n",
+            "R(...) makes a R, so R.new returns one",
+        ),
+        (
+            "interface P {\n    record R { x: Int }\n    fn R.f(self) -> Int\n}\n",
+            "line 4: R.f: a function of a type in interface P is one of its own resources (a WIT resource)",
+        ),
+        (
+            "interface P {\n    resource R\n}\nprovide Q {\n    fn f(r: R) {}\n}\n",
+            "line 6: R is a resource of a contract only (interface P): nothing here serves it",
+        ),
+        (
+            "provide test:abi/Swapper {\n    resource R { x: Int }\n    fn swap() {}\n}\n",
+            "a provide block cannot serve the resources of another package's interface yet",
         ),
         (
             "provide P {\n    record R { x: Int }\n    fn R.f(self) -> Int { 1 }\n    fn g() {}\n}\n",

@@ -1,0 +1,100 @@
+package squire:net@0.1.0
+
+/// TCP and UDP over IPv4, as the network stack serves them.
+///
+/// The stack serves all its callers, one call at a time. So no call holds
+/// it for long: a call that waits for the network waits a slice of time
+/// (50 ms) at most, and returns empty-handed if nothing came; the caller
+/// calls again until its own deadline. Errors are messages, as for the
+/// network driver's `squire:ethernet/Link` (system/ethernet.sq).
+interface Sockets {
+    /// An IPv4 address, `a.b.c.d`.
+    record Ipv4Address { a: U8, b: U8, c: U8, d: U8 }
+
+    /// What DHCP gave the stack.
+    record Settings {
+        address: Ipv4Address,
+        /// The network's prefix length (24 for a /24).
+        prefix_len: U8,
+        gateway: Option<Ipv4Address>,
+        dns_servers: List<Ipv4Address>,
+    }
+
+    /// The stack's settings, once DHCP gave it some: none if it has none
+    /// yet, after waiting a slice for them.
+    fn current_settings() -> Result<Option<Settings>, Str>
+
+    /// A TCP connection. Dropping it closes it.
+    resource TcpConnection
+
+    /// Whether it is established, after waiting a slice for it. An error
+    /// if it never will be: refused, reset, or timed out.
+    fn TcpConnection.established(self) -> Result<Bool, Str>
+
+    /// Queue `bytes` to send, and return how many fit: none if there was
+    /// no room, after waiting a slice for some.
+    fn TcpConnection.send(self, bytes: Bytes) -> Result<U32, Str>
+
+    /// Up to `max` bytes that arrived, after waiting a slice for some
+    /// (empty if none came). None once the peer has closed its side and
+    /// every byte it sent has been read.
+    fn TcpConnection.receive(self, max: U32) -> Result<Option<Bytes>, Str>
+
+    /// Close the sending side, once everything queued is sent.
+    fn TcpConnection.close(self) -> Result<Nil, Str>
+
+    /// Start connecting to `address` on `port`, from a fresh local port.
+    /// `established` says when it is connected.
+    fn tcp_connect(address: Ipv4Address, port: U16) -> Result<TcpConnection, Str>
+
+    /// A datagram, with where it came from.
+    record Datagram {
+        address: Ipv4Address,
+        port: U16,
+        data: Bytes,
+    }
+
+    /// A UDP socket, on a local port of its own.
+    resource UdpSocket
+
+    /// Send `data` to `address` on `port`.
+    fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str>
+
+    /// A datagram that arrived, after waiting a slice for one.
+    fn UdpSocket.receive_from(self) -> Result<Option<Datagram>, Str>
+
+    /// A UDP socket on a fresh local port.
+    fn udp_bind() -> Result<UdpSocket, Str>
+}
+
+/// The one way out: TLS connections to the hosts a component was granted,
+/// by name (the network milestone).
+///
+/// Egress looks names up (DNS) and does TLS itself, so its clients never
+/// see an address or a key, and never send a byte in the clear. Each
+/// client gets an egress instance of its own, whose grants init's graph
+/// gives it: the hosts it may reach. Egress checks a host against them
+/// before it even looks the name up, so a name it was not granted never
+/// leaves the machine.
+interface Egress {
+    /// A TLS connection to a host. Dropping it tells the host we are done,
+    /// as `close` does.
+    resource Connection
+
+    /// Send all of `bytes`.
+    fn Connection.write(self, bytes: Bytes) -> Result<Nil, Str>
+
+    /// The next bytes from the host, waiting for them. None at the end:
+    /// once the host has closed the connection properly (TLS's
+    /// `close_notify`). An error if it closed it any other way, since what
+    /// came may have been cut short.
+    fn Connection.read(self) -> Result<Option<Bytes>, Str>
+
+    /// Tell the host we are done (`close_notify`).
+    fn Connection.close(self) -> Result<Nil, Str>
+
+    /// Connect to `host` on `port` with TLS, and check that it is `host`
+    /// (its certificate, from a root egress trusts). An error if the host is
+    /// not granted, cannot be found or reached, or is not who it says.
+    fn connect(host: Str, port: U16) -> Result<Connection, Str>
+}

@@ -35,6 +35,24 @@ pub fn own_package(source: &Source) -> Result<Option<String>, String> {
     })
 }
 
+/// The packages whose interfaces a package file uses or serves
+/// (`squire:clock`): those whose WIT its own is made with.
+pub fn needs(source: &Source) -> Result<HashSet<String>, String> {
+    let read = source.read(&HashSet::new()).map_err(Wrong::message)?;
+    let blocks = read.exports.iter().flat_map(|e| &e.interfaces);
+    let served = blocks.filter_map(|block| match &block.kind {
+        crate::export::Kind::Serves(one) => Some(one),
+        _ => None,
+    });
+    Ok(read
+        .header
+        .uses()
+        .iter()
+        .chain(served)
+        .map(|one| one.package.clone())
+        .collect())
+}
+
 /// The world of a Squire file, from the WIT `resolve` holds (`packages`
 /// being those a `world` line may name): the world it names, or for a
 /// file with `use` lines, [`APP_WORLD`] with an import of each interface

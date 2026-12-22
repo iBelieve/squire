@@ -23,8 +23,9 @@ arguments back, and check that both print the same.
   names and as itself, and says what two of the imports are for.
 - `package.sq`: a package file that defines its contracts in Squire
   (`package`, `interface Forms`, `provide Points`, and `provide
-  test:abi/Swapper` serving another package's): the test checks the WIT
-  generated from it, then runs it both ways.
+  test:abi/Swapper` serving another package's; `interface Archive` is a
+  contract with a resource, which nothing here serves): the test checks
+  the WIT generated from it, then runs it both ways.
 - `respkg.sq`: a package file whose block defines a class and a resource,
   which become WIT resources (constructor, methods, a static function,
   lent and given): the test checks their WIT, then runs it both ways
