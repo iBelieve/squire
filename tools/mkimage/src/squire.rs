@@ -1,4 +1,5 @@
-//! Squire files as components: a `.sq` file in the image becomes a
+//! Squire files as components: a `.sq` file in the image, or a package
+//! (a folder of them, see `lang::package`), becomes a
 //! component of the WIT world its first line names, or, for a file that
 //! starts with `use` lines, of the console app's world plus the
 //! interfaces they name (see `lang::module`).
@@ -7,16 +8,21 @@
 //! way of `lang::wit`): the component is the file's own WebAssembly GC
 //! code and the compiler's runtime, with no interpreter in it.
 
+use lang::package::Source;
 use std::fs;
 use std::path::{Path, PathBuf};
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
-/// The component for the Squire file `file`, compiled, with the WIT files
-/// in `wit_dir`.
+/// The Squire file or package at `path`, read.
+pub fn load(path: &Path) -> Result<Source> {
+    Source::load(path).map_err(Error::msg)
+}
+
+/// The component for the Squire file or package `file`, compiled, with the
+/// WIT files in `wit_dir`.
 pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
-    let source = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    lang::wit::component(&source, wit_dir).map_err(|e| Error::msg(format!("{}: {e}", file.display())))
+    lang::wit::component(load(file)?, wit_dir).map_err(|e| Error::msg(format!("{}: {e}", file.display())))
 }
 
 /// In CI (`lang::diag::in_ci`), fail if the Squire file `file`, which
@@ -27,22 +33,19 @@ pub fn refuse_todos(file: &Path, wit_dir: Option<&Path>) -> Result<()> {
     if !lang::diag::in_ci() {
         return Ok(());
     }
-    let source = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    if let Some(line) = todos(&source, wit_dir).first() {
-        bail!(
-            "{}:{line}: {} (CI refuses it)",
-            file.display(),
-            lang::diag::TODO_MESSAGE
-        );
+    let source = load(file)?;
+    if let Some(&line) = todos(&source, wit_dir).first() {
+        let (path, line) = source.place_line(line);
+        bail!("{path}:{line}: {} (CI refuses it)", lang::diag::TODO_MESSAGE);
     }
     Ok(())
 }
 
 /// The lines of the `todo()`s in the Squire file `source`: a program, or
 /// a component's file if its WIT is in `wit_dir`.
-fn todos(source: &str, wit_dir: Option<&Path>) -> Vec<u32> {
-    let found = match (lang::module::header(source), wit_dir) {
-        (Ok((lang::module::Header::Program, _)), _) => lang::diag::check_program(source),
+fn todos(source: &Source, wit_dir: Option<&Path>) -> Vec<u32> {
+    let found = match (source.header(), wit_dir) {
+        (Ok(lang::module::Header::Program), _) => lang::diag::check_program(source),
         (Ok(_), Some(wit)) => lang::wit::diagnostics(source, wit).unwrap_or_default(),
         _ => Vec::new(),
     };
@@ -53,8 +56,8 @@ fn todos(source: &str, wit_dir: Option<&Path>) -> Vec<u32> {
         .collect()
 }
 
-/// Write the WIT package of each package file among `files` that defines a
-/// contract (an `interface` or `provide Name` block) to
+/// Write the WIT package of each Squire file or package in `files`, and in
+/// the folders among them, that defines a contract (an `interface` or `provide Name` block) to
 /// `<wit_dir>/gen/NAMESPACE-NAME.wit`, or with `check`, fail if a file there is not
 /// what would be written, or is generated for no package file of `files`.
 pub fn wit(wit_dir: &Path, files: &[PathBuf], check: bool) -> Result<()> {
@@ -69,17 +72,27 @@ fn wit_in(root: &Path, wit_dir: &Path, files: &[PathBuf], check: bool) -> Result
     };
     let gen_dir = wit_dir.join("gen");
     let mut wanted = Vec::new();
+    let mut programs = Vec::new();
     for file in files {
-        let source =
-            fs::read_to_string(root.join(file)).with_context(|| format!("reading {}", file.display()))?;
+        let path = root.join(file);
+        match path.is_dir() {
+            true => programs.extend(lang::package::sources(&path, &|_| false).map_err(Error::msg)?),
+            false => programs.push(path),
+        }
+    }
+    programs.sort();
+    for path in &programs {
+        // As given, for the generated file's header.
+        let file = path.strip_prefix(root).unwrap_or(path);
+        let source = load(path)?;
         let at = |e: String| Error::msg(format!("{}: {e}", file.display()));
-        let (header, _) = lang::module::header(&source).map_err(at)?;
-        let lang::module::Header::Package(package, uses) = header else {
+        let header = source.header().map_err(|e| at(source.locate(e)))?;
+        let lang::module::Header::Package(package, _) = header else {
             continue;
         };
         let (resolve, _) = lang::wit::load_wits_for(&[wit_dir], Some(&package.name)).map_err(at)?;
         let shown = file.display().to_string();
-        let made = lang::wit::package_file(&source, &shown, resolve, &package, &uses).map_err(at)?;
+        let made = lang::wit::package_file(&source, &shown, resolve).map_err(at)?;
         // `squire:todo` -> `squire-todo.wit`: one file per package.
         let path = gen_dir.join(format!("{}.wit", package.name.replace(':', "-")));
         if let Some(wit) = made.wit {
@@ -145,13 +158,16 @@ mod tests {
     #[test]
     fn todos_in_source_files_are_found() {
         let wit = repo().join("wit");
-        assert_eq!(todos("fn f() -> Int {\n  todo()\n}\nprint(1)\n", Some(&wit)), [2]);
-        assert_eq!(todos("print(1)\n", None), Vec::<u32>::new());
+        assert_eq!(
+            todos(&"fn f() -> Int {\n  todo()\n}\nprint(1)\n".into(), Some(&wit)),
+            [2]
+        );
+        assert_eq!(todos(&"print(1)\n".into(), None), Vec::<u32>::new());
         let todo = fs::read_to_string(repo().join("components/todo.sq")).unwrap();
-        assert_eq!(todos(&todo, Some(&wit)), Vec::<u32>::new());
+        assert_eq!(todos(&todo.as_str().into(), Some(&wit)), Vec::<u32>::new());
         let unfinished = todo.replace("        Ok(list(items))\n", "        todo()\n");
         assert_ne!(unfinished, todo);
-        assert_eq!(todos(&unfinished, Some(&wit)).len(), 1);
+        assert_eq!(todos(&unfinished.into(), Some(&wit)).len(), 1);
     }
 
     /// The Squire files in the repository, checked against their worlds
@@ -167,6 +183,7 @@ mod tests {
             "components/pong.sq",
             "drivers/pl011.sq",
             "drivers/virtio-rng.sq",
+            "drivers/virtio-blk.sq",
         ] {
             let source = fs::read_to_string(repo().join(file)).unwrap();
             let (_, _, desc, names) =
@@ -177,39 +194,12 @@ mod tests {
         }
     }
 
-    /// The Squire files in these folders of the repository.
-    fn squire_files(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                squire_files(&path, out);
-            } else if path.extension().is_some_and(|e| e == "sq") {
-                out.push(path);
-            }
-        }
-    }
-
     /// The WIT in wit/gen is what the package files make: tools/gen-wit.sh
     /// writes it again.
     #[test]
     fn generated_wit_is_up_to_date() {
-        let mut files = Vec::new();
-        for dir in ["components", "apps", "drivers", "system"] {
-            squire_files(&repo().join(dir), &mut files);
-        }
-        files.sort();
-        // Paths as tools/gen-wit.sh gives them, for the files' headers.
         let root = repo().canonicalize().unwrap();
-        let files: Vec<PathBuf> = files
-            .iter()
-            .map(|f| {
-                f.canonicalize()
-                    .unwrap()
-                    .strip_prefix(&root)
-                    .unwrap()
-                    .to_path_buf()
-            })
-            .collect();
+        let files = ["components", "apps", "drivers", "system"].map(PathBuf::from);
         wit_in(&root, Path::new("wit"), &files, true).unwrap();
     }
 
