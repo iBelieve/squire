@@ -28,6 +28,40 @@
 //! stays unset, as does one that reads that `let`, and a test fails if it
 //! uses it.
 //!
+//! A `fake` block stands in for an imported interface in the file's tests,
+//! named as the file calls it:
+//!
+//! ```text
+//! use squire:clock/Clock
+//!
+//! fake Clock {
+//!     var time = u64(0)
+//!     fn now() -> U64 { time }
+//! }
+//!
+//! test "an hour is long enough" {
+//!     let start = Clock.now()
+//!     time += u64(3_600_000_000_000)
+//!     assert(is_over(start), "it is over")
+//! }
+//! ```
+//!
+//! It has what a `provide` block for the interface would: its functions,
+//! and a `resource` of its own for each one the interface hands out, or
+//! that comes along with it (`Buffer`, with a device whose queues take
+//! them). Each function must be as the interface has it. It can leave
+//! some out, and calling one of those fails the test. Its `let`s and
+//! `var`s are the file's, for tests to set and look at, and start anew for
+//! each test, before the file's own `let`s, which can call the fake. A
+//! function the interface does not have (`fn answer`) is a helper for the
+//! tests, `Clock.answer(...)`. An async function's fake lets other tasks run
+//! before it starts, as a call to another component does.
+//!
+//! Fakes are no part of what a file builds to, and no code outside tests can
+//! use what is in one: a file with fakes is checked without them and its
+//! tests, and then with them. A package has one fake of an interface, in any
+//! of its files that use it, for the tests of them all.
+//!
 //! A [`Suite`] is a file's or package's tests. It runs each in the
 //! interpreter ([`Suite::interpret`]) and compiles them
 //! ([`Suite::compile`]) for the caller to run in a WebAssembly engine:
@@ -36,12 +70,13 @@
 use crate::ast::{At, Block, Expr, Stmt, StmtKind};
 use crate::check::Checker;
 use crate::compile::{TestImport, let_names};
-use crate::interp::{self, Frame, HostFn, Interp};
-use crate::module::{Descriptor, type_name};
+use crate::interp::{self, Frame, Host, Interp};
+use crate::module::{Descriptor, IMPORTS_LINE, type_name};
 use crate::package::{Source, Wrong, own_name};
 use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::Ty;
+use crate::value::Value;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -118,23 +153,28 @@ impl Suite {
     }
 
     /// The tests of a world's file.
-    pub fn of_world(desc: Descriptor) -> Result<Suite, String> {
+    pub fn of_world(mut desc: Descriptor) -> Result<Suite, String> {
+        desc.source = desc.source.for_tests();
         let mut checker = Checker::recording();
         let checked = crate::module::check_world(&desc, &mut checker).map_err(|e| desc.source.locate(e))?;
+        let read = desc.source.read(&desc.world_names()).map_err(Wrong::message)?;
         let imports = desc
             .imports
             .iter()
             .map(|func| {
-                let name = match &func.interface {
-                    Some(interface) if func.kind.resource().is_none() => {
-                        format!("{}.{}", type_name(interface), func.name)
+                let name = desc.import_name(func);
+                let why = match &func.interface {
+                    _ if desc.has_fake(func, &read.fakes) => "its fake does not have it".into(),
+                    Some(interface) => {
+                        let ty = type_name(interface);
+                        format!("it is another component's (fake {ty} {{ ... }} can stand in for it)")
                     }
-                    _ => func.squire_name(&desc),
+                    None => "it is another component's".to_string(),
                 };
                 TestImport {
                     params: func.params.iter().map(|t| desc.squire_type(t)).collect(),
                     result: func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t)),
-                    error: format!("a test cannot call {name}: it is another component's"),
+                    error: format!("a test cannot call {name}: {why}"),
                 }
             })
             .collect();
@@ -199,9 +239,9 @@ impl Suite {
         let mut interp = Interp::default();
         let missing = Rc::new(Cell::new(false));
         let errors: Vec<String> = self.imports.iter().map(|i| i.error.clone()).collect();
-        let host: Rc<HostFn> = {
+        let host: Rc<dyn Host> = {
             let missing = missing.clone();
-            Rc::new(move |import, _| {
+            Rc::new(move |import: u32, _: Vec<Value>| {
                 missing.set(true);
                 Err(errors[import as usize].clone())
             })
@@ -237,7 +277,7 @@ impl Suite {
         let place = |frame: &Frame| match block_of(frame) {
             Some(0) if frame.name() == "assert_eq" => None,
             Some(0) => Some((frame.name().to_string(), None)),
-            Some(block) if block != file => None,
+            Some(block) if block != file || frame.def.pos.line >= IMPORTS_LINE => None,
             _ => Some((own_name(frame.name()).to_string(), Some(frame.line))),
         };
         frames.iter().filter_map(place).collect()

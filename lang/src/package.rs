@@ -8,6 +8,7 @@
 //! package: "squire:fetch@0.1.0"
 //!
 //! library http { path: "../../lib/http" }
+//! rust "paint"
 //! ```
 //!
 //! Its files and folders are its modules, and the tree on disk is the
@@ -17,6 +18,12 @@
 //! service), and the whole package builds to one component. A library's
 //! root is `lib.sq`; it builds to nothing by itself, but is compiled into
 //! each package that uses it.
+//!
+//! A `rust` line names the folder of a Rust crate that serves an interface
+//! the package uses (`use squire:paint/Paint`), with `wit-bindgen`, and
+//! imports nothing. The image build joins the two into one component
+//! (`tools/mkimage/src/squire.rs`); nothing in the package's code says so,
+//! and without the line, the interface is an import like any other.
 //!
 //! A module's names are its own. What it marks `pub`, the other files of
 //! the package can use, by its path from the package's root:
@@ -53,7 +60,7 @@
 //! [`Source::locate`] and [`Source::place`] say which file's line one is.
 
 use crate::ast::{
-    At, Block, Expr, FieldsPattern, FnDef, Holds, ImplDef, Pattern, Piece, Pos, Stmt, StmtKind, Target,
+    At, Block, Expr, Fake, FieldsPattern, FnDef, Holds, ImplDef, Pattern, Piece, Pos, Stmt, StmtKind, Target,
     TraitDef, TypeBody, TypeDef, TypeExpr,
 };
 use crate::data::Schema;
@@ -61,7 +68,7 @@ use crate::diag::{DATA_FILE, Diagnostic, Kind};
 use crate::lexer::Tok;
 use crate::module::{FileHeader, Header, ModuleUse, Package, Use, file_header};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
 /// The manifest's name, in a package's folder.
@@ -84,6 +91,9 @@ pub struct Manifest {
     /// Each library's name in this package, its folder (from this
     /// package's) and where the manifest names it.
     pub libraries: Vec<(String, String, Pos)>,
+    /// The folder of each Rust crate joined with the package, from the
+    /// package's, and where the manifest names it.
+    pub crates: Vec<(String, Pos)>,
 }
 
 impl Manifest {
@@ -124,8 +134,26 @@ impl Manifest {
             }
             libraries.push((name.into(), path.into(), library.pos));
         }
+        let mut crates: Vec<(String, Pos)> = Vec::new();
+        for folder in file.field("rust").list() {
+            let path = folder.str();
+            if path.is_empty() || path.starts_with('/') {
+                wrong(
+                    folder.pos,
+                    "a Rust crate is a folder, by its path from this one, like \"paint\"".into(),
+                );
+            }
+            if crates.iter().any(|(known, _)| known == path) {
+                wrong(folder.pos, format!("the crate {path} is there twice"));
+            }
+            crates.push((path.into(), folder.pos));
+        }
         match package {
-            Some(package) if errors.is_empty() => Ok(Manifest { package, libraries }),
+            Some(package) if errors.is_empty() => Ok(Manifest {
+                package,
+                libraries,
+                crates,
+            }),
             _ => Err(errors),
         }
     }
@@ -172,6 +200,9 @@ pub struct Source {
     packages: Vec<Member>,
     /// Whether the package is a library.
     library: bool,
+    /// Whether it is read to run its tests: with its fakes, which nothing
+    /// else has ([`Source::for_tests`]).
+    testing: bool,
 }
 
 impl Default for Source {
@@ -192,6 +223,7 @@ impl From<&str> for Source {
             }],
             packages: Vec::new(),
             library: false,
+            testing: false,
         }
     }
 }
@@ -231,6 +263,22 @@ pub struct Read {
     pub exports: Option<crate::export::Exports>,
     /// The methods only their own file can call.
     pub private: Private,
+    /// The fakes in `block`, if it was read for its tests.
+    pub fakes: Vec<Faked>,
+    /// Whether the files have fakes, whatever it was read for.
+    pub has_fakes: bool,
+}
+
+/// A fake whose code is in a [`Read`]'s block.
+pub struct Faked {
+    /// The interface, as the program calls it.
+    pub name: Rc<str>,
+    pub pos: Pos,
+    /// Its functions (`Egress.connect`), and where they are.
+    pub fns: Vec<(Rc<str>, Pos)>,
+    /// The types it defines, but for those of its own, which have the names
+    /// of what its file defines.
+    pub types: Vec<FakedType>,
 }
 
 /// The methods not marked `pub`, by global name, each with the lines of
@@ -283,6 +331,16 @@ pub struct Calls {
 }
 
 impl Source {
+    /// The same files, to read as their tests run: a `fake` takes the place
+    /// of the interface it names. (For anything else the fakes are left
+    /// out, and with them the tests, which may use them.)
+    pub fn for_tests(&self) -> Source {
+        Source {
+            testing: true,
+            ..self.clone()
+        }
+    }
+
     /// Whether it is a package that is a library.
     pub fn is_library(&self) -> bool {
         self.library
@@ -494,6 +552,7 @@ impl Source {
         let mut exports = None;
         let mut text = String::new();
         let mut blocks = Vec::new();
+        let mut fakes = Vec::new();
         for (i, (file, base)) in headers.iter().zip(&bases).enumerate() {
             let mut code = file.code.clone();
             if i == 0 && matches!(header, Header::Package(..)) {
@@ -504,20 +563,26 @@ impl Source {
             }
             // In a package, all but main.sq are for others to use.
             let shared = !self.packages.is_empty() && (i > 0 || self.library);
-            let block = crate::parser::parse_file(&code, *base as u32 + 1, shared).map_err(|e| {
+            let (block, faked) = crate::parser::parse_file(&code, *base as u32 + 1, shared).map_err(|e| {
                 let mut d = Diagnostic::syntax(&e);
                 d.col = crate::export::unshift(&shifts, d.line, d.col);
                 Wrong::Syntax(d)
             })?;
             blocks.push(block);
+            fakes.extend(faked.into_iter().map(|fake| (i, fake)));
             while text.matches('\n').count() < *base {
                 text.push('\n');
             }
             text.push_str(&code);
         }
+        let has_fakes = !fakes.is_empty();
+        let (fakes, faked_lines) = self.place_fakes(&header, fakes, &mut blocks, world)?;
         let mut private = Private::new();
         if !self.packages.is_empty() {
             let mut modules = Modules::new(self, &headers, &bases, world);
+            modules.faked = faked_names(&fakes);
+            modules.faked_types = fakes.iter().flat_map(|f| &f.types).map(|t| t.pos).collect();
+            modules.left_out = has_fakes && !self.testing;
             modules.collect(&blocks);
             modules.imports();
             for (i, block) in blocks.iter_mut().enumerate() {
@@ -558,6 +623,15 @@ impl Source {
             lets.append(&mut rest);
             blocks = vec![Block { stmts: lets }];
         }
+        // What a fake holds is set first, so that the file's own lets can
+        // call it.
+        if !fakes.is_empty() {
+            let in_fake = |s: &Stmt| {
+                matches!(s.kind, StmtKind::Let(..) | StmtKind::Unpack(..))
+                    && faked_lines.iter().any(|lines| lines.contains(&s.pos.line))
+            };
+            blocks[0].stmts.sort_by_key(|s| !in_fake(s));
+        }
         Ok(Read {
             header,
             block: blocks.remove(0),
@@ -565,7 +639,73 @@ impl Source {
             shifts,
             exports,
             private,
+            fakes,
+            has_fakes,
         })
+    }
+
+    /// Put the code of `fakes`, each with the file it is in, in that file's
+    /// block; or if this is not read for its tests, leave out the tests.
+    /// Also the lines of each fake.
+    fn place_fakes(
+        &self,
+        header: &Header,
+        fakes: Vec<(usize, Fake)>,
+        blocks: &mut [Block],
+        world: &HashSet<String>,
+    ) -> Result<(Vec<Faked>, Vec<RangeInclusive<u32>>), Wrong> {
+        let wrong =
+            |pos: Pos, message: String| Err(Wrong::Modules(vec![Diagnostic::new(Kind::Type, pos, message)]));
+        if let Some((_, fake)) = fakes.first()
+            && *header == Header::Program
+        {
+            return wrong(fake.pos, crate::parser::NO_FAKES.into());
+        }
+        let (mut placed, mut lines): (Vec<Faked>, _) = (Vec::new(), Vec::new());
+        for (file, fake) in &fakes {
+            if let Some(other) = placed.iter().find(|f| f.name == fake.name) {
+                return wrong(
+                    fake.pos,
+                    format!(
+                        "the package has two fakes of {}: one is on line {}",
+                        fake.name, other.pos.line
+                    ),
+                );
+            }
+            if self.files[*file].package > 0 {
+                return wrong(fake.pos, crate::parser::NO_FAKES.into());
+            }
+            let (mut fns, mut types) = (Vec::new(), Vec::new());
+            for stmt in &fake.stmts {
+                match &stmt.kind {
+                    StmtKind::Fn(def) => fns.push((def.name.clone().expect("named"), stmt.pos)),
+                    StmtKind::Type(def) if world.contains(&*def.name) => types.push(FakedType {
+                        name: def.name.clone(),
+                        pos: stmt.pos,
+                        is_resource: matches!(def.body, TypeBody::Resource(_)),
+                    }),
+                    _ => {}
+                }
+            }
+            placed.push(Faked {
+                name: fake.name.clone(),
+                pos: fake.pos,
+                fns,
+                types,
+            });
+            lines.push(fake.pos.line..=fake.end);
+        }
+        if !self.testing {
+            if !fakes.is_empty() {
+                let is_test = |s: &Stmt| matches!(s.kind, StmtKind::Test(..));
+                blocks.iter_mut().for_each(|b| b.stmts.retain(|s| !is_test(s)));
+            }
+            return Ok((Vec::new(), Vec::new()));
+        }
+        for (file, fake) in fakes {
+            blocks[file].stmts.extend(fake.stmts);
+        }
+        Ok((placed, lines))
     }
 
     /// `block`'s statements in line order, those of the program's own
@@ -705,6 +845,20 @@ impl Source {
     }
 }
 
+/// A type of an interface's, as its fake defines it.
+pub struct FakedType {
+    pub name: Rc<str>,
+    pub pos: Pos,
+    pub is_resource: bool,
+}
+
+/// The names in the program that `fakes` stand in for: the interfaces and
+/// their types, which are no file's own.
+fn faked_names(fakes: &[Faked]) -> HashSet<Rc<str>> {
+    let types = fakes.iter().flat_map(|f| &f.types).map(|t| t.name.clone());
+    fakes.iter().map(|f| f.name.clone()).chain(types).collect()
+}
+
 /// Something a file defines at its top level: a function, a variable, a
 /// trait or a type.
 #[derive(Debug, Clone)]
@@ -755,6 +909,13 @@ struct Modules<'a> {
     /// The files, each after those it uses.
     order: Vec<usize>,
     private: Private,
+    /// What the files' fakes stand in for ([`faked_names`]).
+    faked: HashSet<Rc<str>>,
+    /// Where the fakes define the types they stand in for.
+    faked_types: HashSet<Pos>,
+    /// Whether the files' tests and fakes were left out, which may be all
+    /// that uses a name.
+    left_out: bool,
     errors: Vec<(Pos, String)>,
 }
 
@@ -783,6 +944,9 @@ impl<'a> Modules<'a> {
             interfaces,
             order: Vec::new(),
             private: Private::new(),
+            faked: HashSet::new(),
+            faked_types: HashSet::new(),
+            left_out: false,
             errors: Vec::new(),
         }
     }
@@ -833,7 +997,7 @@ impl<'a> Modules<'a> {
                         add(def.name.as_ref().expect("named"), stmt.public, Vec::new());
                     }
                     StmtKind::Trait(def) => add(&def.name, stmt.public, Vec::new()),
-                    StmtKind::Type(def) => {
+                    StmtKind::Type(def) if !self.faked_types.contains(&stmt.pos) => {
                         let cases = match &def.body {
                             TypeBody::Enum(cases) => cases
                                 .iter()
@@ -1057,8 +1221,11 @@ impl<'a> Modules<'a> {
             if let StmtKind::Fn(def) = &stmt.kind
                 && def.receiver.is_some()
                 && !stmt.public
+                && let name = def.name.clone().expect("named")
+                && !name
+                    .split_once('.')
+                    .is_some_and(|(of, _)| names.modules.faked.contains(of))
             {
-                let name = def.name.clone().expect("named");
                 names.modules.private.insert(name, lines.clone());
             }
         }
@@ -1068,7 +1235,7 @@ impl<'a> Modules<'a> {
                 let here = alias.as_ref().unwrap_or(name).as_str();
                 // One with an error of its own has no meaning.
                 let known = self.scopes[file].get(here).is_some_and(|m| m.import.is_some());
-                if known && !one.public && !used.contains(here) {
+                if known && !one.public && !used.contains(here) && !self.left_out {
                     self.errors.push((
                         Pos::line(one.line as u32),
                         format!(
@@ -1608,6 +1775,14 @@ impl Names<'_, '_> {
                 self.expr(cond);
                 self.block(body);
             }
+            Expr::WhileLet(pattern, value, body) => {
+                self.expr(value);
+                self.pos = pattern.pos;
+                self.scoped(|n| {
+                    n.pattern(&mut pattern.node);
+                    n.block(body);
+                });
+            }
             Expr::For(name, iter, body) => {
                 self.expr(iter);
                 self.scoped(|n| {
@@ -1852,6 +2027,23 @@ mod load {
                 manifest: manifest.clone(),
                 libraries: BTreeMap::new(),
             });
+            for (path, pos) in &manifest.crates {
+                let folder = join(dir, path);
+                let wrong = match library {
+                    true => {
+                        "a library brings no Rust crate: one serves an interface, and a library uses none"
+                            .into()
+                    }
+                    false if !folder.join("Cargo.toml").is_file() => {
+                        format!(
+                            "there is no Rust crate in {}: it has no Cargo.toml",
+                            folder.display()
+                        )
+                    }
+                    false => continue,
+                };
+                return Err(manifest_error(*pos, wrong).show(&shown));
+            }
             self.open.push(index);
             for (name, path, pos) in &manifest.libraries {
                 let at = |why: String| Err(manifest_error(*pos, why).show(&shown));
@@ -1916,10 +2108,21 @@ mod load {
                 files: loader.files,
                 packages: loader.packages,
                 library,
+                testing: false,
             })
         }
 
-        /// Every file it was read from.
+        /// The folder of each Rust crate that is joined with the package.
+        pub fn crates(&self) -> Vec<PathBuf> {
+            let Some(package) = self.packages.first() else {
+                return Vec::new();
+            };
+            let dir = Path::new(&self.files[0].path).parent().unwrap_or(Path::new(""));
+            let crates = package.manifest.crates.iter();
+            crates.map(|(path, _)| join(dir, path)).collect()
+        }
+
+        /// Every file it was read from (its Rust crates' are Cargo's to know).
         pub fn paths(&self) -> Vec<PathBuf> {
             let folders = self.files.iter().filter(|f| f.module.is_empty());
             let manifests = folders
@@ -2052,6 +2255,28 @@ mod tests {
             twice.contains("m:3:1: type error[data-file]: there are two libraries named a"),
             "{twice}"
         );
+    }
+
+    #[test]
+    fn rust_crates_are_folders_with_a_cargo_toml() {
+        let m = ("p/package.sqd", "package: \"test:p@0.1.0\"\nrust \"paint\"\n");
+        let cargo = ("p/paint/Cargo.toml", "");
+        let dir = folder(&[m, cargo, ("p/main.sq", "")]);
+        let crates = Source::load(&dir.0.join("p")).unwrap().crates();
+        assert_eq!(crates, [dir.0.join("p/paint")]);
+        let err = refused(&[m, ("p/main.sq", "")]);
+        assert!(
+            err.contains("p/package.sqd:2:6: type error[data-file]: there is no Rust crate in p/paint"),
+            "{err}"
+        );
+        assert!(refused(&[m, cargo, ("p/lib.sq", "")]).contains("a library brings no Rust crate"));
+        for (lines, why) in [
+            ("rust \"/paint\"", "by its path"),
+            ("rust \"a\"\nrust \"a\"", "is there twice"),
+        ] {
+            let errors = Manifest::parse(&format!("package: \"test:p@0.1.0\"\n{lines}\n"));
+            assert!(errors.unwrap_err()[0].message.contains(why), "{lines}");
+        }
     }
 
     #[test]

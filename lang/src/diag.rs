@@ -428,6 +428,26 @@ static CODES: &[Code] = &[
         patterns: &["the world exports", "the world gives", "the world lends"],
     },
     Code {
+        name: "fake",
+        title: "a fake that is not what it stands in for",
+        explain: "fake Clock { fn now() -> U64 { u64(0) } } stands in for an interface of a use line in the\n\
+                  file's tests. Its functions have the types the interface gives them (it can leave some out,\n\
+                  and add helpers of its own for the tests), and it defines a resource for each one it hands\n\
+                  out: resource Connection { ... }, with the fields it wants. The interface's records and\n\
+                  enums are there already.",
+        patterns: &[
+            "a fake stands in for",
+            "two fakes of",
+            "is a resource of the interface",
+            "and its fake uses that",
+            "so it also needs the resource",
+            "the interface has",
+            "the interface gives",
+            "the interface lends",
+            "but the interface has it as",
+        ],
+    },
+    Code {
         name: "unused-name",
         title: "a local name (or type parameter) nothing uses",
         explain: "A local variable, parameter or nested function that nothing reads is an error: the code\n\
@@ -595,6 +615,8 @@ static CODES: &[Code] = &[
             "would change type from",
             "would change, but",
             "would go, its trait no longer having it",
+            "would go, its type no longer having a byte layout",
+            "would change the Bytes it is given",
         ],
     },
     Code {
@@ -695,6 +717,14 @@ static CODES: &[Code] = &[
             "ignores nothing",
             "only what always fits",
         ],
+    },
+    Code {
+        name: "endless-while-let",
+        title: "a while let whose pattern always fits",
+        explain: "while let ends the first time its value does not fit the pattern, so a pattern that fits\n\
+                  every value never ends it. Match a case, or use while true.\n\n\
+                  while let Some(part) = body.read()? { print(part) }",
+        patterns: &["so the while let would never end"],
     },
     Code {
         name: "control-flow",
