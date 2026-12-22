@@ -607,7 +607,7 @@ expected_boot=(
     "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress"
     "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: ssh ("
-    "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, listen <- netstack, shells <- ssh-shell, timer <- kernel"
+    "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, files <- store, listen <- netstack, shells <- ssh-shell, timer <- kernel, zones <- store"
     "[terminal-shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "[init] spawned terminal"
     "[init] spawned ssh"

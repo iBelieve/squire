@@ -140,9 +140,11 @@ instance ssh {
     link clock { from: .Kernel }
     link console { from: .Kernel }
     link entropy { from: .Instance("virtio-rng") }
+    link files { from: .Instance("store") }
     link listen { from: .Instance("netstack") }
     link shells { from: .Instance("ssh-shell") }
     link timer { from: .Kernel }
+    link zones { from: .Instance("store") }
 }
 
 run "terminal-shell-egress" {

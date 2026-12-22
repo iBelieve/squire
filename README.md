@@ -71,6 +71,7 @@ cd kernel
 SQUIRE_SSH_KEYS=~/.ssh/id_ed25519.pub SQUIRE_SSH_PORT=2222 cargo run --release
 ssh -p 2222 localhost             # the shell, from another terminal
 ssh -p 2222 localhost ls          # or one command
+scp -P 2222 app.wasm localhost:apps/    # copy a file to it, or from it
 ```
 
 Whoever has that key can do all that the shell can. There are no passwords, any user name will do, and an image built without a key serves no SSH. The image holds the server's own secret key, so do not share it. `tools/make-pi-card.sh` takes `SQUIRE_SSH_KEYS` too.
