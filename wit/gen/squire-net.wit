@@ -99,3 +99,31 @@ interface egress {
   /// not granted, cannot be found or reached, or is not who it says.
   connect: func(host: string, port: u16) -> result<connection, string>;
 }
+
+/// HTTP for apps: what most need of the network. Each client gets an
+/// instance of its own, which reaches the hosts its egress was granted, over
+/// TLS only (components/http).
+interface http {
+  /// A header of a response: its name in lower case.
+  record header {
+    name: string,
+    value: string,
+  }
+
+  /// What a server answered. The reason and the headers' values are
+  /// printable ASCII, whatever the server sent.
+  record response {
+    status: u16,
+    reason: string,
+    headers: list<header>,
+    /// At most 256 KiB.
+    body: list<u8>,
+    /// Whether the body was longer, and cut there.
+    truncated: bool,
+  }
+
+  /// GET the `https` address `url`. A response with an error's status is
+  /// a response; an error is a bad address, a host that is not granted or
+  /// not reached, or an answer that is not HTTP or stops too soon.
+  get: func(url: string) -> result<response, string>;
+}

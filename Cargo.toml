@@ -13,7 +13,6 @@ members = [
     "components/wasi-adapter",
     "components/netstack",
     "components/egress",
-    "crates/http",
     "system/init",
     "system/shell",
     "system/store",
@@ -51,7 +50,6 @@ squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
 squire-virtio = { path = "crates/virtio" }
 squire-store = { path = "crates/store" }
-squire-http = { path = "crates/http" }
 
 # Wasmtime from Squire's fork: a release plus Squire's patches, such as
 # `Config::winch_callable`, so that the kernel can load code that Winch

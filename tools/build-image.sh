@@ -107,6 +107,7 @@ done
 # WebAssembly GC code.
 squire_files=(
     services/todo/todo.wasm=components/todo.sq
+    services/network/http.wasm=components/http
     apps/hello.wasm=apps/hello.sq
     apps/spinner.wasm=apps/spinner.sq
     apps/ping.wasm=apps/ping.sq

@@ -87,6 +87,8 @@ fn broken() {
         "SSH-2.0\r\n\r\n",
         head,
         "HTTP/1.1 OK\r\n",
+        "HTTP/1.1 99999 OK\r\n",
+        "HTTP/1.1 -1 OK\r\n",
         "{head}Content-Length: 9\r\n\r\nshort",
         "{head}Content-Length: -1\r\n\r\n",
         "{head}Content-Length: x\r\n\r\n",

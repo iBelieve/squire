@@ -202,6 +202,7 @@ mod tests {
             "apps/spinner.sq",
             "apps/ping.sq",
             "apps/fetch",
+            "components/http",
             "components/pong.sq",
             "drivers/pl011.sq",
             "drivers/virtio-rng.sq",

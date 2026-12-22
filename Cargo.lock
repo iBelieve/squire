@@ -1794,7 +1794,6 @@ dependencies = [
 name = "shell"
 version = "0.1.0"
 dependencies = [
- "squire-http",
  "wit-bindgen",
 ]
 
@@ -1926,10 +1925,6 @@ version = "0.1.0"
 dependencies = [
  "wasmtime",
 ]
-
-[[package]]
-name = "squire-http"
-version = "0.1.0"
 
 [[package]]
 name = "squire-kernel"

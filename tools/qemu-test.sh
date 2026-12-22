@@ -24,8 +24,8 @@
 # tries, and resets the device before freeing a buffer the device had (the
 # virtio foundation), and refuses to link the entropy driver to a network
 # card. Then system/tests/net.graph, the network end to end
-# without the internet: on a second network card, a stack and an egress
-# instance of their own fetch a page over TLS from a DNS and an HTTPS
+# without the internet: on a second network card, a stack, an egress
+# and an HTTP instance of their own fetch a page over TLS from a DNS and an HTTPS
 # server this script runs on the host (tools/net-test-server.py), with a
 # certificate from a root made for the test; a host with the wrong
 # certificate and one that was never granted are refused, the latter before
@@ -512,7 +512,7 @@ expected=(
     "heap: ok"
     "timer: 100 Hz"
     "wasm: loaded the compiler component"
-    "wasm: loaded 11 components precompiled in the boot image ("
+    "wasm: loaded 12 components precompiled in the boot image ("
     "wasm: init ("
     "wasm: starting init"
     "[init] following system/boot.graph"
@@ -541,13 +541,15 @@ expected=(
     "wasm: egress ("
     "[init] started shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
+    "wasm: http ("
+    "[init] started shell-http (restarts if it traps): egress <- shell-egress"
     "wasm: lang ("
     "[init] started lang (restarts if it traps), with no links"
     # The to-do service, written in Squire.
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
     "wasm: shell ("
-    "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, egress <- shell-egress, entropy <- virtio-rng, files <- store, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
+    "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- shell-http, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
     "[init] spawned shell"
     # TypeScript (system/tests/ts.graph): each app composed with the WASI
     # adapter, and only that composition compiled, without SpiderMonkey,
@@ -651,8 +653,9 @@ expected=(
     "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2"
     "[init] started test-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2"
     "[test-egress] configured: 2 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
+    "[init] started test-http (restarts if it traps): egress <- test-egress"
     "wasm: compiled fetch ("
-    "[init] started fetch: console <- kernel, egress <- test-egress"
+    "[init] started fetch: console <- kernel, http <- test-http"
     "[net-2] address 10.0.2.15/24 from DHCP, gateway 10.0.2.2, DNS 10.0.2.3"
     "[test-egress] connected to squire.test (10.0.2.2:$https_port) with TLS 1.3, TLS13_"
     "[fetch] 200 OK (57 bytes)"
@@ -660,8 +663,8 @@ expected=(
     "[fetch] third line"
     "[init] fetch finished"
     # A certificate for another name, and a name never granted.
-    "[init] line 43: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
-    "[init] line 47: fetch failed: elsewhere.test is not granted"
+    "[init] line 46: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
+    "[init] line 50: fetch failed: elsewhere.test is not granted"
     # A component that uses the GC proposal: Winch cannot compile it, so
     # Cranelift does. Its objects outlive collections and moves, and a
     # second instance that keeps everything alive traps when its GC heap
@@ -707,7 +710,7 @@ expected=(
     "[divide] trapping with a division by zero"
     "wasm: divide trapped: wasm trap: integer divide by zero"
     "wasm: init failed: 14 steps failed"
-    "wasm: compiled 13 components, found 1 in the compile cache, 0 on disk and 11 precompiled in the boot image"
+    "wasm: compiled 13 components, found 1 in the compile cache, 0 on disk and 12 precompiled in the boot image"
     # help
     "commands:"
     "  echo TEXT         print TEXT"
@@ -804,7 +807,7 @@ grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 co
     fail "expected the native compiler"
 # Init and boot.graph's services but the serial driver came precompiled
 # in the boot image, and the device compiled none of them.
-precompiled_names="init virtio-blk store pl011 virtio-rng lang todo virtio-net netstack egress shell"
+precompiled_names="init virtio-blk store pl011 virtio-rng lang todo virtio-net netstack egress http shell"
 for name in $precompiled_names; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image \(optimized \(Cranelift\) code\), found in [0-9]+ us\$" <<<"$serial" ||
         fail "expected $name precompiled in the boot image"
@@ -926,8 +929,8 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
 [init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
 [init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
-[init] line 43: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
-[init] line 47: fetch failed: elsewhere.test is not granted
+[init] line 46: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
+[init] line 50: fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131112 bytes
 [init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131112 bytes
 wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
@@ -1008,7 +1011,7 @@ for name in $precompiled_names; do
 done
 # The shell runs hello.wasm while init loads the TypeScript apps, so hello
 # may be counted or not.
-grep -qE "^wasm: compiled 0 components, found 0 in the compile cache, [34] on disk and 11 precompiled in the boot image\$" <<<"$second" ||
+grep -qE "^wasm: compiled 0 components, found 0 in the compile cache, [34] on disk and 12 precompiled in the boot image\$" <<<"$second" ||
     fail "expected the second boot to compile nothing"
 for name in pong hello; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) was on disk \((baseline \(Winch\)|optimized \(Cranelift\)) code, [0-9a-f]{12}\), loaded in [0-9]+ ms\$" <<<"$second" ||

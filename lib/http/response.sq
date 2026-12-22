@@ -228,7 +228,11 @@ fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
     }
     let parts = line.split(" ")
     self.status = match parts.get(1).unwrap_or("").parse_int() {
-        Ok(status) => status,
+        Ok(status) => if status >= 100 && status <= 999 {
+            status
+        } else {
+            return Err("a bad status line: {line}")
+        },
         Err(_) => { return Err("a bad status line: {line}") }
     }
     self.reason = parts.slice(2, max(2, parts.len())).join(" ")

@@ -3379,6 +3379,8 @@ Some("b") None"#
         "error: not an HTTP response: SSH-2.0
 error: the connection closed before the response's headers ended
 error: a bad status line: HTTP/1.1 OK
+error: a bad status line: HTTP/1.1 99999 OK
+error: a bad status line: HTTP/1.1 -1 OK
 error: the connection closed in the middle of the body
 error: a bad Content-Length: -1
 error: a bad Content-Length: x

@@ -1,0 +1,4 @@
+// The network service's HTTP, one instance per app (services/network).
+package: "squire:http-service@0.1.0"
+
+library http { path: "../../lib/http" }
