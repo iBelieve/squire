@@ -1,0 +1,136 @@
+// Where folders and files are: always in a zone, with no way out of it.
+
+/// Who owns what is in it.
+pub enum Zone {
+    /// The system's own: only OS components see it.
+    System,
+    /// The user's content.
+    User,
+    /// One app's private storage.
+    App(Str),
+}
+
+/// The folder every zone is in.
+pub let ZONES = "/squire/zones"
+
+/// The longest path of a place.
+let MAX_PATH = 3000
+
+/// A folder or file in a zone, which may not exist.
+pub record Place {
+    zone: Zone,
+    /// The path of the folder it is in, on the disk.
+    folder: Str,
+    /// What that folder calls it.
+    entry: Str,
+    /// Its name, for people: "note.txt", or a zone's ("Files").
+    name: Str,
+}
+
+/// The folder of `zone`.
+pub fn Place.of(zone: Zone) -> Result<Place, Str> {
+    Ok(match zone {
+        System => Place { zone: zone, folder: ZONES, entry: "system", name: "System" },
+        User => Place { zone: zone, folder: ZONES, entry: "user", name: "Files" },
+        App(app) => {
+            check_app_name(app)?
+            Place { zone: zone, folder: "{ZONES}/apps", entry: app, name: app }
+        }
+    })
+}
+
+/// Its path on the disk.
+pub fn Place.path(self) -> Str {
+    "{self.folder}/{self.entry}"
+}
+
+/// Whether it is a zone, not something in one.
+pub fn Place.is_zone(self) -> Bool {
+    self.folder == ZONES || self.folder == "{ZONES}/apps"
+}
+
+/// The place `path` inside it: names with `/` between, none of which can
+/// lead out of it.
+pub fn Place.join(self, path: Str) -> Result<Place, Str> {
+    if path.byte_len() > MAX_PATH {
+        return too_long()
+    }
+    var place = self
+    for name in path.split("/") {
+        check_name(name)?
+        place = Place { zone: self.zone, folder: place.path(), entry: name, name: name }
+    }
+    if place.path().byte_len() > MAX_PATH {
+        return too_long()
+    }
+    Ok(place)
+}
+
+fn too_long<T>() -> Result<T, Str> {
+    Err("that path is too long")
+}
+
+/// The labels a new file in it gets.
+pub fn Zone.labels(self) -> List<Str> {
+    match self {
+        System => ["system"],
+        User => ["private"],
+        App(name) => ["app:{name}"],
+    }
+}
+
+/// Fail unless `name` can name a folder or file.
+fn check_name(name: Str) -> Result<Nil, Str> {
+    if name == "" || name == "." || name == ".." {
+        return Err("'{name}' is not a name for a file or folder")
+    }
+    if name.byte_len() > 255 {
+        return Err("a name is at most 255 bytes")
+    }
+    if name.contains("/") || name.contains("\0") {
+        return Err("a name cannot have / or NUL in it")
+    }
+    Ok(nil)
+}
+
+/// Fail unless `name` can name an app's zone. It goes into the labels of its
+/// files, one a line: `app:NAME`.
+fn check_app_name(name: Str) -> Result<Nil, Str> {
+    check_name(name)?
+    if name.chars().any(fn(c) { c == ':' || is_control(c) }) {
+        return Err("an app's name cannot have control characters or : in it")
+    }
+    Ok(nil)
+}
+
+fn is_control(c: Char) -> Bool {
+    let code = int(c)
+    code < 0x20 || (code >= 0x7f && code < 0xa0)
+}
+
+fn fails(place: Result<Place, Str>) -> Bool {
+    match place {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+test "places are inside their zone" {
+    let user = Place.of(User)?
+    let note = user.join("Documents/note.txt")?
+    assert_eq(note.path(), "/squire/zones/user/Documents/note.txt")
+    assert_eq((note.name, note.is_zone(), user.is_zone()), ("note.txt", false, true))
+    for path in ["", ".", "..", "a/../b", "/a", "a/", "a//b", "a\0"] {
+        assert(fails(user.join(path)), "'{path}' leads out")
+    }
+    assert(fails(user.join(bytes(256).hex())), "a name that is too long")
+    assert_eq(user.join("a/a/a/a/" + bytes(500_000).hex()), Err("that path is too long"))
+    assert_eq(user.join(".../naïve (draft).md")?.name, "naïve (draft).md")
+}
+
+test "apps have names that fit in a label" {
+    assert_eq(Place.of(App("notes"))?.join("a")?.path(), "/squire/zones/apps/notes/a")
+    for name in ["", "../user", "a:b", "notes\nsystem", "tab\there"] {
+        assert(fails(Place.of(App(name))), "'{name}' is no app's name")
+    }
+}

@@ -118,30 +118,28 @@ interface Egress {
 /// instance of its own, which reaches the hosts its egress was granted, over
 /// TLS only (components/http).
 interface Http {
-    /// A header. A response's have their names in lower case; in a request
-    /// the case does not matter.
-    record Header { name: Str, value: Str }
-
     enum Method { Get, Head, Post, Put, Patch, Delete, Options }
 
     record Request {
         method: Method,
         /// An `https` address.
         url: Str,
-        /// Printable ASCII. Those that say where the request goes and how
-        /// long it is, such as `Host`, are not the app's to set.
-        headers: List<Header>,
+        /// Names, in any case, and values, both printable ASCII. Those that
+        /// say where the request goes and how long it is, such as `Host`,
+        /// are not the app's to set.
+        headers: List<(Str, Str)>,
         /// Empty for none, as it has to be with `Get` and `Head`. At most
         /// 1 MiB.
         body: Bytes,
     }
 
     /// What a server answered. The reason and the headers are printable
-    /// ASCII, whatever the server sent.
+    /// ASCII, whatever the server sent, and the headers' names are in lower
+    /// case.
     record Response {
         status: U16,
         reason: Str,
-        headers: List<Header>,
+        headers: List<(Str, Str)>,
         /// At most 256 KiB.
         body: Bytes,
         /// Whether the body was longer, and cut there.
@@ -149,7 +147,7 @@ interface Http {
     }
 
     /// What a server answers before the body: as in `Response`.
-    record Head { status: U16, reason: Str, headers: List<Header> }
+    record Head { status: U16, reason: Str, headers: List<(Str, Str)> }
 
     /// A response whose body still comes. Dropping it before its end closes
     /// the connection. An app can have 8 requests under way at most, of any
@@ -175,14 +173,15 @@ interface Http {
     async fn send(request: Request) -> Result<Response, Str>
 
     /// `send` with one method, for most requests: `Http.get(url)`, or with
-    /// headers, `Http.get(url, headers: [Header { name: "Accept", value: "text/html" }])`.
-    async fn get(url: Str, headers: List<Header> = []) -> Result<Response, Str>
+    /// headers, `Http.get(url, headers: [("Accept", "text/html")])`. The
+    /// library `http` has some ready, such as `Header.content_type(Json)`.
+    async fn get(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 
-    async fn post(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str>
+    async fn post(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 
-    async fn put(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str>
+    async fn put(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 
-    async fn patch(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str>
+    async fn patch(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 
-    async fn delete(url: Str, headers: List<Header> = []) -> Result<Response, Str>
+    async fn delete(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 }
