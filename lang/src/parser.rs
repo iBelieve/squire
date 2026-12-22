@@ -25,7 +25,7 @@
 //!          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 //! expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
 //! cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range]
-//! range    = sum [".." sum];  sum = product {("+" | "-") product}
+//! range    = sum [(".." | "..=") sum];  sum = product {("+" | "-") product}
 //! product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | postfix
 //! postfix  = primary {"(" args ")" | "[" expr "]" (a range: a slice) | "." NAME ["(" args ")"] | "." INT | "?"}
 //! primary  = INT | FLOAT | STRING | "true" | "false" | "nil" | NAME
@@ -34,11 +34,12 @@
 //!          | "if" expr block ["else" (block | if)] | "while" expr block
 //!          | "for" ["await"] (NAME | tuple) "in" expr block
 //!          | NAME "{" {NAME [":" expr] ","} [".." expr] "}"
-//!          | "match" expr "{" {pattern "=>" expr ","} "}"
+//!          | "match" expr "{" {pattern ["if" expr] "=>" expr ","} "}"
 //! pattern  = one {"|" one}
-//! one      = "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
+//! one      = range | "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
 //!          | "(" pattern "," pattern {"," pattern} ")"
 //!          | NAME "{" {NAME [":" pattern] ","} [".."] "}"
+//! range    = [end] ".." [end] | [end] "..=" end;  end = ["-"] INT | CHAR   (of CHARs: only "..=")
 //! tparams  = "<" NAME [":" NAME {"+" NAME}] {"," NAME [":" NAME {"+" NAME}]} ">"
 //! method   = "fn" NAME [tparams] "(" "self" {"," param} ")" ["->" type] [alike]
 //! params   = [param {"," param}];  param = ["own"] NAME [":" type ["=" expr]]
@@ -61,7 +62,8 @@
 
 use crate::ast::{
     Args, Arm, At, BinOp, Block, Expr, Fake, FieldsPattern, FnDef, Form, Holds, ImplDef, Mutable, Param,
-    Pattern, Piece, Stmt, StmtKind, Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
+    Pattern, Piece, RangePattern, Stmt, StmtKind, Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr,
+    UnOp,
 };
 use crate::layout::{self, Order};
 use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex, lex_from};
@@ -1218,16 +1220,29 @@ impl Parser<'_> {
 
     fn range(&mut self) -> Parsed<At<Expr>> {
         let left = self.bit_or()?;
-        if *self.peek() == Tok::DotDot {
-            let pos = self.pos();
-            self.next();
-            self.skip_newlines();
-            return Ok(At::new(
-                pos,
-                Expr::Range(Box::new(left), Box::new(self.bit_or()?)),
-            ));
+        let included = match self.peek() {
+            Tok::DotDot => false,
+            Tok::DotDotEq => true,
+            _ => return Ok(left),
+        };
+        let pos = self.pos();
+        self.next();
+        self.skip_newlines();
+        let mut right = self.bit_or()?;
+        // A Range has no end of its own kind: `a..=b` is `a..b + 1`.
+        if included {
+            right = match right {
+                At {
+                    pos,
+                    node: Expr::Int(n, _),
+                } => At::new(pos, Expr::int(n + 1)),
+                right => {
+                    let one = At::new(right.pos, Expr::int(1));
+                    At::new(pos, Expr::Binary(BinOp::Add, Box::new(right), Box::new(one)))
+                }
+            };
         }
-        Ok(left)
+        Ok(At::new(pos, Expr::Range(Box::new(left), Box::new(right))))
     }
 
     // Bit operators bind tighter than comparisons, as in Rust:
@@ -1598,10 +1613,16 @@ impl Parser<'_> {
         self.items(&Tok::RBrace, |p| {
             let pos = p.pos();
             let pattern = p.pattern()?;
+            let guard = if p.eat(&Tok::If) { Some(p.expr()?) } else { None };
             p.expect(&Tok::FatArrow)?;
             p.skip_newlines();
             let body = p.arm_body()?;
-            arms.push(Arm { pattern, body, pos });
+            arms.push(Arm {
+                pattern,
+                guard,
+                body,
+                pos,
+            });
             Ok(())
         })?;
         if arms.is_empty() {
@@ -1636,6 +1657,10 @@ impl Parser<'_> {
 
     fn one_pattern(&mut self) -> Parsed<Pattern> {
         self.nest()?;
+        if let Some(range) = self.range_pattern()? {
+            self.nesting -= 1;
+            return Ok(Pattern::Range(range));
+        }
         let pattern = match self.next() {
             Tok::Ident(name) if &*name == "_" => Pattern::Any,
             Tok::Ident(name) if name.starts_with(|c: char| c.is_ascii_uppercase()) => {
@@ -1679,6 +1704,72 @@ impl Parser<'_> {
         };
         self.nesting -= 1;
         Ok(pattern)
+    }
+
+    /// A range, if the pattern here is one.
+    fn range_pattern(&mut self) -> Parsed<Option<RangePattern>> {
+        let dots = match (self.peek(), &self.tokens[self.at..]) {
+            (Tok::Minus, [_, _, dots, ..]) => &dots.tok,
+            (Tok::Int(_) | Tok::Char(_), [_, dots, ..]) => &dots.tok,
+            (tok, _) => tok,
+        };
+        let included = match dots {
+            Tok::DotDot => false,
+            Tok::DotDotEq => true,
+            _ => return Ok(None),
+        };
+        let start = self.range_end()?;
+        self.next();
+        let end = self.range_end()?;
+        let ((Some((_, chars)), _) | (None, Some((_, chars)))) = (start, end) else {
+            return Err(self.unexpected("where the range starts or ends (.. alone is for a record's fields)"));
+        };
+        if end.is_none() && included {
+            return Err(self.unexpected("the end of the range, after ..="));
+        }
+        if end.is_some_and(|(_, other)| other != chars) {
+            return Err(self.wrong("a range is between two numbers, or between two characters".into()));
+        }
+        let range = RangePattern {
+            chars,
+            start: start.map(|(n, _)| n),
+            end: end.map(|(n, _)| n),
+            included,
+        };
+        if chars && !included && range.end.is_some() {
+            let with = RangePattern {
+                included: true,
+                ..range
+            };
+            return Err(self.wrong(format!(
+                "{range} leaves out its last character: write {with} (characters take only ..=)"
+            )));
+        }
+        if let (Some(start), Some(last)) = (range.start, range.last())
+            && start > last
+        {
+            return Err(self.wrong(format!("nothing is in {range}: a range goes from low to high")));
+        }
+        Ok(Some(range))
+    }
+
+    /// An end of a range in a pattern, if it has one here, and whether it
+    /// is a character.
+    fn range_end(&mut self) -> Parsed<Option<(i128, bool)>> {
+        let end = match *self.peek() {
+            Tok::Int(n) => (n.into(), false),
+            Tok::Char(c) => (u32::from(c).into(), true),
+            Tok::Minus => {
+                self.next();
+                match *self.peek() {
+                    Tok::Int(n) => (-i128::from(n), false),
+                    _ => return Err(self.unexpected("a number after -")),
+                }
+            }
+            _ => return Ok(None),
+        };
+        self.next();
+        Ok(Some(end))
     }
 
     /// A pattern's fields, after `Name {`.
@@ -1846,11 +1937,13 @@ impl Parser<'_> {
             None => (Form::IfLet, At::new(pos, Expr::Nil)),
         };
         let rest = Arm {
+            guard: None,
             pattern: Pattern::Any,
             pos: otherwise.pos,
             body: otherwise,
         };
         let fits = Arm {
+            guard: None,
             pattern,
             pos: at,
             body: then,

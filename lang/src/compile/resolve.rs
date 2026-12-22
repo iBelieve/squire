@@ -251,6 +251,9 @@ impl Resolver {
                 for arm in arms {
                     self.scopes.push(Vec::new());
                     self.pattern(&arm.pattern);
+                    if let Some(guard) = &arm.guard {
+                        self.expr(guard);
+                    }
                     self.expr(&arm.body);
                     self.scopes.pop();
                 }
@@ -351,7 +354,12 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
         }
         Expr::Match(subject, arms, _) => {
             walk(subject, add);
-            arms.iter().for_each(|arm| walk(&arm.body, add));
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    walk(guard, add);
+                }
+                walk(&arm.body, add);
+            }
         }
         Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Str(_) => {}
     }
