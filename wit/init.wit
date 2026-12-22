@@ -42,12 +42,16 @@ interface kernel {
     /// import for a virtio device such as `virtio-rng`. The import has to say
     /// it is for that device, by one of its IDs (see `squire:virtio/device`).
     /// A device has one driver at a time: an instance holds it from its start
-    /// until it is gone.
+    /// until it is gone. If the machine has no such device, the instance is
+    /// `absent`.
     device(string),
     /// An instance started before, which exports the interface under the
     /// same name. It is shared: every instance linked to it calls the same
     /// one, each through a kernel link of its own.
     %instance(borrow<instance>),
+    /// Nothing: the component runs without it. Only for an import that is
+    /// optional, which the component says in its `squire:optional` section.
+    nothing,
   }
 
   /// One import of a new instance, and who provides it.
@@ -71,7 +75,22 @@ interface kernel {
     restart,
   }
 
-  /// A running instance of a component, in a store of its own.
+  /// What became of an instance that `instance.start` was asked for.
+  variant started {
+    running,
+    /// It cannot run on this machine as it is, for this reason: the machine
+    /// lacks its device, or it needs a provider that is absent itself (by
+    /// an import that is not optional).
+    absent(string),
+    /// It should be running, and is not, for this reason: its
+    /// `squire:lifecycle/lifecycle` `start` failed, or it trapped.
+    failed(string),
+  }
+
+  /// An instance of a component, in a store of its own, or the place of one
+  /// that is not there. Others can be linked to it either way: a call to an
+  /// empty place fails as one to an instance that trapped does (see
+  /// `on-trap`), saying what is missing.
   resource instance {
     /// Start an instance of `component` called `name` (the console labels
     /// its lines with it). `links` says who provides each of its imports.
@@ -79,11 +98,12 @@ interface kernel {
     /// was not given. A spawned instance cannot provide links (see
     /// `spawn`), and a name stays taken while an instance with it is alive,
     /// spawned ones included. If the component exports
-    /// `squire:lifecycle/lifecycle`, its `start` runs first: its error is
-    /// this call's. `on-trap` says what happens if it traps; a restarted
+    /// `squire:lifecycle/lifecycle`, its `start` runs first. `started` says
+    /// whether it runs now; an error is for a component that does not
+    /// compile, or links that are wrong. `on-trap` says what happens if it traps; a restarted
     /// instance runs that `start` again (if it fails, the instance stays
     /// stopped) and serves calls, but does not `run` again.
-    start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<instance, string>;
+    start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<tuple<instance, started>, string>;
 
     /// Call its `run` export (from the `squire:console/app` world) with
     /// `args`, and wait for it to return. Other tasks run meanwhile. A trap

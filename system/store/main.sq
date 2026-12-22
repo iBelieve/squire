@@ -21,7 +21,6 @@
 //
 // A Folder or File handle is a place in a zone (place.sq). It never leads to
 // its parent, so what someone was handed is all they can reach.
-use squire:block/BlockDevice
 use @/cache/{get_part, put_done, put_part}
 use @/disk/Device
 use @/files/{Found, create_file, create_folder, entries, labels, look, read, remove, rename, revert, versions, write}
@@ -35,8 +34,9 @@ fn store() -> Result<Store<Device>, Str> {
     match opened {
         Some(store) => Ok(store),
         None => {
-            let sectors = int(BlockDevice.sectors()?)
-            let store = match Store.open(Device {}) {
+            let disk = Device {}
+            let sectors = disk.sectors()?
+            let store = match Store.open(disk) {
                 Ok(store) => store,
                 Err(why) => { return Err("cannot open the disk: {why}") }
             }

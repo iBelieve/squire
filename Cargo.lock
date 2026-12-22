@@ -629,6 +629,7 @@ dependencies = [
  "rustls",
  "sha2 0.11.3",
  "signature",
+ "squire-optional",
  "webpki-roots",
  "wit-bindgen",
  "x25519-dalek",
@@ -1120,6 +1121,7 @@ version = "0.1.0"
 dependencies = [
  "semver",
  "sha2 0.11.3",
+ "squire-optional",
  "wasm-encoder 0.264.0",
  "wasmparser 0.264.0",
  "wasmtime",
@@ -1231,6 +1233,7 @@ name = "netstack"
 version = "0.1.0"
 dependencies = [
  "smoltcp",
+ "squire-optional",
  "wit-bindgen",
 ]
 
@@ -1822,6 +1825,7 @@ dependencies = [
 name = "squire-compose"
 version = "0.1.0"
 dependencies = [
+ "squire-optional",
  "wac-graph",
  "wasm-encoder 0.264.0",
  "wasmparser 0.264.0",
@@ -1867,6 +1871,7 @@ dependencies = [
  "sha2 0.11.3",
  "squire-compose",
  "squire-engine",
+ "squire-optional",
  "squire-runtime",
  "squire-store",
  "tar",
@@ -1879,6 +1884,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "squire-optional"
+version = "0.1.0"
+
+[[package]]
 name = "squire-runtime"
 version = "0.1.0"
 dependencies = [
@@ -1887,6 +1896,7 @@ dependencies = [
  "spin",
  "squire-engine",
  "squire-link",
+ "squire-optional",
  "squire-sched",
  "squire-virtio",
  "wasmparser 0.264.0",

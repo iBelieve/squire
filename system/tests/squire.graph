@@ -8,6 +8,7 @@ instance todo-list = todo-service
     console <- kernel
 instance todo-client = todo-client
     console <- kernel
+    entropy <- nothing
     todos <- todo-list
 run todo-client milk eggs
 

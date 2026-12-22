@@ -14,6 +14,7 @@ mod bindings {
             world exports {
                 import squire:console/console@0.1.0;
                 import squire:block/block-device@0.1.0;
+                import squire:link/optional@0.1.0;
                 export squire:storage/files@0.1.0;
                 export squire:storage/zones@0.1.0;
                 export squire:storage/compile-cache@0.1.0;
@@ -21,6 +22,7 @@ mod bindings {
         ",
         path: [
             "../../wit/console.wit",
+            "../../wit/link.wit",
             "../../wit/gen/squire-block.wit",
             "../../wit/gen/squire-storage.wit",
         ],
@@ -29,7 +31,7 @@ mod bindings {
 }
 
 pub use bindings::exports::squire::storage::files::{Entry, FileInfo, Version};
-use bindings::squire::{block::block_device, console::console};
+use bindings::squire::{block::block_device, console::console, link::optional};
 
 /// How `mke2fs` makes a Squire disk: ext4 with only the features the store
 /// writes, 4 KiB blocks, a journal of 16 MiB, and a fixed UUID so that images
@@ -81,6 +83,17 @@ struct Host {
 impl console::Host for Host {
     fn print(&mut self, line: String) {
         self.printed.push(line);
+    }
+}
+
+/// The store can do without its disk on the device. Here it always has one.
+impl optional::Host for Host {
+    fn is_available(&mut self, _: String) -> bool {
+        true
+    }
+
+    fn why_missing(&mut self, _: String) -> optional::Missing {
+        unreachable!("nothing is missing")
     }
 }
 
