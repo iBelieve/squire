@@ -2,6 +2,7 @@
 
 use crate::ast::FnDef;
 use crate::interp::Env;
+use crate::package::own_name;
 use crate::text;
 use crate::types::Width;
 use std::cell::RefCell;
@@ -409,10 +410,10 @@ impl Value {
             Value::Range(start, end) => _ = write!(out, "{start}..{end}"),
             Value::Record(record) => {
                 if depth > MAX_RECORD_DEPTH {
-                    _ = write!(out, "{} {{ ... }}", record.name);
+                    _ = write!(out, "{} {{ ... }}", own_name(&record.name));
                     return;
                 }
-                _ = write!(out, "{} {{ ", record.name);
+                _ = write!(out, "{} {{ ", own_name(&record.name));
                 for (i, (field, value)) in record.fields.iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
@@ -442,12 +443,34 @@ impl Value {
                 }
                 out.push(')');
             }
-            Value::Object(object) => {
+            // Map { "a": 1, "b": 2 }, Set { 1, 2 }.
+            Value::Object(object) if let Some(entries) = Entries::of(object) => {
                 if lists > 16 || depth > MAX_RECORD_DEPTH {
                     _ = write!(out, "{} {{ ... }}", object.name);
                     return;
                 }
-                _ = write!(out, "{} {{ ", object.name);
+                _ = write!(out, "{} {{", object.name);
+                let mut empty = true;
+                for i in entries.numbers() {
+                    out.push_str(if empty { " " } else { ", " });
+                    empty = false;
+                    entries.keys.borrow()[i].write_repr(out, depth + 1, lists + 1);
+                    if &*object.name == "Map" {
+                        out.push_str(": ");
+                        entries.values.borrow()[i].write_repr(out, depth + 1, lists + 1);
+                    }
+                    if out.len() > MAX_TEXT {
+                        return;
+                    }
+                }
+                out.push_str(if empty { "}" } else { " }" });
+            }
+            Value::Object(object) => {
+                if lists > 16 || depth > MAX_RECORD_DEPTH {
+                    _ = write!(out, "{} {{ ... }}", own_name(&object.name));
+                    return;
+                }
+                _ = write!(out, "{} {{ ", own_name(&object.name));
                 for (i, (field, value)) in object.fields.borrow().iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
@@ -460,8 +483,9 @@ impl Value {
                 }
                 out.push_str(" }");
             }
-            Value::Case(name, None) => out.push_str(name),
+            Value::Case(name, None) => out.push_str(own_name(name)),
             Value::Case(name, Some(value)) => {
+                let name = own_name(name);
                 if depth > MAX_RECORD_DEPTH {
                     _ = write!(out, "{name}(...)");
                     return;
@@ -474,7 +498,7 @@ impl Value {
             Value::Fn(f) => {
                 let params: Vec<_> = f.def.params.iter().map(|p| &*p.name).collect();
                 match &f.def.name {
-                    Some(name) => _ = write!(out, "fn {name}({})", params.join(", ")),
+                    Some(name) => _ = write!(out, "fn {}({})", own_name(name), params.join(", ")),
                     None => _ = write!(out, "fn({})", params.join(", ")),
                 }
             }
@@ -514,8 +538,170 @@ pub fn quote(s: &str) -> String {
     text_of(6 * s.len() + 2, |out| text::quote(s.as_bytes(), out))
 }
 
+/// A Map's entries (or a Set's items, its Map's keys), as the prelude's
+/// class keeps them.
+struct Entries {
+    hashes: Rc<List>,
+    keys: Rc<List>,
+    values: Rc<List>,
+    table: Rc<List>,
+}
+
+impl Entries {
+    fn of(object: &Object) -> Option<Entries> {
+        let map = match &*object.name {
+            "Map" => return Entries::of_map(object),
+            "Set" => object.get("map")?,
+            _ => return None,
+        };
+        match map {
+            Value::Object(map) => Entries::of_map(&map),
+            _ => None,
+        }
+    }
+
+    fn of_map(map: &Object) -> Option<Entries> {
+        let list = |name| match map.get(name) {
+            Some(Value::List(list)) => Some(list),
+            _ => None,
+        };
+        Some(Entries {
+            hashes: list("hashes")?,
+            keys: list("keys")?,
+            values: list("values")?,
+            table: list("table")?,
+        })
+    }
+
+    fn hash(&self, i: usize) -> i64 {
+        match self.hashes.borrow()[i] {
+            Value::Int(hash) => hash,
+            _ => -1,
+        }
+    }
+
+    /// The numbers of the entries that are not removed, in order.
+    fn numbers(&self) -> impl Iterator<Item = usize> {
+        (0..self.hashes.borrow().len()).filter(|&i| self.hash(i) >= 0)
+    }
+
+    /// Whether both have the same keys with the same values, in any
+    /// order (the prelude's `Map.same`).
+    fn same(&self, other: &Entries, depth: u32, lists: u32, work: &mut usize) -> Result<bool, String> {
+        if self.numbers().count() != other.numbers().count() {
+            return Ok(false);
+        }
+        for i in self.numbers() {
+            let Some(j) = other.find(&self.keys.borrow()[i], self.hash(i), depth, lists, work)? else {
+                return Ok(false);
+            };
+            if !equal_at(
+                &self.values.borrow()[i],
+                &other.values.borrow()[j],
+                depth,
+                lists,
+                work,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The number of the entry with the key `key`, whose hash is `hash`
+    /// (the prelude's `Map.entry_of`).
+    fn find(
+        &self,
+        key: &Value,
+        hash: i64,
+        depth: u32,
+        lists: u32,
+        work: &mut usize,
+    ) -> Result<Option<usize>, String> {
+        let table = self.table.borrow();
+        let mut at = hash as usize & (table.len() - 1);
+        while let Value::Int(number @ 1..) = table[at] {
+            let i = number as usize - 1;
+            if self.hash(i) == hash && equal_at(key, &self.keys.borrow()[i], depth, lists, work)? {
+                return Ok(Some(i));
+            }
+            at = (at + 1) & (table.len() - 1);
+        }
+        Ok(None)
+    }
+}
+
+/// Mix `part` into the hash `hash`, so that each bit of it changes about
+/// half of the bits (MurmurHash3's finalizer): a Map uses the low bits.
+/// Compiled programs hash the same way
+/// (`$hash_mix` and `$hash_str` in rt.wat, `compile::helpers::hash`).
+fn hash_mix(hash: u64, part: u64) -> u64 {
+    let mut hash = hash ^ part;
+    hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash = (hash ^ (hash >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    hash ^ (hash >> 33)
+}
+
+/// Mix `bytes` into the hash `hash`, and how many there are.
+pub fn hash_bytes(hash: u64, bytes: &[u8]) -> u64 {
+    let hash = bytes.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    hash_mix(hash, bytes.len() as u64)
+}
+
+/// The hash of `value`, whose type has `Hash`: the same for equal
+/// values. `work` counts what it looked at.
+pub fn hash(value: &Value, work: &mut usize) -> Result<i64, String> {
+    hash_at(value, 0, 0, work).map(|hash| hash as i64)
+}
+
+fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64, String> {
+    *work += 1;
+    if *work > MAX_COMPARE {
+        return Err("this value is too big to hash".into());
+    }
+    if depth > MAX_RECORD_DEPTH {
+        return Err("this value is nested too deeply to hash".into());
+    }
+    let mut each = |values: &mut dyn Iterator<Item = &Value>, hash| {
+        let mut hash = hash;
+        for value in values {
+            hash = hash_at(value, hash, depth + 1, work)?;
+        }
+        Ok::<_, String>(hash)
+    };
+    Ok(match value {
+        Value::Nil => hash_mix(hash, 0),
+        Value::Bool(b) => hash_mix(hash, u64::from(*b)),
+        Value::Int(n) => hash_mix(hash, *n as u64),
+        Value::Sized(width, bits) => hash_mix(hash, width.value(*bits) as u64),
+        Value::Char(c) => hash_mix(hash, u64::from(*c)),
+        Value::Str(s) => {
+            *work += s.len() / 16;
+            hash_bytes(hash, s.as_bytes())
+        }
+        Value::Range(start, end) => hash_mix(hash_mix(hash, *start as u64), *end as u64),
+        Value::Tuple(tuple) => each(&mut tuple.parts.iter(), hash)?,
+        Value::Record(record) => each(&mut record.fields.iter().map(|(_, value)| value), hash)?,
+        // A case's name stands for it.
+        Value::Case(name, held) => {
+            let hash = hash_mix(hash, hash_bytes(0, name.as_bytes()));
+            each(&mut held.iter().map(|held| held.value()), hash)?
+        }
+        Value::Float(_)
+        | Value::Fn(_)
+        | Value::Object(_)
+        | Value::Iter(_)
+        | Value::List(_)
+        | Value::Bytes(_) => {
+            return Err("this value cannot be hashed".into());
+        }
+    })
+}
+
 /// Whether `a` and `b` are equal: numbers by value (`1 == 1.0`), lists,
-/// records and cases part by part, functions and objects only to
+/// records, cases, Maps and Sets part by part, other objects only to
 /// themselves. `work` counts the values it looked at.
 pub fn equal(a: &Value, b: &Value, work: &mut usize) -> Result<bool, String> {
     equal_at(a, b, 0, 0, work)
@@ -563,7 +749,18 @@ fn equal_at(a: &Value, b: &Value, depth: u32, lists: u32, work: &mut usize) -> R
             true
         }
         (Value::Fn(a), Value::Fn(b)) => Rc::ptr_eq(a, b),
-        (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
+        (Value::Object(a), Value::Object(b)) => {
+            if Rc::ptr_eq(a, b) {
+                return Ok(true);
+            }
+            let (Some(a), Some(b)) = (Entries::of(a), Entries::of(b)) else {
+                return Ok(false);
+            };
+            if lists > 16 || depth > MAX_RECORD_DEPTH {
+                return Err("maps nested too deeply to compare".into());
+            }
+            a.same(&b, depth + 1, lists + 1, work)?
+        }
         (Value::Record(a), Value::Record(b)) => {
             if Rc::ptr_eq(a, b) {
                 return Ok(true);

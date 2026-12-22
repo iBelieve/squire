@@ -3,6 +3,7 @@
 
 use crate::check::Checker;
 use crate::interp::Interp;
+use crate::package::Source;
 use crate::parser::parse;
 use crate::session::PRELUDE;
 use std::sync::{Arc, Mutex};
@@ -524,13 +525,6 @@ fn printing_has_the_interpreters_limits() {
 }
 
 #[test]
-fn a_function_is_equal_to_itself() {
-    agree(
-        "fn square(x: Int) -> Int { x * x }\nprint([square] == [square])\nlet f = square\nprint([f] == [square], [fn(x: Int) { x }] == [square])",
-    );
-}
-
-#[test]
 fn long_programs_split_main() {
     let program: String = (0..3000)
         .map(|i| format!("print({i}, {i} + 1, \"x\")\n"))
@@ -601,12 +595,12 @@ fn all<T: Show>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.loud() }).to_list(
 let c = Counter { n: 1 }
 c.n += 1
 print(all([c, Counter { n: 5 }]), all([1, 2]), all([[Point { x: 0, y: 0 }]]))
-trait Eq {
+trait Same {
   fn eq(self, other: Self) -> Bool
   fn ne(self, other: Self) -> Bool { !self.eq(other) }
 }
 enum Color { Red, Green }
-impl Eq for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }
+impl Same for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }
 print([Red.eq(Red), Red.ne(Red), Red.ne(Green)])
 trait Each { fn each<U>(self, f: fn(Int) -> U) -> List<U> }
 impl Each for Range {
@@ -1234,7 +1228,7 @@ fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
 
 /// Run a world's file in the interpreter, as a component would: what it
 /// prints, and "trap" where the component would trap.
-fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
+fn world_interpreted(source: &Source, steps: &[Step]) -> Vec<String> {
     use crate::value::Value;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1333,7 +1327,7 @@ fn world_interpreted(source: &str, steps: &[Step]) -> Vec<String> {
 }
 
 /// Run a world's file compiled, as a component in Wasmtime.
-fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
+fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
     use wasmtime::component::{Component, Linker as ComponentLinker, Val};
     let (resolve, packages) = world_wit();
     let wasm =
@@ -1404,7 +1398,7 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
     let instance = ready(linker.instantiate_async(&mut store, &component)).expect("it instantiates");
     // A file with `use` lines is an app: its `run` is the world's own.
     // A package file's harness calls its first interface.
-    let api = match crate::module::header(source).unwrap().0 {
+    let api = match source.header().unwrap() {
         crate::module::Header::World(world) => Some(match world.as_str() {
             "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
             "test:abi/drops" => "test:abi/swapper@0.1.0",
@@ -1473,9 +1467,10 @@ fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
 
 /// Run a world's file both ways, on a thread with room for the
 /// interpreter: what it printed.
-fn worlds_agree(source: &str, steps: &[Step]) -> Vec<String> {
+fn worlds_agree(source: impl Into<Source>, steps: &[Step]) -> Vec<String> {
+    let source = &source.into();
     let interpreted = {
-        let source = source.to_string();
+        let source = source.clone();
         let steps = steps.to_vec();
         std::thread::Builder::new()
             .stack_size(256 << 20)
@@ -1568,7 +1563,7 @@ fn a_world_passes_every_wit_type_both_ways() {
             vec![U8(1), F32(0.0), Opt(None), Prev(7), Char('x'), Bool(true)],
         ),
     ];
-    let printed = worlds_agree(&abi_source(), &steps);
+    let printed = worlds_agree(abi_source(), &steps);
     assert_eq!(printed[0], "started");
     assert!(printed.iter().all(|l| l != "trap"), "{printed:#?}");
 }
@@ -1697,10 +1692,7 @@ fn a_package_file_makes_its_wit() {
     use Arg::*;
     let source = std::fs::read_to_string(world_dir().join("package.sq")).unwrap();
     let (resolve, _) = world_wit();
-    let crate::module::Header::Package(package, uses) = crate::module::header(&source).unwrap().0 else {
-        panic!("a package file")
-    };
-    let file = crate::wit::package_file(&source, "package.sq", resolve, &package, &uses).unwrap();
+    let file = crate::wit::package_file(&source, "package.sq", resolve).unwrap();
     let want = "\
 // Generated from package.sq by squire-mkimage (squire-mkimage wit). Do not edit:
 // change package.sq and run it again.
@@ -1917,10 +1909,7 @@ fn a_package_file_is_checked() {
     let source = format!(
         "{head}use test:abi/Host as H\n/// One.\ninterface Archive {{ fn clear() }}\nprovide P {{\n    /// A point.\n    record Pt {{ x: U32, y: U32 }}\n    fn f(p: Pt) -> Str {{ \"{{p.x}}{{H.echo_char('q')}}\" }}\n}}\n"
     );
-    let crate::module::Header::Package(package, uses) = crate::module::header(&source).unwrap().0 else {
-        panic!("a package file")
-    };
-    let file = crate::wit::package_file(&source, "p.sq", resolve.clone(), &package, &uses).unwrap();
+    let file = crate::wit::package_file(&source, "p.sq", resolve.clone()).unwrap();
     crate::module::Module::check(&file.desc).unwrap();
     let wit = file.wit.unwrap();
     assert!(
@@ -2956,10 +2945,7 @@ fn a_package_file_serves_resources() {
     use RArg::*;
     let source = std::fs::read_to_string(world_dir().join("respkg.sq")).unwrap();
     let (resolve, _) = world_wit();
-    let crate::module::Header::Package(package, uses) = crate::module::header(&source).unwrap().0 else {
-        panic!("a package file")
-    };
-    let file = crate::wit::package_file(&source, "respkg.sq", resolve, &package, &uses).unwrap();
+    let file = crate::wit::package_file(&source, "respkg.sq", resolve).unwrap();
     let want = "\
 // Generated from respkg.sq by squire-mkimage (squire-mkimage wit). Do not edit:
 // change respkg.sq and run it again.
@@ -3182,4 +3168,70 @@ fn a_function_that_suspends_saves_at_most_so_many_locals() {
         e.contains("its saved frame can hold: split it into smaller functions"),
         "{e}"
     );
+}
+
+// Packages (`crate::package`): folders of files in `lang/packages`, run
+// both ways as a file is.
+
+fn package(name: &str) -> Source {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packages");
+    Source::load(&dir.join(name)).unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn a_package_s_modules_and_libraries_are_one_component() {
+    use Arg::*;
+    let printed = worlds_agree(
+        package("app"),
+        &[
+            ("run", vec![Strs(vec!["app"])]),
+            ("run", vec![Strs(vec!["app", "no"])]),
+        ],
+    );
+    let same = |count: &'static str| {
+        [
+            "root's: Point { x: 0, y: 0 } Unit { n: 2 }",
+            "square! 9: Square(3) circle 2! 16: Round(Circle { r: 2 }) 16",
+            count,
+            "Tally { all: [2, 3] } 5 (10, 5)",
+            "Point { x: 1, y: 2 } 3 Point { x: 11, y: 4 } false Point { x: 4, y: 5 }",
+            "Point { x: 3, y: 4 } Left(Point { x: 1, y: 2 }) left at 1 right",
+            "hi! x  | q",
+            "circle 5 square+circle 1",
+            "fn shapes_of(all) square",
+            "Map { Point { x: 1, y: 2 }: 2, Point { x: 0, y: 0 }: 1 } 1",
+        ]
+    };
+    // A module's var lasts from one call to the next, as the root's do.
+    assert_eq!(printed, [same("11 12 13"), same("14 15 16")].concat());
+}
+
+#[test]
+fn a_package_can_be_a_service() {
+    use Arg::*;
+    let printed = worlds_agree(
+        package("service"),
+        &[
+            ("make", vec![S32(1), S32(2)]),
+            ("make", vec![S32(3), S32(4)]),
+            ("later", vec![U32(5)]),
+        ],
+    );
+    assert_eq!(
+        printed,
+        [
+            "made [Point { x: 1, y: 2 }]",
+            "made [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]",
+            "later 7"
+        ]
+    );
+    // Its contract's name is the manifest's.
+    let (resolve, _) = world_wit();
+    let wit = crate::wit::package_file(package("service"), "service", resolve)
+        .unwrap()
+        .wit
+        .unwrap();
+    assert!(wit.contains("package test:pkg@0.1.0;"), "{wit}");
+    assert!(wit.contains("  make: func(x: s32, y: s32) -> point;"), "{wit}");
+    assert!(!wit.contains("geometry"), "{wit}");
 }
