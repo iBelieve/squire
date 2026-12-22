@@ -1235,9 +1235,9 @@ impl Names<'_, '_> {
             StmtKind::Type(def) => {
                 let mut held: Vec<TypeExpr> = match &def.body {
                     TypeBody::Record(fields) => fields.iter().map(|(_, t)| t.clone()).collect(),
-                    TypeBody::Class(fields) | TypeBody::Resource(fields) => {
-                        fields.iter().map(|(_, t, _)| t.clone()).collect()
-                    }
+                    // A class's fields are its own code's business: others may
+                    // hold what is in one, not name its type.
+                    TypeBody::Class(_) | TypeBody::Resource(_) => Vec::new(),
                     TypeBody::Enum(cases) => cases.iter().filter_map(|(_, t)| t.clone()).collect(),
                 };
                 held.extend(bounds(&def.bounds));
@@ -2034,6 +2034,16 @@ mod tests {
             "pub class C { n: Int }\nfn C.new() -> C { C { n: 1 } }\npub fn make() -> C { C.new() }\n";
         assert!(one("use a/C\nlet _ = C.new()", class).contains("a/C.new is private to"));
         // A pub item shows only what others can name.
+        assert_eq!(
+            errors(&[
+                ("p/main.sq", &format!("use a/C\nprint(C(2).double())\n{RUN}")),
+                (
+                    "p/a.sq",
+                    "enum Q { Z(Int) }\npub class C { q: Q }\npub fn C.new(n: Int) -> C { C { q: Z(n) } }\npub fn C.double(self) -> Int { match self.q { Z(n) => n * 2 } }"
+                )
+            ]),
+            Vec::<String>::new()
+        );
         assert_eq!(
             one(
                 "use a/f\nprint(f())",
