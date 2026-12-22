@@ -12,10 +12,13 @@ import os
 import pathlib
 import socket
 import struct
+import sys
 import tempfile
 import threading
 import unittest
 
+# Leave no __pycache__ in tools.
+sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location(
     "server", pathlib.Path(__file__).with_name("pi-boot-server.py"))
 server = importlib.util.module_from_spec(spec)
