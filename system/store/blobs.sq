@@ -15,7 +15,7 @@ fn folder_of(saved: Saved) -> Str {
 pub fn keep<D: Disk>(store: Store<D>, saved: Saved, data: Bytes) -> Result<Nil, Str> {
     let folder = folder_of(saved)
     let path = "{folder}/{saved.hash}"
-    if store.find(path)? != None {
+    if store.find(path)?.is_some() {
         return Ok(nil)
     }
     store.make_folders(folder)?

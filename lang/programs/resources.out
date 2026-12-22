@@ -212,3 +212,13 @@ using a
 closing a
 end
 closing b
+---
+first
+a
+b
+c
+closing c
+closing first
+closing a
+closing b
+error: insert: index 2 is out of range (the length is 1)

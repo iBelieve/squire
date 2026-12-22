@@ -97,7 +97,7 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
         let word = args[at]
         at += 1
         if !word.starts_with("--") {
-            if url != None {
+            if url.is_some() {
                 return Err(usage)
             }
             url = Some(word)

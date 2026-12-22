@@ -443,6 +443,11 @@
       (then (throw $fail (array.new_data $bytes $d_walked (i32.const 6) (i32.const 49)))))
     (throw $fail (array.new_data $bytes $d_walked (i32.const 11) (i32.const 44))))
 
+  ;; "{who}: the list cannot change while a loop walks it".
+  (func $fail_walked_in (param $who (ref null $bytes))
+    (throw $fail
+      (call $concat (local.get $who) (array.new_data $bytes $d_walked (i32.const 9) (i32.const 46)))))
+
   (func $fail_pop
     (throw $fail (array.new_data $bytes $d_pop (i32.const 0) (i32.const 22))))
 

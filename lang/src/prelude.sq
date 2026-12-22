@@ -43,6 +43,11 @@ fn List<T>.get(self, i: Int) -> Option<T> {
     if i >= 0 && i < self.len() { Some(self[i]) } else { None }
 }
 
+// The first item, or None if there are none.
+fn List<T>.first(self) -> Option<T> {
+    self.get(0)
+}
+
 // The last item, or None if there are none.
 fn List<T>.last(self) -> Option<T> {
     self.get(self.len() - 1)
@@ -554,6 +559,17 @@ fn Set<T>.is_subset(self, other: Set<T>) -> Bool {
 
 // Option.
 
+fn Option<T>.is_some(self) -> Bool {
+    match self {
+        Some(_) => true
+        None => false
+    }
+}
+
+fn Option<T>.is_none(self) -> Bool {
+    !self.is_some()
+}
+
 fn Option<T>.unwrap_or(self, default: T) -> T {
     match self {
         Some(value) => value
@@ -743,10 +759,7 @@ fn Str.find(self, part: Str) -> Option<Int> {
 }
 
 fn Str.contains(self, part: Str) -> Bool {
-    match self.byte_find(part) {
-        Some(_) => true
-        None => false
-    }
+    self.byte_find(part).is_some()
 }
 
 // The string with each `from` (which must not be empty) replaced by `to`.

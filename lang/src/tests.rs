@@ -2273,7 +2273,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.last, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.unwrap_or, Range.iter, Range.rev, Result, Result.is_err, Result.is_ok, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.is_none, Option.is_some, Option.unwrap_or, Range.iter, Range.rev, Result, Result.is_err, Result.is_ok, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -3672,6 +3672,10 @@ fn lists_and_records_hold_resources() {
         check("{ var xs = files(); let f = File { name: \"f\" }; xs.push(f); f.name }"),
         ["type error: f was moved on line 1, so it cannot be used after that"]
     );
+    assert_eq!(
+        check("{ var xs = files(); let f = File { name: \"f\" }; xs.insert(0, f); f.name }"),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
     // A list literal moves each item as it comes.
     assert_eq!(
         check("{ let f = File { name: \"f\" }; let xs = [f, f] }"),
@@ -3689,6 +3693,7 @@ fn lists_and_records_hold_resources() {
     for f in [
         "fn h() { let x = g.pop() }",
         "fn h() { g.push(File { name: \"n\" }) }",
+        "fn h() { g.insert(0, File { name: \"n\" }) }",
         "fn h() { g[0] = File { name: \"n\" } }",
     ] {
         assert_eq!(with_file(&[FILES, "var g = files()", f]), [global], "{f}");
@@ -4356,6 +4361,10 @@ fn a_list_cannot_change_while_a_loop_walks_it() {
     );
     assert_eq!(
         eval(&["{ var xs = [1, 2]; for x in xs { xs.pop() } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.insert(0, x) } }"]),
         ["type error: xs cannot change inside a loop that walks it"]
     );
     assert_eq!(

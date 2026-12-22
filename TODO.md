@@ -25,7 +25,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Bug: a frozen list put in another list can be changed there. After `let xs = [1]` and `out.push(xs)`, `out[0].push(2)` changes `xs` too.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
-- Give Option and Result the usual methods, such as `is_err` and `is_some`, and lists `sort_by`.
+- Give Option and Result the usual methods, such as `map` and `ok_or`, and lists `sort_by`.
 - Let a resource and an enum's case have the same name in a service. An interface can have both, but no service can then provide it.
 - Let a line start with an operator, such as `&&`.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.

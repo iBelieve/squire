@@ -64,14 +64,16 @@ pub(super) enum Binding {
 const MAX_LOCALS: usize = 50_000;
 
 /// The runtime's functions that always fail (throw `$fail`).
-const NEVER_RETURN: [u32; 13] = [
+const NEVER_RETURN: [u32; 15] = [
     rt::func::fail,
     rt::func::fail_assert,
     rt::func::fail_todo,
     rt::func::fail_overflow,
     rt::func::fail_div0,
     rt::func::fail_index,
+    rt::func::fail_index_in,
     rt::func::fail_walked,
+    rt::func::fail_walked_in,
     rt::func::fail_pop,
     rt::func::fail_too_long,
     rt::func::fail_too_long_in,
@@ -3202,7 +3204,7 @@ impl FnGen {
         for (i, ty) in tys.iter().enumerate() {
             note(|| format!("call {name}/{} {i} {}", tys.len(), kind(c.checker, ty)));
         }
-        // Built-ins are lent what they are given, but for push's item.
+        // Built-ins are lent what they are given, but for the item push and insert take.
         let owns: Vec<bool> = (0..args.len()).map(|i| crate::builtins::owns(name, i)).collect();
         let temps = self.args(c, args, &owns)?;
         (builtin.compile)(self, c, &tys, &result)?;

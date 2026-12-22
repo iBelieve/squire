@@ -23,7 +23,7 @@ pub fn random(args: List<Str>) -> Result<List<Str>, Str> {
 }
 
 fn random_count(args: List<Str>) -> Result<U32, Str> {
-    let count = number(args.get(0).unwrap_or("16")).unwrap_or(u32(0))
+    let count = number(args.first().unwrap_or("16")).unwrap_or(u32(0))
     if count < 1 || count > MAX_RANDOM {
         return Err("takes a count of 1 to {MAX_RANDOM}")
     }

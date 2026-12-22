@@ -353,7 +353,7 @@ fn Volume<D>.add_links(self, inode: Inode, more: Int) -> Result<Nil, Str> {
 /// Put the name `name` for inode `number` in `folder`.
 fn Volume<D>.enter(self, folder: Inode, name: Str, number: Int, kind: Kind) -> Result<Nil, Str> {
     check_name(name)?
-    if self.lookup(folder, name)? != None {
+    if self.lookup(folder, name)?.is_some() {
         return Err("there is something named '{name}' already")
     }
     let wanted = bytes(name)
