@@ -26,7 +26,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
 - Give Option and Result the usual methods, such as `is_err` and `is_some`, and lists `sort_by`.
-- Let a resource and an enum's case have the same name in a service. An interface can have both, but no service can then provide it.
+- Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Order tuples and records with `<`, and sort by them.
@@ -43,3 +43,12 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
+- Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
+
+## The shell and SSH
+
+- Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
+- Restart the SSH server if it traps. It stays stopped now.
+- Copy files over SSH, with `scp` and `sftp`.
+- Compile a program that one login runs without holding up the shells of the others.
+- Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.

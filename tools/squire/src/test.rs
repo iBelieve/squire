@@ -858,4 +858,28 @@ mod tests {
         assert!(found("packages") >= 4);
         assert!(programs(&["a/service.sqd".into()]).is_err());
     }
+
+    /// What `provide` makes of an interface where a case has a resource's
+    /// name, and another a record's.
+    #[test]
+    fn a_service_s_cases_can_share_names_with_its_types() {
+        let dir = std::env::temp_dir().join(format!("squire-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::copy(repo.join("wit/console.wit"), dir.join("console.wit")).unwrap();
+        std::fs::write(
+            dir.join("shapes.wit"),
+            "package test:shapes@0.1.0;\ninterface shapes {\n  resource thing { name: func() -> string; }\n  record box { n: u32 }\n  variant kind { thing(string), box(box) }\n  open: func(k: kind) -> thing;\n}\n",
+        )
+        .unwrap();
+        let shown = run_in(
+            Source::from(
+                "package test:impl@0.1.0\nprovide test:shapes/Shapes {\n    resource Thing { n: Str }\n    fn Thing.name(self) -> Str { self.n }\n    fn open(k: Kind) -> Thing {\n        match k { .Thing(s) => Thing { n: s }, .Box(b) => Thing { n: \"{b.n}\" } }\n    }\n}\ntest \"both\" {\n    assert_eq(Shapes.open(.Thing(\"a\")).name(), \"a\")\n    assert_eq(Shapes.open(.Box(Box { n: u32(2) })).name(), \"2\")\n}\n",
+            ),
+            dir.clone(),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].starts_with("ok "), "{shown:?}");
+    }
 }
