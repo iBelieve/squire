@@ -88,8 +88,27 @@ provide Shapes {
 
 /// Somewhere to keep points, for another component to serve.
 interface Archive {
+    /// A shelf of points: whoever serves it says what it holds.
+    resource Shelf
+
+    fn Shelf.new(name: Str) -> Shelf
+
+    /// Put `p` on it.
+    fn Shelf.put(self, p: Point) -> Result<Nil, Str>
+
+    /// Move what is on `other` here, and give both back as one.
+    fn Shelf.merge(self, other: Shelf, own last: Shelf) -> Shelf
+
+    fn Shelf.clear(self)
+
+    fn Shelf.all() -> List<Shelf>
+
     /// Keep `p`; whether there was room.
     fn keep(p: Point, why: Option<Str>) -> Bool
+
+    fn find(name: Str) -> Result<Shelf, Str>
+
+    fn burn(own shelves: List<Shelf>)
 }
 
 provide test:abi/Swapper {
