@@ -295,6 +295,99 @@ fn an_unused_connection_ends_after_a_while() {
     assert_eq!(stack.tcp_receive(connection, 16).unwrap(), None);
 }
 
+/// A connection whose server has sent more than there is room for.
+fn full_connection(stack: &mut Stack<Network>) -> SocketHandle {
+    stack.link_mut().listen();
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    until(|| Ok(stack.tcp_established(connection)?.then_some(())));
+    let other = stack.udp_bind().unwrap();
+    for _ in 0..100 {
+        let network = stack.link_mut();
+        let _ = network
+            .sockets
+            .get_mut::<tcp::Socket>(network.tcp)
+            .send_slice(&[7; 4096]);
+        stack.udp_receive(other).unwrap();
+    }
+    stack.udp_drop(other);
+    connection
+}
+
+/// Read what a [`full_connection`] has, and what the server sends then.
+fn read_on(stack: &mut Stack<Network>, connection: SocketHandle) {
+    let mut len = 0;
+    while len < 64 * 1024 + 4096 {
+        let bytes = until(|| {
+            let bytes = stack.tcp_receive(connection, 16 * 1024)?.expect("still open");
+            Ok((!bytes.is_empty()).then_some(bytes))
+        });
+        len += bytes.len();
+    }
+}
+
+#[test]
+fn a_slow_reader_loses_nothing_while_the_stack_runs() {
+    let mut stack = stack();
+    let connection = full_connection(&mut stack);
+    let other = stack.udp_bind().unwrap();
+    let start = stack.link_mut().now_ns;
+    while stack.link_mut().now_ns < start + 200_000_000_000 {
+        stack.udp_receive(other).unwrap();
+    }
+    read_on(&mut stack, connection);
+}
+
+#[test]
+fn a_slow_reader_loses_nothing_while_the_stack_rests() {
+    let mut stack = stack();
+    let connection = full_connection(&mut stack);
+    stack.link_mut().now_ns += 200_000_000_000;
+    read_on(&mut stack, connection);
+}
+
+#[test]
+fn a_slow_reader_s_connection_can_time_out_later() {
+    let mut stack = stack();
+    let connection = full_connection(&mut stack);
+    read_on(&mut stack, connection);
+    until(|| {
+        Ok(stack
+            .tcp_receive(connection, 16 * 1024)?
+            .unwrap()
+            .is_empty()
+            .then_some(()))
+    });
+    // Once more when it is no longer spared, and then it is unused.
+    for _ in 0..2 {
+        stack.link_mut().now_ns += 35_000_000_000;
+        stack.tcp_arrived(connection).unwrap();
+    }
+    assert_eq!(stack.tcp_receive(connection, 16).unwrap(), None);
+}
+
+#[test]
+fn what_came_while_the_stack_rested_counts() {
+    let mut stack = stack();
+    stack.link_mut().listen();
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    until(|| Ok(stack.tcp_established(connection)?.then_some(())));
+    let network = stack.link_mut();
+    network.serve();
+    network.now_ns += 20_000_000_000;
+    network
+        .sockets
+        .get_mut::<tcp::Socket>(network.tcp)
+        .send_slice(b"abc")
+        .unwrap();
+    network.serve();
+    network.now_ns += 20_000_000_000;
+    assert_eq!(stack.tcp_receive(connection, 16).unwrap().unwrap(), b"abc");
+    // And the connection still works.
+    stack.tcp_send(connection, b"def").unwrap();
+    let echo = until(|| Ok(stack.tcp_receive(connection, 16)?.filter(|b| !b.is_empty())));
+    assert_eq!(echo, b"def");
+}
+
 #[test]
 fn connections_that_are_over_make_room() {
     let mut stack = stack();

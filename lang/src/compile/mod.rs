@@ -493,6 +493,9 @@ pub struct Compiler<'a> {
     /// Each top-level function's value, made once, so that it equals
     /// itself (as in the interpreter): a global holding its closure.
     fn_values: HashMap<Inst, u32>,
+    /// The globals holding enum cases that never differ, by struct type
+    /// and tag (see [`Compiler::constant_case`]).
+    constant_cases: HashMap<(u32, i32), u32>,
     pub helpers: HashMap<(&'static str, Ty), u32>,
     jobs: Vec<Job>,
     /// The globals printing writes text with (`helpers::repr`).
@@ -584,6 +587,7 @@ impl<'a> Compiler<'a> {
             instances: HashMap::new(),
             trampolines: HashMap::new(),
             fn_values: HashMap::new(),
+            constant_cases: HashMap::new(),
             helpers: HashMap::new(),
             jobs: Vec::new(),
             out: None,
@@ -758,13 +762,14 @@ impl<'a> Compiler<'a> {
             let result = self.val(&import.result);
             let ty = self.m.func_type(params, vec![result]);
             let index = self.m.add_func(ty);
-            let (at, make) = self.m.text(import.error.as_bytes());
+            let (number, at, text) = self.m.text(import.error.as_bytes());
             let code = [
                 I::I32Const(1),
                 I::GlobalSet(missing),
+                I::I32Const(number as i32),
                 I::I32Const(at as i32),
                 I::I32Const(import.error.len() as i32),
-                I::Call(make),
+                I::Call(text),
                 I::Call(rt::func::fail),
                 I::Unreachable,
             ];
@@ -1047,6 +1052,31 @@ impl<'a> Compiler<'a> {
             .name_global(global, format!("{}.value", instance_name(&key.0, &key.1)));
         self.fn_values.insert(key, global);
         Ok(global)
+    }
+
+    /// The global holding the case `tag` of an enum, which holds nothing, or
+    /// a nil: every such value is the same, so the program makes it once,
+    /// as it starts. `base` is the enum's struct, and `ty` the case's.
+    pub fn constant_case(&mut self, base: u32, ty: u32, tag: i32, nil: bool) -> u32 {
+        if let Some(&global) = self.constant_cases.get(&(ty, tag)) {
+            return global;
+        }
+        let mut init = vec![wasm_encoder::Instruction::I32Const(tag)];
+        if nil {
+            init.push(wasm_encoder::Instruction::I32Const(0));
+        }
+        init.push(wasm_encoder::Instruction::StructNew(ty));
+        let global = self.m.add_global(
+            GlobalType {
+                val_type: reference(base),
+                mutable: false,
+                shared: false,
+            },
+            ConstExpr::extended(init),
+        );
+        self.m.name_global(global, format!("case.{ty}.{tag}"));
+        self.constant_cases.insert((ty, tag), global);
+        global
     }
 
     /// A closure of the top-level function `name` (with type arguments

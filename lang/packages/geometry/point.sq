@@ -18,6 +18,12 @@ pub fn half_way(a: Point, b: Point) -> Point {
     Point { x: sum.x / 2, y: sum.y / 2 }
 }
 
+/// A point as other programs store it.
+pub record Stored be {
+    x: S32 at 0
+    y: S32 at 4
+}
+
 test "half way between two points" {
     assert_eq(half_way(Point.at(0, 2), Point.at(4, 8)), Point.at(2, 5))
 }

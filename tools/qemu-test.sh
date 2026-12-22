@@ -522,7 +522,6 @@ done < <(sed -n 's/^component \(.*\) = .*/\1/p' "$root/system/boot.graph")
 # follows system/boot.graph.
 expected_boot=(
     "hello from squire"
-    "mmu: on"
     "heap: ok"
     "timer: 100 Hz"
     "wasm: loaded the compiler component"
@@ -757,9 +756,13 @@ expected_tests=(
     "[fetch] 5 bytes of text/plain, X-Test squire: hello"
     # One that is sent in pieces.
     "[fetch] 40000 bytes of text/plain, X-Test long: xxx"
+    # A response whose parts reach fetch while the rest is still to come.
+    "[fetch] first"
+    "[fetch] second"
+    "[fetch] (13 bytes in 2 parts)"
     # A certificate for another name, and a name never granted.
-    "[init] line 55: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
-    "[init] line 59: fetch failed: elsewhere.test is not granted"
+    "[init] line 58: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
+    "[init] line 62: fetch failed: elsewhere.test is not granted"
     # A component that uses the GC proposal: Winch cannot compile it, so
     # Cranelift does. Its objects outlive collections and moves, and a
     # second instance that keeps everything alive traps when its GC heap
@@ -1082,8 +1085,8 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
 [init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
 [init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
-[init] line 55: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
-[init] line 59: fetch failed: elsewhere.test is not granted
+[init] line 58: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
+[init] line 62: fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
 [init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
 wasm: alarm trapped: wasm trap: wasm \`unreachable\` instruction executed

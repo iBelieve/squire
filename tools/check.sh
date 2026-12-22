@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run the same checks as CI: formatting, lints, unit tests (also under Miri
 # if a nightly toolchain with Miri is installed), cargo-deny and ShellCheck
-# when installed, the web REPL's tests when npm is installed, and the QEMU
-# end-to-end test.
+# when installed, the web REPL's tests when npm is installed, the QEMU
+# end-to-end test, and a boot on an emulated Raspberry Pi 4.
 #
 #   tools/check.sh [--fix]    --fix applies rustfmt instead of checking it,
 #                             and writes the package files' WIT (tools/gen-wit.sh)
@@ -91,3 +91,6 @@ fi
 
 step "QEMU end-to-end test"
 "$root/tools/qemu-test.sh"
+
+step "Raspberry Pi 4 boot test"
+"$root/tools/pi-test.sh"

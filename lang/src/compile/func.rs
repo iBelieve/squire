@@ -58,7 +58,7 @@ pub(super) enum Binding {
 const MAX_LOCALS: usize = 50_000;
 
 /// The runtime's functions that always fail (throw `$fail`).
-const NEVER_RETURN: [u32; 12] = [
+const NEVER_RETURN: [u32; 13] = [
     rt::func::fail,
     rt::func::fail_assert,
     rt::func::fail_todo,
@@ -71,6 +71,7 @@ const NEVER_RETURN: [u32; 12] = [
     rt::func::fail_too_long_in,
     rt::func::fail_slice,
     rt::func::fail_slice_in,
+    rt::func::fail_byte_at,
 ];
 
 /// A list a loop walks: its local and struct type, and the local that is
@@ -209,6 +210,22 @@ impl FnGen {
         self.code.push(i);
         if fails {
             self.code.push(I::Unreachable);
+        }
+    }
+
+    /// Take back an integer constant, if the code so far ends with one (an
+    /// integer's, or a character's made an integer).
+    pub(super) fn take_constant(&mut self) -> Option<i64> {
+        match self.code[..] {
+            [.., I::I64Const(n)] => {
+                self.code.pop();
+                Some(n)
+            }
+            [.., I::I32Const(n), I::I64ExtendI32U] => {
+                self.code.truncate(self.code.len() - 2);
+                Some(i64::from(n as u32))
+            }
+            _ => None,
         }
     }
 
@@ -1938,10 +1955,11 @@ impl FnGen {
 
     /// A string constant.
     pub(super) fn text(&mut self, c: &mut Compiler, s: &str) {
-        let (at, make) = c.m.text(s.as_bytes());
+        let (number, at, text) = c.m.text(s.as_bytes());
+        self.emit(I::I32Const(number as i32));
         self.emit(I::I32Const(at as i32));
         self.emit(I::I32Const(s.len() as i32));
-        self.emit(I::Call(make));
+        self.emit(I::Call(text));
     }
 
     /// The value of the name `name`, of type `ty`.
@@ -2011,13 +2029,20 @@ impl FnGen {
             .iter()
             .position(|(n, _)| **n == *name)
             .ok_or_else(|| format!("{ty} has no case {name}"))?;
-        self.emit(I::I32Const(tag as i32));
         match (&cases[tag].1, holds) {
+            (Some(body), Some(Expr::Nil)) => {
+                let value = c.constant_case(base, body.ty, tag as i32, true);
+                self.emit(I::GlobalGet(value));
+            }
             (Some(body), Some(value)) => {
+                self.emit(I::I32Const(tag as i32));
                 self.take(c, value)?;
                 self.emit(I::StructNew(body.ty));
             }
-            (None, None) => self.emit(I::StructNew(base)),
+            (None, None) => {
+                let value = c.constant_case(base, base, tag as i32, false);
+                self.emit(I::GlobalGet(value));
+            }
             _ => return Err(format!("{name} holds the wrong number of values")),
         }
         Ok(())
@@ -2317,9 +2342,9 @@ impl FnGen {
         else {
             return Err("? in a function that returns no Option or Result".into());
         };
-        self.emit(I::I32Const(1));
         match (&cases[1].1, &rcases[1].1) {
             (Some(CaseBody { ty: st, .. }), Some(CaseBody { ty: rst, .. })) => {
+                self.emit(I::I32Const(1));
                 self.emit(I::LocalGet(v));
                 self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
                 self.emit(I::StructGet {
@@ -2328,7 +2353,10 @@ impl FnGen {
                 });
                 self.emit(I::StructNew(*rst));
             }
-            _ => self.emit(I::StructNew(rbase)),
+            _ => {
+                let none = c.constant_case(rbase, rbase, 1, false);
+                self.emit(I::GlobalGet(none));
+            }
         }
         self.leave(c)
     }
@@ -2427,6 +2455,22 @@ impl FnGen {
                 self.br_if(fail);
             }
             Pattern::Str(text) => {
+                // Most texts differ in length, or in their first byte: no
+                // call for those.
+                self.emit(I::LocalGet(s));
+                self.emit(I::ArrayLen);
+                self.emit(I::I32Const(text.len() as i32));
+                self.emit(I::I32Ne);
+                self.br_if(fail);
+                let Some(&first) = text.as_bytes().first() else {
+                    return Ok(());
+                };
+                self.emit(I::LocalGet(s));
+                self.emit(I::I32Const(0));
+                self.emit(I::ArrayGetU(rt::ty::bytes));
+                self.emit(I::I32Const(first.into()));
+                self.emit(I::I32Ne);
+                self.br_if(fail);
                 self.emit(I::LocalGet(s));
                 self.text(c, text);
                 self.emit(I::Call(rt::func::str_eq));

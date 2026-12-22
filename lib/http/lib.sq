@@ -1,16 +1,17 @@
 // A tiny HTTP/1.1 client. A library cannot reach the network, so this one
-// works on bytes: the program sends what `Request.write` makes, and hands
-// what it receives to a `ResponseReader` until that has it all:
+// works on bytes: the program sends what `Request.head` makes and the body,
+// and hands what it receives to a `ResponseReader` until that has it all:
 //
 //     let url = Url.parse(address)?
 //     let request = Request { method: "GET", url: url, headers: [], body: bytes(0) }
 //     let connection = Egress.connect(url.host, url.port)?
-//     connection.write(request.write()?)?
-//     let reader = ResponseReader(request.method, MAX_BODY)
+//     connection.write(request.head()? + request.body)?
+//     let reader = ResponseReader(request.method)
 //     while !reader.is_done() {
 //         reader.add(connection.read()?)?
+//         // reader.head() once reader.has_head(), and reader.take() for the
+//         // body so far.
 //     }
-//     let response = reader.response()
 pub use @/url/Url
 pub use @/request/Request
-pub use @/response/{Response, ResponseReader}
+pub use @/response/{Head, ResponseReader}
