@@ -2976,6 +2976,8 @@ fn contracts_say_what_is_true_of_a_call() {
         ["error: half requires n % 2 == 0, but n is 3 (in half line 2)"]
     );
     let class = "class A { var n: Int, var xs: List<Int> }";
+    let changes =
+        "fn A.bump(self) -> Int { self.n += 1; self.n }; fn noisy(n: Int) -> Bool { print(n); true }";
     let cases = [
         (
             "fn f(n: Int) requires n {}",
@@ -3025,6 +3027,36 @@ fn contracts_say_what_is_true_of_a_call() {
             "fn f(n: Int) ensures { await yield_now(); true } { print(n) }",
             "type error: a contract only looks at values: it cannot wait",
         ),
+        (
+            "fn f(n: Int) requires n > 0 && noisy(n) { print(n) }",
+            "type error: a contract only looks at values, but that of f calls noisy, which prints",
+        ),
+        (
+            "fn A.f(self) ensures self.bump() > 0 { print(1) }",
+            "type error: a contract only looks at values, but that of A.f calls A.bump, which changes self",
+        ),
+        (
+            "fn f(a: A) ensures old(a.bump()) > 0 { print(1) }",
+            "type error: a contract only looks at values, but old(a.bump()) calls A.bump, which changes self",
+        ),
+        (
+            "trait T { fn t(self) -> Int }; impl T for A { fn t(self) -> Int ensures self.bump() == result { 1 } }",
+            "type error: a contract only looks at values, but that of A.t calls A.bump, which changes self",
+        ),
+        (
+            "fn f(n: Int) { fn g(m: Int) requires noisy(m + n) { print(m) }; g(1) }",
+            "type error: a contract only looks at values, but that of g calls noisy, which prints",
+        ),
+        // Nothing says that a function it is given only looks.
+        (
+            "fn f(n: Int, ok: fn(Int) -> Bool) requires ok(n) { print(n) }",
+            "type error: ok can suspend, so its call needs `await` before it: other tasks may run while it waits",
+        ),
+        // What it makes itself can change.
+        (
+            "fn f(xs: List<Int>) ensures { var ys = list(xs); ys.push(1); ys.len() > 0 } { print(xs) }",
+            "",
+        ),
         // What an Iter's function gives comes after it returns.
         (
             "fn f(n: Int) -> Iter<Int> ensures n > 0 { yield n }",
@@ -3063,12 +3095,21 @@ fn contracts_say_what_is_true_of_a_call() {
         ),
     ];
     for (code, want) in cases {
-        let got = eval(&[class, code]);
+        let got = eval(&[class, changes, code]);
         match want {
             "" => assert!(!got.iter().any(|line| line.contains("error")), "{code}: {got:?}"),
             want => assert_eq!(got, [want], "{code}"),
         }
     }
+    // What a function calls can change after it, and then it is as it was.
+    let small = "fn small(n: Int) -> Bool { n < 9 }";
+    let pick = "fn pick(n: Int) -> Int requires small(n) { n }";
+    let noisy = "fn small(n: Int) -> Bool { print(n); n < 9 }";
+    assert_eq!(
+        eval(&[small, pick, noisy]),
+        ["type error: a contract only looks at values, but that of pick calls small, which prints"]
+    );
+    assert_eq!(eval(&[small, pick, noisy, "pick(2)"]), ["2 : Int"]);
 }
 
 #[test]

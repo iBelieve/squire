@@ -1,10 +1,11 @@
 //! A REPL session: definitions that last from one input to the next.
 
 use crate::ast::{Block, StmtKind};
-use crate::builtins::BUILTINS;
+use crate::builtins::{BUILTINS, Does};
 use crate::check::{Body, Checker, Kind, Shown};
 use crate::interp::{Interp, is_place};
 use crate::parser::{parse, prelude};
+use crate::purity::{Pass, Purity};
 use crate::value::Value;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -133,6 +134,7 @@ const COMMANDS: &[&str] = &[
     "  :defs        what you have defined, and their types",
     "  :show NAME   the source of a function",
     "  :type EXPR   the type of an expression, without running it",
+    "  :pure NAME   whether a function is pure: it only works out its result (and why not)",
     "  :explain     why the last error is one, and how to fix it (:explain CODE, :explain all)",
     "  :reset       forget your definitions",
 ];
@@ -333,6 +335,7 @@ impl Session {
                 },
                 Err(e) => vec![format!("syntax error: {}", e.message)],
             },
+            "pure" if !arg.is_empty() => vec![self.pure(arg)],
             "explain" => {
                 use crate::diag;
                 let code = match (arg, &self.last_error) {
@@ -367,6 +370,29 @@ impl Session {
                 out
             }
             _ => vec![format!("unknown command :{command} (try :help)")],
+        }
+    }
+
+    /// Whether the function `name` is pure, and why not.
+    fn pure(&self, name: &str) -> String {
+        if let Some(builtin) = BUILTINS.iter().find(|b| b.name == name) {
+            return match builtin.effect {
+                Does::Nothing => format!("{name} is pure"),
+                Does::Changes => format!("{name} is not pure: it changes what it is called on"),
+                Does::Runs => format!("{name} is pure if the functions it is passed are"),
+                Does::Prints => format!("{name} is not pure: it prints"),
+                Does::Waits => format!("{name} is not pure: it lets other tasks run"),
+            };
+        }
+        match self.checker.globals().get(name) {
+            Some(global) if global.kind == Kind::Fn => {}
+            Some(_) => return format!("{name} is not a function defined with fn"),
+            None => return format!("{name} is not defined"),
+        }
+        match Pass::new(&self.checker).function(&name.into()) {
+            Purity::Pure => format!("{name} is pure"),
+            Purity::IfPassed => format!("{name} is pure if the functions it is passed are"),
+            Purity::Not(why) => format!("{name} is not pure: it {why}"),
         }
     }
 }

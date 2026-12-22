@@ -366,7 +366,8 @@ static CODES: &[Code] = &[
         title: "a requires or an ensures that cannot be checked",
         explain: "requires says what is true whenever a function is called, and ensures what is true\n\
                   whenever it returns: result is what it gives, and old(x) is what x was when it was\n\
-                  called. Both are checked each time it runs. Their conditions only look at values. An\n\
+                  called. Both are checked each time it runs. Their conditions only look at values: what\n\
+                  they call changes nothing, prints nothing and does not wait (:pure f tells). An\n\
                   old value is a plain one, not an object, which is the same one at the end. What anyone\n\
                   can call (an export, a trait's method) and what runs by itself (drop) cannot have\n\
                   requires: those check what they get, and give an Err or a None.\n\n\
