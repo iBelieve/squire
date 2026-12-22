@@ -172,6 +172,7 @@ impl Resolver {
             Pattern::Bind(name) => self.bind(name, key(pattern), false),
             Pattern::Case(_, Some(inner)) => self.pattern(inner),
             Pattern::Tuple(parts) => parts.iter().for_each(|p| self.pattern(p)),
+            Pattern::Fields(p) => p.fields.iter().for_each(|(_, p)| self.pattern(p)),
             _ => {}
         }
     }

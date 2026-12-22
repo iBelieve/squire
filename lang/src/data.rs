@@ -43,7 +43,7 @@
 //! That is a label, not a choice: a reader that expects another record
 //! refuses the file ([`read`]).
 
-use crate::ast::{At, Block, Expr, StmtKind, TypeBody, TypeDef, TypeExpr, UnOp};
+use crate::ast::{At, Block, Expr, Holds, StmtKind, TypeBody, TypeDef, TypeExpr, UnOp};
 use crate::diag::{DATA_FILE, Diagnostic, Kind};
 use crate::lexer::{Pos, Tok, Token, lex};
 use crate::types::Width;
@@ -612,7 +612,7 @@ impl Reader<'_> {
                         format!("a data file cannot hold {field}: a {name} is not data"),
                     );
                 };
-                let plain = cases.iter().filter(|(_, held)| held.is_none());
+                let plain = cases.iter().filter(|(_, held)| matches!(held, Holds::Nothing));
                 let names: Vec<&str> = plain.map(|(case, _)| crate::package::own_name(case)).collect();
                 match &raw.node {
                     Raw::Name(case) if names.contains(&&**case) => Value::Case(case.clone()),

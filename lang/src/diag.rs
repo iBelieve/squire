@@ -685,8 +685,14 @@ static CODES: &[Code] = &[
         name: "not-exhaustive",
         title: "a match that misses a case",
         explain: "A match covers every value: name each enum case (no _ for an enum's cases), so adding a\n\
-                  case makes every match on it an error until it handles the new one.",
-        patterns: &["does not cover", "add an arm"],
+                  case makes every match on it an error until it handles the new one. A pattern of a\n\
+                  record or a case names every field, or ends with .. to ignore the rest.",
+        patterns: &[
+            "does not cover",
+            "add an arm",
+            "this pattern leaves out",
+            "ignores nothing",
+        ],
     },
     Code {
         name: "control-flow",
@@ -816,12 +822,15 @@ static CODES: &[Code] = &[
             "is a type",
             "is a trait",
             "holds a value",
+            "a pattern looks into records",
+            "is a case, not a record",
             "is not a function",
             "is static",
             "calls the function",
             "is its own",
             "fields are its own",
             "is an enum, not a record",
+            "is an enum: match on it",
             "takes own parameters, so it is only called",
             "Self is the type",
             "first parameter is self",

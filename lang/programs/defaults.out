@@ -7,3 +7,4 @@ Many { items: [], first: Some("x") }
 Many { items: [], first: None }
 Many { items: [1.5], first: None }
 Rule { use: "x", match: true, for: [2] } x true 1
+2 Border { width: 1 } 3

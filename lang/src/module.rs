@@ -74,7 +74,7 @@
 //! plain one, lent, and an imported one's handle drops once the call
 //! returns.
 
-use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef};
+use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
 use crate::ast::{Block, StmtKind};
 use crate::check::{Checker, Kind};
 use crate::diag::{Diagnostic, Kind as DiagKind};
@@ -776,6 +776,43 @@ impl Descriptor {
         }
     }
 
+    /// Whether the type `index` is only the named fields of an enum's case
+    /// ([`case_fields`]), and nothing else uses it.
+    fn only_fields(&self, index: u32) -> bool {
+        fn names(ty: &AbiType, index: u32) -> bool {
+            match ty {
+                AbiType::List(t) | AbiType::Option(t) => names(t, index),
+                AbiType::Result(a, b) => [a, b].into_iter().flatten().any(|t| names(t, index)),
+                AbiType::Named(i) => *i == index,
+                _ => false,
+            }
+        }
+        let mut fields = false;
+        for def in &self.types {
+            match def {
+                TypeDef::Record { fields, .. } => {
+                    if fields.iter().any(|(_, t)| names(t, index)) {
+                        return false;
+                    }
+                }
+                TypeDef::Enum { cases, .. } => {
+                    for (i, (_, holds)) in cases.iter().enumerate() {
+                        if !holds.as_ref().is_some_and(|t| names(t, index)) {
+                            continue;
+                        }
+                        if case_fields(&self.types, def, i).is_none() {
+                            return false;
+                        }
+                        fields = true;
+                    }
+                }
+                TypeDef::Resource { .. } => {}
+            }
+        }
+        let mut funcs = self.imports.iter().chain(&self.exports);
+        fields && !funcs.any(|f| f.params.iter().chain(&f.result).any(|t| names(t, index)))
+    }
+
     /// The resources the world exports, by index in [`Self::types`].
     pub fn exported_resources(&self) -> impl Iterator<Item = (u32, &str)> {
         self.types.iter().enumerate().filter_map(|(i, def)| match def {
@@ -874,7 +911,12 @@ impl Descriptor {
                 false => Err(format!("the world uses the name {name} for two things")),
             }
         };
-        for def in &self.types {
+        for (i, def) in self.types.iter().enumerate() {
+            // Some case's named fields, and nothing else: no type of its
+            // own.
+            if self.only_fields(i as u32) {
+                continue;
+            }
             taken(def.name())?;
             // A package file defines its exports' types itself.
             if self.defined.iter().any(|d| d == def.name()) {
@@ -889,10 +931,18 @@ impl Descriptor {
                     }
                     out.push_str(" }\n");
                 }
-                TypeDef::Enum { name, cases } => {
+                TypeDef::Enum { name, cases, .. } => {
                     _ = write!(out, "enum {name} {{");
                     for (i, (case, ty)) in cases.iter().enumerate() {
                         let sep = if i == 0 { " " } else { ", " };
+                        if let Some(fields) = case_fields(&self.types, def, i) {
+                            let fields: Vec<String> = fields
+                                .iter()
+                                .map(|(field, ty)| format!("{field}: {}", self.squire_type(ty)))
+                                .collect();
+                            _ = write!(out, "{sep}{case} {{ {} }}", fields.join(", "));
+                            continue;
+                        }
                         match ty {
                             Some(ty) => _ = write!(out, "{sep}{case}({})", self.squire_type(ty)),
                             None => _ = write!(out, "{sep}{case}"),
@@ -1572,6 +1622,35 @@ fn add(text: Str) -> Item {
 
 fn all() -> List<Item> { list(items) }
 ";
+
+    /// A WIT case holding a record named after the variant and the case is
+    /// a case with named fields; the record is a type too only if something
+    /// else uses it.
+    #[test]
+    fn a_case_s_own_record_is_its_fields() {
+        let mut desc = todo_world(TODO);
+        desc.types = vec![
+            TypeDef::Record {
+                name: "ShapeRect".into(),
+                fields: vec![("wide".into(), AbiType::U32), ("tall".into(), AbiType::U8)],
+            },
+            TypeDef::Enum {
+                name: "Shape".into(),
+                cases: vec![("Dot".into(), None), ("Rect".into(), Some(AbiType::Named(0)))],
+                with_fields: Vec::new(),
+            },
+        ];
+        crate::abi::note_case_fields(&mut desc.types, |_| false);
+        desc.exports[0].result = Some(AbiType::Named(1));
+        desc.exports[1].result = None;
+        let shape = "enum Shape { Dot, Rect { wide: U32, tall: U8 } }\n";
+        let code = desc.preamble().unwrap();
+        assert!(code.starts_with(shape), "{code}");
+        desc.exports[1].result = Some(AbiType::List(Box::new(AbiType::Named(0))));
+        let code = desc.preamble().unwrap();
+        let both = format!("record ShapeRect {{ wide: U32, tall: U8 }}\n{shape}");
+        assert!(code.starts_with(&both), "{code}");
+    }
 
     #[test]
     fn a_module_runs_its_exports_and_calls_its_imports() {

@@ -3,7 +3,8 @@
 //! names, and compile a world's Squire file to a component of that world
 //! ([`component`]).
 
-use crate::abi::{AbiType, TypeDef};
+use crate::abi::{AbiType, TypeDef, note_case_fields};
+use crate::ast::{Block, Holds, StmtKind, TypeBody};
 use crate::module::{
     CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, Use, field_name, type_name, value_name,
 };
@@ -528,6 +529,7 @@ fn package_file_in(
         )?;
         let (mut desc, names) = describe_as(&resolve, world, source.clone(), &aliases, true)?;
         desc.defined = exports.type_names();
+        cases_keep_their_fields(&program, &desc)?;
         // A provide block for another package's interface has its functions, no
         // more.
         for block in exports.interfaces.iter().filter(|b| served.contains_key(&b.name)) {
@@ -960,7 +962,46 @@ pub fn describe_as(
         }
     }
     desc.types = types.defs;
+    let prelude = crate::parser::parse(crate::session::PRELUDE).expect("the prelude parses");
+    let mut taken: HashSet<String> = type_defs(&prelude).map(|def| def.name.to_string()).collect();
+    taken.extend(crate::check::BUILT_IN_TYPES.iter().map(|t| t.to_string()));
+    let funcs = desc.imports.iter().chain(&desc.exports);
+    taken.extend(funcs.filter_map(|f| f.interface.as_deref()).map(type_name));
+    note_case_fields(&mut desc.types, |name| taken.contains(name));
     Ok((desc, names))
+}
+
+/// The types a program defines at its top level.
+fn type_defs(program: &Block) -> impl Iterator<Item = &crate::ast::TypeDef> {
+    program.stmts.iter().filter_map(|stmt| match &stmt.kind {
+        StmtKind::Type(def) => Some(&**def),
+        _ => None,
+    })
+}
+
+/// Fail if a case with named fields that the package file `program` exports
+/// is not one in its WIT: its name is one the world has for a type.
+fn cases_keep_their_fields(program: &Block, desc: &Descriptor) -> Result<(), String> {
+    for def in type_defs(program).filter(|def| desc.defined.iter().any(|d| **d == *def.name)) {
+        let TypeBody::Enum(written) = &def.body else {
+            continue;
+        };
+        let known = desc.types.iter().find_map(|t| match t {
+            TypeDef::Enum {
+                name, with_fields, ..
+            } if **name == *def.name => Some(with_fields),
+            _ => None,
+        });
+        for ((case, holds), has) in written.iter().zip(known.into_iter().flatten()) {
+            if matches!(holds, Holds::Fields(_)) && !has {
+                return Err(format!(
+                    "line {}: {}'s case {case} has the name of a type in the file's WIT, so it cannot have named fields: pick another name",
+                    def.pos.line, def.name
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// WIT types to [`AbiType`]s, each record, variant and resource once.
@@ -1061,10 +1102,12 @@ impl Types<'_> {
                                 ))
                             })
                             .collect::<Result<_, String>>()?,
+                        with_fields: vec![false; v.cases.len()],
                     },
                     TypeDefKind::Enum(e) => TypeDef::Enum {
                         name: name()?,
                         cases: e.cases.iter().map(|c| (type_name(&c.name), None)).collect(),
+                        with_fields: vec![false; e.cases.len()],
                     },
                     TypeDefKind::Handle(wit_parser::Handle::Own(r)) => {
                         return Ok(AbiType::Own(self.resource(*r)?));

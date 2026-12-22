@@ -40,3 +40,12 @@ print(Many { items: [1.5] })
 record Rule { use: Str, match: Bool = true, for: List<Int> = [] }
 let rule = Rule { use: "x", for: [2] }
 print(rule, rule.use, rule.match, rule.for.len())
+
+// A case with fields is a constant too, and a pattern can take any field.
+enum Shape { Dot, Rect { width: Int, style: Border } }
+record Drawing { shape: Shape = Rect { width: 2, style: Border {} }, in: Int = 3 }
+let drawing = Drawing {}
+match drawing {
+    Drawing { shape: Rect { width, style }, in: n } => print(width, style, n)
+    Drawing { shape: Dot, .. } => print("dot")
+}
