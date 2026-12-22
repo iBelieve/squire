@@ -4330,16 +4330,24 @@ impl Checker {
 
     /// Check a loop's body: it must not move what was defined outside it,
     /// which it would move again the next time round.
-    /// `body` notes where the loop can end ([`Self::loop_can_end`]).
-    fn loop_body(&mut self, body: impl FnOnce(&mut Self) -> Checked<()>) -> Checked<()> {
+    /// `head` runs each time round too, but a break or continue in it is
+    /// the loop's around this one. `body`, given what `head` gives, notes
+    /// where the loop can end ([`Self::loop_can_end`]).
+    fn loop_body<T>(
+        &mut self,
+        head: impl FnOnce(&mut Self) -> Checked<T>,
+        body: impl FnOnce(&mut Self, T) -> Checked<()>,
+    ) -> Checked<()> {
+        let before = self.moved.clone();
+        let head = head(self)?;
         // A continue goes round again from where it is, and a break
         // leaves from there: noted there.
         self.loops_moved.push(LoopMoves {
             outside: self.scopes.len(),
-            before: self.moved.clone(),
+            before,
             at_breaks: Moved::new(),
         });
-        let result = body(self);
+        let result = body(self, head);
         let LoopMoves {
             outside,
             before,
@@ -5578,19 +5586,20 @@ impl Checker {
             Expr::While(cond, body) => {
                 // The condition runs again each time round, like the body.
                 let endless = matches!(cond.node, Expr::Bool(true));
-                self.loop_body(|c| {
-                    c.expect(cond, &Ty::Bool, "the condition")?;
-                    if !endless {
-                        c.loop_can_end();
-                    }
-                    let ty = c.in_loop(|c| c.block(body))?;
-                    c.block_value_unused(body, &ty)
-                })?;
+                self.loop_body(
+                    |c| c.expect(cond, &Ty::Bool, "the condition"),
+                    |c, _| {
+                        if !endless {
+                            c.loop_can_end();
+                        }
+                        let ty = c.in_loop(|c| c.block(body))?;
+                        c.block_value_unused(body, &ty)
+                    },
+                )?;
                 Ty::Nil
             }
             Expr::WhileLet(pattern, value, body) => {
-                self.loop_body(|c| {
-                    let (ty, lends) = c.subject(value)?;
+                self.loop_body(|c| c.subject(value), |c, (ty, lends)| {
                     c.loop_can_end();
                     c.matched(pattern, pattern.pos, value, &ty, lends, "this while let", |c| {
                         let ty = c.in_loop(|c| c.block(body))?;
@@ -5660,27 +5669,30 @@ impl Checker {
                 let mut local = Local::new(item, Kind::Let, owns, self.pos);
                 local.lends_list = lends_list;
                 scope.insert(name.clone(), local);
-                self.loop_body(|c| {
-                    c.loop_can_end();
-                    let pushed = lent_place.is_some();
-                    if let Some(path) = lent_place {
-                        c.lent_places.push((path, "this loop"));
-                    }
-                    let walking = walked.is_some();
-                    c.walked.extend(walked);
-                    c.scopes.push(scope);
-                    let body = c
-                        .in_loop(|c| c.block(body))
-                        .and_then(|ty| c.block_value_unused(body, &ty));
-                    c.pop_scope(body.is_ok());
-                    if walking {
-                        c.walked.pop();
-                    }
-                    if pushed {
-                        c.lent_places.pop();
-                    }
-                    body
-                })?;
+                self.loop_body(
+                    |_| Ok(()),
+                    |c, ()| {
+                        c.loop_can_end();
+                        let pushed = lent_place.is_some();
+                        if let Some(path) = lent_place {
+                            c.lent_places.push((path, "this loop"));
+                        }
+                        let walking = walked.is_some();
+                        c.walked.extend(walked);
+                        c.scopes.push(scope);
+                        let body = c
+                            .in_loop(|c| c.block(body))
+                            .and_then(|ty| c.block_value_unused(body, &ty));
+                        c.pop_scope(body.is_ok());
+                        if walking {
+                            c.walked.pop();
+                        }
+                        if pushed {
+                            c.lent_places.pop();
+                        }
+                        body
+                    },
+                )?;
                 Ty::Nil
             }
             Expr::Fn(def) => {

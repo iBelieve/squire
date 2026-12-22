@@ -2541,6 +2541,21 @@ fn ownership_holes_stay_closed() {
         ]),
         ["type error: f was moved on line 1, so it cannot be used after that"]
     );
+    // A break in a loop's head leaves the loop around it.
+    for head in [
+        "let Some(_) = if true { drop(f); break } else { Some(1) }",
+        "if true { drop(f); break } else { true }",
+    ] {
+        assert_eq!(
+            eval(&[
+                FILE,
+                &format!(
+                    "fn f() {{ let f = File {{ name: \"x\" }}; while true {{ while {head} {{ print(1) }}; return }}; print(f.name) }}"
+                ),
+            ]),
+            ["type error: f was moved on line 1, so it cannot be used after that"]
+        );
+    }
     // A lent value of a type found out later still cannot escape.
     assert_eq!(
         eval(&[
