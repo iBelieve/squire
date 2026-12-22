@@ -12,6 +12,7 @@ enum Ask {
     Terminal,
     Shell,
     Exec(&'static str),
+    ExecOnTerminal(&'static str),
     Subsystem(&'static str),
 }
 
@@ -48,6 +49,22 @@ fn config(users: &[u8]) -> Rc<Config> {
     })
 }
 
+fn terminal() -> Pty {
+    Pty {
+        term: "xterm".try_into().unwrap(),
+        cols: 80,
+        rows: 24,
+        width: 0,
+        height: 0,
+        modes: Default::default(),
+    }
+}
+
+fn command(line: &str, has_terminal: bool) -> Request {
+    let line = line.into();
+    Request::Command { line, has_terminal }
+}
+
 fn peer(keys: Vec<SignKey>, ask: Ask) -> Peer {
     Peer {
         runner: Runner::new_client_owned(),
@@ -80,15 +97,12 @@ impl Peer {
                     CliEvent::Authenticated => self.is_in = true,
                     CliEvent::SessionOpened(mut opener) => match self.ask {
                         Ask::Terminal => {
-                            opener.pty(Pty {
-                                term: "xterm".try_into().unwrap(),
-                                cols: 80,
-                                rows: 24,
-                                width: 0,
-                                height: 0,
-                                modes: Default::default(),
-                            })?;
+                            opener.pty(terminal())?;
                             opener.shell()?;
+                        }
+                        Ask::ExecOnTerminal(command) => {
+                            opener.pty(terminal())?;
+                            opener.exec(command)?;
                         }
                         Ask::Shell => opener.shell()?,
                         Ask::Exec(command) => opener.exec(command)?,
@@ -169,7 +183,7 @@ fn logged_in(ask: Ask) -> (Peer, Session) {
 #[test]
 fn a_command_shows_its_output_and_how_it_ended() {
     let (mut client, mut server) = logged_in(Ask::Exec("ls /"));
-    assert_eq!(server.take_requests(), [(0, Request::Command("ls /".into()))]);
+    assert_eq!(server.take_requests(), [(0, command("ls /", false))]);
     // More than fits in SSH's window at once.
     let text = "a line of what it shows\n".repeat(5000);
     server.show(0, &text);
@@ -201,6 +215,17 @@ fn a_terminal_goes_both_ways() {
     assert_eq!(server.take_input(0), b"ls\r");
     assert_eq!(server.take_input(0), b"");
     assert!(!server.is_input_over(0));
+}
+
+#[test]
+fn a_command_gets_what_is_typed_only_on_a_terminal() {
+    for (ask, has_terminal) in [(Ask::Exec("run x"), false), (Ask::ExecOnTerminal("run x"), true)] {
+        let (mut client, mut server) = logged_in(ask);
+        assert_eq!(server.take_requests(), [(0, command("run x", has_terminal))]);
+        client.type_(b"\x03");
+        talk(&mut client, &mut server).unwrap();
+        assert_eq!(server.take_input(0) == b"\x03", has_terminal);
+    }
 }
 
 #[test]

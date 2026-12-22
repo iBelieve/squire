@@ -44,7 +44,7 @@ wit_bindgen::generate!({
     generate_all,
 });
 
-use futures::future::join;
+use futures::future::{join, join3};
 use keys::Config;
 use session::{Request, Session};
 use squire::clock::{clock, timer};
@@ -64,6 +64,13 @@ const MAX_CONNECTIONS: usize = 8;
 
 /// How long a client may take to log in.
 const LOGIN_NS: u64 = 60_000_000_000;
+
+/// How long a client may take to read the last of what it is sent, once its
+/// session is over.
+const LAST_NS: u64 = 5_000_000_000;
+
+/// How often to look whether a client took too long.
+const LOOK_NS: u64 = 1_000_000_000;
 
 /// The most bytes to take from the network at a time.
 const MAX_RECEIVE: u32 = 16 * 1024;
@@ -216,7 +223,12 @@ async fn serve_client(connection: &Accepted, config: Rc<Config>) {
         error: RefCell::new(None),
     });
     login.step();
-    join(receive(connection, &login, &peer), send(connection, &login)).await;
+    join3(
+        receive(connection, &login, &peer),
+        send(connection, &login),
+        limit_login(&login),
+    )
+    .await;
     let why = match login.error.take() {
         Some(e) => format!(": {e}"),
         None => String::new(),
@@ -227,9 +239,23 @@ async fn serve_client(connection: &Accepted, config: Rc<Config>) {
     }
 }
 
+/// End the session if the client does not log in for too long.
+async fn limit_login(login: &Rc<Login>) {
+    let start = clock::now();
+    let is_waiting = || {
+        let session = login.session.borrow();
+        session.user().is_none() && !session.is_over()
+    };
+    while is_waiting() {
+        if clock::now().saturating_sub(start) > LOGIN_NS {
+            login.fail("it took too long".into());
+        }
+        timer::wait_for(LOOK_NS).await;
+    }
+}
+
 /// Pass what comes from the client to its session, until either ends.
 async fn receive(connection: &Accepted, login: &Rc<Login>, peer: &str) {
-    let start = clock::now();
     let mut is_logged_in = false;
     loop {
         let bytes = match connection.receive(MAX_RECEIVE).await {
@@ -262,21 +288,18 @@ async fn receive(connection: &Accepted, login: &Rc<Login>, peer: &str) {
         if login.session.borrow().is_over() {
             break;
         }
-        if !is_logged_in {
-            if let Some(user) = login.session.borrow().user() {
-                is_logged_in = true;
-                print(&format!("{user} logged in from {peer}"));
-            } else if clock::now().saturating_sub(start) > LOGIN_NS {
-                break login.fail("it took too long".into());
-            }
+        if !is_logged_in && let Some(user) = login.session.borrow().user() {
+            is_logged_in = true;
+            print(&format!("{user} logged in from {peer}"));
         }
     }
     login.changed.raise();
 }
 
 /// Send what the session has for the client, until it is over and
-/// everything was sent.
+/// everything was sent, or the client does not take it.
 async fn send(connection: &Accepted, login: &Rc<Login>) {
+    let mut over_since = None;
     loop {
         let output = login.changed.until(|| {
             let mut session = login.session.borrow_mut();
@@ -286,6 +309,12 @@ async fn send(connection: &Accepted, login: &Rc<Login>) {
         let output = output.await;
         if output.is_empty() {
             break;
+        }
+        if login.session.borrow().is_over() {
+            let since = *over_since.get_or_insert_with(clock::now);
+            if clock::now().saturating_sub(since) > LAST_NS {
+                break;
+            }
         }
         match connection.send(&output) {
             Ok(0) => {
@@ -308,8 +337,8 @@ async fn send(connection: &Accepted, login: &Rc<Login>) {
 async fn serve_channel(login: Rc<Login>, number: u32, request: Request) {
     let result = match request {
         Request::Terminal => serve_terminal(&login, number).await,
-        Request::Script => serve_lines(&login, number, None).await,
-        Request::Command(command) => serve_lines(&login, number, Some(command)).await,
+        Request::Script => serve_script(&login, number).await,
+        Request::Command { line, has_terminal } => serve_command(&login, number, line, has_terminal).await,
     };
     let status = match result {
         Ok(has_failed) => u32::from(has_failed),
@@ -325,10 +354,10 @@ async fn serve_channel(login: Rc<Login>, number: u32, request: Request) {
     login.step();
 }
 
-/// Show `shown` on the channel `number`.
-fn show(login: &Rc<Login>, number: u32, shown: &Shown) {
-    if !shown.text.is_empty() {
-        login.session.borrow_mut().show(number, &shown.text);
+/// Show `text` on the channel `number`.
+fn show(login: &Rc<Login>, number: u32, text: &str) {
+    if !text.is_empty() {
+        login.session.borrow_mut().show(number, text);
         login.step();
     }
 }
@@ -342,44 +371,87 @@ async fn until_shown(login: &Rc<Login>, number: u32) {
     login.changed.until(is_shown).await
 }
 
-/// A shell without a terminal, for the lines of `command`, or else those
-/// that the client sends. Gives whether the last one failed.
-async fn serve_lines(login: &Rc<Login>, number: u32, command: Option<String>) -> Result<bool, String> {
-    let shell = shells::open(false)?;
-    let mut is_all_read = command.is_some();
-    let mut input: VecDeque<u8> = command.unwrap_or_default().into_bytes().into();
-    let mut is_interrupted = false;
-    let mut shown = shell.typed(&[])?;
+/// A shell without a terminal, for the lines that the client sends. Gives
+/// whether the last one failed.
+async fn serve_script(login: &Rc<Login>, number: u32) -> Result<bool, String> {
+    let shell = shells::open(false).await?;
+    let mut is_all_read = false;
+    let mut input = VecDeque::new();
+    let mut shown = shell.typed(vec![]).await?;
     loop {
-        show(login, number, &shown);
-        until_shown(login, number).await;
-        let is_closed = login.session.borrow().is_closed(number);
-        match shown.doing {
-            Doing::Over => return Ok(shown.has_failed),
-            Doing::Waiting if is_closed => return Ok(true),
-            Doing::Running => {
-                if is_closed && !is_interrupted {
-                    is_interrupted = true;
-                    shell.typed(&[CTRL_C])?;
-                }
-                shown = shell.more().await?;
-            }
-            Doing::Waiting => {
-                let line = login.changed.until(|| {
-                    let mut session = login.session.borrow_mut();
-                    if !is_all_read {
-                        input.extend(session.take_input(number));
-                        is_all_read = session.is_input_over(number);
-                    }
-                    next_line(&mut input, is_all_read)
-                });
-                shown = match line.await {
-                    Line::Next(line) => shell.enter(&line)?,
-                    Line::End => shell.end_input()?,
-                };
-            }
+        shown = run_line(login, number, &shell, shown, false).await?;
+        if shown.doing == Doing::Over {
+            return Ok(shown.has_failed);
         }
+        if login.session.borrow().is_closed(number) {
+            return Ok(true);
+        }
+        let line = login.changed.until(|| {
+            let mut session = login.session.borrow_mut();
+            if !is_all_read {
+                input.extend(session.take_input(number));
+                is_all_read = session.is_input_over(number);
+            }
+            next_line(&mut input, is_all_read)
+        });
+        shown = match line.await {
+            Line::Next(line) => shell.enter(line).await?,
+            Line::End => shell.end_input().await?,
+        };
     }
+}
+
+/// A shell for the command `line`. If the client `has_terminal`, that is raw:
+/// it shows lines as they are, and Ctrl-C comes as a byte. Gives whether the
+/// command failed.
+async fn serve_command(
+    login: &Rc<Login>,
+    number: u32,
+    line: String,
+    has_terminal: bool,
+) -> Result<bool, String> {
+    let shell = shells::open(false).await?;
+    let greeting = shell.typed(vec![]).await?;
+    show_lines(login, number, &greeting, has_terminal);
+    let entered = shell.enter(line).await?;
+    let shown = run_line(login, number, &shell, entered, has_terminal).await?;
+    Ok(shown.has_failed)
+}
+
+/// Show `shown`, and what `shell` does after it, until it waits or is over:
+/// what it answered last.
+async fn run_line(
+    login: &Rc<Login>,
+    number: u32,
+    shell: &Shell,
+    mut shown: Shown,
+    has_terminal: bool,
+) -> Result<Shown, String> {
+    loop {
+        show_lines(login, number, &shown, has_terminal);
+        until_shown(login, number).await;
+        if shown.doing != Doing::Running {
+            return Ok(shown);
+        }
+        let is_stopped = {
+            let mut session = login.session.borrow_mut();
+            session.is_closed(number) || has_terminal && session.take_input(number).contains(&CTRL_C)
+        };
+        shown = match is_stopped {
+            true => shell.typed(vec![CTRL_C]).await?,
+            false => shell.more().await?,
+        };
+    }
+}
+
+/// Show `shown` on the channel `number`, whose terminal, if the client
+/// `has_terminal`, needs to be told to go back to the start of a line.
+fn show_lines(login: &Rc<Login>, number: u32, shown: &Shown, has_terminal: bool) {
+    let text = match has_terminal {
+        true => shown.text.replace('\n', "\r\n"),
+        false => shown.text.clone(),
+    };
+    show(login, number, &text);
 }
 
 #[derive(Debug, PartialEq)]
@@ -402,95 +474,122 @@ fn next_line(input: &mut VecDeque<u8>, is_no_more: bool) -> Option<Line> {
     Some(Line::Next(line.trim_end_matches(['\n', '\r']).into()))
 }
 
+/// A shell on a client's terminal.
+struct Terminal<'a> {
+    login: &'a Rc<Login>,
+    number: u32,
+    shell: Shell,
+    doing: Cell<Doing>,
+    /// Whether the shell is taking what was typed. It does so in order, and
+    /// `doing` is what it answered last.
+    is_typing: Cell<bool>,
+}
+
 /// A shell on a terminal. Gives whether its last command failed.
 async fn serve_terminal(login: &Rc<Login>, number: u32) -> Result<bool, String> {
-    let shell = shells::open(true)?;
-    let first = shell.typed(&[])?;
-    show(login, number, &first);
-    let doing = Cell::new(first.doing);
+    let terminal = Terminal {
+        login,
+        number,
+        shell: shells::open(true).await?,
+        doing: Cell::new(Doing::Waiting),
+        is_typing: Cell::new(false),
+    };
+    terminal.type_(vec![]).await?;
     // One passes on what is typed, also while the other runs a command, so
     // that Ctrl-C can stop it. If one fails, so does the other.
     let give_up = |result: Result<bool, String>| {
         if result.is_err() {
-            doing.set(Doing::Over);
+            terminal.doing.set(Doing::Over);
             login.changed.raise();
         }
         result
     };
     let (typed, ran) = join(
-        async { give_up(type_on(login, number, &shell, &doing).await) },
-        async { give_up(run_commands(login, number, &shell, &doing).await) },
+        async { give_up(terminal.pass_on().await.map(|()| false)) },
+        async { give_up(terminal.run_commands().await) },
     )
     .await;
     typed?;
     ran
 }
 
-/// Pass what is typed on the channel `number` on to `shell`, until it is
-/// `doing` nothing any more.
-async fn type_on(login: &Rc<Login>, number: u32, shell: &Shell, doing: &Cell<Doing>) -> Result<bool, String> {
-    enum Typed {
-        Bytes(Vec<u8>),
-        End,
-        Closed,
-    }
-    let mut has_ended = false;
-    loop {
-        let typed = login.changed.until(|| {
-            let mut session = login.session.borrow_mut();
-            if doing.get() == Doing::Over || session.is_closed(number) {
-                return Some(Typed::Closed);
-            }
-            let bytes = session.take_input(number);
-            if !bytes.is_empty() {
-                return Some(Typed::Bytes(bytes));
-            }
-            (!has_ended && session.is_input_over(number)).then_some(Typed::End)
-        });
-        let shown = match typed.await {
-            Typed::Bytes(bytes) => shell.typed(&bytes)?,
-            Typed::End => {
-                has_ended = true;
-                shell.end_input()?
-            }
-            Typed::Closed => {
-                // Stop what runs: nobody else can.
-                if doing.get() == Doing::Running {
-                    shell.typed(&[CTRL_C])?;
-                }
-                return Ok(false);
-            }
-        };
-        doing.set(shown.doing);
-        show(login, number, &shown);
-        login.changed.raise();
-    }
-}
-
-/// Run what is entered in `shell`, until it is over or the channel `number`
-/// is closed. Gives whether the last command failed.
-async fn run_commands(
-    login: &Rc<Login>,
-    number: u32,
-    shell: &Shell,
-    doing: &Cell<Doing>,
-) -> Result<bool, String> {
-    let mut has_failed = false;
-    loop {
-        let next = login.changed.until(|| match doing.get() {
-            Doing::Waiting => login.session.borrow().is_closed(number).then_some(Doing::Over),
-            doing => Some(doing),
-        });
-        if next.await != Doing::Running {
-            return Ok(has_failed);
+impl Terminal<'_> {
+    /// Pass `bytes` on to the shell, and show what it answers.
+    async fn type_(&self, bytes: Vec<u8>) -> Result<(), String> {
+        let changed = &self.login.changed;
+        changed
+            .until(|| (!self.is_typing.replace(true)).then_some(()))
+            .await;
+        let shown = self.shell.typed(bytes).await;
+        self.is_typing.set(false);
+        if let Ok(shown) = &shown {
+            self.doing.set(shown.doing);
+            show(self.login, self.number, &shown.text);
         }
-        let shown = shell.more().await?;
-        show(login, number, &shown);
-        has_failed = shown.has_failed;
-        // More may have been typed since the shell answered.
-        doing.set(shell.typed(&[])?.doing);
-        login.changed.raise();
-        until_shown(login, number).await;
+        changed.raise();
+        shown.map(|_| ())
+    }
+
+    /// Pass on what is typed, until the shell does nothing any more.
+    async fn pass_on(&self) -> Result<(), String> {
+        enum Typed {
+            Bytes(Vec<u8>),
+            End,
+            Closed,
+        }
+        let Terminal { login, number, .. } = *self;
+        let mut has_ended = false;
+        loop {
+            let typed = login.changed.until(|| {
+                let mut session = login.session.borrow_mut();
+                if self.doing.get() == Doing::Over || session.is_closed(number) {
+                    return Some(Typed::Closed);
+                }
+                let bytes = session.take_input(number);
+                if !bytes.is_empty() {
+                    return Some(Typed::Bytes(bytes));
+                }
+                (!has_ended && session.is_input_over(number)).then_some(Typed::End)
+            });
+            match typed.await {
+                Typed::Bytes(bytes) => self.type_(bytes).await?,
+                Typed::End => {
+                    has_ended = true;
+                    self.shell.end_input().await?;
+                    // For what it does now.
+                    self.type_(vec![]).await?;
+                }
+                Typed::Closed => {
+                    // Stop what runs: nobody else can.
+                    if self.doing.get() == Doing::Running {
+                        self.type_(vec![CTRL_C]).await?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// Run what is entered, until the shell is over or the channel is closed.
+    /// Gives whether the last command failed.
+    async fn run_commands(&self) -> Result<bool, String> {
+        let Terminal { login, number, .. } = *self;
+        let mut has_failed = false;
+        loop {
+            let next = login.changed.until(|| match self.doing.get() {
+                Doing::Waiting => login.session.borrow().is_closed(number).then_some(Doing::Over),
+                doing => Some(doing),
+            });
+            if next.await != Doing::Running {
+                return Ok(has_failed);
+            }
+            let shown = self.shell.more().await?;
+            show(login, number, &shown.text);
+            has_failed = shown.has_failed;
+            // More may have been typed since the shell answered.
+            self.type_(vec![]).await?;
+            until_shown(login, number).await;
+        }
     }
 }
 

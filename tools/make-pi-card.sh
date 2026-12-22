@@ -14,6 +14,8 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out="${1:-$root/target/pi/squire-pi4.img}"
+# With SSH the card has the server's secret key (tools/build-image.sh).
+[[ -z "${SQUIRE_SSH_KEYS:-}" ]] || umask 077
 command -v mformat >/dev/null || {
     echo "make-pi-card.sh: needs mtools" >&2
     exit 1

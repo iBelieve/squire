@@ -109,6 +109,11 @@ impl launcher::Host for Guest {
             })
             .collect())
     }
+
+    async fn stop(&mut self, name: String) -> Result<bool> {
+        let launcher = self.launcher()?;
+        Ok(launcher.context.stop(&name, launcher.number))
+    }
 }
 
 impl launcher::HostComponent for Guest {

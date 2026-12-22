@@ -58,6 +58,20 @@ squire "$host" run apps/hello.wasm SSH </dev/null
 [[ "$output" == "started hello in "*$'\n[hello] hello, SSH!\n'*"hello finished" && "$status" == 0 ]] ||
     fail "expected hello's output, got \"$output\" and status $status"
 
+# A command that is not there fails, and so does a script whose last command
+# did, whatever it ends with.
+squire "$host" rnu </dev/null
+expect "unknown command: rnu (try help)" 1
+squire -T "$host" < <(printf 'rnu\nexit\n')
+expect "unknown command: rnu (try help)" 1
+
+# One login can stop what another spawned.
+squire "$host" spawn apps/spinner.wasm </dev/null
+[[ "$output" == *"runs in the background: "* && "$status" == 0 ]] || fail "expected spinner to run, got \"$output\""
+name=$(sed -n 's/ runs in the background: .*//p' <<<"$output")
+squire "$host" stop "$name" </dev/null
+expect "stopping $name: it stops at the next timer tick it runs in" 0
+
 # A script, whose last line has no end.
 squire -T "$host" < <(printf 'write ssh.txt over SSH\ncat ssh.txt\nrm ssh.txt')
 expect $'saved ssh.txt version 1\nover SSH' 0
@@ -100,4 +114,18 @@ status=0
 type_keys | ssh "${options[@]}" -i "$key" -tt "$host" >"$work/terminal" 2>"$work/errors" || status=$?
 [[ ! -e "$work/typing-failed" ]] || fail "$(<"$work/typing-failed")"
 ((status == 0)) || fail "expected Ctrl-D to end the login with status 0, got $status"
+
+# One command on a terminal: Ctrl-C stops it, and its lines end as a
+# terminal needs.
+type_ctrl_c() {
+    wait_for "^\[spinner(-[0-9]+)?\] 1 s: " || return 0
+    printf '\x03'
+}
+: >"$work/terminal"
+status=0
+type_ctrl_c | ssh "${options[@]}" -i "$key" -tt "$host" run apps/spinner.wasm >"$work/terminal" 2>"$work/errors" ||
+    status=$?
+[[ ! -e "$work/typing-failed" ]] || fail "$(<"$work/typing-failed")"
+((status == 1)) || fail "expected Ctrl-C to stop the command with status 1, got $status"
+! grep -qv $'\r$' "$work/terminal" || fail "a line for a terminal has no carriage return"
 echo "PASS: SSH to $host port $port"

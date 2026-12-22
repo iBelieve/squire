@@ -170,6 +170,8 @@ if [[ -n "${SQUIRE_SSH_KEYS:-}" ]]; then
         } >"$ssh_conf"
     )
     files+=("system/ssh.conf=$ssh_conf")
+    # The image has the key too.
+    umask 077
 fi
 
 # Init and the components system/boot.graph starts are precompiled on the

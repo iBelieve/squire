@@ -15,8 +15,8 @@ let MAX_FAILURES = 3
 let CTRL_C = u8(0x03)
 
 fn run(_args: List<Str>) -> Result<Nil, Str> {
-    var shell = Shells.open(true)?
-    let _ = await show(shell, shell.typed(bytes(0)))?
+    var shell = await Shells.open(true)?
+    let _ = await show(shell, await shell.typed(bytes(0)))?
     var failures = 0
     while failures < MAX_FAILURES {
         let typed = match Port.read() {
@@ -32,7 +32,7 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
                 bytes([CTRL_C])
             }
         }
-        let is_open = match await show(shell, shell.typed(typed)) {
+        let is_open = match await show(shell, await shell.typed(typed)) {
             Ok(is_open) => is_open,
             Err(e) => {
                 print("lost the shell, starting another: {e}")
@@ -40,8 +40,8 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
             }
         }
         if !is_open {
-            shell = Shells.open(true)?
-            let _ = await show(shell, shell.typed(bytes(0)))?
+            shell = await Shells.open(true)?
+            let _ = await show(shell, await shell.typed(bytes(0)))?
         }
     }
     Err("the serial port failed {failures} times in a row")

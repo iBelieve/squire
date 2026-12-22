@@ -25,8 +25,9 @@ pub enum Request {
     Terminal,
     /// A shell without one: its input is lines to run.
     Script,
-    /// A command, which gets no input.
-    Command(String),
+    /// A command. It gets no input, but `take_input` has what is typed if it
+    /// `has_terminal`.
+    Command { line: String, has_terminal: bool },
 }
 
 struct Channel {
@@ -262,11 +263,13 @@ impl Session {
                     self.channels.iter_mut().find(|c| c.handle.num() == number),
                     command,
                 ) {
-                    (Some(channel), Ok(command)) if !channel.is_started => {
+                    (Some(channel), Ok(line)) if !channel.is_started => {
                         channel.is_started = true;
-                        channel.keeps_input = false;
+                        let has_terminal = channel.has_terminal;
+                        channel.keeps_input = has_terminal;
                         channel.input.clear();
-                        self.requests.push((number.0, Request::Command(command)));
+                        self.requests
+                            .push((number.0, Request::Command { line, has_terminal }));
                         ask.succeed()?;
                     }
                     _ => ask.fail()?,

@@ -66,6 +66,8 @@ struct Registered {
     spawned: Arc<AtomicBool>,
     /// Set when its spawned `run` is over.
     done: Arc<AtomicBool>,
+    /// Set to stop it.
+    stop: Arc<AtomicBool>,
     /// Who started it: 0 for init, a launcher's number otherwise.
     owner: usize,
 }
@@ -220,6 +222,18 @@ impl Context {
             .collect()
     }
 
+    /// Stop the instance `name` that `owner` started: whether there is one.
+    pub(crate) fn stop(&self, name: &str, owner: usize) -> bool {
+        let registry = self.registry.lock();
+        let found = registry
+            .iter()
+            .find(|r| r.alive() && r.name == name && r.owner == owner);
+        if let Some(found) = found {
+            found.stop.store(true, Ordering::Relaxed);
+        }
+        found.is_some()
+    }
+
     /// Start an instance of `loaded` called `name`, with each import in
     /// `links` linked to its provider, which stops or restarts when it
     /// traps as `restart` says, for `owner`. An error is a message for
@@ -288,6 +302,7 @@ impl Context {
                 callee: Arc::downgrade(&callee),
                 spawned: spawned.clone(),
                 done: done.clone(),
+                stop: stop.clone(),
                 owner,
             });
         }

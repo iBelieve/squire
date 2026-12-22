@@ -13,7 +13,7 @@
 // language's REPL (repl.sq) and other services (services.sq).
 use squire:clock/Clock
 use @/args/one
-use @/components/{Program, Spawned, build, ps, run as run_component, spawn, stop}
+use @/components/{Program, build, ps, run as run_component, spawn, stop}
 use @/files/{cat, ls, mkdir, mv, revert, rm, versions, write as write_file}
 use @/place/Place
 use @/repl/{Conversation, Entered}
@@ -21,9 +21,11 @@ use @/services/{fetch, random, todo_list}
 use terminal/{Edit, Editor, words}
 
 // The most bytes typed ahead that it keeps while a command runs.
-let MAX_AHEAD = 4096
+let MAX_AHEAD = 16384
 
 let CTRL_C = u8(0x03)
+let LF = u8(0x0a)
+let CR = u8(0x0d)
 
 // The commands that use the shell's folder: when one fails, the store may
 // have restarted.
@@ -57,7 +59,7 @@ let HELP = [
     "  ps                the instances alive",
     "  run FILE [ARGS]   compile the component FILE, run it, and wait",
     "  spawn FILE [ARGS] the same, without waiting",
-    "  stop NAME         stop an instance you spawned",
+    "  stop NAME         stop an instance that was started here",
     "What you start gets the console, the clock and entropy, if it wants them.",
     "Over SSH, Ctrl-C stops what you run.",
     "Ctrl-\\ makes the serial driver trap, to see it restarted.",
@@ -70,7 +72,6 @@ provide squire:shells/Shells {
         is_terminal: Bool,
         editor: Editor,
         place: Place,
-        spawned: Spawned,
         /// The REPL, while the `squire` command runs.
         var repl: Option<Conversation>,
         /// The line to run next.
@@ -81,6 +82,9 @@ provide squire:shells/Shells {
         var program: Option<Program>,
         /// What was typed while a command ran.
         var ahead: Bytes,
+        /// Whether the line being typed ahead was too much to keep, so that
+        /// the rest of it is not a line either.
+        var is_skipping: Bool,
         var is_greeted: Bool,
         var is_ended: Bool,
         var has_exited: Bool,
@@ -118,7 +122,6 @@ provide squire:shells/Shells {
         match replace(self.entered, None) {
             Some(line) => {
                 self.is_busy = true
-                self.has_failed = false
                 let lines = await self.run_line(line)
                 self.is_busy = false
                 self.push_lines(lines, out)
@@ -138,12 +141,12 @@ fn new_shell(is_terminal: Bool) -> Shell {
         is_terminal: is_terminal,
         editor: Editor(),
         place: Place(),
-        spawned: Spawned(),
         repl: None,
         entered: None,
         is_busy: false,
         program: None,
         ahead: bytes(0),
+        is_skipping: false,
         is_greeted: false,
         is_ended: false,
         has_exited: false,
@@ -198,25 +201,62 @@ fn Shell.push_lines(self, lines: List<Str>, out: StrBuilder) {
 // Take the bytes `typed`, up to the end of a line if there is one: the rest
 // waits for its command.
 fn Shell.take(self, typed: Bytes, out: StrBuilder) {
-    if self.doing() == Running && self.interrupted(typed) {
+    if self.doing() == Running && self.interrupted(typed, out) {
         return nil
     }
-    let all = replace(self.ahead, bytes(0)) + typed
+    let all = replace(self.ahead, bytes(0)) + self.after_lost(typed)
     var at = 0
     while at < all.len() && self.doing() == Waiting {
         self.take_byte(all[at], out)
         at += 1
     }
-    self.ahead = all.slice(start: at, end: min(all.len(), at + MAX_AHEAD))
+    self.keep_ahead(all.slice(start: at, end: all.len()), out)
 }
 
-// Whether `typed` has a Ctrl-C, for the program that runs: stop it, and
-// forget what was typed ahead.
-fn Shell.interrupted(self, typed: Bytes) -> Bool {
+// Keep `rest`, which starts with a line, for after the command. If it is too
+// much, keep only whole lines: part of one could be another command.
+fn Shell.keep_ahead(self, own rest: Bytes, out: StrBuilder) {
+    if rest.len() <= MAX_AHEAD {
+        self.ahead = rest
+        return nil
+    }
+    var end = MAX_AHEAD
+    while end > 0 && !is_line_end(rest[end - 1]) {
+        end -= 1
+    }
+    self.ahead = rest.slice(start: 0, end)
+    self.is_skipping = !is_line_end(rest[rest.len() - 1])
+    self.push_lines(["(too much was typed ahead: some lines are lost)"], out)
+}
+
+// `typed` without the rest of a line whose start was lost.
+fn Shell.after_lost(self, typed: Bytes) -> Bytes {
+    var at = 0
+    while self.is_skipping && at < typed.len() {
+        self.is_skipping = !is_line_end(typed[at])
+        at += 1
+    }
+    typed.slice(start: at, end: typed.len())
+}
+
+fn is_line_end(byte: U8) -> Bool {
+    byte == LF || byte == CR
+}
+
+// Whether `typed` has a Ctrl-C, for the command that runs: stop its program,
+// or do not start on it if it has not yet. Forget what was typed ahead.
+fn Shell.interrupted(self, typed: Bytes, out: StrBuilder) -> Bool {
     if !typed.iter().any(fn(byte) { byte == CTRL_C }) {
         return false
     }
     self.ahead = bytes(0)
+    self.is_skipping = false
+    if self.has_line() {
+        self.entered = None
+        self.has_failed = true
+        self.push_lines(["^C"], out)
+        out.push(self.prompt())
+    }
     match self.program {
         Some(program) => program.interrupt(),
         None => {}
@@ -290,7 +330,10 @@ fn Shell.prompt(self) -> Str {
 // else as a command.
 fn Shell.run_line(self, line: Str) -> List<Str> {
     let entered = match self.repl {
-        Some(repl) => Some(repl.enter(line)),
+        Some(repl) => {
+            self.has_failed = false
+            Some(repl.enter(line))
+        }
         None => None,
     }
     match entered {
@@ -303,12 +346,16 @@ fn Shell.run_line(self, line: Str) -> List<Str> {
     }
 }
 
-// Run the command `words`.
+// Run the command `words`. An empty line and `exit` leave it at how the last
+// command ended.
 fn Shell.command(self, words: List<Str>) -> List<Str> {
     if words.len() == 0 {
         return []
     }
     let verb = words[0]
+    if verb != "exit" {
+        self.has_failed = false
+    }
     match await self.lines(verb, words[1..words.len()]) {
         Ok(lines) => lines,
         Err(e) => {
@@ -343,16 +390,19 @@ fn Shell.lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, Str> {
         "mv" => mv(self.place, args),
         "versions" => versions(self.place, args),
         "revert" => revert(self.place, args),
-        "ps" => Ok(ps(self.spawned)),
+        "ps" => Ok(ps()),
         "run" => {
-            let (program, line) = run_component(self.place, self.spawned, args)?
+            let (program, line) = run_component(self.place, args)?
             self.program = Some(program)
             Ok([line])
         }
-        "spawn" => spawn(self.place, self.spawned, args),
-        "stop" => stop(self.spawned, args),
+        "spawn" => spawn(self.place, args),
+        "stop" => stop(args),
         "squire" => if args.len() == 0 { self.start_repl() } else { build(self.place, args) },
-        _ => Ok(["unknown command: {verb} (try help)"]),
+        _ => {
+            self.has_failed = true
+            Ok(["unknown command: {verb} (try help)"])
+        }
     }
 }
 
@@ -392,7 +442,7 @@ test "a line is a command and its words" {
 test "a command that fails says which it is" {
     let shell = new_shell(true)
     assert_eq(await shell.run_line("fetch"), ["fetch: takes one URL"])
-    assert_eq(await shell.run_line("stop hello"), ["stop: you spawned no hello that still runs"])
+    assert_eq(await shell.run_line("stop"), ["stop: takes an instance's name"])
 }
 
 test "what is typed shows, and Enter runs it" {
@@ -413,6 +463,31 @@ test "Ctrl-C forgets what was typed ahead" {
     shell.take(bytes("uptime\rhelp\r"), out)
     shell.take(bytes([CTRL_C]), out)
     assert_eq(shell.ahead.len(), 0)
+    // Nor does the command start, which had not yet.
+    assert_eq((shell.doing(), out.to_str()), (Waiting, "uptime\r\n^C\r\nsquire> "))
+}
+
+test "too much typed ahead loses whole lines" {
+    let shell = new_shell(true)
+    let out = StrBuilder()
+    let line = "echo {(0..94).iter().map(fn(_) { "x" }).to_list().join("")}\r"
+    let lines = (0..MAX_AHEAD / 100).iter().map(fn(_) { line }).to_list().join("")
+    shell.take(bytes("uptime\r"), out)
+    shell.take(bytes("{lines}{line.byte_slice(start: 0, end: 90)}"), out)
+    assert_eq(shell.ahead.len(), lines.byte_len())
+    // The rest of the lost line is lost too, but not the next.
+    shell.take(bytes("xx\rls\r"), out)
+    assert_eq(shell.ahead.len(), lines.byte_len() + 3)
+}
+
+test "a shell ends as its last command did" {
+    let shell = new_shell(false)
+    let _ = await shell.run_line("frob")
+    let _ = await shell.run_line("")
+    let _ = await shell.run_line("exit")
+    assert_eq(shell.has_failed, true)
+    let _ = await shell.run_line("echo hi")
+    assert_eq(shell.has_failed, false)
 }
 
 test "Ctrl-D leaves the shell" {

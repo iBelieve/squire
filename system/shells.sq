@@ -4,6 +4,10 @@ package squire:shells@0.1.0
 /// without the terminal they are typed at. Who has the terminal passes on
 /// what is typed and shows what comes back: the serial port
 /// (system/terminal.sq), or a login over SSH (components/ssh).
+///
+/// Its functions are async so that whoever serves several terminals does not
+/// wait on all of them while the shell is busy with one, such as compiling
+/// what it runs.
 interface Shells {
     /// What a shell does.
     enum Doing {
@@ -28,18 +32,18 @@ interface Shells {
 
     /// A new shell in the user's zone. One for a terminal greets, echoes what
     /// is typed and shows a prompt; another only shows what commands print.
-    fn open(is_terminal: Bool) -> Result<Shell, Str>
+    async fn open(is_terminal: Bool) -> Result<Shell, Str>
 
-    /// Take what was typed, without waiting. While a command runs, Ctrl-C
+    /// Take what was typed. While a command runs, Ctrl-C
     /// stops the program it started, and the rest waits for the command's
-    /// end.
-    fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str>
+    /// end. One call at a time.
+    async fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str>
 
     /// Take the line `line` as one that was typed, but do not show it.
-    fn Shell.enter(self, line: Str) -> Result<Shown, Str>
+    async fn Shell.enter(self, line: Str) -> Result<Shown, Str>
 
     /// Nothing more will be typed: the shell is over when what was is done.
-    fn Shell.end_input(self) -> Result<Shown, Str>
+    async fn Shell.end_input(self) -> Result<Shown, Str>
 
     /// Run the command that was typed, or wait up to a second for more of
     /// what it shows. One call at a time, for as long as the shell is

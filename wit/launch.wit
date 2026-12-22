@@ -76,4 +76,8 @@ interface launcher {
 
   /// Every instance that is alive.
   instances: func() -> list<instance-info>;
+
+  /// Stop the instance `name`, as its handle's `stop` does, and return
+  /// whether there is one that this launcher started.
+  stop: func(name: string) -> bool;
 }
