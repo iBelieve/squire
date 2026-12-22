@@ -53,7 +53,6 @@ components=(
     egress=services/network/egress.wasm
     lang=services/language/lang.wasm
     rogue-driver=system/tests/rogue-driver.wasm
-    store=services/storage/store.wasm
     wasi-adapter=system/wasi.wasm
 )
 
@@ -115,6 +114,7 @@ squire_files=(
     services/random/drivers/virtio-rng.wasm=drivers/virtio-rng.sq
     services/network/drivers/virtio-net.wasm=drivers/virtio-net.sq
     services/storage/drivers/virtio-blk.wasm=drivers/virtio-blk.sq
+    services/storage/store.wasm=system/store
     services/shell/drivers/pl011.wasm=drivers/pl011.sq
     services/shell/shell.wasm=system/shell
 )
@@ -163,5 +163,5 @@ for file in "${disk_files[@]}"; do
         disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
     fi
 done
-"$target_dir/release/squire-mkimage" disk --squire "$root/wit" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
+"$target_dir/release/squire-mkimage" disk "$root/wit" "$root/system/store" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
 echo "$out"

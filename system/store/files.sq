@@ -1,0 +1,163 @@
+// Folders and files in the zones.
+use @/blobs/{keep, load}
+use @/place/Place
+use @/store/Store
+use @/versions/{Saved, no_versions, parse}
+use ext4/{Disk, Inode}
+
+/// The extended attribute with a file's labels, one a line.
+let LABELS = "user.squire.labels"
+
+/// What a place can be.
+pub enum Found {
+    IsFolder,
+    /// How many bytes its newest version has, and how many versions it has.
+    IsFile { size: Int, versions: Int },
+}
+
+/// What `place` is, if it is there.
+pub fn look<D: Disk>(store: Store<D>, place: Place) -> Result<Option<Found>, Str> {
+    match store.find(place.path())? {
+        Some(inode) => Ok(Some(what(store, inode)?)),
+        None => Ok(None),
+    }
+}
+
+fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
+    if inode.is_folder() {
+        return Ok(IsFolder)
+    }
+    let versions = parse(store.contents(inode)?)?
+    let size = if versions.len() == 0 { 0 } else { versions[versions.len() - 1].size }
+    Ok(IsFile { size: size, versions: versions.len() })
+}
+
+/// What is in the folder `place`, by name.
+pub fn entries<D: Disk>(store: Store<D>, place: Place) -> Result<List<(Str, Found)>, Str> {
+    var inodes = Map()
+    for entry in store.volume.list(folder(store, place.path())?)? {
+        inodes.insert(entry.name, entry.inode)
+    }
+    var all = []
+    for name in inodes.keys().to_list().sort() {
+        all.push((name, what(store, store.volume.inode(inodes[name])?)?))
+    }
+    Ok(all)
+}
+
+/// The folder at `path`.
+fn folder<D: Disk>(store: Store<D>, path: Str) -> Result<Inode, Str> {
+    match store.find(path)? {
+        Some(inode) => if inode.is_folder() { Ok(inode) } else { Err("that is not a folder") },
+        None => Err("there is no such folder"),
+    }
+}
+
+/// The file at `place`.
+fn file<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
+    match store.find(place.path())? {
+        Some(inode) => if inode.is_folder() { Err("that is a folder") } else { Ok(inode) },
+        None => Err("there is no such file"),
+    }
+}
+
+/// Make the folder `place`, in one that exists.
+pub fn create_folder<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
+    store.change(fn() {
+        let _ = store.volume.create_folder(folder(store, place.folder)?, place.entry)?
+        Ok(nil)
+    })
+}
+
+/// Make the file `place`, empty, with its zone's labels.
+pub fn create_file<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
+    store.change(fn() {
+        let _ = make(store, place)?
+        Ok(nil)
+    })
+}
+
+fn make<D: Disk>(store: Store<D>, place: Place) -> Result<Inode, Str> {
+    let made = store.volume.create(folder(store, place.folder)?, place.entry)?
+    store.volume.set_attribute(made, LABELS, bytes(place.zone.labels().join("\n")))?
+    store.volume.write(made, 0, bytes(no_versions()))
+}
+
+/// The labels of the file `place`.
+pub fn labels<D: Disk>(store: Store<D>, place: Place) -> Result<List<Str>, Str> {
+    for attribute in store.volume.attributes(file(store, place)?)? {
+        if attribute.name == LABELS {
+            return match attribute.value.utf8() {
+                Some(text) => Ok(text.split("\n")),
+                None => Err("a file's labels are corrupt"),
+            }
+        }
+    }
+    Ok([])
+}
+
+/// The versions of the file `place`, oldest first.
+pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Saved>, Str> {
+    parse(store.contents(file(store, place)?)?)
+}
+
+/// The contents of the file `place`: version `number`, or the newest.
+pub fn read<D: Disk>(store: Store<D>, place: Place, number: Option<Int>) -> Result<Bytes, Str> {
+    let versions = versions(store, place)?
+    match number {
+        Some(n) => load(store, version(versions, n)?),
+        None => if versions.len() == 0 { Ok(bytes(0)) } else { load(store, versions[versions.len() - 1]) },
+    }
+}
+
+fn version(versions: List<Saved>, number: Int) -> Result<Saved, Str> {
+    if number < 1 || number > versions.len() {
+        return Err("the file has no version {number}")
+    }
+    Ok(versions[number - 1])
+}
+
+/// Save `data` as the newest version of the file `place`, which is made if
+/// it is not there. Gives the version's number.
+pub fn write<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<Int, Str> {
+    let saved = Saved.of(data)
+    store.change(fn() {
+        let there = match store.find(place.path())? {
+            Some(_) => file(store, place)?,
+            None => make(store, place)?,
+        }
+        keep(store, saved, data)?
+        add_version(store, there, saved)
+    })
+}
+
+/// Make version `number` of the file `place` its newest again. Gives the new
+/// version's number.
+pub fn revert<D: Disk>(store: Store<D>, place: Place, number: Int) -> Result<Int, Str> {
+    store.change(fn() {
+        let there = file(store, place)?
+        add_version(store, there, version(parse(store.contents(there)?)?, number)?)
+    })
+}
+
+fn add_version<D: Disk>(store: Store<D>, file: Inode, saved: Saved) -> Result<Int, Str> {
+    let count = parse(store.contents(file)?)?.len()
+    let _ = store.volume.write(file, file.size, bytes(saved.line()))?
+    Ok(count + 1)
+}
+
+/// Remove the file or empty folder `place`. A file's versions stay in their
+/// blobs.
+pub fn remove<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
+    store.change(fn() { store.volume.remove(folder(store, place.folder)?, place.entry) })
+}
+
+/// Move the file `from` to `to`.
+pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Nil, Str> {
+    store.change(fn() {
+        if store.inode(from.path())?.is_folder() {
+            return Err("folders cannot move yet")
+        }
+        store.volume.rename(folder(store, from.folder)?, from.entry, folder(store, to.folder)?, to.entry)
+    })
+}

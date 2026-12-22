@@ -1,0 +1,36 @@
+// Blobs: the contents of files, each in a file named by its hash.
+use @/store/Store
+use @/versions/Saved
+use ext4/Disk
+
+/// The folder of the blobs, which are in folders by the first two digits of
+/// their hashes.
+let BLOBS = "/squire/blobs"
+
+fn folder_of(saved: Saved) -> Str {
+    "{BLOBS}/{saved.hash.byte_slice(start: 0, end: 2)}"
+}
+
+/// Make sure the blob `saved`, which is of `data`, is there: a change.
+pub fn keep<D: Disk>(store: Store<D>, saved: Saved, data: Bytes) -> Result<Nil, Str> {
+    let folder = folder_of(saved)
+    let path = "{folder}/{saved.hash}"
+    if store.find(path)? != None {
+        return Ok(nil)
+    }
+    store.make_folders(folder)?
+    let _ = store.make_file(path, data)?
+    Ok(nil)
+}
+
+/// The contents of the blob `saved`, checked against its hash.
+pub fn load<D: Disk>(store: Store<D>, saved: Saved) -> Result<Bytes, Str> {
+    let data = match store.find("{folder_of(saved)}/{saved.hash}")? {
+        Some(file) => store.contents(file)?,
+        None => { return Err("a version of the file is missing its contents") }
+    }
+    if Saved.of(data) != saved {
+        return Err("a version of the file does not match its hash: the disk is corrupt")
+    }
+    Ok(data)
+}

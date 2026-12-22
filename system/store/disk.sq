@@ -1,0 +1,23 @@
+// The disk, through the block driver.
+use squire:block/BlockDevice
+use ext4/Disk
+
+pub record Device {}
+
+impl Disk for Device {
+    fn sectors(self) -> Result<Int, Str> {
+        Ok(int(BlockDevice.sectors()?))
+    }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        BlockDevice.read(u64(sector), u32(count))
+    }
+
+    fn write(self, sector: Int, data: Bytes) -> Result<Nil, Str> {
+        BlockDevice.write(u64(sector), data)
+    }
+
+    fn flush(self) -> Result<Nil, Str> {
+        BlockDevice.flush()
+    }
+}

@@ -3,13 +3,20 @@
 // Each test file uses some of it.
 #![allow(dead_code)]
 
-use squire_store::layout::MKE2FS_ARGS;
+use squire_store::MKE2FS_ARGS;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The disks the tests make: small, so that `e2fsck` is quick.
 pub const DISK_MIB: usize = 64;
+
+/// The store's WebAssembly, from its source.
+pub fn store_wasm() -> Vec<u8> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = lang::package::Source::load(&root.join("system/store")).unwrap();
+    lang::wit::component(source, &root.join("wit")).unwrap()
+}
 
 /// e2fsprogs, and a folder for a test's files.
 pub struct Judges {
