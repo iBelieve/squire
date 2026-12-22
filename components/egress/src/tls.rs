@@ -17,7 +17,14 @@ pub trait Transport {
 
     /// Some bytes, waiting for them. None at the end of the stream.
     fn receive(&mut self) -> Result<Option<Vec<u8>>, String>;
+
+    /// Whether `receive` has something to return now, without waiting.
+    fn arrived(&mut self) -> Result<bool, String>;
 }
+
+/// The most times [`Session::is_quiet`] takes what arrived: a server that
+/// keeps sending is not quiet.
+const QUIET_READS: usize = 16;
 
 /// A TLS session.
 pub struct Session<T> {
@@ -210,6 +217,27 @@ impl<T: Transport> Session<T> {
                 _ => {}
             }
         }
+    }
+
+    /// Whether the session is open and the peer has sent nothing to read,
+    /// without waiting. It takes in what else arrived (session tickets).
+    pub fn is_quiet(&mut self) -> bool {
+        for _ in 0..QUIET_READS {
+            if self.process(Action::Nothing).is_err()
+                || self.peer_closed
+                || self.we_closed
+                || !self.plaintext.is_empty()
+            {
+                return false;
+            }
+            match self.transport.arrived() {
+                // Part of a record is something too.
+                Ok(false) => return self.incoming.is_empty(),
+                Ok(true) if self.receive().is_ok() => {}
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Send `close_notify`, once.

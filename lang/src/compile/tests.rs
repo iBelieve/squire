@@ -3503,97 +3503,18 @@ fn a_package_can_be_a_service() {
     assert!(!wit.contains("geometry"), "{wit}");
 }
 
-/// `lib/http`, by the app in `lang/packages/http`.
 #[test]
-fn the_http_library_reads_what_servers_send() {
-    let run = |what: &'static str| {
-        worlds_agree(package("http"), &[("run", vec![Arg::Strs(vec!["http", what])])]).join("\n")
+fn tests_are_left_out_of_builds() {
+    let program = "fn double(x: Int) -> Int { x * 2 }\nprint(double(2))\n";
+    let tests = "test \"a\" { assert_eq(double(1), 2) }\n";
+    let built = |source: &str| super::build(source, false).unwrap();
+    assert_eq!(built(program), built(&format!("{program}{tests}")));
+    let world = "world squire:console/app\nfn run(_args: List<Str>) -> Result<Nil, Str> { Ok(nil) }\n";
+    // Printing in one asks for no console, either.
+    let tests = "test \"a\" { print(1); assert_eq(run([]), Ok(nil)) }\n";
+    let built = |source: &str| {
+        let (resolve, packages) = world_wit();
+        crate::wit::component_in(Source::from(source), resolve, &packages).unwrap()
     };
-    assert_eq!(
-        run("urls"),
-        r#"Ok(Url { host: "example.com", port: 443, path: "/" })
-Ok(Url { host: "squire.test", port: 8443, path: "/a/b?c=d" })
-Ok(Url { host: "h", port: 443, path: "/?q/r" })
-Err("http://example.com: only https:// URLs")
-Err("example.com: only https:// URLs")
-Err("https://: no host")
-Err("https://u@h/: no user names in URLs")
-Err("https://h:x/: a bad port")
-Err("https://h:65536/: a bad port")
-Err("https://h:1:2/: a bad port")
-Err("a path with spaces or characters that are not ASCII: /a b")
-Err("a path with spaces or characters that are not ASCII: /?")
-Err("not a host name: h??foo")
-Err("not a host name: h?")"#
-    );
-    assert_eq!(
-        run("requests"),
-        r#"Some("GET /hello HTTP/1.1\r\nHost: squire.test:8443\r\nUser-Agent: Squire\r\nAccept: */*\r\nConnection: close\r\n\r\n")
-Some("POST /hello HTTP/1.1\r\nHost: squire.test:8443\r\nContent-Type: text/plain\r\naccept: text/html\r\nUser-Agent: me\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
-Some("POST /hello HTTP/1.1\r\nHost: squire.test:8443\r\nUser-Agent: Squire\r\nAccept: */*\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-Some("DELETE /hello HTTP/1.1\r\nHost: squire.test:8443\r\nUser-Agent: Squire\r\nAccept: */*\r\nConnection: close\r\n\r\n")
-error: a GET request has no body
-error: a HEAD request has no body
-error: a bad method: GET /other
-error: a bad method: 
-error: a bad header name: 
-error: a bad header name: X: a??Y
-error: a value for the header X that is not printable ASCII
-error: a value for the header X that is not printable ASCII
-Err("not a host name: h??X: y")
-Err("a path with spaces or characters that are not ASCII: / HTTP/1.1??")
-Err("a path with spaces or characters that are not ASCII: ")
-error: the header Host is not a program's to set
-error: the header HOST is not a program's to set
-error: the header Content-Length is not a program's to set
-error: the header Transfer-Encoding is not a program's to set
-error: the header Connection is not a program's to set"#
-    );
-    assert_eq!(
-        run("bodiless"),
-        r#"200 OK [("content-length", "5")] Some("") false
-204 No Content [] Some("") false
-304 Not Modified [("content-length", "5")] Some("") false
-200 OK [("content-length", "5")] Some("hello") false
-error: the server switched to another protocol
-error: the connection closed before the response's headers ended
-error: the response's headers are too long"#
-    );
-    assert_eq!(
-        run("responses"),
-        r#"200 OK [("content-length", "5"), ("x-a", "b")] Some("hello") false
-200 OK [("content-length", "5"), ("x-a", "b")] Some("hello") false
-200 OK [("transfer-encoding", "Chunked")] Some("hello world") false
-200 OK [("transfer-encoding", "Chunked")] Some("hello world") false
-200 OK [("transfer-encoding", "chunked")] Some("hello") false
-1999 true
-404 Not Found [] Some("nope!") false
-200  [] Some("") false
-200 OK [("content-length", "10")] Some("0123") true
-200 OK [("transfer-encoding", "Chunked")] Some("hello w") true
-(it was done before more)
-200 OK [] Some("0123") true
-200 OK [("content-length", "5"), ("x-a", "b")] Some("hello") false
-200 ?]0;hi?? [("content-length", "0"), ("a?", "?[1m")] Some("") false
-Some("b") None"#
-    );
-    assert_eq!(
-        run("broken"),
-        "error: not an HTTP response: SSH-2.0
-error: the connection closed before the response's headers ended
-error: a bad status line: HTTP/1.1 OK
-error: a bad status line: HTTP/1.1 99999 OK
-error: a bad status line: HTTP/1.1 -1 OK
-error: the connection closed in the middle of the body
-error: a bad Content-Length: -1
-error: a bad Content-Length: x
-error: the connection closed in the middle of the body
-error: a chunk longer than its size
-error: a bad chunk size: xyz
-error: a bad chunk size: 
-error: a chunk too big: fffffffffffffffe
-error: the connection closed in the middle of the body
-error: the response's headers are too long"
-    );
-    assert_eq!(run("text"), r#"["a b?[3", "line 2", "?", "last"]"#);
+    assert_eq!(built(world), built(&format!("{world}{tests}")));
 }

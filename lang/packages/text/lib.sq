@@ -10,3 +10,8 @@ pub fn Padded.show(self) -> Str {
 pub fn shout(text: Str) -> Str { text + mark }
 
 let mark = "!"
+
+test "padded text is as wide as asked, or as long as it is" {
+    assert_eq(Padded { text: "ab", width: 4 }.show(), "ab  |")
+    assert_eq(Padded { text: "abc", width: 2 }.show(), "abc|")
+}

@@ -1789,13 +1789,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shell"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1900,6 +1893,7 @@ name = "squire-cli"
 version = "0.1.0"
 dependencies = [
  "lang",
+ "wasmtime",
 ]
 
 [[package]]

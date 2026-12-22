@@ -89,6 +89,23 @@ cargo run -p squire-cli -- explain unused-name     # why it is an error, and how
 cargo run -p squire-cli -- health app.sq           # app.sq: ok, longest repeat 3 code lines (at most 4)
 ```
 
+**Unit tests** sit beside the code they test, in `test` blocks at the top level of any file, a package's modules and libraries included:
+
+```
+fn gcd(a: Int, b: Int) -> Int { if b == 0 { a } else { gcd(b, a % b) } }
+
+test "gcd of a number and its multiple is the number" {
+    for n in [1, 7, 12] { assert_eq(gcd(n, n * 3), n) }
+}
+```
+
+```sh
+cargo run -p squire-cli -- test apps components      # every program in the folders, or name files and packages
+cargo run -p squire-cli -- test --only gcd app.sq    # those with gcd in their name; --json for tools
+```
+
+A test can call everything its file can, private or not. It passes if it runs to its end, and fails where any code would: an `assert(ok, why)`, an `assert_eq(got, want)`, which shows both values, an index out of range, or `?` on an `Err`. `squire check` checks tests with the rest of the file, but builds leave them out. Each test starts anew, with the file's top-level `let`s and `var`s set again and none of its other top-level code run, so the order of tests never matters. `squire test` runs each one twice, in the interpreter and compiled, and a difference between the two fails it. A test has no other components, so calling an imported interface fails it. In the REPL a test runs as it is entered. [`lang/src/testing.rs`](lang/src/testing.rs) has the rules, and [`components/todo.sq`](components/todo.sq) tests a service.
+
 A **Squire file can be a component** too. Its `package` line names the WIT package it defines, a `provide` block defines an interface and has its code, and `use` lines name the interfaces it calls, as static functions of a type per interface (`Todos.add(...)`); an imported interface is not a value. `provide squire:random/Entropy { ... }` serves an interface another package defines, as [`drivers/virtio-rng.sq`](drivers/virtio-rng.sq) does, with a class or resource of its own for each resource the interface hands out, and an `interface` block is a contract only, for others to serve: its functions have no bodies, and a resource it hands out no fields (`resource Connection`, in [`system/net.sq`](system/net.sq)). The shell's `todo` command talks to a to-do list written that way ([`components/todo.sq`](components/todo.sq)), which `system/boot.graph` starts like any other component:
 
 ```
@@ -163,7 +180,7 @@ The network (its interfaces are in [`system/net.sq`](system/net.sq) and [`system
 - **virtio-net** ([`drivers/virtio-net.sq`](drivers/virtio-net.sq), written in Squire) drives the network card through kernel-owned virtqueues, like the entropy driver, and serves Ethernet frames (`squire:ethernet/link`).
 - **netstack** ([`components/netstack`](components/netstack)) is TCP/IP ([smoltcp](https://github.com/smoltcp-rs/smoltcp)) on those frames, with an address from DHCP, and serves TCP connections and UDP sockets (`squire:net/sockets`). No call holds it for more than a 50 ms slice, so its callers take turns.
 - **egress** ([`components/egress`](components/egress)) is the one way out (`squire:net/egress`): a client asks for a TLS connection to a host by name, and egress checks the name against the client's **grants** before it even looks it up (a name that is not granted never leaves the machine, not even as a DNS query), looks it up, connects, and does TLS 1.3 with rustls and a pure-Rust crypto provider, checking the certificate against Mozilla's roots at the time the real-time clock says. Clients never see an address, a socket or a byte in the clear. Each client gets an egress instance of its own (`provide Egress { per_app: true }`), configured by the init file: `allow "example.com"` in `start shell`. The taint and grants milestone plugs into the same check.
-- **http** ([`components/http`](components/http)), written in Squire, is what most apps use instead (`squire:net/http`): `Http.get(url)`, or `Http.send(request)` with a method, headers and a body, makes the request over an egress connection and reads the response. It is a component of its own so that what servers answer, which is untrusted, is read apart from the encryption, and each client gets its own, on its own egress. The reading itself is a Squire library, [`lib/http`](lib/http).
+- **http** ([`components/http`](components/http)), written in Squire, is what most apps use instead (`squire:net/http`): `Http.get(url)`, or `Http.send(request)` with a method, headers and a body, makes the request over an egress connection and reads the response. It is a component of its own so that what servers answer, which is untrusted, is read apart from the encryption, and each client gets its own, on its own egress. It keeps up to two connections open, so an app's next request to the same host need not connect and shake hands again. The reading itself is a Squire library, [`lib/http`](lib/http).
 
 The shell's new `fetch https://example.com/` goes out that way, through HTTP. `tools/qemu-test.sh` tests it all without the internet: a second network card, a DNS and an HTTPS server on the host, and a root certificate made for the run (`system/tests/net.graph`).
 
@@ -205,7 +222,7 @@ Milestone 7: compile once, compile fast. The compiler component now runs as **na
 
 `compiler=pulley` on the kernel command line (or `squire-mkimage run --compiler pulley`) brings back the Pulley compiler to compare. The compiler is still the one thing compiled on the host; since the storage milestone the cache persists across boots.
 
-Milestone 8, built before 7: the first driver as a component. The PL011 UART driver ([`drivers/pl011.sq`](drivers/pl011.sq), now written in Squire) is an ordinary component. The kernel gives it a device ([`wit/hw.wit`](wit/hw.wit)): the UART's registers, only those it needs and only the bits it may write (the kernel keeps the line setup for its own console), and its interrupt line, which the driver waits on. Typing at the serial console reaches the **shell** ([`system/shell`](system/shell)) through the driver, over a kernel link to `squire:serial/port` ([`system/serial.sq`](system/serial.sq)). The composition graph ([`system/boot.graph`](system/boot.graph)) starts both:
+Milestone 8, built before 7: the first driver as a component. The PL011 UART driver ([`drivers/pl011.sq`](drivers/pl011.sq), now written in Squire) is an ordinary component. The kernel gives it a device ([`wit/hw.wit`](wit/hw.wit)): the UART's registers, only those it needs and only the bits it may write (the kernel keeps the line setup for its own console), and its interrupt line, which the driver waits on. Typing at the serial console reaches the **shell** ([`system/shell`](system/shell), now written in Squire) through the driver, over a kernel link to `squire:serial/port` ([`system/serial.sq`](system/serial.sq)). The composition graph ([`system/boot.graph`](system/boot.graph)) starts both:
 
 ```
 component pl011 = services/shell/drivers/pl011.wasm
@@ -269,8 +286,8 @@ See [kernel/README.md](kernel/README.md) for more.
 
 On the host, once per build:
 
-1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init and the shell (`system/init`, `system/shell`), the Squire language's REPL (`lang`), the store (`system/store`), the app `apps/beat` and the services (`components/netstack`, `components/egress`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds. The TypeScript apps (`apps/ts-hello`, `apps/ts-greet`) are checked and componentized with StarlingMonkey by `tools/js/build.mjs`, and `mkimage` takes their shared JavaScript engine out of them into one module, precompiled once.
-2. `tools/mkimage` turns them into components (packaging, not compilation), compiles each Squire file or package (`components/todo.sq`, `components/pong.sq`, the package `components/http`, `drivers/pl011.sq`, `drivers/virtio-rng.sq`, `drivers/virtio-net.sq` and `drivers/virtio-blk.sq`, and the apps written in Squire, `apps/hello.sq`, `apps/spinner.sq`, `apps/ping.sq` and the package `apps/fetch`) to a component of its world, precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), keeping both next to the image until the compiler or mkimage changes, and packs it with the other components, the composition graphs and a new key for sealing compiled code into `boot.img`, a tar archive. `squire-mkimage disk` makes a fresh ext4 disk with the store's layout and the apps the shell can run from it.
+1. `cargo` builds `components/compiler` (Wasmtime's Cranelift and Winch compilers), init (`system/init`), the Squire language's REPL (`lang`), the store (`system/store`), the app `apps/beat` and the services (`components/netstack`, `components/egress`) for `wasm32-unknown-unknown`. `wit-bindgen` generates their bindings and embeds their WIT worlds. The TypeScript apps (`apps/ts-hello`, `apps/ts-greet`) are checked and componentized with StarlingMonkey by `tools/js/build.mjs`, and `mkimage` takes their shared JavaScript engine out of them into one module, precompiled once.
+2. `tools/mkimage` turns them into components (packaging, not compilation), compiles each Squire file or package (`components/todo.sq`, `components/pong.sq`, the packages `system/shell` and `components/http`, `drivers/pl011.sq`, `drivers/virtio-rng.sq`, `drivers/virtio-net.sq` and `drivers/virtio-blk.sq`, and the apps written in Squire, `apps/hello.sq`, `apps/spinner.sq`, `apps/ping.sq` and the package `apps/fetch`) to a component of its world, precompiles the compiler to native aarch64 code (and to Pulley bytecode, to compare with), keeping both next to the image until the compiler or mkimage changes, and packs it with the other components, the composition graphs and a new key for sealing compiled code into `boot.img`, a tar archive. `squire-mkimage disk` makes a fresh ext4 disk with the store's layout and the apps the shell can run from it.
 
 On the device, every boot:
 
@@ -293,11 +310,11 @@ Squire is a monorepo: the kernel, the system components, the shell, built-in app
 
 ```
 kernel/      Rust no_std kernel for aarch64 (boot, memory, interrupts, Wasmtime runtime, linker, scheduler)
-wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, devices, virtio, block devices, storage, the launcher, serial ports, entropy, the network, the language's REPL, the to-do service, the shell, init, the lifecycle every Squire component exports, the compiler, ping, demos, the WASI adapter), and WASI 0.3's (wit/wasi)
+wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, devices, virtio, block devices, storage, the launcher, serial ports, entropy, the network, the language's REPL, the to-do service, init, the lifecycle every Squire component exports, the compiler, ping, demos, the WASI adapter), and WASI 0.3's (wit/wasi)
 components/  Base components: on-device compiler, pong, the network stack, egress and HTTP (in Squire), the to-do service in Squire, the WASI adapter (today); console (planned)
 drivers/     Drivers, as components: the PL011 UART, virtio entropy, virtio network and virtio disks (today)
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers, the store)
-lib/         Squire libraries, compiled into the packages that use them (today: HTTP, and ext4, which reads the file system, so far only in tests)
+lib/         Squire libraries, compiled into the packages that use them (today: HTTP, terminals, and ext4, which reads the file system, so far only in tests)
 system/      Higher-level OS: init, the composition graphs, the shell, the store and test components (today); file browser, providers (planned)
 services/    What each service provides (NAME/service.sqd); its components are still in components/, drivers/, system/ and lang/
 apps/        Built-in apps (today: hello, spinner, ping and fetch, written in Squire; beat, in Rust; squire:console components; and ts-hello and ts-greet, in TypeScript)

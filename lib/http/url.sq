@@ -1,4 +1,4 @@
-use @/text/printable
+use terminal/printable
 
 /// An `https` URL, taken apart.
 pub record Url {
@@ -77,4 +77,46 @@ pub fn lower(text: Str) -> Str {
         out.push_char(c.to_ascii_lowercase())
     }
     out.to_str()
+}
+
+test "a URL is taken apart" {
+    assert_eq(Url.parse("https://Example.com")?, Url { host: "example.com", port: 443, path: "/" })
+    assert_eq(Url.parse("https://h?q/r")?, Url { host: "h", port: 443, path: "/?q/r" })
+    assert_eq(
+        Url.parse("https://squire.test:8443/a/b?c=d#frag")?,
+        Url { host: "squire.test", port: 8443, path: "/a/b?c=d" },
+    )
+}
+
+test "a URL it cannot get is refused" {
+    for (url, why) in [
+        ("http://example.com", "only https:// URLs"),
+        ("example.com", "only https:// URLs"),
+        ("https://", "no host"),
+        ("https://u@h/", "no user names in URLs"),
+        ("https://h:x/", "a bad port"),
+        ("https://h:65536/", "a bad port"),
+        ("https://h:1:2/", "a bad port"),
+    ] {
+        assert_eq(Url.parse(url), Err("{url}: {why}"))
+    }
+}
+
+test "a host or a path that could end its line is refused" {
+    let path = "a path with spaces or characters that are not ASCII"
+    for (url, why) in [
+        ("https://h/a b", "{path}: /a b"),
+        ("https://h/é", "{path}: /?"),
+        ("https://h\r\nfoo/", "not a host name: h??foo"),
+        ("https://hé/", "not a host name: h?"),
+    ] {
+        assert_eq(Url.parse(url), Err(why))
+    }
+    for (host, bad, why) in [
+        ("h\r\nX: y", "/", "not a host name: h??X: y"),
+        ("h", "/ HTTP/1.1\r\n", "{path}: / HTTP/1.1??"),
+        ("h", "", "{path}: "),
+    ] {
+        assert_eq(Url { host: host, port: 443, path: bad }.check(), Err(why))
+    }
 }

@@ -336,7 +336,7 @@ impl CodeLines {
 fn is_definition(kind: &StmtKind) -> bool {
     matches!(
         kind,
-        StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_)
+        StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Test(..)
     )
 }
 
@@ -578,6 +578,7 @@ impl Items<'_> {
             }
             StmtKind::Break => self.label("break"),
             StmtKind::Continue => self.label("continue"),
+            StmtKind::Test(name, _) => self.label(format!("test {name}")),
             StmtKind::Expr(expr) => {
                 self.label("expr");
                 self.expr(expr);

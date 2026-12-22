@@ -329,6 +329,10 @@ pub enum StmtKind {
     Break,
     Continue,
     Expr(At<Expr>),
+    /// `test "name" { ... }`, at the top level: a unit test, its body an
+    /// [`Expr::Block`]. It is checked with the program, but is no part of
+    /// it: only [`crate::testing`] and the REPL run it.
+    Test(Rc<str>, At<Expr>),
 }
 
 /// Whether a variable can be assigned: defined by `var`, not `let`.
@@ -616,7 +620,8 @@ pub enum Node<'a> {
 }
 
 /// Visit every statement and expression in `block`, and (if `into_fns`)
-/// in the functions defined in it.
+/// in the functions defined in it. A test's code is not the program's: it
+/// is left out.
 pub fn walk<'a>(block: &'a Block, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
     for stmt in &block.stmts {
         walk_stmt(&stmt.kind, into_fns, visit);
@@ -650,6 +655,7 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
         StmtKind::Type(_)
         | StmtKind::Trait(_)
         | StmtKind::Impl(_)
+        | StmtKind::Test(..)
         | StmtKind::Fn(_)
         | StmtKind::Break
         | StmtKind::Continue => {}

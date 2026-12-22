@@ -3,6 +3,7 @@
 //! ```text
 //! squire check [--json] [--wit DIR] FILE...   every error in each file
 //! squire health [--json] [--wit DIR] FILE...  how close each file is to the limits
+//! squire test [--json] [--wit DIR] [--only TEXT] FILE...   run its tests
 //! squire explain CODE                         why an error is one, and the fix
 //! squire explain                              every code
 //! ```
@@ -33,21 +34,28 @@
 //! fixes: its longest repeat, and each repeat of 3 code lines or more,
 //! with what differs between the copies. It exits with 1 if a file has
 //! errors or is over a limit.
+//!
+//! `test` runs the `test "name" { ... }` blocks of each file or package
+//! (with `--only`, those with TEXT in their name): see [`test`]. For it,
+//! FILE can also be any folder, for every program in it.
 
 use lang::data::{self, Schema};
 use lang::diag::{self, Diagnostic};
 use lang::dupes;
 use lang::package::{MANIFEST, Manifest, Source};
+mod test;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
+const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire explain [CODE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("check") => files(&args[1..]).map_or_else(|e| e, |o| check(&o)),
         Some("health") => files(&args[1..]).map_or_else(|e| e, |o| health(&o)),
+        Some("test") => test_options(&args[1..]).map_or_else(|e| e, |(o, only)| test::run(o, only)),
         Some("explain") => explain(args.get(1).map(String::as_str)),
         _ => {
             eprintln!("{USAGE}");
@@ -56,11 +64,25 @@ fn main() -> ExitCode {
     }
 }
 
-/// What `check` and `health` are asked.
+/// What `check`, `health` and `test` are asked.
 struct Options {
     json: bool,
     wit: PathBuf,
     files: Vec<String>,
+}
+
+/// What `test` is asked: as [`files`], and the text of `--only`.
+fn test_options(args: &[String]) -> Result<(Options, Option<String>), ExitCode> {
+    let mut args = args.to_vec();
+    let mut only = None;
+    if let Some(at) = args.iter().position(|a| a == "--only") {
+        if at + 1 == args.len() {
+            eprintln!("--only needs some of a test's name\n{USAGE}");
+            return Err(ExitCode::from(2));
+        }
+        only = args.drain(at..at + 2).nth(1);
+    }
+    Ok((files(&args)?, only))
 }
 
 fn files(args: &[String]) -> Result<Options, ExitCode> {
@@ -391,6 +413,8 @@ mod tests {
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/todo.sq"))
                 .unwrap();
         assert_eq!(check_source(&todo, &wit()).unwrap(), []);
+        // Its tests call what is changed below.
+        let todo = todo.split("\ntest \"").next().unwrap();
         // Every error in a package file's code, by its line in the file.
         // (one in each function: a function's first error ends its check)
         let broken = todo
@@ -420,7 +444,7 @@ mod tests {
             "    fn all() -> Result<List<Item>, Str> {\n",
             "    fn all() -> Result<List<Item>, Str> {\n        await yield_now()\n",
         );
-        assert_ne!(waits, todo);
+        assert_ne!(waits, *todo);
         assert_eq!(check_source(&waits, &wit()).unwrap(), []);
         // A todo() in a package file: an error of its own, and the others
         // still show.

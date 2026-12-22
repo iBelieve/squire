@@ -14,6 +14,8 @@
 //!          | "enum" NAME "{" {NAME ["(" type ")" | "{" {NAME ":" type ","} "}"] ","} "}"
 //!          | "trait" NAME "{" {method [block] ","} "}"
 //!          | "impl" [tparams] NAME "for" TYPE ["<" NAME {"," NAME} ">"] "{" {method block ","} "}"
+//!          | "test" STRING block                      (at the top level; `test` is a name
+//!                                                     anywhere else)
 //!          | "return" [expr] | "yield" expr | "break" | "continue"
 //!          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 //! expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
@@ -76,6 +78,7 @@ pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<Block, Syntax
         nesting: 0,
         no_record: false,
         locals: Vec::new(),
+        tests: Vec::new(),
         shared,
     };
     let block = parser.stmts(&Tok::Eof)?;
@@ -94,6 +97,8 @@ struct Parser<'a> {
     /// The parameters and loop variables whose code this is: the only
     /// names that may hide a built-in function's (see [`builtin_value`]).
     locals: Vec<Rc<str>>,
+    /// The names of the file's tests so far.
+    tests: Vec<Rc<str>>,
     /// Whether other files can use what this one marks `pub`.
     shared: bool,
 }
@@ -336,6 +341,11 @@ impl Parser<'_> {
                 self.next();
                 Ok(StmtKind::Continue)
             }
+            Tok::Ident(word)
+                if &**word == "test" && matches!(self.tokens[self.at + 1].tok, Tok::Str(_) | Tok::Interp(_)) =>
+            {
+                self.test()
+            }
             _ => {
                 let expr = self.expr()?;
                 let op = match self.peek() {
@@ -370,6 +380,24 @@ impl Parser<'_> {
                 Ok(StmtKind::Assign(target, op, self.expr()?))
             }
         }
+    }
+
+    /// `test "name" { ... }`, at the word `test`.
+    fn test(&mut self) -> Parsed<StmtKind> {
+        if self.nesting > 0 {
+            return Err(self.wrong("tests are defined at the top level, not inside a block".into()));
+        }
+        self.next();
+        let Tok::Str(name) = self.peek().clone() else {
+            return Err(self.wrong("a test's name is plain text, with no code in it".into()));
+        };
+        if self.tests.contains(&name) {
+            return Err(self.wrong(format!("the file has two tests named {name:?}")));
+        }
+        self.tests.push(name.clone());
+        self.next();
+        let pos = self.pos();
+        Ok(StmtKind::Test(name, At::new(pos, Expr::Block(self.block()?))))
     }
 
     /// `record NAME { ... }`, `class NAME { ... }` or `enum NAME { ... }`,
@@ -1390,6 +1418,7 @@ impl Parser<'_> {
                         nesting: self.nesting,
                         no_record: false,
                         locals: self.locals.clone(),
+                        tests: Vec::new(),
                         shared: false,
                     };
                     // The string is closed: more lines cannot finish its code.

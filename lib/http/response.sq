@@ -1,4 +1,4 @@
-use @/text/{decode, printable}
+use terminal/{decode, printable}
 use @/url/lower
 
 /// A response.
@@ -39,6 +39,8 @@ enum Next {
     Chunk(Int),
     /// This many more bytes, which end the body.
     Sized(Int),
+    /// The lines after the last chunk, up to an empty one.
+    Trailer,
     /// A body that ends where the connection does.
     ToEnd,
     Finished,
@@ -61,6 +63,8 @@ pub class ResponseReader {
     var headers: List<(Str, Str)>,
     var body: Bytes,
     var truncated: Bool,
+    /// Whether the server leaves the connection open, as far as is known.
+    var open: Bool,
 }
 
 /// A reader of the response to a `method` request, that keeps `max_body`
@@ -78,12 +82,42 @@ pub fn ResponseReader.new(method: Str, max_body: Int) -> ResponseReader {
         headers: [],
         body: bytes(0),
         truncated: false,
+        open: false,
     }
 }
 
 /// Whether it needs no more bytes.
 pub fn ResponseReader.is_done(self) -> Bool {
     self.next == Finished
+}
+
+/// Whether any bytes came.
+pub fn ResponseReader.has_begun(self) -> Bool {
+    self.next != Status || self.pending.len() > 0
+}
+
+/// Whether the connection can carry another request, once `is_done`: the
+/// server keeps it open, and what came is read up to the response's end. If
+/// there is any doubt where that is, it cannot, since the next response
+/// would be read from the wrong place.
+pub fn ResponseReader.leaves_open(self) -> Bool {
+    self.is_done() && self.open && self.waiting() == 0
+}
+
+/// For how many seconds the server keeps the connection open without a
+/// request, if it says so (`Keep-Alive: timeout=5`).
+pub fn ResponseReader.stays_open_for(self) -> Option<Int> {
+    let said = lower(find(self.headers, "keep-alive")?)
+    for part in said.split(",") {
+        let words = part.split("=")
+        if words.len() == 2 && words[0].trim() == "timeout" {
+            return match words[1].trim().parse_int() {
+                Ok(seconds) => Some(max(0, seconds)),
+                Err(_) => None,
+            }
+        }
+    }
+    None
 }
 
 /// The response, once `is_done`.
@@ -113,9 +147,15 @@ pub fn ResponseReader.add(self, more: Option<Bytes>) -> Result<Nil, Str> {
 }
 
 fn ResponseReader.end(self) -> Result<Nil, Str> {
+    self.open = false
     match self.next {
         Finished => Ok(nil),
         ToEnd => {
+            self.next = Finished
+            Ok(nil)
+        }
+        // The body is all there (RFC 9112, section 8).
+        Trailer => {
             self.next = Finished
             Ok(nil)
         }
@@ -136,6 +176,7 @@ fn Next.is_line(self) -> Bool {
         Status => true,
         Header => true,
         ChunkSize => true,
+        Trailer => true,
         Chunk(left) => left == 0,
         _ => false,
     }
@@ -178,6 +219,13 @@ fn ResponseReader.read_line(self, line: Str) -> Result<Nil, Str> {
         Status => self.read_status(line),
         Header => self.read_header(line),
         ChunkSize => self.read_size(line),
+        Trailer => {
+            self.count(line)?
+            if line == "" {
+                self.next = Finished
+            }
+            Ok(nil)
+        }
         // The end of a chunk's line.
         _ => {
             self.next = ChunkSize
@@ -198,6 +246,7 @@ fn ResponseReader.keep(self, n: Int) -> Bool {
     self.at += n
     if kept < n {
         self.truncated = true
+        self.open = false
         self.next = Finished
     }
     n > 0
@@ -244,6 +293,8 @@ fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
         },
         Err(_) => { return Err("a bad status line: {line}") }
     }
+    // An older server closes it, unless asked not to.
+    self.open = parts[0] == "HTTP/1.1"
     self.reason = parts.slice(2, max(2, parts.len())).join(" ")
     self.next = Header
     Ok(nil)
@@ -275,6 +326,9 @@ fn ResponseReader.end_headers(self) -> Result<Nil, Str> {
     if self.status == 101 {
         return Err("the server switched to another protocol")
     }
+    if !self.is_clear() {
+        self.open = false
+    }
     self.next = if self.status < 200 {
         // Not the response yet, only a word that it is coming.
         self.headers = []
@@ -288,6 +342,16 @@ fn ResponseReader.end_headers(self) -> Result<Nil, Str> {
     Ok(nil)
 }
 
+/// Whether the headers say that the connection stays open, and say only one
+/// thing of where the body ends.
+fn ResponseReader.is_clear(self) -> Bool {
+    let closes = self.headers.iter().any(fn(h) {
+        h.0 == "connection" && lower(h.1).split(",").iter().any(fn(word) { word.trim() == "close" })
+    })
+    let ends = self.headers.iter().filter(fn(h) { h.0 == "content-length" || h.0 == "transfer-encoding" })
+    !closes && ends.count() <= 1
+}
+
 /// How the body ends, as the headers say.
 fn ResponseReader.body_kind(self) -> Result<Next, Str> {
     if lower(find(self.headers, "transfer-encoding").unwrap_or("")).contains("chunked") {
@@ -298,13 +362,16 @@ fn ResponseReader.body_kind(self) -> Result<Next, Str> {
             Ok(n) => if n >= 0 { Ok(Sized(n)) } else { Err("a bad Content-Length: {length}") },
             Err(_) => Err("a bad Content-Length: {length}"),
         },
-        None => Ok(ToEnd),
+        None => {
+            self.open = false
+            Ok(ToEnd)
+        }
     }
 }
 
 fn ResponseReader.read_size(self, line: Str) -> Result<Nil, Str> {
     let size = parse_hex(line.split(";")[0].trim())?
-    self.next = if size == 0 { Finished } else { Chunk(size) }
+    self.next = if size == 0 { Trailer } else { Chunk(size) }
     Ok(nil)
 }
 
@@ -326,4 +393,256 @@ fn parse_hex(text: Str) -> Result<Int, Str> {
 
 fn digit(c: Char) -> Int {
     if c <= '9' { int(c) - int('0') } else { int(c) - int('a') + 10 }
+}
+
+/// For the tests: the response in `chunks`, given one at a time, of which
+/// it keeps `most` bytes.
+fn read(chunks: List<Str>, most: Int) -> Result<Response, Str> { read_to("GET", chunks, most) }
+
+fn read_to(method: Str, chunks: List<Str>, most: Int) -> Result<Response, Str> {
+    let reader = ResponseReader(method, most)
+    for chunk in chunks {
+        reader.add(Some(bytes(chunk)))?
+    }
+    if !reader.is_done() {
+        reader.add(None)?
+    }
+    Ok(reader.response())
+}
+
+/// For the tests: `text`, cut at every character.
+fn cut(text: Str) -> List<Str> {
+    text.chars().map(fn(c) { str(c) }).to_list()
+}
+
+let SIZED = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: b\r\n\r\nhello"
+let CHUNKED = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n6;x=y\r\n world\r\n0\r\n"
+
+test "a body of a known length, however it is cut" {
+    for chunks in [[SIZED], cut(SIZED)] {
+        assert_eq(read(chunks, 1000)?, Response {
+            status: 200,
+            reason: "OK",
+            headers: [("content-length", "5"), ("x-a", "b")],
+            body: bytes("hello"),
+            truncated: false,
+        })
+    }
+    assert(!read([SIZED], 5)?.truncated, "all of it fits")
+}
+
+test "a header is found by its name in lower case" {
+    let response = read([SIZED], 5)?
+    assert_eq(response.header("x-a"), Some("b"))
+    assert_eq(response.header("x-b"), None)
+}
+
+test "a body in chunks, however it is cut" {
+    for chunks in [[CHUNKED], cut(CHUNKED)] {
+        assert_eq(read(chunks, 1000)?.body.utf8(), Some("hello world"))
+    }
+    let zeros = "0000000000000000005\r\nhello\r\n00000000000000000000\r\n"
+    let response = read(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{zeros}"], 1000)?
+    assert_eq(response.body.utf8(), Some("hello"))
+}
+
+test "a body that ends with the connection" {
+    let response = read(["HTTP/1.0 404 Not Found\r\n\r\nnope", "!"], 1000)?
+    assert_eq((response.status, response.reason), (404, "Not Found"))
+    assert_eq(response.body.utf8(), Some("nope!"))
+    assert_eq(read(["HTTP/1.1 200\r\n\r\n"], 1000)?.body.len(), 0)
+}
+
+test "a body is cut at the most it keeps" {
+    let many = (0..2000).iter().map(fn(_) { "1\r\nx\r\n" }).to_list().join("")
+    for (sent, most) in [
+        ("Content-Length: 10\r\n\r\n0123456789", 4),
+        ("\r\n01234", 4),
+        ("Transfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n", 7),
+        ("Transfer-Encoding: chunked\r\n\r\n{many}", 1999),
+    ] {
+        let reader = ResponseReader("GET", most)
+        reader.add(Some(bytes("HTTP/1.1 200 OK\r\n{sent}")))?
+        assert(reader.is_done(), "it wants no more")
+        let response = reader.response()
+        assert_eq((response.body.len(), response.truncated), (most, true))
+    }
+}
+
+test "what a terminal should not see is replaced" {
+    let esc = char(27)
+    let head = "HTTP/1.1 200 {esc}]0;hi{char(7)}é\r\nContent-Length: 0\r\nA{esc}: {esc}[1m\r\n\r\n"
+    let response = read([head], 10)?
+    assert_eq(response.reason, "?]0;hi??")
+    assert_eq(response.headers, [("content-length", "0"), ("a?", "?[1m")])
+}
+
+test "a broken response is an error" {
+    let head = "HTTP/1.1 200 OK\r\n"
+    let chunks = "{head}Transfer-Encoding: chunked\r\n\r\n"
+    for (sent, why) in [
+        ("SSH-2.0\r\n\r\n", "not an HTTP response: SSH-2.0"),
+        (head, "the connection closed before the response's headers ended"),
+        ("HTTP/1.1 OK\r\n", "a bad status line: HTTP/1.1 OK"),
+        ("HTTP/1.1 99999 OK\r\n", "a bad status line: HTTP/1.1 99999 OK"),
+        ("HTTP/1.1 -1 OK\r\n", "a bad status line: HTTP/1.1 -1 OK"),
+        ("{head}Content-Length: 9\r\n\r\nshort", "the connection closed in the middle of the body"),
+        ("{head}Content-Length: -1\r\n\r\n", "a bad Content-Length: -1"),
+        ("{head}Content-Length: x\r\n\r\n", "a bad Content-Length: x"),
+        ("{chunks}5\r\nab", "the connection closed in the middle of the body"),
+        ("{chunks}5\r\nabcdefg\r\n", "a chunk longer than its size"),
+        ("{chunks}xyz\r\n", "a bad chunk size: xyz"),
+        ("{chunks}\r\n", "a bad chunk size: "),
+        ("{chunks}fffffffffffffffe\r\nX", "a chunk too big: fffffffffffffffe"),
+        ("{chunks}7fffffffffffffe\r\nX", "the connection closed in the middle of the body"),
+    ] {
+        assert_eq(read([sent], 100), Err(why))
+    }
+}
+
+test "headers that never end are an error" {
+    let reader = ResponseReader("GET", 100)
+    reader.add(Some(bytes("HTTP/1.1 200 OK\r\n")))?
+    let line = bytes("X: 0123456789012345678901234567890123456789012345678901234567890123456789\r\n")
+    var result: Result<Nil, Str> = Ok(nil)
+    var lines = 0
+    while result == Ok(nil) && lines < 2000 {
+        result = reader.add(Some(line))
+        lines += 1
+    }
+    assert_eq(result, Err("the response's headers are too long"))
+}
+
+test "some responses have no body, whatever they say" {
+    let sized = "Content-Length: 5\r\n\r\n"
+    for (method, text, status) in [
+        ("HEAD", "HTTP/1.1 200 OK\r\n{sized}", 200),
+        ("GET", "HTTP/1.1 204 No Content\r\n\r\n", 204),
+        ("GET", "HTTP/1.1 304 Not Modified\r\n{sized}", 304),
+    ] {
+        let response = read_to(method, [text], 100)?
+        assert_eq((response.status, response.body.len()), (status, 0))
+    }
+}
+
+test "a word that the response is coming is not the response" {
+    let response = read(["HTTP/1.1 100 Continue\r\nA: b\r\n\r\n{SIZED}"], 100)?
+    assert_eq((response.status, response.header("a"), response.body.utf8()), (200, None, Some("hello")))
+    assert_eq(
+        read(["HTTP/1.1 100 Continue\r\n\r\n"], 100),
+        Err("the connection closed before the response's headers ended"),
+    )
+    assert_eq(
+        read(["HTTP/1.1 101 Switching Protocols\r\n\r\n"], 100),
+        Err("the server switched to another protocol"),
+    )
+    // Not for ever.
+    let more = (0..3000).iter().map(fn(_) { "HTTP/1.1 100 Continue\r\n\r\n" }).to_list().join("")
+    assert_eq(read([more, more], 100), Err("the response's headers are too long"))
+}
+
+/// Whether a connection can carry another request after `text`, the
+/// response to a `method` request.
+fn left_open(method: Str, text: Str) -> Result<Bool, Str> {
+    let reader = ResponseReader(method, 8)
+    reader.add(Some(bytes(text)))?
+    if !reader.is_done() {
+        reader.add(None)?
+    }
+    Ok(reader.leaves_open())
+}
+
+let OK = "HTTP/1.1 200 OK\r\n"
+let IN_CHUNKS = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+
+test "a connection stays open after a response that says where it ends" {
+    for (method, text) in [
+        ("GET", "{OK}Content-Length: 2\r\n\r\nhi"),
+        ("GET", "{OK}Connection: keep-alive\r\nContent-Length: 0\r\n\r\n"),
+        ("GET", "{IN_CHUNKS}\r\n2\r\nhi\r\n0\r\n\r\n"),
+        ("GET", "{IN_CHUNKS}\r\n2\r\nhi\r\n0\r\nX-Sum: 1\r\nX-B: 2\r\n\r\n"),
+        ("HEAD", "{OK}Content-Length: 2\r\n\r\n"),
+        ("GET", "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"),
+        // One that names no end has none to miss, if it has no body.
+        ("GET", "HTTP/1.1 304 Not Modified\r\n\r\n"),
+    ] {
+        assert(left_open(method, text)?, text)
+    }
+}
+
+test "a connection that the server closes is not used again" {
+    for text in [
+        "{OK}Connection: Close\r\nContent-Length: 2\r\n\r\nhi",
+        "{OK}Connection: x\r\nConnection: y, close\r\nContent-Length: 2\r\n\r\nhi",
+        "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nhi",
+        "{OK}\r\nhi",
+        "{IN_CHUNKS}\r\n2\r\nhi\r\n0\r\n",
+    ] {
+        assert(!left_open("GET", text)?, text)
+    }
+}
+
+test "a connection is not used again if the response's end is in doubt" {
+    for (method, text) in [
+        // More came than the response.
+        ("GET", "{OK}Content-Length: 2\r\n\r\nhi!"),
+        ("HEAD", "{OK}Content-Length: 2\r\n\r\nhi"),
+        ("GET", "{IN_CHUNKS}\r\n0\r\n\r\nHTTP/1.1 200 OK"),
+        // Longer than the reader keeps, so some is unread.
+        ("GET", "{OK}Content-Length: 9\r\n\r\n123456789"),
+        // Two ends, which a server and a client may read differently.
+        ("GET", "{IN_CHUNKS}Content-Length: 2\r\n\r\n2\r\nhi\r\n0\r\n\r\n"),
+        ("GET", "{OK}Content-Length: 2\r\nContent-Length: 3\r\n\r\nhi"),
+    ] {
+        assert(!left_open(method, text)?, text)
+    }
+}
+
+test "a connection that ends later is not used again" {
+    let reader = ResponseReader("GET", 8)
+    reader.add(Some(bytes("{OK}Content-Length: 2\r\n\r\nhi")))?
+    assert(reader.leaves_open(), "all of it came")
+    reader.add(None)?
+    assert(!reader.leaves_open(), "it ended")
+}
+
+test "a response in chunks is done after the lines that follow it" {
+    let reader = ResponseReader("GET", 8)
+    reader.add(Some(bytes("{IN_CHUNKS}\r\n2\r\nhi\r\n0\r\nX-Sum: 1\r\n")))?
+    assert(!reader.is_done(), "an empty line is still to come")
+    reader.add(Some(bytes("\r\n")))?
+    assert(reader.is_done(), "it came")
+    assert_eq(reader.response().header("x-sum"), None)
+}
+
+test "lines that follow the chunks for ever are an error" {
+    let reader = ResponseReader("GET", 8)
+    reader.add(Some(bytes("{IN_CHUNKS}\r\n0\r\n")))?
+    let lines = (0..9000).iter().map(fn(_) { "X-Sum: 1\r\n" }).to_list().join("")
+    assert_eq(reader.add(Some(bytes(lines))), Err("the response's headers are too long"))
+}
+
+test "an answer has begun once any byte of it came" {
+    let reader = ResponseReader("GET", 8)
+    assert(!reader.has_begun(), "nothing came")
+    assert_eq(reader.add(None), Err("the connection closed before the response's headers ended"))
+    assert(!reader.has_begun(), "the end is no answer")
+    let other = ResponseReader("GET", 8)
+    other.add(Some(bytes("H")))?
+    assert(other.has_begun(), "a byte came")
+}
+
+test "a server may say how long it keeps a connection" {
+    for (value, seconds) in [
+        ("timeout=5", Some(5)),
+        ("max=100, Timeout = 15", Some(15)),
+        ("max=100", None),
+        ("timeout", None),
+        ("timeout=soon", None),
+        ("timeout=-9223372036854775808", Some(0)),
+    ] {
+        let reader = ResponseReader("GET", 8)
+        reader.add(Some(bytes("{OK}Keep-Alive: {value}\r\nContent-Length: 0\r\n\r\n")))?
+        assert_eq(reader.stays_open_for(), seconds)
+    }
 }

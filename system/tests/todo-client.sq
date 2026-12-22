@@ -29,3 +29,8 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     }
     Ok(nil)
 }
+
+test "a done item has a cross" {
+    assert_eq(show(Item { id: 3, text: "rest", done: true }), "[x] 3 rest")
+    assert_eq(show(Item { id: 4, text: "work", done: false }), "[ ] 4 work")
+}

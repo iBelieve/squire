@@ -111,6 +111,8 @@ test("highlighting keeps every character, and finds the parts", () => {
   assert.deepEqual(of("interpolation"), ["{", "}"]);
   assert.deepEqual(of("number"), ["1"]);
   assert.deepEqual(of("comment"), ["// done"]);
+  const words = squire('test "a" { let test = 1 }').filter((t) => t.type === "keyword");
+  assert.deepEqual(words.map((t) => t.text), ["test", "let"]);
 
   const module = text(PROGRAMS.closures);
   assert.equal(wat(module).map((t) => t.text).join(""), module);
