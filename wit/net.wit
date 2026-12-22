@@ -149,9 +149,3 @@ world service {
   import sockets;
   export egress;
 }
-
-/// A console app that reaches the network through egress.
-world client {
-  include squire:console/app@0.1.0;
-  import egress;
-}

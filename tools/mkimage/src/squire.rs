@@ -180,11 +180,12 @@ mod tests {
             "apps/hello.sq",
             "apps/spinner.sq",
             "apps/ping.sq",
+            "apps/fetch",
             "components/pong.sq",
             "drivers/pl011.sq",
             "drivers/virtio-rng.sq",
         ] {
-            let source = fs::read_to_string(repo().join(file)).unwrap();
+            let source = load(&repo().join(file)).unwrap();
             let (_, _, desc, names) =
                 lang::wit::world(&source, &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e}"));
             Module::check(&desc).unwrap_or_else(|e| panic!("{file}: {e}"));

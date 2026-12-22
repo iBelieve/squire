@@ -53,7 +53,6 @@ components=(
     virtio-net=services/network/drivers/virtio-net.wasm
     netstack=services/network/netstack.wasm
     egress=services/network/egress.wasm
-    fetch=apps/fetch.wasm
     lang=services/language/lang.wasm
     shell=services/shell/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
@@ -104,7 +103,8 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
-# Components written in Squire: mkimage checks each file against its WIT
+# Components written in Squire: mkimage checks each file (or package, a
+# folder of files) against its WIT
 # world (or the one its use lines and exports make) and compiles it to
 # WebAssembly GC code.
 squire_files=(
@@ -112,6 +112,7 @@ squire_files=(
     apps/hello.wasm=apps/hello.sq
     apps/spinner.wasm=apps/spinner.sq
     apps/ping.wasm=apps/ping.sq
+    apps/fetch.wasm=apps/fetch
     apps/pong.wasm=components/pong.sq
     services/random/drivers/virtio-rng.wasm=drivers/virtio-rng.sq
     services/shell/drivers/pl011.wasm=drivers/pl011.sq

@@ -1,7 +1,7 @@
 //! A tiny HTTP/1.1 client: GET over a byte stream, for the shell's `fetch`
-//! command and `apps/fetch` (the network milestone). The stream is a TLS
-//! connection from egress; this crate knows nothing of it, so it is tested
-//! on the host.
+//! command (the network milestone). The stream is a TLS connection from
+//! egress; this crate knows nothing of it, so it is tested on the host.
+//! Squire programs use `lib/http`.
 
 /// An `https` URL, taken apart.
 #[derive(Debug, PartialEq, Eq)]

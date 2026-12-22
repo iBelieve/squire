@@ -1,0 +1,2 @@
+package squire:fetch@0.1.0
+library http = ../../lib/http

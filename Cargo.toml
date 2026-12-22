@@ -16,7 +16,6 @@ members = [
     "components/netstack",
     "components/egress",
     "crates/http",
-    "apps/fetch",
     "system/init",
     "system/shell",
     "system/store",

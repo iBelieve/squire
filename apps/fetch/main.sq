@@ -1,0 +1,39 @@
+// fetch: GET an `https` URL through egress and print the response (the
+// network milestone).
+//
+// A console app: all it can reach of the network is egress, which init's
+// graph links it to, and through egress only the hosts that egress instance
+// was granted. It never sees an address, a socket or a key.
+//
+//     run fetch https://example.com/
+use squire:net/Egress
+use http/{ResponseReader, Url, text_lines}
+
+// The most bytes of a body it keeps, and the lines it prints.
+let MAX_BODY = 65536
+let MAX_LINES = 40
+let WIDTH = 120
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    if args.len() != 2 {
+        return Err("usage: fetch URL")
+    }
+    let url = Url.parse(args[1])?
+    let connection = Egress.connect(url.host, url.port)?
+    connection.write(url.request())?
+    let reader = ResponseReader(MAX_BODY)
+    while !reader.is_done() {
+        reader.add(connection.read()?)?
+    }
+    let response = reader.response()
+    let cut = if response.truncated { ", cut short" } else { "" }
+    print("{response.status} {response.reason} ({response.body.len()} bytes{cut})")
+    let lines = text_lines(response.body, WIDTH)
+    for line in lines.iter().take(MAX_LINES) {
+        print(line)
+    }
+    if lines.len() > MAX_LINES {
+        print("({lines.len() - MAX_LINES} more lines)")
+    }
+    Ok(nil)
+}

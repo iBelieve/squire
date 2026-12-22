@@ -1,0 +1,3 @@
+# The tests of lib/http.
+package test:http@0.1.0
+library http = ../../../lib/http
