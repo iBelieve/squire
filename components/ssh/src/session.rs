@@ -3,7 +3,7 @@
 //!
 //! Nothing here waits. Whoever has the connection passes what came to
 //! [`Session::input`], calls [`Session::step`] after every change, sends
-//! what [`Session::output`] has, and runs a shell for each
+//! what [`Session::output`] has, and serves each of
 //! [`Session::take_requests`].
 
 use crate::keys::Config;
@@ -18,6 +18,10 @@ const MAX_REFUSED: u32 = 10;
 /// The most input of a script that waits for the commands before it.
 const MAX_INPUT: usize = 1024 * 1024;
 
+/// The most input of a client that copies files. Clients do not wait for
+/// each answer: OpenSSH's has 64 parts of 32 KiB on their way.
+const MAX_FILES_INPUT: usize = 4 * 1024 * 1024;
+
 /// What a client asks a channel to run.
 #[derive(Debug, PartialEq)]
 pub enum Request {
@@ -28,14 +32,18 @@ pub enum Request {
     /// A command. It gets no input, but `take_input` has what is typed if it
     /// `has_terminal`.
     Command { line: String, has_terminal: bool },
+    /// Files to copy, with SFTP.
+    Files,
 }
 
 struct Channel {
     handle: ChanHandle,
     has_terminal: bool,
-    /// Whether it asked for a shell or a command: it can only once.
+    /// Whether it asked for one of the [`Request`]s: it can only once.
     is_started: bool,
     keeps_input: bool,
+    /// The most of it that waits.
+    max_input: usize,
     input: Vec<u8>,
     output: Vec<u8>,
     /// How its shell ended.
@@ -47,7 +55,7 @@ pub struct Session {
     runner: Runner<'static, Server>,
     config: Rc<Config>,
     channels: Vec<Channel>,
-    /// The channels to start a shell for, by number.
+    /// What the channels asked for, by number.
     requests: Vec<(u32, Request)>,
     /// The name of the key that was accepted last, and that of who logged in.
     accepted: Option<String>,
@@ -105,7 +113,7 @@ impl Session {
         self.runner.consume_output(count);
     }
 
-    /// The shells to start since the last call, with their channels.
+    /// What was asked for since the last call, with the channels.
     pub fn take_requests(&mut self) -> Vec<(u32, Request)> {
         std::mem::take(&mut self.requests)
     }
@@ -130,10 +138,10 @@ impl Session {
         self.is_over || channel.is_none_or(|c| self.runner.is_channel_closed(&c.handle))
     }
 
-    /// Show `text` on a channel.
-    pub fn show(&mut self, number: u32, text: &str) {
+    /// Show `bytes` on a channel.
+    pub fn show(&mut self, number: u32, bytes: &[u8]) {
         if let Some(channel) = self.channel(number) {
-            channel.output.extend(text.as_bytes());
+            channel.output.extend(bytes);
         }
     }
 
@@ -224,6 +232,7 @@ impl Session {
                         has_terminal: false,
                         is_started: false,
                         keeps_input: true,
+                        max_input: MAX_INPUT,
                         input: Vec::new(),
                         output: Vec::new(),
                         status: None,
@@ -275,10 +284,22 @@ impl Session {
                     _ => ask.fail()?,
                 }
             }
+            ServEvent::SessionSubsystem(ask) => {
+                let number = ask.channel();
+                let is_known = matches!(ask.command(), Ok("sftp"));
+                match self.channels.iter_mut().find(|c| c.handle.num() == number) {
+                    Some(channel) if is_known && !channel.is_started => {
+                        channel.is_started = true;
+                        channel.max_input = MAX_FILES_INPUT;
+                        self.requests.push((number.0, Request::Files));
+                        ask.succeed()?;
+                    }
+                    _ => ask.fail()?,
+                }
+            }
             // The shell has no environment, and does not know its terminal's
-            // size. There are no subsystems (sftp) either.
+            // size.
             ServEvent::SessionEnv(ask) => ask.fail()?,
-            ServEvent::SessionSubsystem(ask) => ask.fail()?,
             ServEvent::SessionWinChange(_) => {}
             ServEvent::Defunct => self.is_over = true,
             ServEvent::PollAgain => {}
@@ -307,7 +328,7 @@ impl Session {
             has_moved = true;
             if channel.keeps_input {
                 channel.input.extend(&bytes[..count]);
-                if channel.input.len() > MAX_INPUT {
+                if channel.input.len() > channel.max_input {
                     return Err("its input is too long".into());
                 }
             }
