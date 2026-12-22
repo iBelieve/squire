@@ -93,6 +93,79 @@ pub fn binary(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width, by: Widt
     Ok(())
 }
 
+/// Emit checked `a op b` on two Ints right here, rather than as a call,
+/// where that is short: `+` and `-` always, and `*`, `/` and `%` when
+/// the right operand is `known`. Returns whether it did; if not, nothing
+/// was emitted. It fails just as the runtime's functions do.
+pub fn inline_int(f: &mut FnGen, op: BinOp, known: Option<i64>) -> bool {
+    let fail = |f: &mut FnGen, which: i32| {
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::I32Const(which));
+        f.emit(I::Call(rt::func::fail_overflow));
+        f.close();
+    };
+    match (op, known) {
+        (BinOp::Add | BinOp::Sub, _) => {
+            // Both operands are on the stack already.
+            let (a, b, out) = (
+                f.scratch(ValType::I64, 0),
+                f.scratch(ValType::I64, 1),
+                f.scratch(ValType::I64, 2),
+            );
+            f.emit(I::LocalSet(b));
+            f.emit(I::LocalTee(a));
+            f.emit(I::LocalGet(b));
+            f.emit(if op == BinOp::Add { I::I64Add } else { I::I64Sub });
+            f.emit(I::LocalSet(out));
+            // Overflow: for a + b, both operands' signs differ from the
+            // sum's; for a - b, the operands' signs differ and the
+            // result's is b's.
+            f.emit(I::LocalGet(a));
+            f.emit(I::LocalGet(out));
+            f.emit(I::I64Xor);
+            f.emit(I::LocalGet(if op == BinOp::Add { b } else { a }));
+            f.emit(I::LocalGet(if op == BinOp::Add { out } else { b }));
+            f.emit(I::I64Xor);
+            f.emit(I::I64And);
+            f.emit(I::I64Const(0));
+            f.emit(I::I64LtS);
+            fail(f, if op == BinOp::Add { 0 } else { 1 });
+            f.emit(I::LocalGet(out));
+            true
+        }
+        // a * k fits exactly when a is within lo..=hi.
+        (BinOp::Mul, Some(k)) if !matches!(k, -1..=1) => {
+            let (lo, hi) = if k > 0 {
+                (i64::MIN / k, i64::MAX / k)
+            } else {
+                (i64::MAX / k, i64::MIN / k)
+            };
+            let a = f.scratch(ValType::I64, 0);
+            f.emit(I::Drop);
+            f.emit(I::LocalTee(a));
+            f.emit(I::I64Const(lo));
+            f.emit(I::I64Sub);
+            f.emit(I::I64Const(hi.wrapping_sub(lo)));
+            f.emit(I::I64GtU);
+            fail(f, 2);
+            f.emit(I::LocalGet(a));
+            f.emit(I::I64Const(k));
+            f.emit(I::I64Mul);
+            true
+        }
+        // Not by zero, and (for /) not MIN / -1: no check left.
+        (BinOp::Rem, Some(k)) if k != 0 => {
+            f.emit(I::I64RemS);
+            true
+        }
+        (BinOp::Div, Some(k)) if k != 0 && k != -1 => {
+            f.emit(I::I64DivS);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The function doing checked `a op b` (`+ - * / %`) on `width`.
 fn arithmetic(c: &mut Compiler, op: BinOp, width: Width) -> Result<u32, String> {
     if width == Width::S64 {
@@ -111,7 +184,6 @@ fn arithmetic(c: &mut Compiler, op: BinOp, width: Width) -> Result<u32, String> 
         BinOp::Div => "int/",
         _ => "int%",
     };
-    let overflow = format!("{} overflow in {op}", width.name());
     helper(
         c,
         kind,
@@ -120,76 +192,149 @@ fn arithmetic(c: &mut Compiler, op: BinOp, width: Width) -> Result<u32, String> 
         Some(ValType::I64),
         |c, f| {
             let r = f.local(ValType::I64);
-            if matches!(op, BinOp::Div | BinOp::Rem) {
-                f.emit(I::LocalGet(1));
-                f.emit(I::I64Eqz);
-                fail_if(c, f, "division by zero");
-            }
-            f.emit(I::LocalGet(0));
-            f.emit(I::LocalGet(1));
-            if width == Width::U64 {
-                match op {
-                    BinOp::Add => {
-                        // Overflow: the sum is smaller than a.
-                        f.emit(I::I64Add);
-                        f.emit(I::LocalTee(r));
-                        f.emit(I::LocalGet(0));
-                        f.emit(I::I64LtU);
-                        fail_if(c, f, &overflow);
-                    }
-                    BinOp::Sub => {
-                        f.emit(I::I64LtU);
-                        fail_if(c, f, &overflow);
-                        f.emit(I::LocalGet(0));
-                        f.emit(I::LocalGet(1));
-                        f.emit(I::I64Sub);
-                        f.emit(I::LocalSet(r));
-                    }
-                    BinOp::Mul => {
-                        // Overflow: a is not 0 and the product over a is not b.
-                        f.emit(I::I64Mul);
-                        f.emit(I::LocalSet(r));
-                        f.emit(I::LocalGet(0));
-                        f.emit(I::I64Eqz);
-                        f.emit(I::I32Eqz);
-                        f.open(I::If(BlockType::Empty));
-                        f.emit(I::LocalGet(r));
-                        f.emit(I::LocalGet(0));
-                        f.emit(I::I64DivU);
-                        f.emit(I::LocalGet(1));
-                        f.emit(I::I64Ne);
-                        fail_if(c, f, &overflow);
-                        f.close();
-                    }
-                    BinOp::Div => {
-                        f.emit(I::I64DivU);
-                        f.emit(I::LocalSet(r));
-                    }
-                    _ => {
-                        f.emit(I::I64RemU);
-                        f.emit(I::LocalSet(r));
-                    }
-                }
-            } else {
-                // Exact in 64 bits (a U32 product as unsigned bits), so it
-                // overflowed if it is not its own value cut to size.
-                f.emit(match op {
-                    BinOp::Add => I::I64Add,
-                    BinOp::Sub => I::I64Sub,
-                    BinOp::Mul => I::I64Mul,
-                    BinOp::Div => I::I64DivS,
-                    _ => I::I64RemS,
-                });
-                f.emit(I::LocalTee(r));
-                f.emit(I::LocalGet(r));
-                normalize(f, width);
-                f.emit(I::I64Ne);
-                fail_if(c, f, &overflow);
-            }
-            f.emit(I::LocalGet(r));
+            sized(c, f, op, width, [0, 1, r], None);
             Ok(())
         },
     )
+}
+
+/// Fail with "U8 overflow in +" (for `op` on `width`) if the i32 on the
+/// stack is true: through a function of its own, so the code here stays
+/// short.
+fn overflowed(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width) {
+    let kind: &'static str = match op {
+        BinOp::Add => "overflow+",
+        BinOp::Sub => "overflow-",
+        BinOp::Mul => "overflow*",
+        _ => "overflow/",
+    };
+    let message = format!("{} overflow in {op}", width.name());
+    let fail = helper(c, kind, &width.ty(), vec![], None, |c, g| {
+        g.text(c, &message);
+        g.emit(I::Call(rt::func::fail));
+        Ok(())
+    })
+    .expect("it makes no other helper");
+    f.open(I::If(BlockType::Empty));
+    f.emit(I::Call(fail));
+    f.emit(I::Unreachable);
+    f.close();
+}
+
+/// Emit checked `a op b` (`+ - * / %`) on two sized integers right here:
+/// as [`arithmetic`]'s function does, but where the right operand is
+/// `known`, only the checks that can fail (and a power of two divides
+/// an unsigned one with a mask or a shift).
+pub fn inline_sized(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width, known: Option<i64>) {
+    // Both operands are on the stack already.
+    let [a, b, r] = [0, 1, 2].map(|n| f.scratch(ValType::I64, n));
+    f.emit(I::LocalSet(b));
+    f.emit(I::LocalSet(a));
+    sized(c, f, op, width, [a, b, r], known);
+}
+
+/// Checked `a op b` on `width` (not Int), with `a`, `b` and the result
+/// in the locals `l`: leaves the result.
+fn sized(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width, l: [u32; 3], known: Option<i64>) {
+    let [a, b, r] = l;
+    let dividing = matches!(op, BinOp::Div | BinOp::Rem);
+    // By a power of two, an unsigned value divides as bits.
+    if dividing
+        && !width.signed()
+        && let Some(k) = known
+        && (k as u64).is_power_of_two()
+    {
+        f.emit(I::LocalGet(a));
+        match op {
+            BinOp::Rem => {
+                f.emit(I::I64Const((k as u64 - 1) as i64));
+                f.emit(I::I64And);
+            }
+            _ => {
+                f.emit(I::I64Const(i64::from((k as u64).trailing_zeros())));
+                f.emit(I::I64ShrU);
+            }
+        }
+        return;
+    }
+    if dividing && known.is_none_or(|k| k == 0) {
+        f.emit(I::LocalGet(b));
+        f.emit(I::I64Eqz);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::Call(rt::func::fail_div0));
+        f.close();
+    }
+    f.emit(I::LocalGet(a));
+    f.emit(I::LocalGet(b));
+    if width == Width::U64 {
+        match op {
+            BinOp::Add => {
+                // Overflow: the sum is smaller than a.
+                f.emit(I::I64Add);
+                f.emit(I::LocalTee(r));
+                f.emit(I::LocalGet(a));
+                f.emit(I::I64LtU);
+                overflowed(c, f, op, width);
+            }
+            BinOp::Sub => {
+                f.emit(I::I64LtU);
+                overflowed(c, f, op, width);
+                f.emit(I::LocalGet(a));
+                f.emit(I::LocalGet(b));
+                f.emit(I::I64Sub);
+                f.emit(I::LocalSet(r));
+            }
+            BinOp::Mul => {
+                // Overflow: a is not 0 and the product over a is not b.
+                f.emit(I::I64Mul);
+                f.emit(I::LocalSet(r));
+                f.emit(I::LocalGet(a));
+                f.emit(I::I64Eqz);
+                f.emit(I::I32Eqz);
+                f.open(I::If(BlockType::Empty));
+                f.emit(I::LocalGet(r));
+                f.emit(I::LocalGet(a));
+                f.emit(I::I64DivU);
+                f.emit(I::LocalGet(b));
+                f.emit(I::I64Ne);
+                overflowed(c, f, op, width);
+                f.close();
+            }
+            BinOp::Div => {
+                f.emit(I::I64DivU);
+                f.emit(I::LocalSet(r));
+            }
+            _ => {
+                f.emit(I::I64RemU);
+                f.emit(I::LocalSet(r));
+            }
+        }
+    } else {
+        // Exact in 64 bits (a U32 product as unsigned bits), so it
+        // overflowed if it is not its own value cut to size. A remainder
+        // never does, nor a quotient unless it is a signed one by -1.
+        f.emit(match op {
+            BinOp::Add => I::I64Add,
+            BinOp::Sub => I::I64Sub,
+            BinOp::Mul => I::I64Mul,
+            BinOp::Div => I::I64DivS,
+            _ => I::I64RemS,
+        });
+        f.emit(I::LocalSet(r));
+        let fits = match op {
+            BinOp::Rem => true,
+            BinOp::Div => !width.signed() || known.is_some_and(|k| k != -1),
+            _ => false,
+        };
+        if !fits {
+            f.emit(I::LocalGet(r));
+            f.emit(I::LocalGet(r));
+            normalize(f, width);
+            f.emit(I::I64Ne);
+            overflowed(c, f, op, width);
+        }
+    }
+    f.emit(I::LocalGet(r));
 }
 
 /// The function doing `a << b` or `a >> b` on `width`, by an integer of
@@ -256,7 +401,7 @@ pub fn not(f: &mut FnGen, width: Width) {
     normalize(f, width);
 }
 
-/// `abs(a)`.
+/// `a.abs()`.
 pub fn abs(c: &mut Compiler, f: &mut FnGen, width: Width) -> Gen {
     if width == Width::S64 {
         f.emit(I::Call(rt::func::abs));
@@ -341,12 +486,12 @@ pub fn convert(c: &mut Compiler, f: &mut FnGen, from: Width, to: Width, who: &'s
     Ok(())
 }
 
-/// `signed(x)` and `unsigned(x)`: the same bits, as `to`.
+/// `x.signed()` and `x.unsigned()`: the same bits, as `to`.
 pub fn reinterpret(f: &mut FnGen, to: Width) {
     normalize(f, to);
 }
 
-/// `wrapping_add(a, b)` and the like: `op` on the i64s, cut to `width`.
+/// `a.wrapping_add(b)` and the like: `op` on the i64s, cut to `width`.
 pub fn wrapping(f: &mut FnGen, op: BinOp, width: Width) {
     f.emit(match op {
         BinOp::Add => I::I64Add,
@@ -365,7 +510,7 @@ pub fn to_float(f: &mut FnGen, width: Width) {
     });
 }
 
-/// `hex(x)`: an Int's bits in hex (two's complement), a sized integer's
+/// `x.hex()`: an Int's bits in hex (two's complement), a sized integer's
 /// with all its digits.
 pub fn hex(f: &mut FnGen, width: Width) {
     if width == Width::S64 {

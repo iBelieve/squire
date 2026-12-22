@@ -1,0 +1,5 @@
+// An app in several files, with two libraries, one of which uses the other.
+package: "test:app@0.1.0"
+
+library geometry { path: "../geometry" }
+library text { path: "../text" }

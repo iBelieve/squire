@@ -1,0 +1,212 @@
+// A tuple holds two or more values of any types. It prints as it is
+// written, its parts are .0, .1 and so on, and it compares part by part.
+let pair = (1, "one")
+print(pair)
+print(pair.0, pair.1)
+let nested: ((Int, Bool), (Str, Float)) = ((2, true), ("x", 1.5))
+print(nested.0.1, nested.1.0, nested.1.1)
+print(pair == (1, "one"), pair != (1, "two"), nested == ((2, true), ("x", 1.5)))
+print("pair is {pair}", str(nested))
+let pairs = [(1, "a"), (2, "b")]
+print(pairs, pairs[1].1, pairs.len())
+let maybe: Option<(Int, Int)> = Some((3, 4))
+print(maybe)
+---
+// Functions take and give tuples: several results at once, without a
+// record to name them.
+fn divmod(a: Int, b: Int) -> (Int, Int) { (a / b, a % b) }
+fn swap<T, U>(t: (T, U)) -> (U, T) { (t.1, t.0) }
+print(divmod(17, 5))
+print(swap((1, "a")), swap(swap((true, 2.5))))
+let f = fn(t: (Int, Int)) -> Int { t.0 * t.1 }
+print(f(divmod(17, 5)))
+---
+// The prelude's list and Iter functions work on lists of tuples.
+let pairs = [(1, "one"), (2, "two"), (3, "three")]
+print(pairs.iter().map(fn(p) { p.1 }).to_list())
+print(pairs.iter().filter(fn(p) { p.0 % 2 == 1 }).to_list())
+print(pairs.contains((2, "two")), pairs.contains((2, "dos")))
+print(pairs.iter().reduce(0, fn(total, p) { total + p.0 }))
+print(pairs.slice(1, 3))
+---
+// let takes a tuple apart into names; _ skips a part. At the top level
+// the names are globals.
+fn divmod(a: Int, b: Int) -> (Int, Int) { (a / b, a % b) }
+let (q, r) = divmod(17, 5)
+print(q, r)
+let (a, (b, _), _) = (1, ("two", 3), 4.0)
+print(a, b)
+fn sum3(t: (Int, Int, Int)) -> Int {
+    let (x, y, z) = t
+    x + y + z
+}
+print(sum3((1, 2, 3)))
+{
+    // A function defined in the block sees names taken apart in it.
+    let (lo, hi) = (10, 20)
+    fn width() -> Int { hi - lo }
+    print(width())
+}
+---
+// A closure keeps the parts it captures.
+fn counter() -> (fn() -> Int, fn() -> Int) {
+    var n = 0
+    (fn() { n += 1; n }, fn() { n })
+}
+let (inc, get) = counter()
+inc()
+inc()
+print(get())
+var v = (1, 2)
+v = (v.1, v.0)
+print(v)
+---
+// for takes each tuple apart too.
+let scores = [("ann", 3), ("bob", 5)]
+var total = 0
+for (name, score) in scores {
+    print("{name}: {score}")
+    total += score
+}
+print(total)
+for (n, (s, _)) in [(1, ("x", true)), (2, ("y", false))] {
+    print(n, s)
+}
+---
+// match looks into a tuple's parts, and must cover every combination.
+fn both(t: (Bool, Bool)) -> Str {
+    match t {
+        (true, true) => "both",
+        (true, false) => "first",
+        (false, true) => "second",
+        (false, false) => "neither",
+    }
+}
+print(both((true, true)), both((true, false)), both((false, true)), both((false, false)))
+fn add(t: (Option<Int>, Option<Int>)) -> Option<Int> {
+    match t {
+        (Some(a), Some(b)) => Some(a + b),
+        (Some(a), None) => Some(a),
+        (None, other) => other,
+    }
+}
+print(add((Some(1), Some(2))), add((Some(1), None)), add((None, Some(5))), add((None, None)))
+fn describe(t: (Int, Str)) -> Str {
+    match t {
+        (0, _) => "zero",
+        (n, "one") => "{n} as one",
+        other => "{other.0} {other.1}",
+    }
+}
+print(describe((0, "x")), describe((1, "one")), describe((2, "two")))
+let deep = ((1, 2), 3)
+match deep {
+    ((1, b), c) => print("one", b, c),
+    _ => print("other"),
+}
+---
+// A tuple holding a resource owns it, as a record does: it is moved,
+// not copied, and drops its parts the last first.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn file(name: Str) -> File { File { name: name } }
+{
+    let t = (file("a"), 1, file("b"))
+    print(t.0.name, t.1)
+    let u = t
+    print("moved")
+    let v = (file("d"), 3)
+    drop(v)
+    print("dropped")
+}
+// Reading a part of a tuple made just for that drops it.
+print((file("c"), 2).1)
+print("after")
+---
+// let takes the parts it names; a resource under _ drops at once.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn file(name: Str) -> File { File { name: name } }
+fn first(own t: (File, File)) -> File {
+    let (f, _) = t
+    print("took {f.name}")
+    f
+}
+{
+    let (a, _, c) = (file("a"), file("b"), file("c"))
+    print("kept {a.name} {c.name}")
+    let g = first((file("d"), file("e")))
+    print("got {g.name}")
+}
+let (x, y) = (file("x"), file("y"))
+let (z, _) = (file("z"), file("w"))
+print("end")
+---
+// A match that takes a tuple keeps the parts its arm names and drops
+// the rest before the arm runs; one on a lent tuple only looks.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn file(name: Str) -> File { File { name: name } }
+fn pick(own t: (File, File), first: Bool) -> File {
+    match first {
+        true => match t {
+            (f, _) => f,
+        },
+        false => match t {
+            (_, g) => g,
+        },
+    }
+}
+fn name(t: (File, Int)) -> Str {
+    let (f, n) = t
+    match t {
+        (g, 1) => "one {g.name}",
+        (_, _) => "{f.name} {n}",
+    }
+}
+let k = pick((file("a"), file("b")), true)
+print("kept {k.name}")
+let j = pick((file("c"), file("d")), false)
+print("kept {j.name}")
+let held = (file("e"), 1)
+print(name(held))
+print(name((file("f"), 2)))
+print("end")
+---
+// A loop is lent each tuple of a list of them, and so are the names it
+// takes the tuple apart into; a match on a loop's item only looks too.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn file(name: Str) -> File { File { name: name } }
+var xs = [(file("a"), 1), (file("b"), 2)]
+for (f, n) in xs {
+    print("{f.name} {n}")
+}
+var ys = [Some(file("c")), None]
+for y in ys {
+    match y {
+        Some(f) => print("some {f.name}"),
+        None => print("none"),
+    }
+}
+print("end")
+---
+// A tuple left early (by ?) drops the parts already made.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn file(name: Str) -> File { File { name: name } }
+fn get(n: Int) -> Option<Int> { if n > 0 { Some(n) } else { None } }
+fn make(n: Int) -> Option<(File, Int, File)> { Some((file("x"), get(n)?, file("y"))) }
+fn made(o: Option<(File, Int, File)>) -> Bool {
+    match o {
+        Some(_) => true,
+        None => false,
+    }
+}
+print(made(make(1)))
+print(made(make(0)))
+---
+// A failing part stops the program.
+let zero = 0
+let t = (1, 2 / zero)
+print("not reached")

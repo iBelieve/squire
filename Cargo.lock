@@ -297,13 +297,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
-name = "counter"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
 name = "cpp_demangle"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -338,24 +331,24 @@ dependencies = [
 
 [[package]]
 name = "cranelift-assembler-x64"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cranelift-assembler-x64-meta",
 ]
 
 [[package]]
 name = "cranelift-assembler-x64-meta"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cranelift-srcgen",
 ]
 
 [[package]]
 name = "cranelift-bforest"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cranelift-entity",
  "wasmtime-internal-core",
@@ -363,8 +356,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-bitset"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "serde",
  "serde_derive",
@@ -373,8 +366,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "bumpalo",
  "cranelift-assembler-x64",
@@ -403,8 +396,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen-meta"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cranelift-assembler-x64-meta",
  "cranelift-codegen-shared",
@@ -415,21 +408,21 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen-shared"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 
 [[package]]
 name = "cranelift-control"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "arbitrary",
 ]
 
 [[package]]
 name = "cranelift-entity"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cranelift-bitset",
  "serde",
@@ -439,25 +432,24 @@ dependencies = [
 
 [[package]]
 name = "cranelift-frontend"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.2",
  "log",
  "smallvec",
- "target-lexicon",
 ]
 
 [[package]]
 name = "cranelift-isle"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 
 [[package]]
 name = "cranelift-native"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cranelift-codegen",
  "libc",
@@ -467,8 +459,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-srcgen"
-version = "0.138.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "0.139.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 
 [[package]]
 name = "crc"
@@ -847,9 +839,9 @@ checksum = "784a4df722dc6267a04af36895398f59d21d07dce47232adf31ec0ff2fa45e67"
 
 [[package]]
 name = "fearless_simd"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
 
 [[package]]
 name = "fearless_simd_macros"
@@ -1161,13 +1153,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
-name = "hello"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
 name = "hkdf"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1411,20 +1396,14 @@ dependencies = [
 name = "lang"
 version = "0.1.0"
 dependencies = [
+ "semver",
  "wasm-encoder 0.264.0",
  "wasmparser 0.264.0",
  "wasmtime",
  "wat",
  "wit-bindgen",
- "wit-component 0.264.0",
- "wit-parser 0.264.0",
-]
-
-[[package]]
-name = "lang-runtime"
-version = "0.1.0"
-dependencies = [
- "lang",
+ "wit-component",
+ "wit-parser",
 ]
 
 [[package]]
@@ -1711,13 +1690,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
-name = "ping"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
 name = "pkcs1"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1735,13 +1707,6 @@ checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
 dependencies = [
  "der",
  "spki",
-]
-
-[[package]]
-name = "pl011"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
 ]
 
 [[package]]
@@ -1772,13 +1737,6 @@ dependencies = [
  "cpubits",
  "cpufeatures 0.3.2",
  "universal-hash",
-]
-
-[[package]]
-name = "pong"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
 ]
 
 [[package]]
@@ -1851,19 +1809,18 @@ dependencies = [
 
 [[package]]
 name = "pulley-interpreter"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cranelift-bitset",
- "log",
  "pulley-macros",
  "wasmtime-internal-core",
 ]
 
 [[package]]
 name = "pulley-macros"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1940,6 +1897,13 @@ dependencies = [
 
 [[package]]
 name = "rogue-driver"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
+name = "rogue-gpu"
 version = "0.1.0"
 dependencies = [
  "wit-bindgen",
@@ -2181,13 +2145,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
-name = "sketch"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
 name = "skrifa"
 version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2254,13 +2211,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
 
 [[package]]
-name = "spinner"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
 name = "spinning_top"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2280,12 +2230,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "squire-cli"
+version = "0.1.0"
+dependencies = [
+ "lang",
+]
+
+[[package]]
 name = "squire-compiler"
 version = "0.1.0"
 dependencies = [
  "cranelift-codegen",
  "squire-engine",
  "wac-graph",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
  "wasmtime",
  "wat",
  "winch-codegen",
@@ -2342,8 +2301,8 @@ dependencies = [
  "wasmparser 0.264.0",
  "wasmtime",
  "wat",
- "wit-component 0.264.0",
- "wit-parser 0.264.0",
+ "wit-component",
+ "wit-parser",
 ]
 
 [[package]]
@@ -2357,6 +2316,7 @@ dependencies = [
  "squire-link",
  "squire-sched",
  "squire-virtio",
+ "wasmparser 0.264.0",
  "wasmtime",
 ]
 
@@ -2613,41 +2573,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "virtio-blk"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
-name = "virtio-gpu"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
-name = "virtio-input"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
-name = "virtio-net"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
-name = "virtio-rng"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
 name = "wac-graph"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2687,6 +2612,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
+name = "wasi-adapter"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
 name = "wasm-encoder"
 version = "0.258.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2694,16 +2626,6 @@ checksum = "f64765e43c000fae008a48db8b288e175e237fc9ce20a26586836878c1bee89f"
 dependencies = [
  "leb128fmt",
  "wasmparser 0.258.3",
-]
-
-[[package]]
-name = "wasm-encoder"
-version = "0.263.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b883a26aea02eaabe2d2c3fba7eb039ef5cdcb5d5201ae5551e73d5e251a81f"
-dependencies = [
- "leb128fmt",
- "wasmparser 0.263.0",
 ]
 
 [[package]]
@@ -2737,18 +2659,6 @@ dependencies = [
 
 [[package]]
 name = "wasm-metadata"
-version = "0.263.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8997a297f42413bee775d73a750def062ee1ec4a6d904703cb08046c0296774d"
-dependencies = [
- "anyhow",
- "indexmap",
- "wasm-encoder 0.263.0",
- "wasmparser 0.263.0",
-]
-
-[[package]]
-name = "wasm-metadata"
 version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7835b37c16a0fb026135e368a75fd555c75329e38650fc2fb8f39bd34e2941f3"
@@ -2774,19 +2684,6 @@ dependencies = [
 
 [[package]]
 name = "wasmparser"
-version = "0.263.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f5fa0a054ae153606df820eb0a84213e28cda41bbe04ba2628e71b6ba100fcb"
-dependencies = [
- "bitflags 2.13.2",
- "hashbrown 0.17.2",
- "indexmap",
- "semver",
- "serde",
-]
-
-[[package]]
-name = "wasmparser"
 version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fef67d509e777f18cd3854c71b8ed194dec928860e306f620077d9b7c9b32224"
@@ -2800,19 +2697,19 @@ dependencies = [
 
 [[package]]
 name = "wasmprinter"
-version = "0.263.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b40c3aedc383a68866a7bae302578765c3f05c9e11ea6d242e5cc450f8300a26"
+checksum = "919b0b7c9ec22fd71b2691218d445b736c2d3a583ed7cb388403768c0159f7bd"
 dependencies = [
  "anyhow",
  "termcolor",
- "wasmparser 0.263.0",
+ "wasmparser 0.264.0",
 ]
 
 [[package]]
 name = "wasmtime"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "addr2line",
  "async-trait",
@@ -2820,6 +2717,7 @@ dependencies = [
  "bumpalo",
  "cc",
  "encoding_rs",
+ "foldhash",
  "futures",
  "indexmap",
  "libc",
@@ -2836,7 +2734,7 @@ dependencies = [
  "serde_derive",
  "smallvec",
  "target-lexicon",
- "wasmparser 0.263.0",
+ "wasmparser 0.264.0",
  "wasmtime-environ",
  "wasmtime-internal-component-macro",
  "wasmtime-internal-component-util",
@@ -2854,8 +2752,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-environ"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "anyhow",
  "cpp_demangle",
@@ -2874,8 +2772,8 @@ dependencies = [
  "serde_derive",
  "smallvec",
  "target-lexicon",
- "wasm-encoder 0.263.0",
- "wasmparser 0.263.0",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
  "wasmprinter",
  "wasmtime-internal-component-util",
  "wasmtime-internal-core",
@@ -2883,8 +2781,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-component-macro"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "anyhow",
  "proc-macro2",
@@ -2892,18 +2790,18 @@ dependencies = [
  "syn 3.0.10",
  "wasmtime-internal-component-util",
  "wasmtime-internal-wit-bindgen",
- "wit-parser 0.263.0",
+ "wit-parser",
 ]
 
 [[package]]
 name = "wasmtime-internal-component-util"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 
 [[package]]
 name = "wasmtime-internal-core"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "hashbrown 0.17.2",
  "libm",
@@ -2912,8 +2810,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-cranelift"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cranelift-codegen",
  "cranelift-control",
@@ -2927,8 +2825,7 @@ dependencies = [
  "pulley-interpreter",
  "smallvec",
  "target-lexicon",
- "thiserror 2.0.21",
- "wasmparser 0.263.0",
+ "wasmparser 0.264.0",
  "wasmtime-environ",
  "wasmtime-internal-core",
  "wasmtime-internal-unwinder",
@@ -2937,8 +2834,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-fiber"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cc",
  "libc",
@@ -2950,8 +2847,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-jit-debug"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cc",
  "wasmtime-internal-versioned-export-macros",
@@ -2959,8 +2856,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-jit-icache-coherence"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "libc",
  "wasmtime-internal-core",
@@ -2969,8 +2866,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-unwinder"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cranelift-codegen",
  "log",
@@ -2980,8 +2877,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-versioned-export-macros"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2990,15 +2887,15 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-winch"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cranelift-codegen",
  "gimli",
  "log",
  "object",
  "target-lexicon",
- "wasmparser 0.263.0",
+ "wasmparser 0.264.0",
  "wasmtime-environ",
  "wasmtime-internal-cranelift",
  "winch-codegen",
@@ -3006,15 +2903,15 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-wit-bindgen"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
  "heck",
  "indexmap",
- "wit-component 0.263.0",
- "wit-parser 0.263.0",
+ "wit-component",
+ "wit-parser",
 ]
 
 [[package]]
@@ -3040,6 +2937,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-printer"
+version = "0.1.0"
+dependencies = [
+ "wasmparser 0.264.0",
+ "wasmprinter",
+ "wat",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "webpki-roots"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3059,8 +2966,8 @@ dependencies = [
 
 [[package]]
 name = "winch-codegen"
-version = "51.0.1"
-source = "git+https://github.com/iBelieve/wasmtime?tag=squire-51.0.1-2#b8e6c5fa4904af85e18a41a51373bc360e2e48bb"
+version = "52.0.0"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-4#8bab7bd1327d83a86e3541d2d0f7f78170825f40"
 dependencies = [
  "cranelift-assembler-x64",
  "cranelift-codegen",
@@ -3069,7 +2976,7 @@ dependencies = [
  "smallvec",
  "target-lexicon",
  "thiserror 2.0.21",
- "wasmparser 0.263.0",
+ "wasmparser 0.264.0",
  "wasmtime-environ",
  "wasmtime-internal-core",
  "wasmtime-internal-cranelift",
@@ -3180,7 +3087,7 @@ checksum = "f47b523ab185873fcbfdad6782663bbf88288a54629c54b98e469d47e8b5e72a"
 dependencies = [
  "anyhow",
  "heck",
- "wit-parser 0.264.0",
+ "wit-parser",
 ]
 
 [[package]]
@@ -3196,7 +3103,7 @@ dependencies = [
  "syn 3.0.10",
  "wasm-metadata 0.264.0",
  "wit-bindgen-core",
- "wit-component 0.264.0",
+ "wit-component",
 ]
 
 [[package]]
@@ -3216,25 +3123,6 @@ dependencies = [
 
 [[package]]
 name = "wit-component"
-version = "0.263.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4189bd180353b942b788715519dff886517b540e648c6f6e5129f57429945bf7"
-dependencies = [
- "anyhow",
- "bitflags 2.13.2",
- "indexmap",
- "log",
- "serde",
- "serde_derive",
- "serde_json",
- "wasm-encoder 0.263.0",
- "wasm-metadata 0.263.0",
- "wasmparser 0.263.0",
- "wit-parser 0.263.0",
-]
-
-[[package]]
-name = "wit-component"
 version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "098639bb161401c9ad8b97ba20203cbb016a4b11af5fdaa10c30c6801baf16e7"
@@ -3249,26 +3137,7 @@ dependencies = [
  "wasm-encoder 0.264.0",
  "wasm-metadata 0.264.0",
  "wasmparser 0.264.0",
- "wit-parser 0.264.0",
-]
-
-[[package]]
-name = "wit-parser"
-version = "0.263.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "874d6ce9db4261cb66980ab14f3da066b24292497b6f46f988c0d1b9b27913f3"
-dependencies = [
- "anyhow",
- "hashbrown 0.17.2",
- "id-arena",
- "indexmap",
- "log",
- "semver",
- "serde",
- "serde_derive",
- "serde_json",
- "unicode-ident",
- "wasmparser 0.263.0",
+ "wit-parser",
 ]
 
 [[package]]

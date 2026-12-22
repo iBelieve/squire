@@ -28,17 +28,28 @@ instance rogue-3 = rogue
     console <- kernel
     device <- kernel uart
 
-# A GPU's driver that misbehaves on purpose, on a second GPU
-# (tools/qemu-test.sh gives QEMU two, and QEMU puts the one it was given
-# last first: the test's own is virtio-gpu, which sketch draws on, and
-# this one is tools/qemu-run.sh's). It is refused 3D and blob resources, and backings past its
-# budget; the kernel attaches a backing for it, and the device refuses one
-# for a resource that does not exist; and the kernel traps it when it makes
-# the attach request itself, with an address of its own.
-instance rogue-gpu = rogue restart
+# Nor does a driver get another kind of virtio device than it is for: the
+# entropy driver's import says virtio:rng, so the kernel refuses to link it
+# to a network card (the second, which net.graph uses next), before any of
+# the driver's code runs.
+component virtio-rng = services/random/drivers/virtio-rng.wasm
+instance rng-net = virtio-rng restart
+    console <- kernel
+    device <- kernel virtio-net-2
+
+# A GPU's driver that misbehaves on purpose (system/tests/rogue-gpu), on a
+# second GPU (tools/qemu-test.sh gives QEMU two, and QEMU puts the one it
+# was given last first: the test's own is virtio-gpu, which the compositor
+# draws on, and this one is tools/qemu-run.sh's). It is refused 3D and blob
+# resources, and backings past its budget; the kernel attaches a backing
+# for it, and the device refuses one for a resource that does not exist;
+# and the kernel traps it when it makes the attach request itself, with an
+# address of its own.
+component rogue-gpu = system/tests/rogue-gpu.wasm
+instance rogue-gpu = rogue-gpu restart
     console <- kernel
     device <- kernel virtio-gpu-2
-run rogue-gpu gpu-features
-run rogue-gpu gpu-budget
-run rogue-gpu gpu-backing
-run rogue-gpu gpu-attach
+run rogue-gpu features
+run rogue-gpu budget
+run rogue-gpu backing
+run rogue-gpu attach

@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use wasmtime::component::Resource;
 use wasmtime::{Result, format_err};
 
-use capabilities::squire::launch::launcher::{self, InstanceInfo};
+use capabilities::squire::launch::launcher::{self, ComponentImport, InstanceInfo};
 
 /// The most components and instances one launcher may hold at once.
 const MAX_HANDLES: usize = 16;
@@ -35,18 +35,44 @@ pub struct Instance(Running);
 /// started what.
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 
+/// Something a launcher's holder was given.
+pub(crate) struct Grant {
+    /// The holder's import it is linked to.
+    pub name: String,
+    /// That import's interface.
+    pub interface: String,
+    pub provider: Provided,
+}
+
+/// Which of `grants`, those of `holder`, a new instance's import `name`, of
+/// `interface`, gets: the one of that interface. If the holder was given
+/// several, the one it calls by the same name.
+fn grant<'a>(grants: &'a [Grant], holder: &str, name: &str, interface: &str) -> Result<&'a Grant, String> {
+    let mut given = grants.iter().filter(|g| g.interface == interface);
+    if let Some(same) = given.clone().find(|g| g.name == name) {
+        return Ok(same);
+    }
+    match (given.next(), given.next()) {
+        (Some(grant), None) => Ok(grant),
+        (None, _) => Err(format!("{holder} has no {interface} to give")),
+        (Some(_), Some(_)) => Err(format!(
+            "{holder} has several {interface} to give, and none is called {name}"
+        )),
+    }
+}
+
 /// A launcher, in the store data of the instance that holds it.
 pub(crate) struct Launcher {
     context: Arc<Context>,
     number: usize,
     /// What its holder was given, which it can pass on.
-    grants: Vec<(String, Provided)>,
+    grants: Vec<Grant>,
     components: Table<Component>,
     instances: Table<Instance>,
 }
 
 impl Launcher {
-    pub(crate) fn new(context: Arc<Context>, grants: Vec<(String, Provided)>) -> Self {
+    pub(crate) fn new(context: Arc<Context>, grants: Vec<Grant>) -> Self {
         Launcher {
             context,
             number: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -104,13 +130,25 @@ impl launcher::HostComponent for Guest {
             Ok(compiled) => compiled,
             Err(e) => return Ok(Err(e)),
         };
-        launcher
-            .components
-            .insert(Component(Loaded { name, wasm, compiled }))
+        launcher.components.insert(Component(Loaded {
+            name,
+            wasm,
+            compiled: Some(Ok(compiled)),
+        }))
     }
 
-    async fn imports(&mut self, component: Resource<Component>) -> Result<Vec<String>> {
-        Ok(self.launcher()?.components.get(&component)?.0.imports())
+    async fn imports(&mut self, component: Resource<Component>) -> Result<Vec<ComponentImport>> {
+        let launcher = self.launcher()?;
+        let loaded = &mut launcher.components.get_mut(&component)?.0;
+        // Compiled already, by `compile`.
+        let imports = loaded.imports(&launcher.context).await?.unwrap_or_default();
+        Ok(imports
+            .into_iter()
+            .map(|i| ComponentImport {
+                name: i.name,
+                interface: i.interface,
+            })
+            .collect())
     }
 
     async fn drop(&mut self, component: Resource<Component>) -> Result<()> {
@@ -131,18 +169,24 @@ impl launcher::HostInstance for Guest {
         if launcher.instances.is_full() {
             return Ok(Err(format!("too many instances (at most {MAX_HANDLES})")));
         }
+        let loaded = &mut launcher.components.get_mut(&component)?.0;
+        let imports = match loaded.imports(&launcher.context).await? {
+            Ok(imports) => imports,
+            Err(e) => return Ok(Err(e)),
+        };
         let mut providers = Vec::new();
         for link in links {
-            let Some((_, provider)) = launcher.grants.iter().find(|(i, _)| *i == link) else {
-                return Ok(Err(format!("{holder} has no {link} to give")));
-            };
-            providers.push((link, provider.clone()));
+            let import = imports.iter().find(|i| i.name == link);
+            let interface = import.map_or(&link, |i| &i.interface);
+            match grant(&launcher.grants, &holder, &link, interface) {
+                Ok(grant) => providers.push((link, grant.provider.clone())),
+                Err(e) => return Ok(Err(e)),
+            }
         }
-        let loaded = &launcher.components.get(&component)?.0;
         match launcher
             .context
             .start(name, loaded, providers, false, launcher.number)
-            .await
+            .await?
         {
             Ok(running) => launcher.instances.insert(Instance(running)),
             Err(e) => Ok(Err(e)),
@@ -184,5 +228,39 @@ impl launcher::HostInstance for Guest {
     async fn drop(&mut self, instance: Resource<Instance>) -> Result<()> {
         self.launcher()?.instances.remove(&instance)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Grant, Provided, grant};
+
+    #[test]
+    fn grants_go_by_interface() {
+        let given = |name: &str, interface: &str| Grant {
+            name: name.into(),
+            interface: interface.into(),
+            provider: Provided::Kernel,
+        };
+        let grants = [
+            given("a:b/one@0.1.0", "a:b/one@0.1.0"),
+            given("left", "a:b/two@0.1.0"),
+            given("right", "a:b/two@0.1.0"),
+        ];
+        let name =
+            |name: &str, interface: &str| grant(&grants, "shell", name, interface).map(|g| g.name.as_str());
+        assert_eq!(name("a:b/one@0.1.0", "a:b/one@0.1.0"), Ok("a:b/one@0.1.0"));
+        // Whatever the new instance calls it.
+        assert_eq!(name("other", "a:b/one@0.1.0"), Ok("a:b/one@0.1.0"));
+        assert_eq!(name("right", "a:b/two@0.1.0"), Ok("right"));
+        assert_eq!(
+            name("middle", "a:b/two@0.1.0").unwrap_err(),
+            "shell has several a:b/two@0.1.0 to give, and none is called middle"
+        );
+        // A name is not enough: the interface decides.
+        assert_eq!(
+            name("left", "a:b/three@0.1.0").unwrap_err(),
+            "shell has no a:b/three@0.1.0 to give"
+        );
     }
 }

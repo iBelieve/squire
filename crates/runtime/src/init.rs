@@ -171,11 +171,11 @@ impl kernel::HostComponent for Init {
             return Ok(Err(format!("too many components (at most {MAX_COMPONENTS})")));
         }
         let name = short_name(&path).to_string();
-        let compiled = match self.context.compiler.lock().await.compile(&name, &wasm).await? {
-            Ok(compiled) => compiled,
-            Err(e) => return Ok(Err(e)),
-        };
-        self.components.insert(Loaded { name, wasm, compiled })
+        self.components.insert(Loaded {
+            name,
+            wasm,
+            compiled: None,
+        })
     }
 
     async fn compose(
@@ -205,16 +205,21 @@ impl kernel::HostComponent for Init {
             Ok(wasm) => wasm.into(),
             Err(e) => return Ok(Err(e)),
         };
-        let compiled = match compiler.compile(&name, &wasm).await? {
-            Ok(compiled) => compiled,
-            Err(e) => return Ok(Err(e)),
-        };
         drop(compiler);
-        self.components.insert(Loaded { name, wasm, compiled })
+        self.components.insert(Loaded {
+            name,
+            wasm,
+            compiled: None,
+        })
     }
 
-    async fn imports(&mut self, component: Resource<Loaded>) -> Result<Vec<String>> {
-        Ok(self.components.get(&component)?.imports())
+    async fn imports(&mut self, component: Resource<Loaded>) -> Result<Result<Vec<String>, String>> {
+        let imports = self
+            .components
+            .get_mut(&component)?
+            .imports(&self.context)
+            .await?;
+        Ok(imports.map(|imports| imports.into_iter().map(|i| i.name).collect()))
     }
 
     async fn drop(&mut self, component: Resource<Loaded>) -> Result<()> {
@@ -260,9 +265,9 @@ impl kernel::HostInstance for Init {
             };
             providers.push((link.name, provider));
         }
-        let loaded = self.components.get(&component)?;
+        let loaded = self.components.get_mut(&component)?;
         let restart = matches!(on_trap, OnTrap::Restart);
-        match self.context.start(name, loaded, providers, restart, 0).await {
+        match self.context.start(name, loaded, providers, restart, 0).await? {
             Ok(running) => self.instances.insert(running),
             Err(e) => Ok(Err(e)),
         }

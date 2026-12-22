@@ -1,5 +1,5 @@
-  ;; `sort(xs)` for {NAME}s: a sorted copy, by a stable bottom-up merge
-  ;; sort. build.rs makes one of these for each of Int, Float and Str,
+  ;; `xs.sort()` for {NAME}s: a sorted copy, by a stable bottom-up merge
+  ;; sort. build.rs makes one of these for each of Int, Float, Str and Char,
   ;; replacing {NAME}, {VAL} and {LESS}.
   (func $less_{NAME} (param $x {VAL}) (param $y {VAL}) (result i32)
     {LESS})
@@ -58,4 +58,4 @@
         (local.set $b (local.get $t))
         (local.set $width (i32.shl (local.get $width) (i32.const 1)))
         (br $pass)))
-    (struct.new $list_{NAME} (local.get $len) (local.get $a)))
+    (struct.new $list_{NAME} (local.get $len) (local.get $a) (i32.const 0)))

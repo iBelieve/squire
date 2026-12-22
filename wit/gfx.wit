@@ -24,9 +24,3 @@ interface display {
   draw: func(x: u32, y: u32, width: u32, height: u32, pixels: list<u8>) -> result<_, string>;
 }
 
-/// A GPU's driver: drives a virtio GPU the kernel gives it, and serves its
-/// first screen.
-world gpu-driver {
-  include squire:virtio/gpu-driver@0.1.0;
-  export display;
-}

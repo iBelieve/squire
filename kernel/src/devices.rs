@@ -130,7 +130,7 @@ static UART_SIGNAL: Signal = Signal::new();
 /// The PL011 UART at 0x0900_0000.
 static UART: Device = Device::new(
     "uart",
-    "arm,pl011",
+    &["dt:arm,pl011"],
     Kind::Registers {
         registers: &PL011_REGISTERS,
         io: &Pl011,
@@ -276,12 +276,10 @@ pub fn init(machine: &Machine) {
         let signal: &'static Signal = Box::leak(Box::new(Signal::new()));
         let device: &'static Device = Box::leak(Box::new(Device::new(
             name.leak(),
-            "virtio,mmio",
-            Kind::Virtio {
-                device_type,
-                io,
-                dma: &FrameDma,
-            },
+            // Not its device tree entry's, which is the transport's: the
+            // kernel drives that itself.
+            Box::leak(Box::new([&*format!("virtio:{kind}").leak()])),
+            Kind::Virtio { io, dma: &FrameDma },
             Box::leak(Box::new(GicLine(slot.intid))),
             signal,
         )));

@@ -34,7 +34,8 @@
 //! Init can also link a driver to a device (milestone 8): the device's
 //! registers and interrupt line, through `squire:hw/device` (see
 //! [`devices`]), or a virtio device, whose queues and DMA memory the kernel
-//! owns, through `squire:virtio/device` (see [`virtio`]). And it says what happens when an instance traps: the
+//! owns, through `squire:virtio/device` (see [`virtio`]). The driver's
+//! import says which device it is for, and gets no other. And it says what happens when an instance traps: the
 //! instance is gone, the call that trapped fails (its caller gets an error
 //! where the function has one), and the instance stays stopped or a fresh
 //! one takes its place, up to [`MAX_RESTARTS`] times a minute.
@@ -57,6 +58,7 @@ mod init;
 mod instances;
 mod launch;
 pub mod precompiled;
+pub mod shared;
 mod table;
 pub mod virtio;
 
@@ -97,6 +99,12 @@ mod capabilities {
             "../../wit/init.wit",
         ],
         world: "squire:init/capabilities",
+        // A driver can import a device under a name of its own, and so
+        // several devices: each import is linked with its device's slot.
+        named_imports: {
+            "squire:hw/device": crate::devices::Slot,
+            "squire:virtio/device": crate::devices::Slot,
+        },
         imports: {
             "squire:clock/timer.wait-for": trappable,
             "squire:hw/irq.[method]line.wait": async | trappable,
@@ -189,40 +197,42 @@ pub struct Options<'a> {
 }
 
 /// The console interface, which the kernel provides.
-const CONSOLE: &str = "squire:console/console@0.1.0";
+pub const CONSOLE: &str = "squire:console/console@0.1.0";
 
 /// The clock interface, which the kernel provides.
-const CLOCK: &str = "squire:clock/clock@0.1.0";
+pub const CLOCK: &str = "squire:clock/clock@0.1.0";
 
 /// The timer interface, which the kernel provides.
-const TIMER: &str = "squire:clock/timer@0.1.0";
+pub const TIMER: &str = "squire:clock/timer@0.1.0";
 
 /// The wall clock interface, which the kernel provides.
-const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
+pub const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
+
 /// The launcher interface, which the kernel provides.
-const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
+pub const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
 
 /// The device interface, which the kernel provides with a device.
-const DEVICE: &str = "squire:hw/device@0.1.0";
+pub const DEVICE: &str = "squire:hw/device@0.1.0";
 
 /// The interfaces of a device's resources, which the kernel provides with
 /// [`DEVICE`]: a driver imports them too, and the device's link covers
 /// them.
-const DEVICE_TYPES: [&str; 2] = ["squire:hw/mmio@0.1.0", "squire:hw/irq@0.1.0"];
+pub const DEVICE_TYPES: [&str; 2] = [MMIO, IRQ];
+const MMIO: &str = "squire:hw/mmio@0.1.0";
+const IRQ: &str = "squire:hw/irq@0.1.0";
 
 /// The virtio device interface, which the kernel provides with a virtio
 /// device.
-const VIRTIO_DEVICE: &str = "squire:virtio/device@0.1.0";
+pub const VIRTIO_DEVICE: &str = "squire:virtio/device@0.1.0";
 
 /// The interfaces of a virtio device's resources, which the kernel
 /// provides with [`VIRTIO_DEVICE`], as [`DEVICE_TYPES`] for [`DEVICE`].
 /// (`squire:virtio/gpu` goes with every virtio device, but only a GPU's
 /// driver can use it.)
-const VIRTIO_TYPES: [&str; 3] = [
-    "squire:virtio/dma@0.1.0",
-    "squire:virtio/virtqueue@0.1.0",
-    "squire:virtio/gpu@0.1.0",
-];
+pub const VIRTIO_TYPES: [&str; 3] = [DMA, VIRTQUEUE, GPU];
+const DMA: &str = "squire:virtio/dma@0.1.0";
+const VIRTQUEUE: &str = "squire:virtio/virtqueue@0.1.0";
+const GPU: &str = "squire:virtio/gpu@0.1.0";
 
 /// The most times an instance restarts within [`RESTART_WINDOW_NS`]. After
 /// that it stays stopped: a component that traps whenever it starts would
@@ -242,11 +252,15 @@ pub const APP_MEMORY: usize = 64 << 20;
 /// The memory all component instances share, init's included (not the
 /// compilers'). Sized for QEMU's 1 GiB: the kernel heap is about 870 MiB.
 /// The rest goes to the two compilers (256 + 128 MiB), the compile cache
-/// (64 MiB), the compilers' own code (about 50 MiB), and growing memories,
-/// which briefly need their old and new size at once.
+/// (64 MiB), the compilers' own code (about 50 MiB), precompiled code (the
+/// shared JavaScript engine's is about 75 MiB), and growing memories, which
+/// briefly need their old and new size at once.
 pub const INSTANCES_MEMORY: usize = 256 << 20;
 
 /// The compiler's memory limit. It is trusted code, but its input is not.
+/// A JavaScript engine (SpiderMonkey, about 14 MiB of code) would need
+/// about 1 GiB even with Winch, so it is precompiled on the host and shared
+/// by every TypeScript app instead.
 pub const COMPILER_MEMORY: usize = 256 << 20;
 
 /// The background compiler's memory limit, which runs alongside the
@@ -255,6 +269,12 @@ pub const COMPILER_MEMORY: usize = 256 << 20;
 /// baseline code.
 pub const BACKGROUND_COMPILER_MEMORY: usize = 128 << 20;
 
+/// The biggest component the background compiler optimizes: what is bigger
+/// keeps its baseline code. Something as big as a JavaScript engine would
+/// take Cranelift over 12 minutes under QEMU, and more memory than the
+/// background compiler gets.
+pub const OPTIMIZE_MAX_BYTES: usize = 4 << 20;
+
 /// Times a guest was preempted: the timer advanced the epoch while it ran,
 /// and it yielded to the scheduler.
 static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
@@ -262,6 +282,35 @@ static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 /// Times guests were preempted so far.
 pub fn preemptions() -> u64 {
     PREEMPTIONS.load(Ordering::Relaxed)
+}
+
+/// Tasks at work in the background: the background compiler, optimizing
+/// what started, and the task that keeps compiled code on disk.
+static BACKGROUND_TASKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether no work is left in the background: nothing waits to be
+/// optimized or to go to disk. The kernel waits for this before it powers
+/// off (its power button), so that the next boot finds on disk what this
+/// one compiled.
+pub fn background_idle() -> bool {
+    BACKGROUND_TASKS.load(Ordering::Acquire) == 0
+}
+
+/// A background task, counted in [`background_idle`] from when it is made,
+/// before the task is spawned, until it is dropped, when the task ends.
+pub(crate) struct BackgroundTask(());
+
+impl BackgroundTask {
+    pub(crate) fn start() -> BackgroundTask {
+        BACKGROUND_TASKS.fetch_add(1, Ordering::AcqRel);
+        BackgroundTask(())
+    }
+}
+
+impl Drop for BackgroundTask {
+    fn drop(&mut self) {
+        BACKGROUND_TASKS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Load the boot image `files`, for a task that has `compiler` compile init
@@ -309,8 +358,10 @@ pub unsafe fn boot(
         .iter()
         .find(|f| f.name == CACHE_KEY)
         .and_then(|f| <[u8; 32]>::try_from(f.data).ok());
+    let modules = shared::Modules::new(all_files);
     // SAFETY: the caller vouches for the boot image (see above).
-    let precompiled = unsafe { precompiled::Precompiled::load(&engines, options.code, platform, all_files) };
+    let precompiled =
+        unsafe { precompiled::Precompiled::load(&engines, options.code, platform, all_files, &modules) };
     let args: Vec<String> = options.args.iter().map(ToString::to_string).collect();
     let code = options.code;
     let compiler_engine = compiler.engine.clone();
@@ -325,6 +376,7 @@ pub unsafe fn boot(
             compiler::FromImage {
                 signing_key: cache_key,
                 precompiled,
+                modules,
             },
         )
         .await?;
@@ -333,15 +385,16 @@ pub unsafe fn boot(
 }
 
 /// A component instance's store data: its name, limits, kernel links, and
-/// the device it drives, if it is a driver.
+/// the devices it drives, if it is a driver.
 struct Guest {
     name: String,
     limits: Limits,
     links: Links<Guest>,
+    /// Its devices, one for each device it imports, by [`devices::Slot`].
     /// Declared before `buffers`, so a virtio device is reset before any
     /// of its memory goes back (the buffers in the table are not in
     /// flight, but this keeps the rule simple).
-    device: Option<devices::Claim>,
+    devices: Vec<devices::Claim>,
     /// A virtio driver's DMA buffers, by handle.
     buffers: table::Table<squire_virtio::Buffer>,
     /// The memory they take, in flight or not (see
@@ -373,7 +426,7 @@ impl Guest {
             name: name.into(),
             limits: Limits::new(budget),
             links: Links::new(scheduler.clone(), Default::default()),
-            device: None,
+            devices: Vec::new(),
             buffers: table::Table::new(virtio::MAX_BUFFERS),
             dma_used: 0,
             backings: table::Table::new(virtio::MAX_BACKINGS),
@@ -448,15 +501,18 @@ impl<T> capabilities::squire::clock::timer::HostWithStore<T> for HasSelf<Guest> 
     }
 }
 
-/// Link `interface` to the kernel's own implementation of it in `linker`.
-/// An error if the kernel does not provide it, or only with a device.
-fn link_to_kernel(linker: &mut Linker<Guest>, interface: &str) -> Result<()> {
+/// Link the import `name`, of `interface`, to the kernel's own
+/// implementation of it in `linker`. An error if the kernel does not provide
+/// it, or only with a device.
+fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Result<()> {
+    use capabilities::squire::{clock, launch};
+    let linker = &mut linker.instance(name)?;
     match interface {
-        CONSOLE => console::squire::console::console::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
-        CLOCK => capabilities::squire::clock::clock::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
-        TIMER => capabilities::squire::clock::timer::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
-        WALL_CLOCK => capabilities::squire::clock::wall_clock::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
-        LAUNCHER => capabilities::squire::launch::launcher::add_to_linker::<_, HasSelf<_>>(linker, |g| g),
+        CONSOLE => console::squire::console::console::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        CLOCK => clock::clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        TIMER => clock::timer::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        WALL_CLOCK => clock::wall_clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        LAUNCHER => launch::launcher::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         DEVICE | VIRTIO_DEVICE => bail!("the kernel provides {interface} only with a device"),
         _ if DEVICE_TYPES.contains(&interface) || VIRTIO_TYPES.contains(&interface) => {
             bail!("the kernel provides {interface} with a device")
@@ -465,27 +521,40 @@ fn link_to_kernel(linker: &mut Linker<Guest>, interface: &str) -> Result<()> {
     }
 }
 
-/// Link `interface`, which must be the one `device` provides
-/// (`squire:hw/device` or `squire:virtio/device`), to the kernel's
-/// implementation of it in `linker`, with the interfaces of its resources.
-fn link_to_device(linker: &mut Linker<Guest>, device: &devices::Device, interface: &str) -> Result<()> {
-    use capabilities::squire::{hw, virtio};
-    let provided = device.interface();
-    if interface != provided {
-        bail!("{} provides {provided}, not {interface}", device.name);
-    }
+/// Link the import `name` to `device`, which is in `slot` of the guest's, in
+/// `linker`: `squire:hw/device` or `squire:virtio/device`, whichever the
+/// device provides.
+fn link_to_device(
+    linker: &mut Linker<Guest>,
+    name: &str,
+    device: &devices::Device,
+    slot: devices::Slot,
+) -> Result<()> {
+    use capabilities::named_imports::squire::{hw, virtio};
+    let linker = &mut linker.instance(name)?;
     match device.kind {
         devices::Kind::Registers { .. } => {
-            hw::mmio::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
-            hw::irq::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
-            hw::device::add_to_linker::<_, HasSelf<_>>(linker, |g| g)
+            hw::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
         }
         devices::Kind::Virtio { .. } => {
-            virtio::dma::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
-            virtio::virtqueue::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
-            virtio::gpu::add_to_linker::<_, HasSelf<_>>(linker, |g| g)?;
-            virtio::device::add_to_linker::<_, HasSelf<_>>(linker, |g| g)
+            virtio::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
         }
+    }
+}
+
+/// Link the import `name`, of `interface`, which has the resources that
+/// devices hand out ([`DEVICE_TYPES`] and [`VIRTIO_TYPES`]), in `linker`.
+/// Their handles say which device they are of.
+fn link_device_types(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Result<()> {
+    use capabilities::squire::{hw, virtio};
+    let linker = &mut linker.instance(name)?;
+    match interface {
+        MMIO => hw::mmio::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        IRQ => hw::irq::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        DMA => virtio::dma::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        VIRTQUEUE => virtio::virtqueue::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        GPU => virtio::gpu::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        _ => bail!("no device provides {interface}"),
     }
 }
 

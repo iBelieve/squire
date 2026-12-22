@@ -74,6 +74,8 @@ const PROVIDER: &str = r#"
   (func $add (param "a" u32) (param "b" u32) (result u32) (canon lift (core func $i "add")))
   (func $echo (param "s" string) (result string)
     (canon lift (core func $i "echo") (memory $mem) (realloc $realloc)))
+  (func $echo-words (param "x" (list u32)) (result (list u32))
+    (canon lift (core func $i "echo") (memory $mem) (realloc $realloc)))
   (func $ctor (param "start" u32) (result (own $counter)) (canon lift (core func $i "new")))
   (func $get (param "self" (borrow $counter)) (result u32) (canon lift (core func $i "get")))
   (func $take (param "c" (own $counter)) (result u32) (canon lift (core func $i "take")))
@@ -96,6 +98,7 @@ const PROVIDER: &str = r#"
     (export "other" (type $o))
     (import "add" (func $add (param "a" u32) (param "b" u32) (result u32)))
     (import "echo" (func $echo (param "s" string) (result string)))
+    (import "echo-words" (func $echo-words (param "x" (list u32)) (result (list u32))))
     (import "[constructor]counter" (func $ctor (param "start" u32) (result (own $c))))
     (import "[method]counter.get" (func $get (param "self" (borrow $c)) (result u32)))
     (import "take" (func $take (param "c" (own $c)) (result u32)))
@@ -113,6 +116,7 @@ const PROVIDER: &str = r#"
     (export "pick" (func $pick) (func (result $ke)))
     (export "add" (func $add))
     (export "echo" (func $echo))
+    (export "echo-words" (func $echo-words))
     (export "[constructor]counter" (func $ctor) (func (param "start" u32) (result (own $e))))
     (export "[method]counter.get" (func $get) (func (param "self" (borrow $e)) (result u32)))
     (export "take" (func $take) (func (param "c" (own $e)) (result u32)))
@@ -127,6 +131,7 @@ const PROVIDER: &str = r#"
     (with "other" (type $other))
     (with "add" (func $add))
     (with "echo" (func $echo))
+    (with "echo-words" (func $echo-words))
     (with "[constructor]counter" (func $ctor))
     (with "[method]counter.get" (func $get))
     (with "take" (func $take))
@@ -170,6 +175,7 @@ fn caller(imports: &str, module: &str, exports: &str) -> String {
 const CALLER_IMPORTS: &str = r#"
     (export "add" (func (param "a" u32) (param "b" u32) (result u32)))
     (export "echo" (func (param "s" string) (result string)))
+    (export "echo-words" (func (param "x" (list u32)) (result (list u32))))
     (export "[constructor]counter" (func (param "start" u32) (result (own $counter))))
     (export "[method]counter.get" (func (param "self" (borrow $counter)) (result u32)))
     (export "take" (func (param "c" (own $counter)) (result u32)))
@@ -196,6 +202,7 @@ const CALLER_MODULE: &str = r#"
   (core instance $libc (instantiate $libc))
   (alias export $api "add" (func $add))
   (alias export $api "echo" (func $echo))
+  (alias export $api "echo-words" (func $echo-words))
   (alias export $api "[constructor]counter" (func $ctor))
   (alias export $api "[method]counter.get" (func $get))
   (alias export $api "take" (func $take))
@@ -211,6 +218,8 @@ const CALLER_MODULE: &str = r#"
   (alias export $more "peek" (func $peek))
   (core func $add (canon lower (func $add)))
   (core func $echo (canon lower (func $echo) (memory (core memory $libc "mem")) (realloc (core func $libc "realloc"))))
+  (core func $echo-words (canon lower (func $echo-words)
+    (memory (core memory $libc "mem")) (realloc (core func $libc "realloc"))))
   (core func $ctor (canon lower (func $ctor)))
   (core func $get (canon lower (func $get)))
   (core func $take (canon lower (func $take)))
@@ -226,6 +235,7 @@ const CALLER_MODULE: &str = r#"
     (import "libc" "mem" (memory 1))
     (import "api" "add" (func $add (param i32 i32) (result i32)))
     (import "api" "echo" (func $echo (param i32 i32 i32)))
+    (import "api" "echo-words" (func $echo-words (param i32 i32 i32)))
     (import "api" "ctor" (func $ctor (param i32) (result i32)))
     (import "api" "get" (func $get (param i32) (result i32)))
     (import "api" "take" (func $take (param i32) (result i32)))
@@ -253,6 +263,30 @@ const CALLER_MODULE: &str = r#"
           (br_if $bad (i32.ne
             (i32.load8_u (i32.add (local.get $p) (local.get $i)))
             (i32.load8_u (i32.add (i32.const 100) (local.get $i)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $next (i32.lt_u (local.get $i) (local.get $n))))
+        (return (local.get $n)))
+      (i32.const -1))
+    ;; Echo the first 3000 multiples of 65537 and return how many came back,
+    ;; if they are the same, else -1.
+    (func (export "echo-words") (result i32)
+      (local $p i32) (local $n i32) (local $i i32)
+      (loop $next
+        (i32.store
+          (i32.add (i32.const 20000) (i32.shl (local.get $i) (i32.const 2)))
+          (i32.mul (local.get $i) (i32.const 65537)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $next (i32.lt_u (local.get $i) (i32.const 3000))))
+      (call $echo-words (i32.const 20000) (i32.const 3000) (i32.const 200))
+      (local.set $p (i32.load (i32.const 200)))
+      (local.set $n (i32.load (i32.const 204)))
+      (local.set $i (i32.const 0))
+      (block $bad
+        (br_if $bad (i32.ne (local.get $n) (i32.const 3000)))
+        (loop $next
+          (br_if $bad (i32.ne
+            (i32.load (i32.add (local.get $p) (i32.shl (local.get $i) (i32.const 2))))
+            (i32.mul (local.get $i) (i32.const 65537))))
           (local.set $i (i32.add (local.get $i) (i32.const 1)))
           (br_if $next (i32.lt_u (local.get $i) (local.get $n))))
         (return (local.get $n)))
@@ -310,6 +344,7 @@ const CALLER_MODULE: &str = r#"
     (with "api" (instance
       (export "add" (func $add))
       (export "echo" (func $echo))
+      (export "echo-words" (func $echo-words))
       (export "ctor" (func $ctor))
       (export "get" (func $get))
       (export "take" (func $take))
@@ -326,6 +361,7 @@ const CALLER_MODULE: &str = r#"
 const CALLER_EXPORTS: &str = r#"
   (func (export "add") (result u32) (canon lift (core func $i "add")))
   (func (export "echo") (result s32) (canon lift (core func $i "echo")))
+  (func (export "echo-words") (result s32) (canon lift (core func $i "echo-words")))
   (func (export "counters") (result u32) (canon lift (core func $i "counters")))
   (func (export "hoard") (param "n" u32) (canon lift (core func $i "hoard")))
   (func (export "forge") (result u32) (canon lift (core func $i "forge")))
@@ -511,6 +547,18 @@ fn calls_reach_the_provider() -> Result<()> {
     run(|scheduler| async move {
         let (mut store, instance, _) = link(&scheduler, &full_caller()).await?;
         assert_eq!(call::<(), (u32,)>(&mut store, &instance, "add", ()).await?, (42,));
+        Ok(())
+    })
+}
+
+#[test]
+fn lists_are_copied_both_ways() -> Result<()> {
+    run(|scheduler| async move {
+        let (mut store, instance, _) = link(&scheduler, &full_caller()).await?;
+        assert_eq!(
+            call::<(), (i32,)>(&mut store, &instance, "echo-words", ()).await?,
+            (3000,)
+        );
         Ok(())
     })
 }
@@ -839,6 +887,25 @@ fn resources_shared_between_interfaces_link() -> Result<()> {
         let (mut store, instance, id) = link(&scheduler, &full_caller()).await?;
         assert_eq!(call::<(), (u32,)>(&mut store, &instance, "peek", ()).await?, (7,));
         assert_eq!(store.data().links.handles(id), 0);
+        Ok(())
+    })
+}
+
+/// A caller can import an interface under a name of its own: the provider
+/// exports it by the interface's.
+#[test]
+fn an_import_with_a_name_of_its_own_links() -> Result<()> {
+    run(|scheduler| async move {
+        let import = r#"(import "test:link/api" "#;
+        let named = r#"(import "mine" (implements "test:link/api") "#;
+        let caller = full_caller();
+        assert!(caller.contains(import));
+        let (mut store, instance, _) = link(&scheduler, &caller.replace(import, named)).await?;
+        assert_eq!(call::<(), (u32,)>(&mut store, &instance, "add", ()).await?, (42,));
+        assert_eq!(
+            call::<(), (u32,)>(&mut store, &instance, "counters", ()).await?,
+            (82,)
+        );
         Ok(())
     })
 }

@@ -42,10 +42,3 @@ interface pointer {
   axis-range: func(axis: u16) -> result<option<tuple<s32, s32>>, string>;
 }
 
-/// An input device's driver: drives a virtio input device the kernel gives
-/// it, and serves its events.
-world driver {
-  include squire:virtio/driver@0.1.0;
-  export keyboard;
-  export pointer;
-}

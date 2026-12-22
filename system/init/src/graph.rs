@@ -47,6 +47,16 @@ pub struct Graph<'a> {
     pub steps: Vec<Step<'a>>,
 }
 
+impl Graph<'_> {
+    /// Whether the graph starts an instance of the component it calls
+    /// `component`.
+    pub fn starts(&self, component: &str) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step.kind, StepKind::Instance { component: c, .. } if c == component))
+    }
+}
+
 /// One step, and the line it is on (from 1).
 #[derive(Debug, PartialEq)]
 pub struct Step<'a> {
@@ -311,9 +321,10 @@ mod tests {
 
     #[test]
     fn keep_compiled_names_an_instance() {
-        let graph =
-            parse("component store = system/store.wasm\ninstance store = store\nkeep-compiled store\n")
-                .unwrap();
+        let graph = parse(
+            "component store = services/storage/store.wasm\ninstance store = store\nkeep-compiled store\n",
+        )
+        .unwrap();
         assert_eq!(graph.steps[2].kind, StepKind::KeepCompiled { instance: "store" });
         assert_eq!(
             error("keep-compiled store\n"),
@@ -329,7 +340,7 @@ mod tests {
     fn parses_every_kind_of_step() {
         let graph = parse(
             "# services\n\
-             component pong = services/pong.wasm\n\
+             component pong = apps/pong.wasm\n\
              component ping = apps/ping.wasm   # an app\n\
              component both = compose ping pong\n\
              \n\
@@ -353,7 +364,7 @@ mod tests {
                     2,
                     &StepKind::Component {
                         name: "pong",
-                        source: Source::File("services/pong.wasm")
+                        source: Source::File("apps/pong.wasm")
                     }
                 ),
                 (
@@ -506,6 +517,20 @@ mod tests {
             error("component a = a.wasm\ninstance x = a\n  d <- kernel uart extra"),
             "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE"
         );
+    }
+
+    #[test]
+    fn graphs_know_which_components_they_start() {
+        let graph = parse(
+            "component app = app.wasm\n\
+             component wasi = wasi.wasm\n\
+             component both = compose app wasi\n\
+             instance both = both",
+        )
+        .unwrap();
+        assert!(graph.starts("both"));
+        assert!(!graph.starts("app"));
+        assert!(!graph.starts("wasi"));
     }
 
     #[test]

@@ -6,9 +6,11 @@
 //! the launcher can list them all.
 
 use crate::compiler::{Compiled, Compiler, Optimizer};
-use crate::devices::{Claim, Device};
+use crate::devices::{Claim, Device, Slot};
+use crate::launch::Grant;
 use crate::{
-    Budget, Guest, MAX_RESTARTS, Platform, RESTART_WINDOW_NS, console, link_to_device, link_to_kernel,
+    Budget, Guest, MAX_RESTARTS, Platform, RESTART_WINDOW_NS, console, link_device_types, link_to_device,
+    link_to_kernel,
 };
 use alloc::boxed::Box;
 use alloc::format;
@@ -18,8 +20,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor};
 use squire_sched::{Handle, OwnedMutexGuard};
+use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, Instance, Linker};
 use wasmtime::{Error, Store, WasmBacktrace};
+
+/// The interface whose `start` an instance runs as it starts, if its
+/// component exports it (`wit/lifecycle.wit`): every compiled Squire
+/// file's does, its top-level code being its start.
+const LIFECYCLE: &str = "squire:lifecycle/lifecycle@0.1.0";
 
 /// The most instances alive at once, whoever started them, and whether
 /// they run in tasks of their own or not. Their memory is bounded by
@@ -77,25 +85,79 @@ pub(crate) struct Listed {
     pub owner: usize,
 }
 
-/// A compiled component, which init or a launcher holds a handle to.
+/// A component, which init or a launcher holds a handle to.
 pub struct Loaded {
     /// A short name for the log, such as `hello` for `apps/hello.wasm`.
     pub(crate) name: String,
     /// Its WebAssembly, for composing and optimizing.
     pub(crate) wasm: Arc<[u8]>,
-    pub(crate) compiled: Compiled,
+    /// Its code, once something needed it. Init compiles a component when
+    /// it is first started or asked for its imports, so one that is only
+    /// composed into others (a JavaScript app, whose engine alone takes
+    /// minutes to compile, composed with its WASI adapter) is never
+    /// compiled by itself. A compile that failed is not tried again: the
+    /// error stays.
+    pub(crate) compiled: Option<Result<Compiled, String>>,
 }
 
 impl Loaded {
-    /// The interfaces it imports, by full name.
-    pub(crate) fn imports(&self) -> Vec<String> {
-        let (component, _) = self.compiled.current();
-        component
-            .component_type()
-            .imports(component.engine())
-            .map(|(name, _)| name.into())
-            .collect()
+    /// Its code, compiled now if it was not before. An error is the
+    /// compiler's message.
+    pub(crate) async fn compiled(&mut self, context: &Context) -> wasmtime::Result<Result<Compiled, String>> {
+        if let Some(compiled) = &self.compiled {
+            return Ok(compiled.clone());
+        }
+        let compiled = context
+            .compiler
+            .lock()
+            .await
+            .compile(&self.name, &self.wasm)
+            .await?;
+        self.compiled = Some(compiled.clone());
+        Ok(compiled)
     }
+
+    /// What it imports, compiling it first if it was not. An error is the compiler's message.
+    pub(crate) async fn imports(
+        &mut self,
+        context: &Context,
+    ) -> wasmtime::Result<Result<Vec<Import>, String>> {
+        let compiled = match self.compiled(context).await? {
+            Ok(compiled) => compiled,
+            Err(e) => return Ok(Err(e)),
+        };
+        let (component, _) = compiled.current();
+        Ok(Ok(linkable_imports(&component)))
+    }
+}
+
+/// An import of a component that something has to be linked to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Import {
+    /// What links name it by: its interface's full name
+    /// (`squire:console/console@0.1.0`), or the name the component gave it
+    /// (`tablet`).
+    pub name: String,
+    /// Its interface's full name.
+    pub interface: String,
+    /// What the component says it is for, if anything: a device's ID.
+    pub external_id: Option<String>,
+}
+
+/// The imports of `component` that something has to be linked to: all
+/// but the shared modules it imports, which the kernel gives it
+/// (`crate::shared`).
+fn linkable_imports(component: &Component) -> Vec<Import> {
+    component
+        .component_type()
+        .imports(component.engine())
+        .filter(|(_, item)| !matches!(item.ty, ComponentItem::Module(_)))
+        .map(|(name, item)| Import {
+            name: name.into(),
+            interface: item.implements.unwrap_or(name).into(),
+            external_id: item.external_id.map(Into::into),
+        })
+        .collect()
 }
 
 /// A running instance, which init or a launcher holds a handle to.
@@ -160,7 +222,26 @@ impl Context {
     pub(crate) async fn start(
         self: &Arc<Self>,
         name: String,
+        loaded: &mut Loaded,
+        links: Vec<(String, Provided)>,
+        restart: bool,
+        owner: usize,
+    ) -> wasmtime::Result<Result<Running, String>> {
+        let compiled = match loaded.compiled(self).await? {
+            Ok(compiled) => compiled,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(self
+            .start_compiled(name, loaded, compiled, links, restart, owner)
+            .await)
+    }
+
+    /// [`Context::start`], once `loaded` is compiled to `compiled`.
+    async fn start_compiled(
+        self: &Arc<Self>,
+        name: String,
         loaded: &Loaded,
+        compiled: Compiled,
         links: Vec<(String, Provided)>,
         restart: bool,
         owner: usize,
@@ -175,14 +256,13 @@ impl Context {
         let recipe = Recipe {
             context: self.clone(),
             name: name.clone(),
-            compiled: loaded.compiled.clone(),
+            compiled: compiled.clone(),
             links,
             stop: stop.clone(),
         };
         let callee = start(recipe, restart).await?;
         // In use: worth optimizing, if it is not yet.
-        self.optimizer
-            .started(&loaded.name, &loaded.wasm, &loaded.compiled);
+        self.optimizer.started(&loaded.name, &loaded.wasm, &compiled);
         let spawned = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         {
@@ -330,47 +410,67 @@ struct Recipe {
     stop: Arc<AtomicBool>,
 }
 
+/// Fail unless `links` link each of `imports`, those of the instance `name`,
+/// once, and each device to an import that is for it. This is before any of
+/// the instance's code runs, or a device is taken.
+fn check_links(name: &str, imports: &[Import], links: &[(String, Provided)]) -> Result<(), String> {
+    for (i, (link, provider)) in links.iter().enumerate() {
+        let Some(import) = imports.iter().find(|i| i.name == *link) else {
+            return Err(format!("{name} does not import {link}"));
+        };
+        if links[..i].iter().any(|(other, _)| other == link) {
+            return Err(format!("{link} is linked twice"));
+        }
+        if let Provided::Device(device) = provider {
+            if import.interface != device.interface() {
+                return Err(format!(
+                    "{} provides {}, not {}",
+                    device.name,
+                    device.interface(),
+                    import.interface
+                ));
+            }
+            device.is_for(link, import.external_id.as_deref())?;
+        }
+    }
+    let linked = |import: &&Import| {
+        links.iter().any(|(link, _)| *link == import.name) || with_a_device(&import.interface, links)
+    };
+    match imports.iter().find(|i| !linked(i)) {
+        Some(open) => Err(format!("nothing is linked to its import {}", open.name)),
+        None => Ok(()),
+    }
+}
+
+/// The interface of the import `name` among `imports`.
+fn interface_of<'a>(name: &'a str, imports: &'a [Import]) -> &'a str {
+    let import = imports.iter().find(|i| i.name == name);
+    import.map_or(name, |i| &i.interface)
+}
+
+/// Whether `interface` comes with a device in `links`: a device provides
+/// the interfaces of its resources too.
+fn with_a_device(interface: &str, links: &[(String, Provided)]) -> bool {
+    links.iter().any(|(_, provider)| {
+        matches!(provider, Provided::Device(device) if device.resource_interfaces().contains(&interface))
+    })
+}
+
 /// Start an instance as `recipe` says, which stops or restarts when it
 /// traps as `restart` says. An error is a message for whoever asked.
 async fn start(recipe: Recipe, restart: bool) -> Result<Arc<Callee<Guest>>, String> {
     let name = &recipe.name;
     let (component, _) = recipe.compiled.current();
-    let imports: Vec<String> = component
-        .component_type()
-        .imports(component.engine())
-        .map(|(name, _)| name.into())
-        .collect();
-    let links = &recipe.links;
-    for (i, (interface, provider)) in links.iter().enumerate() {
-        if !imports.contains(interface) {
-            return Err(format!("{name} does not import {interface}"));
-        }
-        if links[..i].iter().any(|(other, _)| other == interface) {
-            return Err(format!("{interface} is linked twice"));
-        }
-        if let Provided::Device(device) = provider
-            && *interface != device.interface()
-        {
-            return Err(format!(
-                "{} provides {}, not {interface}",
-                device.name,
-                device.interface()
-            ));
-        }
-    }
-    // A device provides the interfaces of its resources too.
-    let device = links.iter().find_map(|(_, p)| match p {
-        Provided::Device(device) => Some(*device),
-        _ => None,
-    });
-    let linked = |import: &String| {
-        links.iter().any(|(l, _)| l == import)
-            || device.is_some_and(|d| d.resource_interfaces().contains(&import.as_str()))
-    };
-    if let Some(open) = imports.iter().find(|i| !linked(i)) {
-        return Err(format!("nothing is linked to its import {open}"));
-    }
+    check_links(name, &linkable_imports(&component), &recipe.links)?;
+    let platform = recipe.context.platform;
+    let began = platform.now_ns();
     let (store, instance, component) = instantiate(&recipe, component).await?;
+    crate::log!(
+        platform,
+        "wasm: instantiated {name} in {} ms, with {} KiB of memory",
+        (platform.now_ns() - began) / 1_000_000,
+        store.data().limits.taken >> 10,
+    );
     let supervisor = Supervise {
         recipe,
         restart,
@@ -403,37 +503,56 @@ async fn instantiate(
     guest.stop = recipe.stop.clone();
     let mut linker = Linker::new(&engine);
     let mut kernel_links = Links::new(context.scheduler.clone(), context.cleanups.clone());
-    for (interface, provider) in &recipe.links {
+    let imports = linkable_imports(&component);
+    for (name, provider) in &recipe.links {
+        let interface = interface_of(name, &imports);
         let linked = match provider {
-            Provided::Kernel => link_to_kernel(&mut linker, interface).map(|()| {
+            Provided::Kernel => link_to_kernel(&mut linker, name, interface).map(|()| {
                 if interface == crate::LAUNCHER {
                     // It can pass on what it was given, but no device.
                     let grants = recipe
                         .links
                         .iter()
                         .filter(|(_, p)| !matches!(p, Provided::Device(_)))
-                        .cloned()
+                        .map(|(name, provider)| Grant {
+                            name: name.clone(),
+                            interface: interface_of(name, &imports).into(),
+                            provider: provider.clone(),
+                        })
                         .collect();
                     guest.launcher = Some(crate::launch::Launcher::new(context.clone(), grants));
                 }
             }),
             Provided::Device(device) => {
-                if guest.device.is_some() {
-                    return Err("a driver gets one device".into());
-                }
-                link_to_device(&mut linker, device, interface).and_then(|()| {
-                    guest.device = Some(Claim::new(device, context.platform).map_err(Error::msg)?);
+                let slot = Slot(guest.devices.len() as u32);
+                link_to_device(&mut linker, name, device, slot).and_then(|()| {
+                    let claim = Claim::new(device, context.platform).map_err(Error::msg)?;
+                    guest.devices.push(claim);
                     Ok(())
                 })
             }
             Provided::Instance(callee) => {
                 let id = kernel_links.add(callee.clone());
-                kernel_links.link(&mut linker, &component, interface, id, |guest: &mut Guest| {
+                kernel_links.link(&mut linker, &component, name, id, |guest: &mut Guest| {
                     &mut guest.links
                 })
             }
         };
-        linked.map_err(|e| format!("cannot link {interface}: {}", e.root_cause()))?;
+        linked.map_err(|e| format!("cannot link {name}: {}", e.root_cause()))?;
+    }
+    // What comes with its devices.
+    for Import { name, interface, .. } in &imports {
+        if !recipe.links.iter().any(|(link, _)| link == name) {
+            link_device_types(&mut linker, name, interface)
+                .map_err(|e| format!("cannot link {name}: {}", e.root_cause()))?;
+        }
+    }
+    // The shared modules it imports, compiled with it.
+    for (import, module) in recipe.compiled.modules().iter() {
+        linker
+            .root()
+            .module(import, module)
+            .map_err(|e| format!("cannot link the shared module {import}: {}", e.root_cause()))?;
     }
     guest.links = kernel_links;
     let mut store = Guest::store(&engine, guest);
@@ -441,7 +560,29 @@ async fn instantiate(
         .instantiate_async(&mut store, &component)
         .await
         .map_err(|e| format!("{}", e.root_cause()))?;
+    // It sets itself up before anyone can call it: if it cannot, it is
+    // dropped here, and with it any device it claimed.
+    lifecycle_start(&mut store, &instance).await?;
     Ok((store, instance, component))
+}
+
+/// Run the [`LIFECYCLE`] `start` of `instance`, if it exports it: what
+/// it failed with, or how it trapped.
+async fn lifecycle_start<T: Send + 'static>(store: &mut Store<T>, instance: &Instance) -> Result<(), String> {
+    let Some(interface) = instance.get_export_index(&mut *store, None, LIFECYCLE) else {
+        return Ok(());
+    };
+    let start = instance
+        .get_export_index(&mut *store, Some(&interface), "start")
+        .ok_or_else(|| format!("its {LIFECYCLE} has no start"))?;
+    let start = instance
+        .get_typed_func::<(), (Result<(), String>,)>(&mut *store, start)
+        .map_err(|e| format!("its {LIFECYCLE} start has the wrong type: {e}"))?;
+    match start.call_async(&mut *store, ()).await {
+        Ok((Ok(()),)) => Ok(()),
+        Ok((Err(e),)) => Err(format!("it failed to start: {e}")),
+        Err(trap) => Err(format!("it trapped as it started: {}", trap_report(&trap))),
+    }
 }
 
 /// An instance's supervisor: when it traps, report it, and restart it if
@@ -529,7 +670,206 @@ pub(crate) fn short_name(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{short_name, valid_name};
+    use super::*;
+    use crate::devices::{Interrupt, Kind};
+    use squire_sched::Signal;
+    use squire_virtio::{Dma, Mmio, Region};
+
+    /// A platform, an interrupt and DMA memory that do nothing.
+    struct Nothing;
+
+    /// A virtio transport whose registers all read as this.
+    struct Reads(u32);
+
+    impl squire_sched::Clock for Nothing {
+        fn now_ns(&self) -> u64 {
+            0
+        }
+        fn idle(&self, _: Option<u64>) {}
+    }
+
+    impl Platform for Nothing {
+        fn log(&self, _: core::fmt::Arguments<'_>) {}
+        fn guest_line(&self, _: &str, _: &str) {}
+        fn report(&self, _: &str, _: &str) {}
+        fn unix_time(&self) -> u64 {
+            0
+        }
+    }
+
+    impl Interrupt for Nothing {
+        fn unmask(&self) {}
+        fn mask(&self) {}
+    }
+
+    impl Mmio for Reads {
+        fn read32(&self, _: usize) -> u32 {
+            self.0
+        }
+        fn write32(&self, _: usize, _: u32) {}
+        fn read16(&self, _: usize) -> u16 {
+            0
+        }
+        fn read8(&self, _: usize) -> u8 {
+            0
+        }
+        fn write16(&self, _: usize, _: u16) {}
+        fn write8(&self, _: usize, _: u8) {}
+        fn window(&self) -> usize {
+            0x200
+        }
+    }
+
+    // SAFETY: it never allocates.
+    unsafe impl Dma for Nothing {
+        fn alloc(&self, _: usize) -> Option<Region> {
+            None
+        }
+        unsafe fn free(&self, _: Region) {}
+    }
+
+    const fn virtio(
+        name: &'static str,
+        ids: &'static [&'static str],
+        io: &'static Reads,
+        irq: &'static Signal,
+    ) -> Device {
+        let kind = Kind::Virtio { io, dma: &Nothing };
+        Device::new(name, ids, kind, &Nothing, irq)
+    }
+
+    static RNG_IRQ: Signal = Signal::new();
+    static RNG: Device = virtio("virtio-rng", &["virtio:rng"], &Reads(4), &RNG_IRQ);
+    static NET_IRQ: Signal = Signal::new();
+    static NET: Device = virtio("virtio-net", &["virtio:net"], &Reads(1), &NET_IRQ);
+
+    /// A driver of two devices, an entropy device and a network card, which
+    /// it imports as `entropy` and `card`. Its `both` is the first's
+    /// configuration generation times 100, plus the second's.
+    const TWO_DEVICES: &str = r#"(component
+        (import "entropy" (implements "squire:virtio/device@0.1.0") (external-id "virtio:rng")
+            (instance $entropy (export "config-generation" (func (result u32)))))
+        (import "card" (implements "squire:virtio/device@0.1.0") (external-id "virtio:net")
+            (instance $card (export "config-generation" (func (result u32)))))
+        (core func $entropy-lowered (canon lower (func $entropy "config-generation")))
+        (core func $card-lowered (canon lower (func $card "config-generation")))
+        (core module $m
+            (import "" "entropy" (func $entropy (result i32)))
+            (import "" "card" (func $card (result i32)))
+            (func (export "both") (result i32)
+                (i32.add (i32.mul (call $entropy) (i32.const 100)) (call $card))))
+        (core instance $i (instantiate $m (with "" (instance
+            (export "entropy" (func $entropy-lowered))
+            (export "card" (func $card-lowered))))))
+        (func (export "both") (result u32) (canon lift (core func $i "both"))))"#;
+
+    /// Poll `future`, which has nothing to wait for, to its end.
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = core::pin::pin!(future);
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        loop {
+            if let core::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                return value;
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_can_have_two_devices() {
+        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let component = Component::new(&engine, TWO_DEVICES).unwrap();
+        let mut linker = Linker::new(&engine);
+        link_to_device(&mut linker, "entropy", &RNG, Slot(0)).unwrap();
+        link_to_device(&mut linker, "card", &NET, Slot(1)).unwrap();
+        let scheduler = squire_sched::Scheduler::new(&Nothing);
+        let mut guest = Guest::new(&Nothing, &scheduler.handle(), "two", &Budget::new(1 << 20));
+        for device in [&RNG, &NET] {
+            guest.devices.push(Claim::new(device, &Nothing).unwrap());
+        }
+        let mut store = Guest::store(&engine, guest);
+        let both = ready(async {
+            let instance = linker.instantiate_async(&mut store, &component).await.unwrap();
+            let both = instance.get_typed_func::<(), (u32,)>(&mut store, "both").unwrap();
+            both.call_async(&mut store, ()).await.unwrap().0
+        });
+        assert_eq!(both, 401);
+    }
+
+    #[test]
+    fn a_device_links_only_to_an_import_for_it() {
+        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let component = Component::new(&engine, TWO_DEVICES).unwrap();
+        let imports = linkable_imports(&component);
+        let link = |name: &str, device| (String::from(name), Provided::Device(device));
+        let check = |links: &[(String, Provided)]| check_links("two", &imports, links);
+        assert_eq!(check(&[link("entropy", &RNG), link("card", &NET)]), Ok(()));
+        assert_eq!(
+            check(&[link("entropy", &NET), link("card", &RNG)]).unwrap_err(),
+            "its import entropy is for virtio:rng, and virtio-net is virtio:net"
+        );
+        assert_eq!(
+            check(&[link("entropy", &RNG)]).unwrap_err(),
+            "nothing is linked to its import card"
+        );
+        assert_eq!(
+            check(&[link("entropy", &RNG), link("entropy", &RNG)]).unwrap_err(),
+            "entropy is linked twice"
+        );
+        assert_eq!(
+            check(&[link("squire:virtio/device@0.1.0", &RNG)]).unwrap_err(),
+            "two does not import squire:virtio/device@0.1.0"
+        );
+    }
+
+    /// What [`lifecycle_start`] makes of a component whose lifecycle
+    /// start returns `start` (the body of a core function returning a
+    /// pointer to its result), or of one without it.
+    fn started(start: Option<&str>) -> Result<(), String> {
+        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let wat = match start {
+            Some(body) => alloc::format!(
+                r#"(component
+                    (core module $m
+                        (memory (export "memory") 1)
+                        ;; result<_, string>: the case, then the string's
+                        ;; pointer and length.
+                        (data (i32.const 16) "\01\00\00\00\20\00\00\00\05\00\00\00")
+                        (data (i32.const 32) "no go")
+                        (func (export "start") (result i32) {body}))
+                    (core instance $i (instantiate $m))
+                    (func $start (result (result (error string)))
+                        (canon lift (core func $i "start") (memory (core memory $i "memory"))))
+                    (instance $lifecycle (export "start" (func $start)))
+                    (export "{LIFECYCLE}" (instance $lifecycle)))"#
+            ),
+            None => "(component)".into(),
+        };
+        let component = Component::new(&engine, wat).unwrap();
+        let mut store = Store::new(&engine, ());
+        store.set_epoch_deadline(1);
+        let run = async {
+            let instance = Linker::new(&engine)
+                .instantiate_async(&mut store, &component)
+                .await
+                .unwrap();
+            lifecycle_start(&mut store, &instance).await
+        };
+        ready(run)
+    }
+
+    #[test]
+    fn an_instance_that_cannot_start_fails() {
+        // The case at 0 is ok, the one at 16 an error.
+        assert_eq!(started(Some("i32.const 0")), Ok(()));
+        assert_eq!(
+            started(Some("i32.const 16")),
+            Err("it failed to start: no go".into())
+        );
+        let trapped = started(Some("unreachable")).unwrap_err();
+        assert!(trapped.starts_with("it trapped as it started: "), "{trapped}");
+        // A component that does not export it just starts.
+        assert_eq!(started(None), Ok(()));
+    }
 
     #[test]
     fn short_names_drop_the_directory_and_extension() {

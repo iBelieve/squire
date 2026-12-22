@@ -13,7 +13,7 @@ use super::ints;
 use super::{Compiler, Lowered, reference, rt};
 use crate::ast::BinOp;
 use crate::types::{Ty, Width};
-use wasm_encoder::{BlockType, Instruction as I, ValType};
+use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 type Gen = Result<(), String>;
 
@@ -68,6 +68,14 @@ fn show_all(f: &mut FnGen, c: &mut Compiler, tys: &[Ty]) -> Gen {
     Ok(())
 }
 
+pub fn yield_now(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], ret: &Ty) -> Gen {
+    f.yield_now(c, tys, ret)
+}
+
+pub fn at_once(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], ret: &Ty) -> Gen {
+    f.at_once(c, tys, ret)
+}
+
 pub fn print(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     show_all(f, c, tys)?;
     f.emit(I::Call(rt::func::print));
@@ -96,6 +104,23 @@ pub fn assert(f: &mut FnGen, c: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
     f.close();
     let _ = c;
     f.emit(I::I32Const(0));
+    Ok(())
+}
+
+pub fn hash(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    let value = store(f, c, tys)[0];
+    f.emit(I::I64Const(0));
+    f.emit(I::LocalGet(value));
+    f.hash(c, &tys[0])
+}
+
+/// `todo()` or `todo(note)`: fail, as code not written yet. Nothing
+/// after it runs, so the stack holds whatever its type is.
+pub fn todo(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    if tys.is_empty() {
+        f.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)));
+    }
+    f.emit(I::Call(rt::func::fail_todo));
     Ok(())
 }
 
@@ -132,13 +157,48 @@ pub fn len(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
             len_field(f, list);
         }
         Ty::Bytes => len_field(f, rt::ty::buf),
-        Ty::Str => f.emit(I::Call(rt::func::str_len)),
         Ty::Range => {
             range_ends(f);
             f.emit(I::Call(rt::func::range_len));
         }
         _ => return Err(bad("len", tys)),
     }
+    Ok(())
+}
+
+pub fn byte_len(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::ArrayLen);
+    f.emit(I::I64ExtendI32U);
+    Ok(())
+}
+
+pub fn char_len(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::char_len));
+    Ok(())
+}
+
+pub fn byte_at(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_byte_at));
+    Ok(())
+}
+
+pub fn char_at(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_char_at));
+    Ok(())
+}
+
+pub fn char_at_byte(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_char_at_byte));
+    Ok(())
+}
+
+pub fn byte_slice(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_byte_slice));
+    Ok(())
+}
+
+pub fn substring(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::str_substring));
     Ok(())
 }
 
@@ -151,6 +211,12 @@ pub fn push(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
         Ty::Bytes => f.emit(I::Call(rt::func::bytes_push)),
         _ => return Err(bad("push", tys)),
     }
+    f.emit(I::I32Const(0));
+    Ok(())
+}
+
+pub fn push_str(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::bytes_push_str));
     f.emit(I::I32Const(0));
     Ok(())
 }
@@ -197,10 +263,7 @@ pub fn int(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &tys[0] {
         Ty::Float => f.emit(I::Call(rt::func::float_to_int)),
         Ty::Str => f.emit(I::Call(rt::func::parse_int)),
-        ty => {
-            let from = width("int", tys, ty)?;
-            ints::convert(c, f, from, Width::S64, "int")?;
-        }
+        _ => to_width(f, c, tys, Width::S64, "int")?,
     }
     Ok(())
 }
@@ -271,6 +334,7 @@ pub fn sort(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &**item {
         Ty::Float => f.emit(I::Call(rt::func::sort_float)),
         Ty::Str => f.emit(I::Call(rt::func::sort_str)),
+        Ty::Char => f.emit(I::Call(rt::func::sort_char)),
         Ty::Sized(Width::U64) => {
             let sort = helpers::sort_u64(c);
             f.emit(I::Call(sort));
@@ -283,7 +347,6 @@ pub fn sort(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
 
 pub fn slice(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &tys[0] {
-        Ty::Str => f.emit(I::Call(rt::func::str_slice)),
         Ty::Bytes => f.emit(I::Call(rt::func::bytes_slice)),
         list @ Ty::List(_) => {
             let slice = helpers::list_slice(c, list);
@@ -296,7 +359,14 @@ pub fn slice(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
 
 /// A conversion to `to`, as the built-in `who`.
 fn to_width(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], to: Width, who: &'static str) -> Gen {
-    let from = width(who, tys, &tys[0])?;
+    let from = match &tys[0] {
+        // A code point fits a U32.
+        Ty::Char => {
+            f.emit(I::I64ExtendI32U);
+            Width::U32
+        }
+        ty => width(who, tys, ty)?,
+    };
     ints::convert(c, f, from, to, who)
 }
 
@@ -328,7 +398,13 @@ pub fn s32(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     to_width(f, c, tys, Width::S32, "s32")
 }
 
-/// `signed(x)` and `unsigned(x)`: the same bits, as the result's type.
+pub fn char(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    to_width(f, c, tys, Width::S64, "char")?;
+    f.emit(I::Call(rt::func::to_char));
+    Ok(())
+}
+
+/// `x.signed()` and `x.unsigned()`: the same bits, as the result's type.
 pub fn reinterpret(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], result: &Ty) -> Gen {
     ints::reinterpret(f, width("signed", tys, result)?);
     Ok(())
@@ -374,7 +450,7 @@ pub fn utf8(f: &mut FnGen, c: &mut Compiler, _: &[Ty], result: &Ty) -> Gen {
     let Lowered::Enum { base, cases } = c.lower(result) else {
         return Err("utf8 gives an Option".into());
     };
-    let Some((some, _)) = cases[0].1 else {
+    let Some(some) = &cases[0].1 else {
         return Err("utf8 gives an Option".into());
     };
     let s = f.local(reference(rt::ty::bytes));
@@ -387,7 +463,7 @@ pub fn utf8(f: &mut FnGen, c: &mut Compiler, _: &[Ty], result: &Ty) -> Gen {
     f.emit(I::Else);
     f.emit(I::I32Const(0));
     f.emit(I::LocalGet(s));
-    f.emit(I::StructNew(some));
+    f.emit(I::StructNew(some.ty));
     f.close();
     Ok(())
 }

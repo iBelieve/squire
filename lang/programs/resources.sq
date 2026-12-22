@@ -288,21 +288,21 @@ fn chain(n: Int) -> Option<Node> {
     print("made")
 }
 ---
-// What an if without an else, or a loop body, ends with drops there.
+// What an if without an else, or a loop body, drops ends there.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
 fn make(n: Str) -> File { File { name: n } }
 fn f() -> Int {
-    if true { make("if") }
+    if true { drop(make("if")) }
     let kept = make("local")
-    if true { kept }
+    if true { drop(kept) }
     print("after the ifs")
     var i = 0
     while i < 2 {
         i += 1
-        make("while {i}")
+        drop(make("while {i}"))
     }
-    for j in 0..2 { make("for {j}") }
+    for j in 0..2 { drop(make("for {j}")) }
     0
 }
 print(f())
@@ -322,3 +322,122 @@ fn run() {
 }
 run()
 print("dropped {count}")
+---
+// Each `let _ = ...` keeps what it is given to the end of the block, then
+// drops it, the last first.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn f() {
+    let _ = File { name: "a" }
+    let _ = File { name: "b" }
+    print("end")
+}
+f()
+---
+// A resource moves out of a record or tuple the code owns. That is done
+// with, and what else it holds drops when its scope ends.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+record Two { a: File, n: Int, b: Option<File> }
+record Nest { two: Two, c: File }
+fn file(n: Str) -> File { File { name: n } }
+fn two(n: Str) -> Two { Two { a: file("{n}.a"), n: 7, b: Some(file("{n}.b")) } }
+fn shut(own f: File) { print("shut {f.name}") }
+fn a_of(own t: Two) -> File { t.a }
+{
+    let t = two("1")
+    let n = t.n
+    let a = t.a
+    print("took {a.name}, {n}")
+}
+print(a_of(two("2")).name)
+{
+    let nest = Nest { two: two("3"), c: file("3.c") }
+    shut(nest.two.a)
+    print("after shut")
+}
+{
+    let pair = (file("4.0"), [file("4.1"), file("4.2")])
+    var rest = pair.1
+    drop(rest.pop())
+    print("popped")
+}
+{
+    let empty = Two { a: file("5.a"), n: 0, b: None }
+    let b = empty.b
+    print(match b { Some(_) => "some", None => "none" })
+}
+{
+    var t = two("6")
+    shut(t.a)
+    t = two("7")
+    print("replaced {t.n}")
+}
+for i in 0..2 {
+    let t = two("loop {i}")
+    shut(t.a)
+}
+fn last(own t: (List<File>, Int)) -> Str {
+    var files = t.0
+    files.pop().name
+}
+print(last(([file("8.0"), file("8.1")], 1)))
+match Some(two("9")) {
+    Some(t) => {
+        let b = t.b
+        print(match b { Some(f) => f.name, None => "none" })
+    }
+    None => {}
+}
+---
+// Moved just before a loop ends, by break or return: once.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn by_break(stop: Int) {
+    let f = File { name: "break {stop}" }
+    for i in 0..3 {
+        if i == stop {
+            drop(f)
+            break
+        }
+        print(i, f.name)
+    }
+    print("after")
+}
+fn by_return(stop: Int) -> Int {
+    let f = File { name: "return {stop}" }
+    var i = 0
+    while true {
+        if i == stop {
+            drop(f)
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+by_break(1)
+by_break(9)
+print(by_return(2))
+---
+// A move whose type is known only later: still one owner, and what is
+// left still drops.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn look(o: Option<File>) -> Str { match o { Some(f) => f.name, None => "none" } }
+{
+    let t = (None, File { name: "rest" })
+    let x = t.0
+    print(look(x))
+}
+{
+    let o = None
+    let x = o
+    print(look(x))
+}
+{
+    let o = None
+    let x = o
+    let plain: Option<Int> = o
+    print(x == plain)
+}

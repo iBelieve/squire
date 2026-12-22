@@ -39,8 +39,9 @@
 //! The caller imports an interface; [`Links::link`] defines each function in
 //! it, in the caller's [`Linker`], as a call to the function of the same
 //! name that the callee exports. Values are passed through as they are (the
-//! canonical ABI copies them out of the caller and into the callee), except
-//! resources: a resource handle belongs to one store, so the callee's
+//! canonical ABI copies them out of the caller and into the callee; a list
+//! of numbers is copied as one block of memory each time, as strings are),
+//! except resources: a resource handle belongs to one store, so the callee's
 //! resources are held here, and the caller gets a handle of a host resource
 //! type standing in for each.
 //!
@@ -537,8 +538,10 @@ impl<U: Send + 'static> Links<U> {
         self.providers[id.0].handles.len()
     }
 
-    /// Define every function and resource that `component` imports from
-    /// `interface` (a name like `squire:ping/pong@0.1.0`) in `linker`, as
+    /// Define every function and resource of `component`'s import `name` in
+    /// `linker`: an interface by its own name (`squire:ping/pong@0.1.0`), or
+    /// under a name the component gave it (`left`, which `implements` the
+    /// interface). They are
     /// calls to what the callee `provider` exports under the same names. `get` finds
     /// these links in the data of the store the caller is instantiated in;
     /// they must be in it by then.
@@ -546,15 +549,17 @@ impl<U: Send + 'static> Links<U> {
         &mut self,
         linker: &mut Linker<T>,
         component: &Component,
-        interface: &str,
+        name: &str,
         provider: ProviderId,
         get: fn(&mut T) -> &mut Links<U>,
     ) -> Result<()> {
         let engine = linker.engine().clone();
         let component_ty = component.component_type();
-        let Some(import) = component_ty.get_import(&engine, interface) else {
-            bail!("the component does not import {interface}");
+        let Some(import) = component_ty.get_import(&engine, name) else {
+            bail!("the component does not import {name}");
         };
+        // The provider exports the interface by its own name.
+        let interface = import.implements.unwrap_or(name);
         let ComponentItem::ComponentInstance(import) = import.ty else {
             bail!("{interface} is not an interface");
         };
@@ -578,7 +583,7 @@ impl<U: Send + 'static> Links<U> {
             let b = resource_types.iter().find(|(ty, _)| ty == b).map(|&(_, n)| n);
             a.is_some() && a == b
         };
-        let mut linker = linker.instance(interface)?;
+        let mut linker = linker.instance(name)?;
         for (name, item) in import.exports(&engine) {
             // Named types (records, enums and so on) need no definition.
             if let ComponentItem::Type(_) = item.ty {
@@ -756,7 +761,9 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
         *resource = stand_in.try_into_resource_any(&mut store)?;
         Ok(())
     })?;
-    results.clone_from_slice(&returned);
+    for (result, returned) in results.iter_mut().zip(returned) {
+        *result = returned;
+    }
     Ok(())
 }
 
@@ -913,6 +920,7 @@ fn for_each_resource(values: &mut [Val], f: &mut dyn FnMut(&mut ResourceAny) -> 
             | Val::Float64(_)
             | Val::Char(_)
             | Val::String(_)
+            | Val::PackedList(_)
             | Val::Variant(_, None)
             | Val::Enum(_)
             | Val::Option(None)

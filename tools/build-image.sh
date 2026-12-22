@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # Build the boot image: compile the compiler component, init and the
 # components the composition graph names to WebAssembly (with the Squire
-# files among them packed into the language's interpreter), then have
+# files among them compiled by tools/mkimage), build the TypeScript apps
+# into components (tools/js/build.mjs), then have
 # tools/mkimage precompile the compiler (to native code and to Pulley) and
-# the components in `precompiled` (to native code), and pack everything
-# into a tar archive the kernel gets as its initrd.
+# init and the services (to native code), and pack everything into a tar
+# archive the kernel gets as its initrd.
 #
-#   tools/build-image.sh [out.img [PATH=FILE...]]
+#   tools/build-image.sh [--wire] [out.img [PATH=FILE...]]
+#
+# The image's services are wired here: tools/mkimage works out each link of
+# system/boot.graph, which init follows at boot, from system/init.sqd,
+# services/*/service.sqd and what the components import and export. That file
+# is checked in, so that a change shows every link it changes; the build
+# fails if it is out of date, and with --wire writes it again.
 #
 # Extra PATH=FILE arguments put more files in the image (tools/qemu-test.sh
 # adds a test graph that way). The default image is target/squire/boot.img.
@@ -28,66 +35,54 @@ target_dir=$(cargo metadata --format-version 1 --no-deps |
     echo "could not find cargo's target directory" >&2
     exit 1
 }
+wire=(wire --check)
+if [[ "${1:-}" == --wire ]]; then
+    wire=(wire)
+    shift
+fi
 out="${1:-$target_dir/squire/boot.img}"
 shift || true
 mkdir -p "$(dirname "$out")"
 
 # The components that go into the image: crate name and path in the image.
+# A service's are in services/NAME/, and its drivers in services/NAME/drivers/:
+# the folder decides what a component may use (tools/mkimage/src/wiring.rs).
 components=(
     init=system/init.wasm
-    hello=apps/hello.wasm
-    ping=apps/ping.wasm
-    pong=services/pong.wasm
-    spinner=apps/spinner.wasm
     beat=apps/beat.wasm
-    pl011=drivers/pl011.wasm
-    virtio-rng=drivers/virtio-rng.wasm
-    virtio-net=drivers/virtio-net.wasm
-    virtio-gpu=drivers/virtio-gpu.wasm
-    virtio-input=drivers/virtio-input.wasm
-    compositor=system/compositor.wasm
-    sketch=apps/sketch.wasm
-    counter=apps/counter.wasm
-    netstack=services/netstack.wasm
-    egress=services/egress.wasm
+    netstack=services/network/netstack.wasm
+    egress=services/network/egress.wasm
     fetch=apps/fetch.wasm
-    lang=system/lang.wasm
-    shell=system/shell.wasm
+    lang=services/language/lang.wasm
+    shell=services/shell/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
-    virtio-blk=drivers/virtio-blk.wasm
-    store=system/store.wasm
+    rogue-gpu=system/tests/rogue-gpu.wasm
+    store=services/storage/store.wasm
+    wasi-adapter=system/wasi.wasm
 )
 
-# The components precompiled on the host, by their path in the image:
-# init and everything system/boot.graph starts (its apps too), so that
-# booting compiles nothing on the device. Other apps and everything else
-# the device compiles, and keeps on disk for the next boot. Native code
-# takes room: these come to about 35 MiB of the image (each Squire
-# service brings an interpreter, about 5.5 MiB of native code, and the
-# compositor its renderer and text layout, about 12 MiB).
-precompiled=(
-    system/init.wasm
-    drivers/virtio-blk.wasm
-    system/store.wasm
-    drivers/pl011.wasm
-    drivers/virtio-rng.wasm
-    system/lang.wasm
-    services/todo.wasm
-    drivers/virtio-net.wasm
-    services/netstack.wasm
-    services/egress.wasm
-    system/shell.wasm
-    drivers/virtio-gpu.wasm
-    drivers/virtio-input.wasm
-    system/compositor.wasm
-    apps/sketch.wasm
-    apps/counter.wasm
+# The TypeScript apps (tools/js/build.mjs): path in the image, world, main
+# module, and the WIT files of the world and the packages it uses.
+js_apps=(
+    "apps/ts-hello.wasm squire:ts-demo/hello apps/ts-hello/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/gen/squire-ping.wit"
+    "apps/ts-greet.wasm squire:ts-demo/greet apps/ts-greet/main.ts wit/ts-demo.wit wit/console.wit wit/clock.wit wit/gen/squire-ping.wit"
 )
 
-# What a fresh disk holds: crate (or file in the repository) and place.
+# The components that carry a JavaScript engine (the TypeScript apps):
+# tools/mkimage takes the engine out of each (`--share`), so the image has
+# one, precompiled, which every app imports, and each app only its own
+# snapshot (squire_runtime::shared). About 73 MiB of native code, once.
+shared=(
+    apps/ts-hello.wasm
+    apps/ts-greet.wasm
+)
+
+# What a fresh disk holds: crate (or file in the repository) and place. A
+# Squire file placed at a .wasm path is compiled; at a .sq path it stays
+# source.
 disk_files=(
-    hello=user/apps/hello.wasm
-    spinner=user/apps/spinner.wasm
+    apps/hello.sq=user/apps/hello.wasm
+    apps/spinner.sq=user/apps/spinner.wasm
     system/disk-readme.txt=user/readme.txt
     lang/examples/fib.sq=user/fib.sq
 )
@@ -100,9 +95,6 @@ for file in "${disk_files[@]}"; do
     [[ "$file" == */*=* ]] || wasm_crates+=(-p "${file%%=*}")
 done
 cargo build --quiet --target wasm32-unknown-unknown --profile wasm "${wasm_crates[@]}" >&2
-# The Squire interpreter for Squire files, built on its own: in one build
-# with the REPL component, cargo would give it the REPL's exports too.
-cargo build --quiet --target wasm32-unknown-unknown --profile wasm -p lang-runtime >&2
 cargo build --quiet --release -p squire-mkimage >&2
 
 wasm_dir="$target_dir/wasm32-unknown-unknown/wasm"
@@ -111,19 +103,48 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
-# Components written in Squire: mkimage checks each file and packs it into
-# the interpreter.
+# Components written in Squire: mkimage checks each file against its WIT
+# world (or the one its use lines and exports make) and compiles it to
+# WebAssembly GC code.
 squire_files=(
-    services/todo.wasm=components/todo.sq
+    services/todo/todo.wasm=components/todo.sq
+    apps/hello.wasm=apps/hello.sq
+    apps/spinner.wasm=apps/spinner.sq
+    apps/ping.wasm=apps/ping.sq
+    apps/pong.wasm=components/pong.sq
+    services/random/drivers/virtio-rng.wasm=drivers/virtio-rng.sq
+    services/network/drivers/virtio-net.wasm=drivers/virtio-net.sq
+    services/storage/drivers/virtio-blk.wasm=drivers/virtio-blk.sq
+    services/shell/drivers/pl011.wasm=drivers/pl011.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
-precompile=()
-for path in "${precompiled[@]}"; do
-    precompile+=(--precompile "$path")
+"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.sqd" \
+    "$root/services" "$root/system/boot.graph" "${files[@]}" >&2
+if [[ ! -d tools/js/node_modules ]]; then
+    npm ci --prefix tools/js --ignore-scripts --no-audit --no-fund >&2
+fi
+for app in "${js_apps[@]}"; do
+    read -r path world main wit <<<"$app"
+    js_out="$target_dir/js/${path#apps/}"
+    # shellcheck disable=SC2086 # the WIT files are words of their own
+    node tools/js/build.mjs --world "$world" --out "$js_out" "$main" $wit >&2
+    files+=("$path=$js_out")
 done
-"$target_dir/release/squire-mkimage" build "${precompile[@]}" --squire "$wasm_dir/lang_runtime.wasm" "$root/wit" \
+
+# Init and the components system/boot.graph starts are precompiled on the
+# host, so that booting compiles nothing on the device. Apps and everything
+# else the device compiles, and keeps on disk for the next boot. Native
+# code takes room: these come to about 17 MiB of the image.
+precompile=(--precompile system/init.wasm)
+while read -r path; do
+    precompile+=(--precompile "$path")
+done < <(sed -n 's/^component .* = //p' system/boot.graph)
+for path in "${shared[@]}"; do
+    precompile+=(--share "$path")
+done
+"$target_dir/release/squire-mkimage" build "${precompile[@]}" --squire "$root/wit" \
     "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
 
 disk=()
@@ -135,5 +156,5 @@ for file in "${disk_files[@]}"; do
         disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
     fi
 done
-"$target_dir/release/squire-mkimage" disk "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
+"$target_dir/release/squire-mkimage" disk --squire "$root/wit" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
 echo "$out"

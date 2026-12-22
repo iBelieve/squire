@@ -1,0 +1,160 @@
+package test:abi@0.1.0;
+
+/// Every WIT type a Squire file's world can use, for the test that runs
+/// `abi.sq` interpreted and compiled (`lang/src/compile/tests.rs`).
+interface types {
+  enum color { red, green, blue }
+
+  variant shape {
+    circle(f32),
+    square(u64),
+    named(string),
+    dot,
+    /// In Squire a case with named fields, `Slab { wide: ..., ... }`: the
+    /// record's name says so (its enum's and its case's).
+    slab(shape-slab),
+    /// These have the names of a type here and a built-in one, so in
+    /// Squire they just hold their records.
+    small(shape-small),
+    %list(shape-list),
+  }
+
+  record shape-small { side: u16 }
+  record shape-list { sides: list<u8> }
+
+  record shape-slab {
+    wide: u32,
+    tall: u8,
+    note: option<string>,
+    area: f64,
+  }
+
+  record small {
+    byte: u8,
+    short: s16,
+  }
+
+  record all {
+    yes: bool,
+    tiny: s8,
+    byte: u8,
+    short: s16,
+    ushort: u16,
+    int: s32,
+    uint: u32,
+    long: s64,
+    ulong: u64,
+    single: f32,
+    double: f64,
+    letter: char,
+    text: string,
+    raw: list<u8>,
+    names: list<string>,
+    maybe: option<s32>,
+    outcome: result<string, u8>,
+    color: color,
+    shapes: list<shape>,
+    nested: list<list<s16>>,
+    smalls: list<small>,
+    deep: option<option<u8>>,
+    unit: result,
+  }
+}
+
+/// What the test's host gives: mostly its arguments back.
+interface host {
+  use types.{all, shape, color};
+
+  echo-all: func(x: all) -> all;
+  echo-shape: func(x: shape) -> shape;
+  /// `a + 1000` if `f`, else `a`.
+  many: func(a: u8, b: f32, c: option<f64>, d: shape, e: char, f: bool) -> u32;
+  echo-color: func(c: color) -> color;
+  echo-char: func(c: char) -> char;
+  echo-f32: func(x: f32) -> f32;
+  echo-s8: func(x: s8) -> s8;
+  echo-names: func(x: list<string>) -> list<string>;
+  maybe: func(x: option<u16>) -> option<u16>;
+  nothing: func();
+}
+
+/// Like `squire:console/console`: `print` prints here.
+interface console {
+  print: func(line: string);
+}
+
+interface api {
+  use types.{all, shape, color};
+
+  make-all: func() -> all;
+  take-all: func(x: all) -> all;
+  make-shape: func(i: u8) -> shape;
+  take-shape: func(s: shape) -> shape;
+  take-many: func(a: u8, b: f32, c: option<f64>, d: shape, e: char, f: bool) -> u32;
+  take-color: func(c: color) -> color;
+  take-char: func(c: char) -> char;
+  take-f32: func(x: f32) -> f32;
+  take-s8: func(x: s8) -> s8;
+  calls: func() -> u32;
+  fail: func(i: s32) -> s32;
+  bad-char: func() -> char;
+}
+
+world tester {
+  import console;
+  import host;
+  export api;
+}
+
+interface swapper {
+  swap: func();
+}
+
+/// Resources a file makes and drops (`drops.sq`).
+world drops {
+  import console;
+  export swapper;
+}
+
+/// No console: `print` prints nowhere.
+world quiet {
+  import host;
+  export api;
+}
+
+/// Something an import has to say what it is for.
+///
+/// needs-id: test:gadget
+interface gadget {
+  poke: func();
+}
+
+/// It does not say.
+world no-id {
+  import gadget;
+}
+
+/// It does.
+world with-id {
+  @external-id("test:gadget")
+  import gadget;
+}
+
+interface waiter {
+  /// Gives `n` back, after waiting (or not) for something outside.
+  wait: async func(n: u32) -> u32;
+}
+
+interface tasker {
+  /// Runs tasks, which wait on `waiter` and yield to each other.
+  both: async func(n: u32) -> u32;
+  /// Fails in one of its tasks.
+  fails: async func() -> u32;
+}
+
+/// Async functions: tasks in an export call (`tasks.sq`).
+world tasks {
+  import console;
+  import waiter;
+  export tasker;
+}

@@ -1,22 +1,29 @@
 //! fetch: GET an `https` URL through egress and print the response (the
 //! network milestone).
 //!
-//! A console app in the `squire:net/client` world (`wit/net.wit`): all it
-//! can reach of the network is egress, which init's graph links it to, and
+//! A console app: all it can reach of the network is egress
+//! (`squire:net/egress`, `system/net.sq`), which init's graph links it to, and
 //! through egress only the hosts that egress instance was granted. It
 //! never sees an address, a socket or a key.
 //!
 //!     run fetch https://example.com/
 
 wit_bindgen::generate!({
+    inline: "
+        package squire:fetch;
+
+        world fetch {
+          include squire:console/app@0.1.0;
+          import squire:net/egress@0.1.0;
+        }
+    ",
     path: [
         "../../wit/console.wit",
         "../../wit/clock.wit",
-        "../../wit/virtio.wit",
-        "../../wit/random.wit",
-        "../../wit/net.wit",
+        "../../wit/gen/squire-random.wit",
+        "../../wit/gen/squire-net.wit",
     ],
-    world: "squire:net/client",
+    world: "squire:fetch/fetch",
     generate_all,
     // `run` is async in WIT; fetch waits only through egress, whose
     // functions are not async.

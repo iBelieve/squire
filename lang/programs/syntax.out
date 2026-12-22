@@ -2,10 +2,15 @@
 0.0 12.0 10.0
 negative zero small other small
 Some(4) None Ok(2) Err("3 is odd") nil
-yes greeting zero no said bye some
+yes greeting zero aitch no said bye some starts with b
 55 111
 Counter { name: "clicks", count: 5 } Counter { name: "taps", count: 3 } 5 clicks
 7 13 [3, 4, 5]
 [10, 7, 3] text 10 and 4 {braces}
 ---
 error: assert: one is not more than two
+---
+before
+error: todo: split 2 ways
+---
+error: todo: not written yet

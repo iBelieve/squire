@@ -1,0 +1,12 @@
+description: "Files, versions, labels and zones, in an ext4 file system on the disk"
+
+// The store is the only component that reads and writes the disk, through
+// the block driver, which sees sectors, not files.
+provide Files
+
+// The folders everything is in: with them, a component reaches every file.
+provide Zones { restricted: true }
+
+// The kernel keeps the code it compiles here, sealed with a key the store
+// never sees, so a reboot skips compiling what was compiled before.
+provide CompileCache { restricted: true }

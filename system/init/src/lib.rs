@@ -9,6 +9,9 @@
 //! `squire:init/kernel` (`wit/init.wit`), an interface no other component
 //! gets.
 //!
+//! `system/boot.graph` is generated: squire-mkimage works out its links from
+//! `system/init.sqd` and what each service provides and uses.
+//!
 //! So the graph is both the boot configuration and the security policy:
 //! a component can do exactly what its links in the graph let it do. Take
 //! out its link to the console and it cannot log; in fact it cannot start,
@@ -73,8 +76,8 @@ impl Guest for Init {
 
 export!(Init);
 
-/// The components init has, by index. Each file is compiled once, however
-/// many graphs name it.
+/// The components init has, by index. Each file is loaded (and compiled)
+/// once, however many graphs name it.
 #[derive(Default)]
 struct Components {
     all: Vec<Component>,
@@ -83,7 +86,8 @@ struct Components {
 }
 
 impl Components {
-    /// The component in the boot image file `path`, compiled.
+    /// The component in the boot image file `path`, loaded: the kernel
+    /// compiles it when it is first needed.
     fn load(&mut self, path: &str) -> Result<usize, String> {
         if let Some(&(_, i)) = self.files.iter().find(|(p, _)| p == path) {
             return Ok(i);
@@ -127,9 +131,20 @@ fn follow(graph: &Graph<'_>, components: &mut Components) -> usize {
     let mut failed = 0;
     for step in &graph.steps {
         let result = match &step.kind {
-            StepKind::Component { name, source } => {
-                load(source, &named, components).map(|component| named.push((name, component)))
-            }
+            StepKind::Component { name, source } => load(source, &named, components).and_then(|component| {
+                named.push((name, component));
+                // The kernel compiles a component when it is first needed.
+                // One this graph starts is compiled now, in the graph's
+                // order; one it only composes into others never is (a
+                // JavaScript app's engine takes minutes).
+                match graph.starts(name) {
+                    true => components.all[component]
+                        .imports()
+                        .map(drop)
+                        .map_err(|e| format!("cannot compile {name}: {e}")),
+                    false => Ok(()),
+                }
+            }),
             StepKind::Instance {
                 name,
                 component,
@@ -187,7 +202,9 @@ fn start(
     restart: bool,
     instances: &[(&str, Instance)],
 ) -> Result<Instance, String> {
-    let imports = component.imports();
+    let imports = component
+        .imports()
+        .map_err(|e| format!("cannot start {name}: {e}"))?;
     let mut resolved = Vec::new();
     for link in links {
         let import =

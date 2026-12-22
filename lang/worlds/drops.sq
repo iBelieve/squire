@@ -1,0 +1,21 @@
+// Resources in a world's file drop as in the REPL: one its top-level code
+// makes and does not keep at once, and what a global held once the
+// top-level code, or the export call, that gave it a new value ends.
+world test:abi/drops
+
+resource File { name: Str }
+
+fn File.drop(self) {
+    print("closing {self.name}")
+}
+
+File { name: "made" }
+var kept = File { name: "first" }
+kept = File { name: "second" }
+print("started")
+
+fn swap() {
+    kept = File { name: "third" }
+    print("swapped")
+    kept = File { name: "fourth" }
+}

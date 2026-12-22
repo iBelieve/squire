@@ -125,7 +125,7 @@ impl Resolver {
     fn stmt_top(&mut self, stmt: &Stmt) {
         match &stmt.kind {
             StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => {}
-            StmtKind::Let(_, _, value, _) => self.expr(value),
+            StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => self.expr(value),
             _ => self.stmt(stmt),
         }
     }
@@ -136,12 +136,17 @@ impl Resolver {
                 self.expr(value);
                 self.bind(name, key(&stmt.kind), mutable.0);
             }
+            StmtKind::Unpack(pattern, value) => {
+                self.expr(value);
+                self.pattern(pattern);
+            }
             StmtKind::Fn(def) => self.function(def, true),
             StmtKind::Type(_)
             | StmtKind::Trait(_)
             | StmtKind::Impl(_)
             | StmtKind::Break
             | StmtKind::Continue => {}
+            StmtKind::Yield(value) => self.expr(value),
             StmtKind::Assign(target, _, value) => {
                 match target {
                     Target::Var(name) => self.use_name(name),
@@ -166,16 +171,18 @@ impl Resolver {
         match pattern {
             Pattern::Bind(name) => self.bind(name, key(pattern), false),
             Pattern::Case(_, Some(inner)) => self.pattern(inner),
+            Pattern::Tuple(parts) => parts.iter().for_each(|p| self.pattern(p)),
+            Pattern::Fields(p) => p.fields.iter().for_each(|(_, p)| self.pattern(p)),
             _ => {}
         }
     }
 
     fn expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Str(_) => {}
+            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(_) | Expr::Str(_) => {}
             Expr::Var(name) => self.use_name(name),
-            Expr::List(items, _) => items.iter().for_each(|e| self.expr(e)),
-            Expr::Unary(_, e) | Expr::Field(e, _) | Expr::Try(e) => self.expr(e),
+            Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| self.expr(e)),
+            Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => self.expr(e),
             Expr::Binary(_, a, b)
             | Expr::And(a, b)
             | Expr::Or(a, b)
@@ -219,7 +226,7 @@ impl Resolver {
                     }
                 }
             }
-            Expr::Record(_, fields, base) => {
+            Expr::Record(_, fields, base, _) => {
                 fields.iter().for_each(|(_, e)| self.expr(e));
                 if let Some(base) = base {
                     self.expr(base);
@@ -258,7 +265,7 @@ pub fn free_names(def: &FnDef) -> Vec<Rc<str>> {
 fn walk_block(block: &Block, add: &mut impl FnMut(&Rc<str>)) {
     for stmt in &block.stmts {
         match &stmt.kind {
-            StmtKind::Let(_, _, value, _) => walk(value, add),
+            StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => walk(value, add),
             StmtKind::Fn(def) => walk_block(&def.body, add),
             StmtKind::Assign(target, _, value) => {
                 match target {
@@ -280,8 +287,8 @@ fn walk_block(block: &Block, add: &mut impl FnMut(&Rc<str>)) {
 fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
     match expr {
         Expr::Var(name) => add(name),
-        Expr::List(items, _) => items.iter().for_each(|e| walk(e, add)),
-        Expr::Unary(_, e) | Expr::Field(e, _) | Expr::Try(e) => walk(e, add),
+        Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| walk(e, add)),
+        Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => walk(e, add),
         Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Range(a, b) | Expr::Index(a, b) => {
             walk(a, add);
             walk(b, add);
@@ -318,7 +325,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
                 }
             }
         }
-        Expr::Record(_, fields, base) => {
+        Expr::Record(_, fields, base, _) => {
             fields.iter().for_each(|(_, e)| walk(e, add));
             if let Some(base) = base {
                 walk(base, add);
@@ -328,6 +335,6 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
             walk(subject, add);
             arms.iter().for_each(|arm| walk(&arm.body, add));
         }
-        Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Str(_) => {}
+        Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(_) | Expr::Str(_) => {}
     }
 }

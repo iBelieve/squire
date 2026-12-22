@@ -85,16 +85,23 @@ interface virtqueue {
 /// links this import to the kernel with a device's name (`device <- kernel
 /// virtio-rng`). A device has one driver at a time.
 ///
+/// The import says which device it is for, by the device's ID, and the
+/// kernel links it to no other: `@external-id("virtio:rng")` in WIT, `use
+/// squire:virtio/Device for "virtio:rng"` in Squire. The IDs are
+/// `virtio:net`, `virtio:blk`, `virtio:console`, `virtio:rng` and
+/// `virtio:input`. A driver for two devices imports this twice, under
+/// names of its own (`import tablet: device`; `as Tablet` in Squire).
+/// The next line has the Squire compiler refuse an import without an ID:
+///
+/// needs-id: virtio:rng
+///
 /// The kernel drives the virtio-mmio transport itself: resetting the
 /// device, agreeing on features, and setting up its queues. The driver
-/// sees the device's own part: its type, features, configuration and
-/// queues. When the driver is gone, the kernel resets the device before it
-/// frees any buffer the device still had.
+/// sees the device's own part: its features, configuration and queues. When
+/// the driver is gone, the kernel resets the device before it frees any
+/// buffer the device still had.
 interface device {
   use virtqueue.{queue};
-
-  /// The virtio device type, such as 4 for an entropy source.
-  device-type: func() -> u32;
 
   /// The device-specific feature bits it offers (bits 0 to 23).
   features: func() -> u64;
@@ -167,17 +174,4 @@ interface gpu {
   /// chain in flight). An error with the reply's type if the device
   /// refused, such as for a resource that does not exist.
   attach-backing: func(resource-id: u32, backing: borrow<backing>) -> result<_, string>;
-}
-
-/// A virtio driver: a component that gets a virtio device and nothing else
-/// from the kernel, except the console to log on.
-world driver {
-  import squire:console/console@0.1.0;
-  import device;
-}
-
-/// A GPU's driver: a virtio driver, with the GPU's memory too.
-world gpu-driver {
-  include driver;
-  import gpu;
 }
