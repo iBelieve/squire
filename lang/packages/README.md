@@ -14,3 +14,5 @@ they use, and check that both print the same.
 - `http`: the tests of [`lib/http`](../../lib/http): what it makes of URLs
   and of responses, whole, cut anywhere, and broken.
 - `text`: a library with a module in a folder.
+- `rust`: a service with a Rust crate of its own, which mkimage joins with
+  it (`tools/mkimage/src/squire.rs`, whose tests run it).
