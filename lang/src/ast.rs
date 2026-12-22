@@ -536,6 +536,9 @@ pub struct Param {
     /// `own name: T`: the function takes the resource for good, rather
     /// than borrowing it for the call.
     pub own: bool,
+    /// The function changes the Bytes it is lent, which so must be ones the
+    /// caller can change. Only a layout's `write_to` does (`crate::layout`).
+    pub changes: bool,
 }
 
 /// A type as written: `Int`, `List<Str>`, `fn(Int) -> Bool`.

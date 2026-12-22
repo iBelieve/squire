@@ -11,8 +11,17 @@ pub record Attribute {
 
 let MAGIC = u32(0xea020000)
 
-/// The size of an entry without its name.
-let HEAD = 16
+/// An entry on the disk: the rest of its name follows.
+record Head le {
+    name_length: U8 at 0
+    /// Which of PREFIXES the name starts with.
+    prefix: U8 at 1
+    value_at: U16 at 2
+    /// The inode that has the value, or 0 if it is in this block.
+    value_inode: U32 at 4
+    value_length: U32 at 8
+    hash: U32 at 12
+}
 
 /// The header of a block of attributes, and of those in an inode.
 let BLOCK_HEADER = 32
@@ -58,18 +67,18 @@ fn parse(area: Bytes, first: Int) -> Result<List<Attribute>, Str> {
     var found = []
     var at = first
     while at + 4 <= area.len() && area.u32_le(at) != 0 {
-        if at + HEAD > area.len() {
+        if at + Head.size() > area.len() {
             return damaged()
         }
-        let prefix = PREFIXES.get(int(area[at + 1]))
-        let name_end = at + HEAD + int(area[at])
-        let value_at = int(area.u16_le(at + 2))
-        let in_other_inode = area.u32_le(at + 4) != 0
-        let value_end = value_at + int(area.u32_le(at + 8))
-        if name_end > area.len() || value_end > area.len() || in_other_inode {
+        let head = Head.from_bytes(area, at)?
+        let name_at = at + Head.size()
+        let name_end = name_at + int(head.name_length)
+        let value_at = int(head.value_at)
+        let value_end = value_at + int(head.value_length)
+        if name_end > area.len() || value_end > area.len() || head.value_inode != 0 {
             return damaged()
         }
-        match (prefix, area.slice(at + HEAD, name_end).utf8()) {
+        match (PREFIXES.get(int(head.prefix)), area.slice(name_at, name_end).utf8()) {
             (Some(start), Some(rest)) => found.push(Attribute {
                 name: start + rest,
                 value: area.slice(value_at, value_end),

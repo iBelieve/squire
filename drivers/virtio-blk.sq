@@ -33,8 +33,11 @@ let SECTOR = 512
 // holds.
 let MAX_SECTORS = 128
 
-// The header's size: the type (4 bytes), 4 reserved, the sector (8).
-let HEADER = 16
+// What a request starts with: its type, 4 reserved bytes, and the sector.
+record Header le {
+    kind: U32 at 0
+    sector: U64 at 8
+}
 
 // Request types.
 let READ = 0
@@ -98,7 +101,7 @@ fn open() -> Result<Disk, Str> {
         sectors: capacity(),
         read_only: features & HAS_READ_ONLY != u64(0),
         can_flush: features & HAS_FLUSH != u64(0),
-        buffers: [Dma.allocate(u32(HEADER))?, Dma.allocate(u32(1))?, Dma.allocate(u32(MAX_SECTORS * SECTOR))?],
+        buffers: [Dma.allocate(u32(Header.size()))?, Dma.allocate(u32(1))?, Dma.allocate(u32(MAX_SECTORS * SECTOR))?],
     }
     let access = if disk.read_only { ", read-only" } else { "" }
     let cache = if disk.can_flush { "" } else { ", no flush (writes are durable at once)" }
@@ -136,16 +139,13 @@ fn Disk.request(self, kind: Int, sector: U64, size: Int, new: Bytes) -> Result<B
     let status = buffers.pop()
     let header = buffers.pop()
 
-    var head = bytes(HEADER)
-    head.set_le(0, u32(kind))
-    head.set_le(8, sector)
-    header.write(u32(0), head)
+    header.write(u32(0), Header { kind: u32(kind), sector: sector }.to_bytes())
     status.write(u32(0), bytes([u8(0xff)]))
     if kind == WRITE {
         data.write(u32(0), new)
     }
 
-    var chain = [Part { buffer: header, len: u32(HEADER), device_writes: false }]
+    var chain = [Part { buffer: header, len: u32(Header.size()), device_writes: false }]
     // A flush has no data, so its chain leaves that buffer out.
     var unused: List<Buffer> = []
     if size > 0 {

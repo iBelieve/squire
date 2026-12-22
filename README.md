@@ -113,6 +113,18 @@ provide Todos {
 
 The build generates the interface's WIT from the block ([`wit/gen/squire-todo.wit`](wit/gen/squire-todo.wit), checked in), so a component in any language can import it. A file can also name a hand-written WIT world on its first line instead (`world squire:console/app`), and define a function for each function the world exports.
 
+A record can say where its fields are in binary data, such as a disk's structures or a device's requests: `le` or `be` is the order of its numbers' bytes, and each field has a place.
+
+```
+record Extent le {
+    block: U32 at 0
+    length: U16 at 4
+    start: U32 at 8
+}
+```
+
+A field is a sized integer (or an `Int`, 8 bytes) at a byte, or `Bytes` in a range of them (`uuid: Bytes at 0x68..0x78`). Fields cannot overlap, and bytes with no field can lie between them. Such a record has four functions: `Extent.from_bytes(raw, at)` is the one that starts at byte `at` of `raw`, or an `Err` if it does not fit there; `extent.write_to(raw, at)` writes its fields into `raw` and leaves the bytes between them as they are; `extent.to_bytes()` makes new Bytes, with zeros there; and `Extent.size()` is where its last field ends. [`lang/src/layout.rs`](lang/src/layout.rs) writes them as Squire code, so the interpreter and the compiler run the same.
+
 Configuration is written in Squire's **data files**, `.sqd`. One is data only, with no code to run, and its schema is an ordinary Squire record, whose fields can have defaults (as they can in any program):
 
 ```

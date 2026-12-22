@@ -17,3 +17,9 @@ pub fn half_way(a: Point, b: Point) -> Point {
     let sum = a.plus(b)
     Point { x: sum.x / 2, y: sum.y / 2 }
 }
+
+/// A point as other programs store it.
+pub record Stored be {
+    x: S32 at 0
+    y: S32 at 4
+}

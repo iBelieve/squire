@@ -5,7 +5,7 @@ use test:abi/Host
 use @/shapes/{Shape, Named, describe as describe_shape, area}
 use @/shapes/round/Circle
 use @/counts/{next, times, Tally, limits}
-use geometry/{Point, origin, Corner as Bend, middle}
+use geometry/{Point, origin, Corner as Bend, Stored, middle}
 use text/{shout, Padded}
 
 record Unit { n: Int }
@@ -34,6 +34,9 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     let Point { x, y: up } = p
     for Point { x: across, .. } in [origin, p] { print(across, up + x) }
     print(times([p, origin, p]), Set.from([p, p].iter()).len())
+    var raw = Stored { x: 1, y: -2 }.to_bytes()
+    Stored { x: 3, y: 4 }.write_to(raw, 0)
+    print(raw, Stored.from_bytes(raw, 0)?, Stored.from_bytes(raw, 1), Stored.size())
     match args.get(1) {
         Some(text) => Err(shout(text)),
         None => Ok(nil),

@@ -10,6 +10,7 @@
 //!            "(" params ")" ["->" type] block       (with TYPE: a method if self is
 //!                                                     first, else a static function)
 //!          | "record" NAME "{" {NAME ":" type ","} "}"
+//!          | "record" NAME ("le" | "be") "{" {NAME ":" type "at" INT [".." INT] ","} "}"
 //!          | ("class" | "resource") NAME "{" {["let" | "var"] NAME ":" type ","} "}"
 //!          | "enum" NAME "{" {NAME ["(" type ")" | "{" {NAME ":" type ","} "}"] ","} "}"
 //!          | "trait" NAME "{" {method [block] ","} "}"
@@ -52,6 +53,7 @@ use crate::ast::{
     Arm, At, BinOp, Block, Expr, FieldsPattern, FnDef, Holds, ImplDef, Mutable, Param, Pattern, Piece, Stmt,
     StmtKind, Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
+use crate::layout::{self, Order};
 use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex, lex_from};
 use std::cell::OnceCell;
 use std::rc::Rc;
@@ -63,6 +65,27 @@ pub const MAX_NESTING: u32 = 64;
 /// Parse `source` as a program: a block without the braces.
 pub fn parse(source: &str) -> Result<Block, SyntaxError> {
     parse_file(source, 1, false)
+}
+
+/// The functions in `source`, which [`layout::functions`] wrote for a record
+/// on line `line`.
+fn layout_functions(source: &str, line: u32) -> Parsed<Vec<Rc<FnDef>>> {
+    let block = parse_file(source, line, false)?;
+    let functions = block.stmts.into_iter().filter_map(|stmt| match stmt.kind {
+        StmtKind::Fn(def) => Some(def),
+        _ => None,
+    });
+    Ok(functions
+        .map(|mut def| {
+            if def.method_name() == "write_to" {
+                let def = Rc::get_mut(&mut def).expect("just made");
+                for param in &mut def.params {
+                    param.changes = &*param.name == layout::CHANGED;
+                }
+            }
+            def
+        })
+        .collect())
 }
 
 /// Parse a file of a package, its first line being number `line` in the
@@ -77,6 +100,7 @@ pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<Block, Syntax
         no_record: false,
         locals: Vec::new(),
         shared,
+        made: Vec::new(),
     };
     let block = parser.stmts(&Tok::Eof)?;
     parser.expect(&Tok::Eof)?;
@@ -96,6 +120,8 @@ struct Parser<'a> {
     locals: Vec<Rc<str>>,
     /// Whether other files can use what this one marks `pub`.
     shared: bool,
+    /// The functions of the byte layout just parsed, to go after its record.
+    made: Vec<Rc<FnDef>>,
 }
 
 type Parsed<T> = Result<T, SyntaxError>;
@@ -213,7 +239,16 @@ impl Parser<'_> {
             if self.peek() == end || *self.peek() == Tok::Eof {
                 return Ok(Block { stmts });
             }
-            stmts.push(self.stmt()?);
+            let stmt = self.stmt()?;
+            let made = self.made.drain(..).map(|def| Stmt {
+                pos: stmt.pos,
+                end: stmt.end,
+                public: stmt.public,
+                kind: StmtKind::Fn(def),
+            });
+            let made: Vec<Stmt> = made.collect();
+            stmts.push(stmt);
+            stmts.extend(made);
             if !matches!(self.peek(), Tok::Newline | Tok::Semi) && self.peek() != end {
                 return Err(self.unexpected("the end of the line or ;"));
             }
@@ -387,6 +422,20 @@ impl Parser<'_> {
         let mut generics = Vec::new();
         let mut bounds = Vec::new();
         self.type_params(&mut generics, &mut bounds)?;
+        // `record Extent le { ... }`: its fields' places in Bytes.
+        let order = match self.peek() {
+            Tok::Ident(order) => Order::named(order),
+            _ => None,
+        };
+        if order.is_some() {
+            if !record || class || !generics.is_empty() {
+                return Err(
+                    self.wrong("only a plain record, with no type parameters, has a byte layout".into())
+                );
+            }
+            self.next();
+        }
+        let mut places = Vec::new();
         self.expect(&Tok::LBrace)?;
         let mut names: Vec<Rc<str>> = Vec::new();
         let mut fields = Vec::new();
@@ -410,7 +459,16 @@ impl Parser<'_> {
             names.push(item.clone());
             if record {
                 p.expect(&Tok::Colon)?;
-                fields.push((item.clone(), p.ty()?, Mutable(mutable)));
+                let ty = p.ty()?;
+                if order.is_some() {
+                    let place = p.place(&item, &ty, &places)?;
+                    places.push(place);
+                } else if matches!(p.peek(), Tok::Ident(at) if &**at == "at") {
+                    return Err(p.wrong(format!(
+                        "say the order of the numbers' bytes, for its fields to have places: record {name} le {{ ... }}, or be"
+                    )));
+                }
+                fields.push((item.clone(), ty, Mutable(mutable)));
                 if p.eat(&Tok::Assign) {
                     defaults.push((item, p.expr()?));
                 }
@@ -444,6 +502,12 @@ impl Parser<'_> {
             Ok(())
         })?;
         let end = self.tokens[self.at - 1].pos + 1;
+        if let Some(order) = order {
+            if places.is_empty() {
+                return Err(self.wrong(format!("{name} has no fields, so it has no byte layout")));
+            }
+            self.made = layout_functions(&layout::functions(&name, order, &places), pos.line)?;
+        }
         Ok(Rc::new(TypeDef {
             name,
             generics,
@@ -461,6 +525,62 @@ impl Parser<'_> {
             source: self.source[start..end].into(),
             pos,
         }))
+    }
+
+    /// Where the field `name` of a byte layout is, after its type `ty`:
+    /// `at 4`, or `at 8..24` for Bytes. `others` are the fields before it.
+    fn place(&mut self, name: &Rc<str>, ty: &TypeExpr, others: &[layout::Field]) -> Parsed<layout::Field> {
+        let Some(holds) = layout::Holds::of(ty) else {
+            return Err(self.wrong(format!(
+                "a field of a byte layout is an integer or Bytes: {name} is neither"
+            )));
+        };
+        if !matches!(self.peek(), Tok::Ident(at) if &**at == "at") {
+            return Err(self.unexpected(&format!("at, and the byte {name} is at")));
+        }
+        self.next();
+        let start = self.offset()?;
+        let end = match holds {
+            layout::Holds::Number(width) => start.saturating_add(u64::from(width.bits() / 8)),
+            layout::Holds::Bytes => {
+                if !self.eat(&Tok::DotDot) {
+                    return Err(self.unexpected(&format!(
+                        "where {name} ends, like at {start}..{}",
+                        start.saturating_add(16)
+                    )));
+                }
+                self.offset()?
+            }
+        };
+        if end > layout::MAX_SIZE {
+            return Err(self.wrong(format!(
+                "{name} ends past {}, the most Bytes can hold",
+                layout::MAX_SIZE
+            )));
+        }
+        if end <= start {
+            return Err(self.wrong(format!("{name} has no bytes: its range is empty")));
+        }
+        if let Some(other) = others.iter().find(|o| start < o.bytes.end && o.bytes.start < end) {
+            return Err(self.wrong(format!(
+                "{name} (bytes {start}..{end}) overlaps {} (bytes {}..{})",
+                other.name, other.bytes.start, other.bytes.end
+            )));
+        }
+        Ok(layout::Field {
+            name: name.clone(),
+            holds,
+            bytes: start..end,
+        })
+    }
+
+    /// A byte's number in a layout.
+    fn offset(&mut self) -> Parsed<u64> {
+        let Tok::Int(at) = *self.peek() else {
+            return Err(self.unexpected("a byte's number"));
+        };
+        self.next();
+        Ok(at)
     }
 
     /// Items up to `end`, which this eats, each parsed by `item`, separated
@@ -608,7 +728,12 @@ impl Parser<'_> {
             } else {
                 None
             };
-            params.push(Param { name, ty, own });
+            params.push(Param {
+                name,
+                ty,
+                own,
+                changes: false,
+            });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -1391,6 +1516,7 @@ impl Parser<'_> {
                         no_record: false,
                         locals: self.locals.clone(),
                         shared: false,
+                        made: Vec::new(),
                     };
                     // The string is closed: more lines cannot finish its code.
                     let complete = |e: SyntaxError| SyntaxError {
@@ -1460,6 +1586,7 @@ fn builtin_value(expr: At<Expr>) -> At<Expr> {
         name,
         ty: None,
         own: false,
+        changes: false,
     });
     let def = FnDef {
         name: None,

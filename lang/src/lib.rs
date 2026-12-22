@@ -56,6 +56,7 @@ pub mod dupes;
 pub mod effects;
 pub mod export;
 pub mod interp;
+pub mod layout;
 pub mod lexer;
 pub mod module;
 pub mod package;

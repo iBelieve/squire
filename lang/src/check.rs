@@ -100,6 +100,8 @@ pub struct Global {
     /// For a function, which parameters are `own`: it takes those
     /// resources for good.
     pub owns: Rc<[bool]>,
+    /// For a function, the parameter whose Bytes it changes, if any.
+    pub changes: Option<usize>,
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -385,6 +387,8 @@ struct Local {
     /// An `own` parameter: the function owns what it holds, so a list in
     /// it may change.
     own: bool,
+    /// A parameter whose Bytes the function changes for its caller.
+    changes: bool,
     /// The list (or Bytes) in it is lent: a plain parameter's, or an item
     /// of a list that can change. It cannot change here, but it may
     /// change later through another name, so it cannot be kept.
@@ -454,6 +458,7 @@ impl Local {
             used: false,
             changed: false,
             own: false,
+            changes: false,
             lends_list: None,
             captured: None,
             uses_lent: None,
@@ -1250,6 +1255,7 @@ impl Checker {
                             uses: BTreeSet::new(),
                             static_fn: false,
                             owns: Rc::new([]),
+                            changes: None,
                         },
                     );
                 }
@@ -2632,6 +2638,7 @@ impl Checker {
                         uses: BTreeSet::new(),
                         static_fn: false,
                         owns: Rc::new([]),
+                        changes: None,
                     },
                 );
             }
@@ -2862,6 +2869,7 @@ impl Checker {
                     let global = self.globals.get_mut(name).expect("defined");
                     global.static_fn = def.is_static();
                     global.owns = def.params.iter().map(|p| p.own).collect();
+                    global.changes = def.params.iter().position(|p| p.changes);
                 } else if def.params.iter().any(|p| p.own) {
                     return Err("only top-level functions take own parameters".into());
                 }
@@ -3383,6 +3391,7 @@ impl Checker {
                     uses,
                     static_fn: false,
                     owns: Rc::new([]),
+                    changes: None,
                 },
             );
         }
@@ -5166,6 +5175,7 @@ impl Checker {
             }
             let mut local = Local::new(ty.clone(), Kind::Let, !param.own, line);
             local.own = param.own;
+            local.changes = param.changes;
             if !param.own {
                 local.lends_list = Some(Lender::Caller);
             }
@@ -6521,6 +6531,9 @@ impl Checker {
             self.list_may_change(receiver)?;
             self.not_walked(receiver)?;
         }
+        if let Some(i) = self.globals.get(method).and_then(|g| g.changes) {
+            self.list_may_change(all[i])?;
+        }
         Ok((**ret).clone())
     }
 
@@ -6778,7 +6791,10 @@ impl Checker {
         };
         let Some(last) = path.iter().rposition(|f| &**f != "[]") else {
             let kind = self.kind_at(&root);
-            if self.local_at(&root).is_some_and(|(_, local)| local.own) {
+            if self
+                .local_at(&root)
+                .is_some_and(|(_, local)| local.own || local.changes)
+            {
                 return Ok(None);
             }
             return Ok(match self.kind_of(&root) {
