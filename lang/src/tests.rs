@@ -1999,6 +1999,113 @@ fn classes() {
 }
 
 #[test]
+fn byte_layouts() {
+    let extent = "record Extent le { block: U32 at 0, length: U16 at 4 }";
+    let e = "let e = Extent { block: 1, length: 2 }";
+    assert_eq!(
+        eval(&[extent, e, "e.to_bytes()"]),
+        ["bytes([0x01, 0x00, 0x00, 0x00, 0x02, 0x00]) : Bytes"]
+    );
+    // The Bytes it writes into have to be ones that can change.
+    let last = |lines: &[&str]| eval(lines).pop().unwrap();
+    assert_eq!(
+        last(&[extent, e, "let b = bytes(6)", "e.write_to(b, 0)"]),
+        "type error: b is not a var, so the Bytes in it cannot change: define it with var b = ..., take it with own, or change a copy: var copy = bytes(b)"
+    );
+    assert!(last(&[extent, "fn put(e: Extent, b: Bytes) { e.write_to(b, 0) }"]).contains("b is not a var"));
+    // Defined again without a layout, it loses the functions, unless code
+    // uses them.
+    let plain = "record Extent { start: U32 }";
+    assert_eq!(
+        last(&[extent, plain, "Extent.size()"]),
+        "type error: Extent has no static function size: fn Extent.size(...) defines one"
+    );
+    assert_eq!(
+        last(&[extent, "fn f() -> Int { Extent.size() }", plain]),
+        "type error: Extent.size would go, its type no longer having a byte layout, but f uses it: redefine it too, in the same input"
+    );
+    assert_eq!(
+        eval(&[
+            extent,
+            "record Extent be { start: U16 at 2 }",
+            "Extent { start: 1 }.to_bytes()"
+        ]),
+        ["bytes([0x00, 0x00, 0x00, 0x01]) : Bytes"]
+    );
+    // Code that lends it Bytes that cannot change does not keep doing so.
+    assert_eq!(
+        last(&[
+            "record E { a: U32 }",
+            "fn E.write_to(self, raw: Bytes, at: Int) -> Nil { print(self.a, raw, at) }",
+            "let b = bytes(4)",
+            "fn f() { E { a: 1 }.write_to(b, 0) }",
+            "record E le { a: U32 at 0 }",
+        ]),
+        "type error: E.write_to would change the Bytes it is given, but f uses it: redefine it too, in the same input"
+    );
+    // Its functions are taken.
+    assert!(
+        last(&[&format!("{extent}; fn Extent.size() -> Int {{ 1 }}")])
+            .contains("Extent.size is defined twice"),
+    );
+}
+
+#[test]
+fn byte_layout_errors() {
+    let error = |source: &str| crate::parser::parse(source).unwrap_err().to_string();
+    for (source, message) in [
+        (
+            "record R { a: U8 at 0 }",
+            "say the order of the numbers' bytes, for its fields to have places: record R le { ... }, or be",
+        ),
+        (
+            "record R le { a: U8 }",
+            "expected at, and the byte a is at, found }",
+        ),
+        ("record R le { a: U8 at x }", "expected a byte's number, found x"),
+        (
+            "record R le { a: Str at 0 }",
+            "a field of a byte layout is an integer or Bytes: a is neither",
+        ),
+        (
+            "record R le { a: Bytes at 4 }",
+            "expected where a ends, like at 4..20, found }",
+        ),
+        (
+            "record R le { a: Bytes at 4..4 }",
+            "a has no bytes: its range is empty",
+        ),
+        (
+            "record R le { a: U32 at 0, b: U8 at 3 }",
+            "b (bytes 3..4) overlaps a (bytes 0..4)",
+        ),
+        (
+            "record R le { a: U8 at 1048576 }",
+            "a ends past 1048576, the most Bytes can hold",
+        ),
+        (
+            "record R le { a: U8 at 0xffff_ffff_ffff_ffff }",
+            "a ends past 1048576, the most Bytes can hold",
+        ),
+        ("record R le { }", "R has no fields, so it has no byte layout"),
+        (
+            "record R<T> le { a: U8 at 0 }",
+            "only a plain record, with no type parameters, has a byte layout",
+        ),
+        (
+            "class R le { a: U8 at 0 }",
+            "only a plain record, with no type parameters, has a byte layout",
+        ),
+        (
+            "enum R le { A }",
+            "only a plain record, with no type parameters, has a byte layout",
+        ),
+    ] {
+        assert_eq!(error(source), format!("line 1: {message}"), "{source}");
+    }
+}
+
+#[test]
 fn class_errors() {
     let counter = "class Counter { name: Str, var count: Int }";
     let new = "fn Counter.new(name: Str) -> Counter { Counter { name, count: 0 } }";
@@ -2139,6 +2246,67 @@ fn static_functions() {
             "let Point = 3",
         ]),
         ["Point : Int"]
+    );
+}
+
+#[test]
+fn while_let_loops_while_the_pattern_fits() {
+    let next = "fn next(n: Int) -> Option<Int> { if n < 3 { Some(n) } else { None } }";
+    let run = |code: &str| eval(&[next, code]);
+    assert_eq!(
+        run("{ var n = 0; while let Some(x) = next(n) { n = x + 1 }; n }"),
+        ["3 : Int"]
+    );
+    // A pattern that always fits would never end the loop.
+    assert_eq!(
+        run("while let x = next(0) { print(x) }"),
+        [
+            "type error: this pattern fits every Option<Int>, so the while let would never end: use while true, with a let in it"
+        ]
+    );
+    assert_eq!(
+        run("while let Ok(x) = next(0) { print(x) }"),
+        ["type error: Ok is a case of Result<_, _>, but this matches a Option<Int>"]
+    );
+    // The body's names, value and moves follow the rules of any loop's.
+    assert_eq!(
+        run("while let Some(x) = next(3) { }"),
+        ["type error: x is never used: use it, delete it, or name it _x"]
+    );
+    assert_eq!(
+        run("while let Some(x) = next(3) { x }"),
+        ["type error: the Int this gives is not used: use it, or drop it on purpose with let _ = ..."]
+    );
+    assert_eq!(
+        run("{ while let Some(x) = next(3) { print(x) }; x }"),
+        ["type error: x is not defined"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn next(own f: File) -> Option<Int> { None }",
+            "fn f() { let f = File { name: \"x\" }; while let Some(n) = next(f) { print(n) } }"
+        ]),
+        [
+            "type error: f is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
+        ]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn next(own f: File) -> Option<Int> { None }",
+            "fn f() { let f = File { name: \"x\" }; while let Some(_) = next(f) { return }; print(f.name) }"
+        ]),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
+    // What it matches in a field is lent to the body.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "resource Holder { var file: Option<File> }",
+            "fn Holder.f(self) { while let Some(_) = self.file { self.file = None } }"
+        ]),
+        ["type error: self.file is lent to this while let, so it cannot be changed in it"]
     );
 }
 
@@ -2471,6 +2639,30 @@ fn ownership_holes_stay_closed() {
             "type error: f is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
         ]
     );
+    // It has moved what it moves, however soon the loop ends.
+    assert_eq!(
+        eval(&[
+            FILE,
+            "fn done(own f: File) -> Bool { false }",
+            "fn f() { let f = File { name: \"x\" }; while done(f) { return }; print(f.name) }"
+        ]),
+        ["type error: f was moved on line 1, so it cannot be used after that"]
+    );
+    // A break in a loop's head leaves the loop around it.
+    for head in [
+        "let Some(_) = if true { drop(f); break } else { Some(1) }",
+        "if true { drop(f); break } else { true }",
+    ] {
+        assert_eq!(
+            eval(&[
+                FILE,
+                &format!(
+                    "fn f() {{ let f = File {{ name: \"x\" }}; while true {{ while {head} {{ print(1) }}; return }}; print(f.name) }}"
+                ),
+            ]),
+            ["type error: f was moved on line 1, so it cannot be used after that"]
+        );
+    }
     // A lent value of a type found out later still cannot escape.
     assert_eq!(
         eval(&[

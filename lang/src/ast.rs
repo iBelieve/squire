@@ -66,6 +66,9 @@ pub enum Expr {
     Block(Block),
     If(Box<At<Expr>>, Block, Option<Box<At<Expr>>>),
     While(Box<At<Expr>>, Block),
+    /// `while let pattern = value { ... }`: works out the value each time
+    /// round, and ends the first time it does not fit the pattern.
+    WhileLet(Box<At<Pattern>>, Box<At<Expr>>, Block),
     For(Rc<str>, Box<At<Expr>>, Rc<Block>),
     Fn(Rc<FnDef>),
     /// `"a {x} b"`.
@@ -291,6 +294,20 @@ pub struct Block {
     pub stmts: Vec<Stmt>,
 }
 
+/// `fake Egress { ... }`: what stands in for an imported interface in a
+/// file's tests ([`crate::testing`]).
+#[derive(Debug)]
+pub struct Fake {
+    /// The interface, as the file calls it.
+    pub name: Rc<str>,
+    pub pos: Pos,
+    /// The line it ends on.
+    pub end: u32,
+    /// The state, types and functions in it, the functions named as they
+    /// are called (`Egress.connect`).
+    pub stmts: Vec<Stmt>,
+}
+
 /// A statement, where it starts and the line it ends on.
 #[derive(Debug)]
 pub struct Stmt {
@@ -504,6 +521,9 @@ pub struct FnDef {
     /// The built-in it stands for, if it was written as only its name:
     /// `u32` in `xs.iter().map(u32)`.
     pub builtin: Option<Rc<str>>,
+    /// Its type's byte layout gives it (`crate::layout`): it goes when the
+    /// type is defined again.
+    pub layout: bool,
 }
 
 impl FnDef {
@@ -540,6 +560,9 @@ pub struct Param {
     /// `own name: T`: the function takes the resource for good, rather
     /// than borrowing it for the call.
     pub own: bool,
+    /// The function changes the Bytes it is lent, which so must be ones the
+    /// caller can change. Only a layout's `write_to` does (`crate::layout`).
+    pub changes: bool,
 }
 
 /// A type as written: `Int`, `List<Str>`, `fn(Int) -> Bool`.
@@ -708,7 +731,7 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
                 go(otherwise, visit);
             }
         }
-        Expr::While(cond, body) => {
+        Expr::While(cond, body) | Expr::WhileLet(_, cond, body) => {
             go(cond, visit);
             walk(body, into_fns, visit);
         }
