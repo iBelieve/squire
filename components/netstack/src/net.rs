@@ -4,7 +4,7 @@
 //! there for frames, takes them in, and wakes the others, which look
 //! whether theirs came. When it returns, another one takes over.
 
-use crate::stack::{Link, Settings, Stack};
+use crate::stack::{Link, Listener as Port, Settings, Stack};
 use smoltcp::iface::SocketHandle;
 use smoltcp::wire::Ipv4Address;
 use std::cell::{Cell, RefCell};
@@ -112,6 +112,12 @@ impl<L: Link> Net<L> {
         self.until(|stack| stack.tcp_established(handle) != Ok(false))
             .await?;
         self.stack.borrow_mut().tcp_established(handle)
+    }
+
+    /// A connection that came in to `port`, after waiting for one.
+    pub async fn tcp_accept(&self, port: &RefCell<Port>) -> Result<Option<SocketHandle>, String> {
+        self.until(|stack| stack.tcp_called(&port.borrow())).await?;
+        self.stack.borrow_mut().tcp_accept(&mut port.borrow_mut())
     }
 
     /// Whether the connection has room to send, or cannot any more, after
