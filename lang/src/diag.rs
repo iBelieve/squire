@@ -615,6 +615,8 @@ static CODES: &[Code] = &[
             "would change type from",
             "would change, but",
             "would go, its trait no longer having it",
+            "would go, its type no longer having a byte layout",
+            "would change the Bytes it is given",
         ],
     },
     Code {

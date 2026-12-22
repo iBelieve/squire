@@ -11,36 +11,44 @@ pub record Entry {
     kind: Kind,
 }
 
-/// The size of an entry without its name.
-let HEAD = 8
+/// An entry on the disk: its name follows.
+record Head le {
+    /// 0 if the entry is unused.
+    inode: U32 at 0
+    /// From its start to the next entry's.
+    size: U16 at 4
+    name_length: U8 at 6
+    kind: U8 at 7
+}
 
-/// Where an entry of a block starts and ends, and its name's length. It is
-/// unused if its inode is 0.
+/// An entry of a block, where its name is there, and where the entry ends.
 record Place {
-    inode: Int,
-    at: Int,
-    name_length: Int,
+    head: Head,
+    name_at: Int,
+    name_end: Int,
     end: Int,
 }
 
-fn place(block: Bytes, at: Int) -> Result<Place, Str> {
-    if at + HEAD <= block.len() {
-        let place = Place {
-            inode: int(block.u32_le(at)),
-            at: at,
-            name_length: int(block[at + 6]),
-            end: at + int(block.u16_le(at + 4)),
-        }
-        let least = at + HEAD + place.name_length
-        if place.end >= least && place.end <= block.len() && place.end % 4 == 0 {
-            return Ok(place)
-        }
-    }
+fn damaged<T>() -> Result<T, Str> {
     Err("the file system is damaged: a folder's entries make no sense")
 }
 
+fn place(block: Bytes, at: Int) -> Result<Place, Str> {
+    if at + Head.size() > block.len() {
+        return damaged()
+    }
+    let head = Head.from_bytes(block, at)?
+    let name_at = at + Head.size()
+    let name_end = name_at + int(head.name_length)
+    let end = at + int(head.size)
+    if end < name_end || end > block.len() || end % 4 != 0 {
+        return damaged()
+    }
+    Ok(Place { head: head, name_at: name_at, name_end: name_end, end: end })
+}
+
 fn Place.name(self, block: Bytes) -> Bytes {
-    block.slice(self.at + HEAD, self.at + HEAD + self.name_length)
+    block.slice(self.name_at, self.name_end)
 }
 
 /// The entries in `block`, one of a folder's, other than `.` and `..`.
@@ -50,7 +58,7 @@ pub fn entries(block: Bytes) -> Result<List<Entry>, Str> {
     while at < block.len() {
         let here = place(block, at)?
         at = here.end
-        if here.inode == 0 {
+        if here.head.inode == 0 {
             continue
         }
         let name = match here.name(block).utf8() {
@@ -63,7 +71,7 @@ pub fn entries(block: Bytes) -> Result<List<Entry>, Str> {
         if name == "" || name.contains("/") || name.contains("\0") {
             return Err("the file system is damaged: a folder has a name that cannot be one")
         }
-        found.push(Entry { name: name, inode: here.inode, kind: kind(int(block[here.at + 7])) })
+        found.push(Entry { name: name, inode: int(here.head.inode), kind: kind(int(here.head.kind)) })
     }
     Ok(found)
 }
@@ -73,8 +81,8 @@ pub fn inode_of(block: Bytes, name: Bytes) -> Result<Option<Int>, Str> {
     var at = 0
     while at < block.len() {
         let here = place(block, at)?
-        if here.inode != 0 && here.name_length == name.len() && here.name(block) == name {
-            return Ok(Some(here.inode))
+        if here.head.inode != 0 && int(here.head.name_length) == name.len() && here.name(block) == name {
+            return Ok(Some(int(here.head.inode)))
         }
         at = here.end
     }
@@ -92,15 +100,9 @@ fn kind(code: Int) -> Kind {
 
 /// For the tests: an entry `length` bytes long.
 fn entry(inode: Int, name: Str, length: Int, code: Int) -> Bytes {
-    var made = bytes(length)
-    made.set_le(0, u32(inode))
-    made.set_le(4, u16(length))
-    made[6] = u8(name.byte_len())
-    made[7] = u8(code)
-    for (i, b) in bytes(name).iter().enumerate() {
-        made[HEAD + i] = b
-    }
-    made
+    let head = Head { inode: u32(inode), size: u16(length), name_length: u8(name.byte_len()), kind: u8(code) }
+    let made = head.to_bytes() + bytes(name)
+    made + bytes(length - made.len())
 }
 
 test "a block's entries, without itself, its parent and what was deleted" {

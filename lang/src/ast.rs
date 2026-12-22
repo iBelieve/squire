@@ -521,6 +521,9 @@ pub struct FnDef {
     /// The built-in it stands for, if it was written as only its name:
     /// `u32` in `xs.iter().map(u32)`.
     pub builtin: Option<Rc<str>>,
+    /// Its type's byte layout gives it (`crate::layout`): it goes when the
+    /// type is defined again.
+    pub layout: bool,
 }
 
 impl FnDef {
@@ -557,6 +560,9 @@ pub struct Param {
     /// `own name: T`: the function takes the resource for good, rather
     /// than borrowing it for the call.
     pub own: bool,
+    /// The function changes the Bytes it is lent, which so must be ones the
+    /// caller can change. Only a layout's `write_to` does (`crate::layout`).
+    pub changes: bool,
 }
 
 /// A type as written: `Int`, `List<Str>`, `fn(Int) -> Bool`.
