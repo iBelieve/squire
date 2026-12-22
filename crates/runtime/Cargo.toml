@@ -21,7 +21,7 @@ sha2 = { version = "0.11.3", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 # Finding the shared core modules a component imports before compiling it
 # (the version Wasmtime itself uses).
-wasmparser = { version = "0.258.3", default-features = false, features = ["component-model"] }
+wasmparser = { version = "0.264.0", default-features = false, features = ["component-model"] }
 
 [dev-dependencies]
 # Host tests run on Wasmtime's std platform (the kernel brings its own), and
