@@ -775,7 +775,7 @@ mod tests {
 
     #[test]
     fn a_driver_can_have_two_devices() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
         let mut linker = Linker::new(&engine);
         link_to_device(&mut linker, "entropy", &RNG, Slot(0)).unwrap();
@@ -796,7 +796,7 @@ mod tests {
 
     #[test]
     fn a_device_links_only_to_an_import_for_it() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
         let imports = linkable_imports(&component);
         let link = |name: &str, device| (String::from(name), Provided::Device(device));
@@ -824,7 +824,7 @@ mod tests {
     /// start returns `start` (the body of a core function returning a
     /// pointer to its result), or of one without it.
     fn started(start: Option<&str>) -> Result<(), String> {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let wat = match start {
             Some(body) => alloc::format!(
                 r#"(component

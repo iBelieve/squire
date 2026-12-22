@@ -3,8 +3,8 @@
 # components the composition graph names to WebAssembly (with the Squire
 # files among them compiled by tools/mkimage), build the TypeScript apps
 # into components (tools/js/build.mjs), then have
-# tools/mkimage precompile the compiler (to native code and to Pulley) and
-# init and the services (to native code), and pack everything into a tar
+# tools/mkimage precompile the compiler, init and the services to native
+# code, and pack everything into a tar
 # archive the kernel gets as its initrd.
 #
 #   tools/build-image.sh [--wire] [out.img [PATH=FILE...]]

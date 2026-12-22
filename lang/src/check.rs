@@ -1764,12 +1764,6 @@ impl Checker {
         self.fns.last().map_or(self.top_own, |f| f.own)
     }
 
-    /// The node of the top-level code's effect: a module's makes sure it
-    /// never suspends.
-    pub fn top_effect(&self) -> u32 {
-        self.top_own
-    }
-
     /// Note that the code being checked calls something that suspends:
     /// the built-in `what`.
     pub fn suspends_here(&mut self, what: &str) -> Checked<()> {
@@ -1844,14 +1838,6 @@ impl Checker {
     /// `why`.
     pub fn must_not_suspend(&mut self, n: u32, why: &str) -> Checked<()> {
         self.effects.pin_never(n, why.into())
-    }
-
-    /// The effect of the function type `ty`, as a node, if it is one.
-    pub fn effect_of(&self, ty: &Ty) -> Option<u32> {
-        match self.resolve(ty) {
-            Ty::Fn(_, _, Eff::Node(n)) => Some(n),
-            _ => None,
-        }
     }
 
     /// Make effects `a` and `b` one.

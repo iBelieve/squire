@@ -235,7 +235,7 @@ fn main() -> Result<()> {
 }
 
 async fn measure(mut links: Links<()>) -> Result<()> {
-    let engine = Engine::new(&squire_engine::config())?;
+    let engine = Engine::new(&squire_engine::Tier::Optimized.config(None)?)?;
     let provider = Component::new(&engine, provider())?;
     let mut store = Store::new(&engine, ());
     store.set_epoch_deadline(u64::MAX);
