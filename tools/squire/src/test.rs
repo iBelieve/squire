@@ -241,6 +241,7 @@ impl Compiled {
         config.wasm_gc(true);
         config.wasm_function_references(true);
         config.wasm_exceptions(true);
+        config.wasm_multibyte_array_access(true);
         let engine = Engine::new(&config).map_err(|e| format!("{e:?}"))?;
         let module = Module::new(&engine, &wasm).map_err(|e| format!("compiling the tests: {e:?}"))?;
         Ok(Compiled { engine, module })

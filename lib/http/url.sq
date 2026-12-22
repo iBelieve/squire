@@ -1,0 +1,116 @@
+/// An `https` URL, taken apart.
+pub record Url {
+    /// In lower case.
+    host: Str,
+    port: U16,
+    /// From the first `/`, with the query; `/` if there is none.
+    path: Str,
+}
+
+/// `url` taken apart. Only `https` URLs: egress speaks nothing else.
+pub fn Url.parse(url: Str) -> Result<Url, Str> {
+    let scheme = "https://"
+    if !url.starts_with(scheme) {
+        return Err("{url}: only https:// URLs")
+    }
+    let rest = url.byte_slice(scheme.byte_len(), url.byte_len()).split("#")[0]
+    let end = path_start(rest)
+    let authority = rest.byte_slice(0, end)
+    let path = rest.byte_slice(end, rest.byte_len())
+    if authority.contains("@") {
+        return Err("{url}: no user names in URLs")
+    }
+    let parts = authority.split(":")
+    let given = match parts.len() {
+        1 => Some(u16(443)),
+        2 => parse_port(parts[1]),
+        _ => None,
+    }
+    let port = match given {
+        Some(n) => n,
+        None => { return Err("{url}: a bad port") }
+    }
+    if parts[0].byte_len() == 0 {
+        return Err("{url}: no host")
+    }
+    if path.chars().any(fn(c) { c <= ' ' || int(c) == 127 }) {
+        return Err("{url}: spaces or control characters in the path")
+    }
+    Ok(Url {
+        host: lower(parts[0]),
+        port: port,
+        path: if path.starts_with("/") { path } else { "/{path}" },
+    })
+}
+
+/// Where the path of `rest`, a URL after its scheme, starts: at a `/`, or
+/// at the `?` of a query with no path before it.
+fn path_start(rest: Str) -> Int {
+    let slash = rest.byte_find("/").unwrap_or(rest.byte_len())
+    min(slash, rest.byte_find("?").unwrap_or(rest.byte_len()))
+}
+
+fn parse_port(text: Str) -> Option<U16> {
+    match text.parse_int() {
+        Ok(n) => if n >= 0 && n <= 65535 { Some(u16(n)) } else { None },
+        Err(_) => None,
+    }
+}
+
+/// `text` with its ASCII letters in lower case.
+pub fn lower(text: Str) -> Str {
+    let out = StrBuilder()
+    for c in text {
+        out.push_char(c.to_ascii_lowercase())
+    }
+    out.to_str()
+}
+
+/// The GET request for it. The connection closes after the response.
+pub fn Url.request(self) -> Bytes {
+    let host = if self.port == u16(443) { self.host } else { "{self.host}:{self.port}" }
+    let lines = [
+        "GET {self.path} HTTP/1.1",
+        "Host: {host}",
+        "User-Agent: Squire",
+        "Accept: */*",
+        "Connection: close",
+        "",
+        "",
+    ]
+    bytes(lines.join("\r\n"))
+}
+
+test "a URL is taken apart" {
+    assert_eq(Url.parse("https://Example.com")?, Url { host: "example.com", port: 443, path: "/" })
+    assert_eq(Url.parse("https://h?q/r")?, Url { host: "h", port: 443, path: "/?q/r" })
+    assert_eq(
+        Url.parse("https://squire.test:8443/a/b?c=d#frag")?,
+        Url { host: "squire.test", port: 8443, path: "/a/b?c=d" },
+    )
+}
+
+test "a URL it cannot get is refused" {
+    for (url, why) in [
+        ("http://example.com", "only https:// URLs"),
+        ("example.com", "only https:// URLs"),
+        ("https://", "no host"),
+        ("https://u@h/", "no user names in URLs"),
+        ("https://h:x/", "a bad port"),
+        ("https://h:65536/", "a bad port"),
+        ("https://h:1:2/", "a bad port"),
+        ("https://h/a b", "spaces or control characters in the path"),
+    ] {
+        assert_eq(Url.parse(url), Err("{url}: {why}"))
+    }
+}
+
+test "a request names the host, and a port that is not 443" {
+    let rest = "User-Agent: Squire\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    for (url, start) in [
+        ("https://squire.test:8443/hello", "GET /hello HTTP/1.1\r\nHost: squire.test:8443"),
+        ("https://squire.test", "GET / HTTP/1.1\r\nHost: squire.test"),
+    ] {
+        assert_eq(Url.parse(url)?.request().utf8(), Some("{start}\r\n{rest}"))
+    }
+}

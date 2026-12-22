@@ -13,8 +13,6 @@ members = [
     "components/wasi-adapter",
     "components/netstack",
     "components/egress",
-    "crates/http",
-    "apps/fetch",
     "system/init",
     "system/shell",
     "system/store",
@@ -52,16 +50,15 @@ squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
 squire-virtio = { path = "crates/virtio" }
 squire-store = { path = "crates/store" }
-squire-http = { path = "crates/http" }
 
 # Wasmtime from Squire's fork: a release plus Squire's patches, such as
 # `Config::winch_callable`, so that the kernel can load code that Winch
 # compiled. Every crate Squire names that the fork builds comes from it, so
 # that there is one copy of each. See SQUIRE.md on the fork's branch.
 [patch.crates-io]
-wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-2" }
-cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-2" }
-winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-2" }
+wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-4" }
+cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-4" }
+winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-4" }
 
 [profile.dev]
 panic = "abort"
