@@ -48,9 +48,9 @@ static ENGINES: Once<Engines> = Once::new();
 
 // Wasmtime's platform interface for `no_std` embedders (declared in
 // wasmtime's `runtime/vm/sys/custom/capi.rs`; the C header is
-// `wasmtime-platform.h`). Without virtual memory it needs thread-local
-// storage (slot 0 for the runtime and slot 1 for component-model async
-// state), and for signals-based traps, `wasmtime_init_traps`. The kernel runs WebAssembly on one core and
+// `wasmtime-platform.h`). It needs thread-local storage (slot 0 for the
+// runtime and slot 1 for component-model async state), and for signals-based
+// traps, `wasmtime_init_traps`. The kernel runs WebAssembly on one core and
 // never from an interrupt handler, so plain globals will do. (Tasks switch
 // only where Wasmtime suspends a fiber, and Wasmtime saves and restores
 // both slots there.)
