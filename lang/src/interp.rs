@@ -776,8 +776,18 @@ impl Interp {
 
     /// `expr`'s value, moved out of the variable that holds it if it is a
     /// resource: the variable will not be read again (the checker made
-    /// sure), and is not dropped when its scope ends.
+    /// sure), and is not dropped when its scope ends. If it is a field of
+    /// the variable, what else that holds still is.
     async fn take(&self, expr: &Expr, env: &Option<Env>) -> Eval {
+        if let Expr::Field(..) = expr {
+            let value = self.expr(expr, env).await?;
+            if value.holds_resource()
+                && let Some((name, path)) = field_path(expr)
+            {
+                change_local(name, env, |slot| *slot = without(slot, &path));
+            }
+            return Ok(value);
+        }
         let Expr::Var(name) = expr else {
             return self.expr(expr, env).await;
         };
@@ -2077,6 +2087,74 @@ fn is_owned(name: &str, env: &Option<Env>) -> bool {
         scope = s.parent.as_deref();
     }
     false
+}
+
+/// The variable that the field `expr` is in, and the way to it from there:
+/// `x` and `a`, `b` for `x.a.b`.
+fn field_path(expr: &Expr) -> Option<(&str, Vec<&str>)> {
+    match expr {
+        Expr::Var(name) => Some((name, Vec::new())),
+        Expr::Field(base, field) => {
+            let (name, mut path) = field_path(base)?;
+            path.push(field);
+            Some((name, path))
+        }
+        _ => None,
+    }
+}
+
+/// Run `change` on the local variable `name` in `env`.
+fn change_local(name: &str, env: &Option<Env>, change: impl FnOnce(&mut Value)) {
+    let mut scope = env.as_deref();
+    while let Some(s) = scope {
+        if let Some((_, slot)) = s.vars.borrow_mut().iter_mut().find(|(n, _)| &**n == name) {
+            return change(slot);
+        }
+        scope = s.parent.as_deref();
+    }
+}
+
+/// The record or tuple `value` with nothing in the field at `path`.
+fn without(value: &Value, path: &[&str]) -> Value {
+    let Some((field, rest)) = path.split_first() else {
+        return Value::Nil;
+    };
+    match value {
+        Value::Record(record) => Value::Record(Rc::new(Record {
+            name: record.name.clone(),
+            fields: record
+                .fields
+                .iter()
+                .map(|(f, v)| {
+                    (
+                        f.clone(),
+                        if **f == **field {
+                            without(v, rest)
+                        } else {
+                            v.clone()
+                        },
+                    )
+                })
+                .collect(),
+            owns: record.owns,
+        })),
+        Value::Tuple(tuple) => Value::Tuple(Rc::new(crate::value::Tuple {
+            parts: tuple
+                .parts
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    if i.to_string() == **field {
+                        without(v, rest)
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect(),
+            owns: tuple.owns,
+        })),
+        value => value.clone(),
+    }
 }
 
 /// Whether `name` is a local variable in `env`, not a global.
