@@ -2399,7 +2399,7 @@ impl FnGen {
         let (list_ty, item_ty) = match &ty {
             Ty::List(item) => (ty.clone(), (**item).clone()),
             Ty::Str => (Ty::list(Ty::Char), Ty::Char),
-            Ty::Bytes => (Ty::list(Ty::Sized(Width::U8)), Ty::Sized(Width::U8)),
+            Ty::Bytes => (Ty::Bytes, Ty::Sized(Width::U8)),
             Ty::Range => (Ty::Range, Ty::Int),
             ty => return Err(format!("cannot loop over a {ty}")),
         };
@@ -2413,12 +2413,8 @@ impl FnGen {
         let sites = self.can_suspend() && self.has_sites(c, iter);
         self.resumable(c, sites, None, |f, c| {
             f.expr(c, iter)?;
-            // A string's characters and Bytes' U8s are a new list already.
-            let fresh = matches!(ty, Ty::Str | Ty::Bytes);
-            match ty {
-                Ty::Str => f.emit(I::Call(rt::func::chars)),
-                Ty::Bytes => f.emit(I::Call(rt::func::bytes_list)),
-                _ => {}
+            if ty == Ty::Str {
+                f.emit(I::Call(rt::func::chars));
             }
             if list_ty == Ty::Range {
                 let r = f.local(reference(rt::ty::range));
@@ -2434,6 +2430,18 @@ impl FnGen {
                     field_index: 1,
                 });
                 f.emit(I::LocalSet(end));
+            } else if list_ty == Ty::Bytes {
+                // The bytes as they are now, in an array of their own: the
+                // loop may change the Bytes.
+                let a = f.local(reference(rt::ty::bytes));
+                f.emit(I::Call(rt::func::bytes_items));
+                f.emit(I::LocalTee(a));
+                f.emit(I::ArrayLen);
+                f.emit(I::I64ExtendI32U);
+                f.emit(I::LocalSet(end));
+                f.emit(I::I64Const(0));
+                f.emit(I::LocalSet(i));
+                items = Some((a, rt::ty::bytes));
             } else {
                 // The list's items, walked by index.
                 let Lowered::List { list, array } = c.lower(&list_ty) else {
@@ -2459,15 +2467,15 @@ impl FnGen {
                 f.emit(I::I64Const(0));
                 f.emit(I::LocalSet(i));
                 // The list is walked where it is: it cannot change until
-                // the loop ends (a string's or Bytes' new list cannot
-                // change at all). Resuming, the walk is under way already.
+                // the loop ends (a string's characters are a new list, which
+                // cannot change at all). Resuming, the walk is under way already.
                 f.emit(I::LocalGet(l));
                 f.emit(I::StructGet {
                     struct_type_index: list,
                     field_index: 1,
                 });
                 f.emit(I::LocalSet(a));
-                if !fresh {
+                if ty != Ty::Str {
                     f.walk(l, list, 1);
                     let on = f.local(ValType::I32);
                     f.emit(I::I32Const(1));
@@ -2510,7 +2518,12 @@ impl FnGen {
                     f.emit(I::LocalGet(a));
                     f.emit(I::LocalGet(i));
                     f.emit(I::I32WrapI64);
-                    f.emit(I::ArrayGet(array));
+                    if array == rt::ty::bytes {
+                        f.emit(I::ArrayGetU(array));
+                        f.emit(I::I64ExtendI32U);
+                    } else {
+                        f.emit(I::ArrayGet(array));
+                    }
                 }
                 None => f.emit(I::LocalGet(i)),
             }
