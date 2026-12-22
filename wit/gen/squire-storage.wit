@@ -66,10 +66,13 @@ interface files {
     /// Remove the file, or empty folder, `path`. A file and its versions stay
     /// on the disk for 30 days, though nothing shows them yet.
     remove: func(path: string) -> result<_, string>;
-    /// Move the file or folder `old_path` to `new_path`, both inside it. In
-    /// one step, a file replaces a file that is there, as if that were
-    /// removed, and a folder replaces an empty one.
-    rename: func(old-path: string, new-path: string) -> result<_, string>;
+    /// Move the file or folder `old_path` to `new_path`, both inside it.
+    /// Nothing can be at `new_path`, unless `replace`: then, in one step, a
+    /// file replaces a file there, as if that were removed, and a folder
+    /// replaces an empty one.
+    ///
+    /// @default replace = false
+    rename: func(old-path: string, new-path: string, replace: bool) -> result<_, string>;
   }
 
   resource file {

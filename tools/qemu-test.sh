@@ -385,6 +385,8 @@ shell_typist() {
     printf 'mv box crate/box\r'
     printf 'write other.txt another draft\r'
     printf 'mv other.txt crate/box/moved.txt\r'
+    wait_for_match "^mv: .*already: mv --replace other\\.txt crate/box/moved\\.txt replaces it\$" || return 0
+    printf 'mv --replace other.txt crate/box/moved.txt\r'
     printf 'cd crate/box\r'
     printf 'ls\r'
     wait_for_match "^20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}  moved\\.txt +13 bytes  v1\$" || return 0

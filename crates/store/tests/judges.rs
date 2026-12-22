@@ -200,7 +200,7 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     step!(revert(User, "Documents/note.txt", 1));
     // The same contents again: the blob is there already.
     save!(User, "Documents/copy.txt", b"first draft");
-    step!(rename(User, "Documents/copy.txt", "moved.txt"));
+    step!(rename(User, "Documents/copy.txt", "moved.txt", false));
     step!(create_folder(User, "Photos"));
     for i in 0..8 {
         let photo = bytes(3000 + i * 1000, i as u8);
@@ -213,8 +213,13 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     step!(remove(User, "Empty"));
     // A folder with files in it moves into another, and a file replaces one.
     step!(create_folder(User, "Documents/Trips"));
-    step!(rename(User, "Photos", "Documents/Trips/2027"));
-    step!(rename(User, "moved.txt", "Documents/Trips/2027/photo-01.jpg"));
+    step!(rename(User, "Photos", "Documents/Trips/2027", false));
+    step!(rename(
+        User,
+        "moved.txt",
+        "Documents/Trips/2027/photo-01.jpg",
+        true
+    ));
     save!(Zone::App("notes"), "settings", b"theme=dark");
     step!(cache_put(KEY_A, &bytes(2 << 20, 7)));
     step!(cache_put(KEY_A, &bytes(3 << 20, 8)));
@@ -296,10 +301,10 @@ fn places_never_lead_out_of_their_zone() {
     fails(store.read(User, "folder/x", Some(2)).map(drop), "no version 2");
     fails(store.revert(User, "folder/x", 0).map(drop), "no version 0");
     fails(store.entries(User, "folder/x").map(drop), "is a file");
-    fails(store.rename(User, "nothing", "other"), "nothing");
-    fails(store.rename(User, "folder", "folder/x"), "into itself");
-    fails(store.rename(User, "folder", "folder/x/y"), "not a folder");
-    fails(store.rename(User, "folder/x", "folder"), "already");
+    fails(store.rename(User, "nothing", "other", false), "nothing");
+    fails(store.rename(User, "folder", "folder/x", false), "into itself");
+    fails(store.rename(User, "folder", "folder/x/y", false), "not a folder");
+    fails(store.rename(User, "folder/x", "folder", true), "already");
     // Compile cache entries come in order, and whole.
     fails(store.cache_put_part("abc", 0, b"x"), "64 lowercase hex digits");
     fails(store.cache_put_part(KEY_A, 1, b"x"), "not started");
@@ -565,28 +570,34 @@ fn folders_move_and_files_are_replaced() {
     }
     store.write(User, "a/b/c/deep", b"one").unwrap();
     store.write(User, "a/b/c/deep", b"two").unwrap();
-    store.rename(User, "a/b", "d/e").unwrap();
+    store.rename(User, "a/b", "d/e", false).unwrap();
     assert_eq!(store.read(User, "d/e/c/deep", Some(1)).unwrap(), b"one");
     assert!(store.entries(User, "a").unwrap().is_empty());
     // It can go on to a folder that was above it, but not into itself.
-    store.rename(User, "d/e/c", "a/c").unwrap();
-    store.rename(User, "a", "d/e/a").unwrap();
-    let e = store.rename(User, "d", "d/e/a/c/d").unwrap_err();
+    store.rename(User, "d/e/c", "a/c", false).unwrap();
+    store.rename(User, "a", "d/e/a", false).unwrap();
+    let e = store.rename(User, "d", "d/e/a/c/d", false).unwrap_err();
     assert!(e.contains("into itself"), "{e}");
 
+    // What is there stays, unless it is to be replaced.
     store.write(User, "new", b"new").unwrap();
-    store.rename(User, "new", "d/e/a/c/deep").unwrap();
+    for (from, to) in [("new", "d/e/a/c/deep"), ("d/e/a", "empty")] {
+        let e = store.rename(User, from, to, false).unwrap_err();
+        assert!(e.contains("already"), "{e}");
+    }
+    assert_eq!(store.read(User, "d/e/a/c/deep", None).unwrap(), b"two");
+    store.rename(User, "new", "d/e/a/c/deep", true).unwrap();
     assert_eq!(store.read(User, "d/e/a/c/deep", None).unwrap(), b"new");
     assert_eq!(store.versions(User, "d/e/a/c/deep").unwrap().len(), 1);
-    store.rename(User, "d/e/a", "empty").unwrap();
+    store.rename(User, "d/e/a", "empty", true).unwrap();
     assert_eq!(store.read(User, "empty/c/deep", None).unwrap(), b"new");
     // Onto itself, nothing changes.
-    store.rename(User, "empty", "empty").unwrap();
-    store.rename(User, "empty/c/deep", "empty/c/deep").unwrap();
+    store.rename(User, "empty", "empty", false).unwrap();
+    store.rename(User, "empty/c/deep", "empty/c/deep", true).unwrap();
     assert_eq!(store.read(User, "empty/c/deep", None).unwrap(), b"new");
     store.write(User, "file", b"x").unwrap();
     for (from, to) in [("d", "empty"), ("file", "d"), ("d", "file")] {
-        assert!(store.rename(User, from, to).is_err(), "{from} to {to}");
+        assert!(store.rename(User, from, to, true).is_err(), "{from} to {to}");
     }
     let before = snapshot(&mut store);
     drop(store);
@@ -621,7 +632,7 @@ fn files_have_dates() {
     NOW.set(5_000_000_200);
     // Reading and moving a file do not change it.
     store.read(User, "a", None).unwrap();
-    store.rename(User, "b", "d").unwrap();
+    store.rename(User, "b", "d", false).unwrap();
     let expected = [
         is("a", Some(5_000_000_100)),
         is("d", Some(5_000_000_000)),

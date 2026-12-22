@@ -144,11 +144,12 @@ pub fn Volume<D>.remove(self, folder: Inode, name: Str) -> Result<Nil, Str> {
     self.changed(self.unlink(folder, name))
 }
 
-/// Give what `folder` calls `name` the name `new_name` in `to` instead. A
-/// file with that name is replaced, as is a folder, if it is empty, by a
-/// folder. Nothing happens if both are names of the same file.
-pub fn Volume<D>.rename(self, folder: Inode, name: Str, to: Inode, new_name: Str) -> Result<Nil, Str> {
-    self.changed(self.move_to(folder, name, to, new_name))
+/// Give what `folder` calls `name` the name `new_name` in `to` instead,
+/// which nothing can have. Unless `replace`: then a file takes the place of a
+/// file there, and a folder that of an empty one. Nothing happens if both are
+/// names of the same file.
+pub fn Volume<D>.rename(self, folder: Inode, name: Str, to: Inode, new_name: Str, replace: Bool = false) -> Result<Nil, Str> {
+    self.changed(self.move_to(folder, name, to, new_name, replace))
 }
 
 /// Give `file` the extended attribute `name`, or change it.
@@ -351,11 +352,15 @@ fn Volume<D>.add_links(self, inode: Inode, more: Int) -> Result<Nil, Str> {
     self.put_base(inode.number, Base { links: u16(after), ..base }, false)
 }
 
+fn taken<T>(name: Str) -> Result<T, Str> {
+    Err("there is something named '{name}' already")
+}
+
 /// Put the name `name` for inode `number` in `folder`.
 fn Volume<D>.enter(self, folder: Inode, name: Str, number: Int, kind: Kind) -> Result<Nil, Str> {
     check_name(name)?
     if self.lookup(folder, name)? != None {
-        return Err("there is something named '{name}' already")
+        return taken(name)
     }
     let wanted = bytes(name)
     var next = 0
@@ -450,7 +455,7 @@ fn Volume<D>.free(self, inode: Inode) -> Result<Nil, Str> {
     self.give_inode(inode.number, inode.kind == Folder)
 }
 
-fn Volume<D>.move_to(self, folder: Inode, name: Str, to: Inode, new_name: Str) -> Result<Nil, Str> {
+fn Volume<D>.move_to(self, folder: Inode, name: Str, to: Inode, new_name: Str, replace: Bool) -> Result<Nil, Str> {
     let from = self.now_of_kind(folder, Folder)?
     let target = self.now_of_kind(to, Folder)?
     let inode = self.named(from, name)?
@@ -462,6 +467,9 @@ fn Volume<D>.move_to(self, folder: Inode, name: Str, to: Inode, new_name: Str) -
     if let Some(old) = self.lookup(target, new_name)? {
         if old.number == inode.number {
             return Ok(nil)
+        }
+        if !replace {
+            return taken(new_name)
         }
         if old.kind == Folder && inode.kind != Folder {
             return Err("there is a folder named '{new_name}' already")
