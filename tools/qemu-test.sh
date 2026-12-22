@@ -362,6 +362,27 @@ shell_typist() {
     wait_for_line "note.txt version 3 is version 1 again" || return 0
     printf 'versions note.txt\r'
     wait_for_line "labels: private" || return 0
+    printf 'revert note.txt x\r'
+    wait_for_line "revert: not a version number: x" || return 0
+    # Folders: a file moved into one, and both removed.
+    printf 'mkdir box\r'
+    printf 'write draft.txt a draft\r'
+    printf 'mv draft.txt box/moved.txt\r'
+    printf 'cd box\r'
+    printf 'ls\r'
+    wait_for_match "^moved\\.txt +7 bytes  v1\$" || return 0
+    printf 'rm moved.txt\r'
+    printf 'cd ..\r'
+    printf 'rm box\r'
+    printf 'cd box\r'
+    wait_for_match "^cd: .*box" || return 0
+    printf 'zone system\r'
+    printf 'cd ..\r'
+    wait_for_line "cd: this is the top of the zone" || return 0
+    printf 'zone user\r'
+    # Ctrl-C cancels the line, and uptime counts hours, minutes and seconds.
+    printf 'cancelled\x03uptime\r'
+    wait_for_match "^up 0:[0-9]{2}:[0-9]{2}\$" || return 0
     # Components from the disk, while the system runs.
     printf 'cd apps\r'
     printf 'run hello.wasm disk\r'
@@ -520,6 +541,8 @@ expected_boot=(
     "wasm: pl011 ("
     "[pl011] PL011 driver ready"
     "[init] started pl011 (restarts if it traps): console <- kernel, device <- kernel uart"
+    "wasm: lang ("
+    "[init] started lang (restarts if it traps), with no links"
     # The entropy driver, written in Squire, does the same.
     "[virtio-rng] virtio-rng driver ready (a queue of 4)"
     "[init] started virtio-rng (restarts if it traps): console <- kernel, device <- kernel virtio-rng"
@@ -534,8 +557,6 @@ expected_boot=(
     "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: http ("
     "[init] started shell-http (restarts if it traps): clock <- kernel, egress <- shell-egress"
-    "wasm: lang ("
-    "[init] started lang (restarts if it traps), with no links"
     # The to-do service, written in Squire.
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
@@ -947,8 +968,8 @@ shell_machine() {
         "wasm: store (" \
         "wasm: keeping compiled components on disk, through store" \
         "wasm: pl011 (" \
-        "wasm: virtio-rng (" \
         "wasm: lang (" \
+        "wasm: virtio-rng (" \
         "wasm: shell (" \
         "first" \
         "wasm: hello (" \
