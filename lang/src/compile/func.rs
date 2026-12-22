@@ -1090,7 +1090,10 @@ impl FnGen {
                 }
                 kind => {
                     let sites = self.can_suspend() && self.stmt_has_sites(c, kind);
-                    let result = last.then_some(ValType::I32);
+                    // Code that leaves here gives no value, and nothing after
+                    // it runs: the block's can be of any type.
+                    let leaves = matches!(kind, StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue);
+                    let result = (last && !leaves).then_some(ValType::I32);
                     self.resumable(c, sites, result, |f, c| match kind {
                         // A resource made and not kept ends here.
                         StmtKind::Expr(e) if !is_place(e) => {
@@ -1101,12 +1104,15 @@ impl FnGen {
                         }
                         kind => {
                             f.stmt(c, kind, stmt)?;
-                            if !last {
+                            if !last && !leaves {
                                 f.emit(I::Drop);
                             }
                             Ok(())
                         }
                     })?;
+                    if leaves {
+                        self.emit(I::Unreachable);
+                    }
                 }
             }
         }

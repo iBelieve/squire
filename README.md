@@ -104,7 +104,28 @@ cargo run -p squire-cli -- test apps components      # every program in the fold
 cargo run -p squire-cli -- test --only gcd app.sq    # those with gcd in their name; --json for tools
 ```
 
-A test can call everything its file can, private or not. It passes if it runs to its end, and fails where any code would: an `assert(ok, why)`, an `assert_eq(got, want)`, which shows both values, an index out of range, or `?` on an `Err`. `squire check` checks tests with the rest of the file, but builds leave them out. Each test starts anew, with the file's top-level `let`s and `var`s set again and none of its other top-level code run, so the order of tests never matters. `squire test` runs each one twice, in the interpreter and compiled, and a difference between the two fails it. A test has no other components, so calling an imported interface fails it. In the REPL a test runs as it is entered. [`lang/src/testing.rs`](lang/src/testing.rs) has the rules, and [`components/todo.sq`](components/todo.sq) tests a service.
+A test can call everything its file can, private or not. It passes if it runs to its end, and fails where any code would: an `assert(ok, why)`, an `assert_eq(got, want)`, which shows both values, an index out of range, or `?` on an `Err`. `squire check` checks tests with the rest of the file, but builds leave them out. Each test starts anew, with the file's top-level `let`s and `var`s set again and none of its other top-level code run, so the order of tests never matters. `squire test` runs each one twice, in the interpreter and compiled, and a difference between the two fails it. In the REPL a test runs as it is entered. [`lang/src/testing.rs`](lang/src/testing.rs) has the rules, and [`components/todo.sq`](components/todo.sq) tests a service.
+
+A test has no other components, so calling an imported interface fails it, unless the file has a **fake** of it: a `fake` block, named as the `use` line names the interface, whose functions take the place of the real ones in tests. Its variables are there for tests to set and look at:
+
+```
+use squire:clock/Clock
+
+fn is_over(end: U64) -> Bool { Clock.now() > end }
+
+fake Clock {
+    var time = u64(0)
+    fn now() -> U64 { time }
+}
+
+test "it is over once the time has passed" {
+    assert(!is_over(u64(10)), "too soon")
+    time = u64(11)
+    assert(is_over(u64(10)), "too late")
+}
+```
+
+A fake defines a `resource` of its own for each one its interface hands out, and can leave out functions the tests do not need. `squire check` holds each function to the type the interface gives it, and builds leave fakes out. [`components/http`](components/http/main.sq) tests its requests against a fake server and clock, and [`drivers/virtio-blk.sq`](drivers/virtio-blk.sq) its driver against a fake disk.
 
 A **Squire file can be a component** too. Its `package` line names the WIT package it defines, a `provide` block defines an interface and has its code, and `use` lines name the interfaces it calls, as static functions of a type per interface (`Todos.add(...)`); an imported interface is not a value. `provide squire:random/Entropy { ... }` serves an interface another package defines, as [`drivers/virtio-rng.sq`](drivers/virtio-rng.sq) does, with a class or resource of its own for each resource the interface hands out, and an `interface` block is a contract only, for others to serve: its functions have no bodies, and a resource it hands out no fields (`resource Connection`, in [`system/net.sq`](system/net.sq)). The shell's `todo` command talks to a to-do list written that way ([`components/todo.sq`](components/todo.sq)), which `system/boot.graph` starts like any other component:
 
@@ -150,6 +171,8 @@ fetch/
 ```
 
 A file keeps what it defines to itself, but for what it marks `pub`. Another file of the package takes that by its path, where `@` is the package's folder, and always by item, so every name in a file is one it defines, one its `use` lines name, or built in: `use @/commands/ls/run as ls`, `use @/url/{Url, encode}`. An enum brings its cases, and a type its `pub` methods. Modules can use each other in any order; only `main.sq` has code that runs by itself. (A path with a colon, `use squire:clock/Timer`, is an interface of another component, and each file that calls one names it.) A **library** is a package whose root is `lib.sq` instead: it is compiled into each package that uses it (`use http/text_lines`), which sees only what `lib.sq` marks `pub` or passes on (`pub use @/url/Url`). A library names no interfaces of its own, so using one gives a program no new way out: it works with what it is passed. `squire check` and the image build take a package's folder wherever they take a file; [`lang/packages`](lang/packages) has examples, and [`lang/src/package.rs`](lang/src/package.rs) the rules.
+
+A package can bring **Rust** for what is not worth writing again, such as font shaping: `rust "crate"` in its manifest names the folder of a crate that serves an interface the package uses, with `wit-bindgen`. The image build runs Cargo on it and joins the two into one component ([`lang/packages/rust`](lang/packages/rust) is a small one), so a call between them never reaches the kernel. The Rust keeps a memory of its own, and may import nothing: the package's `use` lines still show all it can reach. The package's code is the same without the line, when the interface comes from another component, or once the Rust is rewritten in Squire. A trap in the crate stops the whole package.
 
 `tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and compiles it with the WebAssembly GC compiler, with glue for each import and export that copies Squire's GC values to and from the component model's canonical ABI ([`lang/src/compile/wit.rs`](lang/src/compile/wit.rs)), to make the component. WIT records and variants are Squire records and enums (a case with named fields, `Rect { width: U32 }` of `Shape`, is `rect(shape-rect)` in WIT, holding a record of its fields; any WIT case that holds a record so named is such a case in Squire, unless its name is a type's too), `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`), `char` is `Char` and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. The file's top-level code runs as the instance starts, before anything can call it: every such component exports `squire:lifecycle/lifecycle`'s `start` ([`wit/lifecycle.wit`](wit/lifecycle.wit)), which the kernel calls right after it instantiates a component that exports it, and again for each fresh instance a restart makes. An error there fails the start (init's step fails with the message) or ends the restarts, so a driver that cannot set up its device stays stopped rather than restart again and again. `?` works in that top-level code on a `Result` whose `Err` is a `Str`: an `Err` fails the start with its message, so a driver writes `let queue = open()?` and its exports use `queue` directly. A run-time error in an export prints on the console and traps the component, so the kernel restarts it if its graph says so. The interpreter runs the same files the same way ([`lang/src/module.rs`](lang/src/module.rs)) as the reference the compiler is tested against: a test passes every WIT type both ways through each ([`lang/worlds`](lang/worlds)).
 
