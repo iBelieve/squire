@@ -37,6 +37,7 @@ use crate::auto_traits::Auto;
 use crate::builtins;
 use crate::effects::{self, Effects, Why};
 use crate::interp::is_place;
+use crate::package::own_name;
 use crate::types::{Bounds, Eff, Scheme, Ty, Width};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -225,7 +226,7 @@ fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
 }
 
 /// Names of built-in types, which cannot be defined again.
-const BUILT_IN_TYPES: &[&str] = &[
+pub(crate) const BUILT_IN_TYPES: &[&str] = &[
     "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Char", "Str", "Bytes",
     "Range", "List", "Iter", "Option", "Result",
 ];
@@ -233,7 +234,7 @@ const BUILT_IN_TYPES: &[&str] = &[
 /// The prelude's classes that are values, like a list: one that can
 /// change has one name at a time, and one held by `let` never changes
 /// (see [`collection`]).
-const COLLECTIONS: &[&str] = &["Map", "Set"];
+pub(crate) const COLLECTIONS: &[&str] = &["Map", "Set"];
 
 /// Their methods that change them, so that need one that may change.
 const COLLECTION_CHANGES: &[&str] = &[
@@ -550,6 +551,14 @@ pub struct Checker {
     /// Why the top-level code being checked must not suspend, if it must
     /// not: a module's.
     pub top_never: Option<String>,
+    /// What each top-level `let` of the program reads or calls as it is
+    /// set, by its place in the program.
+    set_from: BTreeMap<usize, BTreeSet<Rc<str>>>,
+    /// The globals the code outside functions reads or calls, in the
+    /// top-level statement being checked.
+    reads: BTreeSet<Rc<str>>,
+    /// The methods only their own file can call, in a package.
+    pub private: crate::package::Private,
     /// Whether `?` on a `Result<_, Str>` works in the top-level code: a
     /// module's, whose `Err` fails its start with the message.
     pub top_fails: bool,
@@ -816,6 +825,13 @@ impl Checker {
             .or_else(|| self.cases.get(name).cloned())
     }
 
+    /// The enum that has a case of the name of a new case or type; a
+    /// module's cannot have the name of a built-in one either.
+    fn case_owner(&self, name: &str) -> Option<Rc<str>> {
+        self.case_type(name)
+            .or_else(|| built_in_case(own_name(name)).map(Rc::from))
+    }
+
     /// Check a top-level `program`. On success its globals are defined;
     /// on failure nothing changes, and the error is the first found.
     pub fn check_program(&mut self, program: &Block) -> Result<Vec<Shown>, TypeError> {
@@ -858,6 +874,7 @@ impl Checker {
         self.sites.clear();
         self.awaits.clear();
         self.todos.clear();
+        self.set_from.clear();
         self.todo_types.clear();
         self.unknown_results.clear();
         self.under.clear();
@@ -887,6 +904,7 @@ impl Checker {
                 .and_then(|()| self.solve_effects())
                 .and_then(|()| self.iters_do_not_recurse(program))
                 .and_then(|()| self.check_awaits())
+                .and_then(|()| self.lets_are_set(program))
                 .and_then(|()| self.commit(program, &saved, &used_at))
                 .map(|()| shown),
             Err(e) => Err(e),
@@ -942,6 +960,49 @@ impl Checker {
         Ok((shown, used_at))
     }
 
+    /// Fail if a module's `let` calls a function, itself or through
+    /// others, that reads a `let` or `var` which is set after it.
+    fn lets_are_set(&mut self, program: &Block) -> Checked<()> {
+        let mut places: BTreeMap<&Rc<str>, usize> = BTreeMap::new();
+        for (i, stmt) in program.stmts.iter().enumerate() {
+            if matches!(stmt.kind, StmtKind::Let(..) | StmtKind::Unpack(..)) {
+                places.extend(defined_names(&stmt.kind).into_iter().map(|name| (name, i)));
+            }
+        }
+        for (&i, from) in &self.set_from {
+            // A module's: only their functions can use a let further down.
+            if !defined_names(&program.stmts[i].kind)
+                .iter()
+                .any(|n| n.contains('/'))
+            {
+                continue;
+            }
+            let mut seen: BTreeSet<Rc<str>> = BTreeSet::new();
+            // Each with the function the `let` calls to reach it.
+            let mut next: Vec<(Rc<str>, Rc<str>)> = from.iter().map(|f| (f.clone(), f.clone())).collect();
+            while let Some((name, through)) = next.pop() {
+                match places.get(&name) {
+                    Some(&at) if at > i => {
+                        let stmt = &program.stmts[i];
+                        self.pos = stmt.pos;
+                        return Err(format!(
+                            "{} is set before {name} (line {}), which {through} reads: define {name} first",
+                            defined_names(&stmt.kind)[0],
+                            program.stmts[at].pos.line
+                        ));
+                    }
+                    Some(_) => {}
+                    None if seen.insert(name.clone()) => {
+                        let uses = self.globals.get(&name).into_iter().flat_map(|g| &g.uses);
+                        next.extend(uses.map(|u| (u.clone(), through.clone())));
+                    }
+                    None => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Fail if a type defined earlier holds a `Map` (or another type that
     /// asks `Eq`, `Hash` or `Ord` of its arguments) whose key this input
     /// changed so that it lacks it.
@@ -993,6 +1054,7 @@ impl Checker {
     ) -> Checked<(Shown, Option<Ty>)> {
         self.pos = stmt.pos;
         self.uses.clear();
+        self.reads.clear();
         // The globals this statement defines whose code reads what
         // it uses again later; none if code it stores could be
         // anywhere (an expression or an assignment).
@@ -1065,6 +1127,13 @@ impl Checker {
                 (Shown::Nothing, None)
             }
         };
+        if matches!(stmt.kind, StmtKind::Let(..) | StmtKind::Unpack(..)) {
+            let mut from = std::mem::take(&mut self.reads);
+            for name in defined_names(&stmt.kind) {
+                from.extend(self.globals.get(name).into_iter().flat_map(|g| g.uses.clone()));
+            }
+            self.set_from.insert(i, from);
+        }
         match users {
             Some(users) => {
                 for user in users {
@@ -2090,9 +2159,10 @@ impl Checker {
         let scheme = global.scheme.clone();
         // Code outside functions runs once, now: only functions read the
         // global again later.
-        if !self.fns.is_empty() {
-            self.uses.insert(name.into());
-        }
+        match self.fns.is_empty() {
+            true => self.reads.insert(name.into()),
+            false => self.uses.insert(name.into()),
+        };
         Some(scheme)
     }
 
@@ -2445,6 +2515,12 @@ impl Checker {
                 Body::Enum(_) => format!("{name} is a type: make one with one of its cases"),
             });
         }
+        // Only a module's name has a path, and what it names is there.
+        if name.contains('/') {
+            return Err(format!(
+                "{name} is not set yet when this reads it: define that first, or if two modules' lets need each other's, move one to a third module"
+            ));
+        }
         Err(format!("{name} is not defined"))
     }
 
@@ -2465,7 +2541,7 @@ impl Checker {
     }
 
     fn define(&mut self, name: &Rc<str>, ty: Ty, kind: Kind) -> Checked<()> {
-        if builtins::find(name).is_some() {
+        if builtins::find(own_name(name)).is_some() {
             return Err(format!("{name} is built in: pick another name"));
         }
         if let Some((key, method)) = name.split_once('.') {
@@ -2907,10 +2983,13 @@ impl Checker {
                 return Err("traits are defined at the top level, not inside a block".into());
             }
             let name = &def.name;
-            if BUILT_IN_TYPES.contains(&&**name) || Auto::named(name).is_some() || &**name == "Self" {
+            if BUILT_IN_TYPES.contains(&own_name(name))
+                || Auto::named(own_name(name)).is_some()
+                || own_name(name) == "Self"
+            {
                 return Err(format!("{name} is built in: pick another name"));
             }
-            if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            if !own_name(name).starts_with(|c: char| c.is_ascii_uppercase()) {
                 return Err(format!(
                     "trait names start with a capital letter, like {}",
                     capitalize(name)
@@ -2919,7 +2998,7 @@ impl Checker {
             if self.types.contains_key(name) {
                 return Err(format!("{name} is a type: pick another name for the trait"));
             }
-            if let Some(owner) = self.case_type(name) {
+            if let Some(owner) = self.case_owner(name) {
                 return Err(format!("{name} is a case of {owner}: pick another name"));
             }
             // Every name first, so methods can name any of them.
@@ -3341,7 +3420,7 @@ impl Checker {
                 _ => None,
             })
             .collect();
-        let capital = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase());
+        let capital = |name: &str| own_name(name).starts_with(|c: char| c.is_ascii_uppercase());
         for (stmt, def) in &defs {
             self.pos = stmt.pos;
             if !self.scopes.is_empty() {
@@ -3351,8 +3430,8 @@ impl Checker {
             }
             let name = &def.name;
             // (The prelude defines Map and Set, the first time.)
-            let in_use = COLLECTIONS.contains(&&**name) && self.types.contains_key(name);
-            if BUILT_IN_TYPES.contains(&&**name) || in_use {
+            let in_use = COLLECTIONS.contains(&own_name(name)) && self.types.contains_key(own_name(name));
+            if BUILT_IN_TYPES.contains(&own_name(name)) || in_use {
                 return Err(format!("{name} is built in: pick another name"));
             }
             if !capital(name) {
@@ -3361,10 +3440,10 @@ impl Checker {
                     capitalize(name)
                 ));
             }
-            if let Some(owner) = self.case_type(name) {
+            if let Some(owner) = self.case_owner(name) {
                 return Err(format!("{name} is a case of {owner}: pick another name"));
             }
-            if &**name == "Self" {
+            if own_name(name) == "Self" {
                 return Err(format!("{name} is built in: pick another name"));
             }
             if self.is_trait(name) {
@@ -3668,16 +3747,16 @@ impl Checker {
             TypeBody::Enum(cases) => {
                 let mut out = Vec::new();
                 for (case, te) in cases {
-                    if !case.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    if !own_name(case).starts_with(|c: char| c.is_ascii_uppercase()) {
                         return Err(format!(
                             "case names start with a capital letter, like {}",
                             capitalize(case)
                         ));
                     }
-                    if let Some(owner) = self.case_type(case) {
+                    if let Some(owner) = self.case_owner(case) {
                         return Err(format!("{case} is already a case of {owner}: pick another name"));
                     }
-                    if self.globals.contains_key(case) || builtins::find(case).is_some() {
+                    if self.globals.contains_key(case) || builtins::find(own_name(case)).is_some() {
                         return Err(format!("{case} is already defined: pick another name"));
                     }
                     self.cases.insert(case.clone(), def.name.clone());
@@ -4519,7 +4598,7 @@ impl Checker {
         }
         let copy = kind.copy(&arg);
         Err(if self.local_at(root).is_none() && fields.is_empty() {
-            format!("{root} is a global var, so what it holds stays in it: keep a copy: {copy}")
+            format!("{shown} is a global var, so what it holds stays in it: keep a copy: {copy}")
         } else if items_only {
             format!("{shown} is an item of a list that can change, so it stays there: keep a copy: {copy}")
         } else {
@@ -5957,6 +6036,7 @@ impl Checker {
                 ));
             }
             if !static_fn && let Some(scheme) = self.scheme_of(&method) {
+                self.visible(&method)?;
                 let ty = self.instantiate(&scheme, &method);
                 self.note_callee(call, &ty);
                 let owns = self.owns_of(&method);
@@ -6107,6 +6187,16 @@ impl Checker {
         Ok((**ret).clone())
     }
 
+    /// Fail if the method `f` is another file's own.
+    fn visible(&self, f: &str) -> Checked<()> {
+        match self.private.get(f) {
+            Some(lines) if !lines.contains(&self.pos.line) => Err(format!(
+                "{f} is private to the file it is in: mark it pub there to call it here"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// `ty_name.name(args)`: the static function `fn Type.name(...)`.
     fn static_call(
         &mut self,
@@ -6130,6 +6220,7 @@ impl Checker {
                 ));
             }
         }
+        self.visible(&f)?;
         let scheme = self.scheme_of(&f).expect("defined");
         let ty = self.instantiate(&scheme, &f);
         self.note_callee(call, &ty);
@@ -6663,7 +6754,8 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 }
 
 fn show_path(path: &Path) -> String {
-    let mut out = path.0.to_string();
+    // As its file writes it, as messages say what to write.
+    let mut out = own_name(&path.0).to_string();
     for field in &path.1 {
         match &**field {
             "[]" => out.push_str("[_]"),
