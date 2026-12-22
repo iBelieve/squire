@@ -11,9 +11,14 @@ instance virtio-blk = virtio-blk restart
     console <- kernel
     device <- kernel virtio-blk
 
+component pi-sd-card = services/storage/drivers/pi-sd-card.wasm
+instance pi-sd-card = pi-sd-card restart
+    console <- kernel
+    device <- kernel sd-card
+
 component store = services/storage/store.wasm
 instance store = store restart
-    block-device <- virtio-blk
+    block-device <- virtio-blk or pi-sd-card
     console <- kernel
 keep-compiled store
 

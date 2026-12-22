@@ -11,6 +11,7 @@
 //             ..
 //         }
 //     }
+pub use @/crc32/crc32
 pub use @/disk/{Disk, MAX_SECTORS, SECTOR, read_bytes}
 pub use @/part/Part
 pub use @/partitions/{Partition, PartitionKind, SQUIRE, partitions}

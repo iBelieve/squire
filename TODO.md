@@ -49,4 +49,5 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let Squire's partition fill the card. It has the size of the image it came in, 256 MiB.
 - Use a card that is put in after the driver started. It only looks once.
 - Run the card's clock at more than 25 MHz, and have the controller move the data (DMA) with the kernel in charge of the memory. The driver copies every byte now.
+- Keep what is typed on a USB keyboard while the shell waits for the card. The keyboard's driver only listens when it is asked, so keys typed right after a `write` can get lost.
 - Try a transfer again when it fails. A bad contact can spoil one now and then.

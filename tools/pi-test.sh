@@ -60,10 +60,15 @@ storage_mib=513
 storage_size_mib=256
 # What is on the card but for that.
 others() {
-    head -c "${storage_mib}M" "$work/card.img" | sha256sum
-    tail -c "+$((((storage_mib + storage_size_mib) << 20) + 1))" "$work/card.img" | head -c 16M | sha256sum
+    dd if="$work/card.img" bs=1M count="$storage_mib" status=none | sha256sum
+    dd if="$work/card.img" bs=1M skip="$((storage_mib + storage_size_mib))" count=16 status=none | sha256sum
 }
 others_before=$(others)
+
+# QEMU puts a card for its `-drive if=sd` on the controller that earlier
+# boards have for it (the board has that one too, for Wi-Fi). This is the
+# Raspberry Pi 4's, the first of the two.
+slot=/generic-sdhci/sd-bus
 
 # Boot a Raspberry Pi with the serial log $1, the kernel's options $2, and
 # more arguments for QEMU.
@@ -113,14 +118,23 @@ pi_log=$!
 started+=("$pi_log")
 boot "$log" "$(cat "$work/cmdline.txt")" -initrd "$work/squire.img" "${network[@]}" \
     -global bcm2835-fb.xres=1920 -global bcm2835-fb.yres=1080 \
-    -drive "if=sd,format=raw,file=$work/card.img" \
+    -drive "if=none,id=card,format=raw,file=$work/card.img" -device "sd-card,drive=card,bus=$slot" \
     -device qemu-xhci,bus=pcie.1 -device usb-hub,port=1 -device usb-kbd,port=1.3 \
     -qmp "unix:$work/qmp.sock,server=on,wait=off"
 first=$!
 
-wait_for "$log" "squire> "
-"$root/tools/type-keys.py" "$work/qmp.sock" 'echo Typed onn\b a "USB" keyboard!\nrandom 4\nwrite pi.txt on the card\ncat pi.txt\nfetch https://example.com/\nuptime\n'
+wait_for "$log" "Files> "
+type_keys() {
+    "$root/tools/type-keys.py" "$work/qmp.sock" "$1"
+}
+type_keys 'echo Typed onn\b a "USB" keyboard!\nrandom 4\nwrite pi.txt on the card\n'
 wait_for "$log" 'Typed on a "USB" keyboard!'
+# The keyboard forgets what is typed if nobody asks it for long, as while
+# the shell waits for the card.
+wait_for "$log" "saved pi.txt version 1"
+type_keys 'cat pi.txt\n'
+wait_for "$log" "on the card"
+type_keys 'fetch https://example.com/\nuptime\n'
 wait_for "$log" "up 0:00:[0-9]{2}"
 for line in \
     "memory: 0x1000\.\.0x800000 \(7 MiB\)" \
