@@ -270,7 +270,14 @@ struct Local {
     /// a `var` the function uses cannot move, as the function could
     /// still change it.
     captured: Option<u32>,
+    /// A function that uses a list lent to the function around it: the
+    /// name of that list. It cannot be kept.
+    uses_lent: Option<Rc<str>>,
 }
+
+/// What was moved: each variable, by its scope's depth and name, with
+/// the line that moved it.
+type Moved = HashMap<(usize, Rc<str>), u32>;
 
 /// Who lent a local its list: see [`Local::lends_list`].
 #[derive(Clone, Copy)]
@@ -293,6 +300,7 @@ impl Local {
             own: false,
             lends_list: None,
             captured: None,
+            uses_lent: None,
         }
     }
 }
@@ -320,6 +328,9 @@ struct FnCtx {
     /// For a function whose result is an `Iter` and that yields, the type
     /// of what it yields.
     yields: Option<Ty>,
+    /// A list lent to a function around it that it uses (captures): the
+    /// function cannot be kept, as it would keep the list.
+    uses_lent: Option<Rc<str>>,
 }
 
 /// The types the compiler needs, which the checker notes as it checks
@@ -475,6 +486,14 @@ pub struct Checker {
     /// Local resources moved away, by scope depth and name, with the line
     /// they moved on: they cannot be used again.
     moved: HashMap<(usize, Rc<str>), u32>,
+    /// For each loop being checked, innermost last: the scope depth
+    /// outside it, and what was moved as it started.
+    loops_moved: Vec<(usize, Moved)>,
+    /// What the function just checked uses that was lent to a function
+    /// around it, if anything: see [`FnCtx::uses_lent`].
+    last_fn_lent: Option<Rc<str>>,
+    /// Closures that use a list lent to the function around them.
+    lent_fns: HashMap<*const FnDef, Rc<str>>,
     /// Whether the code checked last never goes on to the next statement
     /// (it returned, broke out or continued), so what it moved does not
     /// count after it.
@@ -730,6 +749,9 @@ impl Checker {
         self.class_args.clear();
         self.copies.clear();
         self.lent_moves.clear();
+        self.lent_fns.clear();
+        self.last_fn_lent = None;
+        self.loops_moved.clear();
         self.lent_places.clear();
         self.walked.clear();
         self.user = User::Now;
@@ -934,6 +956,9 @@ impl Checker {
         self.moved.clear();
         self.diverges = false;
         self.lent_moves.clear();
+        self.lent_fns.clear();
+        self.last_fn_lent = None;
+        self.loops_moved.clear();
         self.lent_places.clear();
         self.walked.clear();
         self.clear_generics();
@@ -2162,6 +2187,23 @@ impl Checker {
             // cannot move out of it any more.
             if self.fns.last().is_some_and(|f| depth < f.base) {
                 let line = self.line;
+                // A list lent to a function around, or a function that
+                // uses one: each function in between now uses it.
+                let (lends, ty, uses) = {
+                    let local = &self.scopes[depth][name];
+                    (local.lends_list, local.ty.clone(), local.uses_lent.clone())
+                };
+                let lent = match lends {
+                    Some(Lender::Caller) if self.list_like(&Expr::Var(name.into()), &ty).is_some() => {
+                        Some(Rc::from(name))
+                    }
+                    _ => uses,
+                };
+                if let Some(lent) = lent {
+                    for f in self.fns.iter_mut().filter(|f| depth < f.base) {
+                        f.uses_lent.get_or_insert_with(|| lent.clone());
+                    }
+                }
                 if let Some(local) = self.scopes[depth].get_mut(name) {
                     local.captured.get_or_insert(line);
                 }
@@ -3558,6 +3600,11 @@ impl Checker {
     /// parameter or a case, or out of its block. If it is a resource in a
     /// variable, the variable is done with.
     fn consume(&mut self, expr: &Expr, ty: &Ty) -> Checked<()> {
+        if let Some(lent) = self.fn_lent(expr) {
+            return Err(format!(
+                "this function uses {lent}, a list lent to the function around it, so it cannot be kept or given a second name: copy the list first (let copy = list({lent})) and use the copy in it"
+            ));
+        }
         if !self.affine(ty)
             && let Some(copy) = self.list_like(expr, ty)
         {
@@ -3802,7 +3849,20 @@ impl Checker {
     fn loop_body(&mut self, body: impl FnOnce(&mut Self) -> Checked<()>) -> Checked<()> {
         let before = self.moved.clone();
         let outside = self.scopes.len();
-        body(self)?;
+        // A continue goes round again from where it is: checked there.
+        self.loops_moved.push((outside, before));
+        let result = body(self);
+        let (outside, before) = self.loops_moved.pop().expect("pushed");
+        result?;
+        self.not_moved_again(outside, &before)?;
+        self.diverges = false;
+        Ok(())
+    }
+
+    /// Fail if something defined outside a loop (scopes below `outside`)
+    /// was moved since `before`, the loop's start: the next time round
+    /// would move it again.
+    fn not_moved_again(&mut self, outside: usize, before: &Moved) -> Checked<()> {
         let again = self
             .moved
             .iter()
@@ -3822,7 +3882,6 @@ impl Checker {
                 "{name} is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
             ));
         }
-        self.diverges = false;
         Ok(())
     }
 
@@ -4028,8 +4087,14 @@ impl Checker {
             let last = i + 1 == block.stmts.len();
             if let StmtKind::Expr(expr) = &stmt.kind {
                 match last {
-                    // The block's value moves out of it.
-                    true => self.consume(expr, &ty)?,
+                    // The block's value moves out of it. A list moves only
+                    // where it gets a name (the code taking the block's
+                    // value moves the lists in its tails): the value may
+                    // only be read, as in (if c { xs } else { ys }).len().
+                    true if self.affine(&ty) || self.list_like(expr, &ty).is_none() => {
+                        self.consume(expr, &ty)?
+                    }
+                    true => {}
                     false => self.not_dropped(expr, &ty)?,
                 }
             }
@@ -4101,6 +4166,34 @@ impl Checker {
             return Err(format!(
                 "{name} would share its list with {shown}, so changing one would change both: copy it with {copy}({arg})"
             ));
+        }
+        Ok(())
+    }
+
+    /// The lent list a function value `expr` gives uses, if it uses one
+    /// (see [`FnCtx::uses_lent`]).
+    fn fn_lent(&self, expr: &Expr) -> Option<Rc<str>> {
+        let one = |expr: &Expr| match expr {
+            Expr::Fn(def) => self.lent_fns.get(&(&**def as *const FnDef)).cloned(),
+            Expr::Var(name) => self.local_at(name).and_then(|(_, l)| l.uses_lent.clone()),
+            _ => None,
+        };
+        one(expr).or_else(|| tails(expr).into_iter().find_map(one))
+    }
+
+    /// A function's body gives `ty`, its result: a list on its last line
+    /// moves out of it.
+    fn list_returned(&mut self, body: &Block, ty: &Ty) -> Checked<()> {
+        if let Some(Stmt {
+            line,
+            kind: StmtKind::Expr(expr),
+            ..
+        }) = body.stmts.last()
+            && !self.affine(ty)
+            && let Some(copy) = self.list_like(expr, ty)
+        {
+            self.line = *line;
+            self.move_list(expr, copy)?;
         }
         Ok(())
     }
@@ -4212,7 +4305,15 @@ impl Checker {
                     }
                     None => self.expr(value)?,
                 };
-                self.consume(value, &ty)?;
+                // A function using a lent list may have a let name, which
+                // it cannot be kept through either.
+                let uses_lent = match mutable.0 {
+                    false => self.fn_lent(value),
+                    true => None,
+                };
+                if uses_lent.is_none() {
+                    self.consume(value, &ty)?;
+                }
                 if matches!(self.resolve(&ty), Ty::Iter(..)) {
                     if mutable.0 {
                         return Err(format!(
@@ -4227,6 +4328,11 @@ impl Checker {
                 }
                 self.not_shared(name, value, &ty, mutable.0)?;
                 self.define(name, ty, if mutable.0 { Kind::Var } else { Kind::Let })?;
+                if uses_lent.is_some()
+                    && let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name))
+                {
+                    local.uses_lent = uses_lent;
+                }
                 Ok(Ty::Nil)
             }
             StmtKind::Unpack(pattern, value) => {
@@ -4286,6 +4392,11 @@ impl Checker {
                     self.clear_generics();
                 }
                 result?;
+                if let Some(lent) = self.last_fn_lent.take()
+                    && let Some(local) = self.scopes.iter_mut().rev().find_map(|s| s.get_mut(name))
+                {
+                    local.uses_lent = Some(lent);
+                }
                 Ok(Ty::Nil)
             }
             StmtKind::Assign(target, op, value) => {
@@ -4322,7 +4433,10 @@ impl Checker {
                         if op.is_none() {
                             self.not_shared(name, value, &ty, true)?;
                         }
-                        self.consume(value, &ty)?;
+                        // x op= v only reads v: a list in it does not move.
+                        if op.is_none() || self.list_like(value, &ty).is_none() {
+                            self.consume(value, &ty)?;
+                        }
                         if let Some(slot) = &slot {
                             self.moved.remove(slot);
                         }
@@ -4353,7 +4467,10 @@ impl Checker {
                             self.not_lent_place(path, "changed")?;
                         }
                         self.assign(&item, *op, value, "the element")?;
-                        self.consume(value, &item)?;
+                        // x op= v only reads v: a list in it does not move.
+                        if op.is_none() || self.list_like(value, &item).is_none() {
+                            self.consume(value, &item)?;
+                        }
                         self.not_into_itself(list)?;
                     }
                     Target::Field(base, field) => {
@@ -4377,7 +4494,10 @@ impl Checker {
                         if op.is_none() {
                             self.not_shared(field, value, &field_ty, true)?;
                         }
-                        self.consume(value, &field_ty)?;
+                        // x op= v only reads v: a list in it does not move.
+                        if op.is_none() || self.list_like(value, &field_ty).is_none() {
+                            self.consume(value, &field_ty)?;
+                        }
                         self.not_into_itself(base)?;
                     }
                 }
@@ -4441,7 +4561,13 @@ impl Checker {
                 }
                 // Unlike return, what a branch moved before break or
                 // continue stays moved: the loop goes on, or what follows
-                // it does.
+                // it does. continue goes round again from here, so what
+                // the loop must not move must not be moved here.
+                if matches!(stmt, StmtKind::Continue)
+                    && let Some((outside, before)) = self.loops_moved.last().cloned()
+                {
+                    self.not_moved_again(outside, &before)?;
+                }
                 Ok(self.fresh())
             }
         }
@@ -4502,6 +4628,7 @@ impl Checker {
             loops: 0,
             base: self.scopes.len(),
             yields: yields.clone(),
+            uses_lent: None,
         });
         // An `await` around a function does not reach into its body.
         let under = std::mem::take(&mut self.under);
@@ -4523,11 +4650,13 @@ impl Checker {
         // Its body may run after the loops around it end (the run time
         // checks a call while they walk).
         let walked = std::mem::take(&mut self.walked);
-        let body = self.block_in_scope(&def.body);
+        let body = self
+            .block_in_scope(&def.body)
+            .and_then(|ty| self.list_returned(&def.body, &ty).map(|()| ty));
         self.walked = walked;
         self.diverges = diverges;
         self.pop_scope(body.is_ok());
-        self.fns.pop();
+        self.last_fn_lent = self.fns.pop().and_then(|f| f.uses_lent);
         self.under = under;
         let body = body?;
         if yields.is_some() {
@@ -4951,6 +5080,9 @@ impl Checker {
                 }
                 self.note_fn(def, &ty);
                 self.function(def, &ty)?;
+                if let Some(lent) = self.last_fn_lent.take() {
+                    self.lent_fns.insert(&**def as *const FnDef, lent);
+                }
                 ty
             }
             Expr::Interp(pieces) => {

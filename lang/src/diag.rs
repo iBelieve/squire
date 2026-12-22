@@ -412,6 +412,7 @@ static CODES: &[Code] = &[
             "which cannot keep the list",
             "which cannot keep the Bytes",
             "so it cannot be kept or given a second name",
+            "a list lent to the function around it",
         ],
     },
     Code {
