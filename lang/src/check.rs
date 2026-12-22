@@ -3564,11 +3564,36 @@ impl Checker {
                 self.moved.insert((depth, name.clone()), self.pos);
                 Ok(())
             }
+            // Out of a record (or tuple) the code owns: that is done with
+            // too, and what else it holds drops when its scope ends.
+            Expr::Field(base, _) if let Some(base_ty) = self.owned_record(base) => self.consume(base, &base_ty),
             Expr::Field(_, field) => Err(format!(
                 "a resource cannot be moved out of its field (.{field}): lend it, like x.{field}.f()"
             )),
             Expr::Index(..) => Err("a resource cannot be moved out of a list".into()),
             _ => Ok(()),
+        }
+    }
+
+    /// The type of the place `expr`, if it is a record or a tuple that the
+    /// code being checked owns: a local variable not lent to it, or a field
+    /// of one that is records all the way.
+    fn owned_record(&mut self, expr: &Expr) -> Option<Ty> {
+        let ty = match expr {
+            Expr::Var(name) => match self.local_at(name) {
+                Some((_, local)) if !local.lent => local.ty.clone(),
+                _ => return None,
+            },
+            Expr::Field(base, field) => {
+                let base = self.owned_record(base)?;
+                self.field_of(&base, field).ok()?
+            }
+            _ => return None,
+        };
+        match self.concrete(&ty) {
+            Ty::Tuple(_) => Some(ty),
+            Ty::Named(name, _) => self.type_info(&name).is_some_and(|info| !info.class).then_some(ty),
+            _ => None,
         }
     }
 

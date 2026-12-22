@@ -3038,6 +3038,10 @@ fn tuples_holding_resources_are_moved() {
         ["type error: a resource cannot be moved out of its field (.0): lend it, like x.0.f()"]
     );
     assert_eq!(
+        check("fn f(own t: (File, Int)) -> Int { let u = t.0; t.1 }"),
+        ["type error: t was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
         check("fn f(own t: (File, Int)) -> Int { let u = t; t.1 }"),
         ["type error: t was moved on line 1, so it cannot be used after that"]
     );
