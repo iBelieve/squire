@@ -145,6 +145,10 @@ impl GuestTcpConnection for Connection {
         with_stack(|stack| stack.tcp_send(self.0, &bytes)).map(|sent| sent as u32)
     }
 
+    fn arrived(&self) -> Result<bool, String> {
+        with_stack(|stack| stack.tcp_arrived(self.0))
+    }
+
     fn receive(&self, max: u32) -> Result<Option<Vec<u8>>, String> {
         with_stack(|stack| stack.tcp_receive(self.0, max as usize))
     }
