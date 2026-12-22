@@ -17,7 +17,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Files larger than 1 MiB, the most that Bytes can hold. Reading and writing them as streams would do it.
 - Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
-- Make SHA-256 (`lib/sha256`) faster. It takes about 30 ms for 1 MiB, 8 times what Rust takes.
+- Use the processor's SHA-256 instructions, where it has them (the Raspberry Pi 4 does not). With them, 1 MiB would take less than 1 ms on x86 instead of about 7.
 - Give files the time they changed. The disk says 1970 for all of them.
 
 ## Language
@@ -37,6 +37,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 
 ## System
 

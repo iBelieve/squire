@@ -1080,25 +1080,6 @@
   (func $bytes_list (param $b (ref null $buf)) (result (ref null $list_8))
     (struct.new $list_8 (struct.get $buf $len (local.get $b)) (call $bytes_items (local.get $b)) (i32.const 0)))
 
-  ;; Fail unless `0 <= i < b.len()`.
-  (func $bytes_check (param $b (ref null $buf)) (param $i i64)
-    (if (i32.or
-          (i64.lt_s (local.get $i) (i64.const 0))
-          (i64.ge_s (local.get $i) (i64.extend_i32_u (struct.get $buf $len (local.get $b)))))
-      (then (call $fail_index (local.get $i) (i64.extend_i32_u (struct.get $buf $len (local.get $b)))))))
-
-  ;; `b[i]`.
-  (func $bytes_get (param $b (ref null $buf)) (param $i i64) (result i64)
-    (call $bytes_check (local.get $b) (local.get $i))
-    (i64.extend_i32_u
-      (array.get_u $bytes (struct.get $buf $items (local.get $b)) (i32.wrap_i64 (local.get $i)))))
-
-  ;; `b[i] = x`.
-  (func $bytes_set (param $b (ref null $buf)) (param $i i64) (param $x i64)
-    (call $bytes_check (local.get $b) (local.get $i))
-    (array.set $bytes (struct.get $buf $items (local.get $b)) (i32.wrap_i64 (local.get $i))
-      (i32.wrap_i64 (local.get $x))))
-
   ;; `b.push(x)`: in place, growing the array when it is full.
   (func $bytes_push (param $b (ref null $buf)) (param $x i64)
     (local $len i32) (local $grown (ref null $bytes))
@@ -1279,74 +1260,36 @@
       (then (return (ref.null $bytes))))
     (local.get $s))
 
-  ;; Where in `b` the `size` bytes at `at` start, failing as `who` if they
-  ;; are not all there: "u16_be: 2 bytes at 7 are not within the 8 there are".
-  (func $bytes_place (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $who (ref null $bytes)) (result i32)
-    (local $len i64)
-    (local.set $len (i64.extend_i32_u (struct.get $buf $len (local.get $b))))
-    (if (i32.or
-          (i32.or
-            (i64.lt_s (local.get $at) (i64.const 0))
-            (i64.gt_s (local.get $at) (local.get $len)))
-          (i64.lt_s (i64.sub (local.get $len) (local.get $at)) (i64.extend_i32_u (local.get $size))))
-      (then
-        (throw $fail
+  ;; Fail as `who`, which was to read or write the `size` bytes at `at` in
+  ;; `b`: "u16_be: 2 bytes at 7 are not within the 8 there are".
+  (func $fail_place (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $who (ref null $bytes))
+    (throw $fail
+      (call $concat
+        (call $concat
           (call $concat
             (call $concat
               (call $concat
                 (call $concat
-                  (call $concat
-                    (call $concat
-                      (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
-                      (call $int_to_str (i64.extend_i32_u (local.get $size))))
-                    (array.new_data $bytes $d_bytes_at (i32.const 0) (i32.const 10)))
-                  (call $int_to_str (local.get $at)))
-                (array.new_data $bytes $d_not_within (i32.const 0) (i32.const 20)))
-              (call $int_to_str (local.get $len)))
-            (array.new_data $bytes $d_there_are (i32.const 0) (i32.const 10))))))
-    (i32.wrap_i64 (local.get $at)))
-
-  ;; `b.u16_be(at)` and the like: the `size` bytes at `at`, big-endian
-  ;; (`big`) or little-endian.
-  (func $bytes_read (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $big i32) (param $who (ref null $bytes)) (result i64)
-    (local $start i32) (local $k i32) (local $n i64) (local $byte i64)
-    (local.set $start (call $bytes_place (local.get $b) (local.get $at) (local.get $size) (local.get $who)))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $k) (local.get $size)))
-        (local.set $byte (i64.extend_i32_u (array.get_u $bytes (struct.get $buf $items (local.get $b))
-          (i32.add (local.get $start) (local.get $k)))))
-        (if (local.get $big)
-          (then (local.set $n (i64.or (i64.shl (local.get $n) (i64.const 8)) (local.get $byte))))
-          (else (local.set $n (i64.or (local.get $n)
-            (i64.shl (local.get $byte) (i64.extend_i32_u (i32.mul (local.get $k) (i32.const 8))))))))
-        (local.set $k (i32.add (local.get $k) (i32.const 1)))
-        (br $next)))
-    (local.get $n))
-
-  ;; `b.set_be(at, x)` and `set_le`: the low `size` bytes of `bits`.
-  (func $bytes_write (param $b (ref null $buf)) (param $at i64) (param $size i32) (param $big i32) (param $bits i64) (param $who (ref null $bytes))
-    (local $start i32) (local $k i32) (local $shift i32)
-    (local.set $start (call $bytes_place (local.get $b) (local.get $at) (local.get $size) (local.get $who)))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $k) (local.get $size)))
-        (local.set $shift (i32.mul (i32.const 8)
-          (select
-            (i32.sub (i32.sub (local.get $size) (i32.const 1)) (local.get $k))
-            (local.get $k)
-            (local.get $big))))
-        (array.set $bytes (struct.get $buf $items (local.get $b)) (i32.add (local.get $start) (local.get $k))
-          (i32.wrap_i64 (i64.shr_u (local.get $bits) (i64.extend_i32_u (local.get $shift)))))
-        (local.set $k (i32.add (local.get $k) (i32.const 1)))
-        (br $next)))
-    )
+                  (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
+                  (call $int_to_str (i64.extend_i32_u (local.get $size))))
+                (array.new_data $bytes $d_bytes_at (i32.const 0) (i32.const 10)))
+              (call $int_to_str (local.get $at)))
+            (array.new_data $bytes $d_not_within (i32.const 0) (i32.const 20)))
+          (call $int_to_str (i64.extend_i32_u (struct.get $buf $len (local.get $b)))))
+        (array.new_data $bytes $d_there_are (i32.const 0) (i32.const 10)))))
 
   ;; `b.set_bytes(at, from)`. `from` can be `b`.
   (func $bytes_set_bytes (param $b (ref null $buf)) (param $at i64) (param $from (ref null $buf)) (param $who (ref null $bytes))
+    (local $size i32) (local $len i64)
+    (local.set $size (struct.get $buf $len (local.get $from)))
+    (local.set $len (i64.extend_i32_u (struct.get $buf $len (local.get $b))))
+    (if (i32.or
+          (i64.lt_s (local.get $at) (i64.const 0))
+          (i64.lt_s (i64.sub (local.get $len) (local.get $at)) (i64.extend_i32_u (local.get $size))))
+      (then (call $fail_place (local.get $b) (local.get $at) (local.get $size) (local.get $who))))
     (array.copy $bytes $bytes
       (struct.get $buf $items (local.get $b))
-      (call $bytes_place (local.get $b) (local.get $at) (struct.get $buf $len (local.get $from)) (local.get $who))
+      (i32.wrap_i64 (local.get $at))
       (struct.get $buf $items (local.get $from)) (i32.const 0) (struct.get $buf $len (local.get $from))))
 
 

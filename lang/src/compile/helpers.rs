@@ -75,45 +75,6 @@ fn items(f: &mut FnGen, list: u32, local: u32) {
     });
 }
 
-/// Fail unless `0 <= i < len` (local 0 the list, local 1 the index).
-fn check_index(f: &mut FnGen, list: u32) {
-    f.emit(I::LocalGet(1));
-    f.emit(I::I64Const(0));
-    f.emit(I::I64LtS);
-    f.emit(I::LocalGet(1));
-    len(f, list, 0);
-    f.emit(I::I64ExtendI32U);
-    f.emit(I::I64GeS);
-    f.emit(I::I32Or);
-    f.open(I::If(BlockType::Empty));
-    f.emit(I::LocalGet(1));
-    len(f, list, 0);
-    f.emit(I::I64ExtendI32U);
-    f.emit(I::Call(rt::func::fail_index));
-    f.close();
-}
-
-/// `xs[i]`.
-pub fn list_get(c: &mut Compiler, ty: &Ty) -> u32 {
-    let (list, array, item) = list_parts(c, ty);
-    helper(
-        c,
-        "get",
-        ty,
-        vec![reference(list), ValType::I64],
-        Some(item),
-        |_, f| {
-            check_index(f, list);
-            items(f, list, 0);
-            f.emit(I::LocalGet(1));
-            f.emit(I::I32WrapI64);
-            f.array_get(array, item_of(ty));
-            Ok(())
-        },
-    )
-    .expect("list helpers do not fail")
-}
-
 /// Fail (as `fail_walked(what)`) if a loop is walking the list in local
 /// `at`, of struct type `list`: it cannot change until the loop ends.
 pub fn changeable(f: &mut FnGen, list: u32, at: u32, what: i32) {
@@ -130,28 +91,6 @@ pub fn changeable(f: &mut FnGen, list: u32, at: u32, what: i32) {
 
 /// A list's field counting the loops walking it.
 pub const WALKERS: u32 = 2;
-
-/// `xs[i] = x`.
-pub fn list_set(c: &mut Compiler, ty: &Ty) -> u32 {
-    let (list, array, item) = list_parts(c, ty);
-    helper(
-        c,
-        "set",
-        ty,
-        vec![reference(list), ValType::I64, item],
-        None,
-        |_, f| {
-            check_index(f, list);
-            items(f, list, 0);
-            f.emit(I::LocalGet(1));
-            f.emit(I::I32WrapI64);
-            f.emit(I::LocalGet(2));
-            f.array_set(array, item_of(ty));
-            Ok(())
-        },
-    )
-    .expect("list helpers do not fail")
-}
 
 /// `xs.push(x)`: in place, growing the array when it is full.
 pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
