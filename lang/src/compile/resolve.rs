@@ -195,11 +195,11 @@ impl Resolver {
             }
             Expr::Call(callee, args, _) => {
                 self.expr(callee);
-                args.iter().for_each(|e| self.expr(e));
+                args.given.iter().for_each(|e| self.expr(e));
             }
             Expr::Method(receiver, _, args, _) => {
                 self.expr(receiver);
-                args.iter().for_each(|e| self.expr(e));
+                args.given.iter().for_each(|e| self.expr(e));
             }
             Expr::Block(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {
@@ -304,11 +304,11 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
         }
         Expr::Call(callee, args, _) => {
             walk(callee, add);
-            args.iter().for_each(|e| walk(e, add));
+            args.given.iter().for_each(|e| walk(e, add));
         }
         Expr::Method(receiver, _, args, _) => {
             walk(receiver, add);
-            args.iter().for_each(|e| walk(e, add));
+            args.given.iter().for_each(|e| walk(e, add));
         }
         Expr::Block(block) => walk_block(block, add),
         Expr::If(cond, then, otherwise) => {

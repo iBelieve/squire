@@ -131,14 +131,14 @@ impl FnGen {
             | Expr::Index(a, b) => self.has_sites(c, a) | self.has_sites(c, b),
             Expr::Call(callee, args, _) => {
                 let mut found = self.call_site(c, e) | self.has_sites(c, callee);
-                for arg in args {
+                for arg in &args.given {
                     found |= self.has_sites(c, arg);
                 }
                 found
             }
             Expr::Method(receiver, _, args, _) => {
                 let mut found = self.call_site(c, e) | self.has_sites(c, receiver);
-                for arg in args {
+                for arg in &args.given {
                     found |= self.has_sites(c, arg);
                 }
                 found
@@ -265,7 +265,7 @@ impl FnGen {
         }
         let (name, first) = match e {
             Expr::Call(callee, args, _) => match &callee.node {
-                Expr::Var(name) => (name.clone(), args.first()),
+                Expr::Var(name) => (name.clone(), args.given.first()),
                 callee => return suspends(&self.ty(c, callee)),
             },
             Expr::Method(receiver, name, _, chosen) => match &*chosen.borrow() {

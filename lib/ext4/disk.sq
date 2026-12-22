@@ -46,7 +46,7 @@ pub fn Blocks<D>.block(self, number: Int) -> Result<Bytes, Str> {
                 None => {}
             }
         }
-        self.kept.insert(number, self.read(number, 1)?)
+        self.kept.insert(number, self.read(start: number, count: 1)?)
     }
     Ok(bytes(self.kept[number]))
 }
@@ -56,7 +56,7 @@ pub fn Blocks<D>.read(self, start: Int, count: Int) -> Result<Bytes, Str> {
     if !self.has(start, count) {
         return Err("the file system is damaged: it points to block {start}, which the disk does not have")
     }
-    read_bytes(self.disk, start * self.size, count * self.size)
+    read_bytes(self.disk, start: start * self.size, count: count * self.size)
 }
 
 /// The `count` bytes from byte `start` of `disk`, both whole sectors.
@@ -64,7 +64,7 @@ pub fn read_bytes<D: Disk>(disk: D, start: Int, count: Int) -> Result<Bytes, Str
     var data = bytes(0)
     while data.len() < count {
         let more = min(count - data.len(), MAX_REQUEST)
-        let part = disk.read((start + data.len()) / SECTOR, more / SECTOR)?
+        let part = disk.read(sector: (start + data.len()) / SECTOR, count: more / SECTOR)?
         if part.len() != more {
             return Err("the disk gave {part.len()} bytes, not {more}")
         }

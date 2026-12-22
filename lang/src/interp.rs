@@ -1647,7 +1647,7 @@ impl Interp {
     async fn eval_call(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
             Expr::Call(callee, args, new) => {
-                let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
+                let args: Vec<&Expr> = args.all().into_iter().map(|a| &a.node).collect();
                 let new = new.borrow().clone();
                 if let Some(f) = new {
                     return self.call_global(&f, &args, env).await;
@@ -1671,6 +1671,7 @@ impl Interp {
                 // What the checker chose: a later method of the same name
                 // does not change what this code calls.
                 let chosen = chosen.borrow().clone();
+                let args = args.all();
                 let mut all: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
                 if !matches!(chosen, Callee::Static(_)) {
                     all.push(receiver);

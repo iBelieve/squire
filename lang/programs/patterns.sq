@@ -35,7 +35,7 @@ fn size(s: Shape) -> Int {
 }
 print(size(Circle(3)), size(Square(4)), size(Rect { w: 5, h: 1 }), size(Rect { w: 1, h: 6 }), size(Rect { w: 2, h: 3 }))
 print(size(Dot), size(Pair(2)), size(Pair(3)))
-fn either(a: Option<Int>, b: Option<Int>) -> Str {
+fn either(a: Option<Int>, b: Option<Int>) -> Str symmetric(a, b) {
     match (a, b) {
         (Some(x), Some(y)) => "both {x} {y}",
         (Some(x), None) | (None, Some(x)) => "one {x}",
@@ -182,8 +182,10 @@ fn is_q(b: U8) -> Bool { b == c }
 print(is_q('q'), c)
 print('a' < 'b', max('a', 'b'), ['b', 'a'].sort(), 'x'.is_ascii_digit(), int('a'), u8('a'), "{'x'}")
 print(letters.iter().map(fn(b) { b == 'a' }).to_list(), letters.iter().any(fn(b) { b > 'a' }))
-fn same<T: Eq>(a: T, b: T) -> Bool { a == b }
+fn same<T: Eq>(a: T, b: T) -> Bool symmetric(a, b) { a == b }
 print(same('a', letters[0]), same('a', 'b'))
 var found: Option<U8> = None
 found = Some('!')
 print(found)
+fn listed(a: U8, by: U8 = ',') -> List<U8> { [a, by] }
+print(listed('a'), listed('a', by: ';'))

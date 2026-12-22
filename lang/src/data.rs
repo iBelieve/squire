@@ -663,7 +663,7 @@ impl Reader<'_> {
             Expr::Var(none) if &**none == "None" => Value::Option(None),
             Expr::Var(case) => Value::Case(crate::package::own_name(case).into()),
             Expr::Call(some, args, _)
-                if let (Expr::Var(some), [arg], Some(held)) = (&some.node, args.as_slice(), held)
+                if let (Expr::Var(some), [arg], Some(held)) = (&some.node, args.given.as_slice(), held)
                     && &**some == "Some" =>
             {
                 Value::Option(Some(Box::new(self.default(arg, held, pos)?)))

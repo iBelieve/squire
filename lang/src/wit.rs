@@ -6,7 +6,8 @@
 use crate::abi::{AbiType, TypeDef, note_case_fields};
 use crate::ast::{Block, Holds, StmtKind, TypeBody};
 use crate::module::{
-    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, Use, field_name, type_name, value_name,
+    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, Notes, Use, field_name, param_name,
+    type_name, value_name,
 };
 use crate::package::{Calls, Source, Wrong};
 use std::collections::{HashMap, HashSet};
@@ -554,6 +555,8 @@ fn package_file_in(
         )?;
         let (mut desc, names) = describe_as(&resolve, world, source.clone(), &aliases, true)?;
         desc.defined = exports.type_names();
+        let contracts = exports.interfaces.iter().filter(|b| b.generated());
+        desc.contracts = contracts.map(|b| b.name.clone()).collect();
         cases_keep_their_fields(&program, &desc)?;
         // A provide block for another package's interface has its functions
         // and resources, no more.
@@ -936,6 +939,8 @@ pub fn describe_as(
                             interface: interface.clone(),
                             name: "drop".into(),
                             params: vec![AbiType::Borrow(t)],
+                            names: vec!["self".into()],
+                            notes: Notes::default(),
                             result: None,
                             kind: FuncKind::Drop(t),
                             is_async: false,
@@ -981,14 +986,29 @@ pub fn describe_as(
                         f.name
                     ));
                 }
+                let param_names: Vec<String> = f
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| match kind {
+                        FuncKind::Method(_) if i == 0 => "self".into(),
+                        _ => param_name(&p.name),
+                    })
+                    .collect();
+                let docs = f.docs.contents.as_deref().unwrap_or_default();
+                let params: Vec<AbiType> = f
+                    .params
+                    .iter()
+                    .map(|p| types.abi(&p.ty))
+                    .collect::<Result<_, _>>()?;
+                let notes =
+                    Notes::read(docs, &param_names, &params).map_err(|e| format!("{}: {e}", f.name))?;
                 let func = Func {
                     interface: interface.clone(),
                     name,
-                    params: f
-                        .params
-                        .iter()
-                        .map(|p| types.abi(&p.ty))
-                        .collect::<Result<_, _>>()?,
+                    params,
+                    names: param_names,
+                    notes,
                     result: f.result.as_ref().map(|t| types.abi(t)).transpose()?,
                     kind,
                     is_async: matches!(
