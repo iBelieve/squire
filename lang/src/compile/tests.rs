@@ -3484,8 +3484,43 @@ Err("https://u@h/: no user names in URLs")
 Err("https://h:x/: a bad port")
 Err("https://h:65536/: a bad port")
 Err("https://h:1:2/: a bad port")
-Err("https://h/a b: spaces or control characters in the path")
-Some("GET /hello HTTP/1.1\r\nHost: squire.test:8443\r\nUser-Agent: Squire\r\nAccept: */*\r\nConnection: close\r\n\r\n")"#
+Err("a path with spaces or characters that are not ASCII: /a b")
+Err("a path with spaces or characters that are not ASCII: /?")
+Err("not a host name: h??foo")
+Err("not a host name: h?")"#
+    );
+    assert_eq!(
+        run("requests"),
+        r#"Some("GET /hello HTTP/1.1\r\nHost: squire.test:8443\r\nUser-Agent: Squire\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+Some("POST /hello HTTP/1.1\r\nHost: squire.test:8443\r\nContent-Type: text/plain\r\naccept: text/html\r\nUser-Agent: me\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
+Some("POST /hello HTTP/1.1\r\nHost: squire.test:8443\r\nUser-Agent: Squire\r\nAccept: */*\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+Some("DELETE /hello HTTP/1.1\r\nHost: squire.test:8443\r\nUser-Agent: Squire\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+error: a GET request has no body
+error: a HEAD request has no body
+error: a bad method: GET /other
+error: a bad method: 
+error: a bad header name: 
+error: a bad header name: X: a??Y
+error: a value for the header X that is not printable ASCII
+error: a value for the header X that is not printable ASCII
+Err("not a host name: h??X: y")
+Err("a path with spaces or characters that are not ASCII: / HTTP/1.1??")
+Err("a path with spaces or characters that are not ASCII: ")
+error: the header Host is not a program's to set
+error: the header HOST is not a program's to set
+error: the header Content-Length is not a program's to set
+error: the header Transfer-Encoding is not a program's to set
+error: the header Connection is not a program's to set"#
+    );
+    assert_eq!(
+        run("bodiless"),
+        r#"200 OK [("content-length", "5")] Some("") false
+204 No Content [] Some("") false
+304 Not Modified [("content-length", "5")] Some("") false
+200 OK [("content-length", "5")] Some("hello") false
+error: the server switched to another protocol
+error: the connection closed before the response's headers ended
+error: the response's headers are too long"#
     );
     assert_eq!(
         run("responses"),

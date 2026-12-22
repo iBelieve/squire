@@ -1,10 +1,12 @@
 // What lib/http makes of URLs and responses, whole, cut anywhere, and
 // broken: the test in lang/src/compile/tests.rs has what this prints.
-use http/{Response, ResponseReader, Url, text_lines}
+use http/{Request, Response, ResponseReader, Url, text_lines}
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     match args.get(1).unwrap_or("") {
         "urls" => urls(),
+        "requests" => requests()?,
+        "bodiless" => bodiless(),
         "responses" => responses(),
         "broken" => broken(),
         _ => print(text_lines(bytes("a\tb{char(27)}[31m\r\nline 2\n") + bytes([u8(255)]) + bytes("\nlast"), 6)),
@@ -25,19 +27,68 @@ fn urls() {
         "https://h:65536/",
         "https://h:1:2/",
         "https://h/a b",
+        "https://h/é",
+        "https://h\r\nfoo/",
+        "https://hé/",
     ] {
         print(Url.parse(url))
     }
-    match Url.parse("https://squire.test:8443/hello") {
-        Ok(url) => print(url.request().utf8()),
-        Err(e) => print(e),
-    }
 }
 
-/// The response in `chunks`, given one at a time, of which it keeps `most`
-/// bytes.
-fn read(chunks: List<Str>, most: Int) -> Result<Response, Str> {
-    let reader = ResponseReader(most)
+fn requests() -> Result<Nil, Str> {
+    let url = Url.parse("https://squire.test:8443/hello")?
+    let send = fn(method: Str, headers: List<(Str, Str)>, body: Str) {
+        match (Request { method: method, url: url, headers: list(headers), body: bytes(body) }).head() {
+            Ok(head) => print(head.utf8()),
+            Err(e) => print("error:", e),
+        }
+    }
+    send("GET", [], "")
+    send("POST", [("Content-Type", "text/plain"), ("accept", "text/html"), ("User-Agent", "me")], "hé")
+    // Without a body, a POST says so and a DELETE need not.
+    send("POST", [], "")
+    send("DELETE", [], "")
+    // What HTTP cannot send, or would let a program say more than one
+    // request.
+    send("GET", [], "body")
+    send("HEAD", [], "body")
+    send("GET /other", [], "")
+    send("", [], "")
+    send("GET", [("", "x")], "")
+    send("GET", [("X: a\r\nY", "x")], "")
+    send("GET", [("X", "a\r\nY: b")], "")
+    send("GET", [("X", "é")], "")
+    for bad in [
+        Url { host: "h\r\nX: y", port: 443, path: "/" },
+        Url { host: "h", port: 443, path: "/ HTTP/1.1\r\n" },
+        Url { host: "h", port: 443, path: "" },
+    ] {
+        print((Request { method: "GET", url: bad, headers: [], body: bytes(0) }).head())
+    }
+    for name in ["Host", "HOST", "Content-Length", "Transfer-Encoding", "Connection"] {
+        send("POST", [(name, "x")], "")
+    }
+    Ok(nil)
+}
+
+/// Responses that have no body, or are not the response yet.
+fn bodiless() {
+    let sized = "Content-Length: 5\r\n\r\n"
+    show_to("HEAD", ["HTTP/1.1 200 OK\r\n{sized}"], 100)
+    show(["HTTP/1.1 204 No Content\r\n\r\n"], 100)
+    show(["HTTP/1.1 304 Not Modified\r\n{sized}"], 100)
+    show(["HTTP/1.1 100 Continue\r\nA: b\r\n\r\nHTTP/1.1 200 OK\r\n{sized}hello"], 100)
+    show(["HTTP/1.1 101 Switching Protocols\r\n\r\n"], 100)
+    show(["HTTP/1.1 100 Continue\r\n\r\n"], 100)
+    // Not for ever.
+    let more = (0..3000).iter().map(fn(_) { "HTTP/1.1 100 Continue\r\n\r\n" }).to_list().join("")
+    show([more, more], 100)
+}
+
+/// The response to a `method` request in `chunks`, given one at a time, of
+/// which it keeps `most` bytes.
+fn read(method: Str, chunks: List<Str>, most: Int) -> Result<Response, Str> {
+    let reader = ResponseReader(method, most)
     for chunk in chunks {
         if reader.is_done() {
             print("(it was done before {chunk})")
@@ -50,8 +101,10 @@ fn read(chunks: List<Str>, most: Int) -> Result<Response, Str> {
     Ok(reader.response())
 }
 
-fn show(chunks: List<Str>, most: Int) {
-    match read(chunks, most) {
+fn show(chunks: List<Str>, most: Int) { show_to("GET", chunks, most) }
+
+fn show_to(method: Str, chunks: List<Str>, most: Int) {
+    match read(method, chunks, most) {
         Ok(r) => print(r.status, r.reason, r.headers, r.body.utf8(), r.truncated),
         Err(e) => print("error:", e),
     }
@@ -68,7 +121,7 @@ fn responses() {
     // Sizes with zeros in front, and a body in many parts.
     show(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0000000000000000005\r\nhello\r\n00000000000000000000\r\n"], 1000)
     let parts = (0..2000).iter().map(fn(_) { "1\r\nx\r\n" }).to_list().join("")
-    match read(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", parts], 1999) {
+    match read("GET", ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", parts], 1999) {
         Ok(r) => print(r.body.len(), r.truncated),
         Err(e) => print("error:", e),
     }
@@ -81,7 +134,7 @@ fn responses() {
     show([sized], 5)
     // What a terminal should not see.
     show(["HTTP/1.1 200 {char(27)}]0;hi{char(7)}é\r\nContent-Length: 0\r\nA{char(27)}: {char(27)}[1m\r\n\r\n"], 10)
-    match read([sized], 5) {
+    match read("GET", [sized], 5) {
         Ok(r) => print(r.header("x-a"), r.header("x-b")),
         Err(e) => print(e),
     }
