@@ -15,6 +15,8 @@ arguments back, and check that both print the same.
   options), and the file's counters (a class) and files (a resource),
   which it exports. What the host and the file print shows when each
   one drops.
+  The tests also run `res.sq` as a package file that serves the same
+  interface in a `provide test:res/Api` block.
 - `tasks.sq`: an async export that runs tasks, which wait on an async
   import.
 - `uses.sq`: an app that names no world, only `use` lines: its world is
