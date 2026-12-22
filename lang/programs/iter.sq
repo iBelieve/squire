@@ -247,8 +247,9 @@ print(await early())
 // A list cannot change while an Iter walks it.
 var xs = [1, 2, 3]
 print(xs.iter().map(fn(x) { x + 1 }).to_list())
+fn grow(x: Int) { xs.push(x) }
 for x in xs.iter() {
-    xs.push(x)
+    grow(x)
 }
 ---
 // An error in a closure of a chain stops it.
@@ -268,9 +269,10 @@ for (i, s) in (1..10).rev().zip(["x", "y"]) {
 ---
 // rev walks a list where it is: it cannot change meanwhile.
 var xs = [1, 2, 3]
+fn shrink() { let _ = xs.pop() }
 for x in xs.rev() {
     print(x)
-    let _ = xs.pop()
+    shrink()
 }
 ---
 // The prelude's functions can be redefined: count uses this iter.

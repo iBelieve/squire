@@ -154,3 +154,14 @@ dropped 100000
 end
 closing b
 closing a
+---
+0 break 1
+closing break 1
+after
+0 break 9
+1 break 9
+2 break 9
+after
+closing break 9
+closing return 2
+2
