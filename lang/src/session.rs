@@ -75,6 +75,7 @@ const HELP: &[&str] = &[
     "  enum Expr { Num(Int), Add { left: Expr, right: Expr } }    a case can have named fields",
     "  match e { Num(n) => n, Add { left, .. } => 0 }    a pattern names fields (records' too);",
     "                                  x: 0 matches one's value, and .. ignores the rest",
+    "  let Point { x, y } = p          and for Point { x, .. } in ps take a record apart",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",
     "  f()?                            in a function: the value in a Some or Ok,",
     "                                  or return the None or Err",

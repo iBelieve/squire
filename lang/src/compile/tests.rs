@@ -3291,6 +3291,8 @@ fn a_package_s_modules_and_libraries_are_one_component() {
             "circle 5 square+circle 1",
             "fn shapes_of(all) square",
             "Oblong { width: 4, height: 2 } oblong! 8: Oblong { width: 4, height: 2 } false 4 3",
+            "0 3",
+            "1 3",
             "Map { Point { x: 1, y: 2 }: 2, Point { x: 0, y: 0 }: 1 } 1",
         ]
     };
