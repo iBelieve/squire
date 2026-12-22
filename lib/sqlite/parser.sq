@@ -1,0 +1,630 @@
+// SQL's grammar: a SELECT to a tree. schema.sq reads CREATE TABLE with the
+// same parser.
+use @/number/LEAST
+use @/tokens/{Tok, Token, tokens}
+use @/value/{Value, lower, same_name}
+
+pub enum Binary {
+    Or, And,
+    Equal, Unequal, Is, IsNot,
+    Less, LessEqual, Greater, GreaterEqual,
+    BitAnd, BitOr, Left, Right,
+    Add, Subtract,
+    Multiply, Divide, Remainder,
+    Join,
+}
+
+pub enum Unary { Not, Negate, Plus, Invert }
+
+pub enum Expr {
+    Constant(Value),
+    /// A column. One in quotes is never `true` or `false`.
+    Name { table: Option<Str>, name: Str, quoted: Bool },
+    /// Counted from 1.
+    Parameter(Int),
+    Unary { op: Unary, of: Expr },
+    Binary { op: Binary, left: Expr, right: Expr },
+    Between { of: Expr, low: Expr, high: Expr },
+    In { of: Expr, items: List<Expr> },
+    Case { base: Option<Expr>, arms: List<(Expr, Expr)>, other: Option<Expr> },
+    /// To the type with this name.
+    Cast { of: Expr, name: Str },
+    Collate { of: Expr, name: Str },
+    /// Its name is in lower case. `all` is for count(*).
+    Call { name: Str, arguments: List<Expr>, distinct: Bool, all: Bool },
+}
+
+/// What a SELECT gives.
+pub enum Output {
+    /// `*`, or `table.*`.
+    All(Option<Str>),
+    /// An expression, the name it is given, and how it is written.
+    One { expr: Expr, name: Option<Str>, text: Str },
+}
+
+pub record Order {
+    by: Expr,
+    descending: Bool,
+    nulls_first: Bool,
+}
+
+pub record Select {
+    distinct: Bool,
+    outputs: List<Output>,
+    /// The table, and the name the query has for it.
+    table: Option<(Str, Str)>,
+    filter: Option<Expr>,
+    order: List<Order>,
+    limit: Option<Expr>,
+    offset: Option<Expr>,
+    /// How many parameters it takes.
+    parameters: Int,
+}
+
+/// Words that are never a name without quotes.
+let RESERVED = words("ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CHECK COLLATE COMMIT CONSTRAINT " +
+    "CREATE DEFAULT DEFERRABLE DELETE DISTINCT DROP ELSE ESCAPE EXCEPT EXISTS FOREIGN FROM GROUP HAVING " +
+    "IN INDEX INSERT INTERSECT INTO IS ISNULL JOIN LIMIT NOT NOTHING NOTNULL NULL ON OR ORDER PRIMARY " +
+    "REFERENCES RETURNING SELECT SET TABLE THEN TO TRANSACTION UNION UNIQUE UPDATE USING VALUES WHEN WHERE")
+
+/// Words that are not a name where one could be left out, as `AS` can.
+let NOT_ALIASES = words("CROSS FULL GLOB INDEXED INNER LEFT LIKE MATCH NATURAL OUTER REGEXP RIGHT WINDOW")
+
+/// Words that start what this does not do.
+let UNSUPPORTED = words("CROSS EXCEPT FULL GROUP HAVING INNER INTERSECT JOIN LEFT NATURAL RIGHT UNION WINDOW")
+
+fn words(text: Str) -> Set<Str> {
+    Set.from(text.split(" ").iter())
+}
+
+/// How many levels an expression can have. Working it out takes some of the
+/// stack for each.
+let MAX_HEIGHT = 200
+
+pub class Parser {
+    sql: Str,
+    tokens: List<Token>,
+    var at: Int,
+    /// How many parameters there were.
+    var parameters: Int,
+    /// How many expressions this is in, and how many levels the last one
+    /// that was read has.
+    var depth: Int,
+    var height: Int,
+}
+
+pub fn Parser.new(sql: Str) -> Result<Parser, Str> {
+    Ok(Parser { sql: sql, tokens: tokens(sql)?, at: 0, parameters: 0, depth: 0, height: 0 })
+}
+
+/// The token `n` after the next one.
+fn Parser.ahead(self, n: Int) -> Tok {
+    self.tokens[min(self.at + n, self.tokens.len() - 1)].tok
+}
+
+pub fn Parser.peek(self) -> Tok { self.ahead(0) }
+
+pub fn Parser.advance(self) {
+    // The last token is the end, again and again.
+    self.at = min(self.at + 1, self.tokens.len() - 1)
+}
+
+/// Go past the next token if it is `tok`.
+fn Parser.skip(self, tok: Tok) -> Bool {
+    let fits = self.peek() == tok
+    if fits {
+        self.advance()
+    }
+    fits
+}
+
+/// Go past the next token if it is the keyword `word`.
+pub fn Parser.word(self, word: Str) -> Bool { self.skip(.Word(word)) }
+
+pub fn Parser.sign(self, sign: Str) -> Bool { self.skip(.Sign(sign)) }
+
+pub fn Parser.expect_word(self, word: Str) -> Result<Nil, Str> {
+    if self.word(word) { Ok(nil) } else { self.wrong() }
+}
+
+pub fn Parser.expect_sign(self, sign: Str) -> Result<Nil, Str> {
+    if self.sign(sign) { Ok(nil) } else { self.wrong() }
+}
+
+/// The error for the next token, which cannot be there.
+pub fn Parser.wrong<T>(self) -> Result<T, Str> {
+    let token = self.tokens[self.at]
+    let text = self.sql.byte_slice(start: token.start, end: token.end)
+    match token.tok {
+        .End => Err("the statement is not complete"),
+        .Word(word) if UNSUPPORTED.contains(word) => Err("{word} is not supported yet"),
+        .Word("SELECT") => Err("a SELECT in another is not supported yet"),
+        _ => Err("syntax error near {text}"),
+    }
+}
+
+/// The name that comes next, as it is written.
+pub fn Parser.name(self) -> Result<Str, Str> {
+    let token = self.tokens[self.at]
+    match token.tok {
+        .Word(word) if !RESERVED.contains(word) => {
+            self.advance()
+            Ok(self.sql.byte_slice(start: token.start, end: token.end))
+        }
+        // SQLite takes text for a name where only a name can be.
+        .Quoted(name) | .Constant(.Text(name)) => {
+            self.advance()
+            Ok(name)
+        }
+        _ => self.wrong(),
+    }
+}
+
+/// The name after `AS`, which can be left out.
+fn Parser.alias(self) -> Result<Option<Str>, Str> {
+    if self.word("AS") {
+        return Ok(Some(self.name()?))
+    }
+    match self.peek() {
+        .Word(word) if RESERVED.contains(word) || NOT_ALIASES.contains(word) => Ok(None),
+        .Word(_) | .Quoted(_) | .Constant(.Text(_)) => Ok(Some(self.name()?)),
+        _ => Ok(None),
+    }
+}
+
+/// The statement `sql`, which has to be a SELECT.
+pub fn parse_select(sql: Str) -> Result<Select, Str> {
+    let parser = Parser(sql)?
+    match parser.peek() {
+        .Word("SELECT") => {}
+        .Word(word) => { return Err("{word} is not supported yet: only SELECT is") }
+        _ => { return parser.wrong() }
+    }
+    let select = parser.select()?
+    let _ = parser.sign(";")
+    if parser.peek() != .End {
+        return parser.wrong()
+    }
+    Ok(select)
+}
+
+fn Parser.select(self) -> Result<Select, Str> {
+    self.expect_word("SELECT")?
+    let distinct = self.word("DISTINCT")
+    if !distinct {
+        let _ = self.word("ALL")
+    }
+    var outputs = [self.output()?]
+    while self.sign(",") {
+        outputs.push(self.output()?)
+    }
+    let table = if self.word("FROM") { Some(self.table()?) } else { None }
+    let filter = if self.word("WHERE") { Some(self.expr()?) } else { None }
+    var order = []
+    if self.word("ORDER") {
+        self.expect_word("BY")?
+        order.push(self.order()?)
+        while self.sign(",") {
+            order.push(self.order()?)
+        }
+    }
+    var limit = None
+    var offset = None
+    if self.word("LIMIT") {
+        limit = Some(self.expr()?)
+        if self.word("OFFSET") {
+            offset = Some(self.expr()?)
+        } else if self.sign(",") {
+            // LIMIT 5, 10 has the offset first.
+            offset = replace(limit, Some(self.expr()?))
+        }
+    }
+    Ok(Select { distinct, outputs, table, filter, order, limit, offset, parameters: self.parameters })
+}
+
+fn Parser.output(self) -> Result<Output, Str> {
+    if self.sign("*") {
+        return Ok(.All(None))
+    }
+    if self.ahead(1) == .Sign(".") && self.ahead(2) == .Sign("*") {
+        let table = self.name()?
+        self.at += 2
+        return Ok(.All(Some(table)))
+    }
+    let start = self.tokens[self.at].start
+    let expr = self.expr()?
+    let end = self.tokens[self.at - 1].end
+    let text = self.sql.byte_slice(start: start, end: end)
+    Ok(.One { expr, name: self.alias()?, text })
+}
+
+fn Parser.table(self) -> Result<(Str, Str), Str> {
+    if self.peek() == .Sign("(") {
+        return Err("FROM only takes the name of a table yet")
+    }
+    var name = self.name()?
+    if self.sign(".") {
+        if !same_name(name, "main") {
+            return Err("no such database: {name}")
+        }
+        name = self.name()?
+    }
+    let alias = self.alias()?.unwrap_or(name)
+    if self.peek() == .Sign(",") {
+        return Err("a query of more than one table is not supported yet")
+    }
+    Ok((name, alias))
+}
+
+fn Parser.order(self) -> Result<Order, Str> {
+    let by = self.expr()?
+    let descending = self.word("DESC")
+    if !descending {
+        let _ = self.word("ASC")
+    }
+    // NULL is before all else.
+    var nulls_first = !descending
+    if self.word("NULLS") {
+        nulls_first = self.word("FIRST")
+        if !nulls_first {
+            self.expect_word("LAST")?
+        }
+    }
+    Ok(Order { by, descending, nulls_first })
+}
+
+/// The operator `tok` is, if it has an operand on each side, and how tightly
+/// it binds. Those that are more than one word are in `Parser.test`.
+fn binary(tok: Tok) -> Option<(Binary, Int)> {
+    let found: (Binary, Int) = match tok {
+        .Word("OR") => (.Or, 1),
+        .Word("AND") => (.And, 2),
+        .Sign("=" | "==") => (.Equal, TEST),
+        .Sign("<>" | "!=") => (.Unequal, TEST),
+        .Sign("<") => (.Less, 5),
+        .Sign("<=") => (.LessEqual, 5),
+        .Sign(">") => (.Greater, 5),
+        .Sign(">=") => (.GreaterEqual, 5),
+        .Sign("&") => (.BitAnd, 6),
+        .Sign("|") => (.BitOr, 6),
+        .Sign("<<") => (.Left, 6),
+        .Sign(">>") => (.Right, 6),
+        .Sign("+") => (.Add, 7),
+        .Sign("-") => (.Subtract, 7),
+        .Sign("*") => (.Multiply, 8),
+        .Sign("/") => (.Divide, 8),
+        .Sign("%") => (.Remainder, 8),
+        .Sign("||") => (.Join, 9),
+        _ => { return None }
+    }
+    Some(found)
+}
+
+/// How tightly NOT binds, and `=`, IN, LIKE and the like.
+let NOT = 3
+let TEST = 4
+
+pub fn Parser.expr(self) -> Result<Expr, Str> { self.above(0) }
+
+/// An expression of operators that bind more tightly than `level`.
+fn Parser.above(self, level: Int) -> Result<Expr, Str> {
+    self.depth += 1
+    if self.depth > MAX_HEIGHT {
+        return too_deep()
+    }
+    var left = self.operand()?
+    while true {
+        let before = self.height
+        match binary(self.peek()) {
+            Some((_, tightness)) if tightness <= level => break
+            Some((op, tightness)) => {
+                self.advance()
+                left = .Binary { op, left, right: self.above(tightness)? }
+            }
+            None if level >= TEST => break
+            None => {
+                let Some(test) = self.test(left)? else { break }
+                left = test
+            }
+        }
+        self.grow(before)?
+    }
+    self.depth -= 1
+    Ok(left)
+}
+
+/// The last expression read is in one more, with another that has `before`
+/// levels.
+fn Parser.grow(self, before: Int) -> Result<Nil, Str> {
+    self.height = max(before, self.height) + 1
+    if self.height > MAX_HEIGHT { too_deep() } else { Ok(nil) }
+}
+
+fn too_deep<T>() -> Result<T, Str> {
+    Err("an expression has more than {MAX_HEIGHT} levels")
+}
+
+/// What is asked about `of` with words, such as `IN (..)`; None if nothing
+/// is.
+fn Parser.test(self, of: Expr) -> Result<Option<Expr>, Str> {
+    if self.word("IS") {
+        var negated = self.word("NOT")
+        if self.word("DISTINCT") {
+            self.expect_word("FROM")?
+            // IS NOT DISTINCT FROM is IS.
+            negated = !negated
+        }
+        let right = self.above(TEST)?
+        return Ok(Some(.Binary { op: if negated { .IsNot } else { .Is }, left: of, right }))
+    }
+    if self.word("ISNULL") {
+        return Ok(Some(is_null(.Is, of)))
+    }
+    if self.word("NOTNULL") {
+        return Ok(Some(is_null(.IsNot, of)))
+    }
+    let negated = self.peek() == .Word("NOT")
+    let next = if negated { self.ahead(1) } else { self.peek() }
+    let known = match next {
+        .Word("BETWEEN" | "IN" | "LIKE" | "GLOB") => true,
+        .Word("NULL") => negated,
+        .Word(word) if word == "REGEXP" || word == "MATCH" => { return Err("{word} is not supported") }
+        _ => false,
+    }
+    if !known {
+        return Ok(None)
+    }
+    self.at += if negated { 2 } else { 1 }
+    let test: Expr = match next {
+        .Word("NULL") => { return Ok(Some(is_null(.IsNot, of))) }
+        .Word("BETWEEN") => {
+            let low = self.above(TEST)?
+            let height = self.height
+            self.expect_word("AND")?
+            let high = self.above(TEST)?
+            self.height = max(self.height, height)
+            .Between { of, low, high }
+        }
+        .Word("IN") => {
+            if self.peek() != .Sign("(") {
+                return Err("IN only takes a list in parentheses yet")
+            }
+            self.advance()
+            .In { of, items: self.list()? }
+        }
+        _ => {
+            let pattern = self.above(TEST)?
+            var arguments = [pattern, of]
+            if self.word("ESCAPE") {
+                let height = self.height
+                arguments.push(self.above(TEST + 1)?)
+                self.height = max(self.height, height)
+            }
+            let name = if next == .Word("LIKE") { "like" } else { "glob" }
+            .Call { name, arguments, distinct: false, all: false }
+        }
+    }
+    Ok(Some(if negated { .Unary { op: .Not, of: test } } else { test }))
+}
+
+fn is_null(op: Binary, left: Expr) -> Expr {
+    .Binary { op, left, right: .Constant(.Null) }
+}
+
+/// Expressions up to a closing parenthesis, which may be none.
+fn Parser.list(self) -> Result<List<Expr>, Str> {
+    var items = []
+    var height = 0
+    if !self.sign(")") {
+        items.push(self.expr()?)
+        height = self.height
+        while self.sign(",") {
+            items.push(self.expr()?)
+            height = max(height, self.height)
+        }
+        self.expect_sign(")")?
+    }
+    self.height = height
+    Ok(items)
+}
+
+fn Parser.operand(self) -> Result<Expr, Str> {
+    var expr = self.prefixed()?
+    while self.word("COLLATE") {
+        expr = .Collate { of: expr, name: self.name()? }
+        self.grow(0)?
+    }
+    Ok(expr)
+}
+
+/// An expression without operators but those in front of it.
+pub fn Parser.prefixed(self) -> Result<Expr, Str> {
+    let op: Unary = match self.peek() {
+        .Sign("-") => .Negate,
+        .Sign("+") => .Plus,
+        .Sign("~") => .Invert,
+        .Word("NOT") => .Not,
+        _ => { return self.primary() }
+    }
+    self.advance()
+    // The least integer is a number too big, and a minus.
+    let token = self.tokens[self.at]
+    if op == .Negate && self.sql.byte_slice(start: token.start, end: token.end) == "9223372036854775808" {
+        self.advance()
+        self.height = 1
+        return Ok(.Constant(.Integer(LEAST)))
+    }
+    self.depth += 1
+    if self.depth > MAX_HEIGHT {
+        return too_deep()
+    }
+    let of = if op == .Not { self.above(NOT)? } else { self.prefixed()? }
+    self.depth -= 1
+    self.grow(0)?
+    Ok(.Unary { op, of })
+}
+
+fn Parser.primary(self) -> Result<Expr, Str> {
+    self.height = 1
+    match self.peek() {
+        .Constant(value) => {
+            self.advance()
+            Ok(.Constant(value))
+        }
+        .Parameter(number) => {
+            self.advance()
+            let n = number.unwrap_or(self.parameters + 1)
+            if n < 1 || n > MAX_PARAMETERS {
+                return Err("parameters are numbered from 1 to {MAX_PARAMETERS}")
+            }
+            self.parameters = max(self.parameters, n)
+            Ok(.Parameter(n))
+        }
+        .Sign("(") => {
+            self.advance()
+            let expr = self.expr()?
+            if self.peek() == .Sign(",") {
+                return Err("a list of values is only supported after IN")
+            }
+            self.expect_sign(")")?
+            Ok(expr)
+        }
+        .Word("NULL") => {
+            self.advance()
+            Ok(.Constant(.Null))
+        }
+        .Word("CASE") => self.case(),
+        .Word("CAST") if self.ahead(1) == .Sign("(") => self.cast(),
+        .Word("CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP") => Err("a database has no clock: give the time as a parameter"),
+        .Word("EXISTS") => Err("a SELECT in another is not supported yet"),
+        .Word(_) if self.ahead(1) == .Sign("(") => self.call(),
+        // Here text is text, and not a name.
+        .Word(_) | .Quoted(_) => self.column(),
+        _ => self.wrong(),
+    }
+}
+
+/// The most parameters, as in SQLite.
+let MAX_PARAMETERS = 32766
+
+fn Parser.column(self) -> Result<Expr, Str> {
+    var quoted = self.is_quoted()
+    var name = self.name()?
+    var table = None
+    // The name of the database, which is main, can be before the table's.
+    var parts = 1
+    while parts < 3 && self.sign(".") {
+        if parts == 2 && !same_name(table.unwrap_or(""), "main") {
+            return Err("no such database: {table.unwrap_or("")}")
+        }
+        table = Some(name)
+        quoted = self.is_quoted()
+        name = self.name()?
+        parts += 1
+    }
+    Ok(.Name { table, name, quoted })
+}
+
+fn Parser.is_quoted(self) -> Bool {
+    match self.peek() {
+        .Quoted(_) => true,
+        _ => false,
+    }
+}
+
+fn Parser.call(self) -> Result<Expr, Str> {
+    let name = lower(self.name()?)
+    self.expect_sign("(")?
+    if self.sign("*") {
+        self.expect_sign(")")?
+        return self.after_call(.Call { name, arguments: [], distinct: false, all: true })
+    }
+    let distinct = self.word("DISTINCT")
+    let arguments = self.list()?
+    self.grow(0)?
+    self.after_call(.Call { name, arguments, distinct, all: false })
+}
+
+fn Parser.after_call(self, call: Expr) -> Result<Expr, Str> {
+    if self.ahead(1) == .Sign("(") && (self.peek() == .Word("OVER") || self.peek() == .Word("FILTER")) {
+        return Err("OVER and FILTER are not supported yet")
+    }
+    Ok(call)
+}
+
+fn Parser.case(self) -> Result<Expr, Str> {
+    self.expect_word("CASE")?
+    var height = 0
+    var base = None
+    if self.peek() != .Word("WHEN") {
+        base = Some(self.expr()?)
+        height = self.height
+    }
+    var arms = []
+    while self.word("WHEN") {
+        let test = self.expr()?
+        height = max(height, self.height)
+        self.expect_word("THEN")?
+        arms.push((test, self.expr()?))
+        height = max(height, self.height)
+    }
+    if arms.len() == 0 {
+        return self.wrong()
+    }
+    var other = None
+    if self.word("ELSE") {
+        other = Some(self.expr()?)
+    }
+    self.expect_word("END")?
+    self.grow(height)?
+    Ok(.Case { base, arms, other })
+}
+
+fn Parser.cast(self) -> Result<Expr, Str> {
+    self.expect_word("CAST")?
+    self.expect_sign("(")?
+    let of = self.expr()?
+    self.expect_word("AS")?
+    let name = self.type_name()?
+    self.expect_sign(")")?
+    self.grow(0)?
+    Ok(.Cast { of, name })
+}
+
+/// The name of a type, which can be more than one word and have sizes after
+/// it; "" if there is none.
+pub fn Parser.type_name(self) -> Result<Str, Str> {
+    var parts = []
+    while true {
+        match self.peek() {
+            // It starts what comes after a column's type.
+            .Word("GENERATED") => break
+            .Word(word) if RESERVED.contains(word) => break
+            .Word(_) | .Quoted(_) | .Constant(.Text(_)) => parts.push(self.name()?),
+            _ => break
+        }
+    }
+    if parts.len() > 0 && self.peek() == .Sign("(") {
+        // How big its values are does not matter.
+        self.skip_group()?
+        parts.push("()")
+    }
+    Ok(parts.join(" "))
+}
+
+/// Go past what is in the parentheses that come next.
+pub fn Parser.skip_group(self) -> Result<Nil, Str> {
+    var open = 0
+    while true {
+        match self.peek() {
+            .Sign("(") => { open += 1 }
+            .Sign(")") => { open -= 1 }
+            .End => { return self.wrong() }
+            _ => {}
+        }
+        self.advance()
+        if open == 0 {
+            return Ok(nil)
+        }
+    }
+}

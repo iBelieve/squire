@@ -10,7 +10,7 @@ publish.workspace = true
 squire-engine = { workspace = true, features = ["compiler"] }
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }
 
-# The tests compile the store, and a program that uses lib/ext4.
+# The tests compile the store, and programs that use lib/ext4 and lib/sqlite.
 [dev-dependencies]
 lang = { path = "../../lang", default-features = false }
 

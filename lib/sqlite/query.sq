@@ -1,0 +1,510 @@
+// A SELECT, ready to run, and its rows.
+use @/aggregate/{MAX_DISTINCT, Tally}
+use @/bind/{Aggregate, Binder}
+use @/btree/{Cursor, find_row}
+use @/code/{Code, Row}
+use @/file/{File, Pages}
+use @/number/LEAST
+use @/parser/{Expr, Select}
+use @/record/{Record, no_record}
+use @/schema/{Table, no_table}
+use @/value/{Collation, Value, key_of, same_name}
+
+/// Something to sort by.
+record Term {
+    code: Code,
+    collation: Collation,
+    descending: Bool,
+    nulls_first: Bool,
+}
+
+/// A SELECT, with everything in it found.
+pub class Query {
+    table: Table,
+    /// The names of what it gives, and how to get each.
+    names: List<Str>,
+    outputs: List<Code>,
+    collations: List<Collation>,
+    distinct: Bool,
+    filter: Option<Code>,
+    /// The only rowid that `filter` can be true for, if there is one.
+    rowid: Option<Int>,
+    order: List<Term>,
+    /// Whether it gives one row for the whole table.
+    of_all: Bool,
+    aggregates: List<Aggregate>,
+    limit: Option<Int>,
+    offset: Int,
+    /// How many of a row's values it needs, from the first on.
+    most: Int,
+}
+
+/// The query `select` on `table`, with its parameters' values.
+pub fn Query.new(select: Select, table: Table, parameters: List<Value>) -> Result<Query, Str> {
+    if parameters.len() != select.parameters {
+        return Err("the statement has {select.parameters} parameters, and was given {parameters.len()} values")
+    }
+    let name = match select.table {
+        Some((_, name)) => name,
+        None => "",
+    }
+    var exprs = []
+    var names = []
+    var aliases = []
+    for output in select.outputs {
+        match output {
+            .All(of) => {
+                if select.table == None {
+                    return Err("there is no table for * to be the columns of")
+                }
+                if !same_name(of.unwrap_or(name), name) {
+                    return Err("no such table: {of.unwrap_or("")}")
+                }
+                for column in table.columns {
+                    exprs.push(Expr.Name { table: Some(name), name: column.name, quoted: true })
+                    names.push(column.name)
+                }
+            }
+            .One { expr, name: alias, text } => {
+                exprs.push(expr)
+                names.push(alias.unwrap_or(name_of(expr, table).unwrap_or(text)))
+                if let Some(given) = alias {
+                    aliases.push((given, expr))
+                }
+            }
+        }
+    }
+
+    let binder = Binder {
+        table: table,
+        name: name,
+        parameters: list(parameters),
+        aliases: aliases,
+        with_aliases: false,
+        with_aggregates: true,
+        aggregates: [],
+        most: 0,
+    }
+    var bounds = []
+    for expr in exprs {
+        bounds.push(binder.bind(expr)?)
+    }
+    // An aggregate of what it gives makes it one row, and only then can it
+    // sort by others.
+    let of_all = binder.aggregates.len() > 0
+    binder.with_aliases = true
+    binder.with_aggregates = of_all
+    var order = []
+    for (i, term) in select.order.iter().enumerate() {
+        // What says how to compare them can come after the number.
+        var by = term.by
+        var explicit = None
+        while let .Collate { of, name: way } = by {
+            // The last one says it.
+            if explicit == None {
+                explicit = Some(Collation.named(way)?)
+            }
+            by = of
+        }
+        let bound = match column_number(by) {
+            // A number is one of the columns it gives.
+            Some(n) => {
+                if n < 1 || n > bounds.len() {
+                    return Err("ORDER BY term {i + 1} is not from 1 to {bounds.len()}, the columns there are")
+                }
+                bounds[n - 1]
+            }
+            None => binder.order_term(term.by)?,
+        }
+        order.push(Term {
+            code: bound.code,
+            collation: explicit.unwrap_or(bound.collation()),
+            descending: term.descending,
+            nulls_first: term.nulls_first,
+        })
+    }
+    binder.with_aggregates = false
+    let filter = match select.filter {
+        Some(expr) => Some(binder.bind(expr)?.code),
+        None => None,
+    }
+    let limit = match select.limit {
+        Some(expr) => Some(count_of(expr, parameters)?),
+        None => None,
+    }
+    let offset = match select.offset {
+        Some(expr) => max(0, count_of(expr, parameters)?),
+        None => 0,
+    }
+    Ok(Query {
+        table: table,
+        names: names,
+        outputs: bounds.iter().map(fn(b) { b.code }).to_list(),
+        collations: bounds.iter().map(fn(b) { b.collation() }).to_list(),
+        distinct: select.distinct,
+        filter: filter,
+        rowid: match filter {
+            Some(code) => rowid_in(code, table),
+            None => None,
+        },
+        order: order,
+        of_all: of_all,
+        aggregates: replace(binder.aggregates, []),
+        limit: match limit {
+            // Less than 0 is no limit.
+            Some(n) if n < 0 => None,
+            _ => limit,
+        },
+        offset: offset,
+        most: binder.most,
+    })
+}
+
+/// The number that something to sort by is, if it is just that.
+fn column_number(by: Expr) -> Option<Int> {
+    match by {
+        .Constant(.Integer(n)) => Some(n),
+        .Unary { op: .Negate, of } => match column_number(of) {
+            Some(n) if n != LEAST => Some(-n),
+            _ => None,
+        },
+        .Unary { op: .Plus, of } => column_number(of),
+        _ => None,
+    }
+}
+
+/// The name of the column that `expr` is, as the table has it.
+fn name_of(expr: Expr, table: Table) -> Option<Str> {
+    match expr {
+        .Name { name, .. } => match table.column(name) {
+            Some(i) => Some(table.columns[i].name),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// The integer that a LIMIT or an OFFSET is.
+fn count_of(expr: Expr, parameters: List<Value>) -> Result<Int, Str> {
+    let binder = Binder {
+        table: no_table(),
+        name: "",
+        parameters: list(parameters),
+        aliases: [],
+        with_aliases: false,
+        with_aggregates: false,
+        aggregates: [],
+        most: 0,
+    }
+    let row = Row { table: no_table(), record: no_record(), aggregates: [], exists: true }
+    match binder.bind(expr)?.code.of(row)?.with_affinity(.Numeric) {
+        .Integer(n) => Ok(n),
+        _ => Err("LIMIT and OFFSET take an integer"),
+    }
+}
+
+/// The only rowid that `code` can be true for, if there is one and it is
+/// easy to see.
+fn rowid_in(code: Code, table: Table) -> Option<Int> {
+    match code {
+        .And { left, right } => match rowid_in(left, table) {
+            None => rowid_in(right, table),
+            found => found,
+        },
+        .Compare { op: .Equal, left, right: .Constant(value), .. } if is_rowid(left, table) => integer(value),
+        .Compare { op: .Equal, left: .Constant(value), right, .. } if is_rowid(right, table) => integer(value),
+        _ => None,
+    }
+}
+
+fn is_rowid(code: Code, table: Table) -> Bool {
+    match code {
+        .Rowid => true,
+        .Column(i) => table.rowid_column == Some(i),
+        _ => false,
+    }
+}
+
+fn integer(value: Value) -> Option<Int> {
+    match value.with_affinity(.Numeric) {
+        .Integer(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// Where a query's rows come from.
+enum Source<F: File> {
+    Nothing,
+    /// The one row there is without FROM.
+    One,
+    Rowid(Int),
+    All(Cursor<F>),
+}
+
+/// The rows a query gives. `next` works each out when it is asked for it,
+/// unless they have to be sorted.
+pub class Rows<F: File> {
+    /// The names of the columns.
+    columns: List<Str>,
+    query: Query,
+    pages: Pages<F>,
+    var source: Source<F>,
+    /// How many rows to skip still, and how many to give, if there is a
+    /// limit.
+    var skip: Int,
+    var left: Option<Int>,
+    /// The rows there were, for DISTINCT.
+    var seen: Set<Str>,
+    /// The rows left, the last one first, once they were sorted.
+    var sorted: Option<Stack>,
+}
+
+class Stack { var entries: List<Entry> }
+
+/// A row, and what it is sorted by.
+class Entry { var row: List<Value>, keys: List<Value> }
+
+/// The most rows that can be sorted.
+let MAX_SORTED = 500_000
+
+pub fn Rows<F>.new(query: Query, pages: Pages<F>) -> Result<Rows<F>, Str> {
+    let table = query.table
+    let source: Source<F> = if query.limit == Some(0) {
+        .Nothing
+    } else if table.root == 0 {
+        .One
+    } else if pages.count == 0 {
+        // An empty file has a list of tables, with none in it.
+        .Nothing
+    } else {
+        match query.rowid {
+            Some(n) => .Rowid(n),
+            None => .All(Cursor.open(pages, table.root, table.has_rowid)?),
+        }
+    }
+    Ok(Rows {
+        columns: list(query.names),
+        query: query,
+        pages: pages,
+        source: source,
+        skip: query.offset,
+        left: query.limit,
+        seen: Set(),
+        sorted: None,
+    })
+}
+
+/// The next row, or None after the last. After an error there are no more.
+pub fn Rows<F>.next(self) -> Result<Option<List<Value>>, Str> {
+    if self.left == Some(0) {
+        return Ok(None)
+    }
+    match self.find_next() {
+        Ok(Some(row)) => {
+            if let Some(n) = self.left {
+                self.left = Some(n - 1)
+            }
+            Ok(Some(row))
+        }
+        other => {
+            self.left = Some(0)
+            other
+        }
+    }
+}
+
+fn Rows<F>.find_next(self) -> Result<Option<List<Value>>, Str> {
+    if self.query.of_all {
+        let row = self.of_all()?
+        self.left = Some(1)
+        // There is only one.
+        return Ok(if self.skip > 0 { None } else { Some(row) })
+    }
+    if self.query.order.len() > 0 {
+        return self.next_sorted()
+    }
+    while let Some(row) = self.matching()? {
+        let Some(values) = self.output(row)? else { continue }
+        if self.skip == 0 {
+            return Ok(Some(values))
+        }
+        self.skip -= 1
+    }
+    Ok(None)
+}
+
+/// The next row of the table that the query is about.
+fn Rows<F>.matching(self) -> Result<Option<Row>, Str> {
+    let query = self.query
+    while let Some(here) = self.record()? {
+        let row = Row { table: query.table, record: here, aggregates: [], exists: true }
+        let fits = match query.filter {
+            Some(code) => code.of(row)?.is_true() == Some(true),
+            None => true,
+        }
+        if fits {
+            return Ok(Some(row))
+        }
+    }
+    Ok(None)
+}
+
+fn Rows<F>.record(self) -> Result<Option<Record>, Str> {
+    let cell = match self.source {
+        .Nothing => None,
+        .One => {
+            self.source = .Nothing
+            return Ok(Some(no_record()))
+        }
+        .Rowid(n) => {
+            self.source = .Nothing
+            find_row(self.pages, root: self.query.table.root, rowid: n)?
+        }
+        .All(cursor) => cursor.next()?,
+    }
+    match cell {
+        Some(found) => Ok(Some(Record.parse(found, most: self.query.most)?)),
+        None => Ok(None),
+    }
+}
+
+/// What the query gives for `row`; None if DISTINCT leaves it out.
+fn Rows<F>.output(self, row: Row) -> Result<Option<List<Value>>, Str> {
+    var values = []
+    for code in self.query.outputs {
+        values.push(code.of(row)?)
+    }
+    if self.query.distinct {
+        let key = key_of(values, self.query.collations)?
+        if self.seen.contains(key) {
+            return Ok(None)
+        }
+        if self.seen.len() >= MAX_DISTINCT {
+            return Err("DISTINCT has more than {MAX_DISTINCT} different rows")
+        }
+        self.seen.insert(key)
+    }
+    Ok(Some(values))
+}
+
+/// The one row of a query with aggregates.
+fn Rows<F>.of_all(self) -> Result<List<Value>, Str> {
+    let tallies = self.query.aggregates.iter().map(fn(a) { Tally(a) }).to_list()
+    // Columns outside the aggregates are of one of the rows: the one with
+    // the greatest or the least, if one is asked for.
+    var shown = no_record()
+    var exists = false
+    while let Some(row) = self.matching()? {
+        var best = !exists
+        for tally in tallies {
+            if tally.add(row)? {
+                best = true
+            }
+        }
+        if best {
+            shown = row.record
+        }
+        exists = true
+    }
+    var results = []
+    for tally in tallies {
+        results.push(tally.result()?)
+    }
+    let row = Row { table: self.query.table, record: shown, aggregates: results, exists: exists }
+    var values = []
+    for code in self.query.outputs {
+        values.push(code.of(row)?)
+    }
+    Ok(values)
+}
+
+fn Rows<F>.next_sorted(self) -> Result<Option<List<Value>>, Str> {
+    let stack = match self.sorted {
+        Some(stack) => stack,
+        None => {
+            let entries = self.sort()?
+            let made = Stack { entries: entries.reverse() }
+            while self.skip > 0 && made.entries.len() > 0 {
+                let _ = made.entries.pop()
+                self.skip -= 1
+            }
+            self.sorted = Some(made)
+            made
+        }
+    }
+    if stack.entries.len() == 0 {
+        return Ok(None)
+    }
+    Ok(Some(replace(stack.entries.pop().row, [])))
+}
+
+/// All rows that can be needed, in their order.
+fn Rows<F>.sort(self) -> Result<List<Entry>, Str> {
+    let order = self.query.order
+    // With a limit, only so many of them are ever given.
+    let needed = match self.left {
+        Some(n) if n < MAX_SORTED && self.skip < MAX_SORTED => n + self.skip,
+        _ => MAX_SORTED,
+    }
+    var entries = []
+    while let Some(row) = self.matching()? {
+        let Some(values) = self.output(row)? else { continue }
+        var keys = []
+        for term in order {
+            keys.push(term.code.of(row)?)
+        }
+        entries.push(Entry { row: list(values), keys: keys })
+        if entries.len() >= needed * 2 + 1000 {
+            if needed == MAX_SORTED {
+                return Err("there are more than {MAX_SORTED} rows to sort: use LIMIT")
+            }
+            entries = sorted(entries, order)[0..needed]
+        }
+    }
+    Ok(sorted(entries, order))
+}
+
+/// `entries` in the order of `terms`. Those that are equal stay as they are.
+fn sorted(own entries: List<Entry>, terms: List<Term>) -> List<Entry> {
+    var all = entries
+    var width = 1
+    // Runs of `width` are in order: two at a time become one.
+    while width < all.len() {
+        var merged = []
+        var start = 0
+        while start < all.len() {
+            let middle = min(start + width, all.len())
+            let end = min(middle + width, all.len())
+            var a = start
+            var b = middle
+            while a < middle || b < end {
+                if b == end || a < middle && order_of(all[a], all[b], terms) <= 0 {
+                    merged.push(all[a])
+                    a += 1
+                } else {
+                    merged.push(all[b])
+                    b += 1
+                }
+            }
+            start = end
+        }
+        all = merged
+        width *= 2
+    }
+    all
+}
+
+/// Less than 0 if `a` comes before `b`, 0 if either can, or else more.
+fn order_of(a: Entry, b: Entry, terms: List<Term>) -> Int symmetric(a, b) {
+    for (i, term) in terms.iter().enumerate() {
+        let (x, y) = (a.keys[i], b.keys[i])
+        if x.is_null() != y.is_null() {
+            return if x.is_null() == term.nulls_first { -1 } else { 1 }
+        }
+        let order = x.compare(y, term.collation)
+        if order != 0 {
+            return if term.descending { -order } else { order }
+        }
+    }
+    0
+}

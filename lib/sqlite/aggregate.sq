@@ -1,0 +1,116 @@
+// What the aggregate functions gather, row by row.
+use @/bind/Aggregate
+use @/code/Row
+use @/number/find_number
+use @/value/{Value, joined, key_of, real}
+
+/// The most different values that DISTINCT can tell apart.
+pub let MAX_DISTINCT = 500_000
+
+pub class Tally {
+    of: Aggregate,
+    /// How many values there were, without NULLs.
+    var count: Int,
+    /// Their sum as an integer, unless it is too big for one.
+    var whole: Option<Int>,
+    /// Whether they all were integers, and their sum if not.
+    var integers: Bool,
+    var total: Float,
+    /// The greatest, the least, or the text so far.
+    var best: Value,
+    /// Those there were, if each only counts once.
+    var seen: Set<Str>,
+}
+
+pub fn Tally.new(of: Aggregate) -> Tally {
+    Tally { of: of, count: 0, whole: Some(0), integers: true, total: 0.0, best: .Null, seen: Set() }
+}
+
+/// Add what `row` has for it. Gives whether that is a new greatest or least.
+pub fn Tally.add(self, row: Row) -> Result<Bool, Str> {
+    let of = self.of
+    if of.arguments.len() == 0 {
+        self.count += 1
+        return Ok(false)
+    }
+    let value = of.arguments[0].of(row)?
+    if value.is_null() {
+        return Ok(false)
+    }
+    if of.distinct {
+        let key = key_of([value], [of.collation])?
+        if self.seen.contains(key) {
+            return Ok(false)
+        }
+        if self.seen.len() >= MAX_DISTINCT {
+            return Err("DISTINCT has more than {MAX_DISTINCT} different values")
+        }
+        self.seen.insert(key)
+    }
+    self.count += 1
+    match of.kind {
+        .Count => {}
+        .Max | .Min => {
+            let sign = if of.kind == .Max { 1 } else { -1 }
+            if self.count == 1 || value.compare(self.best, of.collation) * sign > 0 {
+                self.best = value
+                return Ok(true)
+            }
+        }
+        .Concat => {
+            let more = value.as_text()?.unwrap_or("")
+            if self.count == 1 {
+                self.best = .Text(more)
+                return Ok(false)
+            }
+            let separator = if of.arguments.len() > 1 { of.arguments[1].of(row)?.as_text()?.unwrap_or("") } else { "," }
+            let before = self.best.text()
+            self.best = .Text(joined(joined(before, separator)?, more)?)
+        }
+        .Sum | .Total | .Average => self.sum(value),
+    }
+    Ok(false)
+}
+
+fn Tally.sum(self, value: Value) {
+    self.total = self.total + value.as_float()
+    let integer = match value {
+        .Integer(n) => Some(n),
+        .Text(s) => {
+            let found = find_number(s)
+            match value.number() {
+                .Integer(n) if found.alone => Some(n),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+    match (integer, self.whole) {
+        (None, _) => { self.integers = false }
+        (_, None) => {}
+        (Some(n), Some(so_far)) => {
+            let sum = so_far.wrapping_add(n)
+            self.whole = if (so_far ^ sum) & (n ^ sum) < 0 { None } else { Some(sum) }
+        }
+    }
+}
+
+/// What it gives for the rows there were.
+pub fn Tally.result(self) -> Result<Value, Str> {
+    Ok(match self.of.kind {
+        .Count => .Integer(self.count),
+        .Max | .Min | .Concat => self.best,
+        .Total => real(self.total),
+        .Average => if self.count == 0 { .Null } else { real(self.total / float(self.count)) },
+        .Sum => {
+            if self.count == 0 {
+                return Ok(.Null)
+            }
+            match self.whole {
+                _ if !self.integers => real(self.total),
+                Some(n) => .Integer(n),
+                None => { return Err("integer overflow") }
+            }
+        }
+    })
+}

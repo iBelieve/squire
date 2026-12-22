@@ -20,6 +20,18 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Make SHA-256 (`lib/sha256`) faster. It takes about 30 ms for 1 MiB, 8 times what Rust takes.
 - Give files the time they changed. The disk says 1970 for all of them.
 
+## SQLite in Squire (`lib/sqlite`)
+
+- Write to databases, with transactions and SQLite's own journal. It can only read them.
+- Read a database that has a journal next to it. It is refused, even when what is in the journal no longer counts.
+- Query more than one table: joins, subqueries, `WITH`, `UNION`, and `GROUP BY` with `HAVING`.
+- Use indexes, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table.
+- Views, virtual tables, and tables with generated columns.
+- The functions for dates, JSON and windows, and `printf` and `random`.
+- Text in UTF-16. Such databases are refused.
+- Read a value larger than 1 MiB, the most that Bytes can hold.
+- Check it with SQLite's public sqllogictest files. The tests make up their own queries now.
+
 ## Language
 
 - Bug: a frozen list put in another list can be changed there. After `let xs = [1]` and `out.push(xs)`, `out[0].push(2)` changes `xs` too.
@@ -29,6 +41,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a resource and an enum's case have the same name in a service. An interface can have both, but no service can then provide it.
 - Let a line start with an operator, such as `&&`.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
+- Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
+- Let `int` take -2^63 as a Float. It is refused, though it fits.
 - Order tuples and records with `<`, and sort by them.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.

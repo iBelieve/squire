@@ -1,0 +1,179 @@
+// LIKE and GLOB.
+
+/// What the characters of a pattern mean.
+pub enum Style {
+    /// `%` is any text and `_` a character. The escape, if there is one, is
+    /// before one of them that means only itself.
+    Like { escape: Option<Char> },
+    /// `*` is any text, `?` a character, and `[a-z]` one of some.
+    Glob,
+}
+
+/// What a pattern has next.
+enum Part {
+    Any,
+    One,
+    /// One of the characters of a set, which starts after its `[`.
+    Set,
+    /// Itself.
+    Char(Char),
+    /// Something nothing fits, such as an escape at the end.
+    Nothing,
+}
+
+/// The part at byte `at` of `pattern`, and where the next one starts.
+fn part(pattern: Str, at: Int, style: Style) -> (Part, Int) {
+    let c = pattern.char_at_byte(at)
+    let next = at + c.len_utf8()
+    match (style, c) {
+        (.Like { escape: Some(escape) }, _) if c == escape => {
+            if next == pattern.byte_len() {
+                return (.Nothing, next)
+            }
+            let literal = pattern.char_at_byte(next)
+            (.Char(literal), next + literal.len_utf8())
+        }
+        (.Like { .. }, '%') | (.Glob, '*') => (.Any, next),
+        (.Like { .. }, '_') | (.Glob, '?') => (.One, next),
+        (.Glob, '[') => (.Set, next),
+        _ => (.Char(c), next),
+    }
+}
+
+/// Whether `text` fits `pattern`, all of it.
+pub fn fits(text: Str, pattern: Str, style: Style) -> Bool {
+    var at = 0
+    var p = 0
+    // The last Any there was: where the pattern goes on after it, and up to
+    // where in the text it reaches. If what follows does not fit, it takes a
+    // character more. The Anys before it never have to.
+    var after_any = -1
+    var reach = 0
+    while at < text.byte_len() {
+        let c = text.char_at_byte(at)
+        var fitting = false
+        if p < pattern.byte_len() {
+            let (what, next) = part(pattern, p, style)
+            p = next
+            match what {
+                .Any => {
+                    after_any = next
+                    reach = at
+                    continue
+                }
+                .One => { fitting = true }
+                .Char(wanted) => {
+                    fitting = c == wanted || style != .Glob && c.to_ascii_lowercase() == wanted.to_ascii_lowercase()
+                }
+                .Set => {
+                    let (is_in, end) = in_set(c, pattern, next)
+                    fitting = is_in
+                    p = end
+                }
+                .Nothing => {}
+            }
+        }
+        if fitting {
+            at += c.len_utf8()
+        } else if after_any < 0 {
+            return false
+        } else {
+            reach += text.char_at_byte(reach).len_utf8()
+            at = reach
+            p = after_any
+        }
+    }
+    while p < pattern.byte_len() {
+        let (what, next) = part(pattern, p, style)
+        if what != .Any {
+            return false
+        }
+        p = next
+    }
+    true
+}
+
+/// Whether `c` is in the set that starts at byte `start` of `pattern`, and
+/// where the pattern goes on after it. Nothing is in one without an end.
+fn in_set(c: Char, pattern: Str, start: Int) -> (Bool, Int) {
+    let end = pattern.byte_len()
+    var at = start
+    let inverted = at < end && pattern.byte_at(at) == '^'
+    if inverted {
+        at += 1
+    }
+    let first = at
+    var found = false
+    // What a range can start with: the character before its `-`.
+    var from: Option<Char> = None
+    while at < end {
+        let here = pattern.char_at_byte(at)
+        let next = at + here.len_utf8()
+        if here == ']' && at > first {
+            return (found != inverted, next)
+        }
+        at = next
+        match from {
+            Some(low) if here == '-' && next < end && pattern.byte_at(next) != ']' => {
+                let high = pattern.char_at_byte(next)
+                found = found || low <= c && c <= high
+                at = next + high.len_utf8()
+                from = None
+            }
+            _ => {
+                found = found || here == c
+                from = Some(here)
+            }
+        }
+    }
+    (false, end)
+}
+
+test "LIKE" {
+    let plain = Style.Like { escape: None }
+    for (text, pattern, fitting) in [
+        ("abc", "A%c", true),
+        ("æ", "Æ", false),
+        ("ab", "ab%%", true),
+        ("", "", true),
+        ("", "%", true),
+        ("a", "", false),
+        ("aXbXc", "%x_", true),
+        ("日本語", "_本_", true),
+        ("abcabd", "%ab_", true),
+        ("abcabd", "%abc", false),
+    ] {
+        assert(fits(text: text, pattern: pattern, plain) == fitting, "{text} {pattern}")
+    }
+    let escaped = Style.Like { escape: Some('!') }
+    assert(fits(text: "a%c", pattern: "a!%c", escaped), "a % that means itself")
+    assert(!fits(text: "abc", pattern: "a!%c", escaped), "it is no other")
+    assert(!fits(text: "ab!", pattern: "ab!", escaped), "nothing is escaped")
+    // A thousand times as slow for each `%` would never end.
+    var long = "aaaaaaaaaa"
+    for _ in 0..3 {
+        long = [long, long, long, long].join("")
+    }
+    assert(!fits(text: long, pattern: "%a%a%a%a%a%a%a%a%a%a%a%a%b", plain), "it has no b")
+}
+
+test "GLOB" {
+    for (text, pattern, fitting) in [
+        ("abc", "a*", true),
+        ("abc", "A*", false),
+        ("abc", "a[b-c]c", true),
+        ("abc", "a[^b]c", false),
+        ("a]c", "a[]]c", true),
+        ("a-c", "a[b-]c", true),
+        ("a", "[", false),
+        ("*", "[*]", true),
+        ("^", "[b^]", true),
+        ("]", "[^a]", true),
+        ("a", "[^]", false),
+        ("c", "[c-a]", true),
+        ("x", "[]", false),
+        ("a]", "a]", true),
+    ] {
+        assert(fits(text: text, pattern: pattern, .Glob) == fitting, "{text} {pattern}")
+    }
+}

@@ -1,7 +1,10 @@
-//! What the tests that use e2fsprogs share.
+//! What the tests share.
 
 // Each test file uses some of it.
 #![allow(dead_code)]
+
+pub mod machine;
+pub mod rng;
 
 use squire_store::MKE2FS_ARGS;
 use std::io::{Seek, SeekFrom, Write};

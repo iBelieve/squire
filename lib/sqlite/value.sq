@@ -1,0 +1,417 @@
+// Values, how they turn into one another, and how they compare.
+use @/number/{TOO_BIG, compare_mixed, exact_int, find_number, nearest_int, real_text, whole_number}
+
+/// What a column of a row holds.
+pub enum Value {
+    Null,
+    Integer(Int),
+    Real(Float),
+    Text(Str),
+    Blob(Bytes),
+}
+
+/// What a column would rather hold, by its type.
+pub enum Affinity { Integer, Real, Numeric, Text, Blob }
+
+/// How text compares.
+pub enum Collation {
+    Binary,
+    /// Without regard to the case of the letters A to Z.
+    NoCase,
+    /// Without regard to spaces at the end.
+    RTrim,
+}
+
+/// The most bytes that text or a BLOB can have.
+pub let MAX_SIZE = 1048576
+
+pub fn truth(b: Bool) -> Value {
+    .Integer(if b { 1 } else { 0 })
+}
+
+/// A Float, which SQL has none of for what is not a number.
+pub fn real(x: Float) -> Value {
+    if x != x { .Null } else { .Real(x) }
+}
+
+/// The text `s` followed by `more`.
+pub fn joined(s: Str, more: Str) -> Result<Str, Str> symmetric(s, more) {
+    if s.byte_len() + more.byte_len() > MAX_SIZE {
+        return too_big()
+    }
+    Ok("{s}{more}")
+}
+
+pub fn too_big<T>() -> Result<T, Str> {
+    Err("text or a BLOB would have more than {MAX_SIZE} bytes")
+}
+
+pub fn text_of(b: Bytes) -> Result<Str, Str> {
+    match b.utf8() {
+        Some(s) => Ok(s),
+        None => Err("this is not text in UTF-8: {b[0..min(b.len(), 40)].hex()}"),
+    }
+}
+
+/// What it is as text, for people: a BLOB in hex, and NULL as nothing.
+pub fn Value.text(self) -> Str {
+    match self {
+        .Null => "",
+        .Integer(n) => "{n}",
+        .Real(x) => real_text(x),
+        .Text(s) => s,
+        .Blob(b) => b[0..min(b.len(), MAX_SIZE / 2)].hex(),
+    }
+}
+
+pub fn Value.is_null(self) -> Bool {
+    match self {
+        .Null => true,
+        _ => false,
+    }
+}
+
+/// Its text as SQL has it, where a BLOB's bytes are text; None for NULL.
+pub fn Value.as_text(self) -> Result<Option<Str>, Str> {
+    match self {
+        .Null => Ok(None),
+        .Blob(b) => Ok(Some(text_of(b)?)),
+        _ => Ok(Some(self.text())),
+    }
+}
+
+/// Its bytes as SQL has them.
+pub fn Value.as_bytes(self) -> Bytes {
+    match self {
+        .Blob(b) => bytes(b),
+        _ => bytes(self.text()),
+    }
+}
+
+/// The number it is, or that its text starts with: 0 if it does not, and
+/// NULL for NULL.
+pub fn Value.number(self) -> Value {
+    match self {
+        .Null | .Integer(_) | .Real(_) => self,
+        .Text(s) => number_in(s),
+        .Blob(b) => number_in(latin(b)),
+    }
+}
+
+/// `b` as text to find a number in: up to the first byte that no number has.
+fn latin(b: Bytes) -> Str {
+    var end = 0
+    while end < b.len() && b[end] < 0x80 {
+        end += 1
+    }
+    b[0..end].utf8().unwrap_or("")
+}
+
+fn number_in(s: Str) -> Value {
+    let found = find_number(s)
+    if found.start == found.end {
+        return .Integer(0)
+    }
+    let number = s.byte_slice(start: found.start, end: found.end)
+    match whole_number(number) {
+        Some(n) if !found.real => .Integer(n),
+        _ => .Real(float(number)),
+    }
+}
+
+/// The number as a Float; 0 for what is not a number.
+pub fn Value.as_float(self) -> Float {
+    match self.number() {
+        .Integer(n) => float(n),
+        .Real(x) => x,
+        _ => 0.0,
+    }
+}
+
+/// What CAST to INTEGER makes of it, or 0 for NULL: a number goes toward
+/// zero, and text only counts up to a point or an exponent.
+pub fn Value.as_int(self) -> Int {
+    match self {
+        .Null => 0,
+        .Integer(n) => n,
+        .Real(x) => nearest_int(x),
+        .Text(s) => int_in(s),
+        .Blob(b) => int_in(latin(b)),
+    }
+}
+
+/// Whether it is true, as in WHERE; None for NULL.
+pub fn Value.is_true(self) -> Option<Bool> {
+    match self.number() {
+        .Integer(n) => Some(n != 0),
+        .Real(x) => Some(x != 0.0),
+        _ => None,
+    }
+}
+
+/// The value that a column with `affinity` would hold for this one.
+pub fn Value.with_affinity(self, affinity: Affinity) -> Value {
+    match affinity {
+        .Blob => self,
+        .Text => match self {
+            .Integer(_) | .Real(_) => .Text(self.text()),
+            _ => self,
+        },
+        .Real => match self.as_numeric() {
+            .Integer(n) => .Real(float(n)),
+            other => other,
+        },
+        .Integer | .Numeric => self.as_numeric(),
+    }
+}
+
+/// Text that is a number as that number, and one with nothing after the
+/// point as an integer.
+fn Value.as_numeric(self) -> Value {
+    match self {
+        .Text(s) if find_number(s).alone => match number_in(s) {
+            .Real(x) => without_point(x),
+            other => other,
+        },
+        .Real(x) => without_point(x),
+        _ => self,
+    }
+}
+
+fn without_point(x: Float) -> Value {
+    match exact_int(x) {
+        Some(n) => .Integer(n),
+        None => .Real(x),
+    }
+}
+
+/// The most that CAST to NUMERIC makes an integer of, from text with a point.
+let MAX_CAST = 2251799813685248.0
+
+/// CAST to a type with `affinity`.
+pub fn Value.cast(self, affinity: Affinity) -> Result<Value, Str> {
+    if self.is_null() {
+        return Ok(.Null)
+    }
+    Ok(match affinity {
+        .Blob => .Blob(self.as_bytes()),
+        .Text => .Text(self.as_text()?.unwrap_or("")),
+        .Real => .Real(self.as_float()),
+        .Integer => .Integer(self.as_int()),
+        .Numeric => match self {
+            .Text(_) | .Blob(_) => match self.number() {
+                .Real(x) if x.abs() < MAX_CAST => without_point(x),
+                other => other,
+            },
+            _ => self,
+        },
+    })
+}
+
+/// The integer that `s` starts with, without regard to a point or an
+/// exponent after it.
+fn int_in(s: Str) -> Int {
+    let found = find_number(s)
+    var end = found.start
+    while end < found.end && (s.byte_at(end).is_ascii_digit() || end == found.start && s.byte_at(end) != '.') {
+        end += 1
+    }
+    let digits = s.byte_slice(start: found.start, end: end)
+    if digits == "" || digits == "+" || digits == "-" {
+        return 0
+    }
+    whole_number(digits).unwrap_or(nearest_int(if digits.starts_with("-") { -TOO_BIG * 2.0 } else { TOO_BIG }))
+}
+
+/// The place of its type in the order of all values.
+fn Value.rank(self) -> Int {
+    match self {
+        .Null => 0,
+        .Integer(_) | .Real(_) => 1,
+        .Text(_) => 2,
+        .Blob(_) => 3,
+    }
+}
+
+fn order<T: Ord>(a: T, b: T) -> Int symmetric(a, b) {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+/// Less than 0 if this comes before `other` in the order of all values, 0 if
+/// they are equal, or else more. NULL is equal to itself here.
+pub fn Value.compare(self, other: Value, collation: Collation) -> Int {
+    match (self, other) {
+        (.Integer(a), .Integer(b)) => order(a, b),
+        (.Real(a), .Real(b)) => order(a, b),
+        (.Integer(a), .Real(b)) => compare_mixed(a, b),
+        (.Real(a), .Integer(b)) => -compare_mixed(b, a),
+        (.Text(a), .Text(b)) => order(collation.key(a), collation.key(b)),
+        (.Blob(a), .Blob(b)) => compare_bytes(a, b),
+        _ => order(self.rank(), other.rank()),
+    }
+}
+
+fn compare_bytes(a: Bytes, b: Bytes) -> Int symmetric(a, b) {
+    for i in 0..min(a.len(), b.len()) {
+        if a[i] != b[i] {
+            return order(a[i], b[i])
+        }
+    }
+    order(a.len(), b.len())
+}
+
+/// What stands for `s` where text is compared byte by byte.
+fn Collation.key(self, s: Str) -> Str {
+    match self {
+        .Binary => s,
+        .NoCase => lower(s),
+        .RTrim => {
+            var end = s.byte_len()
+            while end > 0 && s.byte_at(end - 1) == ' ' {
+                end -= 1
+            }
+            s.byte_slice(start: 0, end: end)
+        }
+    }
+}
+
+/// `s` with the letters A to Z in lower case.
+pub fn lower(s: Str) -> Str {
+    var i = 0
+    while i < s.byte_len() && !(s.byte_at(i) >= 'A' && s.byte_at(i) <= 'Z') {
+        i += 1
+    }
+    if i == s.byte_len() {
+        return s
+    }
+    var b = bytes(s)
+    while i < b.len() {
+        if b[i] >= 'A' && b[i] <= 'Z' {
+            b[i] += 32
+        }
+        i += 1
+    }
+    b.utf8().unwrap_or(s)
+}
+
+/// `s` with the letters a to z in upper case.
+pub fn upper(s: Str) -> Str {
+    var b = bytes(s)
+    for i in 0..b.len() {
+        if b[i] >= 'a' && b[i] <= 'z' {
+            b[i] -= 32
+        }
+    }
+    b.utf8().unwrap_or(s)
+}
+
+/// Whether two names are the same: their case does not matter.
+pub fn same_name(a: Str, b: Str) -> Bool symmetric(a, b) {
+    a == b || a.byte_len() == b.byte_len() && lower(a) == lower(b)
+}
+
+pub fn Collation.named(name: Str) -> Result<Collation, Str> {
+    match lower(name) {
+        "binary" => Ok(.Binary),
+        "nocase" => Ok(.NoCase),
+        "rtrim" => Ok(.RTrim),
+        _ => Err("no such collation sequence: {name}"),
+    }
+}
+
+/// The affinity of the type `name`, as the documents say to find it.
+pub fn Affinity.of_type(name: Str) -> Affinity {
+    let type_name = upper(name)
+    let has = fn(part: Str) { type_name.contains(part) }
+    if has("INT") {
+        .Integer
+    } else if has("CHAR") || has("CLOB") || has("TEXT") {
+        .Text
+    } else if has("BLOB") || name == "" {
+        .Blob
+    } else if has("REAL") || has("FLOA") || has("DOUB") {
+        .Real
+    } else {
+        .Numeric
+    }
+}
+
+pub fn Affinity.is_numeric(self) -> Bool {
+    match self {
+        .Integer | .Real | .Numeric => true,
+        .Text | .Blob => false,
+    }
+}
+
+/// Text that is the same for `values` that are equal, each by its
+/// collation, and for no others.
+pub fn key_of(values: List<Value>, collations: List<Collation>) -> Result<Str, Str> {
+    let key = StrBuilder()
+    for (i, value) in values.iter().enumerate() {
+        let part = match value {
+            .Null => "n",
+            .Integer(n) => "i{n}",
+            .Real(x) => match exact_int(x) {
+                Some(n) => "i{n}",
+                None => "r{x}",
+            },
+            .Text(s) => joined("t", collations[i].key(s))?,
+            .Blob(b) if b.len() > MAX_SIZE / 2 - 1 => { return too_big() }
+            .Blob(b) => "b{b.hex()}",
+        }
+        // Its length tells where it ends.
+        let length = "{part.byte_len()}:"
+        if key.byte_len() + length.byte_len() + part.byte_len() > MAX_SIZE {
+            return too_big()
+        }
+        key.push(length)
+        key.push(part)
+    }
+    Ok(key.to_str())
+}
+
+test "the order of values" {
+    let ordered: List<Value> = [
+        .Null, .Real(-1.5), .Integer(0), .Real(0.5), .Integer(1), .Text(""), .Text("B"), .Text("a"),
+        .Blob(bytes(0)), .Blob(bytes("a")), .Blob(bytes("aa")), .Blob(bytes("b")),
+    ]
+    for i in 0..ordered.len() {
+        for j in 0..ordered.len() {
+            assert_eq(ordered[i].compare(ordered[j], .Binary), order(i, j))
+        }
+    }
+    assert_eq(Value.Text("aB").compare(.Text("Ab"), .NoCase), 0)
+    assert_eq(Value.Text("a  ").compare(.Text("a"), .RTrim), 0)
+    assert_eq(Value.Text(" a").compare(.Text("a"), .RTrim), -1)
+}
+
+test "the affinities of types" {
+    for (name, affinity) in [
+        ("CHARINT", Affinity.Integer),
+        ("FLOATING POINT", .Integer),
+        ("varchar(10)", .Text),
+        ("", .Blob),
+        ("double", .Real),
+        ("STRING", .Numeric),
+        ("DECIMAL(10,5)", .Numeric),
+    ] {
+        assert_eq(Affinity.of_type(name), affinity)
+    }
+}
+
+test "affinities and casts" {
+    let numeric = fn(s: Str) { Value.Text(s).with_affinity(.Numeric) }
+    assert_eq(numeric("3.0e+5"), .Integer(300000))
+    assert_eq(numeric(" 7 "), .Integer(7))
+    assert_eq(numeric("7x"), .Text("7x"))
+    assert_eq(numeric("0x10"), .Text("0x10"))
+    assert_eq(numeric("9223372036854775808"), .Real(TOO_BIG))
+    assert_eq(Value.Integer(5).with_affinity(.Text), .Text("5"))
+    assert_eq(Value.Integer(5).with_affinity(.Real), .Real(5.0))
+    assert_eq(Value.Text("123e+5").cast(.Integer), Ok(.Integer(123)))
+    assert_eq(Value.Text("-9223372036854775809").cast(.Integer), Ok(.Integer(-9223372036854775807 - 1)))
+    assert_eq(Value.Text(".5").cast(.Integer), Ok(.Integer(0)))
+    assert_eq(Value.Text("1.5e1").cast(.Numeric), Ok(.Integer(15)))
+    assert_eq(Value.Real(4.0).cast(.Numeric), Ok(.Real(4.0)))
+    assert_eq(Value.Blob(bytes([u8(255)])).cast(.Text).is_err(), true)
+}

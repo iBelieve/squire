@@ -1,0 +1,32 @@
+// SQLite's databases, read with SQL. Written in Squire from SQLite's own
+// documents: the file format (https://sqlite.org/fileformat.html), the types
+// (https://sqlite.org/datatype3.html) and the language
+// (https://sqlite.org/lang.html). Where they leave something open, it does
+// what the real SQLite was seen to do. None of it is from SQLite's code.
+//
+// A library cannot reach a file, so the program hands it one, as a type of
+// its own with a `File` impl:
+//
+//     let db = Database.open(MyFile { .. })?
+//     let rows = db.query("SELECT name FROM people WHERE id = ?", [.Integer(7)])?
+//     while let Some(row) = rows.next()? {
+//         print(row[0].text())
+//     }
+//
+// It only reads. A query is on one table, or none, with WHERE, ORDER BY,
+// LIMIT, DISTINCT and aggregates of the whole table. Others are refused with
+// an error that says so, and so are files it would read wrongly: those with
+// changes left in a journal, and those with text in UTF-16. What is in a file
+// is not trusted: a damaged one gives errors, and never stops the program.
+//
+// It differs from SQLite in these:
+// - "x" is always a name. SQLite takes it as text if nothing has that name,
+//   which hides mistakes.
+// - A number with a point becomes the shortest text that gives it back, as
+//   everywhere in Squire. SQLite's may end in other digits.
+// - Text, BLOBs and rows have at most 1 MiB, and text is always UTF-8: a BLOB
+//   that is not gives an error where text is made of it.
+pub use @/file/File
+pub use @/database/Database
+pub use @/query/Rows
+pub use @/value/Value

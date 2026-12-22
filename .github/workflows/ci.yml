@@ -75,7 +75,8 @@ jobs:
         with:
           tool: cargo-nextest
       - name: host tools and apps
-        # The store's tests check its disks with e2fsprogs (on the runner).
+        # The store's tests check disks with e2fsprogs, and lib/sqlite with
+        # Python's SQLite (both on the runner).
         env:
           SQUIRE_REQUIRE_JUDGES: 1
         run: cargo nextest run --no-fail-fast --workspace --exclude squire-kernel

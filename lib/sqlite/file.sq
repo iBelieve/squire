@@ -1,0 +1,158 @@
+// The file a database is in, and its pages.
+use @/btree/Page
+
+/// What a database is in: bytes that nobody changes while a query reads
+/// them.
+pub trait File {
+    /// Its size in bytes. An empty file is a database with nothing in it.
+    fn size(self) -> Result<Int, Str>
+
+    /// `count` bytes from byte `at` on, all in the file: 1 to 65536.
+    fn read(self, at: Int, count: Int) -> Result<Bytes, Str>
+
+    /// Whether a file next to it, with the same name and `-journal` or
+    /// `-wal` after it, has anything in it. There may then be changes to
+    /// finish or take back before what the database has is right.
+    fn has_journal(self) -> Result<Bool, Str>
+}
+
+/// The first 100 bytes of a database: the fields this uses.
+record Header be {
+    magic: Bytes at 0..16
+    /// 1 stands for 65536.
+    page_size: U16 at 16
+    /// 1, or 2 if a write-ahead log can go with it.
+    read_version: U8 at 19
+    /// How many bytes at the end of each page are for something else.
+    reserved: U8 at 20
+    /// Changes with each change to the database.
+    changes: U32 at 24
+    pages: U32 at 28
+    schema_format: U32 at 44
+    /// 1 is UTF-8.
+    encoding: U32 at 56
+    /// What `changes` was when `pages` was last right.
+    pages_valid_for: U32 at 92
+}
+
+let HEADER = 100
+
+/// How many pages are kept.
+let KEPT = 256
+
+/// The pages of a database, numbered from 1.
+pub class Pages<F: File> {
+    file: F,
+    /// A page's size in bytes: a power of 2, from 512 to 65536.
+    size: Int,
+    /// How many of them a page uses.
+    usable: Int,
+    /// How many there are.
+    count: Int,
+    /// What the header had for its count of changes.
+    changes: U32,
+    /// The size of the file.
+    bytes: Int,
+    /// The pages kept, by their number: the one read first at the front.
+    var kept: Map<Int, Page>,
+}
+
+pub fn damaged<T>(what: Str) -> Result<T, Str> {
+    Err("the database is damaged: {what}")
+}
+
+pub fn Pages<F>.open(file: F) -> Result<Pages<F>, Str> {
+    if file.has_journal()? {
+        return Err("the database has a journal, with changes that are not finished: only SQLite can open it")
+    }
+    let size = file.size()?
+    if size == 0 {
+        return Ok(Pages { file: file, size: 512, usable: 512, count: 0, changes: 0, bytes: 0, kept: Map() })
+    }
+    let Some(header) = read_header(file, size)? else { return Err("this is not an SQLite database") }
+    let page_size = if header.page_size == 1 { 65536 } else { int(header.page_size) }
+    if page_size < 512 || page_size & page_size - 1 != 0 {
+        return damaged("its pages cannot be of {page_size} bytes")
+    }
+    let usable = page_size - int(header.reserved)
+    if usable < 480 {
+        return damaged("its pages have only {usable} bytes to use")
+    }
+    if header.read_version > 2 || header.schema_format > 4 {
+        return Err("the database is of a newer kind than this can read")
+    }
+    // 0 is for a database that never had a table.
+    if header.encoding > 1 {
+        return Err("the database has its text in UTF-16, which this cannot read")
+    }
+    let there = size / page_size
+    let counted = header.pages != 0 && header.pages_valid_for == header.changes
+    let count = if counted { int(header.pages) } else { there }
+    if count > there || count == 0 {
+        return damaged("it should have {count} pages, and the file has {there}")
+    }
+    Ok(Pages {
+        file: file,
+        size: page_size,
+        usable: usable,
+        count: count,
+        changes: header.changes,
+        bytes: size,
+        kept: Map(),
+    })
+}
+
+fn read_header<F: File>(file: F, size: Int) -> Result<Option<Header>, Str> {
+    if size < HEADER {
+        return Ok(None)
+    }
+    let header = Header.from_bytes(read_all(file, at: 0, count: HEADER)?, 0)?
+    Ok(if header.magic == bytes("SQLite format 3\0") { Some(header) } else { None })
+}
+
+fn read_all<F: File>(file: F, at: Int, count: Int) -> Result<Bytes, Str> {
+    let data = file.read(at: at, count: count)?
+    if data.len() != count {
+        return Err("the file gave {data.len()} bytes, not {count}")
+    }
+    Ok(data)
+}
+
+/// Whether the file is still what it was when this was opened.
+pub fn Pages<F>.is_current(self) -> Result<Bool, Str> {
+    let size = self.file.size()?
+    if size != self.bytes || self.file.has_journal()? {
+        return Ok(false)
+    }
+    if size == 0 {
+        return Ok(true)
+    }
+    match read_header(self.file, size)? {
+        Some(header) => Ok(header.changes == self.changes),
+        None => Ok(false),
+    }
+}
+
+/// The bytes of page `number`.
+pub fn Pages<F>.read(self, number: Int) -> Result<Bytes, Str> {
+    if number < 1 || number > self.count {
+        return damaged("it points to page {number}, which it does not have")
+    }
+    read_all(self.file, at: (number - 1) * self.size, count: self.size)
+}
+
+/// Page `number`, one of a tree's, which is kept for the next time.
+pub fn Pages<F>.page(self, number: Int) -> Result<Page, Str> {
+    if let Some(page) = self.kept.get(number) {
+        return Ok(page)
+    }
+    // The header is before what the first page has.
+    let page = Page.parse(self.read(number)?, start: if number == 1 { HEADER } else { 0 }, usable: self.usable)?
+    if self.kept.len() >= KEPT {
+        if let Some(first) = self.kept.keys().find(fn(_) { true }) {
+            let _ = self.kept.remove(first)
+        }
+    }
+    self.kept.insert(number, page)
+    Ok(page)
+}
