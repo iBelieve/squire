@@ -3480,4 +3480,8 @@ fn tests_are_left_out_of_builds() {
         crate::wit::component_in(Source::from(source), resolve, &packages).unwrap()
     };
     assert_eq!(built(world), built(&format!("{world}{tests}")));
+    // Nor is a fake in a build.
+    let uses = "use squire:console/Console\nfn run(_args: List<Str>) -> Result<Nil, Str> { Console.print(\"a\"); Ok(nil) }\n";
+    let fakes = "fake Console {\n    var lines: List<Str> = []\n    fn print(line: Str) { lines.push(line) }\n}\ntest \"b\" { run([])?; assert_eq(lines, [\"a\"]) }\n";
+    assert_eq!(built(uses), built(&format!("{uses}{fakes}")));
 }
