@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn generated_wit_is_up_to_date() {
         let root = repo().canonicalize().unwrap();
-        let files = ["components", "apps", "drivers", "system"].map(PathBuf::from);
+        let files = ["components", "apps", "drivers", "lang/lexer", "system"].map(PathBuf::from);
         wit_in(&root, Path::new("wit"), &files, true).unwrap();
     }
 

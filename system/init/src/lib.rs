@@ -1,4 +1,4 @@
-//! Init: the root component (milestone 5).
+//! Init: the root component.
 //!
 //! The kernel starts init at boot, and nothing else. Init reads the
 //! composition graph (`system/boot.graph`, unless its arguments name other
@@ -17,25 +17,28 @@
 //! out its link to the console and it cannot log; in fact it cannot start,
 //! because a component only runs with every import linked.
 //!
-//! An instance can be restarted when it traps (milestone 8), a driver
-//! linked to a device, and the kernel told to keep compiled code on disk
-//! through a store (the storage milestone); see `graph`.
+//! An instance can be restarted when it traps, a driver linked to a device,
+//! and the kernel told to keep compiled code on disk through a store; see
+//! `graph`.
 //!
 //! A machine need not have every device the graph names. A driver without
-//! its device is left out, which is no failure, and what uses the driver
-//! starts all the same: its calls to the driver return errors, so a machine
-//! with no network card boots to a shell whose `fetch` says why it cannot.
-//! An instance that fails to start leaves its place empty in the same way,
-//! but its step failed. Steps that run or use an instance that was left out
-//! are left out too. A link that names several drivers is to the one that was
-//! not left out.
+//! its device is left out, which is no failure, and so is what needs it. A
+//! component that can do without another says that the import is optional: it
+//! starts all the same, and asks whether it is there. The network stack does
+//! so for its driver, so a machine with no network card has everything
+//! above the stack, and its shell's `fetch` says why it cannot.
+//! An instance that fails to start is as one that trapped: its step failed,
+//! but what uses it starts. Its calls fail, unless the import is optional:
+//! then it is not there. Steps that run or use an
+//! instance that was left out are left out too. A link that names several
+//! drivers is to the one that was not left out.
 //!
 //! A step that fails is reported and the others still run (one that names a
 //! component that did not load, or an instance whose links were wrong,
 //! fails too). A graph that does not parse
 //! runs no steps at all. Once a graph's last step has run, init lets go of
-//! its instances: those that were spawned keep running in tasks of their own
-//! (milestone 6), and the rest stop.
+//! its instances: those that were spawned keep running in tasks of their own,
+//! and the rest stop.
 
 mod graph;
 
@@ -254,6 +257,7 @@ fn start(
         let provider = match &link.provider {
             Provider::Kernel => kernel::Provider::Kernel,
             Provider::Device(device) => kernel::Provider::Device(device.to_string()),
+            Provider::Nothing => kernel::Provider::Nothing,
             Provider::Instances(names) => kernel::Provider::Instance(&present(names, instances)?.instance),
         };
         resolved.push(kernel::Link {

@@ -1,4 +1,4 @@
-//! Egress: the one way out to the network (the network milestone).
+//! Egress: the one way out to the network.
 //!
 //! It imports the network stack's sockets, the clocks and entropy, and
 //! exports `squire:net/egress` (`system/net.sq`), which hands out TLS connections to hosts by name.
@@ -57,6 +57,8 @@ wit_bindgen::generate!({
     // `run` is async in WIT; egress only reads its arguments in it.
     sync: ["export:run"],
 });
+
+squire_optional::imports!("squire:random/entropy@0.1.0");
 
 use exports::squire::net::egress::{self, GuestConnection};
 use grants::{Grants, Host, Pattern};

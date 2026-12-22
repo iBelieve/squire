@@ -65,7 +65,7 @@ pub fn Keys.key(self, code: Int, value: Int) -> Str {
 }
 
 // Whether one of these two modifiers is down, the left or the right.
-fn Keys.has(self, left: Int, right: Int) -> Bool {
+fn Keys.has(self, left: Int, right: Int) -> Bool symmetric(left, right) {
     self.held.contains(left) || self.held.contains(right)
 }
 
@@ -106,9 +106,9 @@ fn Keys.typed(self, code: Int) -> Str {
 // What the terminal gets when these keys are pressed, one after the other,
 // and let go of in the end.
 fn press(keys: Keys, codes: List<Int>) -> Str {
-    let typed = codes.iter().map(fn(code) { keys.key(code, 1) }).to_list().join("")
+    let typed = codes.iter().map(fn(code) { keys.key(code, value: 1) }).to_list().join("")
     for code in codes {
-        assert_eq(keys.key(code, 0), "")
+        assert_eq(keys.key(code, value: 0), "")
     }
     typed
 }
@@ -119,9 +119,9 @@ test "keys send their characters, and with Shift the others" {
     assert_eq(press(keys, [KEY_LEFTSHIFT, 30, 2, 26, 41]), "A!{{~")
     assert_eq(press(keys, [30]), "a")
     // One Shift is still down when the other goes.
-    assert_eq(keys.key(KEY_LEFTSHIFT, 1), "")
+    assert_eq(keys.key(code: KEY_LEFTSHIFT, value: 1), "")
     assert_eq(press(keys, [KEY_RIGHTSHIFT, 30]), "A")
-    assert_eq(keys.key(31, 1), "S")
+    assert_eq(keys.key(code: 31, value: 1), "S")
 }
 
 test "Caps Lock is for letters only, and Shift undoes it" {
@@ -133,7 +133,9 @@ test "Caps Lock is for letters only, and Shift undoes it" {
 
 test "a key that is held sends again" {
     let keys = Keys()
-    assert_eq([keys.key(30, 1), keys.key(30, 2), keys.key(30, 0)], ["a", "a", ""])
+    assert_eq(keys.key(code: 30, value: 1), "a")
+    assert_eq(keys.key(code: 30, value: 2), "a")
+    assert_eq(keys.key(code: 30, value: 0), "")
 }
 
 test "keys send what the line editor knows" {

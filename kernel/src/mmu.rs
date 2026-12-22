@@ -10,9 +10,9 @@
 //! - Unmapped guard pages below the kernel stack and the exception stack.
 //!
 //! - Memory made executable on purpose, page by page, for native code that
-//!   Wasmtime loads: the compiler component (milestone 7). It is read-only
-//!   while executable ([`make_executable`]), and only data again once
-//!   Wasmtime is done with it ([`make_data`]).
+//!   Wasmtime loads: the compiler component. It is read-only while
+//!   executable ([`make_executable`]), and only data again once Wasmtime is
+//!   done with it ([`make_data`]).
 //!
 //! Guard pages around WebAssembly linear memories come later: native code
 //! checks every memory access explicitly for now.

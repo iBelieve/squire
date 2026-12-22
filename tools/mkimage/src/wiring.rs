@@ -40,6 +40,10 @@
 //! thing in different machines: what uses it is linked to all of them, and
 //! init picks the one whose device the machine has.
 //!
+//! An optional import (`use optional`) that no service in the image provides,
+//! or whose restricted interface is not given, is linked to `nothing`: the
+//! graph shows it, and the component starts without it.
+//!
 //! Anything else is an error, and so no image: an import nobody provides,
 //! one that two could, or one its component may not have. What the graph
 //! starts is what the init file's services need, and the compile cache,
@@ -51,7 +55,7 @@ use lang::data::{self, Schema, Value};
 use lang::diag::{DATA_FILE, Diagnostic, Kind};
 use lang::module::type_name;
 use squire_runtime::{
-    CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, NETWORK_CARD, TIMER, USB_HOST, VIRTIO_DEVICE,
+    CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, LINK, NETWORK_CARD, TIMER, USB_HOST, VIRTIO_DEVICE,
     VIRTIO_TYPES, WALL_CLOCK,
 };
 use std::collections::BTreeMap;
@@ -254,6 +258,8 @@ struct Import {
     interface: String,
     /// The device it is for.
     external_id: Option<String>,
+    /// Whether its component can do without it.
+    optional: bool,
 }
 
 #[derive(Debug)]
@@ -296,19 +302,30 @@ impl Component {
             exports: Vec::new(),
             runs: false,
         };
+        let optional = squire_optional::read(wasm).map_err(|e| Error::msg(format!("{path}: {e}")))?;
         for (key, item) in &world.imports {
             match item {
-                WorldItem::Interface { id, external_id, .. } => component.imports.push(Import {
-                    name: resolve.name_world_key(key),
-                    interface: interface(key, *id)?,
-                    external_id: external_id.clone(),
-                }),
+                WorldItem::Interface { id, external_id, .. } => {
+                    let name = resolve.name_world_key(key);
+                    component.imports.push(Import {
+                        interface: interface(key, *id)?,
+                        external_id: external_id.clone(),
+                        optional: optional.contains(&name),
+                        name,
+                    });
+                }
                 WorldItem::Function(f) => bail!(
                     "{path} imports the function {}: only interfaces can be linked",
                     f.name
                 ),
                 WorldItem::Type { .. } => {}
             }
+        }
+        if let Some(name) = optional
+            .iter()
+            .find(|name| component.imports.iter().all(|i| i.name != **name))
+        {
+            bail!("{path} says it can do without {name}, which it does not import");
         }
         for (key, item) in &world.exports {
             match item {
@@ -531,7 +548,7 @@ impl<'a> Linker<'a> {
         let (services, starts) = (self.services, self.starts);
         let mut names: Vec<&Component> = Vec::new();
         for component in services.iter().flat_map(|s| &s.components) {
-            if matches!(&*component.name, "kernel" | "init") {
+            if matches!(&*component.name, "kernel" | "init" | "nothing") {
                 bail!(
                     "{}: {} is not a name for a component",
                     component.path,
@@ -759,10 +776,18 @@ impl<'a> Linker<'a> {
                 return self.device(component, import).map(Some);
             }
         }
+        if interface == LINK {
+            // The kernel gives it to whoever imports it.
+            return Ok(None);
+        }
         if KERNEL.contains(&interface) {
             return Ok(Some("kernel".into()));
         }
+        let nothing = || Ok(Some("nothing".into()));
         if interface == LAUNCHER {
+            if import.optional && !self.is_given(place, interface) {
+                return nothing();
+            }
             self.check_given(place, interface)?;
             return Ok(Some("kernel".into()));
         }
@@ -792,6 +817,9 @@ impl<'a> Linker<'a> {
         let providers = self.providers(|i| i == interface);
         if let Some((provides, provider)) = self.only(&short, providers)? {
             if provides.restricted {
+                if import.optional && !self.is_given(place, interface) {
+                    return nothing();
+                }
                 self.check_given(place, interface)?;
             }
             return self.provided(&provider, user).map(Some);
@@ -806,6 +834,7 @@ impl<'a> Linker<'a> {
                 "{short} is private to the service {}, whose service.sqd does not provide it",
                 s.name
             ),
+            None if import.optional => nothing(),
             None => bail!("no service in the image provides {interface}"),
         }
     }
@@ -845,6 +874,14 @@ impl<'a> Linker<'a> {
         Ok(format!("kernel {device}"))
     }
 
+    /// Whether the init file gives `interface` to the service of the
+    /// component at `place`.
+    fn is_given(&self, place: Place, interface: &str) -> bool {
+        let service = &self.services[place.service].name;
+        let start = self.starts.iter().find(|s| s.service == *service);
+        start.is_some_and(|s| s.give.iter().any(|g| is_named(interface, g)))
+    }
+
     /// Fail unless the init file gives the restricted `interface` to the
     /// service of the component at `place`.
     fn check_given(&mut self, place: Place, interface: &str) -> Result<()> {
@@ -869,7 +906,7 @@ mod tests {
     use super::*;
 
     /// A component at `path` (in `services/`) with these imports, by the
-    /// interface, or `INTERFACE for ID`, and these exports. `run` is the
+    /// interface, `INTERFACE for ID` or `optional INTERFACE`, and these exports. `run` is the
     /// function.
     fn component(path: &str, imports: &[&str], exports: &[&str]) -> Component {
         let name = path.rsplit('/').next().unwrap();
@@ -880,14 +917,17 @@ mod tests {
             imports: imports
                 .iter()
                 .map(|import| {
+                    let path = import.strip_prefix("optional ");
+                    let (import, optional) = (path.unwrap_or(import), path.is_some());
                     let (interface, id) = match import.split_once(" for ") {
                         Some((interface, id)) => (interface, Some(id.to_string())),
-                        None => (*import, None),
+                        None => (import, None),
                     };
                     Import {
                         name: interface.into(),
                         interface: interface.into(),
                         external_id: id,
+                        optional,
                     }
                 })
                 .collect(),
@@ -1168,6 +1208,37 @@ spawn chat
             vec![component("network/egress", &[], &["run", NET])],
         );
         assert!(error(&[shared, app("shell", &[NET])], "start shell").contains("has to be provided per app"));
+    }
+
+    /// What a component can do without need not be there, or be given; the
+    /// graph says that nothing is.
+    #[test]
+    fn optional_imports_can_have_no_provider() {
+        let optional = |interface: &str| format!("optional {interface}");
+        let (files, zones, launcher) = (optional(FILES), optional(ZONES), optional(LAUNCHER));
+        let shell = || app("shell", &[&files, &zones, &launcher, LINK]);
+        let links = |services: &[Service], init: &str| {
+            let graph = graph(services, init).unwrap();
+            let (_, links) = graph.split_once("instance shell = shell\n").unwrap();
+            links.to_string()
+        };
+        assert_eq!(
+            links(&[shell()], "start shell"),
+            "    files <- nothing\n    launcher <- nothing\n    zones <- nothing\nspawn shell\n"
+        );
+        // Provided, but not given.
+        assert_eq!(
+            links(&[storage(), shell()], "start shell"),
+            "    files <- store\n    launcher <- nothing\n    zones <- nothing\nspawn shell\n"
+        );
+        assert_eq!(
+            links(&[storage(), shell()], "start shell { give Zones, give Launcher }"),
+            "    files <- store\n    launcher <- kernel\n    zones <- store\nspawn shell\n"
+        );
+        // One that is there, but private, is a mistake.
+        let block = optional(BLOCK);
+        assert!(error(&[storage(), app("shell", &[&block])], "start shell").contains("is private to"));
+        assert_eq!(LINK.split('@').next(), Some(lang::module::LINK));
     }
 
     /// The order of the start lines does not matter, even if a service's

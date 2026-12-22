@@ -5,6 +5,7 @@ members = [
     "crates/compose",
     "crates/engine",
     "crates/link",
+    "crates/optional",
     "crates/runtime",
     "crates/sched",
     "crates/genet",
@@ -49,6 +50,7 @@ wat = "1.264.0"
 squire-compose = { path = "crates/compose" }
 squire-engine = { path = "crates/engine" }
 squire-link = { path = "crates/link" }
+squire-optional = { path = "crates/optional" }
 squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
 squire-genet = { path = "crates/genet" }
@@ -61,9 +63,9 @@ squire-store = { path = "crates/store" }
 # compiled. Every crate Squire names that the fork builds comes from it, so
 # that there is one copy of each. See SQUIRE.md on the fork's branch.
 [patch.crates-io]
-wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-5" }
-cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-5" }
-winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-5" }
+wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-6" }
+cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-6" }
+winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-6" }
 
 [profile.dev]
 panic = "abort"

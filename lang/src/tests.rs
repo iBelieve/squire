@@ -295,7 +295,7 @@ fn a_field_s_default_is_a_constant_of_its_type() {
         let found = one(input);
         assert!(found.contains(error), "{input}: {found}");
         let code = crate::diag::classify(crate::diag::Kind::Type, &found).name;
-        assert_eq!(code, "field-default", "{found}");
+        assert_eq!(code, "default-value", "{found}");
     }
     assert_eq!(
         one("record P { x: Int = 1, y: Int }; P {}"),
@@ -317,6 +317,220 @@ fn a_default_that_changes_takes_its_users_along() {
         assert_eq!(eval(&[one, make, new, "f()"]), ["P { x: 1 } : P"]);
     }
     assert_eq!(eval(&[one, make, "\n\nrecord P { x: Int = 1 }"]), ["record P"]);
+}
+
+/// A parameter with a default is optional, and what a call names has to be
+/// right.
+#[test]
+fn calls_name_their_arguments() {
+    let copy = "fn copy(from: Str, to: Str, retries: Int = 3, fast: Bool = false) -> Str { from + to + \"{retries} {fast}\" }";
+    for (call, error) in [
+        (
+            "copy(\"a\", \"b\")",
+            "name this argument of copy, as from: ... (from and to are of one type, so nothing would tell if they were swapped)",
+        ),
+        (
+            "copy(from: \"a\", \"b\")",
+            "name this argument of copy, as to: ... (to and from are of one type",
+        ),
+        // A variable names its own parameter only.
+        (
+            "let to = \"a\"; let from = \"b\"; copy(to, from)",
+            "name this argument of copy, as from: ...",
+        ),
+        ("copy(to: \"a\", from: \"b\")", "copy needs its argument from too"),
+        ("copy(from: \"a\")", "copy needs its argument to too"),
+        (
+            "copy(from: \"a\", to: \"b\", 5)",
+            "retries is optional in copy, so name it: retries: ...",
+        ),
+        (
+            "copy(from: \"a\", to: \"b\", fast: true, retries: 5)",
+            "retries goes before fast: arguments are in the order of copy's parameters",
+        ),
+        (
+            "copy(from: \"a\", to: \"b\", to: \"c\")",
+            "copy gets its argument to twice",
+        ),
+        (
+            "copy(from: \"a\", to: \"b\", tries: 5)",
+            "copy has no parameter tries, only from, to, retries, fast",
+        ),
+        (
+            "copy(from: \"a\", to: \"b\", retries: 1, fast: true, 5)",
+            "copy takes 4 arguments at most, not 5",
+        ),
+        (
+            "copy(from: \"a\", to: 5)",
+            "the argument to of copy should be Str, not Int",
+        ),
+        (
+            "let g = copy; g(from: \"a\", to: \"b\", 1, true)",
+            "g has no names for its arguments: leave out from:",
+        ),
+        (
+            "fn f() -> Int { 1 }; f(x: 1)",
+            "f has no parameter x: it takes none",
+        ),
+        (
+            "[1, 2].slice(0, 1)",
+            "name this argument of slice, as start: ... (start and end are of one type",
+        ),
+        (
+            "\"abc\"[0..1]",
+            "s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)",
+        ),
+        (
+            "[1, 2].push(item: 1)",
+            "push has no names for its arguments: leave out item:",
+        ),
+        ("Some(x: 1)", "Some has no names for its arguments: leave out x:"),
+        ("nope(x: 1)", "no function named nope"),
+        (
+            "fn f(n: Int, at: Int = nope) -> Int { n + at }",
+            "the default of at is not a constant: a literal, an enum's case",
+        ),
+        (
+            "fn f(n: Int, at: Int = \"a\") -> Int { n + at }",
+            "the default of at should be Int, not Str",
+        ),
+        (
+            "fn f<T>(n: Int, at: List<T> = [1]) -> Int { n + at.len() }",
+            "the default of at should be",
+        ),
+        (
+            "trait T { fn f(self, n: Int = 1) -> Int }; impl T for Int { fn f(self, n: Int = 1) -> Int { self + n } }",
+            "Int.f takes its arguments as trait T says: leave out what it says of n, its default",
+        ),
+        (
+            "trait T { fn f(self, a: Int, b: Int) -> Int }; impl T for Int { fn f(self, a: Int, b: Int) -> Int symmetric(a, b) { self + a + b } }",
+            "Int.f takes its arguments as trait T says: leave out what it says of a, its symmetric",
+        ),
+        (
+            "trait T { fn f(self, a: Int, b: Int) -> Int }; impl T for Int { fn f(self, b: Int, a: Int) -> Int { self + a - b } }",
+            "Int.f has b where trait T has a: calls go by the trait's names, so use them here too",
+        ),
+        (
+            "trait T { fn f(self, a: Int, b: Int) -> Int }; fn g<X: T>(x: X) -> Int { x.f(1, 2) }",
+            "name this argument of T.f, as a: ...",
+        ),
+    ] {
+        let found = eval(&[copy, call]).pop().unwrap();
+        assert!(found.contains(error), "{call}: {found}");
+        let code = crate::diag::classify(crate::diag::Kind::Type, &found).name;
+        let want = match error {
+            e if e.starts_with("the default of") => "default-value",
+            e if e.contains("should be") => "type-mismatch",
+            e if e.contains("no function named") => "undefined",
+            e if e.contains("at most") => code,
+            e if e.contains("s.byte_slice") => "string-units",
+            e if e.contains("as trait T says") => "trait-rules",
+            _ => "argument-names",
+        };
+        assert_eq!(code, want, "{found}");
+    }
+    // A required argument needs no name, whatever a variable is called.
+    let setup = "fn f(n: Int, size: Int = 1) -> Int { n * 10 + size }; let size = 4";
+    assert_eq!(eval(&[setup, "f(size)"]), ["41 : Int"]);
+    assert_eq!(eval(&[setup, "f(1, size)"]), ["14 : Int"]);
+}
+
+#[test]
+fn optional_and_symmetric_parameters_are_written_so() {
+    for (input, error) in [
+        (
+            "fn f(a: Int = 1, b: Str) {}",
+            "b is required, so it goes before a, which has a default",
+        ),
+        (
+            "let f = fn(a: Int = 1) { a }",
+            "only a named function's parameters can be optional",
+        ),
+        (
+            "fn f(a: Int, b: Int) symmetric(a, c) {}",
+            "symmetric names parameters, and c is not one",
+        ),
+        (
+            "fn f(a: Int, b: Int) symmetric(a) {}",
+            "symmetric names two or more parameters that can be swapped, like symmetric(a, b)",
+        ),
+        (
+            "fn f(a: Int, b: Str, c: Int) symmetric(a, c) {}",
+            "symmetric is for parameters of one type side by side, in order: a and c are not",
+        ),
+        (
+            "fn f(a: Int, b: Int) symmetric(b, a) {}",
+            "symmetric is for parameters of one type side by side, in order: b and a are not",
+        ),
+        (
+            "fn f(a: Int, b: Int = 1) symmetric(a, b) {}",
+            "b has a default, so a call names it anyway: leave it out of symmetric",
+        ),
+    ] {
+        let found = one(input);
+        assert!(found.starts_with("syntax error"), "{input}: {found}");
+        assert!(found.contains(error), "{input}: {found}");
+    }
+}
+
+/// Code that calls a function was checked with its names and defaults.
+#[test]
+fn argument_names_that_change_take_their_users_along() {
+    let (one, user) = (
+        "fn f(a: Int, b: Int = 1) -> Int { a + b }",
+        "fn g() -> Int { f(1) }",
+    );
+    for new in [
+        "fn f(a: Int, b: Int = 2) -> Int { a + b }",
+        "fn f(a: Int, c: Int = 1) -> Int { a + c }",
+        "fn f(a: Int, b: Int) -> Int { a + b }",
+    ] {
+        let line = eval(&[one, user, new]).pop().unwrap();
+        assert!(
+            line.contains("would change the names or defaults its calls rely on, but g uses it"),
+            "{new}: {line}"
+        );
+    }
+    // A name no call has to give can change.
+    let same = "fn f(x: Int, b: Int = 1) -> Int { x * b }";
+    assert_eq!(eval(&[one, user, same, "g()"]).pop().unwrap(), "1 : Int");
+}
+
+/// A constant shown as code reads back as itself.
+#[test]
+fn constants_show_as_code() {
+    use crate::ast::{Constant, StmtKind};
+    for text in [
+        "nil",
+        "true",
+        "\"\\u{200d}{{\\u{1b}}}\"",
+        "'\\u{7d}'",
+        "-3",
+        "9223372036854775807",
+        "1.0",
+        "-2.5",
+        "100000000000000000000000000.0",
+        "0.00000000000000000001",
+        "'\\''",
+        "'{'",
+        "\"a \\\"q\\\" {{x}} \\n\"",
+        "[]",
+        "[1, 2]",
+        "(1, \"a\")",
+        "None",
+        "Some(End(-1))",
+        "P { x: 1, q: [Q {}] }",
+    ] {
+        let parsed = |text: &str| {
+            let mut block = crate::parser::parse(&format!("{text}\n")).unwrap();
+            match block.stmts.pop().unwrap().kind {
+                StmtKind::Expr(e) => e.constant(&|_| true).unwrap_or_else(|| panic!("{text}")),
+                _ => panic!("{text}"),
+            }
+        };
+        let (value, shown) = (parsed(text), Constant(&parsed(text)).to_string());
+        assert!(value.same_constant(&parsed(&shown)), "{text}: {shown}");
+    }
 }
 
 #[test]
@@ -669,12 +883,12 @@ fn strings_count_bytes_and_chars_are_their_own_type() {
     assert_eq!(one("\"héllo\".byte_len()"), "6 : Int");
     assert_eq!(one("\"héllo\".char_len()"), "5 : Int");
     assert_eq!(one("\"héllo\".char_at(1)"), "'é' : Char");
-    assert_eq!(one("\"héllo\".substring(1, 3)"), "\"él\" : Str");
+    assert_eq!(one("\"héllo\".substring(start: 1, end: 3)"), "\"él\" : Str");
     assert_eq!(one("\"héllo\".find(\"l\")"), "Some(2) : Option<Int>");
     assert_eq!(one("\"héllo\".byte_find(\"l\")"), "Some(3) : Option<Int>");
     assert_eq!(
         one("\"héllo\".len()"),
-        "type error: len: a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(a, b) or s.substring(a, b)"
+        "type error: len: a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)"
     );
     assert_eq!(one("list(\"hé\")"), "['h', 'é'] : List<Char>");
     assert_eq!(
@@ -885,11 +1099,11 @@ fn option_result_and_the_question_mark() {
     let parse = "fn digit(s: Str) -> Result<Int, Str> {\n  match s { \"0\" => Ok(0), \"1\" => Ok(1), _ => Err(\"not a digit: {s}\") }\n}";
     let sum = "fn add(a: Str, b: Str) -> Result<Int, Str> { Ok(digit(a)? + digit(b)?) }";
     assert_eq!(
-        eval(&[parse, sum, "add(\"1\", \"1\")"]),
+        eval(&[parse, sum, "add(a: \"1\", b: \"1\")"]),
         ["Ok(2) : Result<Int, Str>"]
     );
     assert_eq!(
-        eval(&[parse, sum, "add(\"1\", \"x\")"]),
+        eval(&[parse, sum, "add(a: \"1\", b: \"x\")"]),
         ["Err(\"not a digit: x\") : Result<Int, Str>"]
     );
     // ? returns before the rest runs.
@@ -1042,7 +1256,7 @@ fn built_ins_are_called_one_way() {
     assert_eq!(one("len([1])"), "type error: len is a method: write xs.len()");
     assert_eq!(
         one("slice([1], 0, 1)"),
-        "type error: slice is a method: write xs.slice(start, end)"
+        "type error: slice is a method: write xs.slice(start: a, end: b)"
     );
     assert_eq!(
         one("[1].print()"),
@@ -1366,7 +1580,10 @@ fn bytes() {
         one("bytes([1, 2]) + bytes([3])"),
         "bytes([0x01, 0x02, 0x03]) : Bytes"
     );
-    assert_eq!(one("bytes([1, 2, 3]).slice(1, 3)"), "bytes([0x02, 0x03]) : Bytes");
+    assert_eq!(
+        one("bytes([1, 2, 3]).slice(start: 1, end: 3)"),
+        "bytes([0x02, 0x03]) : Bytes"
+    );
     assert_eq!(one("list(bytes([1, 2]))"), "[1, 2] : List<U8>");
     assert_eq!(one("bytes([1, 2]) == bytes([1, 2])"), "true : Bool");
     assert_eq!(one("bytes([0xde, 0xad, 1]).hex()"), "\"dead01\" : Str");
@@ -1926,7 +2143,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option.unwrap_or, Range.iter, Range.rev, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.last, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option.unwrap_or, Range.iter, Range.rev, Result.is_err, Result.is_ok, Result.map_err, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -2250,6 +2467,365 @@ fn static_functions() {
 }
 
 #[test]
+fn if_let_and_let_else_try_a_pattern() {
+    for (code, want) in [
+        (
+            "fn f(x: Option<Int>) -> Int { if let Some(n) = x { n } else { 0 } }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) { if let Some(n) = x { print(n) } }",
+            "f : fn(Option<Int>)",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { return 0 }; n }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { todo() }; n }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { while true { print(1) } }; n }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x\nelse { return 0 }\nn }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { if let Some(n) = x { n } else { \"none\" } }",
+            "type error: the branches of this if give different types, Int and Str: end both with the same type",
+        ),
+        (
+            "fn f(x: Option<Int>) { if let Some(n) = x { n } }",
+            "type error: the Int this gives is not used: use it, or drop it on purpose with let _ = ...",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { if let y = x { 1 } else { 0 } }",
+            "type error: this pattern fits every Option<Int>, so there is no else to go to: use a plain let",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let y = x else { return 0 }; 1 }",
+            "type error: this pattern fits every Option<Int>, so there is no else to go to: use a plain let",
+        ),
+        (
+            "fn f(x: (Int, Int)) -> Int { let (a, b) = x else { return 0 }; a + b }",
+            "type error: this pattern fits every (Int, Int), so there is no else to go to: use a plain let",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { print(1) }; n }",
+            "type error: the else of this let goes on, with no value for its names: end it with return, break or continue",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { return n }; n }",
+            "type error: n is not defined",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x; n }",
+            "syntax error: let and for take a tuple or a record apart into names and _, like (a, _) or Point { x, y }: match on it to look at its parts",
+        ),
+        (
+            "let Some(n) = Some(1) else { print(1) }",
+            "syntax error: let ... else goes in a function or a loop, which its else leaves: at the top level, match on the value",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { var Some(n) = x else { return 0 }; n }",
+            "syntax error: var takes nothing apart: let (a, b) = ... or let Point { x, y } = ..., then var c = a",
+        ),
+    ] {
+        assert_eq!(eval(&[code]), [want], "{code}");
+    }
+    // A resource it names is the block's, and what its else moves is not
+    // moved after it.
+    for (code, want) in [
+        (
+            "fn f(own a: File, x: Option<Int>) -> Str { let Some(_) = x else { end(a); return \"\" }; a.name }",
+            "f : fn(File, Option<Int>) -> Str",
+        ),
+        (
+            "fn f(own a: Option<File>) -> Str { let Some(f) = a else { return \"\" }; end(f); f.name }",
+            "type error: f was moved on line 1, so it cannot be used after that",
+        ),
+    ] {
+        let lines = ["resource File { name: Str }", "fn end(own f: File) {}", code];
+        assert_eq!(eval(&lines), [want], "{code}");
+    }
+}
+
+#[test]
+fn an_arm_takes_several_patterns() {
+    let shape = "enum Shape { Dot, Circle(Int), Square(Int), Named(Str) }";
+    let run = |code: &str| {
+        eval(&[
+            shape,
+            &format!("fn f(s: Shape) -> Int {{ match s {{ {code} }} }}"),
+        ])
+    };
+    let f = "f : fn(Shape) -> Int";
+    assert_eq!(run("Dot | Named(_) => 0, Circle(n) | Square(n) => n"), [f]);
+    // Every case still has to be there.
+    assert_eq!(
+        run("Dot | Circle(_) => 0, Named(_) => 1"),
+        ["type error: this match does not cover Square(_): add an arm for it"]
+    );
+    assert_eq!(
+        run("Dot | Named(_) | Circle(1 | 2) | Square(_) => 0"),
+        ["type error: this match does not cover Circle(_): add an arm for it"]
+    );
+    // Each names the same things.
+    let some = |name: &str| {
+        format!(
+            "type error: only some of the patterns between | name {name}: name it in each, or write _ for it"
+        )
+    };
+    assert_eq!(
+        run("Dot | Circle(n) | Square(n) => n, Named(_) => 0"),
+        [some("n")]
+    );
+    assert_eq!(
+        run("Circle(n) | Square(m) => n, Dot | Named(_) => 0"),
+        [some("n")]
+    );
+    assert_eq!(
+        run("Circle(n) | Square(n) | Named(n) => 1, Dot => 0"),
+        [
+            "type error: n is a different type in the patterns between |, Int and Str: use another name in an arm of its own"
+        ]
+    );
+    assert_eq!(
+        run("Circle(n) | Square(n) => 1, Dot | Named(_) => 0"),
+        ["type error: n is never used: use it, delete it, or name it _n"]
+    );
+    assert_eq!(
+        eval(&["match (1, 2) { (x, 1 | x) => x, _ => 0 }"]),
+        ["type error: x is already defined on line 1: pick another name for this one"]
+    );
+    // Tuples and Bools are covered part by part.
+    let both = |code: &str| {
+        eval(&[&format!(
+            "fn g(a: Bool, b: Option<Bool>) -> Int {{ match (a, b) {{ {code} }} }}"
+        )])
+    };
+    assert_eq!(
+        both("(true, _) | (false, None) => 1, (_, Some(true | false)) => 2"),
+        ["g : fn(Bool, Option<Bool>) -> Int"]
+    );
+    assert_eq!(
+        both("(true, _) | (_, Some(true)) => 1, (_, None) => 2"),
+        ["type error: this match does not cover (false, Some(false)): add an arm for it"]
+    );
+    // It can always fit, but let and for take one pattern.
+    assert_eq!(
+        eval(&["while let true | false = true { }"]),
+        [
+            "type error: this pattern fits every Bool, so the while let would never end: use while true, with a let in it"
+        ]
+    );
+    let taken = eval(&["let (a, 1 | _) = (1, 2)"]);
+    assert!(
+        taken[0].starts_with("syntax error: let and for take a tuple or a record apart"),
+        "{taken:?}"
+    );
+}
+
+#[test]
+fn a_character_literal_is_a_byte_where_one_is_wanted() {
+    assert_eq!(eval(&["let b = u8(120)", "b == 'x'"]), ["true : Bool"]);
+    assert_eq!(
+        eval(&[
+            "fn f(b: U8) -> Int { match b { 'x' | '\\n' => 1, _ => 2 } }",
+            "f('\\n')"
+        ]),
+        ["1 : Int"]
+    );
+    assert_eq!(eval(&["'x'"]), ["'x' : Char"]);
+    // Only one that is one byte, and only a literal.
+    let long = "type error: 'é' is more than one byte, so it is not a U8: only an ASCII character can be one";
+    assert_eq!(eval(&["u8(1) == 'é'"]), [long]);
+    assert_eq!(eval(&["match u8(1) { 'é' => 1, _ => 2 }"]), [long]);
+    assert_eq!(eval(&["let b: U8 = 'é'"]), [long]);
+    assert_eq!(
+        eval(&["fn f(c: Char, b: U8) -> Bool { c == b }"]),
+        ["type error: cannot use == on Char and U8"]
+    );
+    assert_eq!(
+        eval(&["let n: Int = 'x'"]),
+        ["type error: n should be Int, not Char"]
+    );
+    assert_eq!(eval(&["'x' + 1"]), ["type error: cannot use + on Char and Int"]);
+    assert_eq!(
+        eval(&["1 << 'x'"]),
+        ["type error: << shifts by an integer, not a Char"]
+    );
+    // Where nothing says, it is a Char, in errors too.
+    assert_eq!(
+        eval(&["'x'()"]),
+        ["type error: this function is a Char, not a function"]
+    );
+    assert_eq!(eval(&["'x'[0]"]), ["type error: cannot index a Char"]);
+}
+
+#[test]
+fn an_arm_has_ranges() {
+    let run = |ty: &str, code: &str| eval(&[&format!("fn f(n: {ty}) -> Int {{ match n {{ {code} }} }}")]);
+    // Every number has to be there: an arm that is missing says which.
+    assert_eq!(run("U8", "0..=127 => 0, 128.. => 1"), ["f : fn(U8) -> Int"]);
+    assert_eq!(
+        run("U8", "0..100 => 0, 120..=255 => 1"),
+        ["type error: this match does not cover 100..=119: add an arm for it"]
+    );
+    assert_eq!(
+        run("Int", "..10 => 0, 11.. => 1"),
+        ["type error: this match does not cover 10: add an arm for it"]
+    );
+    assert_eq!(
+        run("Int", "0..10 => 0, 10 => 1"),
+        ["type error: this match does not cover every Int: add an arm _ => ..."]
+    );
+    // A .. that misses one number before the next arm.
+    let gap = "type error: 0..9 leaves out 9, and no arm has it, though one starts at 10: write 0..=9, or give 9 an arm";
+    assert_eq!(run("Int", "0..9 => 0, 10..=20 => 1, _ => 2"), [gap]);
+    assert_eq!(run("Int", "0..9 | 10 => 0, _ => 2"), [gap]);
+    assert_eq!(
+        eval(&["match (1, Some(5)) { (_, Some(0..9)) => 1, (2, Some(10..)) => 2, _ => 3 }"]),
+        [gap]
+    );
+    for fine in [
+        "0..9 => 0, m if m == 9 => 1, 10..=20 => 3, _ => 2",
+        "0..9 => 0, 9..=20 => 1, _ => 2",
+        "0..9 => 0, 10..=20 => 1, 9 => 3, _ => 2",
+        "0..9 => 0, 11..=20 => 1, _ => 2",
+        "0..9 => 0, _ => 2",
+    ] {
+        assert_eq!(run("Int", fine), ["f : fn(Int) -> Int"], "{fine}");
+    }
+    assert_eq!(
+        run("Int", "0..9 => 0, 10..=20 => 1, 40.. if true => 2, _ => 3"),
+        [gap]
+    );
+    // Ranges for different values are not next to each other.
+    let pair = |code: &str| {
+        eval(&[&format!(
+            "fn f(p: (Int, Option<Bool>)) -> Int {{ match p {{ {code}, _ => 0 }} }}"
+        )])
+    };
+    assert_eq!(
+        pair("(0..9, Some(true)) => 1, (10..20, Some(false) | None) => 2"),
+        ["f : fn((Int, Option<Bool>)) -> Int"]
+    );
+    assert_eq!(pair("(0..9, Some(true)) => 1, (10..20, Some(_)) => 2"), [gap]);
+    // A type that is not known yet can turn out to be a U64.
+    assert_eq!(
+        eval(&["let f = fn(n) { match n { ..0 => 1, 0..=9223372036854775807 => 2 } }"]),
+        ["type error: this match does not cover every Int: add an arm _ => ..."]
+    );
+    assert_eq!(
+        eval(&["{ let f = fn(n) { match n { ..0 => 1, 0.. => 2 } }; f(u64(0xffff_ffff_ffff_ffff)) }"]),
+        ["2 : Int"]
+    );
+    // The numbers are of the type matched.
+    assert!(run("U8", "0..=300 => 0, _ => 1")[0].starts_with("type error: 300 does not fit in a U8"));
+    assert_eq!(
+        run("Char", "1..=3 => 0, _ => 1"),
+        ["type error: the pattern 1 is an Int, but this matches a Char"]
+    );
+    assert_eq!(
+        run("U8", "'a'..='é' => 0, _ => 1"),
+        ["type error: 'é' is more than one byte, so it is not a U8: only an ASCII character can be one"]
+    );
+    for (pattern, error) in [
+        (
+            "'0'..'9'",
+            "'0'..'9' leaves out its last character: write '0'..='9' (characters take only ..=)",
+        ),
+        ("5..5", "nothing is in 5..5: a range goes from low to high"),
+        (
+            "'z'..='a'",
+            "nothing is in 'z'..='a': a range goes from low to high",
+        ),
+        (
+            "0..='9'",
+            "a range is between two numbers, or between two characters",
+        ),
+        ("1..=", "expected the end of the range, after ..="),
+        ("..", "expected where the range starts or ends"),
+    ] {
+        let found = run("Int", &format!("{pattern} => 0, _ => 1"));
+        assert!(found[0].contains(error), "{pattern}: {found:?}");
+    }
+}
+
+#[test]
+fn an_arm_has_a_guard() {
+    let run = |code: &str| eval(&[&format!("fn f(o: Option<Int>) -> Int {{ match o {{ {code} }} }}")]);
+    assert_eq!(
+        run("Some(n) if n > 3 => n, Some(_) | None => 0"),
+        ["f : fn(Option<Int>) -> Int"]
+    );
+    // It may be false, so its arm covers nothing for sure.
+    assert_eq!(
+        run("Some(n) if n > 3 => n, None => 0"),
+        ["type error: this match does not cover Some(_): add an arm for it"]
+    );
+    assert_eq!(
+        run("Some(n) if n => n, _ => 0"),
+        ["type error: the condition of this arm should be Bool, not Int"]
+    );
+    // It only looks at what the pattern names; what it moves of the rest is
+    // gone for the arms after it.
+    let eat = "fn eat(own f: File) -> Bool { f.name == \"\" }";
+    let moved = eval(&[
+        FILE,
+        eat,
+        "fn f(own a: File) -> Int { match a { b if eat(b) => 1, _ => 2 } }",
+    ]);
+    assert!(moved[0].starts_with("type error: b "), "{moved:?}");
+    assert_eq!(
+        eval(&[
+            FILE,
+            eat,
+            "fn f(n: Int, own a: File) -> Bool { match n { 1 if eat(a) => true, _ => eat(a) } }"
+        ]),
+        ["type error: a was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            eat,
+            "fn f(n: Int, own a: File) -> Bool { match n { 1 if n > 2 => eat(a), _ => eat(a) } }"
+        ]),
+        ["f : fn(Int, File) -> Bool"]
+    );
+}
+
+#[test]
+fn what_never_ends_does_not_undo_a_move() {
+    for (code, want) in [
+        (
+            "fn f(own r: R, b: Bool) -> Str { eat(r); let _ = b && while true { return \"\" }; r.n }",
+            "type error: r was moved on line 1, so it cannot be used after that",
+        ),
+        (
+            "fn f(own r: R) -> Str { eat(r); let g = fn() { while true { print(1) } }; g(); r.n }",
+            "type error: r was moved on line 1, so it cannot be used after that",
+        ),
+        (
+            "fn f(own r: R) -> Str { eat(r); fn g() { while true { print(1) } }; g(); r.n }",
+            "type error: r was moved on line 1, so it cannot be used after that",
+        ),
+        // What the right moves as it leaves is not moved after it.
+        (
+            "fn f(own r: R, b: Bool) -> Str { let _ = b && { eat(r); return \"\" }; r.n }",
+            "f : fn(R, Bool) -> Str",
+        ),
+    ] {
+        let lines = ["resource R { n: Str }", "fn eat(own r: R) {}", code];
+        assert_eq!(eval(&lines), [want], "{code}");
+    }
+}
+
+#[test]
 fn while_let_loops_while_the_pattern_fits() {
     let next = "fn next(n: Int) -> Option<Int> { if n < 3 { Some(n) } else { None } }";
     let run = |code: &str| eval(&[next, code]);
@@ -2541,7 +3117,7 @@ fn a_moved_resource_cannot_be_used() {
         eval(&[
             FILE,
             "fn h(a: File, own b: File) { }",
-            "{ let f = File { name: \"x\" }; h(f, f) }"
+            "{ let f = File { name: \"x\" }; h(a: f, b: f) }"
         ]),
         [twice]
     );
@@ -3097,14 +3673,14 @@ fn the_checker_works_out_which_functions_suspend() {
     assert_eq!(
         eval(&[
             "fn two(f: fn(), g: fn()) { await at_once([f, g]) }",
-            "fn x() { two(fn() {}, fn() {}) }"
+            "fn x() { two(f: fn() {}, g: fn() {}) }"
         ]),
         ["x : fn() -> List<Nil>"]
     );
     assert_eq!(
         eval(&[
             "fn two(f: fn(), g: fn()) { await at_once([f, g]) }",
-            "fn y() { await two(fn() {}, fn() { await yield_now() }) }"
+            "fn y() { await two(f: fn() {}, g: fn() { await yield_now() }) }"
         ]),
         ["y : fn() -> List<Nil>, suspends"]
     );
@@ -3146,7 +3722,7 @@ fn calls_that_can_suspend_need_await_and_only_they() {
     // it gives suspends if what it was passed does.
     assert_eq!(
         eval(&[
-            "fn compose(f: fn(Int) -> Int, g: fn(Int) -> Int) -> fn(Int) -> Int { fn(x) { await g(f(x)) } }\nfn slow(x: Int) -> Int { await yield_now(); x }\nfn add1(x: Int) -> Int { x + 1 }\nfn a() -> Int { await compose(slow, add1)(1) }\nfn b() -> Int { compose(add1, add1)(1) }"
+            "fn compose(f: fn(Int) -> Int, g: fn(Int) -> Int) -> fn(Int) -> Int { fn(x) { await g(f(x)) } }\nfn slow(x: Int) -> Int { await yield_now(); x }\nfn add1(x: Int) -> Int { x + 1 }\nfn a() -> Int { await compose(f: slow, g: add1)(1) }\nfn b() -> Int { compose(f: add1, g: add1)(1) }"
         ]),
         [
             "compose : fn(fn(Int) -> Int, fn(Int) -> Int) -> fn(Int) -> Int",
@@ -4100,6 +4676,31 @@ fn the_checker_is_strict_so_no_linter_is_needed() {
             "fn f() -> Int { while true { break; print(1) }; 2 }",
             "type error: this never runs: the code on line 1 leaves the block first",
         ),
+        (
+            "fn f() -> Int { while true { print(1) }; 2 }",
+            "type error: this never runs: the code on line 1 leaves the block first",
+        ),
+        (
+            "fn f() -> Int { while true { while true { break } } }",
+            "f : fn() -> Int",
+        ),
+        ("fn f() { while true { print(1) } }", "f : fn()"),
+        (
+            "fn f(b: Bool) -> Int { let _ = b && match b { true => return 1, false => true }; 2 }",
+            "f : fn(Bool) -> Int",
+        ),
+        (
+            "fn f(b: Bool) -> Int { let _ = b && match b { true => return 1, false => return 2 }; 2 }",
+            "f : fn(Bool) -> Int",
+        ),
+        (
+            "fn f() -> Int { while true { break } }",
+            "type error: f should return Int, but its last line is Nil",
+        ),
+        (
+            "fn f() { match 1 { _ => break } }",
+            "type error: break outside a loop",
+        ),
         // A list changes only through a var, an own parameter or a var
         // field of a class.
         (
@@ -4820,7 +5421,7 @@ fn types_have_eq_hash_and_ord_by_what_they_hold() {
     // Hash and Ord have Eq; what holds a Map<K, V> has K: Hash.
     assert_eq!(
         eval(&[
-            "fn same<T: Eq>(a: T, b: T) -> Bool { a == b }",
+            "fn same<T: Eq>(a: T, b: T) -> Bool symmetric(a, b) { a == b }",
             "fn both<K: Hash, O: Ord>(a: K, b: O) -> Bool { same(a, a) && same(b, b) }",
             "fn has<K, V>(m: Map<K, V>, k: K) -> Bool { m.contains_key(k) }",
             "(both(1, 'a'), has(Map.from([(1, 2)].iter()), 1))"
@@ -4909,7 +5510,7 @@ fn a_loop_that_leaves_after_a_move_moves_once() {
     assert_eq!(
         eval(&[
             "fn upto(xs: List<Int>) -> List<List<Int>> { var out = []; var row = []; for x in xs { row.push(x); if x > 2 { out.push(row); break } }; out }",
-            "fn first(xs: List<Int>) -> List<Int> { var row = []; while true { row.push(xs.len()); return row }; [] }",
+            "fn first(xs: List<Int>) -> List<Int> { var row = []; while true { row.push(xs.len()); return row } }",
             "(upto([1, 3, 5]), first([1]))"
         ]),
         ["([[1, 3]], [1]) : (List<List<Int>>, List<Int>)"]

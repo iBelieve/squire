@@ -1,5 +1,5 @@
 // The virtio entropy driver, written in Squire: an ordinary untrusted
-// component (the virtio foundation milestone).
+// component.
 //
 // All it gets from the kernel is the console to log on and a virtio
 // device (its `use` line: `squire:virtio/device` in wit/virtio.wit,
@@ -66,7 +66,7 @@ fn fill(q: Queue, n: Int) -> Result<Bytes, Str> {
         let _ = q.submit([Part { buffer: buffer, len: want, device_writes: true }])
         let used = q.wait()
         for b in used.buffers {
-            out = out + b.read(u32(0), used.written)
+            out = out + b.read(offset: u32(0), len: used.written)
         }
     }
     Ok(out)

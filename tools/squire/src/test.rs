@@ -524,6 +524,39 @@ mod tests {
         );
     }
 
+    /// Calls of a fake go by the interface's names and defaults.
+    #[test]
+    fn a_fake_takes_the_interface_s_arguments() {
+        let wit = std::env::temp_dir().join(format!("squire-fake-arguments-{}", std::process::id()));
+        std::fs::create_dir_all(&wit).unwrap();
+        let far = "package test:far@0.1.0;\ninterface far {\n  /// @default times = 2\n  copy: func(%from: string, to: string, times: u32) -> string;\n  /// @symmetric a, b\n  mix: func(a: u32, b: u32) -> u32;\n}\n";
+        std::fs::write(wit.join("far.wit"), far).unwrap();
+        let console = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/console.wit");
+        std::fs::copy(console, wit.join("console.wit")).unwrap();
+        let source = |copy: &str| {
+            let code = format!(
+                "use test:far/Far\nfn run(_args: List<Str>) -> Result<Nil, Str> {{\n    print(Far.copy(from: \"a\", to: \"b\"), Far.mix(u32(1), u32(2)))\n    Ok(nil)\n}}\nfake Far {{\n    fn copy({copy}) -> Str {{ \"{{from}} x{{times}}\" }}\n    fn mix(x: U32, y: U32) -> U32 {{ x + y }}\n}}\ntest \"t\" {{\n    run([])?\n    assert_eq(Far.copy(from: \"a\", to: \"b\"), \"a x2\")\n    assert_eq(Far.copy(from: \"c\", to: \"d\", times: 3), \"c x3\")\n}}\n"
+            );
+            Source::from(code.as_str())
+        };
+        let shown = run_in(source("from: Str, _to: Str, times: U32"), wit.clone());
+        for (copy, want) in [
+            (
+                "to: Str, from: Str, times: U32",
+                "the interface has Far.copy with from where its fake has to",
+            ),
+            (
+                "from: Str, _to: Str, times: U32 = 2",
+                "leave out what it says of times",
+            ),
+        ] {
+            let found = lang::wit::diagnostics(&source(copy), &wit).unwrap();
+            assert!(found[0].message.contains(want), "{found:?}");
+        }
+        std::fs::remove_dir_all(&wit).unwrap();
+        assert!(shown[0].starts_with("ok"), "{shown:?}");
+    }
+
     /// A fake in a package's module serves the tests of every file, and its
     /// state is the module's own. A fake of an async function suspends.
     #[test]
@@ -570,6 +603,47 @@ mod tests {
             twice[0].message.starts_with("the package has two fakes of Boxes"),
             "{twice:?}"
         );
+    }
+
+    /// A file can name an optional interface only to say that its functions
+    /// require it, and a fake's functions can call each other.
+    #[test]
+    fn a_file_can_only_require_an_interface() {
+        let dir = std::env::temp_dir().join(format!("squire-requires-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        write(
+            "wit/console.wit",
+            &std::fs::read_to_string(repo.join("wit/console.wit")).unwrap(),
+        );
+        write(
+            "wit/link.wit",
+            &std::fs::read_to_string(repo.join("wit/link.wit")).unwrap(),
+        );
+        write(
+            "wit/dice.wit",
+            "package test:dice@0.1.0;\ninterface dice { roll: func() -> u32; }\ninterface coin { flip: func() -> u32; }\n",
+        );
+        write("p/package.sqd", "package: \"test:p@0.1.0\"\n");
+        write(
+            "p/main.sq",
+            "use optional test:dice/{Dice, Coin}\nuse @/twice/twice\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    if available Coin && available Dice { print(twice()) }\n    Ok(nil)\n}\n",
+        );
+        write(
+            "p/once.sq",
+            "use optional test:dice/{Dice, Coin}\npub fn once() -> U32 requires Dice, Coin { Dice.roll() + Coin.flip() }\n",
+        );
+        let twice = "use optional test:dice/{Dice, Coin}\nuse @/once/once\npub fn twice() -> U32\n    requires Coin,\n        Dice { once() + once() }\n";
+        let fakes = "fake Coin { fn flip() -> U32 { u32(0) } }\nfake Dice {\n    fn roll() -> U32 { u32(3) }\n    fn both() -> U32 { Dice.roll() + Dice.roll() }\n}\ntest \"t\" { assert_eq(twice(), Dice.both()) }\n";
+        write("p/twice.sq", &format!("{twice}{fakes}"));
+        let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let twice = dir.join("p/twice.sq");
+        assert_eq!(shown.unwrap(), [format!("ok    {}: t", twice.display())]);
     }
 
     /// A package whose fake and tests alone use an item of a module, which

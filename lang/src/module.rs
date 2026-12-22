@@ -5,7 +5,7 @@
 //! (`Console.print("hi")`): an imported interface is not a value.
 //!
 //! ```text
-//! world squire:demo/spinner
+//! world squire:console/app
 //!
 //! fn run(_args: List<Str>) -> Result<Nil, Str> {
 //!     Console.print("started at {Clock.now()}")
@@ -20,11 +20,38 @@
 //! reach: a `use` line it never calls is an error, and so is a call of
 //! an interface it does not use.
 //!
+//! `use optional` is for an interface the file can do without. The
+//! component starts where nothing provides it, and `available Clock` says
+//! whether it is there, which stays as it is while the component runs. The
+//! checker sees that the file asks before it calls the interface: in an `if
+//! available Clock { ... }`, after an `if !available Clock { return ... }`,
+//! or in a function that `requires Clock`, which only such code can call.
+//! Where it is known to be missing, `Clock.why_missing()` says why, as a
+//! `Missing` (`wit/link.wit`), whose `message` is a line for people.
+//! Without `optional`, the component needs a provider to start.
+//!
+//! ```text
+//! use optional squire:clock/Clock
+//!
+//! fn stamp() -> Str requires Clock {
+//!     "at {Clock.now()}"
+//! }
+//!
+//! fn run(_args: List<Str>) -> Result<Nil, Str> {
+//!     if available Clock {
+//!         print(stamp())
+//!     } else {
+//!         print("no clock: {Clock.why_missing().message()}")
+//!     }
+//!     Ok(nil)
+//! }
+//! ```
+//!
 //! ```text
 //! use squire:todo/Todos
 //!
 //! fn run(args: List<Str>) -> Result<Nil, Str> {
-//!     for text in args.slice(1, args.len()) {
+//!     for text in args.slice(start: 1, end: args.len()) {
 //!         Todos.add(text)?
 //!     }
 //!     Ok(nil)
@@ -75,8 +102,8 @@
 //! returns.
 
 use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
-use crate::ast::{Block, Expr, Node, StmtKind};
-use crate::check::{Checker, Kind};
+use crate::ast::{Block, Constant, Expr, FnDef, Node, StmtKind, WHY_MISSING};
+use crate::check::{Checker, Kind, same_param};
 use crate::diag::{Diagnostic, Kind as DiagKind};
 use crate::interp::{Flow, Host, Interp, PrintFn, is_place};
 use crate::lexer::Pos;
@@ -85,7 +112,7 @@ use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::{Scheme, Ty, Width};
 use crate::value::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -115,6 +142,12 @@ pub struct Descriptor {
     /// In a package file, the types of [`Descriptor::types`] the file defines:
     /// those in its `interface` and `provide` blocks.
     pub defined: Vec<String>,
+    /// The full name of each optional import, by its Squire name
+    /// (`entropy`).
+    pub optional: Vec<(String, String)>,
+    /// In a package file, the interfaces it defines: those whose WIT is
+    /// generated from it.
+    pub contracts: Vec<String>,
 }
 
 /// A function the world imports or exports.
@@ -132,11 +165,121 @@ pub struct Func {
     pub name: String,
     /// A method's first parameter is the resource it is called on.
     pub params: Vec<AbiType>,
+    /// Its parameters' Squire names, a method's `self` among them.
+    pub names: Vec<String>,
+    /// What its WIT says of them for Squire callers.
+    pub notes: Notes,
     pub result: Option<AbiType>,
     pub kind: FuncKind,
     /// Whether WIT says it is an `async func`: calling an async import
     /// suspends, and only an async export can suspend.
     pub is_async: bool,
+}
+
+/// What a function's documentation in WIT says of its parameters that WIT
+/// itself cannot, for Squire callers. [`crate::export::wit`] writes these
+/// lines from the function's definition, and WIT written by hand can have
+/// them too:
+///
+/// ```text
+/// /// POST `body` to `url`.
+/// ///
+/// /// @default headers = []
+/// post: func(url: string, body: list<u8>, headers: list<header>);
+///
+/// /// @symmetric a, b
+/// mix: func(a: u32, b: u32) -> u32;
+/// ```
+///
+/// A line of another form is only documentation.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Notes {
+    /// The parameters a call can leave out, by Squire name, and what each
+    /// is then: a constant, as [`Constant`] shows it.
+    pub defaults: Vec<(String, String)>,
+    /// The parameters it treats alike.
+    pub symmetric: Vec<String>,
+}
+
+impl Notes {
+    /// The notes in `docs`, a function's whose parameters are `names`, of
+    /// types `types`.
+    pub fn read(docs: &str, names: &[String], types: &[AbiType]) -> Result<Notes, String> {
+        let is_name = |s: &str| {
+            let s = s.strip_prefix('%').unwrap_or(s);
+            !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        let param = |wit: &str| {
+            let name = param_name(wit.trim_start_matches('%'));
+            match names.iter().position(|n| *n == name) {
+                Some(at) => Ok(at),
+                None => Err(format!(
+                    "its documentation names a parameter {wit}, which it does not have"
+                )),
+            }
+        };
+        let mut notes = Notes::default();
+        let mut optional = BTreeSet::new();
+        for line in docs.lines().map(str::trim) {
+            if let Some(note) = line.strip_prefix("@default ")
+                && let Some((name, value)) = note.split_once('=')
+                && is_name(name.trim())
+            {
+                let at = param(name.trim())?;
+                let value = constant(value).ok_or_else(|| {
+                    format!("the default its documentation gives {} is no constant", names[at])
+                })?;
+                optional.insert(at);
+                notes.defaults.push((names[at].clone(), value));
+            } else if let Some(note) = line.strip_prefix("@symmetric ")
+                && note.contains(',')
+                && note.split(',').all(|name| is_name(name.trim()))
+            {
+                let alike: Vec<usize> = note
+                    .split(',')
+                    .map(|n| param(n.trim()))
+                    .collect::<Result<_, _>>()?;
+                if alike
+                    .windows(2)
+                    .any(|w| w[1] != w[0] + 1 || types[w[0]] != types[w[1]])
+                {
+                    return Err(format!(
+                        "@symmetric is for parameters of one type side by side, in order: {note} are not"
+                    ));
+                }
+                notes.symmetric = alike.iter().map(|at| names[*at].clone()).collect();
+            }
+        }
+        if let Some(first) = optional.first()
+            && let Some(at) = (*first..names.len()).find(|at| !optional.contains(at))
+        {
+            return Err(format!(
+                "{} is required, so it goes before {}, which has a default",
+                names[at], names[*first]
+            ));
+        }
+        if let Some(name) = notes.symmetric.iter().find(|n| notes.default_of(n).is_some()) {
+            return Err(format!("{name} has a default, so leave it out of @symmetric"));
+        }
+        Ok(notes)
+    }
+
+    /// The default of the parameter `name`, if it has one.
+    pub fn default_of(&self, name: &str) -> Option<&str> {
+        let found = self.defaults.iter().find(|(n, _)| n == name);
+        found.map(|(_, value)| value.as_str())
+    }
+}
+
+/// The constant that `text` is, as [`Constant`] shows it.
+fn constant(text: &str) -> Option<String> {
+    let block = parse(text.trim()).ok()?;
+    let [stmt] = &block.stmts[..] else { return None };
+    let StmtKind::Expr(value) = &stmt.kind else {
+        return None;
+    };
+    let is_case = |name: &Rc<str>| name.starts_with(|c: char| c.is_ascii_uppercase());
+    Some(Constant(&value.constant(&is_case)?).to_string())
 }
 
 /// What a function is to a resource of the world, if anything: by the
@@ -153,13 +296,17 @@ pub enum FuncKind {
     Static(u32),
     /// An imported resource's `drop`: the handle's `[resource-drop]`.
     Drop(u32),
+    /// What the file asks about an interface it can do without, whether it is
+    /// there (`available Clock`) or why it is not (`Clock.why_missing()`): a
+    /// call of [`LINK`] with the import's name, its one parameter in WIT.
+    Link,
 }
 
 impl FuncKind {
     /// The resource it belongs to.
     pub fn resource(self) -> Option<u32> {
         match self {
-            FuncKind::Free => None,
+            FuncKind::Free | FuncKind::Link => None,
             FuncKind::Constructor(t) | FuncKind::Method(t) | FuncKind::Static(t) | FuncKind::Drop(t) => {
                 Some(t)
             }
@@ -168,6 +315,27 @@ impl FuncKind {
 }
 
 impl Func {
+    /// Whether a call has to name the parameter `at`, as
+    /// [`crate::check::Slot::named`]: it is optional, or beside another of
+    /// its type.
+    fn is_named(&self, at: usize) -> bool {
+        let required = |at: usize| {
+            let name = self.names.get(at)?;
+            (name != "self" && self.notes.default_of(name).is_none()).then_some(name)
+        };
+        let Some(name) = required(at) else {
+            return true;
+        };
+        let alike = |name| self.notes.symmetric.contains(name);
+        [Some(at + 1), at.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .any(|other| {
+                required(other)
+                    .is_some_and(|o| self.params[other] == self.params[at] && !(alike(name) && alike(o)))
+            })
+    }
+
     /// Its name in Squire: `wait_for`, or `Counter.add`.
     pub fn squire_name(&self, desc: &Descriptor) -> String {
         match self.kind.resource() {
@@ -180,7 +348,7 @@ impl Func {
 /// Whether `name` is one of Squire's words, which a WIT name cannot
 /// become.
 fn is_keyword(name: &str) -> bool {
-    name == "self" || crate::lexer::keyword(name).is_some()
+    name == "self" || crate::lexer::is_keyword(name)
 }
 
 /// A WIT name (`wall-clock`) as a Squire value or function name
@@ -198,6 +366,16 @@ pub fn value_name(wit: &str) -> Result<String, String> {
 /// A WIT name as a Squire field's, which can be any word.
 pub fn field_name(wit: &str) -> String {
     wit.replace('-', "_")
+}
+
+/// A WIT name as a Squire parameter's: one of Squire's words gets a `_`
+/// after it (`in_`).
+pub fn param_name(wit: &str) -> String {
+    let name = field_name(wit);
+    match is_keyword(&name) {
+        true => name + "_",
+        false => name,
+    }
 }
 
 /// A WIT name (`wall-clock`), or the value name made of one
@@ -220,7 +398,7 @@ pub enum Header {
     /// No `world` or `use` lines: a program, its top-level code being
     /// what it runs (`crate::compile::module`).
     Program,
-    /// `world squire:demo/spinner`: a component of that WIT world.
+    /// `world squire:console/app`: a component of that WIT world.
     World(String),
     /// `use squire:todo/Todos` lines: an app (the `squire:console/app`
     /// world) that also imports each interface they name. Only those
@@ -297,7 +475,8 @@ pub(crate) fn parse_package(text: &str, line: usize) -> Result<Package, String> 
 
 /// One `use` line: `use squire:todo/Todos`, `use squire:todo/Todos@0.1`,
 /// `use squire:todo/Todos as Tasks`, `use squire:clock/{Timer, WallClock}`,
-/// `use squire:virtio/Device for "virtio:rng"`.
+/// `use squire:virtio/Device for "virtio:rng"`,
+/// `use optional squire:random/Entropy`.
 /// The package is named as WIT names it, and each interface as Squire
 /// code calls it.
 #[derive(Debug, Clone, PartialEq)]
@@ -315,9 +494,16 @@ pub struct Use {
     /// that hands out a device, it is the device's ID, which the kernel
     /// checks before the file's code runs.
     pub external_id: Option<String>,
+    /// Whether the file can do without them (`use optional`): it runs where
+    /// nothing provides them, and asks before it calls them.
+    pub optional: bool,
     /// Its line, from 1.
     pub line: usize,
 }
+
+/// The interface that says whether an optional import is there, which an
+/// `available Clock` asks.
+pub const LINK: &str = "squire:link/optional";
 
 impl Use {
     /// The interface of WIT name `name` as the line wrote it, for
@@ -456,16 +642,24 @@ pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) 
         version,
         interfaces,
         external_id,
+        optional: false,
         line,
     })
 }
 
 /// One `use` line's text after `use `.
 fn parse_use(text: &str, line: usize) -> Result<Use, String> {
-    parse_path(text, line, &|why| {
+    let bad = |why: &str| {
         format!(
-            "syntax error: line {line}: {why}: a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks`, `use squire:clock/{{Timer, WallClock}}` or `use squire:virtio/Device for \"virtio:rng\"`"
+            "syntax error: line {line}: {why}: a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks`, `use squire:clock/{{Timer, WallClock}}`, `use squire:virtio/Device for \"virtio:rng\"` or `use optional squire:random/Entropy`"
         )
+    };
+    let Some(path) = text.trim_start().strip_prefix("optional ") else {
+        return parse_path(text, line, &bad);
+    };
+    Ok(Use {
+        optional: true,
+        ..parse_path(path, line, &bad)?
     })
 }
 
@@ -508,6 +702,9 @@ fn parse_module_use(text: &str, public: bool, line: usize) -> Result<ModuleUse, 
             "syntax error: line {line}: {why}: a use line names items of a module by its path, where @ is the package's folder, like `use @/url/Url` or `use @/commands/ls/run as ls`, or of a library, like `use http/{{Url, get}}`"
         ))
     };
+    if text.starts_with("optional ") {
+        return bad("only an interface of another component can be optional".into());
+    }
     let (path, items) = match text.split_once('{') {
         Some((path, list)) => {
             let Some((items, rest)) = list.split_once('}') else {
@@ -688,14 +885,14 @@ fn module_use(line: &str) -> Option<(bool, &str)> {
 }
 
 /// The world a Squire file names on its first line (`world
-/// squire:demo/spinner`), and the file with that line blanked, so that
-/// line numbers stay the same. Comments and blank lines may come first.
+/// squire:console/app`), and the file with that line blanked, so that line
+/// numbers stay the same. Comments and blank lines may come first.
 pub fn world_of(source: &str) -> Result<(String, String), String> {
     match header(source)? {
         (Header::World(world), rest) => Ok((world, rest)),
-        _ => Err(
-            "a Squire module starts with the world it implements, like `world squire:demo/spinner`".into(),
-        ),
+        _ => {
+            Err("a Squire module starts with the world it implements, like `world squire:console/app`".into())
+        }
     }
 }
 
@@ -725,7 +922,7 @@ impl Descriptor {
         match func.kind {
             FuncKind::Constructor(_) | FuncKind::Static(_) => true,
             FuncKind::Free => self.package_file && func.interface.is_some(),
-            FuncKind::Method(_) | FuncKind::Drop(_) => false,
+            FuncKind::Method(_) | FuncKind::Drop(_) | FuncKind::Link => false,
         }
     }
 
@@ -899,7 +1096,10 @@ impl Descriptor {
 
     /// The Squire type of a function.
     pub fn fn_type(&self, func: &Func) -> Ty {
-        let params = func.params.iter().map(|t| self.squire_type(t)).collect();
+        let params = match func.kind {
+            FuncKind::Link => Vec::new(),
+            _ => func.params.iter().map(|t| self.squire_type(t)).collect(),
+        };
         let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
         Ty::func(params, ret)
     }
@@ -908,7 +1108,9 @@ impl Descriptor {
     /// `Counter.add`, or `Clock.now`, a function of an interface.
     pub fn import_name(&self, func: &Func) -> String {
         match (&func.interface, func.kind) {
-            (Some(interface), FuncKind::Free) => format!("{}.{}", type_name(interface), func.name),
+            (Some(interface), FuncKind::Free | FuncKind::Link) => {
+                format!("{}.{}", type_name(interface), func.name)
+            }
             _ => func.squire_name(self),
         }
     }
@@ -922,6 +1124,33 @@ impl Descriptor {
             (None, Some(interface)) => fakes.iter().any(|f| *f.name == *type_name(interface)),
             (None, None) => false,
         }
+    }
+
+    /// The function with which a fake of the optional `interface` says
+    /// whether it is there, `fn available() -> Bool`; without it, it is. None
+    /// if that is a function of the interface.
+    fn fake_says(&self, interface: &str) -> Option<String> {
+        let says = format!("{}.available", type_name(interface));
+        let taken = self.imports.iter().any(|f| self.import_name(f) == says);
+        (!taken).then_some(says)
+    }
+
+    /// The functions of interfaces the file can do without, each with its
+    /// interface, and whether that has to be there to call it (or missing,
+    /// for `why_missing`). A resource's methods need no provider: whoever has
+    /// the resource got it from one.
+    fn optional_functions(&self) -> BTreeMap<Rc<str>, (Rc<str>, bool)> {
+        let functions = self.imports.iter().filter_map(|f| {
+            let there = match f.kind {
+                FuncKind::Free | FuncKind::Constructor(_) | FuncKind::Static(_) => true,
+                FuncKind::Link if f.name == WHY_MISSING => false,
+                _ => return None,
+            };
+            let interface = f.interface.as_ref()?;
+            let optional = self.optional.iter().any(|(name, _)| name == interface);
+            optional.then(|| (self.import_name(f).into(), (type_name(interface).into(), there)))
+        });
+        functions.collect()
     }
 
     /// Whether one of `fakes` stands in for the import `func`. With a
@@ -1000,34 +1229,69 @@ impl Descriptor {
             }
         }
         let mut interfaces = BTreeSet::new();
+        // Whether the type of why one is missing has its method.
+        let mut explained = false;
         for (index, func) in self.imports.iter().enumerate() {
             if let (Some(interface), None) = (&func.interface, func.kind.resource())
                 && interfaces.insert(interface.clone())
             {
                 let ty = type_name(interface);
-                taken(&ty)?;
-                _ = writeln!(out, "record {ty} {{}}");
+                // An interface of one resource, both of one name.
+                let resource = |def: &TypeDef| matches!(def, TypeDef::Resource { .. }) && def.name() == ty;
+                let free = |f: &Func| f.kind == FuncKind::Free && f.interface.as_ref() == Some(interface);
+                if self.imports.iter().any(free) || !self.types.iter().any(resource) {
+                    taken(&ty)?;
+                    _ = writeln!(out, "record {ty} {{}}");
+                }
             }
             if self.is_faked(func, fakes) {
+                continue;
+            }
+            if let (Some(interface), FuncKind::Link, Some(result)) =
+                (&func.interface, func.kind, &func.result)
+            {
+                let import = self.optional.iter().find(|(name, _)| name == interface);
+                let (_, import) = import.ok_or("an optional import without a name")?;
+                let fake = fakes.iter().find(|f| *f.name == *type_name(interface));
+                let says = self.fake_says(interface);
+                let says = says.filter(|s| fake.is_some_and(|f| f.fns.iter().any(|(name, _)| **name == **s)));
+                let result = self.squire_type(result);
+                let answer = match (func.name == WHY_MISSING, says, fake) {
+                    (false, Some(says), _) => format!("{says}()"),
+                    (false, None, Some(_)) => "true".into(),
+                    // Nothing is there in a test but what it has fakes of.
+                    (false, None, None) if self.source.is_for_tests() => "false".into(),
+                    (true, ..) if self.source.is_for_tests() => "NoProvider".into(),
+                    _ => format!("{HOST}({index}, 0, {import:?})"),
+                };
+                _ = writeln!(
+                    out,
+                    "fn {}.{}() -> {result} {{ {answer} }}",
+                    type_name(interface),
+                    func.name
+                );
+                if func.name == WHY_MISSING && !std::mem::replace(&mut explained, true) {
+                    _ = writeln!(
+                        out,
+                        "fn {result}.message(self) -> Str {{ match self {{ NoProvider => \"nothing provides it\", Unsupported(why) | Failed(why) => why }} }}"
+                    );
+                }
                 continue;
             }
             let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
             // A method's first parameter is `self`.
             let method = matches!(func.kind, FuncKind::Method(_) | FuncKind::Drop(_));
-            let params: Vec<String> = (0..func.params.len())
-                .map(|i| match i {
-                    0 if method => "self".to_string(),
-                    i => format!("a{i}"),
-                })
-                .collect();
+            let params = &func.names;
             let typed: Vec<String> = func
                 .params
                 .iter()
-                .zip(&params)
+                .zip(params)
                 .skip(usize::from(method))
                 .map(|(t, p)| {
                     let own = if self.moves(t) { "own " } else { "" };
-                    format!("{own}{p}: {}", self.squire_type(t))
+                    let default = func.notes.default_of(p);
+                    let default = default.map_or(String::new(), |value| format!(" = {value}"));
+                    format!("{own}{p}: {}{default}", self.squire_type(t))
                 })
                 .collect();
             let typed = match method {
@@ -1050,7 +1314,10 @@ impl Descriptor {
             // An async import's call can suspend.
             let wait = if func.is_async { "await " } else { "" };
             let call = format!("{wait}{HOST}({index}, {owns}{args})");
-            let ret = format!(" -> {ret}");
+            let ret = match &func.notes.symmetric[..] {
+                [] => format!(" -> {ret}"),
+                names => format!(" -> {ret} symmetric({})", names.join(", ")),
+            };
             match (&func.interface, func.kind.resource()) {
                 (_, Some(t)) => {
                     let ty = self.types[t as usize].name();
@@ -1393,6 +1660,12 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
     for func in &desc.exports {
         let name = desc.export_name(func);
         let is_static = desc.export_is_static(func);
+        let requires = checker.globals().get(&*name).and_then(|g| g.requires.first());
+        if let Some(interface) = requires {
+            return Err(Found::Message(format!(
+                "type error: the world exports {name}, which any component can call, so it cannot have requires: ask inside it, with if available {interface} {{ ... }}"
+            )));
+        }
         let Some(misfit) = misfit(desc, checker, func, &name, is_static) else {
             continue;
         };
@@ -1405,6 +1678,12 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
                 };
                 format!("the world exports {name}, so the file needs {what} : {want}{found}")
             }
+            Misfit::Named { wanted, found } => format!(
+                "the world exports {name} with {wanted} where the file has {found}: calls go by the world's names, so use them here too"
+            ),
+            Misfit::Default { param, value } => format!(
+                "the world exports {name}, and its callers go by the world: {param} has no default {value} there, so leave it out"
+            ),
             Misfit::Lends(n) => format!("the world gives {name} its parameter {n} for good: mark it own"),
             Misfit::Owns(n) => format!("the world lends {name} its parameter {n}: it cannot be own"),
             Misfit::Suspends => format!(
@@ -1424,6 +1703,10 @@ enum Misfit {
     Lends(usize),
     /// It takes this parameter, which is lent, for good.
     Owns(usize),
+    /// It calls a parameter `found` that calls name as `wanted`.
+    Named { wanted: String, found: String },
+    /// It has this default, and the world does not.
+    Default { param: String, value: String },
     /// It can suspend, and the world's is no async func.
     Suspends,
 }
@@ -1453,6 +1736,24 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
             _ => {}
         }
     }
+    // Its callers go by the contract, so its names and defaults are those
+    // (the contracts the file defines are made from it).
+    let own = func.interface.as_deref().map(type_name);
+    if !own.is_some_and(|own| desc.contracts.contains(&own)) {
+        let names = func.names.iter().enumerate().filter(|(_, n)| *n != "self");
+        for (slot, (at, wanted)) in global.slots.iter().flat_map(|s| s.iter()).zip(names) {
+            if func.is_named(at) && !same_param(wanted, &slot.name) {
+                let (wanted, found) = (wanted.clone(), slot.name.to_string());
+                return Some(Misfit::Named { wanted, found });
+            }
+            if let Some(value) = slot.default.as_ref().map(|d| Constant(d).to_string())
+                && func.notes.default_of(wanted) != Some(&value)
+            {
+                let param = wanted.clone();
+                return Some(Misfit::Default { param, value });
+            }
+        }
+    }
     (!func.is_async && global.scheme.suspends()).then_some(Misfit::Suspends)
 }
 
@@ -1469,6 +1770,19 @@ fn wrong_fakes(desc: &Descriptor, fakes: &[Faked]) -> Vec<(Pos, String)> {
                 format!("a fake stands in for an interface the file uses, and it uses no {name}"),
             ));
             continue;
+        }
+        let says = fake.fns.iter().find(|(f, _)| {
+            let optional = desc.optional.iter().find(|(i, _)| type_name(i) == **name);
+            optional.and_then(|(i, _)| desc.fake_says(i)).as_deref() == Some(&**f)
+        });
+        if let Some((_, pos)) = says
+            && !fake.says_available
+        {
+            wrong.push((
+                *pos,
+                "the fake's available says whether the interface is there: fn available() -> Bool { ... }"
+                    .into(),
+            ));
         }
         for ty in &fake.types {
             let of_world = desc.types.iter().find(|t| t.name() == &*ty.name);
@@ -1530,6 +1844,9 @@ fn fake_misfits(desc: &Descriptor, checker: &Checker, fakes: &[Faked]) -> Vec<(P
                     format!("the interface gives {name} its parameter {n} for good: mark it own")
                 }
                 Misfit::Owns(n) => format!("the interface lends {name} its parameter {n}: it cannot be own"),
+                Misfit::Named { .. } | Misfit::Default { .. } => {
+                    unreachable!("named_as_faked made them alike")
+                }
                 Misfit::Suspends => cannot_wait(name),
             },
         ));
@@ -1537,11 +1854,49 @@ fn fake_misfits(desc: &Descriptor, checker: &Checker, fakes: &[Faked]) -> Vec<(P
     wrong
 }
 
-/// Have the functions in `file` that stand in for async ones let other
+/// Give `def`, which stands in for the world's function `func`, what calls
+/// of that go by: its defaults, and which parameters it treats alike. Fail
+/// if it has others of its own, or other names.
+fn named_as_faked(def: &mut FnDef, func: &Func) -> Result<(), String> {
+    let name = def.name.as_deref().unwrap_or_default();
+    if def.params.len() != func.names.len() {
+        // Its type is not the world's either, which is what to say.
+        return Ok(());
+    }
+    let own = def.params.iter().find(|p| p.default.is_some()).map(|p| &p.name);
+    if let Some(own) = own.or(def.symmetric.first()) {
+        return Err(format!(
+            "{name} takes its arguments as the interface says: leave out what it says of {own}"
+        ));
+    }
+    for (at, (param, wanted)) in def.params.iter().zip(&func.names).enumerate() {
+        if func.is_named(at) && !same_param(wanted, &param.name) {
+            return Err(format!(
+                "the interface has {name} with {wanted} where its fake has {}: calls go by the interface's names, so use them here too",
+                param.name
+            ));
+        }
+    }
+    for (param, wanted) in def.params.iter_mut().zip(&func.names) {
+        if let Some(value) = func.notes.default_of(wanted) {
+            let mut block = parse(value).expect("notes hold constants");
+            if let Some(StmtKind::Expr(value)) = block.stmts.pop().map(|s| s.kind) {
+                param.default = Some(value);
+            }
+        }
+        if func.notes.symmetric.contains(wanted) {
+            def.symmetric.push(param.name.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Have the functions of `fakes` in `file` take their arguments as those
+/// they stand in for ([`named_as_faked`]), and those for async ones let other
 /// tasks run first, as a call to another component does. The others
 /// cannot wait: also every place where one does, which would otherwise show
 /// as an error of the code that calls it.
-fn wait_in_fakes(desc: &Descriptor, file: &mut Block, fakes: &[Faked]) -> Vec<(Pos, String)> {
+fn fit_fakes(desc: &Descriptor, file: &mut Block, fakes: &[Faked]) -> Vec<(Pos, String)> {
     let mut wrong = Vec::new();
     for stmt in &mut file.stmts {
         let StmtKind::Fn(def) = &mut stmt.kind else {
@@ -1552,6 +1907,12 @@ fn wait_in_fakes(desc: &Descriptor, file: &mut Block, fakes: &[Faked]) -> Vec<(P
         let Some(func) = desc.imports.iter().find(|f| *desc.import_name(f) == *name) else {
             continue;
         };
+        if faked {
+            let def = Rc::get_mut(def).expect("just parsed");
+            if let Err(why) = named_as_faked(def, func) {
+                wrong.push((stmt.pos, why));
+            }
+        }
         if faked && func.is_async {
             let wait = parse("await yield_now()").expect("it parses").stmts;
             let def = Rc::get_mut(def).expect("just parsed");
@@ -1617,7 +1978,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         d
     };
     if header == Header::Program {
-        return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:demo/spinner`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
+        return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:console/app`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
     }
     // Errors with places of their own, every one or the first.
     let errors = |mut wrong: Vec<(Pos, String)>| {
@@ -1648,7 +2009,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
             ))
         })?;
         file.stmts.splice(0..0, imports.stmts);
-        errors(wait_in_fakes(desc, &mut file, &fakes))?;
+        errors(fit_fakes(desc, &mut file, &fakes))?;
         preamble.clear();
     }
     let parts = [
@@ -1659,6 +2020,12 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
     for (block, text, what) in parts {
         if what.is_empty() {
             checker.private = std::mem::take(&mut private);
+            checker.optional = desc.optional_functions();
+            checker.faked = fakes
+                .iter()
+                .flat_map(|f| &f.fns)
+                .map(|(name, _)| name.clone())
+                .collect();
         }
         checker.host_lines = match what {
             "" => IMPORTS_LINE..u32::MAX,
@@ -1736,34 +2103,50 @@ impl Module {
 
     /// Call export `index` with `args`, of the types the world says.
     pub fn call(&mut self, index: usize, args: Vec<Value>) -> Result<Value, String> {
-        let (name, lent) = self.exports.get(index).ok_or("no such export")?.clone();
-        let f = self
-            .interp
-            .globals
-            .get_mut()
-            .get(&name)
-            .cloned()
-            .ok_or_else(|| format!("{name} has no value"))?;
+        let mut values = self.call_all(vec![(index, args)])?;
+        Ok(values.pop().expect("one call"))
+    }
+
+    /// [`call`](Self::call), for calls that overlap ([`Interp::calls`]):
+    /// their results, or the first error, which ends them all.
+    pub fn call_all(&mut self, calls: Vec<(usize, Vec<Value>)>) -> Result<Vec<Value>, String> {
+        let mut names = Vec::new();
+        // Imported resources lent to each call: their handles drop after.
+        let mut temps: Vec<Vec<Value>> = Vec::new();
+        let mut fns = Vec::new();
+        for (index, args) in calls {
+            let (name, lent) = self.exports.get(index).ok_or("no such export")?.clone();
+            let f = self
+                .interp
+                .globals
+                .get_mut()
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| format!("{name} has no value"))?;
+            temps.push(
+                args.iter()
+                    .zip(&lent)
+                    .filter(|(_, lent)| **lent)
+                    .map(|(arg, _)| arg.clone())
+                    .collect(),
+            );
+            names.push(name);
+            fns.push((f, args));
+        }
         self.interp.start();
-        // Imported resources lent to the call: their handles drop after.
-        let temps: Vec<Value> = args
-            .iter()
-            .zip(&lent)
-            .filter(|(_, lent)| **lent)
-            .map(|(arg, _)| arg.clone())
-            .collect();
-        let called = self
-            .interp
-            .call(&f, args)
-            .and_then(|value| self.interp.drop_all(temps).map(|()| value));
-        let value = match called {
-            Ok(value) => value,
-            Err(Flow::Error(e)) => return Err(format!("{name}: {}", e.report(true))),
-            Err(_) => return Err(format!("{name}: break or continue outside a loop")),
-        };
-        // Globals the call gave new values drop what they held.
-        self.interp.finish().map_err(|e| format!("{name}: {e}"))?;
-        Ok(value)
+        let mut values = vec![Value::Nil; fns.len()];
+        self.interp.calls(fns, |i, result| {
+            let name = &names[i];
+            let temps = std::mem::take(&mut temps[i]);
+            match result.and_then(|value| self.interp.drop_all(temps).map(|()| value)) {
+                Ok(value) => values[i] = value,
+                Err(Flow::Error(e)) => return Err(format!("{name}: {}", e.report(true))),
+                Err(_) => return Err(format!("{name}: break or continue outside a loop")),
+            }
+            // Globals the calls gave new values drop what they held.
+            self.interp.finish().map_err(|e| format!("{name}: {e}"))
+        })?;
+        Ok(values)
     }
 
     /// The destructor of the exported resource type `t` (named `name`):
@@ -1815,6 +2198,8 @@ mod tests {
                 interface: Some("console".into()),
                 name: "print".into(),
                 params: vec![AbiType::String],
+                names: vec!["text".into()],
+                notes: Notes::default(),
                 result: None,
                 kind: FuncKind::Free,
                 is_async: false,
@@ -1824,6 +2209,8 @@ mod tests {
                     interface: Some("todos".into()),
                     name: "add".into(),
                     params: vec![AbiType::String],
+                    names: vec!["text".into()],
+                    notes: Notes::default(),
                     result: Some(item.clone()),
                     kind: FuncKind::Free,
                     is_async: false,
@@ -1832,6 +2219,8 @@ mod tests {
                     interface: Some("todos".into()),
                     name: "all".into(),
                     params: vec![],
+                    names: vec![],
+                    notes: Notes::default(),
                     result: Some(AbiType::List(Box::new(item))),
                     kind: FuncKind::Free,
                     is_async: false,

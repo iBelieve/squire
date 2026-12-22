@@ -7,7 +7,7 @@
 //! The compiler notes each thing it compiles here; outside tests that
 //! does nothing.
 
-use crate::ast::{Callee, Expr, Pattern, Piece, StmtKind, Target};
+use crate::ast::{Args, Callee, Expr, Form, Pattern, Piece, StmtKind, Target};
 use crate::check::{Body, Checker};
 use crate::types::Ty;
 
@@ -75,6 +75,21 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
     }
 }
 
+/// Note how a call gives its arguments.
+pub fn args(args: &Args) {
+    for name in &args.names {
+        let form = if name.is_some() {
+            "argument with a name"
+        } else {
+            "argument"
+        };
+        note(|| form.into());
+    }
+    if args.all().len() > args.given.len() {
+        note(|| "argument left out".into());
+    }
+}
+
 /// Every form of expression, statement, pattern and call: what
 /// [`expr`], [`stmt`], [`pattern`], [`callee`] and [`piece`] name. Each of
 /// those matches without a catch-all, so syntax added to the language
@@ -86,6 +101,7 @@ pub const FORMS: &[&str] = &[
     "expr integer",
     "expr Float",
     "expr Char",
+    "expr Char for a U8",
     "expr Str",
     "expr list",
     "expr name",
@@ -102,6 +118,8 @@ pub const FORMS: &[&str] = &[
     "expr block",
     "expr if",
     "expr if else",
+    "expr if let",
+    "expr if let else",
     "expr while",
     "expr while let",
     "expr for",
@@ -114,10 +132,13 @@ pub const FORMS: &[&str] = &[
     "expr tuple",
     "expr tuple part",
     "expr match",
+    "expr match with a guard",
+    "expr match with a guard that suspends",
     "expr ?",
     "stmt let",
     "stmt let tuple",
     "stmt let record",
+    "stmt let else",
     "stmt var",
     "stmt type",
     "stmt trait",
@@ -138,6 +159,10 @@ pub const FORMS: &[&str] = &[
     "pattern name",
     "pattern integer",
     "pattern Char",
+    "pattern Char for a U8",
+    "pattern range",
+    "pattern range of characters",
+    "pattern range of characters for a U8",
     "pattern Str",
     "pattern Bool",
     "pattern case",
@@ -145,6 +170,11 @@ pub const FORMS: &[&str] = &[
     "pattern tuple",
     "pattern record",
     "pattern case with fields",
+    "pattern |",
+    "pattern | with names",
+    "argument",
+    "argument with a name",
+    "argument left out",
     "callee built-in",
     "callee method",
     "callee static",
@@ -159,7 +189,8 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Bool(_) => "expr Bool",
         Expr::Int(..) => "expr integer",
         Expr::Float(_) => "expr Float",
-        Expr::Char(_) => "expr Char",
+        Expr::Char(_, byte) if byte.get() => "expr Char for a U8",
+        Expr::Char(..) => "expr Char",
         Expr::Str(_) => "expr Str",
         Expr::List(..) => "expr list",
         Expr::Var(_) => "expr name",
@@ -186,7 +217,9 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Field(_, field) if field.starts_with(|c: char| c.is_ascii_digit()) => "expr tuple part",
         Expr::Field(..) => "expr field",
         Expr::Tuple(_) => "expr tuple",
-        Expr::Match(..) => "expr match",
+        Expr::Match(_, _, Form::Match) => "expr match",
+        Expr::Match(_, _, Form::IfLet) => "expr if let",
+        Expr::Match(_, _, Form::IfLetElse) => "expr if let else",
         Expr::Try(_) => "expr ?",
     }
 }
@@ -197,6 +230,7 @@ pub fn stmt(kind: &StmtKind) -> &'static str {
         StmtKind::Let(..) => "stmt let",
         StmtKind::Unpack(Pattern::Tuple(_), _) => "stmt let tuple",
         StmtKind::Unpack(..) => "stmt let record",
+        StmtKind::LetElse(..) => "stmt let else",
         StmtKind::Type(_) => "stmt type",
         StmtKind::Trait(_) => "stmt trait",
         StmtKind::Impl(_) => "stmt impl",
@@ -225,6 +259,8 @@ pub fn pattern(p: &Pattern) -> &'static str {
         Pattern::Bind(_) => "pattern name",
         Pattern::Int(_) => "pattern integer",
         Pattern::Char(_) => "pattern Char",
+        Pattern::Range(range) if range.chars => "pattern range of characters",
+        Pattern::Range(_) => "pattern range",
         Pattern::Str(_) => "pattern Str",
         Pattern::Bool(_) => "pattern Bool",
         Pattern::Case(_, None) => "pattern case",
@@ -232,6 +268,8 @@ pub fn pattern(p: &Pattern) -> &'static str {
         Pattern::Tuple(_) => "pattern tuple",
         // The compiler notes a case with fields too, by the type matched.
         Pattern::Fields(_) => "pattern record",
+        Pattern::Or(either) if either[0].names().is_empty() => "pattern |",
+        Pattern::Or(_) => "pattern | with names",
     }
 }
 

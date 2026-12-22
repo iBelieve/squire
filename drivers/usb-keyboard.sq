@@ -209,9 +209,8 @@ fn pause(ns: Int) {
     let end = now() + ns
     var left = ns
     while left > 0 {
-        match next_event(left) {
-            Some(event) => events.push(event),
-            None => {}
+        if let Some(event) = next_event(left) {
+            events.push(event)
         }
         left = end - now()
     }
@@ -236,9 +235,8 @@ fn plug_into_controller(place: Place) -> Result<Nil, Str> {
 
 // Say so if what is plugged in at `place` cannot be used.
 fn tell(place: Place, result: Result<Nil, Str>) {
-    match result {
-        Ok(_) => {}
-        Err(e) => print("cannot use the device in {name(place)}: {e}"),
+    if let Err(e) = result {
+        print("cannot use the device in {name(place)}: {e}")
     }
 }
 
@@ -259,9 +257,8 @@ fn unplug(place: Place) {
         p.press([])
         plugged = plugged.iter().filter(fn(q) { q.device != p.device }).to_list()
         print("{if p.is_hub { "hub" } else { "keyboard" }} {p.device} is gone")
-        match Host.detach(p.device) {
-            Ok(_) => {}
-            Err(e) => print("cannot detach device {p.device}: {e}"),
+        if let Err(e) = Host.detach(p.device) {
+            print("cannot detach device {p.device}: {e}")
         }
     }
 }
@@ -285,38 +282,31 @@ fn plug(place: Place, speed: Speed) -> Result<Nil, Str> {
 // Whether the device is one to keep.
 fn set_up(device: U8, place: Place, speed: Speed) -> Result<Bool, Str> {
     let setup = setup_of(configuration(device)?)?
-    match setup.hub {
+    if let Some(reports) = setup.hub {
         // A hub for USB 3 is two: keyboards are behind the other.
-        Some(reports) => {
-            if speed == Super {
-                return Ok(false)
-            }
-            set_up_hub(device, place, setup.value, reports.endpoint)?
-            return Ok(true)
+        if speed == Super {
+            return Ok(false)
         }
-        None => {}
+        set_up_hub(device, place, setup.value, reports.endpoint)?
+        return Ok(true)
     }
-    match setup.keyboard {
-        Some(reports) => {
-            set_up_keyboard(device, place, setup.value, reports)?
-            Ok(true)
-        }
-        None => Ok(false),
-    }
+    let Some(reports) = setup.keyboard else { return Ok(false) }
+    set_up_keyboard(device, place, setup.value, reports)?
+    Ok(true)
 }
 
 // The device's first configuration's descriptor, with those of all that is
 // in it.
 fn configuration(device: U8) -> Result<Bytes, Str> {
-    let head = descriptor(device, STANDARD, CONFIGURATION, 9)?
+    let head = descriptor(device, kind: STANDARD, which: CONFIGURATION, size: 9)?
     if head.len() < 9 {
         return Err("its configuration is cut short")
     }
-    descriptor(device, STANDARD, CONFIGURATION, min(int(head.u16_le(2)), 4096))
+    descriptor(device, kind: STANDARD, which: CONFIGURATION, size: min(int(head.u16_le(2)), 4096))
 }
 
 fn descriptor(device: U8, kind: Int, which: Int, size: Int) -> Result<Bytes, Str> {
-    Host.request_in(device, control(kind, GET_DESCRIPTOR, which << 8, 0), u16(size))
+    Host.request_in(device, control(kind, request: GET_DESCRIPTOR, value: which << 8, index: 0), u16(size))
 }
 
 fn control(kind: Int, request: Int, value: Int, index: Int) -> Control {
@@ -373,28 +363,28 @@ fn setup_of(all: Bytes) -> Result<Setup, Str> {
 }
 
 fn set_up_hub(device: U8, place: Place, value: Int, reports: Endpoint) -> Result<Nil, Str> {
-    let about = descriptor(device, CLASS_DEVICE, HUB, 9)?
+    let about = descriptor(device, kind: CLASS_DEVICE, which: HUB, size: 9)?
     if about.len() < 7 {
         return Err("the hub's descriptor is cut short")
     }
     let count = about[2]
     let think_time = u8(int(about.u16_le(3)) >> 5 & 0b11)
-    Host.configure(device, u8(value), [reports], Some(Hub { ports: count, think_time: think_time }))?
+    Host.configure(device, value: u8(value), [reports], Some(Hub { ports: count, think_time: think_time }))?
     print("hub {device} in {name(place)}, with {count} ports")
     plugged.push(Plugged { device: device, place: place, is_hub: true, down: [] })
     // The hub reports what is plugged in once a port has power.
     for port in 1..int(count) + 1 {
-        ask(device, CLASS_PORT, SET_FEATURE, PORT_POWER, port)?
+        ask(device, kind: CLASS_PORT, request: SET_FEATURE, value: PORT_POWER, index: port)?
     }
     Ok(nil)
 }
 
 fn set_up_keyboard(device: U8, place: Place, value: Int, reports: Reports) -> Result<Nil, Str> {
-    Host.configure(device, u8(value), [reports.endpoint], None)?
-    ask(device, CLASS_INTERFACE, SET_PROTOCOL, 0, reports.number)?
+    Host.configure(device, value: u8(value), [reports.endpoint], None)?
+    ask(device, kind: CLASS_INTERFACE, request: SET_PROTOCOL, value: 0, index: reports.number)?
     // Report only what changes. A keyboard may refuse: the driver looks for
     // changes itself.
-    let _ = ask(device, CLASS_INTERFACE, SET_IDLE, 0, reports.number)
+    let _ = ask(device, kind: CLASS_INTERFACE, request: SET_IDLE, value: 0, index: reports.number)
     print("keyboard {device} in {name(place)}")
     plugged.push(Plugged { device: device, place: place, is_hub: false, down: [] })
     Ok(nil)
@@ -413,9 +403,8 @@ fn reported(report: Report) {
                 }
             }
         } else {
-            match pressed(report.data) {
-                Some(down) => p.press(down),
-                None => {}
+            if let Some(down) = pressed(report.data) {
+                p.press(down)
             }
         }
     }
@@ -425,7 +414,7 @@ fn hub_port_changed(hub: U8, place: Place) -> Result<Nil, Str> {
     let changes = port_status(hub, place.port)? >> 16
     for bit in 0..CHANGES {
         if changes >> bit & 1 == 1 {
-            ask(hub, CLASS_PORT, CLEAR_FEATURE, FIRST_CHANGE + bit, place.port)?
+            ask(hub, kind: CLASS_PORT, request: CLEAR_FEATURE, value: FIRST_CHANGE + bit, index: place.port)?
         }
     }
     if changes & IS_CONNECTED == 0 {
@@ -436,7 +425,7 @@ fn hub_port_changed(hub: U8, place: Place) -> Result<Nil, Str> {
     if port_status(hub, place.port)? & IS_CONNECTED == 0 {
         return Ok(nil)
     }
-    ask(hub, CLASS_PORT, SET_FEATURE, PORT_RESET, place.port)?
+    ask(hub, kind: CLASS_PORT, request: SET_FEATURE, value: PORT_RESET, index: place.port)?
     for _ in 0..RESET_STEPS {
         pause(RESET_STEP_NS)
         let status = port_status(hub, place.port)?
@@ -461,7 +450,7 @@ fn hub_port_changed(hub: U8, place: Place) -> Result<Nil, Str> {
 
 // The status of a hub's port, and in the upper 16 bits what changed.
 fn port_status(hub: U8, port: Int) -> Result<Int, Str> {
-    let status = Host.request_in(hub, control(CLASS_PORT, GET_STATUS, 0, port), u16(4))?
+    let status = Host.request_in(hub, control(kind: CLASS_PORT, request: GET_STATUS, value: 0, index: port), u16(4))?
     if status.len() < 4 {
         return Err("the hub's answer is cut short")
     }
@@ -498,9 +487,10 @@ fn Plugged.press(self, down: List<Int>) {
     for code in self.down {
         if !down.contains(code) {
             keys.push(KeyEvent { code: u16(code), value: u8(0) })
-            match repeating {
-                Some(repeat) => { if repeat.code == code { repeating = None } }
-                None => {}
+            if let Some(repeat) = repeating {
+                if repeat.code == code {
+                    repeating = None
+                }
             }
         }
     }
@@ -572,7 +562,7 @@ fake Host {
                 [7, 5, 0x81, 3, 8, 0, 10] + [9, 4, 1, 0, 1, 3, 1, 1, 0] + [9, 0x21, 0x11, 1, 0, 1, 0x22, 65, 0] +
                 [7, 5, 0x82, 3, 8, 0, 10]
         }
-        Ok(bytes(answer.iter().map(u8).to_list()).slice(0, min(answer.len(), int(len))))
+        Ok(bytes(answer.iter().map(u8).to_list())[0..min(answer.len(), int(len))])
     }
 
     fn request_out(_device: U8, control: Control, _data: Bytes) -> Result<Nil, Str> {
@@ -599,7 +589,7 @@ fake Host {
             return Ok(None)
         }
         let first = queue[0]
-        queue = queue.slice(1, queue.len())
+        queue = queue[1..queue.len()]
         Ok(Some(first))
     }
 }

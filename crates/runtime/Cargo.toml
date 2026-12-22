@@ -10,6 +10,7 @@ publish.workspace = true
 # The engine fingerprint, which the compile cache keys entries by.
 squire-engine.workspace = true
 squire-link.workspace = true
+squire-optional.workspace = true
 squire-sched.workspace = true
 squire-usb.workspace = true
 squire-virtio.workspace = true

@@ -15,21 +15,23 @@
 //!
 //! A link can lead to an instance that is not there, though: the machine
 //! lacks the device it drives, or it failed to start. Its place is empty
-//! ([`squire_link::Callee::empty`]), and calls to it return errors, so what
-//! uses it starts without it.
+//! ([`squire_link::Callee::empty`]), and calls to it fail. What
+//! needs one that the machine cannot have is left out too, unless its import
+//! says that it is optional. Such an import can also be linked to nothing.
+//! What failed to start is as one that trapped: its users start, and those
+//! that say it is optional find that it is not there.
 //!
 //! Init is a task on the kernel's scheduler, and so is each instance it
-//! spawns (milestone 6): `spawn` runs an instance's `run` export in a task
-//! of its own, which outlives init's handle to the instance. Every instance
-//! alive is in the kernel's registry ([`crate::instances`]), whoever
-//! started it, so names stay unique and the number of instances bounded.
+//! spawns: `spawn` runs an instance's `run` export in a task of its own,
+//! which outlives init's handle to the instance. Every instance alive is in
+//! the kernel's registry ([`crate::instances`]), whoever started it, so
+//! names stay unique and the number of instances bounded.
 //!
-//! Init also says what happens when an instance traps (milestone 8): it
-//! stays stopped, or a fresh instance of the same component, linked the
-//! same way, takes its place. Init can link a driver to a device
-//! ([`crate::devices`]), which the instance holds until it is gone. And it
-//! says where compiled components are kept across reboots (the storage
-//! milestone): `keep-compiled` names the store.
+//! Init also says what happens when an instance traps: it stays stopped, or a
+//! fresh instance of the same component, linked the same way, takes its
+//! place. Init can link a driver to a device ([`crate::devices`]), which the
+//! instance holds until it is gone. And it says where compiled components are
+//! kept across reboots: `keep-compiled` names the store.
 
 use crate::compiler::Compiler;
 use crate::instances::{Context, Loaded, Outcome, Provided, Running, short_name};
@@ -267,8 +269,9 @@ impl kernel::HostInstance for Init {
                             provider.name
                         )));
                     }
-                    Provided::Instance(provider.callee.clone())
+                    provider.provided()
                 }
+                Provider::Nothing => Provided::Nothing,
             };
             providers.push((link.name, provider));
         }

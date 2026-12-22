@@ -38,8 +38,8 @@ let interrupt = Device.interrupt()
 
 // The firmware can have turned it on already.
 if registers.read32(CONTROL) & ON == 0 {
-    registers.write32(BITS_THROWN_AWAY, WARM_UP)
-    registers.write32(CONTROL, CLOCK_DIVIDER | ON)
+    registers.write32(offset: BITS_THROWN_AWAY, value: WARM_UP)
+    registers.write32(offset: CONTROL, value: CLOCK_DIVIDER | ON)
 }
 print("random number generator ready")
 
