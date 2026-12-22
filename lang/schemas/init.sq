@@ -6,7 +6,8 @@ record Init {
 
 /// A service started at boot, which keeps running.
 record Start {
-    service: Str
+    /// The service.
+    name: Str
     /// The restricted interfaces it can use.
     give: List<Str> = []
     /// The hosts its egress lets it reach.

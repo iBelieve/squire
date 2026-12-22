@@ -10,7 +10,7 @@ record Service {
 /// An interface other services and apps can use.
 record Provide {
     /// `Files`, or "squire:storage/Files" if two interfaces have that name.
-    interface: Str
+    name: Str
     /// Whether only a service the init file gives it to can use it.
     restricted: Bool = false
     /// Whether each service that uses it gets an instance of its own.

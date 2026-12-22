@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! record Service { description: Str = "", provide: List<Provide> = [] }
-//! record Provide { interface: Str, restricted: Bool = false }
+//! record Provide { name: Str, restricted: Bool = false }
 //! ```
 //!
 //! Each line sets a field, and one that is left out has its default:
@@ -426,12 +426,13 @@ impl Reader<'_> {
     }
 
     /// The record `name` of the schema, its fields set by `entries`, and
-    /// its first by `first`, if that is written before the braces.
+    /// its field `name` by `word`: the word of the item it is, and the value
+    /// after it.
     fn record(
         &mut self,
         name: &Rc<str>,
         pos: Pos,
-        first: Option<&At<Raw>>,
+        word: Option<(&str, &At<Raw>)>,
         entries: &[Entry],
     ) -> Option<At<Value>> {
         let def = self.schema.types[name].clone();
@@ -448,17 +449,21 @@ impl Reader<'_> {
         let mut values: Vec<Option<At<Value>>> = fields.iter().map(|_| None).collect();
         // Those written, whether they could be read or not.
         let mut set = vec![false; fields.len()];
-        if let Some(first) = first {
-            let Some((field, ty)) = fields.first() else {
-                return self.error(first.pos, format!("a {own} has no fields to set"));
-            };
-            set[0] = true;
-            // A name here needs no quotes.
-            values[0] = match (&first.node, ty) {
-                (Raw::Name(text), TypeExpr::Named(ty, _)) if &**ty == "Str" => {
-                    Some(At::new(first.pos, Value::Str(text.clone())))
+        if let Some((word, value)) = word {
+            let Some(i) = fields.iter().position(|(f, _)| &**f == "name") else {
+                let mut why = format!("a {own} has no field called name, so nothing can follow `{word}`");
+                if let Some((field, _)) = fields.first() {
+                    why += &format!(": write `{word} {{ {field}: ... }}`");
                 }
-                _ => self.value(first, ty, field),
+                return self.error(value.pos, why);
+            };
+            set[i] = true;
+            // A name here needs no quotes.
+            values[i] = match (&value.node, &fields[i].1) {
+                (Raw::Name(text), TypeExpr::Named(ty, _)) if &**ty == "Str" => {
+                    Some(At::new(value.pos, Value::Str(text.clone())))
+                }
+                (_, ty) => self.value(value, ty, "name"),
             };
         }
         for entry in entries {
@@ -525,7 +530,12 @@ impl Reader<'_> {
         let field = &entry.field;
         if let Some(name) = self.record_type(ty) {
             let more = entry.more.as_deref().unwrap_or(&[]);
-            return self.record(&name, entry.pos, entry.value.as_ref(), more);
+            return self.record(
+                &name,
+                entry.pos,
+                entry.value.as_ref().map(|v| (&**field, v)),
+                more,
+            );
         }
         if entry.more.is_some() {
             return self.error(
@@ -762,7 +772,8 @@ mod tests {
     const TYPES: &str = "
         enum Level { Low, High, Custom(Int) }
         record Size { width: U8, height: U8 = 2 }
-        record Skip { pattern: Str, deep: Bool = false }
+        record Skip { deep: Bool = false, name: Str }
+        record Rule { pattern: Str }
         record Settings {
             folder: Str
             level: Level = Low
@@ -773,6 +784,7 @@ mod tests {
             ports: List<List<Int>> = [[1]]
             skip: List<Skip> = []
             host: List<Str> = []
+            rule: List<Rule> = []
         }";
 
     fn schema(types: &str) -> Schema {
@@ -819,7 +831,7 @@ mod tests {
         assert_eq!(
             read_as(TYPES, "folder: \"/a\"").unwrap(),
             "{folder: \"/a\", level: Low, size: {width: 1, height: 2}, ratio: -0.5, letter: 'x', \
-             note: Some(\"none\"), ports: [[1]], skip: [], host: []}"
+             note: Some(\"none\"), ports: [[1]], skip: [], host: [], rule: []}"
         );
         let file = "// Backups.\n\nschema acme:backup/Settings // these\n\n\
                     folder: \"/a {{b}}\"\nlevel: High\nsize: {\n    width: 3, height: 4\n}\n\
@@ -827,12 +839,12 @@ mod tests {
         // Squire has no `;`, and a data file has none either.
         assert!(read_as(TYPES, file).is_err());
         let file = file.replace("; ", ", ")
-            + "note: None\nskip \"*.tmp\"\nhost example\nskip \"*.o\" { deep: true }\nhost \"b.c\"\n";
+            + "note: None\nskip \"*.tmp\"\nhost example\nskip \"*.o\" { deep: true }\nhost \"b.c\"\nrule { pattern: \"x\" }\n";
         assert_eq!(
             read_as(TYPES, &file).unwrap(),
             "{folder: \"/a {b}\", level: High, size: {width: 3, height: 4}, ratio: 1.5, letter: 'y', \
-             note: None, ports: [[1]], skip: [{pattern: \"*.tmp\", deep: false}, \
-             {pattern: \"*.o\", deep: true}], host: [\"example\", \"b.c\"]}"
+             note: None, ports: [[1]], skip: [{deep: false, name: \"*.tmp\"}, \
+             {deep: true, name: \"*.o\"}], host: [\"example\", \"b.c\"], rule: [{pattern: \"x\"}]}"
         );
         let ports = read_as(
             TYPES,
@@ -863,7 +875,7 @@ mod tests {
             "1:8: level should be one of Low, High, not Medium\n\
              2:16: 256 does not fit in a U8\n\
              2:21: a Size has no field depth: it has width, height\n\
-             3:1: this Skip needs the field pattern\n\
+             3:1: this Skip needs the field name\n\
              4:16: deep should be true or false, not 1\n\
              5:1: host is a list, with a line for each of its items: `host ...`, without the colon\n\
              6:1: folder is one value: write `folder: ...`\n\
@@ -872,7 +884,13 @@ mod tests {
              9:1: each host is one value, with nothing in braces\n\
              10:1: this needs a value: `host ...`\n\
              11:7: note should be a string, in quotes, not hi\n\
-             12:1: a Settings has no field color: it has folder, level, size, ratio, letter, note, ports, skip, host"
+             12:1: a Settings has no field color: it has folder, level, size, ratio, letter, note, ports, skip, host, rule"
+        );
+        // What follows an item's word is its name, and nothing else.
+        assert_eq!(
+            read_as(TYPES, "folder: \"\"\nrule \"x\"\nskip a { name: \"b\" }").unwrap_err(),
+            "2:6: a Rule has no field called name, so nothing can follow `rule`: write `rule { pattern: ... }`\n\
+             3:10: name is set twice"
         );
         assert_eq!(
             read_as(TYPES, "").unwrap_err(),

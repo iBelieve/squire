@@ -315,8 +315,9 @@ pub static DATA_FILE: Code = Code {
     name: "data-file",
     title: "a data file (.sqd) that is not what its schema says",
     explain: "A data file holds one record, its schema: each line sets a field, as `field: value`, or\n\
-              adds an item to one that is a List, as `field value`. A field without a default must be\n\
-              set, once, to a value of its type.\n\n\
+              adds an item to one that is a List, as `field value`. If the items are records, that value is\n\
+              the field called name, and the others go in braces. A field without a default must be set,\n\
+              once, to a value of its type.\n\n\
               description: \"Files on the disk\"\n\
               provide Files\n\
               provide Zones { restricted: true }",

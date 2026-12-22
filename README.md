@@ -117,10 +117,10 @@ Configuration is written in Squire's **data files**, `.sqd`. One is data only, w
 
 ```
 record Service { description: Str = "", provide: List<Provide> = [] }
-record Provide { interface: Str, restricted: Bool = false, per_app: Bool = false }
+record Provide { name: Str, restricted: Bool = false, per_app: Bool = false }
 ```
 
-A line sets a field (`description: "Files on the disk"`), or adds an item to one that is a list (`provide Zones { restricted: true }`): what follows the field's name is the item's first field, and the braces hold the others. An unknown field, a missing one or a value of the wrong type is an error with its line and column. The files the system knows (`service.sqd`, `init.sqd`, `package.sqd`) have their schemas in [`lang/schemas`](lang/schemas); any other can name its own in its first line, a `pub` record of a package in the same repository (`schema acme:backup/Settings`), so that `squire check` can check it. [`lang/src/data.rs`](lang/src/data.rs) has the rules.
+A line sets a field (`description: "Files on the disk"`), or adds an item to one that is a list (`provide Zones { restricted: true }`): what follows `provide` is the item's field `name`, which its record has to have, and the braces hold the others. An unknown field, a missing one or a value of the wrong type is an error with its line and column. The files the system knows (`service.sqd`, `init.sqd`, `package.sqd`) have their schemas in [`lang/schemas`](lang/schemas); any other can name its own in its first line, a `pub` record of a package in the same repository (`schema acme:backup/Settings`), so that `squire check` can check it. [`lang/src/data.rs`](lang/src/data.rs) has the rules.
 
 A program too long for one file is a **package**: a folder with a manifest, `package.sqd`, which names it and the libraries it uses. Its files and folders are its modules, with no line anywhere that lists them, and the whole folder builds to one component:
 

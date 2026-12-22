@@ -180,11 +180,7 @@ fn parse_service(text: &str) -> Result<Vec<Provides>, Vec<Diagnostic>> {
     let file = read_data("service.sqd", text)?;
     let provide = file.field("provide").list();
     let mut errors = Vec::new();
-    let names = once(
-        provide.iter().map(|p| p.field("interface")),
-        "provided",
-        &mut errors,
-    );
+    let names = once(provide.iter().map(|p| p.field("name")), "provided", &mut errors);
     let provides = provide.iter().zip(names).map(|(p, interface)| Provides {
         interface,
         restricted: p.field("restricted").bool(),
@@ -198,7 +194,7 @@ fn parse_init(text: &str) -> Result<Vec<Start>, Vec<Diagnostic>> {
     let file = read_data("init.sqd", text)?;
     let start = file.field("start").list();
     let mut errors = Vec::new();
-    let names = once(start.iter().map(|s| s.field("service")), "started", &mut errors);
+    let names = once(start.iter().map(|s| s.field("name")), "started", &mut errors);
     let starts = start
         .iter()
         .zip(names)
