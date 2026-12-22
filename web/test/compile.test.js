@@ -69,7 +69,7 @@ test("items sort into the program's and the runtime's", () => {
   )
   (data $rt.d_in (;0;) " in ")
   (data (;1;) (i32.const 65536) "")
-  (data $text.1 (;2;) "hi")
+  (data $texts (;2;) "hi")
 )
 `;
   const sorted = items(module).items.map((item) => [item.text.split("\n")[0].trim().split(" ").slice(0, 2).join(" "), item.runtime]);
@@ -89,7 +89,7 @@ test("items sort into the program's and the runtime's", () => {
     ["(func $main", false],
     ["(data $rt.d_in", true],
     ["(data (;1;)", true],
-    ["(data $text.1", false],
+    ["(data $texts", false],
   ]);
 });
 

@@ -246,9 +246,8 @@ pub struct Interp {
     /// Whether a method that changes a Map runs ([`WHOLE`]).
     whole: Cell<bool>,
     line: Cell<u32>,
-    /// Where a module's imports go (see [`crate::module`]): the import's
-    /// index and its arguments, to its result.
-    pub host: Option<Rc<HostFn>>,
+    /// Where a module's imports go (see [`crate::module`]).
+    pub host: Option<Rc<dyn Host>>,
     /// Where printed lines go, if not to [`output`](Self::output): a
     /// module's console. Then there is no limit on output.
     pub print_to: Option<Rc<PrintFn>>,
@@ -368,8 +367,38 @@ impl Future for Yield {
     }
 }
 
-/// A module's way out: see [`Interp::host`].
-pub type HostFn = dyn Fn(u32, Vec<Value>) -> Result<Value, String>;
+/// A module's way out: what its imports do (see [`Interp::host`]). A
+/// function from an import's index and arguments to its result is one
+/// where no call waits.
+pub trait Host {
+    /// Call `import` with `args`.
+    fn call(&self, import: u32, args: Vec<Value>) -> Result<Called, String>;
+
+    /// A call that [`call`](Self::call) said is under way and is now done,
+    /// if any: its number, and its result. With `wait`, no task can run
+    /// until there is one, so wait for it (none: no call will ever be
+    /// done).
+    fn done(&self, wait: bool) -> Option<(u32, Result<Value, String>)>;
+}
+
+/// What calling an import gives.
+pub enum Called {
+    /// Its result.
+    Done(Value),
+    /// The number the host gave the call of an async import, whose result
+    /// comes later ([`Host::done`]): the task that made it waits.
+    UnderWay(u32),
+}
+
+impl<F: Fn(u32, Vec<Value>) -> Result<Value, String>> Host for F {
+    fn call(&self, import: u32, args: Vec<Value>) -> Result<Called, String> {
+        self(import, args).map(Called::Done)
+    }
+
+    fn done(&self, _: bool) -> Option<(u32, Result<Value, String>)> {
+        None
+    }
+}
 
 /// Where a module's printed lines go: see [`Interp::print_to`].
 pub type PrintFn = dyn Fn(&str);
@@ -1357,6 +1386,37 @@ impl Interp {
                 }
                 Value::Nil
             }
+            Expr::WhileLet(pattern, value_expr, body) => {
+                loop {
+                    let (subject, lends) = self.subject(value_expr, env).await?;
+                    let Some((scope, unbound)) = self.fits(pattern, &subject, lends, env) else {
+                        // What does not fit ends here, and so does the loop.
+                        if !lends {
+                            self.drop_value(subject)?;
+                        }
+                        break;
+                    };
+                    drop(subject);
+                    self.drop_all(unbound)?;
+                    let scope = Some(scope);
+                    let mut ended = match self.block(body, &scope).await {
+                        Ok(value) => self.drop_value(value),
+                        Err(flow) => Err(flow),
+                    };
+                    if !matches!(ended, Err(Flow::Error(_)))
+                        && let Some(scope) = &scope
+                        && let Err(e) = self.drop_scope(scope)
+                    {
+                        ended = Err(e);
+                    }
+                    match ended {
+                        Ok(()) | Err(Flow::Continue) => {}
+                        Err(Flow::Break) => break,
+                        Err(flow) => return Err(flow),
+                    }
+                }
+                Value::Nil
+            }
             Expr::For(name, iter, body) => {
                 let iterated = self.expr(iter, env).await?;
                 // A list of resources made just to loop over ends after
@@ -1523,30 +1583,12 @@ impl Interp {
                 }
             },
             Expr::Match(subject_expr, arms) => {
-                // A match on a field, a global or a lent variable only
-                // looks: what it names is lent to the arm.
-                let lends = match &subject_expr.node {
-                    Expr::Var(name) => !is_owned(name, env),
-                    expr => is_place(expr),
-                };
-                let subject = match lends {
-                    true => self.expr(subject_expr, env).await?,
-                    false => self.take(subject_expr, env).await?,
-                };
+                let (subject, lends) = self.subject(subject_expr, env).await?;
                 let line = self.line.get();
                 for arm in arms {
-                    let scope = Scope::new(env.clone());
-                    let mut unbound = Vec::new();
-                    if self.matches(&arm.pattern, &subject, &scope, &mut unbound) {
-                        if lends {
-                            let names = scope.vars.borrow().iter().map(|(n, _)| n.clone()).collect();
-                            *scope.lent.borrow_mut() = names;
-                        } else {
-                            // Resources the pattern does not name end here;
-                            // those it names are the arm's.
-                            drop(subject);
-                            self.drop_all(unbound)?;
-                        }
+                    if let Some((scope, unbound)) = self.fits(&arm.pattern, &subject, lends, env) {
+                        drop(subject);
+                        self.drop_all(unbound)?;
                         self.line.set(arm.pos.line);
                         let scope = Some(scope);
                         let mut value = self.take(&arm.body, &scope).await;
@@ -1570,9 +1612,6 @@ impl Interp {
         })
     }
 
-    /// Whether `value` fits `pattern`; if it does, its names are defined
-    /// in `scope`, and the parts holding resources that it does not name
-    /// are added to `unbound`, in order.
     /// Evaluate a call.
     async fn eval_call(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
@@ -1635,6 +1674,47 @@ impl Interp {
         })
     }
 
+    /// The value a match or a `while let` matches, and whether it only
+    /// looks at it: what it names in a field, a global or a lent variable
+    /// is lent to its body. Otherwise it takes the value.
+    async fn subject(&self, expr: &At<Expr>, env: &Option<Env>) -> Result<(Value, bool), Flow> {
+        let lends = match &expr.node {
+            Expr::Var(name) => !is_owned(name, env),
+            expr => is_place(expr),
+        };
+        let value = match lends {
+            true => self.expr(expr, env).await?,
+            false => self.take(expr, env).await?,
+        };
+        Ok((value, lends))
+    }
+
+    /// If `subject` fits `pattern`: a scope with the pattern's names (lent
+    /// if `lends`), and the resources it does not name, which end now
+    /// (none if it lends). Those it names are the scope's.
+    fn fits(
+        &self,
+        pattern: &Pattern,
+        subject: &Value,
+        lends: bool,
+        env: &Option<Env>,
+    ) -> Option<(Env, Vec<Value>)> {
+        let scope = Scope::new(env.clone());
+        let mut unbound = Vec::new();
+        if !self.matches(pattern, subject, &scope, &mut unbound) {
+            return None;
+        }
+        if lends {
+            let names = scope.vars.borrow().iter().map(|(n, _)| n.clone()).collect();
+            *scope.lent.borrow_mut() = names;
+            unbound.clear();
+        }
+        Some((scope, unbound))
+    }
+
+    /// Whether `value` fits `pattern`; if it does, its names are defined
+    /// in `scope`, and the parts holding resources that it does not name
+    /// are added to `unbound`, in order.
     fn matches(&self, pattern: &Pattern, value: &Value, scope: &Env, unbound: &mut Vec<Value>) -> bool {
         match (pattern, value) {
             (Pattern::Any, value) => {
@@ -1848,10 +1928,12 @@ impl Interp {
             // The import's index, and which arguments it owns.
             args.drain(..2.min(args.len()));
             self.charge(args.iter().map(size).sum())?;
-            return match host(import, args) {
-                Ok(value) => Ok(value),
-                Err(message) => self.fail(message),
+            let result = match host.call(import, args) {
+                Ok(Called::Done(value)) => return Ok(value),
+                Ok(Called::UnderWay(call)) => self.wait_host(call).await,
+                Err(message) => Err(message),
             };
+            return result.or_else(|message| self.fail(message));
         }
         match name {
             "yield_now" => return self.yield_now().await,
@@ -2277,7 +2359,8 @@ pub fn is_place(expr: &Expr) -> bool {
 // `Tasks::current` names, which each `AtOnce` on the way down passes
 // to the child it belongs to. A task suspends by returning `Pending`,
 // after it put itself in the run queue (`yield_now`) or while its
-// children run (`at_once`); `drive` then runs the next one queued.
+// children run (`at_once`) or a call of the host's is under way
+// (`wait_host`); `drive` then runs the next one queued.
 
 /// The scheduler: every task, which one runs, and which may run next.
 #[derive(Default)]
@@ -2291,7 +2374,15 @@ struct Tasks {
     queue: VecDeque<usize>,
     /// What each task that is not running keeps of the interpreter.
     saved: HashMap<usize, Saved>,
+    /// The task waiting for each call of the host's that is under way.
+    /// While there is any, [`HOST_TURN`] is in the queue.
+    callers: HashMap<u32, usize>,
+    /// The results of calls that are done, for the tasks that made them.
+    results: HashMap<usize, Result<Value, String>>,
 }
+
+/// In the queue of tasks, the host's turn (see [`Interp::host_turn`]).
+const HOST_TURN: usize = usize::MAX;
 
 /// What a task keeps of the interpreter while it does not run: as it
 /// suspends, its own [`Interp::depth`], [`Interp::line`] and
@@ -2328,12 +2419,63 @@ impl Interp {
             if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
                 return value;
             }
-            let next = self.tasks.borrow_mut().queue.pop_front();
-            match next {
-                Some(task) => self.switch(task),
-                None => return self.fail("every task is waiting, and nothing will wake them".into()),
-            }
+            let Some(task) = self.next_task() else {
+                return self.fail("every task is waiting, and nothing will wake them".into());
+            };
+            self.switch(task);
         }
+    }
+
+    /// The next task to run, if any: the host gets its turns on the way.
+    fn next_task(&self) -> Option<usize> {
+        loop {
+            let next = self.tasks.borrow_mut().queue.pop_front()?;
+            if next != HOST_TURN {
+                return Some(next);
+            }
+            self.host_turn();
+        }
+    }
+
+    /// The host's turn in the queue, while a call of its is under way: if
+    /// one is done, queue the task that made it; if no other task can run,
+    /// wait for one.
+    fn host_turn(&self) {
+        let idle = self.tasks.borrow().queue.is_empty();
+        let done = self.host.as_ref().and_then(|host| host.done(idle));
+        let mut tasks = self.tasks.borrow_mut();
+        match done {
+            Some((call, result)) => {
+                let task = tasks.callers.remove(&call).expect("a call under way");
+                tasks.results.insert(task, result);
+                tasks.queue.push_back(task);
+            }
+            // Nothing will ever be done.
+            None if idle => return,
+            None => {}
+        }
+        if !tasks.callers.is_empty() {
+            tasks.queue.push_back(HOST_TURN);
+        }
+    }
+
+    /// Wait for the host's call number `call`, for its result: the other
+    /// tasks run meanwhile.
+    async fn wait_host(&self, call: u32) -> Result<Value, String> {
+        let task = {
+            let mut tasks = self.tasks.borrow_mut();
+            if tasks.callers.is_empty() {
+                tasks.queue.push_back(HOST_TURN);
+            }
+            let task = tasks.current;
+            tasks.callers.insert(call, task);
+            task
+        };
+        std::future::poll_fn(|_| match self.tasks.borrow_mut().results.remove(&task) {
+            Some(result) => Poll::Ready(result),
+            None => Poll::Pending,
+        })
+        .await
     }
 
     /// Make `task` the running one.

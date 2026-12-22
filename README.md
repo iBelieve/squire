@@ -91,7 +91,7 @@ system/      Init, the shell, the store, the boot graph and the end-to-end tests
 services/    What each service provides
 components/  Services and other base components, including the on-device compiler
 drivers/     Drivers, in Squire
-apps/        Built-in apps, in Squire, Rust and TypeScript
+apps/        Built-in apps, in Squire and TypeScript
 lib/         Squire libraries
 lang/        The Squire language: checker, interpreter, compiler and REPL
 web/         The REPL in a browser

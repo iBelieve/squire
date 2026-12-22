@@ -157,6 +157,9 @@ pub enum Core {
 /// The most flat values a function's parameters take before they go
 /// through memory, and its results.
 pub const MAX_FLAT_PARAMS: usize = 16;
+/// The same for the parameters of an async import, called with the async
+/// ABI.
+pub const MAX_FLAT_ASYNC_PARAMS: usize = 4;
 pub const MAX_FLAT_RESULTS: usize = 1;
 
 /// The cases of a variant-like type: its payloads, in order.
@@ -353,9 +356,18 @@ impl<'a> Abi<'a> {
     /// they go through memory instead (then the one flat parameter is a
     /// pointer to them, laid out as a record).
     pub fn flat_params(&self, params: &[AbiType]) -> (Vec<Core>, bool) {
+        self.flat_params_up_to(params, MAX_FLAT_PARAMS)
+    }
+
+    /// [`flat_params`](Self::flat_params), for an async import.
+    pub fn flat_async_params(&self, params: &[AbiType]) -> (Vec<Core>, bool) {
+        self.flat_params_up_to(params, MAX_FLAT_ASYNC_PARAMS)
+    }
+
+    fn flat_params_up_to(&self, params: &[AbiType], most: usize) -> (Vec<Core>, bool) {
         let mut flat = Vec::new();
         params.iter().for_each(|t| self.flatten(t, &mut flat));
-        if flat.len() > MAX_FLAT_PARAMS {
+        if flat.len() > most {
             (vec![Core::I32], true)
         } else {
             (flat, false)
