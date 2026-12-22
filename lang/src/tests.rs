@@ -3026,12 +3026,63 @@ fn a_match_on_tuples_covers_every_combination() {
     );
 }
 
+/// What moved before the checker knew it was a resource is checked once it
+/// does: its later uses are errors, and those of other values are not.
+#[test]
+fn moves_of_types_not_known_yet_are_checked() {
+    let check = |input: &str| {
+        with_file(&[
+            "fn look(o: Option<File>) -> Int { match o { Some(_) => 1, None => 0 } }",
+            "fn first(t: (Option<File>, Int)) -> Int { look(t.0) }",
+            "fn plain(o: Option<Int>) -> Int { match o { Some(n) => n, None => 0 } }",
+            "fn count(xs: List<File>) -> Int { var n = 0; for _ in xs { n += 1 }; n }",
+            input,
+        ])
+    };
+    let moved = |name: &str| {
+        [format!(
+            "type error: {name} was moved on line 1, so it cannot be used after that"
+        )]
+    };
+    assert_eq!(
+        check("{ let t = (None, 1); let x = t.0; first(t) + look(x) }"),
+        moved("t")
+    );
+    assert_eq!(
+        check("{ let o = None; let x = o; look(o) + look(x) }"),
+        moved("o")
+    );
+    assert_eq!(
+        check("{ let a = []; let b = a; count(a) + count(b) }"),
+        moved("a")
+    );
+    assert_eq!(
+        check("{ let o = None; for _ in 0..2 { let x = o; let _ = look(x) }; 1 }"),
+        [
+            "type error: o is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
+        ]
+    );
+    assert_eq!(
+        check("{ let o = None; let x = o; plain(o) + plain(x) }"),
+        ["0 : Int"]
+    );
+    assert_eq!(check("{ let t = (None, 1); let x = t.0; look(x) }"), ["0 : Int"]);
+    assert_eq!(
+        check("{ let o = None; let n = if true { let x = o; look(x) } else { look(o) }; n }"),
+        ["0 : Int"]
+    );
+}
+
 #[test]
 fn tuples_holding_resources_are_moved() {
     let check = |input: &str| with_file(&["fn file(n: Str) -> File { File { name: n } }", input]);
     assert_eq!(
         check("fn f(t: (File, Int)) -> File { t.0 }"),
         ["type error: a resource cannot be moved out of its field (.0): lend it, like x.0.f()"]
+    );
+    assert_eq!(
+        check("fn f(own t: (File, Int)) -> Int { let u = t.0; t.1 }"),
+        ["type error: t was moved on line 1, so it cannot be used after that"]
     );
     assert_eq!(
         check("fn f(own t: (File, Int)) -> Int { let u = t; t.1 }"),

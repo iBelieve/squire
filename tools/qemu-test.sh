@@ -517,6 +517,9 @@ expected=(
     "wasm: starting init"
     "[init] following system/boot.graph"
     "wasm: virtio-blk ("
+    # The block driver, written in Squire, sets its device up as it starts,
+    # as the entropy driver below does.
+    "[virtio-blk] virtio-blk driver ready: 256 MiB"
     "[init] started virtio-blk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
     "wasm: store ("
     "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel"
@@ -861,11 +864,9 @@ after_init=$(sed -n '/^wasm: init failed: 14 steps failed$/,$p' <<<"$serial")
 # spinners, the background compiler) may log between the two lines.
 sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
     fail "expected 40 random bytes from the shell's random command"
-# The block driver and the store opened the disk (with nothing to
-# compile, init may start everything before either says so).
-for line in "[virtio-blk] virtio-blk driver ready: 256 MiB" "[store] opened the disk (256 MiB)"; do
-    has_line "$line" || fail "expected \"$line\""
-done
+# The store opened the disk (with nothing to compile, init may start
+# everything before it says so).
+has_line "[store] opened the disk (256 MiB)" || fail "expected the store to open the disk"
 # The driver started (and once more after its restart), and the shell
 # greeted.
 has_line "[pl011] PL011 driver ready" 2 || fail "expected the driver to start twice"
