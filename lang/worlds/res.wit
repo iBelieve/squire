@@ -27,6 +27,8 @@ interface host {
   maybe: func(yes: bool) -> option<tally>;
   /// Take `ts` for good: their totals, added.
   sum: func(ts: list<tally>) -> u32;
+  /// Take `t` and its name, and give them back the other way around.
+  flip: func(t: tuple<tally, string>) -> tuple<string, tally>;
 }
 
 /// Like `squire:console/console`: `print` prints here.

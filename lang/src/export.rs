@@ -953,7 +953,13 @@ impl<'a> Contract<'a> {
         let wrong = |why: &str| Err(format!("{context}: {why}"));
         match ty {
             TypeExpr::Fn(..) => wrong("a function value cannot cross a component boundary"),
-            TypeExpr::Tuple(_) => wrong("a tuple cannot cross a component boundary yet: use a record"),
+            TypeExpr::Tuple(parts) => {
+                let parts: Vec<String> = parts
+                    .iter()
+                    .map(|t| self.wit_type(t, context))
+                    .collect::<Result<_, _>>()?;
+                Ok(format!("tuple<{}>", parts.join(", ")))
+            }
             TypeExpr::Named(name, args) => {
                 let arg = |i: usize| -> Result<String, String> {
                     match args.get(i) {
