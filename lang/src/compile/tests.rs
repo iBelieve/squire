@@ -1549,7 +1549,7 @@ fn a_world_passes_every_wit_type_both_ways() {
             vec![U8(1), F32(0.0), Opt(None), Prev(7), Char('x'), Bool(true)],
         ),
     ];
-    let printed = worlds_agree(&abi_source(), &steps);
+    let printed = worlds_agree(abi_source(), &steps);
     assert_eq!(printed[0], "started");
     assert!(printed.iter().all(|l| l != "trap"), "{printed:#?}");
 }

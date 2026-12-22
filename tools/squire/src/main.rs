@@ -370,6 +370,7 @@ mod tests {
             "node_modules",
             "lang/programs",
             "lang/worlds",
+            "lang/packages",
             "lang/src",
         ];
         let skip = |path: &Path| skip.iter().any(|s| path == root.join(s));

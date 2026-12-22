@@ -36,10 +36,7 @@ pub fn refuse_todos(file: &Path, wit_dir: Option<&Path>) -> Result<()> {
     let source = load(file)?;
     if let Some(&line) = todos(&source, wit_dir).first() {
         let (path, line) = source.place_line(line);
-        bail!(
-            "{path}:{line}: {} (CI refuses it)",
-            lang::diag::TODO_MESSAGE
-        );
+        bail!("{path}:{line}: {} (CI refuses it)", lang::diag::TODO_MESSAGE);
     }
     Ok(())
 }
@@ -161,7 +158,10 @@ mod tests {
     #[test]
     fn todos_in_source_files_are_found() {
         let wit = repo().join("wit");
-        assert_eq!(todos(&"fn f() -> Int {\n  todo()\n}\nprint(1)\n".into(), Some(&wit)), [2]);
+        assert_eq!(
+            todos(&"fn f() -> Int {\n  todo()\n}\nprint(1)\n".into(), Some(&wit)),
+            [2]
+        );
         assert_eq!(todos(&"print(1)\n".into(), None), Vec::<u32>::new());
         let todo = fs::read_to_string(repo().join("components/todo.sq")).unwrap();
         assert_eq!(todos(&todo.as_str().into(), Some(&wit)), Vec::<u32>::new());
