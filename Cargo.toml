@@ -15,7 +15,6 @@ members = [
     "components/netstack",
     "components/egress",
     "system/init",
-    "system/shell",
     "system/store",
     "lang",
     "lang/packages/rust/crate",
