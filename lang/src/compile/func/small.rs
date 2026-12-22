@@ -292,19 +292,19 @@ impl Size {
             // `u8('a')`: a number.
             Expr::Call(callee, args, _)
                 if matches!(&callee.node, Expr::Var(f) if Width::ALL.iter().any(|w| w.name().to_lowercase() == **f))
-                    && matches!(&args[..], [arg] if matches!(arg.node, Expr::Int(..) | Expr::Char(_))) =>
+                    && matches!(&args.given[..], [arg] if matches!(arg.node, Expr::Int(..) | Expr::Char(_))) =>
             {
                 Some(())
             }
             Expr::Call(callee, args, _) => {
                 self.add(CALL)?;
                 self.expr(callee)?;
-                self.all(args)
+                self.all(args.all())
             }
             Expr::Method(receiver, _, args, _) => {
                 self.add(CALL)?;
                 self.expr(receiver)?;
-                self.all(args)
+                self.all(args.all())
             }
             Expr::Record(_, fields, base, defaults) => {
                 // The fields left out are code here too.

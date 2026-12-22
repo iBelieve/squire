@@ -56,7 +56,7 @@ pub fn todo_list(args: List<Str>) -> Result<List<Str>, Str> {
         return Ok(if items.len() == 0 { ["nothing to do"] } else { items.iter().map(fn(i) { item_line(i) }).to_list() })
     }
     if args[0] == "add" {
-        return Ok([item_line(Todos.add(args.slice(1, args.len()).join(" "))?)])
+        return Ok([item_line(Todos.add(args[1..args.len()].join(" "))?)])
     }
     match number(args.get(1).unwrap_or("")) {
         Some(id) => if args[0] == "done" && args.len() == 2 { Ok([item_line(Todos.finish(id)?)]) } else { usage() },

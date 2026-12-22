@@ -102,7 +102,7 @@ fn start(place: Place, args: List<Str>) -> Result<(Instance, Str, Str), Str> {
 // The arguments of the instance `name`'s `run`: its name, then what follows
 // the file in `args`.
 fn argv(name: Str, args: List<Str>) -> List<Str> {
-    [name] + args.slice(1, args.len())
+    [name] + args[1..args.len()]
 }
 
 pub fn stop(spawned: Spawned, args: List<Str>) -> Result<List<Str>, Str> {
@@ -118,7 +118,7 @@ pub fn stop(spawned: Spawned, args: List<Str>) -> Result<List<Str>, Str> {
 
 pub fn ps(spawned: Spawned) -> List<Str> {
     spawned.forget_done()
-    [ps_line("NAME", "COMPONENT", "")] + Launcher.instances().iter().map(fn(i) {
+    [ps_line(name: "NAME", component: "COMPONENT", notes: "")] + Launcher.instances().iter().map(fn(i) {
         var notes = []
         if i.spawned {
             notes.push("running")
@@ -126,7 +126,7 @@ pub fn ps(spawned: Spawned) -> List<Str> {
         if i.mine {
             notes.push("started here")
         }
-        ps_line(i.name, i.component, notes.join(", "))
+        ps_line(name: i.name, component: i.component, notes: notes.join(", "))
     }).to_list()
 }
 
@@ -181,13 +181,13 @@ fn short(name: Str) -> Str {
 // `fib.wasm` for `fib.sq`, and `notes.wasm` for `notes`: where `squire
 // build` saves the component, unless told.
 fn wasm_name(source: Str) -> Str {
-    "{without(source, ".sq")}.wasm"
+    "{without(name: source, ending: ".sq")}.wasm"
 }
 
 // A name for an instance of the component in `file`, not among `taken`:
 // `hello` for `hello.wasm`, or `hello-2` and so on.
 fn instance_name(file: Str, taken: List<Str>) -> Str {
-    let plain = without(file, ".wasm").chars().take(MAX_NAME).map(fn(c) { str(plain_char(c)) }).to_list()
+    let plain = without(name: file, ending: ".wasm").chars().take(MAX_NAME).map(fn(c) { str(plain_char(c)) }).to_list()
     let base = if plain.len() == 0 { "component" } else { plain.join("") }
     var name = base
     var n = 1
@@ -199,7 +199,7 @@ fn instance_name(file: Str, taken: List<Str>) -> Str {
 }
 
 fn without(name: Str, ending: Str) -> Str {
-    if name.ends_with(ending) { name.byte_slice(0, name.byte_len() - ending.byte_len()) } else { name }
+    if name.ends_with(ending) { name.byte_slice(start: 0, end: name.byte_len() - ending.byte_len()) } else { name }
 }
 
 fn plain_char(c: Char) -> Char {
@@ -215,16 +215,16 @@ fn import(name: Str, wants: Str) -> ComponentImport {
 
 test "a component gets the console, the clock and entropy" {
     assert_eq(links_for([]), Ok([]))
-    assert_eq(links_for([import(CONSOLE, CONSOLE)]), Ok([CONSOLE]))
+    assert_eq(links_for([import(name: CONSOLE, wants: CONSOLE)]), Ok([CONSOLE]))
     // Whatever it calls them: the interface decides.
-    assert_eq(links_for([import("dice", "squire:random/entropy@0.1.0")]), Ok(["dice"]))
+    assert_eq(links_for([import(name: "dice", wants: "squire:random/entropy@0.1.0")]), Ok(["dice"]))
 }
 
 test "a component that wants anything else is refused" {
     let why = "and the shell gives only the console, the clock and entropy"
-    assert_eq(links_for([import("console", ZONES)]), Err("it wants zones, {why}"))
+    assert_eq(links_for([import(name: "console", wants: ZONES)]), Err("it wants zones, {why}"))
     let port = "squire:serial/port@0.1.0"
-    let greedy = [import(CONSOLE, CONSOLE), import(ZONES, ZONES), import(port, port)]
+    let greedy = [import(name: CONSOLE, wants: CONSOLE), import(name: ZONES, wants: ZONES), import(name: port, wants: port)]
     assert_eq(links_for(greedy), Err("it wants zones, port, {why}"))
 }
 

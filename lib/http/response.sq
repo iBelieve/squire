@@ -135,7 +135,7 @@ pub fn ResponseReader.take(self) -> Bytes {
 pub fn ResponseReader.add(self, more: Option<Bytes>) -> Result<Nil, Str> {
     match more {
         Some(data) => {
-            self.pending = self.pending.slice(self.at, self.pending.len()) + data
+            self.pending = self.pending[self.at..self.pending.len()] + data
             self.at = 0
             while self.step()? {}
             Ok(nil)
@@ -247,7 +247,7 @@ fn ResponseReader.keep(self, n: Int) -> Bool {
 fn ResponseReader.line(self) -> Result<Option<Str>, Str> {
     match line_end(self.pending, self.at) {
         Some(end) => {
-            let line = decode(self.pending.slice(self.at, end))
+            let line = decode(self.pending[self.at..end])
             self.at = end + 2
             Ok(Some(line))
         }
@@ -286,7 +286,7 @@ fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
     }
     // An older server closes it, unless asked not to.
     self.open = parts[0] == "HTTP/1.1"
-    self.reason = parts.slice(2, max(2, parts.len())).join(" ")
+    self.reason = parts[2..max(2, parts.len())].join(" ")
     self.next = Header
     Ok(nil)
 }
@@ -298,8 +298,8 @@ fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str> {
     }
     match line.byte_find(":") {
         Some(colon) => {
-            let name = lower(printable(line.byte_slice(0, colon).trim()))
-            let value = printable(line.byte_slice(colon + 1, line.byte_len()).trim())
+            let name = lower(printable(line.byte_slice(start: 0, end: colon).trim()))
+            let value = printable(line.byte_slice(start: colon + 1, end: line.byte_len()).trim())
             self.headers.push((name, value))
         }
         None => {}
@@ -568,7 +568,7 @@ test "a connection that the server closes is not used again" {
         "{OK}\r\nhi",
         "{IN_CHUNKS}\r\n2\r\nhi\r\n0\r\n",
     ] {
-        assert(!left_open("GET", text)?, text)
+        assert(!left_open(method: "GET", text)?, text)
     }
 }
 

@@ -170,7 +170,7 @@ fn strings() {
     agree(
         r#"
 let s = "héllo, wörld"
-print(s, s.byte_len(), s.char_at(1), s.byte_slice(1, 4), s + "!", "{s} has {s.char_len()} characters")
+print(s, s.byte_len(), s.char_at(1), s.byte_slice(start: 1, end: 4), s + "!", "{s} has {s.char_len()} characters")
 print("a,b,,c".split(","), ["x", "y", "z"].join("-"), list("añb"), str(42) + str(1.5))
 print(["quote\"d", "new\nline", "tab\t"], "a" == "a", "a" != "b", "b" > "a")
 for c in "hé!" { print(c) }
@@ -186,9 +186,9 @@ fn string_errors() {
         "print(\"abc\".byte_at(3))",
         "print(\"abc\".char_at(-1))",
         "print(\"é\".char_at(1))",
-        "print(\"é\".byte_slice(0, 1))",
+        "print(\"é\".byte_slice(start: 0, end: 1))",
         "print(\"é\".char_at_byte(1))",
-        "print(\"abc\".substring(2, 1))",
+        "print(\"abc\".substring(start: 2, end: 1))",
         "print(\"abc\".split(\"\"))",
     ] {
         let (_, error) = agree(program);
@@ -205,7 +205,7 @@ xs.push(5)
 print(xs, xs.len(), xs[0], xs.pop(), xs)
 xs[1] = 10
 xs[2] += 5
-print(xs, xs + [7], xs.sort(), xs.slice(1, 3), list(0..4), list(xs) == xs)
+print(xs, xs + [7], xs.sort(), xs.slice(start: 1, end: 3), list(0..4), list(xs) == xs)
 var ys: List<Float> = []
 ys.push(2.5)
 ys.push(-1.0)
@@ -227,7 +227,7 @@ fn list_errors() {
         "print([1, 2][2])",
         "var xs = [1]\nxs[-1] = 3",
         "var xs: List<Int> = []\nprint(xs.pop())",
-        "print([1, 2].slice(0, 3))",
+        "print([1, 2].slice(start: 0, end: 3))",
         "print((0..3)[3])",
         "assert(1 > 2, \"one is not more than two\")",
     ] {
@@ -398,10 +398,10 @@ fn both(a: Str, b: Str) -> Result<Int, Str> {
     let y = parse(b)?
     Ok(x + y)
 }
-print(both("ab", "c"), both("", "c"), both("a", ""))
+print(both(a: "ab", b: "c"), both(a: "", b: "c"), both(a: "a", b: ""))
 fn head(xs: List<Int>) -> Option<Int> { if xs.len() > 0 { Some(xs[0]) } else { None } }
 fn heads(a: List<Int>, b: List<Int>) -> Option<Int> { Some(head(a)? + head(b)?) }
-print(heads([1], [2]), heads([], [2]))
+print(heads(a: [1], b: [2]), heads(a: [], b: [2]))
 "#,
     );
 }
@@ -460,8 +460,8 @@ for op in ops {
     print(op.name, run(21))
 }
 fn fact(n: Int) -> Int {
-    fn go(k: Int, acc: Int) -> Int { if k <= 1 { acc } else { go(k - 1, acc * k) } }
-    go(n, 1)
+    fn go(k: Int, acc: Int) -> Int { if k <= 1 { acc } else { go(k: k - 1, acc: acc * k) } }
+    go(k: n, acc: 1)
 }
 print(fact(20))
 fn shadow() -> Int {
@@ -514,13 +514,15 @@ fn globals_before_their_definition_fail() {
 #[test]
 fn printing_has_the_interpreters_limits() {
     // Long text is cut at 64 KiB, quickly.
-    agree("let s = str(list(0..200000))\nprint(s.byte_len(), s.byte_slice(s.byte_len() - 10, s.byte_len()))");
     agree(
-        "let s = str((0..30000).iter().map(fn(_) { \"ü\" }).to_list())\nprint(s.char_len(), s.substring(s.char_len() - 5, s.char_len()))",
+        "let s = str(list(0..200000))\nprint(s.byte_len(), s.byte_slice(start: s.byte_len() - 10, end: s.byte_len()))",
+    );
+    agree(
+        "let s = str((0..30000).iter().map(fn(_) { \"ü\" }).to_list())\nprint(s.char_len(), s.substring(start: s.char_len() - 5, end: s.char_len()))",
     );
     // Deep records and cases are cut at depth 100.
     agree(
-        "record N { v: Int, next: Option<N> }\nvar n = N { v: 0, next: None }\nfor i in 1..150 { n = N { v: i, next: Some(n) } }\nlet s = str(n)\nprint(s.byte_len(), s.byte_slice(s.byte_len() - 40, s.byte_len()))",
+        "record N { v: Int, next: Option<N> }\nvar n = N { v: 0, next: None }\nfor i in 1..150 { n = N { v: i, next: Some(n) } }\nlet s = str(n)\nprint(s.byte_len(), s.byte_slice(start: s.byte_len() - 40, end: s.byte_len()))",
     );
 }
 
@@ -642,7 +644,7 @@ fn primes(n: Int) -> List<Int> {
     out
 }
 let ps = primes(2000)
-print(ps.len(), ps[ps.len() - 1], ps.slice(0, 10))
+print(ps.len(), ps[ps.len() - 1], ps.slice(start: 0, end: 10))
 
 // Words.
 let text = "the quick brown fox jumps over the lazy dog the end"
@@ -696,7 +698,7 @@ let sorted = xs.sort()
 print(xs.len(), sorted[0], sorted[99999], xs.iter().sum())
 var s = ""
 for i in 0..300 { s = s + str(i % 10) }
-print(s.byte_len(), s.byte_slice(290, 300))
+print(s.byte_len(), s.byte_slice(start: 290, end: 300))
 "#,
     );
 }
@@ -2065,7 +2067,16 @@ interface points {
   /// A new point.
   make: func(x: s32, y: s32) -> point;
 
-  shift: func(p: point, by: s32) -> point;
+  /// Move `p` right.
+  ///
+  /// @default by = 1
+  /// @default label = Some(\"moved\")
+  shift: func(p: point, by: s32, label: option<string>) -> point;
+
+  /// How far apart.
+  ///
+  /// @symmetric p, q
+  apart: func(p: point, q: point) -> s32;
 
   names: func(xs: list<string>) -> list<string>;
 
@@ -2091,7 +2102,10 @@ interface archive {
   resource shelf {
     constructor(name: string);
     /// Put `p` on it.
-    put: func(p: point) -> result<_, string>;
+    ///
+    /// @default at = 0
+    /// @default why = \"{{new}}\"
+    put: func(p: point, at: u32, why: string) -> result<_, string>;
     /// Move what is on `other` here, and give both back as one.
     merge: func(other: borrow<shelf>, last: shelf) -> shelf;
     clear: func();
@@ -2099,9 +2113,12 @@ interface archive {
   }
 
   /// Keep `p`; whether there was room.
+  ///
+  /// @default why = None
   keep: func(p: point, why: option<string>) -> bool;
 
-  find: func(name: string) -> result<shelf, string>;
+  /// @symmetric name, or-name
+  find: func(name: string, or-name: string) -> result<shelf, string>;
 
   burn: func(shelves: list<shelf>);
 }
@@ -2121,7 +2138,7 @@ interface archive {
         &source,
         &[
             ("make", vec![S32(1), S32(2)]),
-            ("shift", vec![Prev(0), S32(5)]),
+            ("shift", vec![Prev(0), S32(5), Opt(None)]),
             ("names", vec![Strs(vec!["a", "b"])]),
             ("later", vec![U32(41)]),
             ("form-of", vec![U8(1)]),
@@ -2129,9 +2146,141 @@ interface archive {
             ("make", vec![S32(0), S32(0)]),
             ("form-of", vec![U8(2)]),
             ("area", vec![Prev(7)]),
+            ("apart", vec![Prev(1), Prev(6)]),
         ],
     );
-    assert_eq!(printed, ["made 1", "made 2"]);
+    assert_eq!(
+        printed,
+        [
+            "made 1",
+            "made 2",
+            "Point { x: 1, y: 0, label: Some(\"moved\"), use: Warm } Point { x: 1, y: 0, label: None, use: Warm } 1",
+        ]
+    );
+}
+
+/// A contract's importers know its defaults by the names WIT gives back,
+/// with every field of its records, and what its WIT says is right.
+#[test]
+fn defaults_cross_into_other_files() {
+    let (resolve, _) = world_wit();
+    let source = "package test:opts@0.1.0
+provide Opts {
+    record Deep { maxDepth: Int = 3, in: Str }
+    enum Mode { Fast, VerySlow(Deep) }
+    fn f(n: Int, maxSize: Int = 3, deep: Deep = Deep { in: \"a{{\\u{200d}\\u{202e}\" }, mode: Mode = VerySlow(Deep { in: \"b\" })) -> Str {
+        \"{n} {maxSize} {deep} {mode}\"
+    }
+    fn sub(x: U32, y: U32) -> U32 { x - y }
+}
+";
+    let file = crate::wit::package_file(source, "p.sq", resolve.clone()).unwrap();
+    crate::module::Module::check(&file.desc).unwrap();
+    let wit = file.wit.unwrap();
+    for line in [
+        "  /// @default max-size = 3\n",
+        "  /// @default deep = Deep { in: \"a{{\\u{200d}\\u{202e}\", max_depth: 3 }\n",
+        "  /// @default mode = VerySlow(Deep { in: \"b\", max_depth: 3 })\n",
+    ] {
+        assert!(wit.contains(line), "{wit}");
+    }
+    let mut resolve = resolve;
+    let package = resolve.push_str("opts.wit", &wit).unwrap();
+    let user = "use test:opts/Opts
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    print(Opts.f(1), Opts.f(2, max_size: 4), Opts.sub(x: 2, y: 1))
+    Ok(nil)
+}
+";
+    let (_, _, desc, _) = crate::wit::world_in(user, resolve.clone(), &[package]).unwrap();
+    crate::module::Module::check(&desc).unwrap();
+}
+
+/// What the documentation of a function in WIT says of its parameters, for
+/// those who call it and those who serve it.
+#[test]
+fn notes_in_wit_are_read() {
+    let check = |docs: &str, params: &str, serve: &str| {
+        let (mut resolve, _) = world_wit();
+        let wit =
+            format!("package test:far@0.1.0;\ninterface far {{\n{docs}\n  f: func({params}) -> u32;\n}}\n");
+        let package = resolve.push_str("far.wit", &wit).unwrap();
+        let source = format!("package test:pkg@0.1.0\nprovide test:far/Far {{\n    {serve}\n}}\n");
+        crate::wit::world_in(&source, resolve, &[package])
+            .and_then(|(_, _, desc, _)| crate::module::Module::check(&desc).map(|_| ()))
+            .err()
+            .unwrap_or_default()
+    };
+    let xs = "xs: list<s64>";
+    // Lines of another form are documentation, and a constant can be
+    // written in any way.
+    for (docs, params, serve) in [
+        (
+            "/// @default is described elsewhere",
+            xs,
+            "fn f(xs: List<Int>) -> U32 { u32(xs.len()) }",
+        ),
+        (
+            "/// @default the size = big",
+            xs,
+            "fn f(xs: List<Int>) -> U32 { u32(xs.len()) }",
+        ),
+        (
+            "/// @symmetric key",
+            xs,
+            "fn f(xs: List<Int>) -> U32 { u32(xs.len()) }",
+        ),
+        (
+            "/// @default xs=[1,2]",
+            xs,
+            "fn f(xs: List<Int> = [1,  2]) -> U32 { u32(xs.len()) }",
+        ),
+        ("", "x: u32, y: u32", "fn f(x: U32, _y: U32) -> U32 { x }"),
+        ("", "x: u32, y: string", "fn f(a: U32, _b: Str) -> U32 { a }"),
+        (
+            "/// @symmetric x, y",
+            "x: u32, y: u32",
+            "fn f(a: U32, b: U32) -> U32 { a + b }",
+        ),
+    ] {
+        assert_eq!(check(docs, params, serve), "", "{docs} {serve}");
+    }
+    let two = "fn f(x: U32, y: U32) -> U32 { x + y }";
+    for (docs, params, serve, error) in [
+        (
+            "",
+            "x: u32, y: u32",
+            "fn f(y: U32, x: U32) -> U32 { x - y }",
+            "the world exports Far.f with x where the file has y: calls go by the world's names",
+        ),
+        (
+            "/// @default x = 1",
+            "x: u32, y: u32",
+            two,
+            "f: y is required, so it goes before x, which has a default",
+        ),
+        (
+            "/// @default y = g()",
+            "x: u32, y: u32",
+            two,
+            "f: the default its documentation gives y is no constant",
+        ),
+        (
+            "/// @default z = 1",
+            "x: u32, y: u32",
+            two,
+            "f: its documentation names a parameter z, which it does not have",
+        ),
+        (
+            "/// @symmetric x, y",
+            "x: u32, y: string",
+            two,
+            "f: @symmetric is for parameters of one type side by side, in order: x, y are not",
+        ),
+    ] {
+        let found = check(docs, params, serve);
+        assert!(found.contains(error), "{docs} {serve}: {found}");
+    }
 }
 
 /// Contracts written in ways that are unusual, but right.
@@ -2340,6 +2489,14 @@ fn a_package_file_is_checked() {
         (
             "provide P {\n    async fn f() -> Int { 1 }\n}\n",
             "line 3: whether a function here can wait follows from its code: write fn, without async",
+        ),
+        (
+            "provide test:abi/Waiter {\n    fn wait(n: U32 = 1) -> U32 { n }\n}\n",
+            "the world exports Waiter.wait, and its callers go by the world: n has no default 1 there, so leave it out",
+        ),
+        (
+            "provide P {\n    fn f(from: Str, to: Str) -> Str { from + to }\n    fn g() -> Str { P.f(\"a\", \"b\") }\n}\n",
+            "line 4: name this argument of P.f, as from: ...",
         ),
     ];
     for (body, want) in cases {
@@ -2596,7 +2753,7 @@ print(\"nowhere\")
 
 fn calls() -> U32 {
     print(\"still nowhere\")
-    u32(Host.many(u8(1), 0.0, None, Dot, 'x', true))
+    u32(Host.many(u8(1), 0.0, None, Dot, f: true))
 }
 ";
     // The world exports more: the file needs them all.

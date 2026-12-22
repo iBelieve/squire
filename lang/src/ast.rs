@@ -56,12 +56,12 @@ pub enum Expr {
     Range(Box<At<Expr>>, Box<At<Expr>>),
     /// `f(args)`. Calling a type's name, `Counter(args)`, runs its static
     /// function `new`: the checker notes its global name (`Counter.new`).
-    Call(Box<At<Expr>>, Vec<At<Expr>>, RefCell<Option<Rc<str>>>),
+    Call(Box<At<Expr>>, Box<Args>, RefCell<Option<Rc<str>>>),
     /// `x.f(args)`: the method `f` of `x`'s type (`fn Type.f(self, ...)`),
     /// or else the built-in `f(x, args)`; or `Type.f(args)`, a static
     /// function (`fn Type.f(...)`, no self). The checker notes which, so
     /// that the code runs what it was checked against.
-    Method(Box<At<Expr>>, Rc<str>, Vec<At<Expr>>, RefCell<Callee>),
+    Method(Box<At<Expr>>, Rc<str>, Box<Args>, RefCell<Callee>),
     Index(Box<At<Expr>>, Box<At<Expr>>),
     Block(Block),
     If(Box<At<Expr>>, Block, Option<Box<At<Expr>>>),
@@ -87,6 +87,59 @@ pub enum Expr {
 
 /// Values for a record's fields, by name.
 pub type Fields = Vec<(Rc<str>, At<Expr>)>;
+
+/// A call's arguments: `(url, body, headers: hs)`. They come in the order of
+/// the parameters, named or not, so they run in the order they are written.
+#[derive(Debug, Default)]
+pub struct Args {
+    /// Those written, in order.
+    pub given: Vec<At<Expr>>,
+    /// The parameter each of them names, and where, if it does.
+    pub names: Vec<Option<At<Rc<str>>>>,
+    /// Those that are just a variable: its name, as written (a package's
+    /// names change as it is read). It names the parameter of that name.
+    pub variables: Vec<Option<Rc<str>>>,
+    /// The defaults of the parameters it leaves out, each with its place
+    /// among all the arguments (the checker fills them in).
+    pub defaults: OnceCell<Vec<(usize, At<Expr>)>>,
+}
+
+impl Args {
+    /// `(a, b)`: arguments that name no parameters.
+    pub fn plain(given: Vec<At<Expr>>) -> Box<Args> {
+        let names = given.iter().map(|_| None).collect();
+        Args::new(given, names)
+    }
+
+    /// Arguments, and the parameters they name.
+    pub fn new(given: Vec<At<Expr>>, names: Vec<Option<At<Rc<str>>>>) -> Box<Args> {
+        let variable = |e: &At<Expr>| match &e.node {
+            Expr::Var(name) => Some(name.clone()),
+            _ => None,
+        };
+        Box::new(Args {
+            names,
+            variables: given.iter().map(variable).collect(),
+            given,
+            defaults: OnceCell::new(),
+        })
+    }
+
+    /// Whether any names its parameter.
+    pub fn named(&self) -> bool {
+        self.names.iter().any(Option::is_some)
+    }
+
+    /// Every argument the function gets, in the order of its parameters:
+    /// those given, and the defaults of those left out.
+    pub fn all(&self) -> Vec<&At<Expr>> {
+        let mut all: Vec<&At<Expr>> = self.given.iter().collect();
+        for (at, value) in self.defaults.get().into_iter().flatten() {
+            all.insert(*at, value);
+        }
+        all
+    }
+}
 
 /// What `x.f(args)` calls, as the checker chose it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -219,7 +272,11 @@ impl Expr {
             }
             Expr::Var(name) if is_case(name) => Expr::Var(name.clone()),
             Expr::Call(callee, args, _) if matches!(callee.node, Expr::Var(_)) => {
-                Expr::Call(Box::new(at(callee)?), all(args)?, RefCell::default())
+                if args.named() {
+                    return None;
+                }
+                let args = Args::plain(all(&args.given)?);
+                Expr::Call(Box::new(at(callee)?), args, RefCell::default())
             }
             Expr::Record(name, fields, None, _) => {
                 let fields = fields.iter().map(|(f, e)| Some((f.clone(), at(e)?)));
@@ -249,12 +306,15 @@ impl Expr {
             (Expr::Str(a), Expr::Str(b)) | (Expr::Var(a), Expr::Var(b)) => a == b,
             (Expr::List(a, _), Expr::List(b, _)) | (Expr::Tuple(a), Expr::Tuple(b)) => all(a, b),
             (Expr::Unary(a, x), Expr::Unary(b, y)) => a == b && x.same_constant(y),
-            (Expr::Call(f, a, _), Expr::Call(g, b, _)) => f.same_constant(g) && all(a, b),
+            (Expr::Call(f, a, _), Expr::Call(g, b, _)) => f.same_constant(g) && all(&a.given, &b.given),
             (Expr::Record(a, x, ..), Expr::Record(b, y, ..)) => a == b && same_constants(x, y),
             _ => false,
         }
     }
 }
+
+/// A constant expression, to show as code.
+pub struct Constant<'a>(pub &'a Expr);
 
 /// Whether two records' constant fields are the same, in the same order.
 pub fn same_constants(a: &Fields, b: &Fields) -> bool {
@@ -262,6 +322,68 @@ pub fn same_constants(a: &Fields, b: &Fields) -> bool {
         && a.iter()
             .zip(b)
             .all(|((f, x), (g, y))| f == g && x.same_constant(y))
+}
+
+/// A constant ([`Expr::constant`]) as Squire text: what the generated WIT
+/// says an optional parameter's default is.
+impl fmt::Display for Constant<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let list = |f: &mut fmt::Formatter<'_>, items: &[At<Expr>]| {
+            for (i, item) in items.iter().enumerate() {
+                let sep = if i == 0 { "" } else { ", " };
+                write!(f, "{sep}{}", Constant(item))?;
+            }
+            Ok(())
+        };
+        match self.0 {
+            Expr::Nil => f.write_str("nil"),
+            Expr::Bool(b) => write!(f, "{b}"),
+            Expr::Int(n, _) => write!(f, "{n}"),
+            Expr::Float(x) => {
+                // Squire has no literals with an exponent.
+                let text = crate::value::float_plain(*x);
+                let point = if text.contains('.') { "" } else { ".0" };
+                write!(f, "{text}{point}")
+            }
+            Expr::Char(c) => f.write_str(&crate::value::quote_char(*c)),
+            Expr::Str(s) => {
+                f.write_str("\"")?;
+                for part in s.split_inclusive(['{', '}']) {
+                    let text = part.strip_suffix(['{', '}']).unwrap_or(part);
+                    let brace = &part[text.len()..];
+                    let quoted = crate::value::quote(text);
+                    write!(f, "{}{brace}{brace}", &quoted[1..quoted.len() - 1])?;
+                }
+                f.write_str("\"")
+            }
+            Expr::List(items, _) => {
+                f.write_str("[")?;
+                list(f, items)?;
+                f.write_str("]")
+            }
+            Expr::Tuple(items) => {
+                f.write_str("(")?;
+                list(f, items)?;
+                f.write_str(")")
+            }
+            Expr::Unary(_, e) => write!(f, "-{}", Constant(e)),
+            Expr::Var(name) => f.write_str(name),
+            Expr::Call(callee, args, _) => {
+                write!(f, "{}(", Constant(callee))?;
+                list(f, &args.given)?;
+                f.write_str(")")
+            }
+            Expr::Record(name, fields, ..) => {
+                write!(f, "{name} {{")?;
+                for (i, (field, value)) in fields.iter().enumerate() {
+                    let sep = if i == 0 { "" } else { "," };
+                    write!(f, "{sep} {field}: {}", Constant(value))?;
+                }
+                f.write_str(" }")
+            }
+            _ => unreachable!("not a constant"),
+        }
+    }
 }
 
 impl fmt::Display for BinOp {
@@ -513,6 +635,9 @@ pub struct FnDef {
     pub bounds: Vec<Vec<Rc<str>>>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
+    /// The parameters it treats alike, `symmetric(a, b)`: a call can give
+    /// them in any order, so it need not name them.
+    pub symmetric: Vec<Rc<str>>,
     pub body: Block,
     /// The function's own source text, for `:show`.
     pub source: Rc<str>,
@@ -540,6 +665,26 @@ impl FnDef {
         }
     }
 
+    /// The parameter beside parameter `i` that a call could swap with it
+    /// and nothing would tell: another required one of the same type,
+    /// unless `symmetric` says that swapping them changes nothing. A call
+    /// names both.
+    pub fn twin(&self, i: usize) -> Option<&Rc<str>> {
+        let required = |p: &Param| p.default.is_none() && &*p.name != "self";
+        let param = self.params.get(i).filter(|p| required(p))?;
+        let before = i.checked_sub(1).and_then(|before| self.params.get(before));
+        [self.params.get(i + 1), before]
+            .into_iter()
+            .flatten()
+            .find(|other| {
+                required(other)
+                    && other.ty.is_some()
+                    && other.ty == param.ty
+                    && !(self.symmetric.contains(&other.name) && self.symmetric.contains(&param.name))
+            })
+            .map(|other| &other.name)
+    }
+
     /// A method's own name: `show` in `Point.show`.
     pub fn method_name(&self) -> &str {
         let name = self.name.as_deref().unwrap_or("");
@@ -560,6 +705,9 @@ pub struct Param {
     /// `own name: T`: the function takes the resource for good, rather
     /// than borrowing it for the call.
     pub own: bool,
+    /// `headers: List<Header> = []`: a call can leave it out, and names it
+    /// if it does not.
+    pub default: Option<At<Expr>>,
     /// The function changes the Bytes it is lent, which so must be ones the
     /// caller can change. Only a layout's `write_to` does (`crate::layout`).
     pub changes: bool,
@@ -713,13 +861,13 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
         }
         Expr::Call(f, args, _) => {
             go(f, visit);
-            for arg in args {
+            for arg in &args.given {
                 go(arg, visit);
             }
         }
         Expr::Method(base, _, args, _) => {
             go(base, visit);
-            for arg in args {
+            for arg in &args.given {
                 go(arg, visit);
             }
         }

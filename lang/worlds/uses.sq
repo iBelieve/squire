@@ -5,7 +5,7 @@ use test:abi/Host
 use test:abi/Waiter@0.1 as Later
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
-    let names = Host.echo_names(args.slice(1, args.len()))
+    let names = Host.echo_names(args.slice(start: 1, end: args.len()))
     print("names: {names.join(", ")}")
     print("char: {Host.echo_char('q')}")
     let n = await Later.wait(u32(names.len()))

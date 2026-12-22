@@ -524,6 +524,39 @@ mod tests {
         );
     }
 
+    /// Calls of a fake go by the interface's names and defaults.
+    #[test]
+    fn a_fake_takes_the_interface_s_arguments() {
+        let wit = std::env::temp_dir().join(format!("squire-fake-arguments-{}", std::process::id()));
+        std::fs::create_dir_all(&wit).unwrap();
+        let far = "package test:far@0.1.0;\ninterface far {\n  /// @default times = 2\n  copy: func(%from: string, to: string, times: u32) -> string;\n  /// @symmetric a, b\n  mix: func(a: u32, b: u32) -> u32;\n}\n";
+        std::fs::write(wit.join("far.wit"), far).unwrap();
+        let console = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/console.wit");
+        std::fs::copy(console, wit.join("console.wit")).unwrap();
+        let source = |copy: &str| {
+            let code = format!(
+                "use test:far/Far\nfn run(_args: List<Str>) -> Result<Nil, Str> {{\n    print(Far.copy(from: \"a\", to: \"b\"), Far.mix(u32(1), u32(2)))\n    Ok(nil)\n}}\nfake Far {{\n    fn copy({copy}) -> Str {{ \"{{from}} x{{times}}\" }}\n    fn mix(x: U32, y: U32) -> U32 {{ x + y }}\n}}\ntest \"t\" {{\n    run([])?\n    assert_eq(Far.copy(from: \"a\", to: \"b\"), \"a x2\")\n    assert_eq(Far.copy(from: \"c\", to: \"d\", times: 3), \"c x3\")\n}}\n"
+            );
+            Source::from(code.as_str())
+        };
+        let shown = run_in(source("from: Str, _to: Str, times: U32"), wit.clone());
+        for (copy, want) in [
+            (
+                "to: Str, from: Str, times: U32",
+                "the interface has Far.copy with from where its fake has to",
+            ),
+            (
+                "from: Str, _to: Str, times: U32 = 2",
+                "leave out what it says of times",
+            ),
+        ] {
+            let found = lang::wit::diagnostics(&source(copy), &wit).unwrap();
+            assert!(found[0].message.contains(want), "{found:?}");
+        }
+        std::fs::remove_dir_all(&wit).unwrap();
+        assert!(shown[0].starts_with("ok"), "{shown:?}");
+    }
+
     /// A fake in a package's module serves the tests of every file, and its
     /// state is the module's own. A fake of an async function suspends.
     #[test]

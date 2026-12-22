@@ -130,8 +130,8 @@ fn both(a: Int, b: Int) -> Option<Int> {
     let y = half(b)?
     Some(x + y)
 }
-print(both(4, 6))
-print(both(4, 5))
+print(both(a: 4, b: 6))
+print(both(a: 4, b: 5))
 fn takes(own a: File, n: Int) -> Int { n }
 fn try_args(n: Int) -> Option<Int> {
     Some(takes(File { name: "arg" }, half(n)?))
