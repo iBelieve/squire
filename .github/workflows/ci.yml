@@ -180,7 +180,7 @@ jobs:
       # minute or more of the boot image's build). Both profiles build the
       # same boot image; only the release job on master saves it. Keyed by
       # Cargo.lock too: mkimage's key names Wasmtime's version, which stays
-      # the same across the fork's tags (squire-52.0.0, -2), whose code
+      # the same across the fork's tags (squire-52.0.0-2, -3), whose code
       # can differ.
       - name: Restore precompiled code
         uses: actions/cache/restore@v5
