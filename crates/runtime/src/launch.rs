@@ -9,7 +9,7 @@
 //! passed on (a device has one driver), and the launcher itself is passed
 //! on with what the new instance was given, so it cannot grow either.
 
-use crate::instances::{Context, Loaded, Provided, Running, short_name, valid_name};
+use crate::instances::{Context, Loaded, Outcome, Provided, Running, short_name, valid_name};
 use crate::table::Table;
 use crate::{Guest, capabilities};
 use alloc::format;
@@ -188,8 +188,8 @@ impl launcher::HostInstance for Guest {
             .start(name, loaded, providers, false, launcher.number)
             .await?
         {
-            Ok(running) => launcher.instances.insert(Instance(running)),
-            Err(e) => Ok(Err(e)),
+            Ok((running, Outcome::Running)) => launcher.instances.insert(Instance(running)),
+            Ok((_, Outcome::Absent(e) | Outcome::Failed(e))) | Err(e) => Ok(Err(e)),
         }
     }
 

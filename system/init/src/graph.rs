@@ -27,7 +27,8 @@
 //! place. Without it, an instance that traps stays stopped. A link to the
 //! kernel with a device gives a driver the device's registers and
 //! interrupt (`device <- kernel uart`), or a virtio device with its queues
-//! (`device <- kernel virtio-rng`).
+//! (`device <- kernel virtio-rng`). If the machine has no such device, the
+//! instance is left out, and calls to it return errors.
 //!
 //! `run` waits for the instance's `run` export to return before the next
 //! step; `spawn` does not wait, and the instance keeps running, alongside

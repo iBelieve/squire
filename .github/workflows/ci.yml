@@ -262,6 +262,7 @@ jobs:
             ${{ runner.temp }}/serial.log.pi
             ${{ runner.temp }}/serial.log.demos
             ${{ runner.temp }}/serial.log.tests
+            ${{ runner.temp }}/serial.log.bare
           if-no-files-found: ignore
       - name: Prune old builds from the cache
         if: github.ref == 'refs/heads/master'
