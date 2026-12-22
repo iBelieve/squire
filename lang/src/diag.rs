@@ -342,6 +342,27 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "optional-interface",
+        title: "an interface that may be missing, used where nothing says it is there",
+        explain: "What a use optional line names may be missing where the program runs, so the code asks\n\
+                  before it calls it. It is there in an if available, after an if !available that leaves,\n\
+                  and in a function that requires it, which only such code can call. The answer stays the\n\
+                  same while the program runs. What another component calls (run, an export) cannot have\n\
+                  requires, nor can a trait's methods: ask inside those.\n\n\
+                  use optional squire:clock/Clock\n\
+                  fn stamp() -> Str requires Clock { \"at {Clock.now()}\" }\n\
+                  fn show() { if available Clock { print(stamp()) } else { print(Clock.why_missing().message()) } }",
+        patterns: &[
+            "which may be missing",
+            "which it requires and which may be missing",
+            "a use optional line names",
+            "cannot have requires",
+            "have requires:",
+            "but nothing in it needs that: leave requires",
+            "so it is for where that is known",
+        ],
+    },
+    Code {
         name: "argument-names",
         title: "an argument that has to have a name, or has a wrong one",
         explain: "Two required parameters side by side of one type could be swapped and nothing would tell, so\n\
@@ -684,6 +705,7 @@ static CODES: &[Code] = &[
             "was moved on line",
             "is moved inside a loop",
             "is given away to",
+            "so it cannot move it",
             "cannot be moved out of",
             "moved into a place inside itself",
             "a resource is in one place at a time",
@@ -746,6 +768,7 @@ static CODES: &[Code] = &[
             "add an arm",
             "this pattern leaves out",
             "ignores nothing",
+            "and no arm has it",
             "only what always fits",
         ],
     },
@@ -1036,6 +1059,10 @@ mod tests {
             (
                 "lines 9-14 repeat lines 2-7 (6 code lines; a repeat may have at most 4): move them into a function and call it from both places",
                 "duplicate-code",
+            ),
+            (
+                "Clock.now needs Clock, which may be missing (its use line says optional): put this in if available Clock { ... }, or in a function that requires Clock",
+                "optional-interface",
             ),
             ("anything new", "type"),
         ] {

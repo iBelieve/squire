@@ -83,6 +83,8 @@ pub enum Tok {
     Semi,
     Dot,
     DotDot,
+    /// `..=`.
+    DotDotEq,
     Arrow,
     FatArrow,
     Question,
@@ -182,6 +184,7 @@ words! {
     ";" => Semi,
     "." => Dot,
     ".." => DotDot,
+    "..=" => DotDotEq,
     "->" => Arrow,
     "=>" => FatArrow,
     "?" => Question,

@@ -740,6 +740,10 @@ impl Items<'_> {
                 self.expr(scrutinee);
                 for arm in arms {
                     self.pattern(&arm.pattern);
+                    if let Some(guard) = &arm.guard {
+                        self.label("guard");
+                        self.expr(guard);
+                    }
                     self.expr(&arm.body);
                 }
             }
@@ -755,6 +759,7 @@ impl Items<'_> {
             }
             Pattern::Int(n) => self.literal("pattern Int", n.to_string()),
             Pattern::Char(c) => self.literal("pattern Char", format!("{c:?}")),
+            Pattern::Range(range) => self.literal("pattern range", range.to_string()),
             Pattern::Str(s) => self.literal("pattern Str", format!("{s:?}")),
             Pattern::Bool(b) => self.literal("pattern Bool", b.to_string()),
             Pattern::Case(case, inner) => {

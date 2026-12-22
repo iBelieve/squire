@@ -69,6 +69,78 @@ Sep { by: 44 } Sep { by: 59 }
 a ['a', 'b'] x
 in a tuple
 ---
+["below", "low", "low", "half", "high", "high", "above"]
+low low rest
+false false
+false true true false
+digit digit letter letter letter space sign wide
+1 2 3 3 3
+---
+0 1 2 2
+-1 -1 0 1
+0 0 1 2
+both
+---
+1
+2
+3
+15 0..3 0
+0
+1
+then
+error: Int overflow in +
+---
+none below small 3 big
+wide wide corners circle square 3 corners
+102 -1 0
+in out none
+---
+is it a?
+closed 1
+closed a
+first a
+is it a?
+is it b?
+closed 2
+closed b
+second b
+is it a?
+is it b?
+is it x?
+closed 3
+closed x
+left
+is it a?
+is it b?
+is it x?
+closed 5
+closed 4
+none
+is it k?
+kept k
+closed k
+is it k?
+closed l
+kept k
+closed k
+is it k?
+closed n
+closed m
+left
+---
+asked 9
+asked 4
+asked 4
+asked 4
+asked 1
+asked 1
+<big 9> <middle 4> <small 1> <none>
+asked 7
+asked 3
+asked 3
+asked 3
+["<big 7>", "<middle 3>"]
+---
 Some(98) None true
 [97, 98] hi [1, 99]
 (120, 'x')
@@ -78,3 +150,4 @@ true b ['a', 'b'] false 97 97 x
 true false
 Some(33)
 [97, 44] [97, 59]
+edge middle edge far far
