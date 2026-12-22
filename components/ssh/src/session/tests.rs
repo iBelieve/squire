@@ -300,6 +300,26 @@ fn the_only_subsystem_is_sftp() {
 }
 
 #[test]
+fn files_can_come_faster_than_they_are_saved() {
+    for (ask, max) in [(Ask::Subsystem("sftp"), MAX_FILES_INPUT), (Ask::Shell, MAX_INPUT)] {
+        let (mut client, mut server) = logged_in(ask);
+        let mut sent = 0;
+        let error = loop {
+            let session = client.session.as_ref().unwrap();
+            match client.runner.write_channel(session, ChanData::Normal, &[0; 8192]) {
+                Ok(count) => sent += count,
+                Err(e) => assert!(is_busy(&e)),
+            }
+            if let Err(e) = talk(&mut client, &mut server) {
+                break e;
+            }
+        };
+        assert_eq!(error, "its input is too long");
+        assert!(sent > max && sent <= max + 8192, "{sent} bytes");
+    }
+}
+
+#[test]
 fn what_is_not_ssh_is_an_error() {
     let mut server = Session::new(config(&[1]));
     server.step().unwrap();

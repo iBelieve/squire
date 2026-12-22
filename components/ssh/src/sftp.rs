@@ -51,6 +51,7 @@ pub struct Entry {
 const ZONES: [&str; 2] = ["system", "user"];
 
 const OPEN_WRITE: u32 = 2;
+const OPEN_APPEND: u32 = 4;
 const OPEN_CREATE: u32 = 8;
 const OPEN_TRUNCATE: u32 = 0x10;
 const OPEN_EXCLUSIVE: u32 = 0x20;
@@ -78,9 +79,13 @@ fn no_file() -> Failure {
 
 enum Handle {
     File {
-        path: Vec<String>,
+        /// Where to save it: it moves with the file, and is None once that
+        /// is removed.
+        path: Option<Vec<String>>,
         data: Vec<u8>,
         writes: bool,
+        /// Whether all that is written goes to its end.
+        appends: bool,
         /// Whether `data` has to be saved.
         is_changed: bool,
         /// Whether there was no room for some of what was written: then the
@@ -191,8 +196,11 @@ impl<F: Files> Sftp<F> {
         }
         match kind {
             OPEN => {
-                let path = message.path()?;
+                let (path, is_folder) = message.path_and_kind()?;
                 let flags = message.u32()?;
+                if is_folder && self.entry(&path)?.size.is_some() {
+                    return Err(failure("this is a file"));
+                }
                 let handle = self.open(path, flags)?;
                 Ok(self.add(id, handle))
             }
@@ -275,7 +283,10 @@ impl<F: Files> Sftp<F> {
                     _ => {}
                 }
                 in_zone(&path)?;
-                self.files.remove(&path).map_err(failure)?;
+                if self.stored(&path).is_ok() {
+                    self.files.remove(&path).map_err(failure)?;
+                }
+                self.move_handles(&path, None);
                 done()
             }
             MKDIR => {
@@ -290,10 +301,11 @@ impl<F: Files> Sftp<F> {
                 Ok(answer.string(path.as_bytes()).u32(0))
             }
             RENAME => {
-                let (from, to) = (message.path()?, message.path()?);
+                let from = message.path()?;
+                let (to, is_folder) = message.path_and_kind()?;
                 in_zone(&from)?;
                 in_zone(&to)?;
-                self.files.rename(&from, &to).map_err(failure)?;
+                self.rename(&from, &to, is_folder)?;
                 done()
             }
             _ => Err((STATUS_UNSUPPORTED, "Squire has no such thing".into())),
@@ -348,13 +360,17 @@ impl<F: Files> Sftp<F> {
         if !is_new {
             // Before the store sends it.
             self.check_room(size.unwrap_or(0))?;
-            data = self.files.read(&path).map_err(failure)?;
+            data = match self.unsaved(&path) {
+                Some(data) => data.clone(),
+                None => self.files.read(&path).map_err(failure)?,
+            };
         }
         self.held.set(self.held.get() + data.len());
         Ok(Handle::File {
-            path,
+            path: Some(path),
             data,
             writes,
+            appends: flags & OPEN_APPEND != 0,
             is_changed: is_new,
             is_broken: false,
         })
@@ -374,11 +390,12 @@ impl<F: Files> Sftp<F> {
     }
 
     fn write(&mut self, number: usize, offset: u64, bytes: &[u8]) -> Result<(), Failure> {
-        let end = offset.saturating_add(bytes.len() as u64);
-        let old = match &self.handles[number] {
-            Some(Handle::File { data, .. }) => data.len() as u64,
-            _ => 0,
+        let (old, appends) = match &self.handles[number] {
+            Some(Handle::File { data, appends, .. }) => (data.len() as u64, *appends),
+            _ => (0, false),
         };
+        let offset = if appends { old } else { offset };
+        let end = offset.saturating_add(bytes.len() as u64);
         self.resize(number, end.max(old))?;
         if let Some(Handle::File { data, .. }) = &mut self.handles[number] {
             // It has room: `resize` made it.
@@ -429,11 +446,62 @@ impl<F: Files> Sftp<F> {
             return Ok(());
         };
         self.held.set(self.held.get() - data.len());
-        match is_changed {
-            true if is_broken => Err(failure("not saved: some of it is missing")),
-            true => self.files.write(&path, &data).map_err(failure),
-            false => Ok(()),
+        match path {
+            Some(_) if is_broken => Err(failure("not saved: some of it is missing")),
+            Some(path) if is_changed => self.files.write(&path, &data).map_err(failure),
+            _ => Ok(()),
         }
+    }
+
+    /// Move `from` to `to`, which has to be a folder if it `is_folder`.
+    fn rename(&mut self, from: &[String], to: &[String], is_folder: bool) -> Result<(), Failure> {
+        if is_folder && self.entry(from)?.size.is_some() {
+            return Err(no_file());
+        }
+        if self.unsaved(to).is_some() {
+            return Err(failure("the file is there already"));
+        }
+        match self.stored(from) {
+            Ok(_) => self.files.rename(from, to).map_err(failure)?,
+            // One that is not saved yet only has to be saved elsewhere.
+            Err(e) if self.unsaved(from).is_none() => return Err(e),
+            Err(_) => {
+                if self.stored(to).is_ok() {
+                    return Err(failure("the file is there already"));
+                }
+                if self.entry(&to[..to.len() - 1])?.size.is_some() {
+                    return Err(no_file());
+                }
+            }
+        }
+        self.move_handles(from, Some(to));
+        Ok(())
+    }
+
+    /// Save the open files at `from`, or in it, at `to` instead, or not at
+    /// all.
+    fn move_handles(&mut self, from: &[String], to: Option<&[String]>) {
+        for handle in self.handles.iter_mut().flatten() {
+            if let Handle::File { path, .. } = handle
+                && let Some(rest) = path.as_ref().and_then(|path| path.strip_prefix(from))
+            {
+                *path = to.map(|to| [to, rest].concat());
+            }
+        }
+    }
+
+    /// What the file at `path` has in it, if it is open and has changes to
+    /// save.
+    fn unsaved(&self, path: &[String]) -> Option<&Vec<u8>> {
+        self.handles.iter().flatten().find_map(|handle| match handle {
+            Handle::File {
+                path: Some(place),
+                data,
+                is_changed: true,
+                ..
+            } if place == path => Some(data),
+            _ => None,
+        })
     }
 
     fn entries(&self, path: &[String]) -> Result<Vec<Entry>, Failure> {
@@ -450,8 +518,20 @@ impl<F: Files> Sftp<F> {
         }
     }
 
-    /// What is at `path`.
+    /// What is at `path`, as the client sees it: with what it did not save
+    /// yet.
     fn entry(&self, path: &[String]) -> Result<Entry, Failure> {
+        match (self.unsaved(path), path.last()) {
+            (Some(data), Some(name)) => Ok(Entry {
+                name: name.clone(),
+                size: Some(data.len() as u64),
+            }),
+            _ => self.stored(path),
+        }
+    }
+
+    /// What the store has at `path`.
+    fn stored(&self, path: &[String]) -> Result<Entry, Failure> {
         let Some((name, folder)) = path.split_last() else {
             return Ok(Entry {
                 name: "/".into(),
@@ -468,7 +548,7 @@ impl<F: Files> Sftp<F> {
             };
         }
         // The parents first: the store's errors do not say what is missing.
-        if self.entry(folder)?.size.is_some() {
+        if self.stored(folder)?.size.is_some() {
             return Err(no_file());
         }
         let entries = self.files.entries(folder).map_err(failure)?;
@@ -540,8 +620,14 @@ impl<'a> Reader<'a> {
     }
 
     fn path(&mut self) -> Result<Vec<String>, Failure> {
+        Ok(self.path_and_kind()?.0)
+    }
+
+    /// A path, and whether it can only be a folder's, as `apps/` is.
+    fn path_and_kind(&mut self) -> Result<(Vec<String>, bool), Failure> {
         let path = std::str::from_utf8(self.string()?).map_err(|_| failure("the path is not UTF-8"))?;
-        Ok(resolve(path))
+        let is_folder = matches!(path.rsplit('/').next(), Some("" | "." | ".."));
+        Ok((resolve(path), is_folder))
     }
 
     /// The size among a file's attributes, if there is one: it is the first.

@@ -454,8 +454,13 @@ impl Files for Store {
 
     fn write(&self, path: &[String], data: &[u8]) -> Result<(), String> {
         let (folder, name) = self.place(path)?;
-        folder.open_file(name, true)?.write(data)?;
-        Ok(())
+        let file = folder.open_file(name, true)?;
+        let saved = file.write(data);
+        if saved.is_err() && file.versions().is_ok_and(|versions| versions.is_empty()) {
+            // It was made just now, for nothing.
+            folder.remove(name)?;
+        }
+        saved.map(|_| ())
     }
 
     fn make_folder(&self, path: &[String]) -> Result<(), String> {

@@ -96,6 +96,11 @@ diff -r "$work/tree" "$work/back" || fail "the files changed on the way"
 copy "$work/tree/inside/small" "$host:ssh-tree/big"
 squire "$host" versions ssh-tree/big </dev/null
 [[ "$output" == *"v1 "*"1048576 bytes"*"v2 "*"6 bytes"* ]] || fail "expected two versions, got \"$output\""
+if scp -q "${options[@]}" -i "$key" "$work/tree/empty" "$host:missing/" 2>"$work/errors"; then
+    fail "a file was copied to a folder that is not there"
+fi
+squire "$host" ls </dev/null
+[[ "$output" != *missing* ]] || fail "a file took the name of a folder that is not there"
 head -c 1048577 /dev/zero >"$work/too-big"
 if scp -q "${options[@]}" -i "$key" "$work/too-big" "$host:ssh-tree/inside/small" 2>"$work/errors"; then
     fail "a file that is too big was saved"

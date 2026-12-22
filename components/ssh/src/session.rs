@@ -18,6 +18,10 @@ const MAX_REFUSED: u32 = 10;
 /// The most input of a script that waits for the commands before it.
 const MAX_INPUT: usize = 1024 * 1024;
 
+/// The most input of a client that copies files. Clients do not wait for
+/// each answer: OpenSSH's has 64 parts of 32 KiB on their way.
+const MAX_FILES_INPUT: usize = 4 * 1024 * 1024;
+
 /// What a client asks a channel to run.
 #[derive(Debug, PartialEq)]
 pub enum Request {
@@ -38,6 +42,8 @@ struct Channel {
     /// Whether it asked for one of the [`Request`]s: it can only once.
     is_started: bool,
     keeps_input: bool,
+    /// The most of it that waits.
+    max_input: usize,
     input: Vec<u8>,
     output: Vec<u8>,
     /// How its shell ended.
@@ -226,6 +232,7 @@ impl Session {
                         has_terminal: false,
                         is_started: false,
                         keeps_input: true,
+                        max_input: MAX_INPUT,
                         input: Vec::new(),
                         output: Vec::new(),
                         status: None,
@@ -283,6 +290,7 @@ impl Session {
                 match self.channels.iter_mut().find(|c| c.handle.num() == number) {
                     Some(channel) if is_known && !channel.is_started => {
                         channel.is_started = true;
+                        channel.max_input = MAX_FILES_INPUT;
                         self.requests.push((number.0, Request::Files));
                         ask.succeed()?;
                     }
@@ -320,7 +328,7 @@ impl Session {
             has_moved = true;
             if channel.keeps_input {
                 channel.input.extend(&bytes[..count]);
-                if channel.input.len() > MAX_INPUT {
+                if channel.input.len() > channel.max_input {
                     return Err("its input is too long".into());
                 }
             }

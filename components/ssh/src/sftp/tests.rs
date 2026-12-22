@@ -103,6 +103,11 @@ fn close(sftp: &mut Sftp<Memory>, handle: &[u8]) -> u32 {
     code(ask(sftp, 4, |m| m.string(handle)))
 }
 
+fn rename(sftp: &mut Sftp<Memory>, from: &str, to: &str) -> u32 {
+    let paths = |m: Writer| m.string(from.as_bytes()).string(to.as_bytes());
+    code(ask(sftp, 18, paths))
+}
+
 const READ: u32 = 1;
 const UPLOAD: u32 = OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE;
 
@@ -240,10 +245,82 @@ fn folders_and_files_are_made_moved_and_removed() {
     // The zones stay.
     assert_eq!(on(remove_folder, "/user"), STATUS_FAILURE);
     assert_eq!(on(make_folder, "/new"), STATUS_FAILURE);
-    let rename = |m: Writer| m.string(b"notes").string(b"apps/notes");
-    assert_eq!(code(ask(&mut sftp, 18, rename)), STATUS_OK);
+    assert_eq!(rename(&mut sftp, "notes", "apps/notes"), STATUS_OK);
     let paths: Vec<_> = files.0.borrow().keys().cloned().collect();
     assert_eq!(paths, ["user/apps", "user/apps/notes"]);
+}
+
+#[test]
+fn a_file_does_not_take_the_name_of_a_folder_that_is_missing() {
+    let (mut sftp, files) = session();
+    for path in ["missing/", "missing/.", "missing/x/.."] {
+        assert_eq!(open(&mut sftp, path, UPLOAD), Err(STATUS_NO_FILE));
+    }
+    assert_eq!(open(&mut sftp, "notes/", READ), Err(STATUS_FAILURE));
+    assert_eq!(rename(&mut sftp, "notes", "missing/"), STATUS_NO_FILE);
+    assert_eq!(rename(&mut sftp, "apps", "programs/"), STATUS_OK);
+    let paths: Vec<_> = files.0.borrow().keys().cloned().collect();
+    assert_eq!(paths, ["user/notes", "user/programs"]);
+}
+
+#[test]
+fn what_is_appended_goes_to_the_end() {
+    let (mut sftp, files) = session();
+    let handle = open(&mut sftp, "notes", OPEN_WRITE | OPEN_CREATE | OPEN_APPEND).unwrap();
+    assert_eq!(write(&mut sftp, &handle, 0, b", and"), STATUS_OK);
+    assert_eq!(write(&mut sftp, &handle, 0, b" more"), STATUS_OK);
+    assert_eq!(close(&mut sftp, &handle), STATUS_OK);
+    assert_eq!(
+        files.0.borrow()["user/notes"],
+        Some(b"some notes, and more".to_vec())
+    );
+}
+
+#[test]
+fn a_file_is_there_before_it_is_saved() {
+    let (mut sftp, files) = session();
+    let handle = open(&mut sftp, "new", UPLOAD).unwrap();
+    write(&mut sftp, &handle, 0, b"abc");
+    let answer = ask(&mut sftp, 17, |m| m.string(b"new"));
+    assert_eq!(answer.0, reply(ATTRIBUTES, 7).attributes(Some(3)).0);
+    let permissions = |m: Writer| m.string(b"new").u32(ATTRIBUTE_PERMISSIONS).u32(0o644);
+    assert_eq!(code(ask(&mut sftp, 9, permissions)), STATUS_OK);
+    let reader = open(&mut sftp, "new", READ).unwrap();
+    let part = ask(&mut sftp, 5, |m| u64_(m.string(&reader), 0).u32(6));
+    assert_eq!(part.0, reply(DATA, 7).string(b"abc").0);
+    close(&mut sftp, &reader);
+
+    // It is saved where it was moved to, but not over another file.
+    assert_eq!(rename(&mut sftp, "new", "notes"), STATUS_FAILURE);
+    assert_eq!(rename(&mut sftp, "notes", "new"), STATUS_FAILURE);
+    assert_eq!(rename(&mut sftp, "new", "missing/new"), STATUS_NO_FILE);
+    assert_eq!(rename(&mut sftp, "new", "apps/new"), STATUS_OK);
+    assert_eq!(rename(&mut sftp, "new", "other"), STATUS_NO_FILE);
+    assert_eq!(close(&mut sftp, &handle), STATUS_OK);
+    assert_eq!(files.0.borrow()["user/apps/new"], Some(b"abc".to_vec()));
+    assert!(!files.0.borrow().contains_key("user/new"));
+}
+
+#[test]
+fn an_open_file_moves_and_goes_with_its_name() {
+    let (mut sftp, files) = session();
+    let handle = open(&mut sftp, "notes", UPLOAD).unwrap();
+    write(&mut sftp, &handle, 0, b"changed");
+    assert_eq!(rename(&mut sftp, "notes", "moved"), STATUS_OK);
+    assert_eq!(close(&mut sftp, &handle), STATUS_OK);
+    assert_eq!(files.0.borrow()["user/moved"], Some(b"changed".to_vec()));
+
+    // One that is removed does not come back, whether it was saved or not.
+    for path in ["moved", "new"] {
+        let handle = open(&mut sftp, path, UPLOAD).unwrap();
+        let remove = |m: Writer| m.string(path.as_bytes());
+        assert_eq!(code(ask(&mut sftp, 13, remove)), STATUS_OK);
+        assert_eq!(write(&mut sftp, &handle, 0, b"late"), STATUS_OK);
+        assert_eq!(close(&mut sftp, &handle), STATUS_OK);
+    }
+    let paths: Vec<_> = files.0.borrow().keys().cloned().collect();
+    assert_eq!(paths, ["user/apps"]);
+    assert_eq!(sftp.held.get(), 0);
 }
 
 #[test]
