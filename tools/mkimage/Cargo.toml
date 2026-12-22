@@ -11,6 +11,7 @@ squire-engine.workspace = true
 squire-runtime.workspace = true
 # A Squire package and its Rust crates, as one component (src/squire.rs).
 squire-compose.workspace = true
+squire-optional.workspace = true
 # `disk` writes the store with the store's own code.
 squire-store.workspace = true
 # Keys the precompiled compiler kept between builds.
@@ -22,7 +23,7 @@ wasmtime = { workspace = true, features = ["cranelift", "all-arch", "runtime", "
 wit-component.workspace = true
 # Squire files, compiled with their WIT worlds (src/squire.rs), and
 # `--share`: taking a JavaScript engine out of the apps that carry it.
-lang = { path = "../../lang", default-features = false, features = ["wit"] }
+lang = { path = "../../lang", default-features = false }
 wasm-encoder = { workspace = true, features = ["wasmparser", "component-model"] }
 wasmparser.workspace = true
 wit-parser.workspace = true

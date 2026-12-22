@@ -36,8 +36,8 @@ pub trait Link {
 /// more may keep coming.
 const SLICE_NS: u64 = 50_000_000;
 
-/// The most frames that may wait for room on the link before connections
-/// send no more.
+/// The most frames that may wait for room on the link: connections send no
+/// more then, and replies are dropped.
 const MAX_WAITING: usize = 32;
 
 /// The most sockets at once, of either kind, for all callers together.
@@ -128,7 +128,11 @@ impl phy::TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut frame = vec![0; len];
         let result = f(&mut frame);
-        self.0.push_back(frame);
+        // Dropped if too many wait, as on a busy network: replies to what
+        // comes in must not fill the memory while the link takes none.
+        if self.0.len() < MAX_WAITING {
+            self.0.push_back(frame);
+        }
         result
     }
 }
@@ -176,8 +180,8 @@ pub struct Stack<L> {
     slow: Vec<(SocketHandle, Instant)>,
     /// When it was last polled.
     polled: u64,
-    /// Whether a call waits for frames to arrive. It takes them in then, so
-    /// that it knows, and can tell the others.
+    /// Whether a call waits for frames to arrive. It takes them in then, and
+    /// tells the others.
     pub listening: bool,
 }
 
@@ -278,7 +282,7 @@ impl<L: Link> Stack<L> {
     /// and look after DHCP and closing connections.
     pub fn poll(&mut self) -> Result<(), String> {
         let now = self.link.now_ns();
-        if now.saturating_sub(self.polled) >= STALE_NS {
+        if !self.listening && now.saturating_sub(self.polled) >= STALE_NS {
             // A peer that was heard from in the meantime has not timed out.
             self.take_arrived()?;
         }
@@ -365,12 +369,11 @@ impl<L: Link> Stack<L> {
     }
 
     /// Take the frames that the link has already, for a slice at most, and
-    /// return whether there were any. If a call is listening, leave them to
-    /// it.
+    /// return whether there were any.
     pub fn take_arrived(&mut self) -> Result<bool, String> {
         let deadline = self.link.now_ns().saturating_add(SLICE_NS);
         let mut any = false;
-        while !self.listening && self.link.now_ns() < deadline {
+        while self.link.now_ns() < deadline {
             let frames = self.link.receive()?;
             if frames.is_empty() {
                 break;

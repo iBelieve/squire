@@ -37,19 +37,19 @@ step "rustdoc (kernel)"
 (cd kernel && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items)
 
 step "clippy (WebAssembly: compiler component and apps)"
-cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p squire-store -p init -p store -p netstack -p egress -p ssh -p lang -p test-upper -p web-printer -p rogue-driver -p wasi-adapter -- -D warnings
+cargo clippy-wasm -- -D warnings
 
 step "clippy (host tools, $host)"
-cargo clippy --all-targets -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p init -p store -p netstack -p egress -p ssh -p lang -p test-upper -p web-printer -p rogue-driver -p wasi-adapter -- -D warnings
+cargo clippy --all-targets --workspace --exclude squire-kernel -- -D warnings
 
 step "unit tests ($host)"
 # The store's tests check its disks with e2fsprogs; they skip without it
 # unless SQUIRE_REQUIRE_JUDGES=1.
 (cd kernel && cargo test --lib --target "$host")
-cargo test -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p init -p store -p netstack -p egress -p ssh -p lang -p test-upper -p web-printer -p rogue-driver -p wasi-adapter
+cargo test --workspace --exclude squire-kernel
 
 step "unit tests of the Squire code"
-cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/packages/geometry lang/packages/text
+cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/lexer lang/packages/geometry lang/packages/text
 
 if cargo +nightly miri --version >/dev/null 2>&1; then
     step "kernel, scheduler and virtio unit tests under Miri"

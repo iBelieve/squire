@@ -1,9 +1,8 @@
 package squire:launch@0.1.0;
 
-/// Starting components while the system runs (the storage milestone): what
-/// lets the shell load a component from storage and run it. A capability
-/// the kernel provides, like the clock; init's graph gives it only to the
-/// shell.
+/// Starting components while the system runs: what lets the shell load a
+/// component from storage and run it. A capability the kernel provides,
+/// like the clock; init's graph gives it only to the shell.
 ///
 /// What its holder can start is limited by what its holder has: each
 /// import of a new instance is linked to whatever provides the same
@@ -18,6 +17,8 @@ interface launcher {
     name: string,
     /// Its interface's full name.
     %interface: string,
+    /// Whether the component can do without it.
+    optional: bool,
   }
 
   /// A compiled component.
@@ -34,9 +35,10 @@ interface launcher {
   resource instance {
     /// Start an instance of `component` called `name`, with each of
     /// `links` (its imports, by name) linked to what provides that
-    /// interface to the caller. Every import needs a link. If it traps, it
-    /// stays stopped. With `captured`, the lines it prints on the kernel's
-    /// console are for `output` instead.
+    /// interface to the caller. Every import needs a link, unless it is
+    /// optional: one without a link is not there for the component. If it
+    /// traps, it stays stopped. With `captured`, the lines it prints on the
+    /// kernel's console are for `output` instead.
     start: static func(name: string, component: borrow<component>, links: list<string>, captured: bool) -> result<instance, string>;
 
     /// Its name.

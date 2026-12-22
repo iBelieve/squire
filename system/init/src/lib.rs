@@ -1,4 +1,4 @@
-//! Init: the root component (milestone 5).
+//! Init: the root component.
 //!
 //! The kernel starts init at boot, and nothing else. Init reads the
 //! composition graph (`system/boot.graph`, unless its arguments name other
@@ -17,15 +17,27 @@
 //! out its link to the console and it cannot log; in fact it cannot start,
 //! because a component only runs with every import linked.
 //!
-//! An instance can be restarted when it traps (milestone 8), a driver
-//! linked to a device, and the kernel told to keep compiled code on disk
-//! through a store (the storage milestone); see `graph`.
+//! An instance can be restarted when it traps, a driver linked to a device,
+//! and the kernel told to keep compiled code on disk through a store; see
+//! `graph`.
 //!
-//! A step that fails is reported and the others still run (an instance that
-//! did not start fails the steps that use it). A graph that does not parse
+//! A machine need not have every device the graph names. A driver without
+//! its device is left out, which is no failure, and so is what needs it. A
+//! component that can do without another says that the import is optional: it
+//! starts all the same, and asks whether it is there. The network stack does
+//! so for its driver, so a machine with no network card has everything
+//! above the stack, and its shell's `fetch` says why it cannot.
+//! An instance that fails to start is as one that trapped: its step failed,
+//! but what uses it starts. Its calls fail, unless the import is optional:
+//! then it is not there. Steps that run or use an
+//! instance that was left out are left out too.
+//!
+//! A step that fails is reported and the others still run (one that names a
+//! component that did not load, or an instance whose links were wrong,
+//! fails too). A graph that does not parse
 //! runs no steps at all. Once a graph's last step has run, init lets go of
-//! its instances: those that were spawned keep running in tasks of their own
-//! (milestone 6), and the rest stop.
+//! its instances: those that were spawned keep running in tasks of their own,
+//! and the rest stop.
 
 mod graph;
 
@@ -47,7 +59,7 @@ wit_bindgen::generate!({
 
 use graph::{Graph, Provider, Source, StepKind};
 use squire::console::console::print;
-use squire::init::kernel::{self, Component, Instance};
+use squire::init::kernel::{self, Component, Instance, Started};
 
 /// The graph to follow unless init's arguments name others.
 const DEFAULT_GRAPH: &str = "system/boot.graph";
@@ -122,12 +134,31 @@ fn follow_file(path: &str, components: &mut Components) -> usize {
     }
 }
 
+/// An instance the graph started, or its empty place.
+struct Place {
+    instance: Instance,
+    /// Whether the machine has nothing for it to run for.
+    absent: bool,
+}
+
+/// Do `step` with the instance `name`, unless it was left out.
+fn with_instance(
+    name: &str,
+    instances: &[(&str, Place)],
+    step: impl FnOnce(&Instance) -> Result<(), String>,
+) -> Result<(), String> {
+    match find(instances, name, "instance")? {
+        Place { absent: true, .. } => Ok(()),
+        Place { instance, .. } => step(instance),
+    }
+}
+
 /// Run the steps of `graph` in order, and return how many failed.
 fn follow(graph: &Graph<'_>, components: &mut Components) -> usize {
     // The graph's names for components (indexes in `components`) and its
     // instances.
     let mut named: Vec<(&str, usize)> = Vec::new();
-    let mut instances: Vec<(&str, Instance)> = Vec::new();
+    let mut instances: Vec<(&str, Place)> = Vec::new();
     let mut failed = 0;
     for step in &graph.steps {
         let result = match &step.kind {
@@ -152,14 +183,25 @@ fn follow(graph: &Graph<'_>, components: &mut Components) -> usize {
                 restart,
             } => find(&named, component, "component")
                 .and_then(|&component| start(name, &components.all[component], links, *restart, &instances))
-                .map(|instance| {
-                    let wiring: Vec<String> = links.iter().map(ToString::to_string).collect();
-                    let restarts = if *restart { " (restarts if it traps)" } else { "" };
-                    match wiring.is_empty() {
-                        true => print(&format!("started {name}{restarts}, with no links")),
-                        false => print(&format!("started {name}{restarts}: {}", wiring.join(", "))),
-                    }
-                    instances.push((name, instance));
+                .and_then(|(instance, started)| {
+                    let (absent, result) = match started {
+                        Started::Running => {
+                            let wiring: Vec<String> = links.iter().map(ToString::to_string).collect();
+                            let restarts = if *restart { " (restarts if it traps)" } else { "" };
+                            match wiring.is_empty() {
+                                true => print(&format!("started {name}{restarts}, with no links")),
+                                false => print(&format!("started {name}{restarts}: {}", wiring.join(", "))),
+                            }
+                            (false, Ok(()))
+                        }
+                        Started::Absent(why) => {
+                            print(&format!("left out {name}: {why}"));
+                            (true, Ok(()))
+                        }
+                        Started::Failed(why) => (false, Err(format!("cannot start {name}: {why}"))),
+                    };
+                    instances.push((name, Place { instance, absent }));
+                    result
                 }),
             StepKind::Run { instance, args } => run(instance, args, &instances),
             StepKind::Spawn { instance, args } => spawn(instance, args, &instances),
@@ -170,7 +212,7 @@ fn follow(graph: &Graph<'_>, components: &mut Components) -> usize {
                     Ok(())
                 }
             },
-            StepKind::KeepCompiled { instance } => find(&instances, instance, "instance").and_then(|cache| {
+            StepKind::KeepCompiled { instance } => with_instance(instance, &instances, |cache| {
                 kernel::keep_compiled(cache)
                     .map_err(|e| format!("cannot keep compiled code in {instance}: {e}"))
             }),
@@ -201,14 +243,14 @@ fn load(source: &Source<'_>, named: &[(&str, usize)], components: &mut Component
 }
 
 /// Start the instance `name` of `component`, linked as `links` say, and
-/// restarted when it traps if `restart`.
+/// restarted when it traps if `restart`. Whether it runs comes with it.
 fn start(
     name: &str,
     component: &Component,
     links: &[graph::Link<'_>],
     restart: bool,
-    instances: &[(&str, Instance)],
-) -> Result<Instance, String> {
+    instances: &[(&str, Place)],
+) -> Result<(Instance, Started), String> {
     let imports = component
         .imports()
         .map_err(|e| format!("cannot start {name}: {e}"))?;
@@ -219,8 +261,9 @@ fn start(
         let provider = match link.provider {
             Provider::Kernel => kernel::Provider::Kernel,
             Provider::Device(device) => kernel::Provider::Device(device.to_string()),
+            Provider::Nothing => kernel::Provider::Nothing,
             Provider::Instance(instance) => {
-                kernel::Provider::Instance(find(instances, instance, "instance")?)
+                kernel::Provider::Instance(&find(instances, instance, "instance")?.instance)
             }
         };
         resolved.push(kernel::Link {
@@ -236,24 +279,26 @@ fn start(
 }
 
 /// Run the instance `name` with `args` after its name, and wait for it.
-fn run(name: &str, args: &[&str], instances: &[(&str, Instance)]) -> Result<(), String> {
-    let instance = find(instances, name, "instance")?;
-    instance
-        .run(&argv(name, args))
-        .map_err(|e| format!("{name} failed: {e}"))?;
-    print(&format!("{name} finished"));
-    Ok(())
+fn run(name: &str, args: &[&str], instances: &[(&str, Place)]) -> Result<(), String> {
+    with_instance(name, instances, |instance| {
+        instance
+            .run(&argv(name, args))
+            .map_err(|e| format!("{name} failed: {e}"))?;
+        print(&format!("{name} finished"));
+        Ok(())
+    })
 }
 
 /// Run the instance `name` with `args` after its name in a task of its
 /// own, without waiting for it.
-fn spawn(name: &str, args: &[&str], instances: &[(&str, Instance)]) -> Result<(), String> {
-    let instance = find(instances, name, "instance")?;
-    instance
-        .spawn(&argv(name, args))
-        .map_err(|e| format!("cannot spawn {name}: {e}"))?;
-    print(&format!("spawned {name}"));
-    Ok(())
+fn spawn(name: &str, args: &[&str], instances: &[(&str, Place)]) -> Result<(), String> {
+    with_instance(name, instances, |instance| {
+        instance
+            .spawn(&argv(name, args))
+            .map_err(|e| format!("cannot spawn {name}: {e}"))?;
+        print(&format!("spawned {name}"));
+        Ok(())
+    })
 }
 
 /// An instance's arguments: its name, then `args`.

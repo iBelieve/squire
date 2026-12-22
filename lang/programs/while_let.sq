@@ -71,7 +71,6 @@ fn find(want: Int) -> Result<Int, Str> {
         }
         row += 1
     }
-    Ok(0)
 }
 print(find(5), find(9))
 ---

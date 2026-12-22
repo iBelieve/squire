@@ -1,5 +1,4 @@
-//! Squire's disk format, and the store that reads and writes it (the
-//! storage milestone).
+//! Squire's disk format, and the store that reads and writes it.
 //!
 //! The disk is ext4, so that independent judges can check every disk image
 //! Squire writes: `e2fsck`, and Linux mounting it. ext4plus reads and

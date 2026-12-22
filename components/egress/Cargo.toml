@@ -9,6 +9,7 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+squire-optional.workspace = true
 wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "inter-task-wakeup"] }
 rustls = { version = "0.23.49", default-features = false }
 webpki-roots = "1.0.12"

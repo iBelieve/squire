@@ -25,24 +25,25 @@
 //! and `squire:init/kernel` (`wit/init.wit`), which only init gets. Through
 //! it, init compiles components, composes them, starts instances of them
 //! with each import linked to the kernel or to another instance (see
-//! [`squire_link`]), and runs them (milestone 5). Nothing else is started
-//! by the runtime, so what init links is all that any component can do.
+//! [`squire_link`]), and runs them. Nothing else is started by the runtime,
+//! so what init links is all that any component can do.
 //!
-//! Init can also link a driver to a device (milestone 8): the device's
-//! registers and interrupt line, through `squire:hw/device` (see
-//! [`devices`]), or a virtio device, whose queues and DMA memory the kernel
-//! owns, through `squire:virtio/device` (see [`virtio`]). The driver's
-//! import says which device it is for, and gets no other. And it says what happens when an instance traps: the
-//! instance is gone, the call that trapped fails (its caller gets an error
-//! where the function has one), and the instance stays stopped or a fresh
-//! one takes its place, up to [`MAX_RESTARTS`] times a minute.
+//! Init can also link a driver to a device: the device's registers and
+//! interrupt line, through `squire:hw/device` (see [`devices`]), or a virtio
+//! device, whose queues and DMA memory the kernel owns, through
+//! `squire:virtio/device` (see [`virtio`]). The driver's import says which
+//! device it is for, and gets no other. And it says what happens when an
+//! instance traps: the instance is gone, the call that trapped fails (its
+//! caller gets an error where the function has one), and the instance stays
+//! stopped or a fresh one takes its place, up to [`MAX_RESTARTS`] times a
+//! minute.
 //!
-//! All of it runs as tasks on the kernel's scheduler (milestone 6). Every
-//! call into WebAssembly is async: a guest gives the CPU back when it waits
-//! (for a timer, or for a busy component it calls) and when the timer
-//! interrupt advances the engine's epoch, so guests that never wait share
-//! the CPU too. Init can spawn an instance's `run` as a task of its own,
-//! which keeps running after init is done.
+//! All of it runs as tasks on the kernel's scheduler. Every call into
+//! WebAssembly is async: a guest gives the CPU back when it waits (for a
+//! timer, or for a busy component it calls) and when the timer interrupt
+//! advances the engine's epoch, so guests that never wait share the CPU
+//! too. Init can spawn an instance's `run` as a task of its own, which
+//! keeps running after init is done.
 
 #![no_std]
 
@@ -70,7 +71,7 @@ use core::future::Future;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use squire_link::Links;
 use squire_sched::Handle;
-use wasmtime::component::{Accessor, Component, HasSelf, Linker};
+use wasmtime::component::{Accessor, Component, ComponentType, HasSelf, Linker, Lower};
 use wasmtime::{
     Engine, ResourceLimiter, Result, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, bail,
 };
@@ -183,6 +184,10 @@ pub const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
 
 /// The launcher interface, which the kernel provides.
 pub const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
+
+/// What a component can ask about its own links (`wit/link.wit`): the kernel
+/// gives it to each one that imports it.
+pub const LINK: &str = "squire:link/optional@0.1.0";
 
 /// The device interface, which the kernel provides with a device.
 pub const DEVICE: &str = "squire:hw/device@0.1.0";
@@ -371,6 +376,9 @@ struct Guest {
     /// Set when someone stops it: the next timer tick while it runs traps
     /// it.
     stop: Arc<core::sync::atomic::AtomicBool>,
+    /// Its optional imports, and why each was not there as it started, if it
+    /// was not.
+    optional: Vec<(String, Option<Missing>)>,
     /// Its launcher, if it is linked to one.
     launcher: Option<launch::Launcher>,
     /// Where the lines it prints go, if not to the console.
@@ -394,6 +402,7 @@ impl Guest {
             scheduler: scheduler.clone(),
             timers: Arc::default(),
             stop: Arc::default(),
+            optional: Vec::new(),
             launcher: None,
             output: None,
         }
@@ -484,24 +493,56 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
     }
 }
 
-/// Link the import `name` to `device`, which is in `slot` of the guest's, in
-/// `linker`: `squire:hw/device` or `squire:virtio/device`, whichever the
-/// device provides.
+/// Why an optional import is not there, as `wit/link.wit` has it.
+#[derive(Clone, Debug, PartialEq, Eq, ComponentType, Lower)]
+#[component(variant)]
+enum Missing {
+    #[component(name = "no-provider")]
+    NoProvider,
+    #[component(name = "unsupported")]
+    Unsupported(String),
+    #[component(name = "failed")]
+    Failed(String),
+}
+
+impl Guest {
+    /// Why its import `name` is not there, if it is not.
+    fn missing(&self, name: &str) -> Option<&Missing> {
+        let import = self.optional.iter().find(|(import, _)| *import == name);
+        import.and_then(|(_, missing)| missing.as_ref())
+    }
+}
+
+/// Link [`LINK`] in `linker`.
+fn link_optional(linker: &mut Linker<Guest>) -> Result<()> {
+    type Store<'a> = wasmtime::StoreContextMut<'a, Guest>;
+    let mut link = linker.instance(LINK)?;
+    link.func_wrap("is-available", |store: Store<'_>, (name,): (String,)| {
+        Ok((store.data().missing(&name).is_none(),))
+    })?;
+    link.func_wrap(
+        "why-missing",
+        |store: Store<'_>, (name,): (String,)| match store.data().missing(&name) {
+            Some(why) => Ok((why.clone(),)),
+            None => bail!("{name} is not missing"),
+        },
+    )
+}
+
+/// Link the import `name`, of `interface`, to the device in `slot` of the
+/// guest's, in `linker`: `squire:hw/device` or `squire:virtio/device`.
 fn link_to_device(
     linker: &mut Linker<Guest>,
     name: &str,
-    device: &devices::Device,
+    interface: &str,
     slot: devices::Slot,
 ) -> Result<()> {
     use capabilities::named_imports::squire::{hw, virtio};
     let linker = &mut linker.instance(name)?;
-    match device.kind {
-        devices::Kind::Registers { .. } => {
-            hw::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
-        }
-        devices::Kind::Virtio { .. } => {
-            virtio::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
-        }
+    match interface {
+        DEVICE => hw::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g),
+        VIRTIO_DEVICE => virtio::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g),
+        _ => bail!("no device provides {interface}"),
     }
 }
 

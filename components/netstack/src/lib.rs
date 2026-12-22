@@ -1,5 +1,4 @@
-//! The network stack: TCP/IP for Squire, as an ordinary component (the
-//! network milestone).
+//! The network stack: TCP/IP for Squire, as an ordinary component.
 //!
 //! It imports a
 //! network driver's `squire:ethernet/link` (Ethernet frames, which init's graph
@@ -7,7 +6,9 @@
 //! TCP sequence numbers from it, and the stack its local ports); it exports
 //! `squire:net/sockets` (`system/net.sq`), TCP connections and UDP sockets
 //! over IPv4, and `squire:net/listen`, connections from outside. It gets its
-//! address from DHCP the first time it is used.
+//! address from DHCP the first time it is used. The driver and entropy
+//! are optional: on a machine without their devices, the stack is there, and
+//! its calls return errors that say what is missing.
 //!
 //! The TCP/IP itself is [smoltcp](https://github.com/smoltcp-rs/smoltcp),
 //! driven by [`stack::Stack`]. Calls that wait for the network are async, and
@@ -46,6 +47,8 @@ wit_bindgen::generate!({
     world: "squire:netstack/netstack",
     generate_all,
 });
+
+squire_optional::imports!("squire:random/entropy@0.1.0", "squire:ethernet/link@0.1.0");
 
 use exports::squire::net::listen::{self, GuestAccepted, GuestListener};
 use exports::squire::net::sockets::{
@@ -171,10 +174,7 @@ impl GuestTcpConnection for Connection {
     }
 
     fn take(&self, max: u32) -> Result<Option<Vec<u8>>, String> {
-        with_stack(|stack| {
-            stack.tcp_arrived(self.0)?;
-            stack.tcp_receive(self.0, max as usize)
-        })
+        net()?.tcp_take(self.0, max as usize)
     }
 
     async fn receive(&self, max: u32) -> Result<Option<Vec<u8>>, String> {

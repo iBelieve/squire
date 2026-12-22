@@ -1,5 +1,5 @@
-//! Virtio devices for driver components (the virtio foundation milestone):
-//! `squire:virtio` (`wit/virtio.wit`) on top of [`squire_virtio`].
+//! Virtio devices for driver components: `squire:virtio` (`wit/virtio.wit`)
+//! on top of [`squire_virtio`].
 //!
 //! A virtio driver gets no registers and no addresses. It allocates
 //! buffers, which it reads and writes by handle; it starts its device with
@@ -262,6 +262,8 @@ impl virtqueue::HostQueue for Guest {
     async fn wait(&mut self, queue: Resource<QueueHandle>) -> Result<virtqueue::Used> {
         let (slot, index) = self.queue(&queue)?;
         let device = self.device(slot)?;
+        let waiting = self.devices[slot.0 as usize].waiting.clone();
+        let _waiting = Waiting::start(device, waiting)?;
         loop {
             self.session(slot)?.acknowledge_interrupt();
             if let Some(used) = self.pop_used(slot, index)? {
@@ -295,11 +297,7 @@ impl<T> virtqueue::HostQueueWithStore<T> for HasSelf<Guest> {
             let waiting = guest.devices[slot.0 as usize].waiting.clone();
             Ok((slot, index, guest.device(slot)?, guest.scheduler.clone(), waiting))
         })?;
-        // Two would mask the line for each other.
-        if waiting.swap(true, Ordering::AcqRel) {
-            bail!("a wait for {} is under way already", device.name);
-        }
-        let _waiting = Waiting { device, waiting };
+        let _waiting = Waiting::start(device, waiting)?;
         let deadline = scheduler.now_ns().saturating_add(timeout_ns);
         loop {
             let used = accessor.with(|mut access| {
@@ -325,11 +323,22 @@ impl<T> virtqueue::HostQueueWithStore<T> for HasSelf<Guest> {
     }
 }
 
-/// A `wait-up-to` under way. When it ends, or the driver goes, the line is
+/// A `wait` or `wait-up-to` under way. When it ends, or the driver goes, the line is
 /// masked: nobody listens to it.
 struct Waiting {
     device: &'static Device,
     waiting: Arc<AtomicBool>,
+}
+
+impl Waiting {
+    /// Fails if there is one for the device: two would mask the line for
+    /// each other.
+    fn start(device: &'static Device, waiting: Arc<AtomicBool>) -> Result<Self> {
+        if waiting.swap(true, Ordering::AcqRel) {
+            bail!("a wait for {} is under way already", device.name);
+        }
+        Ok(Waiting { device, waiting })
+    }
 }
 
 impl Drop for Waiting {

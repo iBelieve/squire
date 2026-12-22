@@ -1,5 +1,4 @@
-// The shell: the commands behind a prompt (milestone 8, and the storage
-// milestone).
+// The shell: the commands behind a prompt.
 //
 // It serves shells (system/shells.sq) to whoever has a terminal: the serial
 // port's (system/terminal.sq), or the SSH server. Each of those gets an

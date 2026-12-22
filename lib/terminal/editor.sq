@@ -66,7 +66,7 @@ pub fn Editor.feed(self, byte: U8) -> Edit {
     match self.escape {
         Outside => self.edit(code, after_cr),
         Started => {
-            self.escape = if byte == u8('[') || byte == u8('O') { Sequence } else { Outside }
+            self.escape = if byte == '[' || byte == 'O' { Sequence } else { Outside }
             Nothing
         }
         Sequence => {

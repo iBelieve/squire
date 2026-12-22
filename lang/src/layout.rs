@@ -110,7 +110,7 @@ pub fn functions(name: &str, order: Order, fields: &[Field]) -> String {
                 let len = end - start;
                 format!(
                     "assert(self.{field}.len() == {len}, \"{name}.{field} takes {len} bytes, not {{self.{field}.len()}}\"); \
-                     for i in 0..{len} {{ raw[at + {start} + i] = self.{field}[i] }}"
+                     raw.set_bytes(at + {start}, self.{field})"
                 )
             }
             Holds::Number(_) => format!("raw.set_{order}(at + {start}, self.{field})"),
