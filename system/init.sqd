@@ -6,6 +6,7 @@
 // tools/mkimage/src/wiring.rs for the rules.
 start shell {
     give Launcher
+    give Power
     give Zones
 
     allow "example.com"

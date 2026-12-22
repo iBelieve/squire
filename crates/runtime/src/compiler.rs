@@ -28,8 +28,8 @@ use crate::cache::{self, Cache};
 use crate::precompiled::Precompiled;
 use crate::shared::{self, Modules};
 use crate::{
-    BACKGROUND_COMPILER_MEMORY, BackgroundTask, COMPILER_MEMORY, Guest, OPTIMIZE_MAX_BYTES, Platform, limits,
-    log, preempt_on_tick, preemptions,
+    BACKGROUND_COMPILER_MEMORY, COMPILER_MEMORY, Guest, OPTIMIZE_MAX_BYTES, Platform, SaveTask, limits, log,
+    preempt_on_tick, preemptions,
 };
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -638,11 +638,7 @@ impl Optimizer {
         if !background.working {
             background.working = true;
             let shared = self.shared.clone();
-            let task = BackgroundTask::start();
-            self.shared.scheduler.spawn(async move {
-                optimize(shared).await;
-                drop(task);
-            });
+            self.shared.scheduler.spawn(optimize(shared));
         }
     }
 
@@ -803,7 +799,7 @@ impl Shared {
         saving.busy = true;
         drop(saving);
         let shared = self.clone();
-        let task = BackgroundTask::start();
+        let task = SaveTask::start();
         self.scheduler.spawn(async move {
             let _task = task;
             loop {

@@ -53,6 +53,7 @@ mod bindings {
             "../../wit/hw.wit",
             "../../wit/virtio.wit",
             "../../wit/launch.wit",
+            "../../wit/power.wit",
             "../../wit/init.wit",
         ],
         world: "squire:init/init",
