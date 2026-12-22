@@ -30,8 +30,12 @@ pub(super) fn helper(
     let index = c.m.add_func(func_ty);
     c.helpers.insert((kind, ty.clone()), index);
     let mut f = FnGen::new(std::rc::Rc::new([]), params, Ty::Nil, false);
+    f.name = match ty {
+        Ty::Nil => kind.to_string(),
+        ty => format!("{kind}<{ty}>"),
+    };
     make(c, &mut f)?;
-    c.m.define_func(index, f.finish()?);
+    f.define(c, index)?;
     Ok(index)
 }
 
@@ -1474,8 +1478,9 @@ fn helper_typed(
     c.helpers.insert((kind, ty.clone()), index);
     let anyref = ValType::Ref(wasm_encoder::RefType::ANYREF);
     let mut f = FnGen::new(std::rc::Rc::new([]), vec![anyref], Ty::Nil, false);
+    f.name = format!("{kind}<{ty}>");
     make(c, &mut f)?;
-    c.m.define_func(index, f.finish()?);
+    f.define(c, index)?;
     Ok(index)
 }
 

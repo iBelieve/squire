@@ -3762,6 +3762,56 @@ fn a_list_that_can_change_moves_to_its_new_name() {
             "fn f(xs: List<Int>) -> Int { xs.len() + list(xs).len() + g(xs) }\nfn g(xs: List<Int>) -> Int { xs[0] }",
             "g : fn(List<Int>) -> Int",
         ),
+        // Only a list that gets a name moves: one a branch only gives
+        // to be read stays where it is.
+        (
+            "fn f(c: Bool) -> Int { var xs = [1]; xs.push(2); var ys = [3]; ys.push(4); (if c { xs } else { ys }).len() + xs.len() }",
+            "f : fn(Bool) -> Int",
+        ),
+        (
+            "fn f(c: Bool, xs: List<Int>, ys: List<Int>) -> Int { print(if c { xs } else { ys }); xs.len() }",
+            "f : fn(Bool, List<Int>, List<Int>) -> Int",
+        ),
+        (
+            "fn f(c: Bool) -> List<Int> { var xs = [1]; xs.push(2); let r = if c { xs } else { [] }; xs.push(3); r }",
+            "type error: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)",
+        ),
+        // x op= v only reads v.
+        (
+            "fn f(c: Bytes) -> Int { var a = bytes(1); a[0] = 1; var d = bytes(2); d[0] = 2; a += d; a += c; d[1] = 3; a.len() + d.len() }",
+            "f : fn(Bytes) -> Int",
+        ),
+        // A move a continue goes round again from is a move in a loop.
+        (
+            "fn f() -> List<List<Int>> { var rows = []; var row = [1]; for x in 0..3 { if x < 2 { rows.push(row); continue }; row = [x] }; rows }",
+            "type error: row is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after",
+        ),
+        (
+            "fn f() -> List<List<Int>> { var rows = []; var row = [1]; for x in 0..3 { if x < 2 { rows.push(row); row = []; continue }; row = [x] }; rows }",
+            "f : fn() -> List<List<Int>>",
+        ),
+        // A function using a lent list may run during the call, but not be
+        // kept.
+        (
+            "fn f(xs: List<Int>) -> fn() -> Int { fn() -> Int { xs.len() } }",
+            "type error: this function uses xs, a list lent to the function around it, so it cannot be kept or given a second name: copy the list first (let copy = list(xs)) and use the copy in it",
+        ),
+        (
+            "fn f(xs: List<Int>) -> fn() -> Int { let g = fn() -> Int { xs.len() }; g }",
+            "type error: this function uses xs, a list lent to the function around it, so it cannot be kept or given a second name: copy the list first (let copy = list(xs)) and use the copy in it",
+        ),
+        (
+            "fn f(xs: List<Int>) -> fn() -> Int { fn g() -> Int { xs.len() }\ng }",
+            "type error: line 2: this function uses xs, a list lent to the function around it, so it cannot be kept or given a second name: copy the list first (let copy = list(xs)) and use the copy in it",
+        ),
+        (
+            "fn f(xs: List<Int>, ys: List<Int>) -> Int { let g = fn(y: Int) -> Int { y + xs.len() }; ys.iter().map(fn(y) { y * xs.len() }).sum() + g(1) }",
+            "f : fn(List<Int>, List<Int>) -> Int",
+        ),
+        (
+            "fn f(xs: List<Int>) -> fn() -> Int { let copy = list(xs); fn() -> Int { copy.len() } }",
+            "f : fn(List<Int>) -> fn() -> Int",
+        ),
         // The session's globals keep their lists.
         (
             "var out = [1]\nlet r = Foo { items: out }",

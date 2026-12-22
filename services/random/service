@@ -1,0 +1,2 @@
+# Random bytes, from the machine's entropy device.
+provides entropy

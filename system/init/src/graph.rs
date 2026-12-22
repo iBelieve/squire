@@ -321,9 +321,10 @@ mod tests {
 
     #[test]
     fn keep_compiled_names_an_instance() {
-        let graph =
-            parse("component store = system/store.wasm\ninstance store = store\nkeep-compiled store\n")
-                .unwrap();
+        let graph = parse(
+            "component store = services/storage/store.wasm\ninstance store = store\nkeep-compiled store\n",
+        )
+        .unwrap();
         assert_eq!(graph.steps[2].kind, StepKind::KeepCompiled { instance: "store" });
         assert_eq!(
             error("keep-compiled store\n"),
@@ -339,7 +340,7 @@ mod tests {
     fn parses_every_kind_of_step() {
         let graph = parse(
             "# services\n\
-             component pong = services/pong.wasm\n\
+             component pong = apps/pong.wasm\n\
              component ping = apps/ping.wasm   # an app\n\
              component both = compose ping pong\n\
              \n\
@@ -363,7 +364,7 @@ mod tests {
                     2,
                     &StepKind::Component {
                         name: "pong",
-                        source: Source::File("services/pong.wasm")
+                        source: Source::File("apps/pong.wasm")
                     }
                 ),
                 (

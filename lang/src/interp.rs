@@ -653,7 +653,7 @@ impl Interp {
             result = match &stmt.kind {
                 // The block's value moves out of it.
                 StmtKind::Expr(expr) if i + 1 == block.stmts.len() => {
-                    self.line.set(stmt.line);
+                    self.line.set(stmt.pos.line);
                     self.take(expr, env).await
                 }
                 // A resource made and not kept ends here.
@@ -817,7 +817,7 @@ impl Interp {
     }
 
     async fn stmt(&self, stmt: &Stmt, env: Option<Env>) -> Eval {
-        self.line.set(stmt.line);
+        self.line.set(stmt.pos.line);
         let env = &env;
         match &stmt.kind {
             StmtKind::Expr(expr) => self.expr(expr, env).await,
@@ -836,7 +836,7 @@ impl Interp {
                 // As a match: taking apart a lent variable (or a global,
                 // in a block) lends its parts; the top level takes it.
                 let lends = env.is_some()
-                    && match value {
+                    && match &value.node {
                         Expr::Var(name) => !is_owned(name, env),
                         value => is_place(value),
                     };
@@ -1433,7 +1433,7 @@ impl Interp {
             Expr::Match(subject_expr, arms) => {
                 // A match on a field, a global or a lent variable only
                 // looks: what it names is lent to the arm.
-                let lends = match &**subject_expr {
+                let lends = match &subject_expr.node {
                     Expr::Var(name) => !is_owned(name, env),
                     expr => is_place(expr),
                 };
@@ -1455,7 +1455,7 @@ impl Interp {
                             drop(subject);
                             self.drop_all(unbound)?;
                         }
-                        self.line.set(arm.line);
+                        self.line.set(arm.pos.line);
                         let scope = Some(scope);
                         let mut value = self.take(&arm.body, &scope).await;
                         if !matches!(value, Err(Flow::Error(_)))
@@ -1485,12 +1485,12 @@ impl Interp {
     async fn eval_call(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
             Expr::Call(callee, args, new) => {
-                let args: Vec<&Expr> = args.iter().collect();
+                let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
                 let new = new.borrow().clone();
                 if let Some(f) = new {
                     return self.call_global(&f, &args, env).await;
                 }
-                match &**callee {
+                match &callee.node {
                     Expr::Var(name) => self.call_named(name, &args, env).await?,
                     callee => {
                         let f = self.expr(callee, env).await?;
@@ -1513,7 +1513,7 @@ impl Interp {
                 if !matches!(chosen, Callee::Static(_)) {
                     all.push(receiver);
                 }
-                all.extend(args.iter());
+                all.extend(args.iter().map(|a| &a.node));
                 match chosen {
                     Callee::Method(f) | Callee::Static(f) => self.call_global(&f, &all, env).await?,
                     Callee::Builtin => {
@@ -1830,7 +1830,7 @@ impl Interp {
                 if e.frames.len() < 8 {
                     let name = def.name.as_deref().unwrap_or("fn");
                     e.frames
-                        .push(format!("{name} line {}", e.line.saturating_sub(def.line) + 1));
+                        .push(format!("{name} line {}", e.line.saturating_sub(def.pos.line) + 1));
                 }
                 e.line = caller_line;
                 Err(Flow::Error(e))

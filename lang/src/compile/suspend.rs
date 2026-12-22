@@ -261,7 +261,7 @@ impl FnGen {
             return suspends(&self.concrete(ty));
         }
         let (name, first) = match e {
-            Expr::Call(callee, args, _) => match &**callee {
+            Expr::Call(callee, args, _) => match &callee.node {
                 Expr::Var(name) => (name.clone(), args.first()),
                 callee => return suspends(&self.ty(c, callee)),
             },
@@ -738,6 +738,7 @@ fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item: ValType) -> Result<u32, S
     c.helpers.insert(("run task", f.clone()), index);
     let task = reference(rt::ty::task);
     let mut g = FnGen::new(std::rc::Rc::new([]), vec![task], Ty::Nil, false);
+    g.name = format!("run task<{f}>");
     let (clo, value, results) = (
         g.local(reference(p.closure.0)),
         g.local(item),
@@ -783,7 +784,7 @@ fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item: ValType) -> Result<u32, S
     g.emit(I::ArraySet(p.out.1));
     g.emit(I::LocalGet(0));
     g.emit(I::Call(rt::func::child_done));
-    c.m.define_func(index, g.finish()?);
+    g.define(c, index)?;
     Ok(index)
 }
 

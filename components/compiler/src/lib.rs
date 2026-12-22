@@ -21,6 +21,8 @@
 #[cfg(target_family = "wasm")]
 mod runtime_hooks;
 
+mod ids;
+
 use cranelift_codegen::timing::{self, Pass, Profiler};
 use std::any::Any;
 
@@ -81,12 +83,15 @@ fn engine(tier: Tier, target: &str) -> Result<wasmtime::Engine, String> {
 }
 
 /// Plug the exports of `plugs` into the imports of `socket`, with
-/// `wac-graph` (as `wac plug` does).
+/// `wac-graph` (as `wac plug` does). The imports left open stay for what
+/// they were for ([`ids`]).
 fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
     use wac_graph::{CompositionGraph, EncodeOptions, types::Package};
 
     let mut graph = CompositionGraph::new();
+    let mut parts = Vec::new();
     let mut register = |name: &str, bytes: Vec<u8>| {
+        parts.push(ids::of(&bytes).map_err(|e| format!("{name}: {e}"))?);
         let package = Package::from_bytes(name, None, bytes, graph.types_mut())
             .map_err(|e| format!("{name}: {e:#}"))?;
         graph
@@ -100,7 +105,8 @@ fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
         .map(|(i, bytes)| register(&format!("plug {i}"), bytes))
         .collect::<Result<Vec<_>, _>>()?;
     wac_graph::plug(&mut graph, plugs, socket).map_err(|e| chain(&e))?;
-    graph.encode(EncodeOptions::default()).map_err(|e| chain(&e))
+    let composed = graph.encode(EncodeOptions::default()).map_err(|e| chain(&e))?;
+    ids::keep(&composed, &parts)
 }
 
 /// An error and its causes, as one message.
@@ -175,6 +181,43 @@ mod tests {
             world.imports.keys().collect::<Vec<_>>(),
             ["shared-module-sha256-x00ff"]
         );
+    }
+
+    #[test]
+    fn composing_keeps_what_imports_are_for() {
+        let log = r#"(import "test:x/log" "#;
+        let on = |id: &str| SOCKET.replace(log, &format!("{log}(external-id \"{id}\") "));
+        let plug = |id: &str| {
+            let import = format!(r#"(component (import "test:x/log" {id} (instance (export "log" (func))))"#);
+            PLUG.replacen("(component", &import, 1)
+        };
+        let log_id = |wasm: &[u8]| super::ids::of(wasm).unwrap()["test:x/log"].clone();
+
+        let composed = compose(wasm(&on("virtio:rng")), vec![wasm(PLUG)]).unwrap();
+        assert_eq!(log_id(&composed).as_deref(), Some("virtio:rng"));
+        Package::from_bytes("composed", None, composed, &mut Types::default()).unwrap();
+        // A plug's, too.
+        let import = r#"(component (import "tablet" (implements "test:x/log") (external-id "virtio:input")
+            (instance (export "log" (func))))"#;
+        let named = PLUG.replacen("(component", import, 1);
+        let composed = compose(wasm(SOCKET), vec![wasm(&named)]).unwrap();
+        assert_eq!(log_id(&composed), None);
+        assert_eq!(
+            super::ids::of(&composed).unwrap()["tablet"].as_deref(),
+            Some("virtio:input")
+        );
+
+        // One import of the result cannot be for two things.
+        let same = plug(r#"(external-id "virtio:rng")"#);
+        let composed = compose(wasm(&on("virtio:rng")), vec![wasm(&same)]).unwrap();
+        assert_eq!(log_id(&composed).as_deref(), Some("virtio:rng"));
+        let err = compose(wasm(&on("virtio:blk")), vec![wasm(&same)]).unwrap_err();
+        assert_eq!(
+            err,
+            "two of the components import test:x/log, one for virtio:blk and one for virtio:rng"
+        );
+        let err = compose(wasm(SOCKET), vec![wasm(&same)]).unwrap_err();
+        assert!(err.contains("one for nothing in particular"), "{err}");
     }
 
     #[test]

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Squire REPL</title>
+  <meta name="description" content="Try the Squire language in your browser: a statically typed REPL, and a compiler to WebAssembly GC, running as WebAssembly.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Squire</h1>
+    <p>
+      The language of <a href="https://github.com/iBelieve/squire">Squire OS</a>, statically typed, with familiar syntax.
+      This is the same language component the OS runs, compiled to WebAssembly and running in your browser.
+    </p>
+  </header>
+  <div role="tablist" aria-label="Mode" class="tabs">
+    <button type="button" role="tab" id="tab-repl" aria-controls="panel-repl" aria-selected="true">REPL</button>
+    <button type="button" role="tab" id="tab-compile" aria-controls="panel-compile" aria-selected="false" tabindex="-1">Compile to WebAssembly</button>
+  </div>
+
+  <section id="panel-repl" role="tabpanel" aria-labelledby="tab-repl" class="panel">
+    <nav aria-label="Examples">
+      <span>Try:</span>
+      <button type="button" data-example="functions">Functions</button>
+      <button type="button" data-example="lists">Lists</button>
+      <button type="button" data-example="records">Records and enums</button>
+      <button type="button" data-example="errors">Errors as values</button>
+      <button type="button" data-example="live">Live redefinition</button>
+      <span class="spacer"></span>
+      <button type="button" id="share">Copy link</button>
+      <button type="button" id="clear">Clear</button>
+    </nav>
+    <main id="terminal">
+      <div id="output" role="log" aria-live="polite"></div>
+      <form id="line">
+        <label id="prompt" for="input">sq&gt; </label>
+        <div class="code-input">
+          <pre class="code-view" aria-hidden="true"></pre>
+          <textarea id="input" rows="1" spellcheck="false" autocomplete="off" autocapitalize="off" autofocus
+            aria-describedby="keys"></textarea>
+        </div>
+      </form>
+      <p id="busy" hidden>Running… <button type="button" id="stop">Stop</button></p>
+    </main>
+    <footer id="keys">
+      Enter runs, Shift+Enter adds a line, ↑ and ↓ go through history, Esc drops unfinished code.
+      <code>:help</code> lists the language and its commands.
+    </footer>
+  </section>
+
+  <section id="panel-compile" role="tabpanel" aria-labelledby="tab-compile" class="panel" hidden>
+    <nav aria-label="Compiler">
+      <label>Program:
+        <select id="program-example">
+          <option value="fib">Fibonacci</option>
+          <option value="shapes">Records and enums</option>
+          <option value="closures">Closures</option>
+          <option value="generics">Generics</option>
+        </select>
+      </label>
+      <button type="button" id="compile" class="primary">Compile</button>
+      <label class="check"><input type="checkbox" id="show-runtime"> Show the runtime</label>
+      <span class="spacer"></span>
+      <button type="button" id="share-program">Copy link</button>
+      <button type="button" id="download" disabled>Download .wasm</button>
+    </nav>
+    <div class="split">
+      <div class="pane">
+        <div class="pane-title">program.sq</div>
+        <div class="code-input editor">
+          <pre class="code-view" aria-hidden="true"></pre>
+          <textarea id="program" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off"
+            aria-label="Squire program" aria-describedby="compile-keys"></textarea>
+        </div>
+      </div>
+      <div class="pane">
+        <div class="pane-title"><span>program.wat</span> <span id="compile-stats"></span></div>
+        <pre id="wat" class="wat" tabindex="0" aria-label="The compiled module, as WebAssembly text" aria-live="polite"></pre>
+      </div>
+    </div>
+    <footer id="compile-keys">
+      Ctrl+Enter (⌘+Enter) compiles. The compiler turns the program into a WebAssembly component with GC,
+      the same one <code>squire build</code> makes on Squire OS; this shows its core module as text, without the runtime
+      every program carries unless you ask for it.
+    </footer>
+  </section>
+</body>
+</html>
