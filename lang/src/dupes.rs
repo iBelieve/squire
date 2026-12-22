@@ -728,6 +728,13 @@ impl Items<'_> {
                     self.pattern(inner);
                 }
             }
+            Pattern::Fields(p) => {
+                self.label(format!("fields pattern {} {} {}", p.name, p.fields.len(), p.rest));
+                for (field, pattern) in &p.fields {
+                    self.label(format!("field {field}"));
+                    self.pattern(pattern);
+                }
+            }
             Pattern::Tuple(parts) => {
                 self.label(format!("tuple pattern {}", parts.len()));
                 for part in parts {
