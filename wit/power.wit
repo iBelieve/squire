@@ -3,9 +3,9 @@ package squire:power@0.1.0;
 /// Turning the machine off and starting it again. A capability the kernel
 /// provides, like the launcher; init's graph gives it only to the shell.
 interface power {
-  /// Power the machine off once the work in the background is done, such as
-  /// saving compiled code, as pressing its power button does. This returns
-  /// right away. An error if the machine cannot.
+  /// Power the machine off once the code the kernel has compiled is on disk, as
+  /// pressing its power button does. This returns right away, and nothing
+  /// else is waited for: what components hold only in memory is lost. An error if the machine cannot.
   off: func() -> result<_, string>;
 
   /// The same, but start the machine again.

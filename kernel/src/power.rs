@@ -1,8 +1,8 @@
 //! Powering the machine off and starting it again: through PSCI if the
 //! firmware has it (`psci.rs`), else through a Raspberry Pi's power manager
 //! (`restart.rs`). A component linked to `squire:power/power` asks for it
-//! with [`request`], and the kernel's own task (`main.rs`) does it once the
-//! work in the background is done.
+//! with [`request`], and the kernel's own task (`main.rs`) does it once
+//! compiled code is saved.
 
 use crate::{psci, restart};
 use core::sync::atomic::{AtomicU8, Ordering};

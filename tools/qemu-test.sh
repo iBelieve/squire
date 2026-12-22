@@ -60,8 +60,8 @@
 # the start.
 #
 # When a machine is through, the test presses its power button (QMP's
-# system_powerdown), and the kernel powers off as soon as the work in the
-# background is done: what it optimized is on disk. It also powers off on
+# system_powerdown), and the kernel powers off as soon as the code it
+# has compiled is on disk. It also powers off on
 # panic, and by itself after `test-exit-after` seconds, which is only a
 # limit. After QEMU powers off, e2fsck checks the disk (and, with
 # SQUIRE_TEST_MOUNT=1 and sudo, Linux mounts the shell machine's and checks
@@ -245,7 +245,7 @@ wait_for_match() {
 }
 
 # Press the machine's power button through QEMU's QMP socket: the kernel
-# powers off once the work in the background is done. If that fails, the
+# powers off once compiled code is saved. If that fails, the
 # kernel still powers off after `test-exit-after`, only later.
 press_power_button() {
     python3 - "$typing/qmp.sock" <<'PY' >/dev/null || echo "could not press the power button (QMP)" >&2
@@ -428,9 +428,11 @@ demos_typist() {
     press_power_button
 }
 
-# On the tests' machine there is nothing to type.
+# On the tests' machine there is nothing to type. The kernel does not wait
+# for the background compiler before it powers off, so this does.
 tests_typist() {
     wait_for_match "^wasm: init failed: " || return 0
+    wait_for_match "^wasm: optimized [^ ]+ in the background in [0-9]+ ms" || return 0
     touch "$typing/done"
     press_power_button
 }
@@ -448,7 +450,7 @@ bare_typist() {
     printf 'reboot\r'
     wait_for_line "Squire shell. Type help for the commands." 2 || return 0
     printf 'shutdown\r'
-    wait_for_line "shell: powering off once the work in the background is done" || return 0
+    wait_for_line "shell: powering off once compiled code is saved" || return 0
     touch "$typing/done"
 }
 
@@ -918,7 +920,7 @@ first_boot() {
         -netdev "user,id=testnet" -device "virtio-net-device,netdev=testnet"
     check_disk
     expect_in_order "${expected_boot[@]}" "$@" \
-        "power button: powering off once the work in the background is done" "ran " "test run complete"
+        "power button: powering off once compiled code is saved" "ran " "test run complete"
     serial=$(tr -d '\r' <"$log")
     grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 code\)" <<<"$serial" ||
         fail "expected the native compiler"
@@ -928,7 +930,7 @@ first_boot() {
     has_line "[store] opened the disk (256 MiB)" || fail "expected the store to open the disk"
     has_line "Squire shell. Type help for the commands." || fail "expected the shell's greeting"
     # How long the kernel ran after init: until the test pressed the power
-    # button and the work in the background was done.
+    # button and compiled code was saved.
     ran=$(sed -nE 's/^ran ([0-9]+)s after init \([0-9]+ timer interrupts, [0-9]+ preemptions\)$/\1/p' <<<"$serial")
     [[ -n "$ran" ]] || fail "expected how long the kernel ran after init in its last line"
     ((ran < seconds)) || fail "the kernel ran all ${seconds}s after init: the power button did not power it off"
@@ -1025,7 +1027,7 @@ shell_machine() {
         "wasm: hello (" \
         "[hello] hello, again!" \
         "hello finished" \
-        "power button: powering off once the work in the background is done" \
+        "power button: powering off once compiled code is saved" \
         "test run complete"
     serial=$(tr -d '\r' <"$log")
     check_precompiled
@@ -1165,9 +1167,9 @@ bare_machine() {
         has_line "$want" 2 || fail "expected \"$want\" in both boots"
     done
     expect_in_order "hello from squire" \
-        "shell: restarting once the work in the background is done" "test run complete, restarting" \
+        "shell: restarting once compiled code is saved" "test run complete, restarting" \
         "hello from squire" \
-        "shell: powering off once the work in the background is done" "test run complete, powering off"
+        "shell: powering off once compiled code is saved" "test run complete, powering off"
     check_failures ""
     ran=$(sed -nE 's/^ran ([0-9]+)s after init .*/\1/p' <<<"$serial" | tail -n 1)
     ((ran < seconds)) || fail "the kernel ran all ${seconds}s after init: shutdown did not power it off"

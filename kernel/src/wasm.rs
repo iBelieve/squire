@@ -253,7 +253,7 @@ impl Platform for Kernel {
         }
         crate::power::request(change);
         println!(
-            "{}: {} once the work in the background is done",
+            "{}: {} once compiled code is saved",
             Untrusted(asker),
             change.doing()
         );

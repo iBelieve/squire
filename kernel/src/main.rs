@@ -23,10 +23,10 @@
 //!   powering off, the kernel prints what the timer did meanwhile.
 //!
 //! The power button (QEMU's `system_powerdown`) powers the machine off once
-//! the work in the background is done: once what the kernel optimized is
-//! on disk, so that the next boot finds it there. A component linked to
-//! `squire:power/power`, as the shell is, can ask for the same, or for a
-//! restart.
+//! what the kernel has compiled is on disk, so that the next boot finds it
+//! there. It does not wait for code that is still being optimized, or for
+//! any component. A component linked to `squire:power/power`, as the shell
+//! is, can ask for the same, or for a restart.
 //!
 //! Words after a lone `--` are arguments for init: the composition graphs to
 //! follow, if not the default `system/boot.graph`.
@@ -174,15 +174,14 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
 }
 
 /// How often the kernel looks at the power button and for requests, and,
-/// once there is one, whether the work in the background is done.
+/// once there is one, whether compiled code is saved.
 const POWER_POLL_NS: u64 = 100_000_000;
 
 /// The kernel's own task, once init has finished: power off or restart once
-/// that was asked for (with the power button, or by a component) and the
-/// work in the background is done (compiled code optimized and on disk), or,
-/// with `test-exit-after`, power off `exit_after` seconds from now at the
-/// latest, while the instances that init spawned keep running. In a test run
-/// it prints what the timer did meanwhile. Until then, the kernel prints
+/// that was asked for (with the power button, or by a component) and
+/// compiled code is saved, or, with `test-exit-after`, power off `exit_after`
+/// seconds from now at the latest, while the instances that init spawned
+/// keep running. In a test run it prints what the timer did meanwhile. Until then, the kernel prints
 /// nothing once init has finished: the console is the shell's.
 async fn change_power_when_asked(scheduler: Handle, exit_after: Option<u64>) {
     let (start_ns, start_ticks) = (scheduler.now_ns(), timer::ticks());
@@ -192,10 +191,10 @@ async fn change_power_when_asked(scheduler: Handle, exit_after: Option<u64>) {
         scheduler.sleep(POWER_POLL_NS).await;
         if power_button::pressed() {
             power::request(PowerChange::Off);
-            println!("power button: powering off once the work in the background is done");
+            println!("power button: powering off once compiled code is saved");
         }
         if let Some(change) = power::requested()
-            && squire_runtime::background_idle()
+            && squire_runtime::compiled_code_is_saved()
         {
             break change;
         }
