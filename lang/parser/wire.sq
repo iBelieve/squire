@@ -15,8 +15,7 @@ use @/parser/File
 use @/tree/{Arg, Arm, CaseDef, CaseName, Expr, Fake, FieldDef, FieldValue, Function, Generic, ImplDef}
 use @/tree/{Integer, Maker, Named, Op, Param, Pattern, Stmt, StmtKind, TraitDef, Type, TypeDef}
 
-/// How many numbers a part of them has, and a few more: far enough from the
-/// most a list holds.
+/// How many numbers a part of them has: fewer than the most a list holds.
 let PART = 1 << 19
 
 pub class Writer {
@@ -38,7 +37,12 @@ pub fn Writer.finish(self) -> (List<List<U32>>, List<Str>, List<Float>) {
     (replace(self.parts, []), replace(self.texts, []), replace(self.floats, []))
 }
 
-fn Writer.put(self, n: U32) { self.numbers.push(n) }
+fn Writer.put(self, n: U32) {
+    if self.numbers.len() == PART {
+        self.parts.push(replace(self.numbers, []))
+    }
+    self.numbers.push(n)
+}
 
 fn Writer.flag(self, b: Bool) { self.put(if b { 1 } else { 0 }) }
 
@@ -68,10 +72,6 @@ fn Writer.float(self, x: Float) {
 }
 
 fn Writer.pos(self, at: Pos) {
-    // Everything that can be there many times has a place.
-    if self.numbers.len() > PART {
-        self.parts.push(replace(self.numbers, []))
-    }
     self.put(at.line)
     self.put(at.col)
 }

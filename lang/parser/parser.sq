@@ -32,7 +32,7 @@
 //          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" [expr {"," expr}] "]" | block
 //          | "fn" "(" params ")" ["->" type] block
 //          | "if" expr block ["else" (block | if)] | "while" expr block
-//          | "for" ["await"] (NAME | tuple) "in" expr block
+//          | "for" ["await"] (NAME | tuple) ["?"] "in" expr block
 //          | case | (NAME | case) "{" {NAME [":" expr] ","} [".." expr] "}"
 //          | "match" expr "{" {pattern ["if" expr] "=>" expr ","} "}"
 // case     = "." NAME | NAME "." NAME                (or the NAME alone, the prelude's)
@@ -65,7 +65,8 @@
 //          | "(" type "," type {"," type} ")"
 // ```
 //
-// `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`.
+// `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`,
+// and `for x? in xs { ... }` is `for item in xs { let x = item?; ... }`.
 use @/lexer/{Tok, Token, Piece, Pos, SyntaxError, lex, lex_code, is_keyword}
 use @/tree/{Arg, Arm, CaseDef, CaseName, Expr, ExprKind, Fake, FieldDef, FieldPattern}
 use @/tree/{FieldValue, Form, Function, Generic, Holds, ImplDef, Integer, Maker, Method, Named, Op, Param}
@@ -77,6 +78,10 @@ let MAX_NESTING = 64
 
 /// Where the last field of a byte layout can end: the most Bytes can hold.
 let MAX_LAYOUT = u64(1 << 20)
+
+/// What a loop calls its item when its body starts by making the program's
+/// own names of it: a name no program can write.
+let LOOP_ITEM = "(item)"
 
 /// A file, parsed: its code, and its `fake`s apart from it.
 pub record File { stmts: List<Stmt>, fakes: List<Fake> }
@@ -582,6 +587,11 @@ fn Parser.type_def(self) -> Result<TypeDef, SyntaxError> {
         if keyword != .Record || generics.len() > 0 {
             return Err(self.wrong("only a plain record, with no type parameters, has a byte layout"))
         }
+        // The checker says so of others, but its functions, which the
+        // compiler parses, use the name.
+        if !is_capital(name) {
+            return Err(self.wrong("type names start with a capital letter: {name} does not"))
+        }
         self.at += 1
     }
     self.expect(.LBrace)?
@@ -853,8 +863,10 @@ fn Parser.function(self) -> Result<Function, SyntaxError> {
         if self.eat(.Dot) {
             is_method = true
             receiver = Some(.Named { name: first, args: generics.iter().map(fn(g) { named_type(g.name) }).to_list() })
-            name = Some("{first}.{self.name()?}")
+            name = Some("{first}.{self.function_name()?}")
             generics = self.type_params(generics)?
+        } else {
+            self.lowercase(first)?
         }
     }
     let params = self.params(method: is_method, need_self: false, named: is_named)?
@@ -863,6 +875,22 @@ fn Parser.function(self) -> Result<Function, SyntaxError> {
     let requires = self.requires()?
     let body = self.block_with(params.iter().map(fn(p) { p.name }).to_list())?
     Ok(Function { name, receiver, generics, params, ret, symmetric, requires, body, at, start, end: self.end() })
+}
+
+/// The name of a method or a trait's function.
+fn Parser.function_name(self) -> Result<Str, SyntaxError> {
+    let name = self.name()?
+    self.lowercase(name)?
+    Ok(name)
+}
+
+/// Fail if a function's name, just before this token, is like a type's or a
+/// case's: `Kind.Folder(x)` makes a case.
+fn Parser.lowercase(self, name: Str) -> Result<Nil, SyntaxError> {
+    if is_capital(name) {
+        return Err(self.wrong("function names start with a lowercase letter, like {char(name.byte_at(0)).to_ascii_lowercase()}{name.byte_slice(start: 1, end: name.byte_len())}"))
+    }
+    Ok(nil)
 }
 
 /// `(params)`. `self` may come first if `method`; it must if `need_self` (a
@@ -1061,7 +1089,7 @@ fn Parser.method(self, owner: Str, receiver: Type, outer: List<Generic>, need_bo
     let start = self.start()
     let at = self.pos()
     self.expect(.Fn)?
-    let name = self.name()?
+    let name = self.function_name()?
     let generics = self.type_params(outer)?
     let params = self.params(method: true, need_self: true, named: false)?
     // A trait's method can't leave its result to inference: no result is Nil.
@@ -1515,8 +1543,7 @@ fn Parser.for_expr(self) -> Result<Expr, SyntaxError> {
     // head, as `for x in await ...`).
     let awaited = self.eat(.Await)
     var unpack: Option<Pattern> = None
-    // A name no program can write, for a pattern's item.
-    var name = "(item)"
+    var name = LOOP_ITEM
     if self.takes_apart(0) {
         let pattern = self.pattern()?
         self.unpacks(pattern)?
@@ -1524,18 +1551,32 @@ fn Parser.for_expr(self) -> Result<Expr, SyntaxError> {
     } else {
         name = self.name()?
     }
+    // `for x? in xs`: each item is a Result, whose Err leaves the function.
+    let tried = self.pos()
+    let tries = self.eat(.Question)
+    let item = if tries { LOOP_ITEM } else { name }
     self.expect(.In)?
     let head = self.head()?
     let items = if awaited { Expr { at: head.at, kind: .Await(head) } } else { head }
+    let stmts = self.block_with([name])?
+    // What the program calls the item, if that is not its name.
+    var value = Expr { at, kind: .Var(item) }
+    if tries {
+        value = Expr { at: tried, kind: .Try(value) }
+    }
+    let first: Option<StmtKind> = match unpack {
+        Some(pattern) => Some(.Unpack { pattern, value }),
+        None if tries => Some(.Let { name, ty: None, value, mutable: false }),
+        None => None,
+    }
     var body: List<Stmt> = []
-    if let Some(pattern) = unpack {
-        let kind = StmtKind.Unpack { pattern, value: Expr { at, kind: .Var(name) } }
+    if let Some(kind) = first {
         body.push(Stmt { at, end: at.line, public: false, kind })
     }
-    for stmt in self.block_with([name])? {
+    for stmt in stmts {
         body.push(stmt)
     }
-    Ok(Expr { at, kind: .For { name, items, body } })
+    Ok(Expr { at, kind: .For { name: item, items, body } })
 }
 
 /// `match x { pattern => value, ... }`, at `match`.

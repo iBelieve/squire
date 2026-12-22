@@ -1,6 +1,7 @@
 //! Which functions can suspend: the checker's effect inference.
 //!
-//! Squire has no `async fn`. A function suspends (waits while other tasks
+//! Squire has no `async fn`, but in an `interface` block, whose functions
+//! have no code to tell from (`crate::export`). A function suspends (waits while other tasks
 //! run) if it calls something that suspends: a built-in like `yield_now`,
 //! an async import of its world, or another function that suspends,
 //! including one it was passed. The checker works this out as it checks,
@@ -53,6 +54,7 @@ struct Node {
 /// A call of a function of this input, whose effect is not known until
 /// its body is checked: its effect parameters' nodes at the call, and the
 /// node of its effect there.
+#[derive(Clone)]
 struct Pending {
     callee: Rc<str>,
     params: Vec<u32>,
@@ -83,7 +85,7 @@ pub struct Solved {
 /// reaching it.
 type Reached = Vec<(Option<Why>, BTreeSet<(Rc<str>, u32)>)>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Effects {
     nodes: Vec<Node>,
     edges: Vec<(u32, u32, Why)>,
