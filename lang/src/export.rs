@@ -416,6 +416,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
         // in it, and the closing brace goes.
         let span = &body[tokens[i].pos..=tokens[open].pos];
         let breaks = "\n".repeat(span.matches('\n').count());
+        let marker = edits.len();
         edits.push((
             tokens[i].pos,
             tokens[open].pos + 1,
@@ -667,7 +668,21 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             }
         }
         edits.push((tokens[close].pos, tokens[close].pos + 1, " ".into()));
-        if block.fns.is_empty() && block.methods.is_empty() && block.served() {
+        let mut its_types = exports
+            .types
+            .iter()
+            .filter(|(_, b)| *b == index)
+            .map(|(t, _)| t)
+            .peekable();
+        let serves = matches!(block.kind, Kind::Serves(_));
+        // Another package's interface can hand out a resource with no
+        // functions, or one with the interface's own name, which is then
+        // the type its functions are static functions of.
+        let only_resources = serves && its_types.peek().is_some();
+        if serves && its_types.any(|t| *t == name) {
+            edits[marker].2 = breaks;
+        }
+        if block.fns.is_empty() && block.methods.is_empty() && block.served() && !only_resources {
             return err(line, &format!("provide {head} has no functions to serve"));
         }
         if matches!(block.kind, Kind::Contract) {

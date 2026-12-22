@@ -2995,6 +2995,34 @@ fn a_provide_block_serves_another_package_s_resources() {
     assert_eq!(res_agree(&source, &steps), res_agree(&res_source(), &steps));
 }
 
+/// So does one of an interface whose resource has the interface's name, or
+/// no functions, as WASI's terminals.
+#[test]
+fn a_provide_block_serves_a_resource_named_as_its_interface() {
+    let (mut resolve, _) = world_wit();
+    let wit = "package test:named@0.1.0;
+interface error {
+  resource error { text: func() -> string; }
+  make: func() -> error;
+}
+interface terminal { resource terminal; }
+";
+    resolve.push_str("named.wit", wit).unwrap();
+    let source = "package test:served@0.1.0
+provide test:named/Error {
+    class Error { text: Str }
+    fn Error.text(self) -> Str { self.text }
+    fn make() -> Error { Error { text: \"no\" } }
+}
+provide test:named/Terminal {
+    class Terminal { number: Int }
+}
+";
+    let file = crate::wit::package_file(source, "served.sq", resolve).unwrap();
+    let core = crate::compile::world_module(&file.desc, &file.names).unwrap();
+    crate::wit::componentize(core, &file.resolve, file.world).unwrap();
+}
+
 /// What such a block can get wrong.
 #[test]
 fn a_provide_block_defines_the_contract_s_resources() {
