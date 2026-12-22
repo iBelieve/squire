@@ -358,7 +358,7 @@ fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a
         }
         Node::Expr(Expr::Block(inner)) => out.push(inner),
         Node::Expr(Expr::If(_, then, _)) => out.push(then),
-        Node::Expr(Expr::While(_, body)) => out.push(body),
+        Node::Expr(Expr::While(_, body) | Expr::WhileLet(_, _, body)) => out.push(body),
         Node::Expr(Expr::For(_, _, body)) => out.push(body),
         _ => {}
     });
@@ -428,6 +428,9 @@ impl Names {
                 Node::Stmt(StmtKind::Fn(def)) => locals.extend(def.name.clone()),
                 Node::Expr(Expr::For(name, ..)) => {
                     locals.insert(name.clone());
+                }
+                Node::Expr(Expr::WhileLet(pattern, ..)) => {
+                    locals.extend(pattern.names().into_iter().cloned());
                 }
                 Node::Expr(Expr::Match(_, arms)) => {
                     for arm in arms {
@@ -673,6 +676,12 @@ impl Items<'_> {
             Expr::While(cond, body) => {
                 self.label("while");
                 self.expr(cond);
+                self.block(body);
+            }
+            Expr::WhileLet(pattern, value, body) => {
+                self.label("while let");
+                self.expr(value);
+                self.pattern(pattern);
                 self.block(body);
             }
             Expr::For(name, iter, body) => {

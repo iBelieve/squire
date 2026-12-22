@@ -66,6 +66,9 @@ pub enum Expr {
     Block(Block),
     If(Box<At<Expr>>, Block, Option<Box<At<Expr>>>),
     While(Box<At<Expr>>, Block),
+    /// `while let pattern = value { ... }`: works out the value each time
+    /// round, and ends the first time it does not fit the pattern.
+    WhileLet(Box<At<Pattern>>, Box<At<Expr>>, Block),
     For(Rc<str>, Box<At<Expr>>, Rc<Block>),
     Fn(Rc<FnDef>),
     /// `"a {x} b"`.
@@ -708,7 +711,7 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
                 go(otherwise, visit);
             }
         }
-        Expr::While(cond, body) => {
+        Expr::While(cond, body) | Expr::WhileLet(_, cond, body) => {
             go(cond, visit);
             walk(body, into_fns, visit);
         }

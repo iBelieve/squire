@@ -203,3 +203,23 @@ fn send(b: Bytes, name: Str) {
 }
 let both = await at_once([fn() { await send(bytes("abcd"), "one") }, fn() { await send(bytes("xy"), "two") }])
 print(both.len())
+---
+// What a match's arm owns and gave away before it suspends stays given
+// away, and what its pattern does not name ends once.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn open(n: Str) -> Option<(File, File, File)> {
+    Some((File { name: "x{n}" }, File { name: "y{n}" }, File { name: "z{n}" }))
+}
+fn work(n: Str) {
+    match open(n) {
+        Some((x, y, _)) => {
+            drop(x)
+            await yield_now()
+            print("back", y.name)
+            await yield_now()
+        }
+        None => {}
+    }
+}
+await at_once([fn() { await work("1") }, fn() { await work("2") }])

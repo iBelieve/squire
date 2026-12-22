@@ -697,6 +697,14 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "endless-while-let",
+        title: "a while let whose pattern always fits",
+        explain: "while let ends the first time its value does not fit the pattern, so a pattern that fits\n\
+                  every value never ends it. Match a case, or use while true.\n\n\
+                  while let Some(part) = body.read()? { print(part) }",
+        patterns: &["so the while let would never end"],
+    },
+    Code {
         name: "control-flow",
         title: "return, break or continue in the wrong place",
         explain: "return is for functions, break and continue for loops.",

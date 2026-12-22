@@ -433,7 +433,7 @@ struct LoopMoves {
     outside: usize,
     /// What was moved as it started.
     before: Moved,
-    /// What was moved where a `break` leaves it.
+    /// What was moved where it can end.
     at_breaks: Moved,
 }
 
@@ -4330,8 +4330,8 @@ impl Checker {
 
     /// Check a loop's body: it must not move what was defined outside it,
     /// which it would move again the next time round.
-    /// `endless` is a loop only a `break` ends (`while true`).
-    fn loop_body(&mut self, endless: bool, body: impl FnOnce(&mut Self) -> Checked<()>) -> Checked<()> {
+    /// `body` notes where the loop can end ([`Self::loop_can_end`]).
+    fn loop_body(&mut self, body: impl FnOnce(&mut Self) -> Checked<()>) -> Checked<()> {
         // A continue goes round again from where it is, and a break
         // leaves from there: noted there.
         self.loops_moved.push(LoopMoves {
@@ -4350,15 +4350,23 @@ impl Checker {
         if !self.diverges {
             self.not_moved_again(outside, &before)?;
         }
-        // What follows runs after a break, or once the loop is done:
-        // before a first time round, or after a last (which moved no
-        // more, as just checked).
+        // What follows runs from where the loop ended.
         self.moved = at_breaks;
-        if !endless {
-            add_moves(&mut self.moved, before);
-        }
         self.diverges = false;
         Ok(())
+    }
+
+    /// The loop being checked can end here, by a `break` or as its head is
+    /// done: what is moved now is moved after it.
+    fn loop_can_end(&mut self) {
+        let moved = self.moved.clone();
+        if let Some(this) = self.loops_moved.last_mut() {
+            let outside = this.outside;
+            add_moves(
+                &mut this.at_breaks,
+                moved.into_iter().filter(|((depth, _), _)| *depth < outside),
+            );
+        }
     }
 
     /// Fail if something defined outside a loop (scopes below `outside`)
@@ -5094,18 +5102,13 @@ impl Checker {
                 // What was moved here is moved when the loop goes round
                 // again (continue), or after it (break); the code after
                 // this branch runs only if it was not taken.
-                let moved = self.moved.clone();
                 if let StmtKind::Continue = stmt {
                     if let Some(LoopMoves { outside, before, .. }) = self.loops_moved.last() {
                         let (outside, before) = (*outside, before.clone());
                         self.not_moved_again(outside, &before)?;
                     }
-                } else if let Some(this) = self.loops_moved.last_mut() {
-                    let outside = this.outside;
-                    add_moves(
-                        &mut this.at_breaks,
-                        moved.into_iter().filter(|((depth, _), _)| *depth < outside),
-                    );
+                } else {
+                    self.loop_can_end();
                 }
                 self.diverges = true;
                 Ok(self.fresh())
@@ -5575,10 +5578,32 @@ impl Checker {
             Expr::While(cond, body) => {
                 // The condition runs again each time round, like the body.
                 let endless = matches!(cond.node, Expr::Bool(true));
-                self.loop_body(endless, |c| {
+                self.loop_body(|c| {
                     c.expect(cond, &Ty::Bool, "the condition")?;
+                    if !endless {
+                        c.loop_can_end();
+                    }
                     let ty = c.in_loop(|c| c.block(body))?;
                     c.block_value_unused(body, &ty)
+                })?;
+                Ty::Nil
+            }
+            Expr::WhileLet(pattern, value, body) => {
+                self.loop_body(|c| {
+                    let (ty, lends) = c.subject(value)?;
+                    c.loop_can_end();
+                    c.matched(pattern, pattern.pos, value, &ty, lends, "this while let", |c| {
+                        let ty = c.in_loop(|c| c.block(body))?;
+                        c.block_value_unused(body, &ty)
+                    })?;
+                    if c.missing(&[&pattern.node], &ty).is_none() {
+                        c.pos = pattern.pos;
+                        return Err(format!(
+                            "this pattern fits every {}, so the while let would never end: use while true, with a let in it",
+                            c.display(&ty)
+                        ));
+                    }
+                    Ok(())
                 })?;
                 Ty::Nil
             }
@@ -5635,7 +5660,8 @@ impl Checker {
                 let mut local = Local::new(item, Kind::Let, owns, self.pos);
                 local.lends_list = lends_list;
                 scope.insert(name.clone(), local);
-                self.loop_body(false, |c| {
+                self.loop_body(|c| {
+                    c.loop_can_end();
                     let pushed = lent_place.is_some();
                     if let Some(path) = lent_place {
                         c.lent_places.push((path, "this loop"));
@@ -5701,45 +5727,16 @@ impl Checker {
             }
             Expr::Field(base, field) => self.field(base, field)?,
             Expr::Match(subject, arms) => {
-                let subject_ty = self.expr(subject)?;
-                // A match on a field, a global or a lent variable only
-                // looks: what it names is lent to the arm. Otherwise it
-                // takes the subject.
-                let lends = match &subject.node {
-                    Expr::Var(name) => self.local_at(name).is_none_or(|(_, local)| local.lent),
-                    expr => is_place(expr),
-                };
-                if !lends {
-                    self.consume(subject, &subject_ty)?;
-                }
+                let (subject_ty, lends) = self.subject(subject)?;
                 let result = self.fresh();
                 let tys = self.branches(arms.len(), |c, i| {
                     let arm = &arms[i];
-                    c.pos = arm.pos;
-                    c.scopes.push(HashMap::new());
-                    // Its resource must stay put while the arm has it.
-                    let lent_place = match lends && c.affine(&subject_ty) {
-                        true => place_path(subject),
-                        false => None,
-                    };
-                    let pushed = lent_place.is_some();
-                    if let Some(path) = lent_place {
-                        c.lent_places.push((path, "this match's arm"));
-                    }
-                    let ty = c.pattern(&arm.pattern, &subject_ty).and_then(|()| {
-                        if lends {
-                            let scope = c.scopes.last_mut().expect("the arm's");
-                            scope.values_mut().for_each(|local| local.lent = true);
-                        }
+                    let what = "this match's arm";
+                    c.matched(&arm.pattern, arm.pos, subject, &subject_ty, lends, what, |c| {
                         let ty = c.expr(&arm.body)?;
                         c.consume(&arm.body, &ty)?;
                         Ok(ty)
-                    });
-                    c.pop_scope(ty.is_ok());
-                    if pushed {
-                        c.lent_places.pop();
-                    }
-                    ty
+                    })
                 })?;
                 for (arm, ty) in arms.iter().zip(tys) {
                     self.pos = arm.pos;
@@ -6302,6 +6299,59 @@ impl Checker {
         *self.loops() += 1;
         let result = f(self);
         *self.loops() -= 1;
+        result
+    }
+
+    /// The type of what a match or a `while let` matches, and whether it
+    /// only looks at it: what it names in a field, a global or a lent
+    /// variable is lent to its body. Otherwise it takes the value.
+    fn subject(&mut self, subject: &At<Expr>) -> Checked<(Ty, bool)> {
+        let ty = self.expr(subject)?;
+        let lends = match &subject.node {
+            Expr::Var(name) => self.local_at(name).is_none_or(|(_, local)| local.lent),
+            expr => is_place(expr),
+        };
+        if !lends {
+            self.consume(subject, &ty)?;
+        }
+        Ok((ty, lends))
+    }
+
+    /// Check `body` with the names of `pattern` (at `pos`), which matches
+    /// `subject`, of type `ty`, lent to `what` if `lends`.
+    #[allow(clippy::too_many_arguments)]
+    fn matched<T>(
+        &mut self,
+        pattern: &Pattern,
+        pos: Pos,
+        subject: &Expr,
+        ty: &Ty,
+        lends: bool,
+        what: &'static str,
+        body: impl FnOnce(&mut Self) -> Checked<T>,
+    ) -> Checked<T> {
+        self.pos = pos;
+        self.scopes.push(HashMap::new());
+        // Its resource must stay put while the body has it.
+        let lent_place = match lends && self.affine(ty) {
+            true => place_path(subject),
+            false => None,
+        };
+        let pushed = lent_place.is_some();
+        if let Some(path) = lent_place {
+            self.lent_places.push((path, what));
+        }
+        let result = self.pattern(pattern, ty).and_then(|()| {
+            if lends {
+                let scope = self.scopes.last_mut().expect("the pattern's");
+                scope.values_mut().for_each(|local| local.lent = true);
+            }
+            body(self)
+        });
+        self.pop_scope(result.is_ok());
+        if pushed {
+            self.lent_places.pop();
+        }
         result
     }
 

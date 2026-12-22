@@ -149,7 +149,9 @@ impl FnGen {
                     | self.block_has_sites(c, then)
                     | otherwise.as_ref().is_some_and(|o| self.has_sites(c, o))
             }
-            Expr::While(cond, body) => self.has_sites(c, cond) | self.block_has_sites(c, body),
+            Expr::While(cond, body) | Expr::WhileLet(_, cond, body) => {
+                self.has_sites(c, cond) | self.block_has_sites(c, body)
+            }
             // A loop asking an Iter that suspends for items: its code is
             // compiled in the loop.
             Expr::For(_, iter, body) => {
@@ -391,6 +393,38 @@ impl FnGen {
             self.emit(I::Else);
             self.emit(I::LocalGet(kept));
         }
+        self.close();
+        Ok(())
+    }
+
+    /// `matching`, which goes to `next` unless arm `i` of a match fits, and
+    /// otherwise names what the arm has. As the function resumes, in the
+    /// arm that ran before (kept in the local `taken`), its names have
+    /// their values already: matching again would bring back what the arm
+    /// gave away.
+    pub(super) fn chosen(
+        &mut self,
+        c: &mut Compiler,
+        taken: u32,
+        i: usize,
+        next: u32,
+        matching: impl FnOnce(&mut FnGen, &mut Compiler) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.guarding() {
+            return matching(self, c);
+        }
+        self.emit(I::GlobalGet(rt::global::mode));
+        self.emit(I::I32Const(REWINDING));
+        self.emit(I::I32Eq);
+        self.open(I::If(BlockType::Empty));
+        self.emit(I::LocalGet(taken));
+        self.emit(I::I32Const(i as i32));
+        self.emit(I::I32Ne);
+        self.br_if(next);
+        self.emit(I::Else);
+        matching(self, c)?;
+        self.emit(I::I32Const(i as i32));
+        self.emit(I::LocalSet(taken));
         self.close();
         Ok(())
     }
