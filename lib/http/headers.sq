@@ -1,0 +1,31 @@
+/// What a body is, for the header that says so.
+pub enum ContentType {
+    Json,
+    /// A form's fields, as a browser sends them: `a=1&b=2`.
+    Form,
+    /// Plain text, in UTF-8.
+    Text,
+    /// In UTF-8.
+    Html,
+    /// Any bytes.
+    Binary,
+}
+
+/// The header that says what a request's body is:
+/// `Http.post(url, body, headers: [content_type(Json)])`. For a kind that
+/// is not here, write the pair: `("Content-Type", "image/png")`.
+pub fn content_type(kind: ContentType) -> (Str, Str) {
+    let value = match kind {
+        Json => "application/json",
+        Form => "application/x-www-form-urlencoded",
+        Text => "text/plain; charset=utf-8",
+        Html => "text/html; charset=utf-8",
+        Binary => "application/octet-stream",
+    }
+    ("Content-Type", value)
+}
+
+test "a content type is a header" {
+    assert_eq(content_type(Json), ("Content-Type", "application/json"))
+    assert_eq(content_type(Text), ("Content-Type", "text/plain; charset=utf-8"))
+}
