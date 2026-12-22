@@ -34,6 +34,10 @@ pub record Inode {
     attribute_block: Int,
 }
 
+pub fn Inode.is_folder(self) -> Bool {
+    self.kind == Folder
+}
+
 /// The part of an inode on the disk that all of them have: the fields this
 /// uses.
 pub record Base le {
