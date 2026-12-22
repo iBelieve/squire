@@ -68,12 +68,13 @@ mod bindings {
 
 use bindings::squire::init::kernel::{self, Link, OnTrap, Provider, Started};
 
-/// The most components init may hold at once.
-pub const MAX_COMPONENTS: usize = 64;
+/// The most handles to components init may hold at once: one to each of 64,
+/// and as many again for the plugs of the one it composes.
+const MAX_COMPONENT_HANDLES: usize = 2 * 64;
 
 /// The most handles to instances init may hold at once: one to each, and as
 /// many again for the links of the one it starts.
-const MAX_HANDLES: usize = 2 * crate::instances::MAX_INSTANCES;
+const MAX_INSTANCE_HANDLES: usize = 2 * crate::instances::MAX_INSTANCES;
 
 /// Init's store data: its own console, and what the kernel interface works
 /// with.
@@ -112,8 +113,8 @@ pub(crate) async fn run(
         guest: Guest::new(platform, &scheduler, "init", &budget),
         context: Context::new(platform, scheduler, budget, compiler),
         files,
-        components: Table::new(MAX_COMPONENTS),
-        instances: Table::new(MAX_HANDLES),
+        components: Table::new(MAX_COMPONENT_HANDLES),
+        instances: Table::new(MAX_INSTANCE_HANDLES),
     };
     let mut store = Store::new(&engine, init);
     store.limiter(|init| &mut init.guest.limits);
@@ -146,11 +147,11 @@ pub(crate) async fn run(
 }
 
 fn too_many_components<T>() -> Result<T, String> {
-    Err(format!("too many components (at most {MAX_COMPONENTS})"))
+    Err(format!("too many handles to components (at most {MAX_COMPONENT_HANDLES})"))
 }
 
-fn too_many_handles<T>() -> Result<T, String> {
-    Err(format!("too many handles to instances (at most {MAX_HANDLES})"))
+fn too_many_instances<T>() -> Result<T, String> {
+    Err(format!("too many handles to instances (at most {MAX_INSTANCE_HANDLES})"))
 }
 
 impl kernel::Host for Init {
@@ -296,7 +297,7 @@ impl kernel::HostInstance for Init {
             )));
         }
         if self.instances.is_full() {
-            return Ok(too_many_handles());
+            return Ok(too_many_instances());
         }
         let loaded = self.components.get_mut(&component)?;
         let restart = matches!(on_trap, OnTrap::Restart);
@@ -329,7 +330,7 @@ impl kernel::HostInstance for Init {
     async fn share(&mut self, instance: Resource<Running>) -> Result<Result<Resource<Running>, String>> {
         let running = self.instances.get(&instance)?.clone();
         if self.instances.is_full() {
-            return Ok(too_many_handles());
+            return Ok(too_many_instances());
         }
         self.instances.insert(running)
     }
