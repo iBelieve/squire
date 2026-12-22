@@ -78,6 +78,11 @@ impl Disk for MemDisk {
     }
 }
 
+thread_local! {
+    /// The time that the stores of this thread's test see.
+    static NOW: Cell<u64> = const { Cell::new(0) };
+}
+
 fn open(data: &Rc<RefCell<Vec<u8>>>, log: &Rc<RefCell<Vec<Op>>>) -> Store {
     open_failing(data, log, &Rc::default())
 }
@@ -94,13 +99,14 @@ fn open_failing(
         log: log.clone(),
         fail_after: fail_after.clone(),
     };
-    let mut store = Store::on(program, Box::new(disk)).unwrap();
+    let mut store = Store::on(program, Box::new(disk), Box::new(|| NOW.get())).unwrap();
     // It opens the disk now, not at the first change.
     store.entries(Zone::User, "").unwrap();
     store
 }
 
-/// Everything in the store: each file and folder by path, a file with its
+/// Everything in the store: each file and folder by path and when it
+/// changed, a file with its
 /// contents (every version, checked against its hash) and labels; and the
 /// compile cache's entries.
 fn snapshot(store: &mut Store) -> Vec<String> {
@@ -123,12 +129,13 @@ fn walk(store: &mut Store, zone: Zone, folder: &str, out: &mut Vec<String>) {
             _ => format!("{folder}/{}", entry.name),
         };
         let Some(file) = entry.file else {
-            out.push(format!("{zone:?} {path}/"));
+            out.push(format!("{zone:?} {path}/, changed {:?}", entry.modified));
             walk(store, zone, &path, out);
             continue;
         };
         let mut line = format!(
-            "{zone:?} {path}: {} bytes, {} versions, labels {:?}",
+            "{zone:?} {path}: changed {:?}, {} bytes, {} versions, labels {:?}",
+            entry.modified,
             file.size,
             file.versions,
             store.labels(zone, &path).unwrap()
@@ -146,12 +153,13 @@ const KEY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const KEY_B: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// What the tests do with a store: every kind of change, with small and
-/// big files.
+/// big files, a minute apart.
 fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     use Zone::User;
     let mut done = |store: &mut Store, result: Result<u32, String>| {
         result.unwrap();
         after_each(store);
+        NOW.set(NOW.get() + 60);
     };
     macro_rules! step {
         ($call:ident($($arg:expr),*)) => {{
@@ -166,6 +174,7 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
             step!(write($zone, $path, $data));
         }};
     }
+    NOW.set(1_800_000_000);
     step!(create_folder(User, "Documents"));
     save!(User, "Documents/note.txt", b"first draft");
     step!(write(
@@ -504,6 +513,45 @@ fn large_files_and_long_lists_read_back() {
     assert_eq!(listed.len(), 3);
     drop(store);
     judges.check(&data.borrow(), false, "large files");
+}
+
+/// Files and folders have the time they changed, by the clock.
+#[test]
+fn files_have_dates() {
+    use Zone::User;
+    let Some(judges) = judges("dates") else { return };
+    let data = Rc::new(RefCell::new(judges.mkfs()));
+    let mut store = open(&data, &Rc::default());
+    let dates = |store: &mut Store| {
+        let all = store.entries(User, "").unwrap();
+        all.into_iter()
+            .map(|e| (e.name, e.modified))
+            .collect::<Vec<_>>()
+    };
+    let is = |name: &str, date: Option<u64>| (name.to_string(), date);
+    // The clock does not know the time yet.
+    store.write(User, "a", b"early").unwrap();
+    assert_eq!(dates(&mut store), [is("a", None)]);
+    // Past what 32 bits hold.
+    NOW.set(5_000_000_000);
+    store.create_folder(User, "folder").unwrap();
+    store.write(User, "b", b"one").unwrap();
+    NOW.set(5_000_000_100);
+    store.write(User, "a", b"later").unwrap();
+    store.write(User, "folder/c", b"new").unwrap();
+    NOW.set(5_000_000_200);
+    // Reading and moving a file do not change it.
+    store.read(User, "a", None).unwrap();
+    store.rename(User, "b", "d").unwrap();
+    let expected = [
+        is("a", Some(5_000_000_100)),
+        is("d", Some(5_000_000_000)),
+        is("folder", Some(5_000_000_100)),
+    ];
+    assert_eq!(dates(&mut store), expected);
+    drop(store);
+    assert_eq!(dates(&mut open(&data, &Rc::default())), expected);
+    judges.check(&data.borrow(), false, "dates");
 }
 
 /// A disk that cannot be written can still be read, if no crash left

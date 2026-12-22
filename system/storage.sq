@@ -19,6 +19,10 @@ interface Files {
     /// What is in a folder: a file or another folder.
     record Entry {
         name: Str,
+        /// When it last changed, in seconds since 1970: a file when a version
+        /// was saved, a folder when a name in it came or went. None if the
+        /// clock did not know the time then.
+        modified: Option<U64>,
         /// What the file is like; None for a folder.
         file: Option<FileInfo>,
     }

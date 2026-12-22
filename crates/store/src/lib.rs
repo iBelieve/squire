@@ -14,6 +14,7 @@ mod bindings {
             world exports {
                 import squire:console/console@0.1.0;
                 import squire:block/block-device@0.1.0;
+                import squire:clock/wall-clock@0.1.0;
                 import squire:link/optional@0.1.0;
                 export squire:storage/files@0.1.0;
                 export squire:storage/zones@0.1.0;
@@ -21,6 +22,7 @@ mod bindings {
             }
         ",
         path: [
+            "../../wit/clock.wit",
             "../../wit/console.wit",
             "../../wit/link.wit",
             "../../wit/gen/squire-block.wit",
@@ -31,7 +33,7 @@ mod bindings {
 }
 
 pub use bindings::exports::squire::storage::files::{Entry, FileInfo, Version};
-use bindings::squire::{block::block_device, console::console, link::optional};
+use bindings::squire::{block::block_device, clock::wall_clock, console::console, link::optional};
 
 /// How `mke2fs` makes a Squire disk: ext4 with only the features the store
 /// writes, 4 KiB blocks, a journal of 16 MiB, and a fixed UUID so that images
@@ -74,8 +76,12 @@ pub trait Disk {
     fn flush(&mut self) -> Result<(), String>;
 }
 
+/// Tells the time, in seconds since 1970.
+pub type Clock = Box<dyn Fn() -> u64>;
+
 struct Host {
     disk: Box<dyn Disk>,
+    clock: Clock,
     /// What the store printed.
     printed: Vec<String>,
 }
@@ -83,6 +89,12 @@ struct Host {
 impl console::Host for Host {
     fn print(&mut self, line: String) {
         self.printed.push(line);
+    }
+}
+
+impl wall_clock::Host for Host {
+    fn now(&mut self) -> u64 {
+        (self.clock)()
     }
 }
 
@@ -169,12 +181,14 @@ pub enum Zone<'a> {
 }
 
 impl Store {
-    /// The store on `disk`. It opens the disk when it is first used.
-    pub fn on(program: &Program, disk: Box<dyn Disk>) -> Result<Store> {
+    /// The store on `disk`, which gives what it changes the times that `clock`
+    /// tells. It opens the disk when it is first used.
+    pub fn on(program: &Program, disk: Box<dyn Disk>, clock: Clock) -> Result<Store> {
         let mut linker = Linker::new(&program.engine);
         bindings::Exports::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)?;
         let host = Host {
             disk,
+            clock,
             printed: Vec::new(),
         };
         let mut store = wasmtime::Store::new(&program.engine, host);

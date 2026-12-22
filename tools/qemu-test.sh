@@ -355,7 +355,7 @@ shell_typist() {
     wait_for_line "still here" || return 0
     # Storage: the shell starts in the user's zone.
     printf 'ls\r'
-    wait_for_match "^readme\\.txt +562 bytes  v1\$" || return 0
+    wait_for_match "^20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}  readme\\.txt +562 bytes  v1\$" || return 0
     printf 'cat readme.txt\r'
     wait_for_line "This is Squire's disk: an ext4 file system with Squire's store on it." || return 0
     printf 'write note.txt first\r'
@@ -376,7 +376,7 @@ shell_typist() {
     printf 'mv draft.txt box/moved.txt\r'
     printf 'cd box\r'
     printf 'ls\r'
-    wait_for_match "^moved\\.txt +7 bytes  v1\$" || return 0
+    wait_for_match "^20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}  moved\\.txt +7 bytes  v1\$" || return 0
     printf 'rm moved.txt\r'
     printf 'cd ..\r'
     printf 'rm box\r'
@@ -551,7 +551,7 @@ expected_boot=(
     "[virtio-blk] virtio-blk driver ready: 256 MiB"
     "[init] started virtio-blk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
     "wasm: store ("
-    "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel"
+    "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel, wall-clock <- kernel"
     "wasm: keeping compiled components on disk, through store"
     # The serial driver, written in Squire, sets the UART up as it starts:
     # its top-level code, which the kernel runs before init's step is done.
@@ -1151,7 +1151,7 @@ bare_machine() {
     serial=$(tr -d '\r' <"$log")
     for want in \
         "[init] left out virtio-blk: the machine has no virtio-blk" \
-        "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel" \
+        "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel, wall-clock <- kernel" \
         "[init] left out virtio-net: the machine has no virtio-net" \
         "[init] shell-egress finished" \
         "[init] spawned shell" \

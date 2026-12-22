@@ -15,6 +15,14 @@ pub enum Found {
     IsFile { size: Int, versions: Int },
 }
 
+/// What a folder has.
+pub record Listed {
+    name: Str,
+    found: Found,
+    /// When it last changed, in seconds since 1970; 0 if nobody knows.
+    modified: Int,
+}
+
 /// What `place` is, if it is there.
 pub fn look<D: Disk>(store: Store<D>, place: Place) -> Result<Option<Found>, Str> {
     match store.find(place.path())? {
@@ -38,14 +46,15 @@ fn listed<D: Disk>(store: Store<D>, file: Inode) -> Result<List<Saved>, Str> {
 }
 
 /// What is in the folder `place`, by name.
-pub fn entries<D: Disk>(store: Store<D>, place: Place) -> Result<List<(Str, Found)>, Str> {
+pub fn entries<D: Disk>(store: Store<D>, place: Place) -> Result<List<Listed>, Str> {
     var inodes = Map()
     for entry in store.volume.list(folder(store, place.path())?)? {
         inodes.insert(entry.name, entry.inode)
     }
     var all = []
     for name in inodes.keys().to_list().sort() {
-        all.push((name, what(store, store.volume.inode(inodes[name])?)?))
+        let inode = store.volume.inode(inodes[name])?
+        all.push(Listed { name: name, found: what(store, inode)?, modified: inode.modified })
     }
     Ok(all)
 }

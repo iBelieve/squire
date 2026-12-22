@@ -56,7 +56,8 @@ provide squire:storage/Files {
 
     fn Folder.entries(self) -> Result<List<Entry>, Str> {
         Ok(entries(store()?, self.place)?.iter().map(fn(entry) {
-            Entry { name: entry.0, file: info(entry.1) }
+            let modified = if entry.modified > 0 { Some(u64(entry.modified)) } else { None }
+            Entry { name: entry.name, modified: modified, file: info(entry.found) }
         }).to_list())
     }
 

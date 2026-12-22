@@ -18,7 +18,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Files larger than 1 MiB, the most that Bytes can hold. Reading and writing them as streams would do it.
 - Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
 - Make SHA-256 (`lib/sha256`) faster. It takes about 30 ms for 1 MiB, 8 times what Rust takes.
-- Give files the time they changed. The disk says 1970 for all of them.
 
 ## Language
 

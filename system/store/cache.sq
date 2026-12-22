@@ -72,9 +72,8 @@ pub fn put_done<D: Disk>(store: Store<D>, key: Str, size: Int) -> Result<Nil, St
 }
 
 /// Remove entries other than `keep` while they take more than a quarter of
-/// the disk. Their names are hashes, so which ones go is as good as random:
-/// the disk has no times to go by. Those of another boot image, which nothing
-/// will use again, go this way too.
+/// the disk. Their names are hashes, so which ones go is as good as random.
+/// Those of another boot image, which nothing will use again, go this way too.
 fn prune<D: Disk>(store: Store<D>, keep: Str) -> Result<Nil, Str> {
     let most = store.disk.sectors()? * 512 / 4
     var others: List<(Str, Int)> = []

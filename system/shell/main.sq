@@ -47,7 +47,7 @@ let HELP = [
     "  uptime            time since boot",
     "  todo [add TEXT | done N]   the to-do list, a service written in Squire",
     "storage (paths are relative to the folder you are in):",
-    "  ls [PATH]         what is in a folder",
+    "  ls [PATH]         what is in a folder, and when it changed (UTC)",
     "  cd [PATH | ..]    go into a folder, back out of one, or to the zone's top",
     "  zone user|system|app NAME   go to a zone",
     "  cat FILE          print a file",

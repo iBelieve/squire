@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use squire_store::{Disk, MKE2FS_ARGS, Program, SECTOR_SIZE, Store, Zone};
 use wasmtime::error::Context;
@@ -71,7 +72,12 @@ pub fn build(out: &Path, mib: u64, store: &[u8], files: &[(String, Vec<u8>)]) ->
     }
     let file = fs::OpenOptions::new().read(true).write(true).open(&tmp)?;
     let size = file.metadata()?.len();
-    let mut store = Store::on(&Program::new(store)?, Box::new(FileDisk(file, size)))?;
+    let clock = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    let mut store = Store::on(
+        &Program::new(store)?,
+        Box::new(FileDisk(file, size)),
+        Box::new(clock),
+    )?;
     for (path, data) in files {
         let (zone, path) = parse_place(path)?;
         // Make the folders on the way.
