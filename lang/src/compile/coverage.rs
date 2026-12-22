@@ -116,6 +116,7 @@ pub const FORMS: &[&str] = &[
     "expr ?",
     "stmt let",
     "stmt let tuple",
+    "stmt let record",
     "stmt var",
     "stmt type",
     "stmt trait",
@@ -192,7 +193,8 @@ pub fn stmt(kind: &StmtKind) -> &'static str {
     match kind {
         StmtKind::Let(_, _, _, mutable) if mutable.0 => "stmt var",
         StmtKind::Let(..) => "stmt let",
-        StmtKind::Unpack(..) => "stmt let tuple",
+        StmtKind::Unpack(Pattern::Tuple(_), _) => "stmt let tuple",
+        StmtKind::Unpack(..) => "stmt let record",
         StmtKind::Type(_) => "stmt type",
         StmtKind::Trait(_) => "stmt trait",
         StmtKind::Impl(_) => "stmt impl",

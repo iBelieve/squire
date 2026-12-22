@@ -31,6 +31,8 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     print(shapes_of, name_of(Square(1)))
     let wide = Oblong { width: 4, height: 2 }
     print(wide, describe_shape(wide), wide == Oblong { width: 2, height: 4 }, width_of(wide), across(p))
+    let Point { x, y: up } = p
+    for Point { x: across, .. } in [origin, p] { print(across, up + x) }
     print(times([p, origin, p]), Set.from([p, p].iter()).len())
     match args.get(1) {
         Some(text) => Err(shout(text)),

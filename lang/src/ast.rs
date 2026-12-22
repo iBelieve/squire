@@ -238,8 +238,10 @@ pub enum StmtKind {
     /// `let name = value`, or `var name = value` (`mutable`), which can
     /// be assigned again.
     Let(Rc<str>, Option<TypeExpr>, At<Expr>, Mutable),
-    /// `let (a, b) = value`: a tuple taken apart. The pattern is a
-    /// [`Pattern::Tuple`] of names, `_`s and tuples, so it always fits.
+    /// `let (a, b) = value` or `let Point { x, y } = value`: a tuple or a
+    /// record taken apart. The pattern is a [`Pattern::Tuple`] or a
+    /// [`Pattern::Fields`] of names, `_`s, tuples and records, so it always
+    /// fits.
     Unpack(Pattern, At<Expr>),
     /// `record`, `class`, `resource` or `enum`.
     Type(Rc<TypeDef>),

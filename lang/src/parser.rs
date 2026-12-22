@@ -247,7 +247,7 @@ impl Parser<'_> {
             Tok::Var => Err(self.wrong(
                 "a var is its module's to change: give others a pub function that reads or changes it".into(),
             )),
-            Tok::Let if self.tokens[self.at + 1].tok == Tok::LParen => {
+            Tok::Let if self.takes_apart(self.at + 1) => {
                 Err(self.wrong("pub goes with one name: pub let x = ...".into()))
             }
             Tok::Impl => {
@@ -263,10 +263,10 @@ impl Parser<'_> {
         match self.peek() {
             Tok::Let | Tok::Var => {
                 let mutable = Mutable(self.next() == Tok::Var);
-                if *self.peek() == Tok::LParen {
+                if self.takes_apart(self.at) {
                     if mutable.0 {
                         return Err(self.error(
-                            "var cannot take a tuple apart: let (a, b) = ..., then var x = a".into(),
+                            "var takes nothing apart: let (a, b) = ... or let Point { x, y } = ..., then var c = a".into(),
                         ));
                     }
                     let pattern = self.unpack()?;
@@ -1110,9 +1110,9 @@ impl Parser<'_> {
                 if awaited {
                     self.next();
                 }
-                let unpack = match self.peek() {
-                    Tok::LParen => Some(self.unpack()?),
-                    _ => None,
+                let unpack = match self.takes_apart(self.at) {
+                    true => Some(self.unpack()?),
+                    false => None,
                 };
                 let name: Rc<str> = match unpack {
                     // A name no program can write.
@@ -1272,14 +1272,28 @@ impl Parser<'_> {
         Ok(FieldsPattern { name, fields, rest })
     }
 
-    /// `(a, _, (b, c))`, at `(`: what `let` and `for` take a tuple apart
-    /// into. Only names and `_`, so it fits any tuple of its shape.
+    /// Whether the token at `at`, after a `let` or `for`, starts a pattern,
+    /// not a name.
+    fn takes_apart(&self, at: usize) -> bool {
+        match &self.tokens[at].tok {
+            Tok::LParen => true,
+            Tok::Ident(name) if name.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                matches!(self.tokens[at + 1].tok, Tok::LBrace | Tok::LParen)
+            }
+            _ => false,
+        }
+    }
+
+    /// `(a, _, (b, c))` or `Point { x, y: _ }`: what `let` and `for` take a
+    /// tuple or a record apart into. Only names and `_`, so it always fits
+    /// (the checker sees that a name with fields is a record's, not a case's).
     fn unpack(&mut self) -> Parsed<Pattern> {
         let pattern = self.pattern()?;
         fn check(p: &Pattern) -> bool {
             match p {
                 Pattern::Any | Pattern::Bind(_) => true,
                 Pattern::Tuple(parts) => parts.iter().all(check),
+                Pattern::Fields(pattern) => pattern.fields.iter().all(|(_, p)| check(p)),
                 _ => false,
             }
         }
@@ -1288,15 +1302,14 @@ impl Parser<'_> {
         if let Some(twice) = names.windows(2).find(|w| w[0] == w[1]) {
             return Err(self.wrong(format!("{} is named twice", twice[0])));
         }
-        if names.is_empty() {
+        if !check(&pattern) {
             return Err(self.wrong(
-                "this takes a tuple apart into no names: use the value as it is (drop(x) ends a resource)"
-                    .into(),
+                "let and for take a tuple or a record apart into names and _, like (a, _) or Point { x, y }: match on it to look at its parts".into(),
             ));
         }
-        if !matches!(pattern, Pattern::Tuple(_)) || !check(&pattern) {
+        if names.is_empty() {
             return Err(self.wrong(
-                "let and for take a tuple apart into names and _, like (a, _); match on it to look at its parts".into(),
+                "this takes a value apart into no names: use it as it is (drop(x) ends a resource)".into(),
             ));
         }
         Ok(pattern)
