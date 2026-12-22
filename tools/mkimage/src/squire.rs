@@ -218,10 +218,9 @@ mod tests {
             assert_eq!(names.exports.len(), desc.exports.len());
             compile(&repo().join(file), &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e:#}"));
         }
-        // And the packages: folders of files.
-        for folder in ["components/compositor"] {
-            compile(&repo().join(folder), &repo().join("wit")).unwrap_or_else(|e| panic!("{folder}: {e:#}"));
-        }
+        // And the compositor, a package: a folder of files.
+        let folder = "components/compositor";
+        compile(&repo().join(folder), &repo().join("wit")).unwrap_or_else(|e| panic!("{folder}: {e:#}"));
     }
 
     /// The WIT in wit/gen is what the package files make: tools/gen-wit.sh

@@ -23,8 +23,9 @@
 
 Positions are in pixels of a 1280x800 screen (QEMU's GPU's size), or of
 the size in SQUIRE_SCREEN (WIDTHxHEIGHT). QEMU's tablet has its own range,
-0 to 32767, which the guest scales to the screen: value * (size - 1) /
-32767, rounded down.
+0 to 32767, which the input driver scales to 0 to 65535 (value * 65535 /
+32767), and the compositor to the screen (that * (size - 1) / 65535),
+each rounded down.
 """
 
 import os
@@ -69,9 +70,19 @@ class Qmp:
 SCREEN = tuple(int(n) for n in os.environ.get("SQUIRE_SCREEN", "1280x800").split("x"))
 
 
+def guest(value, size):
+    """Where the guest puts the tablet value `value` on the screen."""
+    return value * 65535 // 32767 * (size - 1) // 65535
+
+
 def scale(pixel, size):
-    """The smallest tablet value the guest scales to `pixel`."""
-    return max(0, min(32767, -(-int(pixel) * 32767 // (size - 1))))
+    """The smallest tablet value the guest scales to `pixel` (or past it,
+    if none is exactly there)."""
+    pixel = int(pixel)
+    value = max(0, pixel * 32767 // (size - 1) - 2)
+    while value < 32767 and guest(value, size) < pixel:
+        value += 1
+    return value
 
 
 def abs_move(x, y):

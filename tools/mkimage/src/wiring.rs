@@ -1207,7 +1207,10 @@ spawn chat
             vec![component("shell/shell", &[BLOCK], &["run"]), disks],
         );
         let graph = graph(&[shell], "start shell").unwrap();
-        assert!(graph.contains("    first <- kernel virtio-blk\n    second <- kernel virtio-blk-2\n"), "{graph}");
+        assert!(
+            graph.contains("    first <- kernel virtio-blk\n    second <- kernel virtio-blk-2\n"),
+            "{graph}"
+        );
     }
 
     /// A driver uses what services provide, not the insides of its own.

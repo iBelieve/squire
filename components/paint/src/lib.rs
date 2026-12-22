@@ -165,7 +165,9 @@ fn check_font(font: Font) -> Result<(), String> {
 /// `height`, opaque.
 fn image(width: i32, height: i32, pixels: &[u8]) -> Result<Image, String> {
     if width < 1 || height < 1 || width > MAX_AREA || height > MAX_AREA {
-        return Err(format!("an image is 1 to {MAX_AREA} pixels each way, not {width}x{height}"));
+        return Err(format!(
+            "an image is 1 to {MAX_AREA} pixels each way, not {width}x{height}"
+        ));
     }
     if pixels.len() != (width * height * 4) as usize {
         return Err(format!(
@@ -174,8 +176,9 @@ fn image(width: i32, height: i32, pixels: &[u8]) -> Result<Image, String> {
         ));
     }
     let mut pixmap = Pixmap::new(width as u16, height as u16);
-    for (to, from) in pixmap.data_as_u8_slice_mut().chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
-        to.copy_from_slice(&[from[0], from[1], from[2], 255]);
+    let (to, _) = pixmap.data_as_u8_slice_mut().as_chunks_mut::<4>();
+    for (to, from) in to.iter_mut().zip(pixels.as_chunks::<4>().0) {
+        *to = [from[0], from[1], from[2], 255];
     }
     Ok(Image {
         image: ImageSource::Pixmap(std::sync::Arc::new(pixmap)),
@@ -232,7 +235,12 @@ impl Guest for Paint {
                         let at = Affine::translate((f64::from(place.x), f64::from(place.y)));
                         ctx.set_transform(origin * at);
                         ctx.set_paint(image);
-                        ctx.fill_rect(&KRect::new(0.0, 0.0, f64::from(place.width), f64::from(place.height)));
+                        ctx.fill_rect(&KRect::new(
+                            0.0,
+                            0.0,
+                            f64::from(place.width),
+                            f64::from(place.height),
+                        ));
                         ctx.set_transform(origin);
                     }
                     Shape::Clip(rect) => {
@@ -271,7 +279,10 @@ mod tests {
         green: 0x30,
         blue: 0x30,
     };
-    const FONT: Font = Font { size: 15, bold: false };
+    const FONT: Font = Font {
+        size: 15,
+        bold: false,
+    };
 
     fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
         Rect { x, y, width, height }
@@ -343,7 +354,7 @@ mod tests {
         )
         .unwrap();
         // Text on nothing: dark pixels where its glyphs are.
-        let ink = pixels.chunks_exact(4).filter(|p| p[3] > 0x80).count();
+        let ink = pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 0x80).count();
         assert!(ink > 50, "{ink} pixels of ink");
     }
 
