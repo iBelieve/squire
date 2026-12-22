@@ -29,6 +29,7 @@ fn engine() -> Engine {
     config.wasm_gc(true);
     config.wasm_function_references(true);
     config.wasm_exceptions(true);
+    config.wasm_multibyte_array_access(true);
     // `use` lines with `for`, or with an interface used twice.
     config.wasm_component_model_implements(true);
     Engine::new(&config).expect("an engine")
@@ -723,6 +724,7 @@ fn programs_are_components_in_the_app_world() {
     config.wasm_gc(true);
     config.wasm_function_references(true);
     config.wasm_exceptions(true);
+    config.wasm_multibyte_array_access(true);
     config.wasm_component_model_async(true);
     let engine = Engine::new(&config).unwrap();
     let component = Component::new(&engine, &wasm).expect("the component compiles");
@@ -1480,6 +1482,26 @@ fn worlds_agree(source: impl Into<Source>, steps: &[Step]) -> Vec<String> {
 
 fn abi_source() -> String {
     std::fs::read_to_string(world_dir().join("abi.sq")).unwrap()
+}
+
+/// Strings and `Bytes` are copied to and from linear memory in steps of 16
+/// and 8 bytes, with a last step that may overlap (`rt.wat`, `$from_mem`
+/// and `$start_to_mem`).
+#[test]
+fn strings_of_every_length_cross_a_world() {
+    const TEXT: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let named = |text| Arg::Case("named", Some(Box::new(Arg::Str(text))));
+    let steps: Vec<Step> = (0..=TEXT.len())
+        .map(|len| ("take-shape", vec![named(&TEXT[..len])]))
+        .collect();
+    let printed = worlds_agree(abi_source(), &steps);
+    for len in 0..=TEXT.len() {
+        let quoted = format!("\"{}\"", &TEXT[..len]);
+        assert!(
+            printed.iter().any(|line| line.contains(&quoted)),
+            "{quoted} in {printed:?}"
+        );
+    }
 }
 
 #[test]
