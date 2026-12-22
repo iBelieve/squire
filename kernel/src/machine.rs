@@ -110,8 +110,8 @@ pub struct Machine {
     /// watchdog.
     pub power_manager: Option<Range<usize>>,
     /// Memory for the devices that do not see what is in the CPU's caches
-    /// (`ethernet`, and those behind `pcie`), so it is mapped without caching. It is not in
-    /// `ram`.
+    /// (`ethernet`, and those behind `pcie`), so it is mapped without
+    /// caching. It is not in `ram`.
     pub uncached: Option<Range<usize>>,
     tree: Tree<'static>,
 }

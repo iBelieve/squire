@@ -165,4 +165,5 @@ world capabilities {
   import squire:usb/host@0.1.0;
   import squire:nic/card@0.1.0;
   import squire:launch/launcher@0.1.0;
+  import squire:power/power@0.1.0;
 }

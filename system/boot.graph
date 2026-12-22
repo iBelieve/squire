@@ -87,6 +87,7 @@ instance shell = shell
     keyboard <- usb-keyboard
     launcher <- kernel
     port <- pl011
+    power <- kernel
     repl <- lang
     todos <- todo
     zones <- store

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot a Squire kernel in QEMU's aarch64 `virt` machine, with the serial
-# console on this terminal. Press Ctrl-A X to quit QEMU.
+# console on this terminal. The shell's `shutdown` quits QEMU, and so does Ctrl-A X.
 #
 #   tools/qemu-run.sh <kernel-elf> [extra QEMU args...]
 #

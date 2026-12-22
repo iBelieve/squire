@@ -1,7 +1,9 @@
-//! Restarting a Raspberry Pi 4, through its power manager's watchdog: a
-//! timer that restarts the machine when it runs out. Letting it run out at
-//! once is how to restart on purpose. With `watchdog` on the kernel's
-//! command line, it runs all the time, and a task on the scheduler starts it
+//! Restarting a Raspberry Pi 4, or turning it off, through its power
+//! manager's watchdog: a timer that restarts the machine when it runs out.
+//! Letting it run out at once is how to restart on purpose. The board cannot
+//! cut its own power: off means that its firmware starts nothing.
+//!
+//! With `watchdog` on the kernel's command line, it runs all the time, and a task on the scheduler starts it
 //! over every second: a kernel that panicked, or that hangs, so that its
 //! tasks do not run, does not get to it.
 
@@ -35,6 +37,10 @@ pub fn init(power_manager: Option<&Range<usize>>) {
     if let Some(registers) = power_manager {
         BASE.store(registers.start, Ordering::Relaxed);
     }
+}
+
+pub fn available() -> bool {
+    BASE.load(Ordering::Relaxed) != 0
 }
 
 fn read(base: usize, offset: usize) -> u32 {
@@ -76,12 +82,22 @@ pub async fn keep_from_restarting(scheduler: Handle, seconds: u32) {
 
 /// Restart the machine now, if it can.
 pub fn restart() {
+    restart_from(0);
+}
+
+/// Turn the machine off now, if it can.
+pub fn power_off() {
+    restart_from(STATUS_PARTITION);
+}
+
+/// Restart, with `partition` for [`STATUS_PARTITION`].
+fn restart_from(partition: u32) {
     let base = BASE.load(Ordering::Relaxed);
     if base == 0 {
         return;
     }
     let status = read(base, STATUS) & 0x00ff_ffff & !STATUS_PARTITION;
-    write(base, STATUS, status);
+    write(base, STATUS, status | partition);
     restart_in(10);
     crate::arch::halt();
 }
