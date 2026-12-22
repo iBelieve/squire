@@ -1937,13 +1937,10 @@ impl FnGen {
 
     /// A string constant.
     pub(super) fn text(&mut self, c: &mut Compiler, s: &str) {
-        let data = c.m.data(s.as_bytes());
-        self.emit(I::I32Const(0));
+        let (at, make) = c.m.text(s.as_bytes());
+        self.emit(I::I32Const(at as i32));
         self.emit(I::I32Const(s.len() as i32));
-        self.emit(I::ArrayNewData {
-            array_type_index: rt::ty::bytes,
-            array_data_index: data,
-        });
+        self.emit(I::Call(make));
     }
 
     /// The value of the name `name`, of type `ty`.
@@ -2188,7 +2185,7 @@ impl FnGen {
                     return Ok(());
                 }
                 if **name == *crate::module::HOST {
-                    return self.host(c, args);
+                    return self.host(c, e, args);
                 }
                 let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
                 return self.builtin(c, e, name, &args);
@@ -2224,9 +2221,9 @@ impl FnGen {
         self.drop_all(c, &temps, true)
     }
 
-    /// `__host(i, args...)`, in the preamble of a world's file: call
-    /// import `i` (see `wit`).
-    fn host(&mut self, c: &mut Compiler, args: &[At<Expr>]) -> Gen {
+    /// `__host(i, args...)`, in the preamble of a world's file (the call
+    /// `e`): call import `i` (see `wit`).
+    fn host(&mut self, c: &mut Compiler, e: &Expr, args: &[At<Expr>]) -> Gen {
         let [
             At {
                 node: Expr::Int(i, _),
@@ -2251,6 +2248,7 @@ impl FnGen {
         let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
         let temps = self.args(c, &args, &owns)?;
         self.emit(I::Call(glue));
+        self.site(c, e)?;
         self.drop_all(c, &temps, true)
     }
 

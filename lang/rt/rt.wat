@@ -64,7 +64,11 @@
     (field $failed (mut (ref null $bytes)))
     ;; Its fields replaced ($owed_deferred), while another task runs.
     (field $owed (mut (ref null $owed_list)))
-    (field $owed_len (mut i32))))
+    (field $owed_len (mut i32))
+    ;; As it waits for a call of the host's: what the call uses of linear
+    ;; memory (a region, see `fmt.rs`), where its result goes too.
+    (field $memory (mut i32))))
+  (type $tasks (array (mut (ref null $task))))
   (type $task_fn (func (param (ref null $task))))
   (type $main_fn (func))
   ;; The type of the `run` export, which the component model lifts: it must
@@ -86,8 +90,11 @@
   (import "fmt" "sq_parse_float" (func $sq_parse_float (param i32 i32 i32) (result i32)))
   (import "fmt" "sq_fmod" (func $fmod (param f64 f64) (result f64)))
   (import "fmt" "cabi_realloc" (func $cabi_realloc (param i32 i32 i32 i32) (result i32)))
-  (import "fmt" "sq_heap_mark" (func $heap_mark (result i32)))
-  (import "fmt" "sq_heap_release" (func $heap_release (param i32)))
+  (import "fmt" "sq_free" (func $free (param i32 i32)))
+  (import "fmt" "sq_region" (func $region (result i32)))
+  (import "fmt" "sq_alloc" (func $alloc (param i32) (result i32)))
+  (import "fmt" "sq_region_end" (func $region_end (param i32) (result i32)))
+  (import "fmt" "sq_region_free" (func $region_free (param i32)))
 
   ;; A run-time error, and its message.
   (tag $fail (param (ref null $bytes)))
@@ -273,29 +280,38 @@
     (struct.new $list_str (local.get $len) (local.get $items) (i32.const 0)))
 
 ;; The canonical ABI, for a file's world (`src/compile/wit.rs`): what its
-  ;; glue copies between GC values and linear memory. Memory a call takes
-  ;; is released when the call ends (`heap_mark`, `heap_release`): nothing
-  ;; a program keeps lives there.
+  ;; glue copies between GC values and linear memory. Nothing a program
+  ;; keeps lives there: what the glue makes for a call is a region, freed
+  ;; when the call is over, and what the host hands over (allocated with
+  ;; `cabi_realloc`) is freed as it is copied into a GC value.
 
-  ;; `size` bytes of memory, aligned to `align`.
-  (func $alloc (param $size i32) (param $align i32) (result i32)
-    (call $cabi_realloc (i32.const 0) (i32.const 0) (local.get $align) (local.get $size)))
+  ;; Where the result of the export call that last returned is, for its
+  ;; post-return to free: a region.
+  (global $returned (mut i32) (i32.const 0))
+  (func $post_return
+    (call $region_free (global.get $returned))
+    (global.set $returned (i32.const 0)))
+
+  ;; A string the host handed over, its memory then free.
+  (func $str_given (param $ptr i32) (param $len i32) (result (ref null $bytes))
+    (call $from_mem (local.get $ptr) (local.get $len))
+    (call $free (local.get $ptr) (local.get $len)))
 
   ;; A copy of `s` in memory, for its address (its length is its own).
   (func $str_to_mem (param $s (ref null $bytes)) (result i32)
     (local $ptr i32)
-    (local.set $ptr (call $alloc (array.len (local.get $s)) (i32.const 1)))
+    (local.set $ptr (call $alloc (array.len (local.get $s))))
     (call $to_mem (local.get $s) (local.get $ptr))
     (local.get $ptr))
 
-  ;; Bytes of the `len` bytes at `ptr`.
-  (func $bytes_from_mem (param $ptr i32) (param $len i32) (result (ref null $buf))
-    (struct.new $buf (local.get $len) (call $from_mem (local.get $ptr) (local.get $len))))
+  ;; Bytes the host handed over, as `$str_given`.
+  (func $bytes_given (param $ptr i32) (param $len i32) (result (ref null $buf))
+    (struct.new $buf (local.get $len) (call $str_given (local.get $ptr) (local.get $len))))
 
   ;; A copy of `b` in memory, for its address (its length is its own).
   (func $bytes_to_mem (param $b (ref null $buf)) (result i32)
     (local $ptr i32)
-    (local.set $ptr (call $alloc (struct.get $buf $len (local.get $b)) (i32.const 1)))
+    (local.set $ptr (call $alloc (struct.get $buf $len (local.get $b))))
     (call $start_to_mem (struct.get $buf $items (local.get $b)) (struct.get $buf $len (local.get $b)) (local.get $ptr))
     (local.get $ptr))
 
@@ -1305,7 +1321,7 @@
       (ref.null $frames) (i32.const 0) (ref.null $task)
       (local.get $parent) (local.get $index) (local.get $f) (local.get $run)
       (i32.const 0) (ref.null any) (ref.null $bytes)
-      (ref.null $owed_list) (i32.const 0)))
+      (ref.null $owed_list) (i32.const 0) (i32.const 0)))
 
   ;; Make `task` the running one: the one running keeps its owed list.
   (func $switch_to (param $task (ref null $task))
@@ -1454,6 +1470,80 @@
       (local.set $message)
       (call $child_failed (local.get $t) (local.get $message))
       (br $next)))
+
+  ;; Waiting for the host: a call of an async import that is not done at
+  ;; once is a subtask, whose handle joins a waitable set, and the Squire
+  ;; task that made it waits, as the others run. While any call is under
+  ;; way, a task of the runtime's own ($host_turn) is in the run queue:
+  ;; each turn, it asks the set which call is done, and queues the task
+  ;; that waits for it. If no other task can run, it waits for one: only
+  ;; then does the component itself wait.
+
+  ;; The component model's functions for this: stand-ins, which
+  ;; `src/compile/link.rs` makes imports in a file that imports an async
+  ;; function (no other calls them).
+  (func $waitable_set_new (result i32) (unreachable))
+  (func $waitable_set_wait (param i32 i32) (result i32) (unreachable))
+  (func $waitable_set_poll (param i32 i32) (result i32) (unreachable))
+  (func $waitable_join (param i32 i32) (unreachable))
+  (func $subtask_drop (param i32) (unreachable))
+  (func $thread_yield (result i32) (unreachable))
+
+  ;; The set (0: not made yet), where an event is written, how many calls
+  ;; are under way, and the task waiting for each, by its handle (a small
+  ;; number: an index in the component's table of handles).
+  (global $calls (mut i32) (i32.const 0))
+  (global $event (mut i32) (i32.const 0))
+  (global $under_way (mut i32) (i32.const 0))
+  (global $callers (mut (ref null $tasks)) (ref.null $tasks))
+
+  ;; The running task made a call that is not done: `status` holds its
+  ;; handle, above its 4-bit state, and `memory` is what it uses. The task
+  ;; suspends until the call is done. `turn` is $host_turn.
+  (func $wait_host (param $status i32) (param $memory i32) (param $turn funcref)
+    (local $call i32) (local $bigger (ref null $tasks))
+    (local.set $call (i32.shr_u (local.get $status) (i32.const 4)))
+    (struct.set $task $memory (global.get $current) (local.get $memory))
+    (if (i32.eqz (global.get $calls))
+      (then
+        (global.set $calls (call $waitable_set_new))
+        (global.set $event (call $cabi_realloc (i32.const 0) (i32.const 0) (i32.const 4) (i32.const 8)))
+        (global.set $callers (array.new_default $tasks (i32.const 8)))))
+    (call $waitable_join (local.get $call) (global.get $calls))
+    (if (i32.ge_u (local.get $call) (array.len (global.get $callers)))
+      (then
+        (local.set $bigger (array.new_default $tasks (i32.mul (local.get $call) (i32.const 2))))
+        (array.copy $tasks $tasks (local.get $bigger) (i32.const 0)
+          (global.get $callers) (i32.const 0) (array.len (global.get $callers)))
+        (global.set $callers (local.get $bigger))))
+    (array.set $tasks (global.get $callers) (local.get $call) (global.get $current))
+    (if (i32.eqz (global.get $under_way))
+      (then (call $enqueue
+        (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (local.get $turn)))))
+    (global.set $under_way (i32.add (global.get $under_way) (i32.const 1)))
+    (global.set $mode (i32.const 1)))
+
+  ;; The runtime's own task's turn (a $task_fn).
+  (func $host_turn (type $task_fn) (param $self (ref null $task))
+    (local $what i32) (local $call i32)
+    (global.set $mode (i32.const 0))
+    (if (ref.is_null (global.get $head))
+      (then (local.set $what (call $waitable_set_wait (global.get $calls) (global.get $event))))
+      (else
+        ;; Others can run: look, once the host had a turn too.
+        (drop (call $thread_yield))
+        (local.set $what (call $waitable_set_poll (global.get $calls) (global.get $event)))))
+    ;; A subtask returned (its other events say that it started).
+    (if (i32.and
+          (i32.eq (local.get $what) (i32.const 1))
+          (i32.eq (i32.load offset=4 (global.get $event)) (i32.const 2)))
+      (then
+        (local.set $call (i32.load (global.get $event)))
+        (call $subtask_drop (local.get $call))
+        (call $enqueue (array.get $tasks (global.get $callers) (local.get $call)))
+        (array.set $tasks (global.get $callers) (local.get $call) (ref.null $task))
+        (global.set $under_way (i32.sub (global.get $under_way) (i32.const 1)))))
+    (if (global.get $under_way) (then (call $enqueue (local.get $self)))))
 
   ;; @sorts: build.rs puts the functions of rt_sort.wat and rt_numbers.wat here.
 )

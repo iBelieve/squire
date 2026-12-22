@@ -39,8 +39,12 @@ pub struct ModuleBuilder {
     /// Functions that something other than code names (a global).
     roots: Vec<u32>,
     globals: Vec<(GlobalType, ConstExpr)>,
-    datas: Vec<Vec<u8>>,
-    data_index: HashMap<Vec<u8>, u32>,
+    /// The program's texts, one after another: its one data segment.
+    texts: Vec<u8>,
+    /// Where each distinct text starts in `texts`.
+    text_at: HashMap<Vec<u8>, u32>,
+    /// The function that makes a string of a text ([`Self::text`]).
+    text_func: Option<u32>,
     /// Functions that `ref.func` names: they must be declared.
     declared: BTreeSet<u32>,
     exports: Vec<(String, u32)>,
@@ -155,15 +159,49 @@ impl ModuleBuilder {
         rt::count::globals + self.globals.len() as u32 - 1
     }
 
-    /// A passive data segment holding `bytes` (one for each distinct text).
-    pub fn data(&mut self, bytes: &[u8]) -> u32 {
-        if let Some(&index) = self.data_index.get(bytes) {
-            return index;
+    /// Where the text `bytes` is among the program's texts (one of each
+    /// distinct text), and the function that makes a string of one, given
+    /// where it starts and its length.
+    ///
+    /// Every string constant calls that one function. `array.new_data` in
+    /// its place would be shorter WebAssembly, but about 450 bytes of native
+    /// code each time: an allocation, a copy, and a check for each way they
+    /// can fail.
+    pub fn text(&mut self, bytes: &[u8]) -> (u32, u32) {
+        let at = match self.text_at.get(bytes) {
+            Some(&at) => at,
+            None => {
+                let at = self.texts.len() as u32;
+                self.texts.extend_from_slice(bytes);
+                self.text_at.insert(bytes.to_vec(), at);
+                at
+            }
+        };
+        (at, self.text_func())
+    }
+
+    fn text_func(&mut self) -> u32 {
+        if let Some(func) = self.text_func {
+            return func;
         }
-        self.datas.push(bytes.to_vec());
-        let index = rt::count::datas + self.datas.len() as u32 - 1;
-        self.data_index.insert(bytes.to_vec(), index);
-        index
+        let ty = self.func_type(
+            vec![ValType::I32, ValType::I32],
+            vec![super::reference(rt::ty::bytes)],
+        );
+        let func = self.add_func(ty);
+        let code = [
+            Instruction::LocalGet(0),
+            Instruction::LocalGet(1),
+            Instruction::ArrayNewData {
+                array_type_index: rt::ty::bytes,
+                array_data_index: rt::count::datas,
+            },
+        ];
+        self.define_func(func, FuncBody::new([], &code));
+        self.name_func(func, "text.new");
+        self.name_locals(func, BTreeMap::from([(0, "at".into()), (1, "len".into())]));
+        self.text_func = Some(func);
+        func
     }
 
     /// Note that `ref.func` names `func`.
@@ -222,9 +260,7 @@ impl ModuleBuilder {
         fn own(names: &BTreeMap<u32, String>) -> impl Iterator<Item = (u32, &str)> {
             names.iter().map(|(i, n)| (*i, n.as_str()))
         }
-        let texts: Vec<(u32, String)> = (0..self.datas.len() as u32)
-            .map(|i| (rt::count::datas + i, format!("text.{}", i + 1)))
-            .collect();
+        let texts = self.text_func.map(|_| (rt::count::datas, "texts"));
         // The subsections in the order the spec gives them.
         // Every function the program adds has a name (a tool tells the
         // program's from the runtime's by it): `func.N` if none better.
@@ -246,8 +282,7 @@ impl ModuleBuilder {
         section.locals(&indirect(&locals));
         section.types(&map(rt_names(rt::names::TYPES).chain(own(&self.names.types))));
         section.globals(&map(own(&self.names.globals)));
-        // The program's texts are named by number: `text.1`.
-        section.data(&map(rt_datas.chain(texts.iter().map(|(i, n)| (*i, n.as_str())))));
+        section.data(&map(rt_datas.chain(texts)));
         section.fields(&indirect(&self.names.all_fields()));
         section.tags(&map(rt_names(rt::names::TAGS)));
         section
@@ -323,8 +358,8 @@ impl ModuleBuilder {
             elements.declared(Elements::Functions(funcs.into()));
         }
         let mut data = DataSection::new();
-        for bytes in &self.datas {
-            data.passive(bytes.iter().copied());
+        if self.text_func.is_some() {
+            data.passive(self.texts.iter().copied());
         }
         let mine: HashMap<u8, (u32, Vec<u8>)> = [
             (1, items(&types)),
@@ -334,7 +369,7 @@ impl ModuleBuilder {
             (9, items(&elements)),
             (10, items(&code)),
             (11, items(&data)),
-            (12, (self.datas.len() as u32, Vec::new())),
+            (12, (u32::from(self.text_func.is_some()), Vec::new())),
         ]
         .into_iter()
         .collect();
