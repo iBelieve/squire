@@ -256,7 +256,7 @@ impl Size {
     fn expr(&mut self, e: &Expr) -> Option<()> {
         self.exprs.push(e);
         match e {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(_) | Expr::Var(_) => {
+            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Var(_) => {
                 Some(())
             }
             Expr::Str(_) => self.add(CALL),
@@ -292,7 +292,7 @@ impl Size {
             // `u8('a')`: a number.
             Expr::Call(callee, args, _)
                 if matches!(&callee.node, Expr::Var(f) if Width::ALL.iter().any(|w| w.name().to_lowercase() == **f))
-                    && matches!(&args.given[..], [arg] if matches!(arg.node, Expr::Int(..) | Expr::Char(_))) =>
+                    && matches!(&args.given[..], [arg] if matches!(arg.node, Expr::Int(..) | Expr::Char(..))) =>
             {
                 Some(())
             }
@@ -347,6 +347,7 @@ impl Size {
                 self.add(2)?;
                 inner.iter().try_for_each(|p| self.pattern(p))
             }
+            Pattern::Or(either) => either.iter().try_for_each(|p| self.pattern(p)),
             _ => self.add(2),
         }
     }

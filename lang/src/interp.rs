@@ -181,7 +181,7 @@ fn simple(expr: &Expr) -> bool {
         | Expr::Bool(_)
         | Expr::Int(..)
         | Expr::Float(_)
-        | Expr::Char(_)
+        | Expr::Char(..)
         | Expr::Str(_)
         | Expr::Var(_) => true,
         Expr::Binary(_, left, right) => simple(left) && simple(right),
@@ -1234,7 +1234,10 @@ impl Interp {
                 None => return self.fail(format!("{n} does not fit in {}", width.get().name())),
             },
             Expr::Float(x) => Value::Float(*x),
-            Expr::Char(c) => Value::Char(*c),
+            Expr::Char(c, byte) => match byte.get() {
+                true => Value::Sized(Width::U8, u64::from(u32::from(*c))),
+                false => Value::Char(*c),
+            },
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Var(name) => match self.lookup(name, env) {
                 Some(value) => value,
@@ -1300,7 +1303,7 @@ impl Interp {
             | Expr::Bool(_)
             | Expr::Int(..)
             | Expr::Float(_)
-            | Expr::Char(_)
+            | Expr::Char(..)
             | Expr::Str(_)
             | Expr::Var(_)
             | Expr::Await(_) => {
@@ -1760,6 +1763,41 @@ impl Interp {
                 value.int().is_some_and(|(_, m)| *n == m)
             }
             (Pattern::Char(c), Value::Char(d)) => c == d,
+            // One of a byte: the checker made sure it is ASCII.
+            (Pattern::Char(c), Value::Sized(..)) => {
+                value.int() == Some((Width::U8, i128::from(u32::from(*c))))
+            }
+            // What a pattern named, or left out, before it did not fit is
+            // forgotten.
+            (Pattern::Or(either), value) => {
+                let names = either[0].names();
+                if names.is_empty() {
+                    if !either
+                        .iter()
+                        .any(|p| self.matches(p, value, scope, &mut Vec::new()))
+                    {
+                        return false;
+                    }
+                    if value.holds_resource() {
+                        unbound.push(value.clone());
+                    }
+                    return true;
+                }
+                either.iter().any(|pattern| {
+                    let inner = Scope::new(None);
+                    let mut left_out = Vec::new();
+                    if !self.matches(pattern, value, &inner, &mut left_out) {
+                        return false;
+                    }
+                    unbound.append(&mut left_out);
+                    let vars = inner.vars.borrow();
+                    for name in &names {
+                        let (_, value) = vars.iter().find(|(n, _)| n == *name).expect("each names it");
+                        scope.define(name, value.clone());
+                    }
+                    true
+                })
+            }
             (Pattern::Str(s), Value::Str(t)) => s == t,
             (Pattern::Bool(b), Value::Bool(c)) => b == c,
             (Pattern::Case(name, inner), Value::Case(case, holds)) => {

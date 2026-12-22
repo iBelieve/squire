@@ -35,7 +35,8 @@
 //!          | "for" ["await"] (NAME | tuple) "in" expr block
 //!          | NAME "{" {NAME [":" expr] ","} [".." expr] "}"
 //!          | "match" expr "{" {pattern "=>" expr ","} "}"
-//! pattern  = "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
+//! pattern  = one {"|" one}
+//! one      = "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
 //!          | "(" pattern "," pattern {"," pattern} ")"
 //!          | NAME "{" {NAME [":" pattern] ","} [".."] "}"
 //! tparams  = "<" NAME [":" NAME {"+" NAME}] {"," NAME [":" NAME {"+" NAME}]} ">"
@@ -1407,7 +1408,7 @@ impl Parser<'_> {
         let expr = match self.peek().clone() {
             Tok::Int(n) => Expr::int(n.into()),
             Tok::Float(x) => Expr::Float(x),
-            Tok::Char(c) => Expr::Char(c),
+            Tok::Char(c) => Expr::char(c),
             Tok::Str(s) => Expr::Str(s),
             Tok::True => Expr::Bool(true),
             Tok::False => Expr::Bool(false),
@@ -1585,7 +1586,21 @@ impl Parser<'_> {
         Ok(At::new(stmt.pos, Expr::Block(Block { stmts: vec![stmt] })))
     }
 
+    /// A pattern, or several between `|`s.
     fn pattern(&mut self) -> Parsed<Pattern> {
+        let first = self.one_pattern()?;
+        if *self.peek() != Tok::Pipe {
+            return Ok(first);
+        }
+        let mut either = vec![first];
+        while self.eat(&Tok::Pipe) {
+            self.skip_newlines();
+            either.push(self.one_pattern()?);
+        }
+        Ok(Pattern::Or(either))
+    }
+
+    fn one_pattern(&mut self) -> Parsed<Pattern> {
         self.nest()?;
         let pattern = match self.next() {
             Tok::Ident(name) if &*name == "_" => Pattern::Any,
