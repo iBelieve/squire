@@ -522,10 +522,11 @@ expected=(
     "[init] started store (restarts if it traps): console <- kernel, block-device <- disk"
     "wasm: keeping compiled components on disk, through store"
     "wasm: pl011 ("
+    # The serial driver, written in Squire, sets the UART up as it starts:
+    # its top-level code, which the kernel runs before init's step is done.
+    "[serial] PL011 driver ready"
     "[init] started serial (restarts if it traps): console <- kernel, device <- kernel uart"
-    # The entropy driver, written in Squire, sets its device up as it
-    # starts: its top-level code, which the kernel runs before init's step
-    # is done.
+    # The entropy driver, written in Squire, does the same.
     "[rng] virtio-rng driver ready (a queue of 4)"
     "[init] started rng (restarts if it traps): console <- kernel, device <- kernel virtio-rng"
     "wasm: lang ("
@@ -737,11 +738,11 @@ expected=(
     '"hi Ada, hi Al" : Str'
     "back in the shell"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
-    "[serial] Ctrl-\\ typed: trapping on purpose"
+    "[serial] read: error: assert: Ctrl-\\ typed"
     "wasm: serial trapped: "
+    "[serial] PL011 driver ready"
     "wasm: restarted serial (1 of at most 5 restarts a minute), running "
     "[shell] lost the serial port, trying again: serial trapped: "
-    "[serial] PL011 driver ready"
     "still here"
     # storage
     "This is Squire's disk: an ext4 file system with Squire's store on it."

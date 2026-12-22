@@ -37,7 +37,6 @@ mkdir -p "$(dirname "$out")"
 components=(
     init=system/init.wasm
     beat=apps/beat.wasm
-    pl011=drivers/pl011.wasm
     virtio-net=drivers/virtio-net.wasm
     netstack=services/netstack.wasm
     egress=services/egress.wasm
@@ -120,6 +119,7 @@ squire_files=(
     apps/spinner.wasm=apps/spinner.sq
     apps/ping.wasm=apps/ping.sq
     services/pong.wasm=components/pong.sq
+    drivers/pl011.wasm=drivers/pl011.sq
     drivers/virtio-rng.wasm=drivers/virtio-rng.sq
 )
 for file in "${squire_files[@]}"; do
