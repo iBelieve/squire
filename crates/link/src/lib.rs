@@ -19,14 +19,21 @@
 //! in each.
 //!
 //! Calls are async (milestone 6): each caller runs in a task of the kernel's
-//! scheduler (`squire-sched`), and a callee runs one call at a time. A call
-//! to a callee that is busy, say with another caller's call that was
-//! preempted halfway, waits its turn instead of failing; other tasks run
-//! meanwhile. Callers can only link to instances started before them, so
+//! scheduler (`squire-sched`). A callee whose functions are not async runs
+//! one call at a time. A call to one that is busy, say with another caller's
+//! call that was preempted halfway, waits its turn instead of failing; other
+//! tasks run meanwhile. A callee that exports an async function serves many
+//! calls at once (see `serve.rs`): each starts right away, and goes on as the
+//! others wait. Callers can only link to instances started before them, so
 //! calls cannot go round in a cycle and wait for each other forever.
 //!
+//! While a call of a function that is not async runs, its caller waits as a
+//! whole. An async function (`async func` in WIT) is called as the
+//! component model means it: the caller's other tasks run meanwhile, and
+//! may call other callees, so calls to two of them overlap.
+//!
 //! When a callee traps, it is gone: its store is dropped, and the call that
-//! trapped fails. Its caller gets an error result if the function returns
+//! trapped fails, with all others it was serving. A failed call's caller gets an error result if the function returns
 //! a `result` whose error is a `string` or nothing (like the functions of
 //! `squire:serial/port`), and traps too otherwise, since there is no value
 //! to give it. The callee's [`Supervisor`] then decides whether a fresh
@@ -56,6 +63,10 @@
 
 extern crate alloc;
 
+mod serve;
+
+pub use serve::{MAX_ARGUMENT_BYTES, MAX_CALLS, MAX_RESULT_BYTES};
+
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -68,9 +79,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use squire_sched::{Handle, MutexGuard, OwnedMutexGuard};
 use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
 use wasmtime::component::{
-    Component, ComponentExportIndex, Instance, Linker, ResourceAny, ResourceDynamic, ResourceType, Val,
+    Accessor, Component, ComponentExportIndex, Instance, Linker, ResourceAny, ResourceDynamic, ResourceType,
+    Val,
 };
-use wasmtime::{Error, Result, Store, StoreContextMut, bail, format_err};
+use wasmtime::{AsContextMut, Error, Result, Store, StoreContextMut, bail, format_err};
 
 /// The most resources a caller may hold through one link at a time. Each
 /// takes a slot in the kernel's heap, so a caller that made resources in a
@@ -80,8 +92,11 @@ pub const MAX_HANDLES: usize = 1 << 16;
 /// An instance that serves calls through kernel links, in a store of its
 /// own, or the instances that take its place when it traps. Shared (through
 /// [`Arc`]) by every caller linked to it, and by whoever started it.
-pub struct Callee<U: 'static> {
+pub struct Callee<U: Send + 'static> {
     live: Arc<squire_sched::Mutex<Live<U>>>,
+    /// What it is asked to do, if it exports async functions: then it
+    /// serves many calls at once. Otherwise, each call locks `live`.
+    queue: Option<Arc<serve::Queue<U>>>,
     /// What it exports, by interface: functions and resources by name.
     /// The same for every instance of the component.
     exports: Vec<(String, Vec<(String, Export)>)>,
@@ -149,6 +164,16 @@ struct Running<U: 'static> {
     resources: Vec<ResourceType>,
 }
 
+impl<U: Send + 'static> Drop for Callee<U> {
+    /// It ends, with the calls it is serving: their callers are gone, for
+    /// they held it.
+    fn drop(&mut self) {
+        if let Some(queue) = &self.queue {
+            queue.close();
+        }
+    }
+}
+
 impl<U: Send + 'static> Callee<U> {
     /// `instance` of `component`, which lives in `store`, as a callee
     /// called `name`. Its exports are looked up now, so that linking to it
@@ -211,21 +236,30 @@ impl<U: Send + 'static> Callee<U> {
             exports.push((interface.into(), items));
         }
         paths.extend(resource_paths);
+        let serves = exports
+            .iter()
+            .flat_map(|(_, items)| items)
+            .any(|(_, export)| match export {
+                Export::Func(_, ty) => ty.async_(),
+                Export::Resource(_) => false,
+            });
+        let live = Arc::new(squire_sched::Mutex::new(Live {
+            name: name.into(),
+            running: Some(Running {
+                store,
+                instance,
+                resources,
+            }),
+            stopped: String::new(),
+            generation: 0,
+            supervisor,
+            funcs,
+            resource_exports,
+            paths,
+        }));
         Arc::new(Callee {
-            live: Arc::new(squire_sched::Mutex::new(Live {
-                name: name.into(),
-                running: Some(Running {
-                    store,
-                    instance,
-                    resources,
-                }),
-                stopped: String::new(),
-                generation: 0,
-                supervisor,
-                funcs,
-                resource_exports,
-                paths,
-            })),
+            queue: serves.then(|| serve::Queue::new(live.clone())),
+            live,
             exports,
             resource_types,
         })
@@ -243,7 +277,9 @@ impl<U: Send + 'static> Callee<U> {
     }
 
     /// The callee, to call it directly, once its current call (and any
-    /// others waiting before this one) is done.
+    /// others waiting before this one) is done. If it serves many calls at
+    /// once, that is once none is left: it takes new ones meanwhile, as
+    /// those it is serving may wait for them.
     pub async fn lock(&self) -> MutexGuard<'_, Live<U>> {
         self.live.lock().await
     }
@@ -332,6 +368,28 @@ impl<U: Send + 'static> Live<U> {
         message
     }
 
+    /// Drop `resource`, of the instance `generation`, if that is the one
+    /// running.
+    async fn drop_resource(&mut self, resource: ResourceAny, generation: u64) {
+        if self.generation != generation {
+            return;
+        }
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        if let Err(trap) = resource.resource_drop_async(&mut running.store).await {
+            self.trapped(trap).await;
+        }
+    }
+
+    /// Why a call fails that uses a resource of an instance that is gone.
+    fn gone(&self) -> String {
+        match self.running {
+            Some(_) => format!("the resource was in {} before it trapped", self.name),
+            None => self.stopped.clone(),
+        }
+    }
+
     /// Call the function with the number `func` (see [`Export::Func`])
     /// with `params`, for `results`. If it traps, or the callee is stopped,
     /// the call fails as `error` says.
@@ -406,6 +464,8 @@ pub struct Links<U: Send + 'static> {
     /// The next host resource type number to stand in for a callee's
     /// resource type in the caller.
     next_type: u32,
+    /// What its calls of async functions take. (There is one other at most.)
+    counts: Arc<serve::Counts>,
     /// Where dropping the caller's leftover resources runs (see `Drop`).
     scheduler: Handle,
     cleanups: Cleanups,
@@ -445,7 +505,7 @@ impl Drop for Cleanup {
 pub struct ProviderId(usize);
 
 /// A callee, as one caller sees it.
-struct Provider<U: 'static> {
+struct Provider<U: Send + 'static> {
     callee: Arc<Callee<U>>,
     /// The callee's resources that the caller holds handles to. A stand-in
     /// handle's representation is its index here.
@@ -464,18 +524,17 @@ impl<U: Send + 'static> Drop for Links<U> {
     /// is handled as any trap, and the caller is gone.
     fn drop(&mut self) {
         for provider in &mut self.providers {
-            let resources: Vec<(ResourceAny, u64)> = provider.handles.drain().collect();
+            let resources: Vec<Held> = provider.handles.drain().collect();
             if resources.is_empty() {
                 continue;
             }
             let callee = provider.callee.clone();
             let cleanup = Cleanup::new(&self.cleanups);
+            let scheduler = self.scheduler.clone();
             self.scheduler.spawn(async move {
-                let mut live = callee.lock().await;
-                for (resource, generation) in resources {
-                    drop_resource(&mut live, resource, generation).await;
+                for held in resources {
+                    drop_resource(&callee, &scheduler, held).await;
                 }
-                drop(live);
                 drop(callee);
                 drop(cleanup);
             });
@@ -483,17 +542,15 @@ impl<U: Send + 'static> Drop for Links<U> {
     }
 }
 
-/// Drop `resource`, of the callee's instance `generation`, in the callee.
-/// Nothing to do if that instance is gone.
-async fn drop_resource<U: Send + 'static>(live: &mut Live<U>, resource: ResourceAny, generation: u64) {
-    if live.generation != generation {
-        return;
-    }
-    let Some(running) = &mut live.running else {
-        return;
-    };
-    if let Err(trap) = resource.resource_drop_async(&mut running.store).await {
-        live.trapped(trap).await;
+/// Drop a resource that a caller `held` in `callee`. Nothing to do if its
+/// instance is gone.
+async fn drop_resource<U: Send + 'static>(callee: &Arc<Callee<U>>, scheduler: &Handle, held: Held) {
+    let Held {
+        resource, generation, ..
+    } = held;
+    match &callee.queue {
+        Some(queue) => queue.drop_resource(scheduler, resource, generation).await,
+        None => callee.lock().await.drop_resource(resource, generation).await,
     }
 }
 
@@ -504,6 +561,7 @@ impl<U: Send + 'static> Links<U> {
         Links {
             providers: Vec::new(),
             next_type: 0,
+            counts: Arc::default(),
             scheduler,
             cleanups,
         }
@@ -611,12 +669,14 @@ impl<U: Send + 'static> Links<U> {
                         ResourceType::host_dynamic(stand_in),
                         move |mut store, rep| {
                             Box::new(async move {
-                                let provider = &mut get(store.data_mut()).providers[provider.0];
-                                let Some((resource, generation)) = provider.handles.take(rep) else {
+                                let links = get(store.data_mut());
+                                let scheduler = links.scheduler.clone();
+                                let provider = &mut links.providers[provider.0];
+                                let Some(held) = provider.handles.take(rep) else {
                                     bail!("dropped an unknown handle");
                                 };
                                 let callee = provider.callee.clone();
-                                drop_resource(&mut *callee.lock().await, resource, generation).await;
+                                drop_resource(&callee, &scheduler, held).await;
                                 Ok(())
                             })
                         },
@@ -630,9 +690,17 @@ impl<U: Send + 'static> Links<U> {
                         bail!("{name} in {interface} has a different type in the provider");
                     }
                     let error = ErrorResult::of(&ty);
+                    if ty.async_() {
+                        linker.func_new_concurrent(name, move |caller, _, params, results| {
+                            Box::pin(call_with_resources(
+                                caller, get, provider, index, error, params, results,
+                            ))
+                        })?;
+                        continue;
+                    }
                     let resources = ty.params().any(|(_, ty)| has_resources(&ty))
                         || ty.results().any(|ty| has_resources(&ty));
-                    if resources {
+                    if resources || callee.queue.is_some() {
                         linker.func_new_async(name, move |store, _, params, results| {
                             Box::new(call_with_resources(
                                 store, get, provider, index, error, params, results,
@@ -640,7 +708,8 @@ impl<U: Send + 'static> Links<U> {
                         })?;
                     } else {
                         // Nothing in these values belongs to a store, so they
-                        // go straight through.
+                        // go straight through (without the copy of them that
+                        // a queue takes).
                         linker.func_new_async(name, move |mut store, _, params, results| {
                             Box::new(async move {
                                 let callee = get(store.data_mut()).providers[provider.0].callee.clone();
@@ -657,11 +726,39 @@ impl<U: Send + 'static> Links<U> {
     }
 }
 
-/// Call the function at `index` in `provider` for the caller whose store is
-/// `store`, swapping the caller's stand-in handles for the provider's
-/// resources on the way in and the other way round on the way out.
-async fn call_with_resources<T: 'static, U: Send + 'static>(
-    mut store: StoreContextMut<'_, T>,
+/// How a call reaches its caller's store.
+trait Caller<T: 'static> {
+    /// Whether it can make more calls while this one is under way.
+    const CONCURRENT: bool;
+
+    /// Do `f` with the store.
+    fn with<R>(&mut self, f: impl FnOnce(StoreContextMut<'_, T>) -> R) -> R;
+}
+
+/// A call that has the store to itself until it returns.
+impl<T: 'static> Caller<T> for StoreContextMut<'_, T> {
+    const CONCURRENT: bool = false;
+
+    fn with<R>(&mut self, f: impl FnOnce(StoreContextMut<'_, T>) -> R) -> R {
+        f(self.as_context_mut())
+    }
+}
+
+/// An async function's call: the caller's other tasks use the store too,
+/// between these.
+impl<T: 'static> Caller<T> for &Accessor<T> {
+    const CONCURRENT: bool = true;
+
+    fn with<R>(&mut self, f: impl FnOnce(StoreContextMut<'_, T>) -> R) -> R {
+        Accessor::with(self, |mut access| f(access.as_context_mut()))
+    }
+}
+
+/// Call the function at `index` in `provider` for `caller`, swapping the
+/// caller's stand-in handles for the provider's resources on the way in and
+/// the other way round on the way out.
+async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
+    mut caller: C,
     get: fn(&mut T) -> &mut Links<U>,
     provider_id: ProviderId,
     index: usize,
@@ -670,101 +767,149 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
     results: &mut [Val],
 ) -> Result<()> {
     // The caller's handles, as stand-ins (this needs the caller's store).
+    let counts = caller.with(|mut store| get(store.data_mut()).counts.clone());
+    let counted = match C::CONCURRENT
+        .then(|| serve::Counted::new(&counts, params))
+        .transpose()
+    {
+        Ok(counted) => counted,
+        Err(message) => return fail(error, results, message),
+    };
     let mut params = params.to_vec();
     let mut stand_ins = Vec::new();
-    for_each_resource(&mut params, &mut |resource| {
-        stand_ins.push(ResourceDynamic::try_from_resource_any(*resource, &mut store)?);
-        Ok(())
+    let (callee, scheduler) = caller.with(|mut store| {
+        for_each_resource(&mut params, &mut |resource| {
+            stand_ins.push(ResourceDynamic::try_from_resource_any(*resource, &mut store)?);
+            Ok(())
+        })?;
+        let links = get(store.data_mut());
+        let callee = links.providers[provider_id.0].callee.clone();
+        Result::<_>::Ok((callee, links.scheduler.clone()))
     })?;
-
-    // Wait for the provider first: a caller that goes while it waits must
-    // not have taken resources out of its handles yet (they would leak).
-    let callee = get(store.data_mut()).providers[provider_id.0].callee.clone();
-    let mut live = callee.lock().await;
-
-    // Check every handle before taking any, so that a call that fails
-    // here leaves them as they were.
-    let provider = &mut get(store.data_mut()).providers[provider_id.0];
-    let mut swaps = Vec::with_capacity(stand_ins.len());
-    let mut stale = false;
-    for stand_in in &stand_ins {
-        let Some(&(number, _)) = provider.types.iter().find(|&&(_, n)| n == stand_in.ty()) else {
-            bail!("a handle from another link");
-        };
-        let Some((resource, generation)) = provider.handles.get(stand_in.rep()) else {
-            bail!("an unknown handle");
-        };
-        match &live.running {
-            Some(running) if generation == live.generation => {
-                if resource.ty() != running.resources[number] {
-                    bail!("an unknown handle");
-                }
-            }
-            _ => stale = true,
-        }
-        swaps.push((stand_in.rep(), stand_in.owned(), resource, generation));
-    }
-    // Owned handles move to the provider, whatever happens next.
-    for &(rep, owned, ..) in &swaps {
-        if owned {
-            provider.handles.take(rep);
-        }
-    }
-    if stale {
-        // Those that are still in the provider go now, as the caller gave
-        // them up.
-        for (_, owned, resource, generation) in swaps {
-            if owned {
-                drop_resource(&mut live, resource, generation).await;
-            }
-        }
-        let message = match live.running {
-            Some(_) => format!("the resource was in {} before it trapped", live.name),
-            None => live.stopped.clone(),
-        };
-        return fail(error, results, message);
-    }
-    let resources: Vec<ResourceAny> = swaps.into_iter().map(|(_, _, resource, _)| resource).collect();
 
     // Swap the stand-ins for the provider's resources, and call it.
-    let mut resources = resources.into_iter();
-    for_each_resource(&mut params, &mut |resource| {
-        *resource = resources.next().expect("one resource per handle");
-        Ok(())
-    })?;
-    let mut returned = vec![Val::Bool(false); results.len()];
-    let generation = live.generation;
-    live.call(index, &params, &mut returned, error).await?;
-    let returned_by = (live.generation == generation)
-        .then(|| live.running.as_ref().map(|running| running.resources.clone()))
-        .flatten();
-    drop(live);
+    let returned = if let Some(queue) = &callee.queue {
+        let given = caller
+            .with(|mut store| get(store.data_mut()).providers[provider_id.0].give(&stand_ins, &mut params))?;
+        let call = queue.call(&scheduler, index, params, given, results.len(), counted);
+        match call.await {
+            Ok(returned) => returned,
+            Err(message) => return fail(error, results, message),
+        }
+    } else {
+        // Wait for the provider first: a caller that goes while it waits
+        // must not have taken resources out of its handles yet (they would
+        // leak).
+        let mut live = callee.lock().await;
+        let given = caller
+            .with(|mut store| get(store.data_mut()).providers[provider_id.0].give(&stand_ins, &mut params))?;
+        if given.iter().any(|given| given.generation != live.generation) || live.running.is_none() {
+            // Those that are still in the provider go now, as the caller
+            // gave them up.
+            for given in given.iter().filter(|given| given.owned) {
+                live.drop_resource(given.resource, given.generation).await;
+            }
+            return fail(error, results, live.gone());
+        }
+        let mut values = vec![Val::Bool(false); results.len()];
+        let generation = live.generation;
+        live.call(index, &params, &mut values, error).await?;
+        let types = match &live.running {
+            Some(running) if live.generation == generation => running.resources.clone(),
+            // It failed, and so returned no resources.
+            _ => Vec::new(),
+        };
+        Returned {
+            values,
+            generation,
+            types,
+        }
+    };
 
     // Keep the resources the provider returned, and hand the caller
-    // stand-ins. (A call that failed returned none.)
-    let mut stand_ins = Vec::new();
-    if let Some(provider_types) = returned_by {
+    // stand-ins.
+    let Returned {
+        mut values,
+        generation,
+        types,
+    } = returned;
+    caller.with(|mut store| {
+        let mut stand_ins = Vec::new();
         let provider = &mut get(store.data_mut()).providers[provider_id.0];
-        for_each_resource(&mut returned, &mut |resource| {
-            let number = provider_types.iter().position(|&ty| ty == resource.ty());
+        for_each_resource(&mut values, &mut |resource| {
+            let number = types.iter().position(|&ty| ty == resource.ty());
             let Some(&(_, ty)) = provider.types.iter().find(|&&(n, _)| Some(n) == number) else {
                 bail!("the provider returned a resource of a type the caller does not import");
             };
-            let slot = provider.handles.insert(*resource, generation)?;
+            let slot = provider.handles.insert(Held {
+                resource: *resource,
+                generation,
+                stand_in: ty,
+            })?;
             stand_ins.push(ResourceDynamic::new_own(slot, ty));
             Ok(())
         })?;
-    }
-    let mut stand_ins = stand_ins.into_iter();
-    for_each_resource(&mut returned, &mut |resource| {
-        let stand_in = stand_ins.next().expect("one handle per resource");
-        *resource = stand_in.try_into_resource_any(&mut store)?;
-        Ok(())
+        let mut stand_ins = stand_ins.into_iter();
+        for_each_resource(&mut values, &mut |resource| {
+            let stand_in = stand_ins.next().expect("one handle per resource");
+            *resource = stand_in.try_into_resource_any(&mut store)?;
+            Ok(())
+        })
     })?;
-    for (result, returned) in results.iter_mut().zip(returned) {
-        *result = returned;
+    for (result, value) in results.iter_mut().zip(values) {
+        *result = value;
     }
     Ok(())
+}
+
+/// A resource of a callee's that a caller passes to it.
+struct Given {
+    resource: ResourceAny,
+    /// Of the instance that made it.
+    generation: u64,
+    /// Whether it is given for good, or lent for the call.
+    owned: bool,
+}
+
+/// What a call gave back.
+struct Returned {
+    values: Vec<Val>,
+    /// The instance that ran it, and its resource types, by number.
+    generation: u64,
+    types: Vec<ResourceType>,
+}
+
+impl<U: Send> Provider<U> {
+    /// Put the callee's resources in `params` for the `stand_ins` there, in
+    /// order. The caller gives up the owned ones, whatever happens next.
+    fn give(&mut self, stand_ins: &[ResourceDynamic], params: &mut [Val]) -> Result<Vec<Given>> {
+        // Check every handle before taking any, so that a call that fails
+        // here leaves them as they were.
+        let mut given = Vec::with_capacity(stand_ins.len());
+        for stand_in in stand_ins {
+            if !self.types.iter().any(|&(_, n)| n == stand_in.ty()) {
+                bail!("a handle from another link");
+            }
+            let held = self.handles.get(stand_in.rep());
+            let Some(held) = held.filter(|held| held.stand_in == stand_in.ty()) else {
+                bail!("an unknown handle");
+            };
+            given.push(Given {
+                resource: held.resource,
+                generation: held.generation,
+                owned: stand_in.owned(),
+            });
+        }
+        for stand_in in stand_ins.iter().filter(|stand_in| stand_in.owned()) {
+            self.handles.take(stand_in.rep());
+        }
+        let mut resources = given.iter();
+        for_each_resource(params, &mut |resource| {
+            *resource = resources.next().expect("one resource per handle").resource;
+            Ok(())
+        })?;
+        Ok(given)
+    }
 }
 
 /// Whether the caller's function type `a` is the provider's `b`: the same
@@ -773,7 +918,8 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
 /// the caller's type is one in the provider's. (A handle is checked again
 /// per value, against the resource it stands in for.)
 fn same_func_type(a: &ComponentFunc, b: &ComponentFunc, same_resource: &Same<'_>) -> bool {
-    a.params().len() == b.params().len()
+    a.async_() == b.async_()
+        && a.params().len() == b.params().len()
         && a.results().len() == b.results().len()
         && a.params()
             .zip(b.params())
@@ -880,6 +1026,32 @@ fn has_resources(ty: &Type) -> bool {
     }
 }
 
+/// About how many bytes `values` take.
+fn size(values: &[Val]) -> usize {
+    let one = |value: &Val| size(core::slice::from_ref(value));
+    let held = values.iter().map(|value| match value {
+        Val::String(text) => text.len(),
+        Val::PackedList(list) => {
+            let item = match list.iter().next() {
+                Some(Val::U8(_) | Val::S8(_)) => 1,
+                Some(Val::U16(_) | Val::S16(_)) => 2,
+                Some(Val::U32(_) | Val::S32(_) | Val::Float32(_)) => 4,
+                _ => 8,
+            };
+            item * list.len()
+        }
+        Val::List(values) | Val::Tuple(values) | Val::FixedLengthList(values) => size(values),
+        Val::Map(entries) => entries.iter().map(|(key, value)| one(key) + one(value)).sum(),
+        Val::Record(fields) => fields.iter().map(|(name, value)| name.len() + one(value)).sum(),
+        Val::Variant(name, value) => name.len() + value.as_deref().map_or(0, one),
+        Val::Option(value) | Val::Result(Ok(value) | Err(value)) => value.as_deref().map_or(0, one),
+        Val::Enum(name) => name.len(),
+        Val::Flags(names) => names.iter().map(|name| size_of::<String>() + name.len()).sum(),
+        _ => 0,
+    });
+    size_of_val(values) + held.sum::<usize>()
+}
+
 /// Call `f` on every resource in `values`, depth first, in order.
 fn for_each_resource(values: &mut [Val], f: &mut dyn FnMut(&mut ResourceAny) -> Result<()>) -> Result<()> {
     for value in values {
@@ -931,35 +1103,43 @@ fn for_each_resource(values: &mut [Val], f: &mut dyn FnMut(&mut ResourceAny) -> 
     Ok(())
 }
 
-/// A provider's resources held for a caller, numbered by slot, each with
-/// the generation of the instance it is in (see [`Live::generation`]).
+/// A provider's resources held for a caller, numbered by slot.
 #[derive(Default)]
 struct Handles {
-    slots: Vec<Option<(ResourceAny, u64)>>,
+    slots: Vec<Option<Held>>,
     free: Vec<u32>,
 }
 
+#[derive(Clone, Copy)]
+struct Held {
+    resource: ResourceAny,
+    /// Of the instance it is in (see [`Live::generation`]).
+    generation: u64,
+    /// The number of the host resource type of its stand-in.
+    stand_in: u32,
+}
+
 impl Handles {
-    fn insert(&mut self, resource: ResourceAny, generation: u64) -> Result<u32> {
+    fn insert(&mut self, held: Held) -> Result<u32> {
         if let Some(slot) = self.free.pop() {
-            self.slots[slot as usize] = Some((resource, generation));
+            self.slots[slot as usize] = Some(held);
             return Ok(slot);
         }
         if self.slots.len() >= MAX_HANDLES {
             return Err(format_err!("too many handles (at most {MAX_HANDLES})"));
         }
-        self.slots.push(Some((resource, generation)));
+        self.slots.push(Some(held));
         Ok(u32::try_from(self.slots.len() - 1)?)
     }
 
-    fn get(&self, slot: u32) -> Option<(ResourceAny, u64)> {
+    fn get(&self, slot: u32) -> Option<Held> {
         *self.slots.get(slot as usize)?
     }
 
-    fn take(&mut self, slot: u32) -> Option<(ResourceAny, u64)> {
-        let resource = self.slots.get_mut(slot as usize)?.take()?;
+    fn take(&mut self, slot: u32) -> Option<Held> {
+        let held = self.slots.get_mut(slot as usize)?.take()?;
         self.free.push(slot);
-        Some(resource)
+        Some(held)
     }
 
     fn len(&self) -> usize {
@@ -967,8 +1147,25 @@ impl Handles {
     }
 
     /// Take every resource out.
-    fn drain(&mut self) -> impl Iterator<Item = (ResourceAny, u64)> + '_ {
+    fn drain(&mut self) -> impl Iterator<Item = Held> + '_ {
         self.free.clear();
         self.slots.drain(..).flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_take_what_they_hold() {
+        let text = Val::String("a".repeat(1000));
+        let value = size_of::<Val>();
+        assert_eq!(size(core::slice::from_ref(&text)), value + 1000);
+        let nested = Val::Record(vec![(
+            "field".into(),
+            Val::List(vec![text, Val::Option(Some(Box::new(Val::U8(1))))]),
+        )]);
+        assert_eq!(size(&[nested]), 5 * value + 5 + 1000);
     }
 }

@@ -1107,7 +1107,10 @@ impl FnGen {
                 }
                 kind => {
                     let sites = self.can_suspend() && self.stmt_has_sites(c, kind);
-                    let result = last.then_some(ValType::I32);
+                    // Code that leaves here gives no value, and nothing after
+                    // it runs: the block's can be of any type.
+                    let leaves = matches!(kind, StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue);
+                    let result = (last && !leaves).then_some(ValType::I32);
                     self.resumable(c, sites, result, |f, c| match kind {
                         // A resource made and not kept ends here.
                         StmtKind::Expr(e) if !is_place(e) => {
@@ -1118,12 +1121,15 @@ impl FnGen {
                         }
                         kind => {
                             f.stmt(c, kind, stmt)?;
-                            if !last {
+                            if !last && !leaves {
                                 f.emit(I::Drop);
                             }
                             Ok(())
                         }
                     })?;
+                    if leaves {
+                        self.emit(I::Unreachable);
+                    }
                 }
             }
         }
@@ -2146,7 +2152,7 @@ impl FnGen {
                     return Ok(());
                 }
                 if **name == *crate::module::HOST {
-                    return self.host(c, args);
+                    return self.host(c, e, args);
                 }
                 let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
                 return self.builtin(c, e, name, &args);
@@ -2182,9 +2188,9 @@ impl FnGen {
         self.drop_all(c, &temps, true)
     }
 
-    /// `__host(i, args...)`, in the preamble of a world's file: call
-    /// import `i` (see `wit`).
-    fn host(&mut self, c: &mut Compiler, args: &[At<Expr>]) -> Gen {
+    /// `__host(i, args...)`, in the preamble of a world's file (the call
+    /// `e`): call import `i` (see `wit`).
+    fn host(&mut self, c: &mut Compiler, e: &Expr, args: &[At<Expr>]) -> Gen {
         let [
             At {
                 node: Expr::Int(i, _),
@@ -2209,6 +2215,7 @@ impl FnGen {
         let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
         let temps = self.args(c, &args, &owns)?;
         self.emit(I::Call(glue));
+        self.site(c, e)?;
         self.drop_all(c, &temps, true)
     }
 

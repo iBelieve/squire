@@ -1,0 +1,4 @@
+// A service with a Rust crate, joined with it into one component.
+package: "test:words@0.1.0"
+
+rust "crate"
