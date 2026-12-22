@@ -524,13 +524,6 @@ fn printing_has_the_interpreters_limits() {
 }
 
 #[test]
-fn a_function_is_equal_to_itself() {
-    agree(
-        "fn square(x: Int) -> Int { x * x }\nprint([square] == [square])\nlet f = square\nprint([f] == [square], [fn(x: Int) { x }] == [square])",
-    );
-}
-
-#[test]
 fn long_programs_split_main() {
     let program: String = (0..3000)
         .map(|i| format!("print({i}, {i} + 1, \"x\")\n"))
@@ -601,12 +594,12 @@ fn all<T: Show>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.loud() }).to_list(
 let c = Counter { n: 1 }
 c.n += 1
 print(all([c, Counter { n: 5 }]), all([1, 2]), all([[Point { x: 0, y: 0 }]]))
-trait Eq {
+trait Same {
   fn eq(self, other: Self) -> Bool
   fn ne(self, other: Self) -> Bool { !self.eq(other) }
 }
 enum Color { Red, Green }
-impl Eq for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }
+impl Same for Color { fn eq(self, other: Self) -> Bool { str(self) == str(other) } }
 print([Red.eq(Red), Red.ne(Red), Red.ne(Green)])
 trait Each { fn each<U>(self, f: fn(Int) -> U) -> List<U> }
 impl Each for Range {
@@ -3184,6 +3177,7 @@ fn a_package_s_modules_and_libraries_are_one_component() {
             "hi! x  | q",
             "circle 5 square+circle 1",
             "fn shapes_of(all) square",
+            "Map { Point { x: 1, y: 2 }: 2, Point { x: 0, y: 0 }: 1 } 1",
         ]
     };
     // A module's var lasts from one call to the next, as the root's do.

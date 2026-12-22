@@ -45,6 +45,7 @@
 
 pub mod abi;
 pub mod ast;
+pub mod auto_traits;
 pub mod builtins;
 pub mod check;
 pub mod compile;

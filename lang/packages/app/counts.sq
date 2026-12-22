@@ -1,6 +1,6 @@
 // State: a module's lets and vars are set before the root's code runs, in
 // the order the modules use each other.
-use geometry/origin
+use geometry/{origin, Point}
 use test:abi/Host
 
 var count = origin.x + 10
@@ -25,3 +25,12 @@ pub fn Tally.add(self, n: Int) { self.keep(n) }
 fn Tally.keep(self, n: Int) { self.all.push(n) }
 
 pub fn Tally.total(self) -> Int { self.all.iter().sum() }
+
+/// How many times each point is in `points`, a map by a library's record.
+pub fn times(points: List<Point>) -> Map<Point, Int> {
+    var seen: Map<Point, Int> = Map.new()
+    for p in points {
+        seen[p] = seen.get(p).unwrap_or(0) + 1
+    }
+    seen
+}
