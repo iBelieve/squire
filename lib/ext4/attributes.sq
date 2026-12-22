@@ -91,6 +91,171 @@ fn parse(area: Bytes, first: Int) -> Result<List<Attribute>, Str> {
     Ok(found)
 }
 
+/// What a block of attributes starts with. More than one file can use it.
+record BlockHeader le {
+    magic: U32 at 0
+    files: U32 at 4
+    blocks: U32 at 8
+}
+
+/// Fail unless `name` can be an attribute's: what it is for, a dot, and more.
+pub fn check_attribute(name: Str) -> Result<Nil, Str> {
+    let (prefix, rest) = parted(name)
+    if prefix == 0 || rest.byte_len() > 255 || name.contains("\0") {
+        return Err("'{name}' cannot be an attribute's name")
+    }
+    Ok(nil)
+}
+
+/// The number of what `name` starts with, or 0, and the rest of it.
+fn parted(name: Str) -> (Int, Str) {
+    var best = 0
+    for (i, prefix) in PREFIXES.iter().enumerate() {
+        // Those that end in a dot need more after it, others nothing.
+        let fits = if prefix.ends_with(".") {
+            name.starts_with(prefix) && name.byte_len() > prefix.byte_len()
+        } else {
+            name == prefix
+        }
+        if fits && prefix.byte_len() > PREFIXES[best].byte_len() {
+            best = i
+        }
+    }
+    (best, name.byte_slice(PREFIXES[best].byte_len(), name.byte_len()))
+}
+
+/// The bytes for `all` in an inode, where there are `room` bytes, and in a
+/// block of `size` bytes: None if no block is needed. An error if they do
+/// not fit.
+pub fn laid_out(all: List<Attribute>, room: Int, size: Int) -> Result<(Bytes, Option<Bytes>), Str> {
+    // The inode gets those that fit there, one after the other.
+    var near = []
+    var far = []
+    for one in all {
+        if entries_size(near) + entry_size(one) + 4 <= room - INODE_HEADER {
+            near.push(one)
+        } else {
+            far.push(one)
+        }
+    }
+    let inode = if near.len() > 0 { inode_area(near, room) } else { bytes(room) }
+    if far.len() == 0 {
+        return Ok((inode, None))
+    }
+    if BLOCK_HEADER + entries_size(far) + 4 > size {
+        return Err("the file has more attributes than fit in a block")
+    }
+    Ok((inode, Some(block_area(sorted(far), size))))
+}
+
+fn inode_area(all: List<Attribute>, room: Int) -> Bytes {
+    var made = bytes(room)
+    made.set_le(0, MAGIC)
+    // Values' places are counted from the first entry.
+    made.set_bytes(INODE_HEADER, area(all, 0, room - INODE_HEADER))
+    made
+}
+
+fn block_area(all: List<Attribute>, size: Int) -> Bytes {
+    var made = area(all, BLOCK_HEADER, size)
+    BlockHeader { magic: MAGIC, files: 1, blocks: 1 }.write_to(made, 0)
+    made
+}
+
+/// `size` bytes with the entries of `all` from byte `first` on, and their
+/// values from the end down. They have to fit.
+fn area(all: List<Attribute>, first: Int, size: Int) -> Bytes {
+    var made = bytes(size)
+    var at = first
+    // The end of an inode need not be a multiple of 4 from the first entry.
+    var values = size / 4 * 4
+    for one in all {
+        let (prefix, rest) = parted(one.name)
+        values -= padded(one.value.len())
+        Head {
+            name_length: u8(rest.byte_len()),
+            prefix: u8(prefix),
+            value_at: u16(if one.value.len() == 0 { 0 } else { values }),
+            value_inode: 0,
+            value_length: u32(one.value.len()),
+            hash: hash_of(rest, one.value),
+        }.write_to(made, at)
+        made.set_bytes(at + Head.size(), bytes(rest))
+        made.set_bytes(values, one.value)
+        at += Head.size() + padded(rest.byte_len())
+    }
+    made
+}
+
+/// The hash of an entry: its name's bytes, then its value as numbers of 4
+/// bytes, each taken into what the ones before gave, rotated.
+fn hash_of(name: Str, value: Bytes) -> U32 {
+    var sum = 0
+    for byte in bytes(name) {
+        sum = rotated(sum, 5) ^ int(byte)
+    }
+    var words = bytes(padded(value.len()))
+    words.set_bytes(0, value)
+    for i in 0..words.len() / 4 {
+        sum = rotated(sum, 16) ^ int(words.u32_le(i * 4))
+    }
+    u32(sum)
+}
+
+/// The low 32 bits of `n`, rotated `by` bits to the left.
+fn rotated(n: Int, by: Int) -> Int {
+    (n << by | n >> 32 - by) & 0xffff_ffff
+}
+
+fn padded(size: Int) -> Int { (size + 3) / 4 * 4 }
+
+fn entry_size(one: Attribute) -> Int {
+    let (_, rest) = parted(one.name)
+    Head.size() + padded(rest.byte_len()) + padded(one.value.len())
+}
+
+fn entries_size(all: List<Attribute>) -> Int {
+    all.iter().map(entry_size).sum()
+}
+
+/// `all` in the order that a block has to have them in.
+fn sorted(all: List<Attribute>) -> List<Attribute> {
+    var left = all.iter().map(fn(one) {
+        let (prefix, rest) = parted(one.name)
+        ((prefix, rest.byte_len(), rest), one)
+    }).to_list()
+    var out = []
+    while left.len() > 0 {
+        var first = 0
+        for i in 1..left.len() {
+            if comes_before(left[i].0, left[first].0) {
+                first = i
+            }
+        }
+        out.push(left[first].1)
+        left[first] = left[left.len() - 1]
+        let _ = left.pop()
+    }
+    out
+}
+
+fn comes_before(a: (Int, Int, Str), b: (Int, Int, Str)) -> Bool {
+    if a.0 != b.0 { a.0 < b.0 } else if a.1 != b.1 { a.1 < b.1 } else { a.2 < b.2 }
+}
+
+/// How many files use `block`, a block of attributes.
+pub fn files_of(block: Bytes) -> Result<Int, Str> {
+    let header = BlockHeader.from_bytes(block, 0)?
+    if header.magic != MAGIC || header.files == 0 { damaged() } else { Ok(int(header.files)) }
+}
+
+/// `block`, used by one file less.
+pub fn with_one_less(own block: Bytes) -> Result<Bytes, Str> {
+    let header = BlockHeader.from_bytes(block, 0)?
+    BlockHeader { files: header.files - 1, ..header }.write_to(block, 0)
+    Ok(block)
+}
+
 /// For the tests: an entry for the value of `size` bytes at byte `value_at`.
 fn entry(prefix: Int, name: Str, value_at: Int, size: Int) -> Bytes {
     let head = Head {
@@ -132,4 +297,34 @@ test "an attribute that is not where it says is damage" {
     for wrong in [entry(1, "tag", 48, 100), entry(1, "tag", 200, 1), entry(9, "tag", 0, 1)] {
         assert_eq(in_inode(inode_part(wrong + bytes(40))), damaged())
     }
+}
+
+test "attributes go in the inode, and in a block if they do not fit" {
+    let small = Attribute { name: "user.tag", value: bytes("blue") }
+    let empty = Attribute { name: "trusted.x", value: bytes(0) }
+    let large = Attribute { name: "user.a", value: bytes(100) }
+    let access = Attribute { name: "system.posix_acl_access", value: bytes("abc") }
+    let (inode, none) = laid_out([small, empty], 96, 1024)?
+    assert_eq(in_inode(inode)?, [small, empty])
+    assert_eq(none, None)
+    let (rest, block) = laid_out([small, large, access, empty], 64, 1024)?
+    assert_eq(in_inode(rest)?, [small, access])
+    assert_eq(in_block(block.unwrap_or(bytes(0)))?, [large, empty])
+    assert_eq(laid_out([large], 0, 128), Err("the file has more attributes than fit in a block"))
+    assert_eq(laid_out([], 96, 1024)?, (bytes(96), None))
+}
+
+test "what cannot be an attribute's name" {
+    for name in ["", "tag", "user.", "system.posix_acl_accessed.x\0", "other.tag"] {
+        assert(check_attribute(name) != Ok(nil), name)
+    }
+    assert_eq(parted("system.posix_acl_access"), (2, ""))
+    assert_eq(parted("system.posix"), (7, "posix"))
+}
+
+test "an entry's hash is the one that debugfs gives it" {
+    assert_eq(hash_of("a", bytes(0)), 0x61)
+    assert_eq(hash_of("zzzzzzzzzz", bytes(0)), 0x7393_def4)
+    assert_eq(hash_of("aé", bytes(0)), 0x0001_9cc9)
+    assert_eq(hash_of("a", bytes("abcdefghijk")), 0x020c_606f)
 }

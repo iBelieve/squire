@@ -20,6 +20,8 @@ record Header le {
     magic: U16 at 0
     /// How many entries follow, and how many levels there are below.
     entries: U16 at 2
+    /// How many there is room for.
+    most: U16 at 4
     depth: U16 at 6
 }
 
@@ -132,6 +134,253 @@ fn next_start(node: Bytes, at: Int) -> Int {
 
 /// More than the number of any block of a file.
 let NO_BLOCK = 1 << 32
+
+/// A run of a file's blocks from its block `block` on: `count` blocks from
+/// the disk's block `start` on. One that is not `written` reads as zeros.
+pub record Piece {
+    block: Int,
+    start: Int,
+    count: Int,
+    written: Bool,
+}
+
+fn Piece.end(self) -> Int { self.block + self.count }
+
+/// The part of the piece from the file's block `from` to its block `to`,
+/// both in it or at its end.
+fn Piece.part(self, from: Int, to: Int) -> Piece {
+    Piece { block: from, start: self.start + from - self.block, count: to - from, ..self }
+}
+
+/// The most blocks an extent has, if they are written, and if not.
+fn most(written: Bool) -> Int {
+    if written { UNWRITTEN } else { UNWRITTEN - 1 }
+}
+
+/// The most pieces a file that changes can be in.
+let MAX_PIECES = 80000
+
+/// All of a file's extents, to change them.
+pub class Tree {
+    /// In the order of the file's blocks.
+    var pieces: List<Piece>,
+    /// The blocks of the nodes below the root.
+    var nodes: List<Int>,
+}
+
+/// The tree with the root `root`.
+pub fn Tree.read<D: Disk>(blocks: Blocks<D>, root: Bytes) -> Result<Tree, Str> {
+    let tree = Tree { pieces: [], nodes: [] }
+    tree.gather(blocks, root, check_node(root)?)?
+    Ok(tree)
+}
+
+fn Tree.gather<D: Disk>(self, blocks: Blocks<D>, node: Bytes, depth: Int) -> Result<Nil, Str> {
+    for i in 0..int(Header.from_bytes(node, 0)?.entries) {
+        let at = (i + 1) * ENTRY
+        if depth > 0 {
+            let branch = Branch.from_bytes(node, at)?
+            let number = int(branch.node_low) | int(branch.node_high) << 32
+            let below = blocks.block(number)?
+            if check_node(below)? != depth - 1 || self.nodes.len() > MAX_PIECES {
+                return damaged()
+            }
+            self.nodes.push(number)
+            self.gather(blocks, below, depth - 1)?
+            continue
+        }
+        let extent = Extent.from_bytes(node, at)?
+        let length = int(extent.length)
+        let written = length <= UNWRITTEN
+        let piece = Piece {
+            block: int(extent.block),
+            start: int(extent.start_low) | int(extent.start_high) << 32,
+            count: if written { length } else { length - UNWRITTEN },
+            written: written,
+        }
+        if piece.count == 0 || piece.block < self.end() || !blocks.has(piece.start, piece.count) {
+            return damaged()
+        }
+        if self.pieces.len() >= MAX_PIECES {
+            return Err("a file is in more than {MAX_PIECES} pieces, which is too many to change it")
+        }
+        self.pieces.push(piece)
+    }
+    Ok(nil)
+}
+
+/// The file's block after its last piece.
+fn Tree.end(self) -> Int {
+    if self.pieces.len() == 0 { 0 } else { self.pieces[self.pieces.len() - 1].end() }
+}
+
+/// How many of the pieces start at the file's block `block` or before.
+fn Tree.up_to(self, block: Int) -> Int {
+    var low = 0
+    var high = self.pieces.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if self.pieces[middle].block <= block {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// The part of a piece from the file's block `block` on, and before its
+/// block `end`. Where there is none, its `start` is 0, and its `count` goes
+/// to the next one.
+pub fn Tree.find(self, block: Int, end: Int) -> Piece {
+    let next = self.up_to(block)
+    if next > 0 && self.pieces[next - 1].end() > block {
+        let piece = self.pieces[next - 1]
+        return piece.part(block, min(end, piece.end()))
+    }
+    let until = if next < self.pieces.len() { min(end, self.pieces[next].block) } else { end }
+    Piece { block: block, start: 0, count: until - block, written: false }
+}
+
+/// Where on the disk the file's block `block` would best be: after the one
+/// before it. None if the file has none before it.
+pub fn Tree.goal(self, block: Int) -> Option<Int> {
+    let next = self.up_to(block)
+    if next == 0 {
+        return None
+    }
+    let piece = self.pieces[next - 1]
+    Some(piece.start + block - piece.block)
+}
+
+/// Put `piece` in the tree, in place of what it had for those blocks.
+pub fn Tree.put(self, piece: Piece) -> Nil {
+    if piece.block >= self.end() {
+        self.add(piece)
+        return nil
+    }
+    let before = replace(self.pieces, [])
+    var waits = true
+    for old in before {
+        if old.block < piece.block {
+            self.add(old.part(old.block, min(old.end(), piece.block)))
+        }
+        if waits && old.end() > piece.block {
+            self.add(piece)
+            waits = false
+        }
+        if old.end() > piece.end() {
+            self.add(old.part(max(old.block, piece.end()), old.end()))
+        }
+    }
+}
+
+/// Add `piece`, which is after all others, as part of the last one if they
+/// are next to each other.
+fn Tree.add(self, piece: Piece) -> Nil {
+    let n = self.pieces.len()
+    if n > 0 {
+        let last = self.pieces[n - 1]
+        let joins = last.end() == piece.block && last.start + last.count == piece.start &&
+            last.written == piece.written && last.count + piece.count <= most(piece.written)
+        if joins {
+            self.pieces[n - 1] = Piece { count: last.count + piece.count, ..last }
+            return nil
+        }
+    }
+    self.pieces.push(piece)
+}
+
+/// Take out all from the file's block `end` on: gives what was there.
+pub fn Tree.cut(self, end: Int) -> List<Piece> {
+    var gone = []
+    for old in replace(self.pieces, []) {
+        if old.block < end {
+            self.pieces.push(old.part(old.block, min(old.end(), end)))
+        }
+        if old.end() > end {
+            gone.push(old.part(max(old.block, end), old.end()))
+        }
+    }
+    gone
+}
+
+/// How many blocks of the disk the file has, with those of the nodes.
+pub fn Tree.size(self) -> Int {
+    self.pieces.iter().map(fn(piece) { piece.count }).sum() + self.nodes.len()
+}
+
+/// The size of the root, which is in the inode.
+pub let ROOT_SIZE = 60
+
+fn per_node(size: Int) -> Int { size / ENTRY - 1 }
+
+/// How many blocks of `size` bytes the nodes below the root take.
+pub fn Tree.nodes_needed(self, size: Int) -> Int {
+    var needed = 0
+    var entries = self.pieces.len()
+    while entries > per_node(ROOT_SIZE) {
+        entries = (entries + per_node(size) - 1) / per_node(size)
+        needed += entries
+    }
+    needed
+}
+
+/// Write the nodes to `self.nodes`, of which there are as many as needed.
+/// Gives the root.
+pub fn Tree.write<D: Disk>(self, blocks: Blocks<D>) -> Result<Bytes, Str> {
+    // The entries of a level, from the leaves up, as they are in a node.
+    var entries = bytes(self.pieces.len() * ENTRY)
+    for i in 0..self.pieces.len() {
+        let piece = self.pieces[i]
+        Extent {
+            block: u32(piece.block),
+            length: u16(if piece.written { piece.count } else { piece.count + UNWRITTEN }),
+            start_high: u16(piece.start >> 32),
+            start_low: u32(piece.start & 0xffff_ffff),
+        }.write_to(entries, i * ENTRY)
+    }
+    var depth = 0
+    var used = 0
+    let full = per_node(blocks.size) * ENTRY
+    while entries.len() > per_node(ROOT_SIZE) * ENTRY {
+        var above = bytes(0)
+        var at = 0
+        while at < entries.len() {
+            let part = entries.slice(at, min(at + full, entries.len()))
+            let number = self.nodes[used]
+            used += 1
+            blocks.put(number, node(part, depth, blocks.size))
+            above.push_bytes(Branch {
+                block: part.u32_le(0),
+                node_low: u32(number & 0xffff_ffff),
+                node_high: u16(number >> 32),
+            }.to_bytes())
+            // An entry has two bytes more than a Branch.
+            above.push_bytes(bytes(ENTRY - Branch.size()))
+            at += full
+        }
+        entries = above
+        depth += 1
+    }
+    Ok(node(entries, depth, ROOT_SIZE))
+}
+
+/// The node with `entries`, `depth` levels above the leaves.
+fn node(entries: Bytes, depth: Int, size: Int) -> Bytes {
+    var made = bytes(size)
+    Header {
+        magic: MAGIC,
+        entries: u16(entries.len() / ENTRY),
+        most: u16(per_node(size)),
+        depth: u16(depth),
+    }.write_to(made, 0)
+    made.set_bytes(ENTRY, entries)
+    made
+}
+
+/// The root of a tree with no extents.
+pub fn empty_root() -> Bytes { node(bytes(0), 0, ROOT_SIZE) }
 
 /// For the tests: a disk of zeros.
 record Zeros { sectors: Int }
