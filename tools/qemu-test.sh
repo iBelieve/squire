@@ -44,7 +44,7 @@
 # everything else is compiled to native code with Winch first, and
 # components that start are compiled again with Cranelift in the
 # background. Winch cannot compile GC code, so the GC component and the
-# components written in Squire (hello, the spinner, ping, pong and the
+# components written in Squire (hello, the spinner, beat, ping, pong and the
 # Squire test client) get Cranelift's code from the start.
 #
 # With init done, the spinners keep running: both must keep making

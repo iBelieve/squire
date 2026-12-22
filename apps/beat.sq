@@ -23,13 +23,17 @@ fn every(period: U64, what: Str, times: Int) {
     }
 }
 
+fn ticks_asked(arg: Str) -> Result<Int, Str> {
+    match arg.parse_int() {
+        Ok(n) => Ok(n),
+        Err(_) => Err("not a number of ticks: {arg}")
+    }
+}
+
 fn run(args: List<Str>) -> Result<Nil, Str> {
     var ticks = 4
     if args.len() > 1 {
-        ticks = match args[1].parse_int() {
-            Ok(n) => n,
-            Err(_) => return Err("not a number of ticks: {args[1]}")
-        }
+        ticks = ticks_asked(args[1])?
     }
     let tocks = ticks / 2
     await at_once([
