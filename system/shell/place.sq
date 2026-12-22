@@ -136,3 +136,160 @@ test "only the three kinds of zone are zones" {
         assert_eq(Place().go_to_zone(args), Err("the zones are user, system, and app NAME"))
     }
 }
+
+// Storage in memory: what is in each file, version by version, and the
+// folders, by path from the zone's name on.
+fake Zones {
+    var saved: Map<Str, List<Bytes>> = Map()
+    var folders = ["Files", "System"]
+    // Handles from before a restart are gone.
+    var restarts = 0
+    var is_lost = false
+
+    resource Folder { path: Str, since: Int }
+    resource File { path: Str, since: Int }
+
+    fn zone(path: Str) -> Result<Folder, Str> {
+        if is_lost { Err("no disk") } else { Ok(Folder { path: path, since: restarts }) }
+    }
+
+    fn system() -> Result<Folder, Str> { Zones.zone("System") }
+    fn user() -> Result<Folder, Str> { Zones.zone("Files") }
+    fn app(name: Str) -> Result<Folder, Str> { Zones.zone(name) }
+
+    fn check(since: Int) -> Result<Nil, Str> {
+        if since == restarts { Ok(nil) } else { Err("the store restarted") }
+    }
+
+    fn last(path: Str) -> Str { 
+        let names = path.split("/")
+        names[names.len() - 1]
+    }
+
+    fn Folder.name(self) -> Result<Str, Str> {
+        Zones.check(self.since)?
+        Ok(Zones.last(self.path))
+    }
+
+    fn Folder.entries(self) -> Result<List<Entry>, Str> {
+        Zones.check(self.since)?
+        let start = "{self.path}/"
+        let inside = folders.iter().filter(fn(path) { path.starts_with(start) })
+        let files = saved.iter().filter(fn(kept) { kept.0.starts_with(start) })
+        Ok(inside.map(fn(path) { Entry { name: Zones.last(path), file: None } }).to_list() + files.map(fn(kept) {
+            let (path, versions) = kept
+            let info = FileInfo { size: u64(versions[versions.len() - 1].len()), versions: u32(versions.len()) }
+            Entry { name: Zones.last(path), file: Some(info) }
+        }).to_list())
+    }
+
+    fn Folder.open_folder(self, path: Str) -> Result<Folder, Str> {
+        Zones.check(self.since)?
+        let whole = "{self.path}/{path}"
+        if folders.contains(whole) { Ok(Folder { path: whole, since: self.since }) } else { Err("no folder {path}") }
+    }
+
+    fn Folder.create_folder(self, path: Str) -> Result<Folder, Str> {
+        Zones.check(self.since)?
+        folders.push("{self.path}/{path}")
+        self.open_folder(path)
+    }
+
+    fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
+        Zones.check(self.since)?
+        let whole = "{self.path}/{path}"
+        if !saved.contains_key(whole) {
+            if !create { return Err("no file {path}") }
+            saved.insert(whole, [])
+        }
+        Ok(File { path: whole, since: self.since })
+    }
+
+    fn Folder.remove(self, path: Str) -> Result<Nil, Str> {
+        match saved.remove("{self.path}/{path}") {
+            Some(_) => Ok(nil),
+            None => Err("no file {path}"),
+        }
+    }
+
+    fn Folder.rename(self, old_path: Str, new_path: Str) -> Result<Nil, Str> {
+        match saved.remove("{self.path}/{old_path}") {
+            Some(versions) => {
+                saved.insert("{self.path}/{new_path}", list(versions))
+                Ok(nil)
+            }
+            None => Err("no file {old_path}"),
+        }
+    }
+
+    fn File.name(self) -> Result<Str, Str> { Ok(Zones.last(self.path)) }
+
+    fn File.kept(self) -> List<Bytes> { list(saved.at(self.path)) }
+
+    fn File.read(self) -> Result<Bytes, Str> {
+        let versions = self.kept()
+        Ok(bytes(versions[versions.len() - 1]))
+    }
+
+    fn File.write(self, data: Bytes) -> Result<U32, Str> {
+        var versions = self.kept()
+        versions.push(bytes(data))
+        let number = u32(versions.len())
+        saved.insert(self.path, versions)
+        Ok(number)
+    }
+
+    fn File.versions(self) -> Result<List<Version>, Str> {
+        Ok(self.kept().iter().enumerate().map(fn(kept) {
+            let (i, data) = kept
+            Version { number: u32(i + 1), size: u64(data.len()), hash: "0123456789abcdef0123456789abcdef" }
+        }).to_list())
+    }
+
+    fn File.revert(self, number: U32) -> Result<U32, Str> { self.write(self.kept()[int(number) - 1]) }
+
+    fn File.labels(self) -> Result<List<Str>, Str> { Ok(["private", "yours"]) }
+}
+
+test "it goes to a zone, into folders and back out" {
+    let place = Place()
+    place.go_to_zone(["system"])?
+    assert_eq(place.path(), Some("System"))
+    place.go_to_zone(["app", "notes"])?
+    assert_eq(place.path(), Some("notes"))
+    place.go_to_zone(["user"])?
+    drop(place.create_folder("a")?)
+    place.cd(["a"])?
+    drop(place.create_folder("b")?)
+    place.cd(["b"])?
+    assert_eq(place.path(), Some("Files/a/b"))
+    place.cd([".."])?
+    assert_eq(place.path(), Some("Files/a"))
+    place.cd(["b"])?
+    place.cd([])?
+    assert_eq(place.path(), Some("Files"))
+}
+
+test "after the store restarted it is back in the user's zone" {
+    let place = Place()
+    assert_eq(place.check(), ["found the storage: back in Files"])
+    assert_eq(place.check(), [])
+    drop(place.create_folder("a")?)
+    place.cd(["a"])?
+    restarts += 1
+    assert_eq(place.cd(["b"]), Err("the store restarted"))
+    assert_eq(place.check(), ["the store restarted: back in Files"])
+    assert_eq(place.path(), Some("Files"))
+}
+
+test "without its disk the store has no zones" {
+    let place = Place()
+    is_lost = true
+    assert_eq(place.check(), [])
+    is_lost = false
+    place.go_to_zone(["user"])?
+    is_lost = true
+    restarts += 1
+    assert_eq(place.check(), ["lost the storage: no disk"])
+    assert_eq(place.path(), None)
+}
