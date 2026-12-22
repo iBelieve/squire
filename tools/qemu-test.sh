@@ -521,9 +521,12 @@ expected=(
     "wasm: store ("
     "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel"
     "wasm: keeping compiled components on disk, through store"
-    # The entropy driver, written in Squire, sets its device up as it
-    # starts: its top-level code, which the kernel runs before init's step
-    # is done.
+    # The serial driver, written in Squire, sets the UART up as it starts:
+    # its top-level code, which the kernel runs before init's step is done.
+    "wasm: pl011 ("
+    "[pl011] PL011 driver ready"
+    "[init] started pl011 (restarts if it traps): console <- kernel, device <- kernel uart"
+    # The entropy driver, written in Squire, does the same.
     "[virtio-rng] virtio-rng driver ready (a queue of 4)"
     "[init] started virtio-rng (restarts if it traps): console <- kernel, device <- kernel virtio-rng"
     # The network: driver, stack, and the shell's egress, configured.
@@ -539,11 +542,6 @@ expected=(
     # The to-do service, written in Squire.
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
-    "wasm: pl011 ("
-    # The serial driver, written in Squire, sets the UART up as it starts,
-    # as the entropy driver does.
-    "[pl011] PL011 driver ready"
-    "[init] started pl011 (restarts if it traps): console <- kernel, device <- kernel uart"
     "wasm: shell ("
     "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, egress <- shell-egress, entropy <- virtio-rng, files <- store, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
     "[init] spawned shell"
@@ -983,9 +981,9 @@ expected=(
     "wasm: virtio-blk ("
     "wasm: store ("
     "wasm: keeping compiled components on disk, through store"
+    "wasm: pl011 ("
     "wasm: virtio-rng ("
     "wasm: lang ("
-    "wasm: pl011 ("
     "wasm: shell ("
     "first"
     "wasm: hello ("
