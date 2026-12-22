@@ -327,19 +327,23 @@ impl<'d> Glue<'d> {
         // The innermost block is case 0's: each case follows its block.
         for (squire_tag, held) in &abi_cases {
             f.close();
-            f.emit(I::I32Const(*squire_tag as i32));
+            let tag = *squire_tag as i32;
             match (&squire[*squire_tag].1, held) {
                 (Some(body), Some(t)) => {
+                    f.emit(I::I32Const(tag));
                     payload(self, c, f, t, matches!(body.holds, Holds::Fields(_)))?;
                     f.emit(I::StructNew(body.ty));
                 }
                 // `Ok` and `Err` always hold a value in Squire: nil if
                 // WIT's has none.
                 (Some(body), None) => {
-                    f.emit(I::I32Const(0));
-                    f.emit(I::StructNew(body.ty));
+                    let value = c.constant_case(base, body.ty, tag, true);
+                    f.emit(I::GlobalGet(value));
                 }
-                (None, _) => f.emit(I::StructNew(base)),
+                (None, _) => {
+                    let value = c.constant_case(base, base, tag, false);
+                    f.emit(I::GlobalGet(value));
+                }
             }
             f.br(out);
         }
