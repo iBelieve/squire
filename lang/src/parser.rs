@@ -16,6 +16,9 @@
 //!          | "impl" [tparams] NAME "for" TYPE ["<" NAME {"," NAME} ">"] "{" {method block ","} "}"
 //!          | "test" STRING block                      (at the top level; `test` is a name
 //!                                                     anywhere else)
+//!          | "fake" NAME "{" {stmt} "}"               (at the top level of a file: functions,
+//!                                                     types, lets and vars; `fake` is a name
+//!                                                     anywhere else)
 //!          | "return" [expr] | "yield" expr | "break" | "continue"
 //!          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 //! expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
@@ -51,8 +54,8 @@
 //! `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`.
 
 use crate::ast::{
-    Arm, At, BinOp, Block, Expr, FieldsPattern, FnDef, Holds, ImplDef, Mutable, Param, Pattern, Piece, Stmt,
-    StmtKind, Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
+    Arm, At, BinOp, Block, Expr, Fake, FieldsPattern, FnDef, Holds, ImplDef, Mutable, Param, Pattern, Piece,
+    Stmt, StmtKind, Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex, lex_from};
 use std::cell::OnceCell;
@@ -64,13 +67,25 @@ pub const MAX_NESTING: u32 = 64;
 
 /// Parse `source` as a program: a block without the braces.
 pub fn parse(source: &str) -> Result<Block, SyntaxError> {
-    parse_file(source, 1, false)
+    let (block, fakes) = parse_file(source, 1, false)?;
+    match fakes.first() {
+        Some(fake) => Err(SyntaxError {
+            line: fake.pos.line,
+            col: fake.pos.col,
+            message: NO_FAKES.into(),
+            incomplete: false,
+        }),
+        None => Ok(block),
+    }
 }
+
+/// Why a program has no fakes.
+pub const NO_FAKES: &str = "a fake stands in for an interface the file uses, and this code uses none";
 
 /// Parse a file of a package, its first line being number `line` in the
 /// whole program. If others can use what it defines (`shared`), it marks
-/// that `pub`.
-pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<Block, SyntaxError> {
+/// that `pub`. Its `fake`s come apart from the rest of it.
+pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<(Block, Vec<Fake>), SyntaxError> {
     let mut parser = Parser {
         source,
         tokens: lex_from(source, line)?,
@@ -79,11 +94,12 @@ pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<Block, Syntax
         no_record: false,
         locals: Vec::new(),
         tests: Vec::new(),
+        fakes: Vec::new(),
         shared,
     };
     let block = parser.stmts(&Tok::Eof)?;
     parser.expect(&Tok::Eof)?;
-    Ok(block)
+    Ok((block, parser.fakes))
 }
 
 struct Parser<'a> {
@@ -99,6 +115,8 @@ struct Parser<'a> {
     locals: Vec<Rc<str>>,
     /// The names of the file's tests so far.
     tests: Vec<Rc<str>>,
+    /// The file's fakes so far.
+    fakes: Vec<Fake>,
     /// Whether other files can use what this one marks `pub`.
     shared: bool,
 }
@@ -218,7 +236,11 @@ impl Parser<'_> {
             if self.peek() == end || *self.peek() == Tok::Eof {
                 return Ok(Block { stmts });
             }
-            stmts.push(self.stmt()?);
+            if self.at_fake() {
+                self.fake()?;
+            } else {
+                stmts.push(self.stmt()?);
+            }
             if !matches!(self.peek(), Tok::Newline | Tok::Semi) && self.peek() != end {
                 return Err(self.unexpected("the end of the line or ;"));
             }
@@ -850,6 +872,65 @@ impl Parser<'_> {
         ))
     }
 
+    /// Whether a `fake Name {` starts here.
+    fn at_fake(&self) -> bool {
+        let next = |n: usize| self.tokens.get(self.at + n).map(|t| &t.tok);
+        matches!(self.peek(), Tok::Ident(word) if &**word == "fake")
+            && matches!(next(1), Some(Tok::Ident(_)))
+            && matches!(next(2), Some(Tok::LBrace))
+    }
+
+    /// `fake Egress { ... }`, at the word `fake`: its functions come out as
+    /// the static functions they stand in for (`fn Egress.connect`).
+    fn fake(&mut self) -> Parsed<()> {
+        if self.nesting > 0 {
+            return Err(self.wrong("fakes are defined at the top level, not inside a block".into()));
+        }
+        let pos = self.pos();
+        self.next();
+        let name = self.name()?;
+        if let Some(other) = self.fakes.iter().find(|f| f.name == name) {
+            return Err(SyntaxError {
+                line: pos.line,
+                col: pos.col,
+                ..self.wrong(format!(
+                    "the file has two fakes of {name}: one is on line {}",
+                    other.pos.line
+                ))
+            });
+        }
+        let mut stmts = self.block()?.stmts;
+        for stmt in &mut stmts {
+            match &mut stmt.kind {
+                StmtKind::Let(..) | StmtKind::Unpack(..) | StmtKind::Type(_) | StmtKind::Impl(_) => {}
+                StmtKind::Fn(def) => {
+                    let def = Rc::get_mut(def).expect("just parsed");
+                    if def.receiver.is_none() {
+                        let own = def.name.as_ref().expect("a statement's function has a name");
+                        def.name = Some(format!("{name}.{own}").into());
+                        def.receiver = Some(TypeExpr::Named(name.clone(), Vec::new()));
+                    }
+                }
+                _ => {
+                    return Err(SyntaxError {
+                        line: stmt.pos.line,
+                        col: stmt.pos.col,
+                        message: "a fake holds what stands in for the interface: functions, types, and the lets and vars they use".into(),
+                        incomplete: false,
+                    });
+                }
+            }
+        }
+        let end = self.tokens[self.at - 1].line;
+        self.fakes.push(Fake {
+            name,
+            pos,
+            end,
+            stmts,
+        });
+        Ok(())
+    }
+
     fn expr(&mut self) -> Parsed<At<Expr>> {
         self.nest()?;
         let expr = self.or();
@@ -1419,6 +1500,7 @@ impl Parser<'_> {
                         no_record: false,
                         locals: self.locals.clone(),
                         tests: Vec::new(),
+                        fakes: Vec::new(),
                         shared: false,
                     };
                     // The string is closed: more lines cannot finish its code.
