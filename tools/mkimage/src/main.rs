@@ -27,7 +27,7 @@
 //!
 //! ```text
 //! squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
-//! squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
+//! squire-mkimage disk [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
 //! squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
 //! squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]
 //! ```
@@ -67,13 +67,13 @@
 //! does nothing if `boot.img` was built from the same arguments (kept in
 //! `boot.img.inputs`) and is newer than all of the files and this tool.
 //! `disk` makes a fresh disk image (256 MiB unless `--size` says, sparse)
-//! for the virtio-blk driver: ext4, made by `mke2fs` from e2fsprogs, with
-//! Squire's store on it (`crates/store`) holding each `FILE` at `PLACE`:
-//! `user/PATH`, `system/PATH` or `apps/NAME/PATH`, turning `.wasm` files
-//! into components as `build` does, and compiling a `.sq` file placed at a
-//! `.wasm` path as `build` does (with `--squire`); a `.sq` file placed at a
-//! `.sq` path stays source, for the shell's `squire build`. Like `build`,
-//! it does nothing if the image is up to date.
+//! for the virtio-blk driver: ext4, made by `mke2fs` from e2fsprogs, on
+//! which the store (`<store-package>`, `system/store`), run here, saves each
+//! `FILE` at `PLACE`: `user/PATH`, `system/PATH` or `apps/NAME/PATH`. It
+//! turns `.wasm` files into components as `build` does, and compiles a
+//! `.sq` file placed at a `.wasm` path; one placed at a `.sq` path stays
+//! source, for the shell's `squire build`. Like `build`, it does nothing if
+//! the image is up to date.
 
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -91,7 +91,7 @@ use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
 const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
-       squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
+       squire-mkimage disk [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
        squire-mkimage lang [--browser] <lang.wasm> <out.wasm>
        squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
        squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]";
@@ -149,15 +149,11 @@ fn main() -> Result<()> {
                 mib = value.to_str().and_then(|v| v.parse().ok()).context(USAGE)?;
                 args = rest;
             }
-            let (wit, args) = match args {
-                [flag, wit, rest @ ..] if flag == "--squire" => (Some(wit.as_path()), rest),
-                args => (None, args),
-            };
-            let [out, files @ ..] = args else {
+            let [wit, store, out, files @ ..] = args else {
                 bail!("{USAGE}");
             };
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
-            make_disk(out, mib, &files, wit)
+            make_disk(out, mib, &files, wit, store)
         }
         Some((cmd, args)) if cmd == "lang" => match args {
             [flag, core, out] if flag == "--browser" => join_lang(core, out, true),
@@ -354,15 +350,17 @@ fn cache_key() -> Result<Vec<u8>> {
 }
 
 /// `disk`: make the disk image `out`, `mib` MiB, with `inputs` in its
-/// zones.
-fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)], wit: Option<&Path>) -> Result<()> {
-    let mut first = format!("disk {mib} MiB");
+/// zones, by the store whose source is in `store`.
+fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)], wit: &Path, store: &Path) -> Result<()> {
+    let store = squire::compile(store, wit)?;
+    let first = format!(
+        "disk {mib} MiB\nsquire {}\nstore {}",
+        wit.display(),
+        sha256_hex(&store)
+    );
     let mut extra = Vec::new();
-    if let Some(wit) = wit {
-        first += &format!("\nsquire {}", wit.display());
-        for entry in fs::read_dir(wit).with_context(|| format!("reading {}", wit.display()))? {
-            extra.push(entry?.path());
-        }
+    for entry in fs::read_dir(wit).with_context(|| format!("reading {}", wit.display()))? {
+        extra.push(entry?.path());
     }
     let Some(manifest) = manifest(out, &first, inputs, &extra)? else {
         return Ok(());
@@ -377,22 +375,16 @@ fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)], wit: Option<&Pa
             // A Squire file placed as a component is compiled, as a package
             // is; placed as a `.sq` file, it is source for the shell's
             // `squire build`.
-            let Some(wit) = wit else {
-                bail!(
-                    "{}: compiling a Squire file needs --squire\n{USAGE}",
-                    file.display()
-                );
-            };
             squire::compile(file, wit)?
         } else {
             if extension(file, "sq") {
-                squire::refuse_todos(file, wit)?;
+                squire::refuse_todos(file, Some(wit))?;
             }
             fs::read(file).with_context(|| format!("reading {}", file.display()))?
         };
         files.push((place.clone(), data));
     }
-    disk::build(out, mib, &files)?;
+    disk::build(out, mib, &store, &files)?;
     fs::write(manifest_path(out), manifest)?;
     eprintln!("wrote {} ({mib} MiB, {} files)", out.display(), files.len());
     Ok(())

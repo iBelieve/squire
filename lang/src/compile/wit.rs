@@ -42,7 +42,7 @@
 
 use super::func::{FnGen, emit_zero};
 use super::{CaseBody, Compiler, Constant, Lowered, reference, rt};
-use crate::abi::{Abi, AbiType, Core, TypeDef};
+use crate::abi::{Abi, AbiType, Core, Parts, TypeDef};
 use crate::ast::Holds;
 use crate::module::{Descriptor, Func};
 use crate::types::Ty;
@@ -145,8 +145,8 @@ pub(super) struct Glue<'d> {
     pub intrinsics: HashMap<u32, [u32; 3]>,
 }
 
-/// A struct with a record's fields, in a local: a record, or a case with
-/// named fields, whose tag comes before them.
+/// A struct with a record's or tuple's parts, in a local: a record, a tuple,
+/// or a case with named fields, whose tag comes before them.
 #[derive(Clone, Copy)]
 struct Struct {
     ty: u32,
@@ -274,11 +274,11 @@ impl<'d> Glue<'d> {
                 f.emit(I::I32WrapI64);
                 self.lift_buffer(c, f, ty)?;
             }
-            Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => {
+            _ if let Some(parts) = self.abi().parts(ty) => {
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
-                    unreachable!("a record is a Squire record")
+                    unreachable!("a record or tuple is a Squire one")
                 };
-                self.lift_fields(c, f, fields, slots)?;
+                self.lift_fields(c, f, parts, slots)?;
                 f.emit(I::StructNew(st));
             }
             _ => {
@@ -299,17 +299,12 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
-    /// Push the value of each of a record's `fields`, which the slots hold.
-    fn lift_fields(
-        &self,
-        c: &mut Compiler,
-        f: &mut FnGen,
-        fields: &[(String, AbiType)],
-        slots: &[u32],
-    ) -> Gen {
+    /// Push the value of each of a record's or tuple's `parts`, which the
+    /// slots hold.
+    fn lift_fields(&self, c: &mut Compiler, f: &mut FnGen, parts: Parts, slots: &[u32]) -> Gen {
         let abi = self.abi();
         let mut at = 0;
-        for (_, t) in fields {
+        for t in parts.types() {
             let n = abi.flat(t).len();
             self.lift_flat(c, f, t, &slots[at..at + n])?;
             at += n;
@@ -317,12 +312,9 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
-    /// The fields of the record `ty`.
-    fn fields(&self, ty: &AbiType) -> &'d [(String, AbiType)] {
-        match ty {
-            AbiType::Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => fields,
-            _ => unreachable!("a record holds a case's named fields"),
-        }
+    /// The fields of the record `ty`, which holds a case's named fields.
+    fn fields<'t>(&'t self, ty: &'t AbiType) -> Parts<'t> {
+        self.abi().parts(ty).expect("a record")
     }
 
     /// Push the case of the variant `ty` whose ABI tag is in the local
@@ -528,12 +520,12 @@ impl<'d> Glue<'d> {
                 f.emit(I::I32Load(mem(offset + 4, 2)));
                 self.lift_buffer(c, f, ty)?;
             }
-            Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => {
+            _ if let Some(parts) = self.abi().parts(ty) => {
                 f.emit(I::Drop);
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
-                    unreachable!("a record is a Squire record")
+                    unreachable!("a record or tuple is a Squire one")
                 };
-                self.load_fields(c, f, fields, ptr, offset)?;
+                self.load_fields(c, f, parts, ptr, offset)?;
                 f.emit(I::StructNew(st));
             }
             _ => {
@@ -555,19 +547,12 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
-    /// Push the value of each of a record's `fields`, in memory at the
-    /// address in the local `ptr` plus `offset`.
-    fn load_fields(
-        &self,
-        c: &mut Compiler,
-        f: &mut FnGen,
-        fields: &[(String, AbiType)],
-        ptr: u32,
-        offset: u32,
-    ) -> Gen {
+    /// Push the value of each of a record's or tuple's `parts`, in memory at
+    /// the address in the local `ptr` plus `offset`.
+    fn load_fields(&self, c: &mut Compiler, f: &mut FnGen, parts: Parts, ptr: u32, offset: u32) -> Gen {
         let abi = self.abi();
         let mut at = 0;
-        for (_, t) in fields {
+        for t in parts.types() {
             let (size, align) = abi.layout(t);
             at = align_to(at, align);
             self.load(c, f, t, ptr, offset + at)?;
@@ -620,12 +605,12 @@ impl<'d> Glue<'d> {
                 f.emit(I::LocalSet(slots[1]));
                 f.emit(I::I64ExtendI32U);
             }
-            Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => {
+            _ if let Some(parts) = self.abi().parts(ty) => {
                 f.emit(I::Drop);
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
-                    unreachable!("a record is a Squire record")
+                    unreachable!("a record or tuple is a Squire one")
                 };
-                return self.lower_fields(c, f, fields, Struct::record(st, value), slots);
+                return self.lower_fields(c, f, parts, Struct::record(st, value), slots);
             }
             _ => {
                 f.emit(I::Drop);
@@ -650,19 +635,19 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
-    /// Set the slots to the flat values of a record's `fields`, in the
-    /// struct `from`.
+    /// Set the slots to the flat values of a record's or tuple's `parts`, in
+    /// the struct `from`.
     fn lower_fields(
         &self,
         c: &mut Compiler,
         f: &mut FnGen,
-        fields: &[(String, AbiType)],
+        parts: Parts,
         from: Struct,
         slots: &[u32],
     ) -> Gen {
         let abi = self.abi();
         let mut at = 0;
-        for (index, (_, t)) in fields.iter().enumerate() {
+        for (index, t) in parts.types().enumerate() {
             let n = abi.flat(t).len();
             let field = f.local(c.val(&self.squire(t)));
             from.get(f, index);
@@ -862,11 +847,11 @@ impl<'d> Glue<'d> {
     fn store(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, value: u32, ptr: u32, offset: u32) -> Gen {
         use AbiType::*;
         match ty {
-            Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => {
+            _ if let Some(parts) = self.abi().parts(ty) => {
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
-                    unreachable!("a record is a Squire record")
+                    unreachable!("a record or tuple is a Squire one")
                 };
-                return self.store_fields(c, f, fields, Struct::record(st, value), ptr, offset);
+                return self.store_fields(c, f, parts, Struct::record(st, value), ptr, offset);
             }
             Option(_) | Result(..) | Named(_) => {
                 let disc = discriminant_size(cases(self.desc, ty).len());
@@ -924,20 +909,20 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
-    /// Store a record's `fields`, in the struct `from`, in memory at the
-    /// address in the local `ptr` plus `offset`.
+    /// Store a record's or tuple's `parts`, in the struct `from`, in memory at
+    /// the address in the local `ptr` plus `offset`.
     fn store_fields(
         &self,
         c: &mut Compiler,
         f: &mut FnGen,
-        fields: &[(String, AbiType)],
+        parts: Parts,
         from: Struct,
         ptr: u32,
         offset: u32,
     ) -> Gen {
         let abi = self.abi();
         let mut at = 0;
-        for (index, (_, t)) in fields.iter().enumerate() {
+        for (index, t) in parts.types().enumerate() {
             let (size, align) = abi.layout(t);
             at = align_to(at, align);
             let field = f.local(c.val(&self.squire(t)));

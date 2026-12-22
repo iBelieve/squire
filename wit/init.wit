@@ -92,13 +92,6 @@ interface kernel {
     failed(string),
   }
 
-  /// What `instance.start` made: the instance, or its empty place, and what
-  /// became of it.
-  record made {
-    %instance: instance,
-    started: started,
-  }
-
   /// An instance of a component, in a store of its own, or the place of one
   /// that is not there. Others can be linked to it either way: a call to an
   /// empty place fails as one to an instance that trapped does (see
@@ -115,7 +108,7 @@ interface kernel {
     /// compile, or links that are wrong. `on-trap` says what happens if it traps; a restarted
     /// instance runs that `start` again (if it fails, the instance stays
     /// stopped) and serves calls, but does not `run` again.
-    start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<made, string>;
+    start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<tuple<instance, started>, string>;
 
     /// Call its `run` export (from the `squire:console/app` world) with
     /// `args`, and wait for it to return. Other tasks run meanwhile. A trap

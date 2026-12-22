@@ -209,11 +209,11 @@ fn System.start(self, name: Str, component: Component, links: List<Wire>, restar
         let import_name = resolve(link.import_name, imports).map_err(fn(e) { "{why}: {e}" })?
         linked.push(Link { name: import_name, provider: self.provider(link)? })
     }
-    let made = match Instance.start(name, component, linked, if restart { Restart } else { Stop }) {
+    let (instance, started) = match Instance.start(name, component, linked, if restart { Restart } else { Stop }) {
         Ok(made) => made,
         Err(e) => return Err("{why}: {e}"),
     }
-    let (absent, result) = match made.started {
+    let (absent, result) = match started {
         Running => {
             print(started_line(name, links, restart))
             (false, Ok(nil))
@@ -224,7 +224,7 @@ fn System.start(self, name: Str, component: Component, links: List<Wire>, restar
         }
         Failed(reason) => (false, Err("{why}: {reason}")),
     }
-    self.places.push(Place { name: name, instance: made.instance, absent: absent })
+    self.places.push(Place { name: name, instance: instance, absent: absent })
     result
 }
 
@@ -322,7 +322,7 @@ fake Kernel {
 
     fn Component.drop(self) { handles -= 1 }
 
-    fn Instance.start(name: Str, component: Component, own links: List<Link>, on_trap: OnTrap) -> Result<Made, Str> {
+    fn Instance.start(name: Str, component: Component, own links: List<Link>, on_trap: OnTrap) -> Result<(Instance, Started), Str> {
         var line = "start {name} = {component.name}"
         for link in links {
             line += match link.provider {
@@ -338,7 +338,7 @@ fake Kernel {
             "bad" => Failed("it trapped"),
             _ => Running,
         }
-        Ok(Made { instance: Kernel.instance(name), started: started })
+        Ok((Kernel.instance(name), started))
     }
 
     fn Instance.run(self, args: List<Str>) -> Result<Nil, Str> {

@@ -66,7 +66,7 @@ mod bindings {
     });
 }
 
-use bindings::squire::init::kernel::{self, Link, Made, OnTrap, Provider, Started};
+use bindings::squire::init::kernel::{self, Link, OnTrap, Provider, Started};
 
 /// The most components init may hold at once.
 pub const MAX_COMPONENTS: usize = 64;
@@ -263,7 +263,7 @@ impl kernel::HostInstance for Init {
         component: Resource<Loaded>,
         links: Vec<Link>,
         on_trap: OnTrap,
-    ) -> Result<Result<Made, String>> {
+    ) -> Result<Result<(Resource<Running>, Started), String>> {
         // The links' handles are taken, whatever becomes of the call.
         let mut spawned = None;
         let mut providers = Vec::new();
@@ -310,7 +310,7 @@ impl kernel::HostInstance for Init {
                 Ok(self
                     .instances
                     .insert(running)?
-                    .map(|instance| Made { instance, started }))
+                    .map(|instance| (instance, started)))
             }
             Err(e) => Ok(Err(e)),
         }

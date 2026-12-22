@@ -6,8 +6,6 @@ clippy-wasm = [
     "clippy",
     "--target=wasm32-unknown-unknown",
     "--package=squire-compiler",
-    "--package=squire-store",
-    "--package=store",
     "--package=netstack",
     "--package=egress",
     "--package=lang",

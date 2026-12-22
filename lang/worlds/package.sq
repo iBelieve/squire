@@ -58,11 +58,21 @@ provide Points {
     symmetric(p, q) {
         let moved = Points.shift(q, label: None)
         print("{Points.shift(q)} {moved} {Host.many(u8(1), 0.0, None, Dot)}")
+        print("{Points.counted()} {Points.counted(xs: [])}")
         (p.x - q.x).abs()
     }
 
     fn names(xs: List<Str>) -> List<Str> {
         Host.echo_names(xs)
+    }
+
+    /// The sum of what `xs` have, and `hue`.
+    fn counted(xs: List<(Str, U32)> = [("a", 2)], hue: (Hue, Bool) = (Cool, true)) -> (U32, (Hue, Bool)) {
+        var all = u32(0)
+        for (_, n) in xs {
+            all += n
+        }
+        (all, hue)
     }
 
     fn later(n: U32) -> U32 {
