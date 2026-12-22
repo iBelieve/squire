@@ -44,7 +44,7 @@ Settings: Read, User Details: Read, Memberships: Read) and
 - `public/index.html`, `style.css`, `app.js`: the page, a terminal.
 - `public/console.js`: what a typed line does: gathering unfinished code
   (`..>`), starting over when the component fails. The same rules as the
-  shell's `squire` command (`system/shell/src/repl.rs`).
+  shell's `squire` command (`system/shell/repl.sq`).
 - `public/engine.js`, `repl-worker.js`: the component in a Web Worker. Stop
   (it shows once a run takes 300 ms) throws the worker and its session away.
 - `public/examples.js`: the example buttons' inputs and the Compile tab's

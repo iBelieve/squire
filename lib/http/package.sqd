@@ -2,3 +2,5 @@
 // and reads responses, and the program does the sending and receiving, over
 // TLS from egress, say.
 package: "squire:http@0.1.0"
+
+library terminal { path: "../terminal" }

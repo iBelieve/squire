@@ -6,9 +6,12 @@
 // Egress does the granting, the names and the encryption; this component
 // makes the requests and reads what servers answer, which is untrusted, so
 // a server that breaks it breaks no more than this one app's HTTP.
+//
+// It keeps connections after their responses, so that the app's next request
+// to the same host need not connect and shake hands again.
 use squire:clock/Clock
 use squire:net/Egress
-use http/{Request as Sent, Response as Answer, ResponseReader, Url}
+use http/{Request as Sent, ResponseReader, Url}
 
 // The most bytes of a body it keeps (system/net.sq says so too).
 let MAX_BODY = 256 * 1024
@@ -20,6 +23,16 @@ let MAX_SECONDS = 60
 
 // How much of a request it writes at a time, looking at the clock between.
 let PIECE = 16 * 1024
+
+// The most connections it keeps. The network stack has few for all apps
+// together.
+let MAX_KEPT = 2
+
+// The longest it keeps one without a request, in seconds: less than the
+// network stack does.
+let MAX_IDLE = 25
+
+let pool = Pool { kept: [] }
 
 provide squire:net/Http {
     fn send(request: Request) -> Result<Response, Str> {
@@ -49,30 +62,134 @@ fn method_name(method: Method) -> Str {
     }
 }
 
-/// Send `request` on a connection of its own, and read the response.
+/// A connection that waits for the next request to its host.
+record Kept {
+    host: Str,
+    port: U16,
+    /// When not to use it any more.
+    until: U64,
+    connection: Connection,
+}
+
+/// The connections kept, the latest last.
+resource Pool {
+    var kept: List<Kept>,
+}
+
+/// Send `request`, on a connection kept from before if there is one, and
+/// read the response.
 fn exchange(request: Sent) -> Result<Response, Str> {
     // First, so that a bad request goes nowhere.
     let head = request.head()?
-    let host = request.url.host
-    let end = Clock.now() + u64(MAX_SECONDS) * u64(1_000_000_000)
-    let connection = Egress.connect(host, request.url.port)?
-    let sent = write(connection, head, request.body, end)
+    let url = request.url
+    let end = after(MAX_SECONDS)
+    let reader = ResponseReader(request.method, MAX_BODY)
+    match pool.take(url) {
+        Some(connection) => match converse(connection, head, request.body, reader, end) {
+            Ok(again) => {
+                if again {
+                    keep(connection, url, reader)
+                }
+                return Ok(response_of(reader))
+            }
+            // The server may have closed the connection just as the request
+            // went out. It is sent again if no answer came, and only if
+            // twice does what once does. If the connection is still open,
+            // the server is only slow, and may be at work on it.
+            Err(e) => if reader.has_begun() || !request.may_repeat() || connection.is_quiet() {
+                return Err(e)
+            },
+        },
+        None => {}
+    }
+    let connection = Egress.connect(url.host, url.port)?
+    if converse(connection, head, request.body, reader, end)? {
+        keep(connection, url, reader)
+    }
+    Ok(response_of(reader))
+}
+
+/// The time in `seconds`.
+fn after(seconds: Int) -> U64 {
+    Clock.now() + u64(seconds) * u64(1_000_000_000)
+}
+
+/// Write a request's `head` and `body` to `connection`, and give `reader`
+/// the response, all by the time `end`: whether the connection can carry
+/// another request.
+fn converse(connection: Connection, head: Bytes, body: Bytes, reader: ResponseReader, end: U64) -> Result<Bool, Str> {
+    let sent = write(connection, head, body, end)
     // A server may refuse a request before it has all of it, and stop
     // reading: its answer says more than the write that failed.
-    let response = match read(connection, request.method, end) {
-        Ok(response) => response,
+    match read(connection, reader, end) {
+        // It would read what comes next as the rest of this request.
+        Ok(_) => Ok(sent == Ok(nil) && reader.leaves_open()),
         Err(e) => {
             sent?
-            return Err(e)
+            Err(e)
         }
     }
-    Ok(Response {
+}
+
+/// Keep `connection` to `url`'s host after the response in `reader`, but not
+/// until the server closes it: a request sent just then would be lost.
+fn keep(own connection: Connection, url: Url, reader: ResponseReader) {
+    let seconds = min(MAX_IDLE, reader.stays_open_for().unwrap_or(MAX_IDLE) - 1)
+    if seconds > 0 {
+        pool.keep(Kept { host: url.host, port: url.port, until: after(seconds), connection: connection })
+    }
+}
+
+fn response_of(reader: ResponseReader) -> Response {
+    let response = reader.response()
+    Response {
         status: u16(response.status),
         reason: response.reason,
         headers: response.headers.iter().map(fn(h) { Header { name: h.0, value: h.1 } }).to_list(),
         body: response.body,
         truncated: response.truncated,
-    })
+    }
+}
+
+/// Take out a connection to `url`'s host that still works, if there is one.
+/// Those that do not work any more, to any host, are dropped.
+fn Pool.take(self, url: Url) -> Option<Connection> {
+    var found: Option<Connection> = None
+    var all = replace(self.kept, [])
+    var rest: List<Kept> = []
+    while all.len() > 0 {
+        let kept = all.pop()
+        if Clock.now() > kept.until || !kept.connection.is_quiet() {
+            continue
+        }
+        if kept.host == url.host && kept.port == url.port {
+            found = Some(kept.connection)
+        } else {
+            rest.push(kept)
+        }
+    }
+    self.kept = reversed(rest)
+    found
+}
+
+/// Keep a connection, and drop the oldest if that is one too many.
+fn Pool.keep(self, own kept: Kept) {
+    var all = reversed(replace(self.kept, []))
+    if all.len() == MAX_KEPT {
+        let _ = all.pop()
+    }
+    var latest_last = reversed(all)
+    latest_last.push(kept)
+    self.kept = latest_last
+}
+
+fn reversed(own kept: List<Kept>) -> List<Kept> {
+    var from = kept
+    var to: List<Kept> = []
+    while from.len() > 0 {
+        to.push(from.pop())
+    }
+    to
 }
 
 /// Write a request's `head` and `body`, by the time `end`.
@@ -89,15 +206,14 @@ fn write(connection: Connection, head: Bytes, body: Bytes, end: U64) -> Result<N
     Ok(nil)
 }
 
-/// Read the response to a `method` request, by the time `end`.
-fn read(connection: Connection, method: Str, end: U64) -> Result<Answer, Str> {
-    let reader = ResponseReader(method, MAX_BODY)
+/// Give `reader` the response, by the time `end`.
+fn read(connection: Connection, reader: ResponseReader, end: U64) -> Result<Nil, Str> {
     reader.add(connection.read()?)?
     while !reader.is_done() {
         in_time(end)?
         reader.add(connection.read()?)?
     }
-    Ok(reader.response())
+    Ok(nil)
 }
 
 fn in_time(end: U64) -> Result<Nil, Str> {
