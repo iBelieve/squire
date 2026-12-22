@@ -288,7 +288,7 @@ dependencies = [
 [[package]]
 name = "cranelift-assembler-x64"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cranelift-assembler-x64-meta",
 ]
@@ -296,7 +296,7 @@ dependencies = [
 [[package]]
 name = "cranelift-assembler-x64-meta"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cranelift-srcgen",
 ]
@@ -304,7 +304,7 @@ dependencies = [
 [[package]]
 name = "cranelift-bforest"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cranelift-entity",
  "wasmtime-internal-core",
@@ -313,7 +313,7 @@ dependencies = [
 [[package]]
 name = "cranelift-bitset"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "serde",
  "serde_derive",
@@ -323,7 +323,7 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "bumpalo",
  "cranelift-assembler-x64",
@@ -353,7 +353,7 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen-meta"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cranelift-assembler-x64-meta",
  "cranelift-codegen-shared",
@@ -365,12 +365,12 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen-shared"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 
 [[package]]
 name = "cranelift-control"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "arbitrary",
 ]
@@ -378,7 +378,7 @@ dependencies = [
 [[package]]
 name = "cranelift-entity"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cranelift-bitset",
  "serde",
@@ -389,7 +389,7 @@ dependencies = [
 [[package]]
 name = "cranelift-frontend"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.2",
@@ -400,12 +400,12 @@ dependencies = [
 [[package]]
 name = "cranelift-isle"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 
 [[package]]
 name = "cranelift-native"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cranelift-codegen",
  "libc",
@@ -416,7 +416,7 @@ dependencies = [
 [[package]]
 name = "cranelift-srcgen"
 version = "0.139.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 
 [[package]]
 name = "crc"
@@ -1519,7 +1519,7 @@ dependencies = [
 [[package]]
 name = "pulley-interpreter"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cranelift-bitset",
  "pulley-macros",
@@ -1529,7 +1529,7 @@ dependencies = [
 [[package]]
 name = "pulley-macros"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2216,20 +2216,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "virtio-blk"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
-name = "virtio-net"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
 name = "wac-graph"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2366,7 +2352,7 @@ dependencies = [
 [[package]]
 name = "wasmtime"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "addr2line",
  "async-trait",
@@ -2410,7 +2396,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-environ"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "anyhow",
  "cpp_demangle",
@@ -2439,7 +2425,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-component-macro"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "anyhow",
  "proc-macro2",
@@ -2453,12 +2439,12 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-component-util"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 
 [[package]]
 name = "wasmtime-internal-core"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "hashbrown 0.17.2",
  "libm",
@@ -2468,7 +2454,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-cranelift"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cranelift-codegen",
  "cranelift-control",
@@ -2492,7 +2478,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-fiber"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cc",
  "libc",
@@ -2505,7 +2491,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-jit-debug"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cc",
  "wasmtime-internal-versioned-export-macros",
@@ -2514,7 +2500,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-jit-icache-coherence"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "libc",
  "wasmtime-internal-core",
@@ -2524,7 +2510,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-unwinder"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cranelift-codegen",
  "log",
@@ -2535,7 +2521,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-versioned-export-macros"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2545,7 +2531,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-winch"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cranelift-codegen",
  "gimli",
@@ -2561,7 +2547,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-wit-bindgen"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -2624,7 +2610,7 @@ dependencies = [
 [[package]]
 name = "winch-codegen"
 version = "52.0.0"
-source = "git+https://github.com/iBelieve/wasmtime?rev=5309fcc6dca9cd99775bbce541f836ca4b1be772#5309fcc6dca9cd99775bbce541f836ca4b1be772"
+source = "git+https://github.com/iBelieve/wasmtime?tag=squire-52.0.0-3#5309fcc6dca9cd99775bbce541f836ca4b1be772"
 dependencies = [
  "cranelift-assembler-x64",
  "cranelift-codegen",

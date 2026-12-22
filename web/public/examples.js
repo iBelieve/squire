@@ -78,25 +78,25 @@ print("the first 12: {fibs(12)}")
 `,
 
   shapes: `// Records become GC structs; an enum becomes a struct with a tag,
-// and a subtype for each case that holds a value.
+// and a subtype for each case that holds something: one value, or fields.
 
 record Point { x: Float, y: Float }
 
 enum Shape {
     Circle(Float),
-    Rect(Point),
+    Rect { corner: Point, width: Float, height: Float },
     Empty,
 }
 
 fn Shape.area(self) -> Float {
     match self {
         Circle(r) => 3.14159 * r * r,
-        Rect(p) => p.x * p.y,
+        Rect { width, height, .. } => width * height,
         Empty => 0.0,
     }
 }
 
-let shapes = [Circle(1.0), Rect(Point { x: 2.0, y: 3.0 }), Empty]
+let shapes = [Circle(1.0), Rect { corner: Point { x: 0.0, y: 1.0 }, width: 2.0, height: 3.0 }, Empty]
 for s in shapes {
     print(s.area())
 }

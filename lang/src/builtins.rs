@@ -582,7 +582,8 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "slice",
-        walks: true,
+        // It charges for the part it copies, not the whole list.
+        walks: false,
         method: true,
         compile: compiled::slice,
         doc: "xs.slice(start, end)   items start to end (not included) of a list or Bytes",
@@ -596,11 +597,15 @@ pub const BUILTINS: &[Builtin] = &[
                 ty => Err(format!("takes a list or Bytes, not {}", c.display(&ty))),
             }
         },
-        run: |_, args| {
+        run: |interp, args| {
             let (Value::Int(start), Value::Int(end)) = (&args[1], &args[2]) else {
                 return Err("bad arguments".into());
             };
-            let bounds = |len: usize| within(*start, *end, len);
+            let bounds = |len: usize| {
+                let (start, end) = within(*start, *end, len)?;
+                interp.charge_builtin(end - start)?;
+                Ok::<_, String>((start, end))
+            };
             match &args[0] {
                 Value::List(items) => {
                     let items = items.borrow();

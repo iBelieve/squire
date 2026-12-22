@@ -2,7 +2,7 @@
 //! network milestone).
 //!
 //! It is in the `squire:net/stack` world (`wit/net.wit`). It imports a
-//! network driver's `squire:net/link` (Ethernet frames, which init's graph
+//! network driver's `squire:ethernet/link` (Ethernet frames, which init's graph
 //! links to the virtio-net driver), the clock, and entropy (smoltcp picks
 //! TCP sequence numbers from it, and the stack its local ports); it exports
 //! `squire:net/sockets`: TCP connections and UDP sockets over IPv4. It gets
@@ -24,8 +24,8 @@ wit_bindgen::generate!({
     path: [
         "../../wit/console.wit",
         "../../wit/clock.wit",
-        "../../wit/virtio.wit",
         "../../wit/gen/squire-random.wit",
+        "../../wit/gen/squire-ethernet.wit",
         "../../wit/net.wit",
     ],
     world: "squire:net/stack",
@@ -39,7 +39,7 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::wire::Ipv4Address as Address;
 use squire::clock::clock;
 use squire::console::console::print;
-use squire::net::link;
+use squire::ethernet::link;
 use squire::random::entropy;
 use stack::Stack;
 use std::cell::RefCell;
