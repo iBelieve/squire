@@ -19,6 +19,7 @@ use crate::ast::{At, BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind
 use crate::check::{built_in_case, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
@@ -123,6 +124,10 @@ pub struct FnGen {
     deferred: Option<u32>,
     /// Whether this is `main`, where names outside any block are globals.
     top: bool,
+    /// The function's name, for the name section and its closures' names.
+    pub name: String,
+    /// Its parameters' and locals' names, for the name section.
+    local_names: BTreeMap<u32, String>,
     /// Whether it can suspend, and how (see `suspend`).
     pub(super) suspending: Suspending,
     /// In a function compiled into its caller, where `return` goes.
@@ -157,12 +162,24 @@ impl FnGen {
             unbound: Vec::new(),
             deferred: None,
             top,
+            name: String::new(),
+            local_names: BTreeMap::new(),
             suspending: Suspending::default(),
             inline: None,
             expansions: Vec::new(),
             handed_on: None,
             inlined: 0,
         }
+    }
+
+    /// Finish the function (see [`finish`](Self::finish)) as function
+    /// `index` of the module, with its names.
+    pub fn define(mut self, c: &mut Compiler, index: u32) -> Result<(), String> {
+        c.m.name_func(index, std::mem::take(&mut self.name));
+        c.m.name_locals(index, std::mem::take(&mut self.local_names));
+        let body = self.finish()?;
+        c.m.define_func(index, body);
+        Ok(())
     }
 
     /// The function's code, or an error if it needs more locals than
@@ -279,6 +296,12 @@ impl FnGen {
     }
 
     fn bind(&mut self, name: &Rc<str>, binding: Binding) {
+        // Internal names (" box f") start with a space.
+        if let Binding::Local(local) | Binding::Boxed(local, _) = binding
+            && !name.starts_with(' ')
+        {
+            self.local_names.entry(local).or_insert_with(|| name.to_string());
+        }
         self.scopes
             .last_mut()
             .expect("in a scope")
@@ -675,8 +698,12 @@ impl FnGen {
         let mut param_vals = vec![reference(closure)];
         param_vals.extend(params.iter().map(|p| c.val(p)));
         let mut inner = FnGen::new(self.subst.clone(), param_vals, (**ret).clone(), false);
+        c.closures += 1;
+        inner.name = format!("{}.fn#{}", self.name, c.closures);
+        inner.local_names.insert(0, "closure".into());
         inner.effs = self.effs.clone();
         let env_local = inner.local(reference(env));
+        inner.local_names.insert(env_local, "env".into());
         inner.emit(I::LocalGet(0));
         inner.emit(I::RefCastNullable(HeapType::Concrete(env)));
         inner.emit(I::LocalSet(env_local));
@@ -706,8 +733,7 @@ impl FnGen {
         if inner.can_suspend() && !suspends(ty) {
             return Err("internal error: a function that can suspend, typed as one that cannot".into());
         }
-        let body = inner.finish()?;
-        c.m.define_func(func, body);
+        inner.define(c, func)?;
 
         // The closure itself.
         self.emit(I::RefFunc(func));

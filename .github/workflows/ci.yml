@@ -41,9 +41,9 @@ jobs:
         working-directory: kernel
         run: cargo clippy --lib --tests --target x86_64-unknown-linux-gnu -- -D warnings
       - name: clippy (WebAssembly)
-        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p squire-store -p init -p beat -p pl011 -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -p wasi-adapter -- -D warnings
+        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p squire-store -p init -p beat -p pl011 -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p rogue-driver -p wasi-adapter -- -D warnings
       - name: clippy (host tools)
-        run: cargo clippy --all-targets -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p pl011 -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -p wasi-adapter -- -D warnings
+        run: cargo clippy --all-targets -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p pl011 -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p rogue-driver -p wasi-adapter -- -D warnings
       - name: rustdoc (kernel)
         working-directory: kernel
         run: cargo doc --no-deps --document-private-items
@@ -69,10 +69,10 @@ jobs:
         # The store's tests check its disks with e2fsprogs (on the runner).
         env:
           SQUIRE_REQUIRE_JUDGES: 1
-        run: cargo nextest run --no-fail-fast -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p pl011 -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -p wasi-adapter
+        run: cargo nextest run --no-fail-fast -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p pl011 -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p rogue-driver -p wasi-adapter
       - name: doc tests
         # nextest does not run them.
-        run: cargo test --doc -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p pl011 -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p rogue-driver -p wasi-adapter
+        run: cargo test --doc -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p squire-http -p init -p beat -p pl011 -p store -p virtio-net -p netstack -p egress -p fetch -p shell -p lang -p web-printer -p rogue-driver -p wasi-adapter
 
   miri:
     name: unit tests under Miri
@@ -105,6 +105,39 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: shellcheck tools/*.sh tools/js/*.sh
+
+  web:
+    name: web REPL
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - run: tools/build-web.sh
+      - name: tests (Node)
+        run: npm test
+        working-directory: web
+      - name: tests (Chromium)
+        working-directory: web
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:browser
+      # For .github/workflows/deploy-web.yml.
+      - name: Upload the site
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: actions/upload-artifact@v6
+        with:
+          name: web-repl
+          path: web/public
+          if-no-files-found: error
 
   qemu:
     name: boot in QEMU (${{ matrix.profile }})

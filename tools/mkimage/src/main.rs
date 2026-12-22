@@ -20,7 +20,7 @@
 //!   the kernel starts (precompiled, or compiled on the device).
 //! - Whatever init reads: the composition graphs (`system/boot.graph`,
 //!   `system/demos.graph`), and the components they name, such as
-//!   `drivers/pl011.wasm` and `apps/hello.wasm`.
+//!   `services/shell/shell.wasm` and `apps/hello.wasm`.
 //!
 //! - `compiler/cache.key`: 32 random bytes, new with every image, which the
 //!   kernel seals compiled code with before it keeps it on disk, and checks
@@ -32,6 +32,7 @@
 //! squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
 //! squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
 //! squire-mkimage wit [--check] <wit-dir> <file.sq>...
+//! squire-mkimage wire [--check] <wit-dir> <init.graph> <services-dir> <boot.graph> [PATH=FILE...]
 //! ```
 //!
 //! `wit` writes the WIT package of each Squire package file among the files
@@ -40,6 +41,14 @@
 //! components, in any language, find it. With `--check` it changes
 //! nothing and fails if a file there is not what it would write, or is
 //! left over from a package file that is gone (`squire.rs`).
+//!
+//! `wire` works out how the services in the image are linked, from what
+//! their components (the `FILE`s at `services/...`, made into components
+//! as `build` does) import and export, the `service` files in
+//! `<services-dir>` and the init graph, and writes the graph init follows
+//! at boot to `<boot.graph>`. An import that nothing may provide is an
+//! error. With `--check` it changes nothing and fails if `<boot.graph>` is
+//! not what it would write (`wiring.rs`).
 //!
 //! `build` puts each `FILE` in the image at `PATH`, and precompiles each
 //! component at a `PATH` that `--precompile` names. For each component at a
@@ -98,6 +107,7 @@ use std::time::{Duration, Instant, SystemTime};
 mod disk;
 mod share;
 mod squire;
+mod wiring;
 use wasmtime::Engine;
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
@@ -105,7 +115,8 @@ use wasmtime::{Error, Result, bail};
 const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
        squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
        squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
-       squire-mkimage wit [--check] <wit-dir> <file.sq>...";
+       squire-mkimage wit [--check] <wit-dir> <file.sq>...
+       squire-mkimage wire [--check] <wit-dir> <init.graph> <services-dir> <boot.graph> [PATH=FILE...]";
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -141,6 +152,16 @@ fn main() -> Result<()> {
                 bail!("{USAGE}");
             };
             squire::wit(wit, files, check)
+        }
+        Some((cmd, args)) if cmd == "wire" => {
+            let (check, args) = match args {
+                [flag, rest @ ..] if flag == "--check" => (true, rest),
+                args => (false, args),
+            };
+            let [wit, init, services, graph, files @ ..] = args else {
+                bail!("{USAGE}");
+            };
+            wiring::wire(init, services, graph, files, wit, check)
         }
         Some((cmd, mut args)) if cmd == "disk" => {
             let mut mib = disk::DEFAULT_MIB;
@@ -272,16 +293,7 @@ fn build(
         if files.iter().any(|(p, _)| p == path) {
             bail!("{path} is in the image twice");
         }
-        let data = match file.extension().and_then(|e| e.to_str()) {
-            Some("wasm") => componentize(file)?,
-            Some("wat") => wat::parse_file(file).map_err(|e| Error::msg(format!("{e:#}")))?,
-            Some("sq") => match squire {
-                Some(wit) => squire::compile(file, wit)?,
-                None => bail!("{}: a Squire file needs --squire\n{USAGE}", file.display()),
-            },
-            _ => fs::read(file).with_context(|| format!("reading {}", file.display()))?,
-        };
-        files.push((path.clone(), data));
+        files.push((path.clone(), load(file, squire)?));
     }
 
     // The engines the components in `share` carry, taken out of them:
@@ -589,6 +601,20 @@ fn cache_name(path: &str) -> String {
 /// SHA-256 of `data`, in hex.
 fn sha256_hex(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What goes in the image for `file`: a component for a `.wasm`, `.wat` or
+/// `.sq` file (with the WIT files in `wit`), anything else as it is.
+fn load(file: &Path, wit: Option<&Path>) -> Result<Vec<u8>> {
+    match file.extension().and_then(|e| e.to_str()) {
+        Some("wasm") => componentize(file),
+        Some("wat") => wat::parse_file(file).map_err(|e| Error::msg(format!("{e:#}"))),
+        Some("sq") => match wit {
+            Some(wit) => squire::compile(file, wit),
+            None => bail!("{}: a Squire file needs --squire\n{USAGE}", file.display()),
+        },
+        _ => fs::read(file).with_context(|| format!("reading {}", file.display())),
+    }
 }
 
 /// Turn the core module at `path`, which carries its WIT world in a custom
