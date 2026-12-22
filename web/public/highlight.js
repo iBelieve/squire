@@ -50,8 +50,13 @@ function lexSquire(source, at, tokens, nested) {
     } else if ((m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(rest))) {
       const word = m[0];
       const after = source.slice(i + word.length);
-      // `test` is a word of the language only before a name in quotes.
-      if (SQUIRE_KEYWORDS.has(word) || (word === "test" && /^\s*"/.test(after))) {
+      // `test` is a word of the language only before a name in quotes, and
+      // `fake` before a type's name and a block.
+      if (
+        SQUIRE_KEYWORDS.has(word) ||
+        (word === "test" && /^\s*"/.test(after)) ||
+        (word === "fake" && /^\s+[A-Za-z_]\w*\s*\{/.test(after))
+      ) {
         push("keyword", word);
       } else if (SQUIRE_CONSTANTS.has(word)) {
         push("constant", word);

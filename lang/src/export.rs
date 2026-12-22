@@ -206,8 +206,8 @@ pub(crate) fn code_tokens(body: &str) -> Option<Vec<Token>> {
     Some(out)
 }
 
-/// [`code_tokens`] without those of `test` blocks, which are not in what
-/// the file builds to: what the program itself calls.
+/// [`code_tokens`] without those of `test` and `fake` blocks, which are
+/// not in what the file builds to: what the program itself calls.
 pub(crate) fn program_tokens(body: &str) -> Option<Vec<Token>> {
     let tokens = code_tokens(body)?;
     let mut out = Vec::new();
@@ -219,8 +219,10 @@ pub(crate) fn program_tokens(body: &str) -> Option<Vec<Token>> {
             Tok::RBrace | Tok::RParen | Tok::RBracket => depth -= 1,
             Tok::Ident(word)
                 if depth == 0
-                    && &**word == "test"
-                    && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Str(_)))
+                    && matches!(
+                        (&**word, tokens.get(i + 1).map(|t| &t.tok)),
+                        ("test", Some(Tok::Str(_))) | ("fake", Some(Tok::Ident(_)))
+                    )
                     && matches!(tokens.get(i + 2).map(|t| &t.tok), Some(Tok::LBrace)) =>
             {
                 i = closing(&tokens, i + 2).map_or(tokens.len(), |end| end + 1);

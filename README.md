@@ -94,7 +94,7 @@ cargo run -p squire-cli -- health app.sq           # app.sq: ok, longest repeat 
 **Unit tests** sit beside the code they test, in `test` blocks at the top level of any file, a package's modules and libraries included:
 
 ```
-fn gcd(a: Int, b: Int) -> Int { if b == 0 { a } else { gcd(b, a % b) } }
+fn gcd(a: Int, b: Int) -> Int symmetric(a, b) { if b == 0 { a } else { gcd(b, a % b) } }
 
 test "gcd of a number and its multiple is the number" {
     for n in [1, 7, 12] { assert_eq(gcd(n, n * 3), n) }
@@ -106,7 +106,28 @@ cargo run -p squire-cli -- test apps components      # every program in the fold
 cargo run -p squire-cli -- test --only gcd app.sq    # those with gcd in their name; --json for tools
 ```
 
-A test can call everything its file can, private or not. It passes if it runs to its end, and fails where any code would: an `assert(ok, why)`, an `assert_eq(got, want)`, which shows both values, an index out of range, or `?` on an `Err`. `squire check` checks tests with the rest of the file, but builds leave them out. Each test starts anew, with the file's top-level `let`s and `var`s set again and none of its other top-level code run, so the order of tests never matters. `squire test` runs each one twice, in the interpreter and compiled, and a difference between the two fails it. A test has no other components, so calling an imported interface fails it. In the REPL a test runs as it is entered. [`lang/src/testing.rs`](lang/src/testing.rs) has the rules, and [`components/todo.sq`](components/todo.sq) tests a service.
+A test can call everything its file can, private or not. It passes if it runs to its end, and fails where any code would: an `assert(ok, why)`, an `assert_eq(got, want)`, which shows both values, an index out of range, or `?` on an `Err`. `squire check` checks tests with the rest of the file, but builds leave them out. Each test starts anew, with the file's top-level `let`s and `var`s set again and none of its other top-level code run, so the order of tests never matters. `squire test` runs each one twice, in the interpreter and compiled, and a difference between the two fails it. In the REPL a test runs as it is entered. [`lang/src/testing.rs`](lang/src/testing.rs) has the rules, and [`components/todo.sq`](components/todo.sq) tests a service.
+
+A test has no other components, so calling an imported interface fails it, unless the file has a **fake** of it: a `fake` block, named as the `use` line names the interface, whose functions take the place of the real ones in tests. Its variables are there for tests to set and look at:
+
+```
+use squire:clock/Clock
+
+fn is_over(end: U64) -> Bool { Clock.now() > end }
+
+fake Clock {
+    var time = u64(0)
+    fn now() -> U64 { time }
+}
+
+test "it is over once the time has passed" {
+    assert(!is_over(u64(10)), "too soon")
+    time = u64(11)
+    assert(is_over(u64(10)), "too late")
+}
+```
+
+A fake defines a `resource` of its own for each one its interface hands out, and can leave out functions the tests do not need. `squire check` holds each function to the type the interface gives it, and builds leave fakes out. [`components/http`](components/http/main.sq) tests its requests against a fake server and clock, and [`drivers/virtio-blk.sq`](drivers/virtio-blk.sq) its driver against a fake disk.
 
 A **Squire file can be a component** too. Its `package` line names the WIT package it defines, a `provide` block defines an interface and has its code, and `use` lines name the interfaces it calls, as static functions of a type per interface (`Todos.add(...)`); an imported interface is not a value. `provide squire:random/Entropy { ... }` serves an interface another package defines, as [`drivers/virtio-rng.sq`](drivers/virtio-rng.sq) does, with a class or resource of its own for each resource the interface hands out, and an `interface` block is a contract only, for others to serve: its functions have no bodies, and a resource it hands out no fields (`resource Connection`, in [`system/net.sq`](system/net.sq)). The shell's `todo` command talks to a to-do list written that way ([`components/todo.sq`](components/todo.sq)), which `system/boot.graph` starts like any other component:
 

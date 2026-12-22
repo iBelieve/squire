@@ -170,3 +170,150 @@ fn Disk.request(self, kind: Int, sector: U64, size: Int, new: Bytes) -> Result<B
     self.buffers = [back.pop(), status_back, data_back]
     result
 }
+
+// A disk of 300 sectors, which does each request as the driver waits for it.
+fake Device {
+    var stored = bytes(300 * 512)
+    var offers = u64(1) << 9
+    // What it answers instead of doing a request, unless that is 0.
+    var fails = 0
+    var flushes = 0
+
+    resource Queue { var chain: List<Part> }
+
+    fn features() -> U64 { offers }
+
+    fn start(features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> {
+        assert_eq(features & offers, features)
+        assert_eq(queue_sizes, [QUEUE_SIZE])
+        Ok([Queue { chain: [] }])
+    }
+
+    fn config_generation() -> U32 { u32(0) }
+
+    fn read_config(offset: U32, _width: U8) -> U32 {
+        if offset == 0 { u32(stored.len() / SECTOR) } else { u32(0) }
+    }
+
+    fn Queue.submit(self, own chain: List<Part>) -> U32 {
+        self.chain = chain
+        u32(1)
+    }
+
+    fn Queue.wait(self) -> Used {
+        var chain = replace(self.chain, [])
+        let last = chain.pop()
+        assert(last.device_writes && last.len == 1, "the last part is the status")
+        var buffers = [last.buffer]
+        var size = 0
+        if chain.len() > 1 {
+            let part = chain.pop()
+            size = int(part.len)
+            buffers.push(part.buffer)
+        }
+        let first = chain.pop()
+        assert_eq(int(first.len), HEADER)
+        buffers.push(first.buffer)
+        let status = if fails != 0 { fails } else { Device.request(buffers, size) }
+        buffers[0].write(u32(0), bytes([u8(status)]))
+        // In the chain's order.
+        var back: List<Buffer> = []
+        while buffers.len() > 0 { back.push(buffers.pop()) }
+        Used { token: u32(1), written: u32(1), buffers: back }
+    }
+
+    // Do the request in `buffers` (the status first, the header last) with
+    // `size` bytes of data, and return its status.
+    fn request(buffers: List<Buffer>, size: Int) -> Int {
+        let head = buffers[buffers.len() - 1].read(offset: u32(0), len: u32(HEADER))
+        let at = int(head.u64_le(8)) * SECTOR
+        let kind = int(head.u32_le(0))
+        if kind == READ {
+            buffers[1].write(u32(0), stored[at..at + size])
+        } else if kind == WRITE {
+            let data = buffers[1].bytes[0..size]
+            stored = stored[0..at] + data + stored[at + size..stored.len()]
+        } else if kind == FLUSH {
+            flushes += 1
+        } else {
+            return 2
+        }
+        0
+    }
+}
+
+fake Dma {
+    resource Buffer { var bytes: Bytes }
+
+    fn allocate(size: U32) -> Result<Buffer, Str> {
+        Ok(Buffer { bytes: bytes(int(size)) })
+    }
+
+    fn Buffer.read(self, offset: U32, len: U32) -> Bytes {
+        self.bytes[int(offset)..int(offset + len)]
+    }
+
+    fn Buffer.write(self, offset: U32, data: Bytes) {
+        for i in 0..data.len() { self.bytes[int(offset) + i] = data[i] }
+    }
+}
+
+/// `count` sectors of data, no two of which are the same.
+fn pattern(count: Int) -> Bytes {
+    var data = bytes(count * SECTOR)
+    for i in 0..data.len() { data[i] = u8(i % 251) }
+    data
+}
+
+test "what is written is read back, and nothing around it changes" {
+    let data = pattern(2)
+    BlockDevice.write(u64(7), data)?
+    assert_eq(BlockDevice.read(u64(7), u32(2))?, data)
+    assert_eq(BlockDevice.read(u64(6), u32(1))?, bytes(SECTOR))
+    assert_eq(BlockDevice.read(u64(9), u32(1))?, bytes(SECTOR))
+    // The device took no more than the sectors, though the buffer is larger.
+    assert_eq(stored[7 * SECTOR..9 * SECTOR], data)
+}
+
+test "it has the size the device says, and reads to its end" {
+    assert_eq(BlockDevice.sectors()?, u64(300))
+    assert_eq(BlockDevice.read(u64(300 - 128), u32(128))?.len(), 128 * SECTOR)
+}
+
+test "requests past the end or of a bad size never reach the device" {
+    // Any request that did would fail with this.
+    fails = 9
+    for (sector, count) in [(300, 1), (299, 2), (0, 301), (0, 129), (0, 0)] {
+        match BlockDevice.read(u64(sector), u32(count)) {
+            Ok(_) => assert(false, "{count} from {sector}"),
+            Err(e) => assert(!e.contains("status 9"), e),
+        }
+    }
+    // The end of the last sector asked for is past the largest number.
+    match BlockDevice.read((u64(1) << 63) | ((u64(1) << 63) - u64(1)), u32(2)) {
+        Ok(_) => assert(false, "it wrapped"),
+        Err(e) => assert(e.contains("past the end"), e),
+    }
+    assert_eq(BlockDevice.write(u64(0), bytes(SECTOR + 1)), Err("writes are whole sectors"))
+}
+
+test "a failed request is an error, and the next one works" {
+    fails = 1
+    assert_eq(BlockDevice.read(u64(0), u32(1)), Err("the disk failed (status 1)"))
+    fails = 2
+    assert_eq(BlockDevice.write(u64(0), bytes(SECTOR)), Err("the disk does not support that"))
+    fails = 0
+    assert_eq(BlockDevice.read(u64(0), u32(1))?, bytes(SECTOR))
+}
+
+test "a flush reaches a device with a cache only" {
+    BlockDevice.flush()?
+    assert_eq(flushes, 1)
+    offers = u64(0)
+    assert(!open()?.can_flush, "it has no cache")
+}
+
+test "a read-only disk is one" {
+    offers = HAS_READ_ONLY
+    assert(open()?.read_only, "the device says so")
+}

@@ -42,6 +42,7 @@ use crate::types::{Bounds, Eff, Scheme, Ty, Width};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::ops::Range;
 use std::rc::Rc;
 
 /// Why a program does not type-check.
@@ -600,9 +601,9 @@ struct Site {
 
 #[derive(Default)]
 pub struct Checker {
-    /// Whether code may call [`crate::module::HOST`]: only the code a
-    /// module generates for its imports (see [`crate::module`]).
-    pub allow_host: bool,
+    /// The lines whose code may call [`crate::module::HOST`]: only the code
+    /// a module generates for its imports (see [`crate::module`]).
+    pub host_lines: Range<u32>,
     /// Types recorded for the compiler, if it asked: what this input
     /// recorded is solved and added to `recorded` when the input checks.
     recording: Option<(Recorded, Recorded)>,
@@ -3665,7 +3666,7 @@ impl Checker {
                     .map(|(f, _)| f)
                     .collect(),
             };
-            if !self.allow_host
+            if !self.host_lines.contains(&def.pos.line)
                 && let Some(field) = fields.iter().find(|f| f.starts_with("__"))
             {
                 return Err(format!(
@@ -3834,8 +3835,8 @@ impl Checker {
                 None => None,
             };
             slots.push(Slot {
-                name: param.name.clone(),
-                twin: def.twin(i).cloned(),
+                name: called(&param.name),
+                twin: def.twin(i).map(called),
                 default,
             });
         }
@@ -6866,7 +6867,7 @@ impl Checker {
             self.consume(args[0], &holds)?;
             return Ok(ty);
         }
-        if !defined && self.allow_host && **name == *crate::module::HOST {
+        if !defined && self.host_lines.contains(&self.pos.line) && **name == *crate::module::HOST {
             // `__host(import, args...)`: its type is the import's, which
             // the generated function around it declares.
             // Then which arguments the import takes for good, as bits.
@@ -7260,8 +7261,17 @@ fn names_of<T>(fields: &[(Rc<str>, T)]) -> String {
     names.join(", ")
 }
 
+/// What calls name the parameter `name`: `_x` is an `x` the function does
+/// not use, which is not theirs to know.
+fn called(name: &Rc<str>) -> Rc<str> {
+    match name.strip_prefix('_') {
+        Some(used) if !used.is_empty() => used.into(),
+        _ => name.clone(),
+    }
+}
+
 /// Whether a function's parameter `own` has the name `wanted` that its
-/// trait or contract gives it: `_x` is an `x` it does not use.
+/// trait or contract gives it.
 pub(crate) fn same_param(wanted: &str, own: &str) -> bool {
     own == wanted || own.strip_prefix('_') == Some(wanted)
 }
