@@ -460,7 +460,7 @@ bare_typist() {
     wait_for_line "Squire shell. Type help for the commands." 2 || return 0
     wait_for_line "wasm: init finished" 2 || return 0
     printf 'shutdown\r'
-    wait_for_line "shell: powering off once compiled code is saved" || return 0
+    wait_for_line "terminal-shell: powering off once compiled code is saved" || return 0
     touch "$typing/done"
 }
 
@@ -1204,9 +1204,9 @@ bare_machine() {
     has_line "[ssh] cannot take connections, trying again: virtio-net is not there: the machine has no virtio-net" ||
         fail "expected SSH to say what is missing"
     expect_in_order "hello from squire" \
-        "shell: restarting once compiled code is saved" "test run complete, restarting" \
+        "terminal-shell: restarting once compiled code is saved" "test run complete, restarting" \
         "hello from squire" \
-        "shell: powering off once compiled code is saved" "test run complete, powering off"
+        "terminal-shell: powering off once compiled code is saved" "test run complete, powering off"
     check_failures ""
     ran=$(sed -nE 's/^ran ([0-9]+)s after init .*/\1/p' <<<"$serial" | tail -n 1)
     ((ran < seconds)) || fail "the kernel ran all ${seconds}s after init: shutdown did not power it off"
