@@ -2579,6 +2579,11 @@ impl FnGen {
                 let (min, max) = number.map_or((0, i128::from(u32::from(char::MAX))), |w| (w.min(), w.max()));
                 let start = range.start.unwrap_or(min);
                 let length = range.last().unwrap_or(max) - start;
+                // Nothing is below an unsigned type's 0.
+                if length < 0 {
+                    self.br(fail);
+                    return Ok(());
+                }
                 self.emit(I::LocalGet(s));
                 if number.is_some() {
                     self.emit(I::I64Const(ints::repr(start)));

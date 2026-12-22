@@ -70,6 +70,8 @@ a ['a', 'b'] x
 in a tuple
 ---
 ["below", "low", "low", "half", "high", "high", "above"]
+low low rest
+false false
 false true true false
 digit digit letter letter letter space sign wide
 1 2 3 3 3

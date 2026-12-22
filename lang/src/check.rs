@@ -6543,28 +6543,34 @@ impl Checker {
     /// just the one value before where another starts, `0..9` and then
     /// `10..=20`, and no arm has it: `..=` was meant.
     fn no_gaps(&mut self, arms: &[Arm]) -> Checked<()> {
-        // The numbers and ranges at each place in the value matched.
-        let mut places: HashMap<String, Vec<(RangePattern, Pos)>> = HashMap::new();
-        for arm in arms {
-            ranges_in(&arm.pattern, String::new(), &mut |place, range| {
-                places.entry(place).or_default().push((range, arm.pos));
-            });
-        }
+        // Where one ends just before the next, if both can be asked of one
+        // value: `(0..9, true)` and `(10.., false)` cannot.
         let mut gaps = Vec::new();
-        for ranges in places.values() {
-            for (range, pos) in ranges.iter().filter(|(r, _)| !r.included) {
-                if let Some(end) = range.end
-                    && !ranges.iter().any(|(r, _)| r.contains(end))
-                    && ranges.iter().any(|(r, _)| r.start == Some(end + 1))
-                {
-                    gaps.push((*pos, *range, end));
-                }
+        for arm in arms.iter().filter(|arm| leaves_out(&arm.pattern)) {
+            for other in arms {
+                adjacent(&arm.pattern, &other.pattern, "", &mut |place, range, end| {
+                    gaps.push((arm.pos, place, range, end));
+                });
             }
         }
+        if gaps.is_empty() {
+            return Ok(());
+        }
+        // An arm may have the number, or ask for it in its condition.
+        for arm in arms {
+            taken(&arm.pattern, "", arm.guard.is_some(), &mut |place, range| {
+                gaps.retain(|(_, at, _, end)| {
+                    let inside = at
+                        .strip_prefix(place)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+                    !(inside && range.is_none_or(|range| range.contains(*end)))
+                });
+            });
+        }
         // The first in the code.
-        let Some((pos, range, end)) = gaps
+        let Some((pos, _, range, end)) = gaps
             .into_iter()
-            .min_by_key(|(pos, _, end)| (pos.line, pos.col, *end))
+            .min_by_key(|(pos, _, _, end)| (pos.line, pos.col, *end))
         else {
             return Ok(());
         };
@@ -6818,23 +6824,28 @@ impl Checker {
             ty => {
                 // Numbers, by the stretches that every pattern takes whole
                 // or not at all.
-                if let Some(width) = ty.width().or(self.is_int_var(&ty).then_some(Width::S64)) {
-                    let mut starts = vec![width.min()];
+                // A type not known yet can turn out to be any of them.
+                let ends = match ty.width() {
+                    Some(width) => Some((width.min(), width.max())),
+                    None => self.is_int_var(&ty).then(|| (Width::S64.min(), Width::U64.max())),
+                };
+                if let Some((min, max)) = ends {
+                    let mut starts = vec![min];
                     for row in rows {
                         if let Some(range) = numbers(row[0]) {
                             starts.extend(range.start);
                             starts.extend(range.last().map(|last| last + 1));
                         }
                     }
-                    starts.retain(|n| width.fits(*n));
+                    starts.retain(|n| (min..=max).contains(n));
                     starts.sort_unstable();
                     starts.dedup();
                     return starts.iter().enumerate().find_map(|(i, &first)| {
-                        let last = starts.get(i + 1).map_or(width.max(), |next| next - 1);
+                        let last = starts.get(i + 1).map_or(max, |next| next - 1);
                         let rows = specialize(0, &|p| numbers(p)?.contains(first).then(Vec::new));
                         let found = self.missing_in(&rows, rest)?;
                         // One that goes on to the type's end is any other.
-                        let value = match (first == width.min() || last == width.max(), first == last) {
+                        let value = match (first == min || last == max, first == last) {
                             (true, _) => "_".into(),
                             (_, true) => first.to_string(),
                             _ => format!("{first}..={last}"),
@@ -7824,25 +7835,106 @@ fn numbers(pattern: &Pattern) -> Option<RangePattern> {
     }
 }
 
-/// Call `f` with each number and range of numbers in `pattern`, and which
-/// part of the value matched it is for (`place`, within that).
-fn ranges_in(pattern: &Pattern, place: String, f: &mut impl FnMut(String, RangePattern)) {
+/// Whether `pattern` has a range written with `..` that has an end.
+fn leaves_out(pattern: &Pattern) -> bool {
     match pattern {
-        Pattern::Or(either) => either.iter().for_each(|p| ranges_in(p, place.clone(), f)),
+        Pattern::Range(range) => !range.included && range.end.is_some(),
+        Pattern::Or(parts) | Pattern::Tuple(parts) => parts.iter().any(leaves_out),
+        Pattern::Case(_, Some(inner)) => leaves_out(inner),
+        Pattern::Fields(pattern) => pattern.fields.iter().any(|(_, p)| leaves_out(p)),
+        _ => false,
+    }
+}
+
+/// Whether one value can fit both `a` and `b`, of one type.
+fn overlap(a: &Pattern, b: &Pattern) -> bool {
+    match (a, b) {
+        (Pattern::Or(either), other) | (other, Pattern::Or(either)) => {
+            either.iter().any(|p| overlap(p, other))
+        }
+        (Pattern::Any | Pattern::Bind(_), _) | (_, Pattern::Any | Pattern::Bind(_)) => true,
+        (Pattern::Tuple(a), Pattern::Tuple(b)) => a.iter().zip(b).all(|(a, b)| overlap(a, b)),
+        (Pattern::Case(a, None), Pattern::Case(b, None)) => a == b,
+        (Pattern::Case(a, Some(p)), Pattern::Case(b, Some(q))) => a == b && overlap(p, q),
+        (Pattern::Fields(a), Pattern::Fields(b)) => {
+            a.name == b.name && a.fields.iter().all(|(field, p)| overlap(p, b.field(field)))
+        }
+        (Pattern::Str(a), Pattern::Str(b)) => a == b,
+        (Pattern::Bool(a), Pattern::Bool(b)) => a == b,
+        (a, b) => match (numbers(a), numbers(b)) {
+            (Some(a), Some(b)) => {
+                let before = |a: RangePattern, b: RangePattern| {
+                    a.last().zip(b.start).is_some_and(|(last, start)| last < start)
+                };
+                !before(a, b) && !before(b, a)
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Call `f` with each range in `a` that is written with `..` and ends just
+/// before where a number or a range in `b` starts, and with the one number
+/// between them. They are for the same part of the value (`place`, and in
+/// it), and its other parts can fit both.
+fn adjacent(a: &Pattern, b: &Pattern, place: &str, f: &mut impl FnMut(String, RangePattern, i128)) {
+    match (a, b) {
+        (Pattern::Or(either), b) => either.iter().for_each(|a| adjacent(a, b, place, f)),
+        (a, Pattern::Or(either)) => either.iter().for_each(|b| adjacent(a, b, place, f)),
+        (Pattern::Tuple(a), Pattern::Tuple(b)) => {
+            let fits = |i: usize| overlap(&a[i], &b[i]);
+            for i in 0..a.len() {
+                if (0..a.len()).all(|other| other == i || fits(other)) {
+                    adjacent(&a[i], &b[i], &format!("{place}.{i}"), f);
+                }
+            }
+        }
+        (Pattern::Case(case, Some(a)), Pattern::Case(other, Some(b))) if case == other => {
+            adjacent(a, b, &format!("{place}.{case}"), f);
+        }
+        (Pattern::Fields(a), Pattern::Fields(b)) if a.name == b.name => {
+            for (field, p) in &a.fields {
+                let mut others = a.fields.iter().filter(|(other, _)| other != field);
+                if others.all(|(other, p)| overlap(p, b.field(other))) {
+                    adjacent(p, b.field(field), &format!("{place}.{}.{field}", a.name), f);
+                }
+            }
+        }
+        (Pattern::Range(range), b) if !range.included => {
+            if let (Some(end), Some(next)) = (range.end, numbers(b))
+                && next.start == Some(end + 1)
+            {
+                f(place.into(), *range, end);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Call `f` with each number and range of numbers in `pattern`, and which
+/// part of the value matched it is for (`place`, or in it). With `any`,
+/// also with the parts where it takes anything, and no range.
+fn taken(pattern: &Pattern, place: &str, any: bool, f: &mut impl FnMut(&str, Option<RangePattern>)) {
+    match pattern {
+        Pattern::Or(either) => either.iter().for_each(|p| taken(p, place, any, f)),
         Pattern::Tuple(parts) => {
             for (i, part) in parts.iter().enumerate() {
-                ranges_in(part, format!("{place}.{i}"), f);
+                taken(part, &format!("{place}.{i}"), any, f);
             }
         }
-        Pattern::Case(case, Some(inner)) => ranges_in(inner, format!("{place}.{case}"), f),
-        Pattern::Fields(FieldsPattern { name, fields, .. }) => {
+        Pattern::Case(case, Some(inner)) => taken(inner, &format!("{place}.{case}"), any, f),
+        Pattern::Fields(FieldsPattern { name, fields, rest }) => {
             for (field, inner) in fields {
-                ranges_in(inner, format!("{place}.{name}.{field}"), f);
+                taken(inner, &format!("{place}.{name}.{field}"), any, f);
+            }
+            if any && *rest {
+                f(&format!("{place}.{name}"), None);
             }
         }
+        Pattern::Any | Pattern::Bind(_) if any => f(place, None),
         pattern => {
             if let Some(range) = numbers(pattern) {
-                f(place, range);
+                f(place, Some(range));
             }
         }
     }

@@ -2605,6 +2605,7 @@ fn an_arm_has_ranges() {
         [gap]
     );
     for fine in [
+        "0..9 => 0, m if m == 9 => 1, 10..=20 => 3, _ => 2",
         "0..9 => 0, 9..=20 => 1, _ => 2",
         "0..9 => 0, 10..=20 => 1, 9 => 3, _ => 2",
         "0..9 => 0, 11..=20 => 1, _ => 2",
@@ -2612,6 +2613,30 @@ fn an_arm_has_ranges() {
     ] {
         assert_eq!(run("Int", fine), ["f : fn(Int) -> Int"], "{fine}");
     }
+    assert_eq!(
+        run("Int", "0..9 => 0, 10..=20 => 1, 40.. if true => 2, _ => 3"),
+        [gap]
+    );
+    // Ranges for different values are not next to each other.
+    let pair = |code: &str| {
+        eval(&[&format!(
+            "fn f(p: (Int, Option<Bool>)) -> Int {{ match p {{ {code}, _ => 0 }} }}"
+        )])
+    };
+    assert_eq!(
+        pair("(0..9, Some(true)) => 1, (10..20, Some(false) | None) => 2"),
+        ["f : fn((Int, Option<Bool>)) -> Int"]
+    );
+    assert_eq!(pair("(0..9, Some(true)) => 1, (10..20, Some(_)) => 2"), [gap]);
+    // A type that is not known yet can turn out to be a U64.
+    assert_eq!(
+        eval(&["let f = fn(n) { match n { ..0 => 1, 0..=9223372036854775807 => 2 } }"]),
+        ["type error: this match does not cover every Int: add an arm _ => ..."]
+    );
+    assert_eq!(
+        eval(&["{ let f = fn(n) { match n { ..0 => 1, 0.. => 2 } }; f(u64(0xffff_ffff_ffff_ffff)) }"]),
+        ["2 : Int"]
+    );
     // The numbers are of the type matched.
     assert!(run("U8", "0..=300 => 0, _ => 1")[0].starts_with("type error: 300 does not fit in a U8"));
     assert_eq!(

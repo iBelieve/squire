@@ -181,6 +181,11 @@ fn grade(n: Int) -> Str {
     }
 }
 print([-1, 0, 49, 50, 51, 100, 101].iter().map(grade).to_list())
+// Nothing is below an unsigned type's least number.
+fn sign(n: U64) -> Str { match n { ..0 => "below", 0..=9 => "low", _ => "rest" } }
+print(sign(0), sign(5), sign(0xffff_ffff_ffff_ffff))
+fn least(n: S8) -> Bool { match n { ..-128 => true, _ => false } }
+print(least(-128), least(127))
 fn around(n: Int) -> Bool { match n { -2..=2 => true, _ => false } }
 print(around(-3), around(-2), around(2), around(3))
 fn class_of(c: Char) -> Str {
