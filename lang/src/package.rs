@@ -1735,6 +1735,12 @@ impl Names<'_, '_> {
                 self.expr(value);
                 self.pattern(pattern);
             }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                self.expr(value);
+                self.block(otherwise);
+                self.pos = pattern.pos;
+                self.pattern(&mut pattern.node);
+            }
             StmtKind::Fn(def) => self.function(fresh(def), Named::Locally),
             StmtKind::Assign(target, _, value) => {
                 match target {
@@ -1831,7 +1837,7 @@ impl Names<'_, '_> {
                     self.expr(base);
                 }
             }
-            Expr::Match(subject, arms) => {
+            Expr::Match(subject, arms, _) => {
                 self.expr(subject);
                 for arm in arms {
                     self.pos = arm.pos;

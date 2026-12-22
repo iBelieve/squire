@@ -62,8 +62,8 @@
 //! `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`.
 
 use crate::ast::{
-    AVAILABLE, Args, Arm, At, BinOp, Block, Expr, Fake, FieldsPattern, FnDef, Holds, ImplDef, Mutable, Param,
-    Pattern, Piece, Stmt, StmtKind, Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
+    AVAILABLE, Args, Arm, At, BinOp, Block, Expr, Fake, FieldsPattern, FnDef, Form, Holds, ImplDef, Mutable,
+    Param, Pattern, Piece, Stmt, StmtKind, Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::layout::{self, Order};
 use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex, lex_from};
@@ -349,16 +349,24 @@ impl Parser<'_> {
         match self.peek() {
             Tok::Let | Tok::Var => {
                 let mutable = Mutable(self.next() == Tok::Var);
+                let pos = self.pos();
                 if self.takes_apart(self.at) {
                     if mutable.0 {
                         return Err(self.error(
                             "var takes nothing apart: let (a, b) = ... or let Point { x, y } = ..., then var c = a".into(),
                         ));
                     }
-                    let pattern = self.unpack()?;
+                    let pattern = self.pattern()?;
+                    // With an else, it can be any pattern.
+                    let unpacks = self.unpacks(&pattern);
                     self.expect(&Tok::Assign)?;
                     self.skip_newlines();
-                    return Ok(StmtKind::Unpack(pattern, self.expr()?));
+                    let value = self.expr()?;
+                    if *self.peek_past_newlines() == Tok::Else {
+                        return self.let_else(At::new(pos, pattern), value);
+                    }
+                    unpacks?;
+                    return Ok(StmtKind::Unpack(pattern, value));
                 }
                 let name = self.value_name()?;
                 let ty = if self.eat(&Tok::Colon) {
@@ -368,7 +376,17 @@ impl Parser<'_> {
                 };
                 self.expect(&Tok::Assign)?;
                 self.skip_newlines();
-                Ok(StmtKind::Let(name, ty, self.expr()?, mutable))
+                let value = self.expr()?;
+                if !mutable.0 && ty.is_none() && *self.peek_past_newlines() == Tok::Else {
+                    // `let None = x else { ... }`, or a name, which the
+                    // checker says always fits.
+                    let pattern = match name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        true => Pattern::Case(name, None),
+                        false => Pattern::Bind(name),
+                    };
+                    return self.let_else(At::new(pos, pattern), value);
+                }
+                Ok(StmtKind::Let(name, ty, value, mutable))
             }
             Tok::Record | Tok::Class | Tok::Resource | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
             Tok::Trait => Ok(StmtKind::Trait(self.trait_def()?)),
@@ -445,6 +463,18 @@ impl Parser<'_> {
                 Ok(StmtKind::Assign(target, op, self.expr()?))
             }
         }
+    }
+
+    /// `let pattern = value else { ... }`, before the `else`.
+    fn let_else(&mut self, pattern: At<Pattern>, value: At<Expr>) -> Parsed<StmtKind> {
+        self.skip_newlines();
+        if self.nesting == 0 {
+            return Err(self.wrong(
+                "let ... else goes in a function or a loop, which its else leaves: at the top level, match on the value".into(),
+            ));
+        }
+        self.expect(&Tok::Else)?;
+        Ok(StmtKind::LetElse(pattern, value, self.block()?))
     }
 
     /// `test "name" { ... }`, at the word `test`.
@@ -1535,7 +1565,11 @@ impl Parser<'_> {
                     self.next();
                 }
                 let unpack = match self.takes_apart(self.at) {
-                    true => Some(self.unpack()?),
+                    true => {
+                        let pattern = self.pattern()?;
+                        self.unpacks(&pattern)?;
+                        Some(pattern)
+                    }
                     false => None,
                 };
                 let name: Rc<str> = match unpack {
@@ -1633,7 +1667,7 @@ impl Parser<'_> {
         if arms.is_empty() {
             return Err(self.error("a match needs at least one arm: pattern => value".into()));
         }
-        Ok(At::new(pos, Expr::Match(Box::new(subject), arms)))
+        Ok(At::new(pos, Expr::Match(Box::new(subject), arms, Form::Match)))
     }
 
     /// What a match's arm gives: a value, or a `return`, `break` or
@@ -1740,19 +1774,23 @@ impl Parser<'_> {
     /// not a name.
     fn takes_apart(&self, at: usize) -> bool {
         match &self.tokens[at].tok {
-            Tok::LParen => true,
-            Tok::Ident(name) if name.starts_with(|c: char| c.is_ascii_uppercase()) => {
-                matches!(self.tokens[at + 1].tok, Tok::LBrace | Tok::LParen)
+            Tok::LParen | Tok::Int(_) | Tok::Minus | Tok::Char(_) | Tok::Str(_) | Tok::True | Tok::False => {
+                true
             }
+            Tok::Ident(name) => match self.tokens[at + 1].tok {
+                Tok::Pipe => true,
+                Tok::LBrace | Tok::LParen => name.starts_with(|c: char| c.is_ascii_uppercase()),
+                _ => false,
+            },
             _ => false,
         }
     }
 
-    /// `(a, _, (b, c))` or `Point { x, y: _ }`: what `let` and `for` take a
-    /// tuple or a record apart into. Only names and `_`, so it always fits
-    /// (the checker sees that a name with fields is a record's, not a case's).
-    fn unpack(&mut self) -> Parsed<Pattern> {
-        let pattern = self.pattern()?;
+    /// Fail unless `pattern`, just parsed, is what `let` and `for` take a
+    /// tuple or a record apart into, like `(a, _, (b, c))` or
+    /// `Point { x, y: _ }`. Only names and `_`, so it always fits (the
+    /// checker sees that a name with fields is a record's, not a case's).
+    fn unpacks(&self, pattern: &Pattern) -> Parsed<()> {
         fn check(p: &Pattern) -> bool {
             match p {
                 Pattern::Any | Pattern::Bind(_) => true,
@@ -1766,7 +1804,7 @@ impl Parser<'_> {
         if let Some(twice) = names.windows(2).find(|w| w[0] == w[1]) {
             return Err(self.wrong(format!("{} is named twice", twice[0])));
         }
-        if !check(&pattern) {
+        if !check(pattern) {
             return Err(self.wrong(
                 "let and for take a tuple or a record apart into names and _, like (a, _) or Point { x, y }: match on it to look at its parts".into(),
             ));
@@ -1776,7 +1814,7 @@ impl Parser<'_> {
                 "this takes a value apart into no names: use it as it is (drop(x) ends a resource)".into(),
             ));
         }
-        Ok(pattern)
+        Ok(())
     }
 
     /// The pieces of an interpolated string: its code parsed.
@@ -1841,14 +1879,50 @@ impl Parser<'_> {
         Ok(At::new(pos, Expr::Interp(out)))
     }
 
-    /// `if cond { ... } [else ...]`, at `if`.
+    /// `if cond { ... } [else ...]` or `if let pattern = value { ... }
+    /// [else ...]`, at `if`.
     fn if_expr(&mut self) -> Parsed<At<Expr>> {
         let pos = self.pos();
         self.expect(&Tok::If)?;
+        if self.eat(&Tok::Let) {
+            return self.if_let(pos);
+        }
         let cond = self.head()?;
         let then = self.block()?;
+        let otherwise = self.otherwise()?.map(Box::new);
+        Ok(At::new(pos, Expr::If(Box::new(cond), then, otherwise)))
+    }
+
+    /// `if let`, after the `let`: a match with an arm for the pattern and
+    /// one for the rest.
+    fn if_let(&mut self, pos: Pos) -> Parsed<At<Expr>> {
+        let at = self.pos();
+        let pattern = self.pattern()?;
+        self.expect(&Tok::Assign)?;
+        let value = self.head()?;
+        let then = At::new(self.pos(), Expr::Block(self.block_with(pattern.names())?));
+        let (form, otherwise) = match self.otherwise()? {
+            Some(otherwise) => (Form::IfLetElse, otherwise),
+            None => (Form::IfLet, At::new(pos, Expr::Nil)),
+        };
+        let rest = Arm {
+            pattern: Pattern::Any,
+            pos: otherwise.pos,
+            body: otherwise,
+        };
+        let fits = Arm {
+            pattern,
+            pos: at,
+            body: then,
+        };
+        Ok(At::new(pos, Expr::Match(Box::new(value), vec![fits, rest], form)))
+    }
+
+    /// What comes after an `if`'s block: `else { ... }` or `else if ...`,
+    /// if there is one.
+    fn otherwise(&mut self) -> Parsed<Option<At<Expr>>> {
         if *self.peek_past_newlines() != Tok::Else {
-            return Ok(At::new(pos, Expr::If(Box::new(cond), then, None)));
+            return Ok(None);
         }
         self.skip_newlines();
         self.next();
@@ -1858,10 +1932,7 @@ impl Parser<'_> {
             _ => At::new(self.pos(), Expr::Block(self.block()?)),
         };
         self.nesting -= 1;
-        Ok(At::new(
-            pos,
-            Expr::If(Box::new(cond), then, Some(Box::new(otherwise))),
-        ))
+        Ok(Some(otherwise))
     }
 }
 

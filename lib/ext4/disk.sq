@@ -65,9 +65,8 @@ pub fn Blocks<D>.block(self, number: Int) -> Result<Bytes, Str> {
     }
     if !self.kept.contains_key(number) {
         if self.kept.len() >= KEPT {
-            match self.kept.keys().find(fn(_) { true }) {
-                Some(first) => { let _ = self.kept.remove(first) }
-                None => {}
+            if let Some(first) = self.kept.keys().find(fn(_) { true }) {
+                let _ = self.kept.remove(first)
             }
         }
         self.kept.insert(number, self.read(start: number, count: 1)?)

@@ -140,6 +140,11 @@ impl Resolver {
                 self.expr(value);
                 self.pattern(pattern);
             }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                self.expr(value);
+                self.block(otherwise);
+                self.pattern(pattern);
+            }
             StmtKind::Fn(def) => self.function(def, true),
             StmtKind::Type(_)
             | StmtKind::Trait(_)
@@ -241,7 +246,7 @@ impl Resolver {
                     self.expr(base);
                 }
             }
-            Expr::Match(subject, arms) => {
+            Expr::Match(subject, arms, _) => {
                 self.expr(subject);
                 for arm in arms {
                     self.scopes.push(Vec::new());
@@ -275,6 +280,10 @@ fn walk_block(block: &Block, add: &mut impl FnMut(&Rc<str>)) {
     for stmt in &block.stmts {
         match &stmt.kind {
             StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => walk(value, add),
+            StmtKind::LetElse(_, value, otherwise) => {
+                walk(value, add);
+                walk_block(otherwise, add);
+            }
             StmtKind::Fn(def) => walk_block(&def.body, add),
             StmtKind::Assign(target, _, value) => {
                 match target {
@@ -340,7 +349,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
                 walk(base, add);
             }
         }
-        Expr::Match(subject, arms) => {
+        Expr::Match(subject, arms, _) => {
             walk(subject, add);
             arms.iter().for_each(|arm| walk(&arm.body, add));
         }

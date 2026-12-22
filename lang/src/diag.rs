@@ -787,14 +787,25 @@ static CODES: &[Code] = &[
         patterns: &["so the while let would never end"],
     },
     Code {
+        name: "pattern-always-fits",
+        title: "an if let or a let ... else whose pattern always fits",
+        explain: "if let and let ... else are for a pattern that some values do not fit. A name, or a tuple\n\
+                  or a record of names, fits them all: use a plain let.\n\n\
+                  let Some(port) = parse_port(text) else { return Err(\"a bad port\") }",
+        patterns: &["so there is no else to go to"],
+    },
+    Code {
         name: "control-flow",
         title: "return, break or continue in the wrong place",
-        explain: "return is for functions, break and continue for loops.",
+        explain: "return is for functions, break and continue for loops. The else of a let ... else\n\
+                  leaves the block by one of them.",
         patterns: &[
             "works only inside a function",
             "outside a function",
             "outside a loop",
             "cannot return early",
+            "the else of this let goes on",
+            "which its else leaves",
         ],
     },
     Code {
