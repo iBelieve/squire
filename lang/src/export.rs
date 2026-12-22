@@ -46,7 +46,7 @@
 //! gets a body that is never run, so the checker reads its types. Line
 //! numbers stay the same.
 
-use crate::ast::{Block, FnDef, StmtKind, TypeBody, TypeDef, TypeExpr};
+use crate::ast::{Block, FnDef, Holds, StmtKind, TypeBody, TypeDef, TypeExpr};
 use crate::lexer::{Tok, Token, lex};
 use crate::module::{Package, Use};
 use std::collections::{BTreeSet, HashMap};
@@ -62,8 +62,8 @@ pub struct Exports {
     /// index of its block in `interfaces`.
     pub types: Vec<(String, usize)>,
     /// Each `///` comment's text, by what it documents: a block
-    /// (`Todos`), a function (`Todos.add`), a type (`Item`) or a field or
-    /// case (`Item.id`).
+    /// (`Todos`), a function (`Todos.add`), a type (`Item`), a field or
+    /// case (`Item.id`) or a case's field (`Shape.Rect.width`).
     docs: HashMap<String, String>,
     /// The line of each block's type and each block.
     lines: HashMap<String, u32>,
@@ -501,6 +501,8 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     };
                     let type_close = closing(&tokens, type_open).unwrap_or(close);
                     let mut inner = 0;
+                    // The case whose named fields it is in.
+                    let mut case = None;
                     for k in type_open + 1..type_close {
                         match &tokens[k].tok {
                             Tok::LBrace | Tok::LParen => inner += 1,
@@ -515,7 +517,15 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                                 };
                                 if is_member {
                                     doc(&mut exports, format!("{ty}.{member}"), tokens[k].line);
+                                    case = (next == Some(&Tok::LBrace)).then_some(member);
                                 }
+                            }
+                            Tok::Ident(field)
+                                if inner == 1
+                                    && let Some(case) = case
+                                    && tokens.get(k + 1).is_some_and(|t| t.tok == Tok::Colon) =>
+                            {
+                                doc(&mut exports, format!("{ty}.{case}.{field}"), tokens[k].line);
                             }
                             _ => {}
                         }
@@ -743,7 +753,10 @@ impl<'a> Contract<'a> {
         let mut out = Vec::new();
         match &def.body {
             TypeBody::Record(fields) => fields.iter().for_each(|(_, t)| self.named(t, &mut out)),
-            TypeBody::Enum(cases) => cases.iter().flatten_types().for_each(|t| self.named(t, &mut out)),
+            TypeBody::Enum(cases) => cases
+                .iter()
+                .flat_map(|(_, holds)| holds.types())
+                .for_each(|t| self.named(t, &mut out)),
             TypeBody::Class(_) | TypeBody::Resource(_) => {}
         }
         out
@@ -816,6 +829,23 @@ impl<'a> Contract<'a> {
         }
     }
 
+    /// The `fields` of `of` (a record, or a case with named fields) in WIT.
+    fn fields(
+        &self,
+        out: &mut String,
+        of: &str,
+        fields: &[(Rc<str>, TypeExpr)],
+        indent: &str,
+    ) -> Result<(), String> {
+        for (field, ty) in fields {
+            let member = format!("{of}.{field}");
+            self.doc(out, &member, indent);
+            let ty = self.wit_type(ty, &member)?;
+            _ = writeln!(out, "{indent}{}: {ty},", wit_name(field)?);
+        }
+        Ok(())
+    }
+
     /// An exported type's WIT definition: for a class or resource, a WIT
     /// resource with its functions (`methods`, as [`Interface::methods`]),
     /// each async if `suspends` says it can suspend.
@@ -838,30 +868,63 @@ impl<'a> Contract<'a> {
         self.doc(out, name, indent);
         let member = |m: &str| format!("{name}.{m}");
         let inner = format!("{indent}  ");
+        // The records of an enum's cases with named fields, after it.
+        let mut records = String::new();
         match &def.body {
             TypeBody::Record(fields) => {
                 if fields.is_empty() {
                     return Err(format!("record {name}: a WIT record needs a field"));
                 }
                 _ = writeln!(out, "{indent}record {} {{", wit_name(name)?);
-                for (field, ty) in fields {
-                    self.doc(out, &member(field), &inner);
-                    let ty = self.wit_type(ty, &format!("{name}.{field}"))?;
-                    _ = writeln!(out, "{inner}{}: {ty},", wit_name(field)?);
-                }
+                self.fields(out, name, fields, &inner)?;
             }
             TypeBody::Enum(cases) => {
-                let plain = cases.iter().all(|(_, t)| t.is_none());
+                // WIT's cases have no named fields: a record holds them,
+                // named after the enum and the case (crate::abi::own_fields).
+                for (case, holds) in cases {
+                    let record = format!("{name}{case}");
+                    match holds {
+                        Holds::Fields(fields) => {
+                            if self.types.contains_key(&*record) {
+                                return Err(format!(
+                                    "line {}: {record} is the name in WIT of the fields of {name}'s case {case}: name the type something else",
+                                    self.types[&*record].pos.line
+                                ));
+                            }
+                            _ = writeln!(
+                                records,
+                                "\n{indent}/// The fields of `{}`'s `{}`.",
+                                wit_name(name)?,
+                                wit_name(case)?
+                            );
+                            _ = writeln!(records, "{indent}record {} {{", wit_name(&record)?);
+                            self.fields(&mut records, &member(case), fields, &inner)?;
+                            _ = writeln!(records, "{indent}}}");
+                        }
+                        Holds::One(TypeExpr::Named(held, _)) if **held == *record => {
+                            return Err(format!(
+                                "line {}: {name}'s case {case} holds a {record}, which in WIT is how a case with named fields looks: write {case} {{ ... }} with its fields, or name the record something else",
+                                def.pos.line
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let plain = cases.iter().all(|(_, holds)| *holds == Holds::Nothing);
                 let kind = if plain { "enum" } else { "variant" };
                 _ = writeln!(out, "{indent}{kind} {} {{", wit_name(name)?);
-                for (case, ty) in cases {
+                for (case, holds) in cases {
                     self.doc(out, &member(case), &inner);
-                    match ty {
-                        Some(ty) => {
+                    match holds {
+                        Holds::One(ty) => {
                             let ty = self.wit_type(ty, &format!("{name}.{case}"))?;
                             _ = writeln!(out, "{inner}{}({ty}),", wit_name(case)?);
                         }
-                        None => _ = writeln!(out, "{inner}{},", wit_name(case)?),
+                        Holds::Fields(_) => {
+                            let record = wit_name(&format!("{name}{case}"))?;
+                            _ = writeln!(out, "{inner}{}({record}),", wit_name(case)?);
+                        }
+                        Holds::Nothing => _ = writeln!(out, "{inner}{},", wit_name(case)?),
                     }
                 }
             }
@@ -909,6 +972,7 @@ impl<'a> Contract<'a> {
             }
         }
         _ = writeln!(out, "{indent}}}");
+        out.push_str(&records);
         Ok(())
     }
 
@@ -1014,17 +1078,6 @@ impl<'a> Contract<'a> {
         let kind = if suspends { "async func" } else { "func" };
         _ = writeln!(out, "  {}: {kind}({params}){result};", wit_name(name)?);
         Ok(())
-    }
-}
-
-/// Iterate the types an enum's cases hold.
-trait CaseTypes<'a> {
-    fn flatten_types(self) -> impl Iterator<Item = &'a TypeExpr>;
-}
-
-impl<'a, I: Iterator<Item = &'a (Rc<str>, Option<TypeExpr>)>> CaseTypes<'a> for I {
-    fn flatten_types(self) -> impl Iterator<Item = &'a TypeExpr> {
-        self.filter_map(|(_, t)| t.as_ref())
     }
 }
 
@@ -1149,6 +1202,13 @@ pub fn wit(
         }
         // WIT names an interface's types and functions alike.
         let mut types: Vec<String> = own.iter().map(|t| wit_name(t)).collect::<Result<_, _>>()?;
+        for ty in &own {
+            if let TypeBody::Enum(cases) = &contract.types[ty.as_str()].body {
+                for (case, _) in cases.iter().filter(|(_, h)| matches!(h, Holds::Fields(_))) {
+                    types.push(wit_name(&format!("{ty}{case}"))?);
+                }
+            }
+        }
         types.extend(uses.values().flatten().cloned());
         for (f, line) in &iface.fns {
             if let Some(ty) = types.iter().find(|t| **t == wit_name(f).unwrap_or_default()) {

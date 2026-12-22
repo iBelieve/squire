@@ -10,7 +10,7 @@
 //!                                                     first, else a static function)
 //!          | "record" NAME "{" {NAME ":" type ","} "}"
 //!          | ("class" | "resource") NAME "{" {["let" | "var"] NAME ":" type ","} "}"
-//!          | "enum" NAME "{" {NAME ["(" type ")"] ","} "}"
+//!          | "enum" NAME "{" {NAME ["(" type ")" | "{" {NAME ":" type ","} "}"] ","} "}"
 //!          | "trait" NAME "{" {method [block] ","} "}"
 //!          | "impl" [tparams] NAME "for" TYPE ["<" NAME {"," NAME} ">"] "{" {method block ","} "}"
 //!          | "return" [expr] | "yield" expr | "break" | "continue"
@@ -29,6 +29,7 @@
 //!          | "match" expr "{" {pattern "=>" expr ","} "}"
 //! pattern  = "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
 //!          | "(" pattern "," pattern {"," pattern} ")"
+//!          | NAME "{" {NAME [":" pattern] ","} [".."] "}"
 //! tparams  = "<" NAME [":" NAME {"+" NAME}] {"," NAME [":" NAME {"+" NAME}]} ">"
 //! method   = "fn" NAME [tparams] "(" "self" {"," NAME ":" type} ")" ["->" type]
 //! ```
@@ -47,8 +48,8 @@
 //! `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`.
 
 use crate::ast::{
-    Arm, At, BinOp, Block, Expr, FnDef, ImplDef, Mutable, Param, Pattern, Piece, Stmt, StmtKind, Target,
-    TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
+    Arm, At, BinOp, Block, Expr, FieldsPattern, FnDef, Holds, ImplDef, Mutable, Param, Pattern, Piece, Stmt,
+    StmtKind, Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex};
 use std::rc::Rc;
@@ -347,13 +348,28 @@ impl Parser<'_> {
                 let ty = p.ty()?;
                 if *p.peek() == Tok::Comma {
                     return Err(p.error(format!(
-                        "a case holds one value: give {item} a record, like {item}({item}Info)"
+                        "a case holds one value in ( ): name several, like {item} {{ a: Int, b: Str }}"
                     )));
                 }
                 p.expect(&Tok::RParen)?;
-                cases.push((item, Some(ty)));
+                cases.push((item, Holds::One(ty)));
+            } else if p.eat(&Tok::LBrace) {
+                let mut fields: Vec<(Rc<str>, TypeExpr)> = Vec::new();
+                p.items(&Tok::RBrace, |p| {
+                    let field = p.name()?;
+                    if fields.iter().any(|(f, _)| *f == field) {
+                        return Err(p.error(format!("{item} has two fields named {field}")));
+                    }
+                    p.expect(&Tok::Colon)?;
+                    fields.push((field, p.ty()?));
+                    Ok(())
+                })?;
+                if fields.is_empty() {
+                    return Err(p.wrong(format!("{item} has no fields: write just {item}")));
+                }
+                cases.push((item, Holds::Fields(fields)));
             } else {
-                cases.push((item, None));
+                cases.push((item, Holds::Nothing));
             }
             Ok(())
         })?;
@@ -1134,19 +1150,15 @@ impl Parser<'_> {
         let pattern = match self.next() {
             Tok::Ident(name) if &*name == "_" => Pattern::Any,
             Tok::Ident(name) if name.starts_with(|c: char| c.is_ascii_uppercase()) => {
-                if *self.peek() == Tok::LBrace {
-                    return Err(self.error(
-                        "patterns cannot look into records yet: name it instead, like Some(c), and use c.field".into(),
-                    ));
-                }
-                let inner = if self.eat(&Tok::LParen) {
+                if self.eat(&Tok::LBrace) {
+                    Pattern::Fields(self.fields_pattern(name)?)
+                } else if self.eat(&Tok::LParen) {
                     let inner = self.pattern()?;
                     self.expect(&Tok::RParen)?;
-                    Some(Box::new(inner))
+                    Pattern::Case(name, Some(Box::new(inner)))
                 } else {
-                    None
-                };
-                Pattern::Case(name, inner)
+                    Pattern::Case(name, None)
+                }
             }
             Tok::Ident(name) => Pattern::Bind(name),
             Tok::Int(n) => Pattern::Int(n.into()),
@@ -1173,11 +1185,40 @@ impl Parser<'_> {
                 if tok != Tok::Eof {
                     self.at -= 1;
                 }
-                return Err(self.unexpected("a pattern (a case like Some(x), a value, a name, a tuple or _)"));
+                return Err(self.unexpected("a pattern (a case like Some(x), a record like Point { x, y }, a value, a name, a tuple or _)"));
             }
         };
         self.nesting -= 1;
         Ok(pattern)
+    }
+
+    /// A pattern's fields, after `Name {`.
+    fn fields_pattern(&mut self, name: Rc<str>) -> Parsed<FieldsPattern> {
+        let mut fields: Vec<(Rc<str>, Pattern)> = Vec::new();
+        let mut rest = false;
+        self.items(&Tok::RBrace, |p| {
+            if rest {
+                return Err(p.error(".. comes last in a pattern".into()));
+            }
+            if p.eat(&Tok::DotDot) {
+                rest = true;
+                return Ok(());
+            }
+            let field = p.name()?;
+            if fields.iter().any(|(f, _)| *f == field) {
+                return Err(p.error(format!("{field} is matched twice")));
+            }
+            // `Point { x, y }` is `Point { x: x, y: y }`.
+            let pattern = if p.eat(&Tok::Colon) {
+                p.skip_newlines();
+                p.pattern()?
+            } else {
+                Pattern::Bind(field.clone())
+            };
+            fields.push((field, pattern));
+            Ok(())
+        })?;
+        Ok(FieldsPattern { name, fields, rest })
     }
 
     /// `(a, _, (b, c))`, at `(`: what `let` and `for` take a tuple apart
@@ -1373,7 +1414,7 @@ mod tests {
         );
         assert_eq!(
             error("enum V { A(Int, Int) }"),
-            "line 1: a case holds one value: give A a record, like A(AInfo)"
+            "line 1: a case holds one value in ( ): name several, like A { a: Int, b: Str }"
         );
         assert_eq!(error("\"{1 2}\""), "line 1: expected } in the string, found 2");
     }

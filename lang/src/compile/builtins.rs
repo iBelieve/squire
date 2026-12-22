@@ -442,7 +442,7 @@ pub fn utf8(f: &mut FnGen, c: &mut Compiler, _: &[Ty], result: &Ty) -> Gen {
     let Lowered::Enum { base, cases } = c.lower(result) else {
         return Err("utf8 gives an Option".into());
     };
-    let Some((some, _)) = cases[0].1 else {
+    let Some(some) = &cases[0].1 else {
         return Err("utf8 gives an Option".into());
     };
     let s = f.local(reference(rt::ty::bytes));
@@ -455,7 +455,7 @@ pub fn utf8(f: &mut FnGen, c: &mut Compiler, _: &[Ty], result: &Ty) -> Gen {
     f.emit(I::Else);
     f.emit(I::I32Const(0));
     f.emit(I::LocalGet(s));
-    f.emit(I::StructNew(some));
+    f.emit(I::StructNew(some.ty));
     f.close();
     Ok(())
 }

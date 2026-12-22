@@ -1545,6 +1545,12 @@ fn a_world_passes_every_wit_type_both_ways() {
             "take-many",
             vec![U8(1), F32(0.0), Opt(None), Prev(7), Char('x'), Bool(true)],
         ),
+        ("make-shape", vec![U8(4)]),
+        ("take-shape", vec![Prev(24)]),
+        (
+            "take-many",
+            vec![U8(1), F32(0.0), Opt(None), Prev(25), Char('x'), Bool(true)],
+        ),
     ];
     let printed = worlds_agree(&abi_source(), &steps);
     assert_eq!(printed[0], "started");
@@ -1692,6 +1698,15 @@ interface forms {
     /// Its side.
     tile(u32),
     text(string),
+    /// A tile with a border.
+    framed(form-framed),
+  }
+
+  /// The fields of `form`'s `framed`.
+  record form-framed {
+    /// The tile's side.
+    side: u32,
+    title: option<string>,
   }
 }
 
@@ -1762,6 +1777,8 @@ interface archive {
             ("form-of", vec![U8(1)]),
             ("area", vec![Prev(4)]),
             ("make", vec![S32(0), S32(0)]),
+            ("form-of", vec![U8(2)]),
+            ("area", vec![Prev(7)]),
         ],
     );
     assert_eq!(printed, ["made 1", "made 2"]);
@@ -1780,6 +1797,14 @@ fn a_package_file_is_checked() {
         (
             "record P { x: Int }\nprovide Points {\n    fn f() -> P { P { x: 1 } }\n}\n",
             "P is the file's own type, outside every block",
+        ),
+        (
+            "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile(FormTile) }\n    fn f() -> Form { Tile(FormTile { side: u32(1) }) }\n}\n",
+            "Form's case Tile holds a FormTile, which in WIT is how a case with named fields looks: write Tile { ... }",
+        ),
+        (
+            "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile { side: U32 } }\n    fn f(t: FormTile) -> Form { Tile { side: t.side } }\n}\n",
+            "line 3: FormTile is the name in WIT of the fields of Form's case Tile",
         ),
         (
             "provide Points {\n    fn f<T>(x: T) -> Int { 1 }\n}\n",

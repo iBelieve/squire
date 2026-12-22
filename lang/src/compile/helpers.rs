@@ -4,7 +4,8 @@
 //! noted first, so a type that holds itself gets a recursive function).
 
 use super::func::FnGen;
-use super::{Compiler, Lowered, ints, reference, rt};
+use super::{CaseBody, Compiler, Lowered, ints, reference, rt};
+use crate::ast::Holds;
 use crate::types::{Ty, Width};
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
@@ -448,22 +449,28 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     f.emit(I::I32Const(0));
                     f.emit(I::Return);
                     f.close();
-                    for (k, (_, holds)) in cases.iter().enumerate() {
-                        let Some((st, held)) = holds else { continue };
+                    for (k, (_, body)) in cases.iter().enumerate() {
+                        let Some(body) = body else { continue };
                         f.emit(I::LocalGet(tag));
                         f.emit(I::I32Const(k as i32));
                         f.emit(I::I32Eq);
                         f.open(I::If(BlockType::Empty));
-                        for side in 0..2 {
-                            f.emit(I::LocalGet(side));
-                            f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
-                            f.emit(I::StructGet {
-                                struct_type_index: *st,
-                                field_index: 1,
-                            });
+                        for (i, held) in body.fields() {
+                            for side in 0..2 {
+                                f.emit(I::LocalGet(side));
+                                f.emit(I::RefCastNullable(HeapType::Concrete(body.ty)));
+                                f.emit(I::StructGet {
+                                    struct_type_index: body.ty,
+                                    field_index: i,
+                                });
+                            }
+                            f.equal(c, held)?;
+                            f.emit(I::I32Eqz);
+                            f.open(I::If(BlockType::Empty));
+                            f.emit(I::I32Const(0));
+                            f.emit(I::Return);
+                            f.close();
                         }
-                        f.equal(c, held)?;
-                        f.emit(I::Return);
                         f.close();
                     }
                     f.emit(I::I32Const(1));
@@ -919,21 +926,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     let class = c.checker.type_info(name).is_some_and(|info| info.class);
                     enter(c, f, &format!("{name} {{ ... }}"), class, class, true);
                     put(c, f, &format!("{name} {{ "));
-                    for (i, (field, fty)) in fields.iter().enumerate() {
-                        let text = match i {
-                            0 => format!("{field}: "),
-                            _ => format!(", {field}: "),
-                        };
-                        put(c, f, &text);
-                        let write_field = write(c, fty)?;
-                        f.emit(I::LocalGet(0));
-                        f.emit(I::StructGet {
-                            struct_type_index: st,
-                            field_index: i as u32,
-                        });
-                        f.emit(I::Call(write_field));
-                        stop_if_full(c, f);
-                    }
+                    write_fields(c, f, st, 0, 0, &fields)?;
                     put(c, f, " }");
                     leave(c, f, class);
                 }
@@ -950,7 +943,22 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                         f.open(I::If(BlockType::Empty));
                         match holds {
                             None => put(c, f, case),
-                            Some((st, held)) => {
+                            Some(CaseBody {
+                                ty: st,
+                                holds: Holds::Fields(fields),
+                            }) => {
+                                enter(c, f, &format!("{case} {{ ... }}"), false, false, true);
+                                put(c, f, &format!("{case} {{ "));
+                                let v = f.local(reference(*st));
+                                f.emit(I::LocalGet(0));
+                                f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
+                                f.emit(I::LocalSet(v));
+                                write_fields(c, f, *st, 1, v, fields)?;
+                                put(c, f, " }");
+                                leave(c, f, false);
+                            }
+                            Some(body) => {
+                                let (st, held) = (&body.ty, body.one()?);
                                 let write_held = write(c, held)?;
                                 enter(c, f, &format!("{case}(...)"), false, false, true);
                                 put(c, f, &format!("{case}("));
@@ -976,6 +984,34 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
         }
         Ok(())
     })
+}
+
+/// Write the `fields` of the struct in the local `value`, of the type `st`,
+/// whose first is its field `first`: `x: 1, y: 2`.
+fn write_fields(
+    c: &mut Compiler,
+    f: &mut FnGen,
+    st: u32,
+    first: u32,
+    value: u32,
+    fields: &[(std::rc::Rc<str>, Ty)],
+) -> Result<(), String> {
+    for (i, (field, ty)) in fields.iter().enumerate() {
+        let text = match i {
+            0 => format!("{field}: "),
+            _ => format!(", {field}: "),
+        };
+        put(c, f, &text);
+        let write_field = write(c, ty)?;
+        f.emit(I::LocalGet(value));
+        f.emit(I::StructGet {
+            struct_type_index: st,
+            field_index: first + i as u32,
+        });
+        f.emit(I::Call(write_field));
+        stop_if_full(c, f);
+    }
+    Ok(())
 }
 
 /// `xs.sort()` for a `List<U64>`: as Ints with the top bit flipped, which
@@ -1169,12 +1205,14 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 }
             }
             Lowered::Enum { base, cases } => {
-                for (k, (_, holds)) in cases.iter().enumerate() {
-                    let Some((st, held)) = holds else { continue };
-                    if !c.checker.affine(held) {
+                for (k, (_, body)) in cases.iter().enumerate() {
+                    let Some(body) = body else { continue };
+                    let st = &body.ty;
+                    let owned: Vec<(u32, &Ty)> =
+                        body.fields().filter(|(_, held)| c.checker.affine(held)).collect();
+                    if owned.is_empty() {
                         continue;
                     }
-                    let step = drop_step(c, held)?;
                     f.emit(I::LocalGet(v));
                     f.emit(I::StructGet {
                         struct_type_index: base,
@@ -1183,14 +1221,18 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     f.emit(I::I32Const(k as i32));
                     f.emit(I::I32Eq);
                     f.open(I::If(BlockType::Empty));
-                    f.emit(I::LocalGet(v));
-                    f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
-                    f.emit(I::StructGet {
-                        struct_type_index: *st,
-                        field_index: 1,
-                    });
-                    f.emit(I::RefFunc(step));
-                    f.emit(I::Call(push));
+                    // Pushed in order, so the last field pops first.
+                    for (i, held) in owned {
+                        let step = drop_step(c, held)?;
+                        f.emit(I::LocalGet(v));
+                        f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
+                        f.emit(I::StructGet {
+                            struct_type_index: *st,
+                            field_index: i,
+                        });
+                        f.emit(I::RefFunc(step));
+                        f.emit(I::Call(push));
+                    }
                     f.close();
                 }
             }

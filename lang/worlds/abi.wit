@@ -10,6 +10,16 @@ interface types {
     square(u64),
     named(string),
     dot,
+    /// In Squire a case with named fields, `Slab { wide: ..., ... }`: the
+    /// record's name says so (its enum's and its case's).
+    slab(shape-slab),
+  }
+
+  record shape-slab {
+    wide: u32,
+    tall: u8,
+    note: option<string>,
+    area: f64,
   }
 
   record small {
