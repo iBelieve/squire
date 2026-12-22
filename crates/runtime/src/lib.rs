@@ -186,10 +186,6 @@ pub const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
 /// gives it to each one that imports it.
 pub const LINK: &str = "squire:link/optional@0.1.0";
 
-/// The external ID of an import that its component can do without. It starts
-/// where nothing provides the import, whose calls return errors then.
-pub const OPTIONAL: &str = "optional";
-
 /// The device interface, which the kernel provides with a device.
 pub const DEVICE: &str = "squire:hw/device@0.1.0";
 

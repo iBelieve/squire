@@ -565,16 +565,21 @@ fn load(file: &Path, wit: Option<&Path>) -> Result<Vec<u8>> {
 }
 
 /// Turn the core module at `path`, which carries its WIT world in a custom
-/// section (as `wit-bindgen` puts it there), into a component.
+/// section (as `wit-bindgen` puts it there), into a component, which can do
+/// without the same imports (`squire_optional::imports!`).
 fn componentize(path: &Path) -> Result<Vec<u8>> {
     let core = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if is_component(&core) {
         return Ok(core);
     }
-    wit_component::ComponentEncoder::default()
+    let mut component = wit_component::ComponentEncoder::default()
         .module(&core)
         .and_then(|encoder| encoder.validate(true).encode())
-        .map_err(|e| Error::msg(format!("turning {} into a component: {e:#}", path.display())))
+        .map_err(|e| Error::msg(format!("turning {} into a component: {e:#}", path.display())))?;
+    let optional =
+        squire_optional::read(&core).map_err(|e| Error::msg(format!("{}: {e}", path.display())))?;
+    squire_optional::add(&mut component, optional.iter().map(String::as_str));
+    Ok(component)
 }
 
 /// Whether `wasm` is a component already (a TypeScript app, which

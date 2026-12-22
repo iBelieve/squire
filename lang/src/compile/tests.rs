@@ -1979,44 +1979,38 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
     assert_eq!(printed, ["true false"]);
 
     let (resolve, packages) = world_wit();
-    let ids = |source: &str| {
+    let optional = |source: &str| {
         let wasm = crate::wit::component_in(source, resolve.clone(), &packages).unwrap();
-        let engine = engine();
-        let component = wasmtime::component::Component::new(&engine, wasm).unwrap();
-        let ty = component.component_type();
-        let mut ids: Vec<(String, Option<String>)> = ty
-            .imports(&engine)
-            .map(|(name, item)| (name.to_string(), item.external_id.map(Into::into)))
-            .filter(|(name, _)| name.starts_with("test:"))
-            .collect();
-        ids.sort();
-        ids
+        let mut names = squire_optional::read(&wasm).unwrap();
+        names.sort();
+        names
     };
-    let optional = |name: &str, yes: bool| (name.to_string(), yes.then(|| "optional".to_string()));
     let (absent, spare, types) = (
         "test:abi/absent@0.1.0",
         "test:abi/spare@0.1.0",
         "test:abi/types@0.1.0",
     );
-    assert_eq!(
-        ids(source),
-        [
-            optional(absent, true),
-            optional(spare, true),
-            optional(types, true)
-        ]
-    );
+    assert_eq!(optional(source), [absent, spare, types]);
     // The file needs what another interface has its types from.
     let source = source.replace(
         "use optional test:abi/Spare\n",
         "use optional test:abi/Spare\nuse test:abi/Host\n",
     );
     let source = source.replace("    Ok(nil)", "    let _ = Host.echo_color(Red)\n    Ok(nil)");
-    assert!(
-        ids(&source).contains(&optional(types, false)),
-        "{:?}",
-        ids(&source)
-    );
+    assert_eq!(optional(&source), [absent, spare]);
+    // One import can be optional, and for something, beside another that is
+    // not optional.
+    let source = "use optional test:abi/Spare as Cloud for \"test:cloud\"\nuse test:abi/Spare\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    let _ = Cloud.ask()?\n    let _ = Spare.ask()?\n    Ok(nil)\n}\n";
+    assert_eq!(optional(source), ["cloud"]);
+    let wasm = crate::wit::component_in(source, resolve.clone(), &packages).unwrap();
+    let engine = engine();
+    let component = wasmtime::component::Component::new(&engine, wasm).unwrap();
+    let ty = component.component_type();
+    let cloud = ty.get_import(&engine, "cloud").unwrap();
+    assert_eq!(cloud.external_id, Some("test:cloud"));
+    // A world says it in WIT.
+    let source = "world test:abi/can-do-without\nfn ask() -> Result<U32, Str> { Spare.ask() }\n";
+    assert_eq!(optional(source), [spare]);
     // Nothing says whether an interface is there that has to be.
     let source = "use test:abi/Spare\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    let _ = Spare.is_available()\n    Ok(nil)\n}\n";
     let (_, _, desc, _) = crate::wit::world_in(source, resolve.clone(), &packages).unwrap();
@@ -2684,11 +2678,7 @@ fn use_lines_are_checked() {
         ),
         (
             "use optional test:abi/Gadget for \"test:gadget\"\n",
-            "a device is not optional",
-        ),
-        (
-            "use test:abi/Host for \"optional\"\n",
-            "write `use optional` for one the file can do without",
+            "test:abi/Gadget cannot be optional: its poke does not return a Result",
         ),
         (
             "use optional http/get\n",

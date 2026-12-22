@@ -171,6 +171,14 @@ world with-id {
   import gadget;
 }
 
+/// It says what it can do without.
+world can-do-without {
+  /// Something spare.
+  /// @optional
+  import spare;
+  export ask: func() -> result<u32, string>;
+}
+
 /// Something outside to wait for, on a clock of the tests' own: it moves
 /// only when nothing else can happen.
 interface waiter {

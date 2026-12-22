@@ -480,11 +480,6 @@ pub struct Use {
     pub line: usize,
 }
 
-/// The `@external-id` of an import that a component can do without: WIT has
-/// no other way to say it. (An ID is a string for whoever links the
-/// import.)
-pub const OPTIONAL: &str = "optional";
-
 /// The interface that says whether an optional import is there, which an
 /// interface's `is_available` asks.
 pub const LINK: &str = "squire:link/optional";
@@ -601,11 +596,6 @@ pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) 
                 "`for` says what one interface is for, not a list: give that interface a use line of its own",
             ));
         }
-        if id == OPTIONAL {
-            return Err(bad(
-                "that is not what an interface is for: write `use optional` for one the file can do without",
-            ));
-        }
         external_id = Some(id.to_string());
         rest = "";
     }
@@ -646,15 +636,9 @@ fn parse_use(text: &str, line: usize) -> Result<Use, String> {
     let Some(path) = text.trim_start().strip_prefix("optional ") else {
         return parse_path(text, line, &bad);
     };
-    let one = parse_path(path, line, &bad)?;
-    if one.external_id.is_some() {
-        return Err(bad(
-            "a device is not optional: a driver without its device is left out, and what uses the driver can have that be optional",
-        ));
-    }
     Ok(Use {
         optional: true,
-        ..one
+        ..parse_path(path, line, &bad)?
     })
 }
 

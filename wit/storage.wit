@@ -135,8 +135,8 @@ interface compile-cache {
 /// files and the compile cache.
 world store {
   import squire:console/console@0.1.0;
-  /// Without a disk, the store is there, and its calls return errors.
-  @external-id("optional")
+  /// Optional: without a disk, the store is there, and its calls return
+  /// errors.
   import squire:block/block-device@0.1.0;
   export files;
   export zones;

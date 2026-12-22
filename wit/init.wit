@@ -50,7 +50,7 @@ interface kernel {
     /// one, each through a kernel link of its own.
     %instance(borrow<instance>),
     /// Nothing: calls return errors. Only for an import that is optional,
-    /// which the component says with `@external-id("optional")`.
+    /// which the component says in its `squire:optional` section.
     nothing,
   }
 

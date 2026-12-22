@@ -126,7 +126,7 @@ mod tests {
             let import = format!(r#"(component (import "test:x/log" {id} (instance (export "log" (func))))"#);
             PLUG.replacen("(component", &import, 1)
         };
-        let log_id = |wasm: &[u8]| super::ids::of(wasm).unwrap()["test:x/log"].clone();
+        let log_id = |wasm: &[u8]| super::ids::of(wasm).unwrap().ids["test:x/log"].clone();
 
         let composed = compose(wasm(&on("virtio:rng")), vec![wasm(PLUG)]).unwrap();
         assert_eq!(log_id(&composed).as_deref(), Some("virtio:rng"));
@@ -138,7 +138,7 @@ mod tests {
         let composed = compose(wasm(SOCKET), vec![wasm(&named)]).unwrap();
         assert_eq!(log_id(&composed), None);
         assert_eq!(
-            super::ids::of(&composed).unwrap()["tablet"].as_deref(),
+            super::ids::of(&composed).unwrap().ids["tablet"].as_deref(),
             Some("virtio:input")
         );
 
@@ -155,11 +155,18 @@ mod tests {
         assert!(err.contains("one for nothing in particular"), "{err}");
 
         // What only one part can do without, the result cannot.
-        let optional = plug(r#"(external-id "optional")"#);
-        let composed = compose(wasm(&on("optional")), vec![wasm(&optional)]).unwrap();
-        assert_eq!(log_id(&composed).as_deref(), Some("optional"));
-        let composed = compose(wasm(SOCKET), vec![wasm(&optional)]).unwrap();
-        assert_eq!(log_id(&composed), None);
+        let optional = |wat: &str| {
+            let mut wasm = wasm(wat);
+            squire_optional::add(&mut wasm, ["test:x/log"]);
+            wasm
+        };
+        let logs = plug("");
+        let composed = compose(optional(SOCKET), vec![optional(&logs)]).unwrap();
+        assert_eq!(squire_optional::read(&composed).unwrap(), ["test:x/log"]);
+        let composed = compose(wasm(SOCKET), vec![optional(&logs)]).unwrap();
+        assert!(squire_optional::read(&composed).unwrap().is_empty());
+        let composed = compose(optional(SOCKET), vec![wasm(PLUG)]).unwrap();
+        assert_eq!(squire_optional::read(&composed).unwrap(), ["test:x/log"]);
     }
 
     #[test]

@@ -34,19 +34,18 @@ mod grants;
 mod tls;
 
 wit_bindgen::generate!({
-    inline: r#"
+    inline: "
         package squire:egress;
 
         world egress {
           include squire:console/app@0.1.0;
           import squire:clock/clock@0.1.0;
           import squire:clock/wall-clock@0.1.0;
-          @external-id("optional")
           import squire:random/entropy@0.1.0;
           import squire:net/sockets@0.1.0;
           export squire:net/egress@0.1.0;
         }
-    "#,
+    ",
     path: [
         "../../wit/console.wit",
         "../../wit/clock.wit",
@@ -58,6 +57,8 @@ wit_bindgen::generate!({
     // `run` is async in WIT; egress only reads its arguments in it.
     sync: ["export:run"],
 });
+
+squire_optional::imports!("squire:random/entropy@0.1.0");
 
 use exports::squire::net::egress::{self, GuestConnection};
 use grants::{Grants, Host, Pattern};

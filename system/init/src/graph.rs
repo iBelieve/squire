@@ -24,7 +24,7 @@
 //! name, nor are `init` and `nothing`.
 //!
 //! A component says which of its imports it can do without (`use optional`
-//! in Squire, `@external-id("optional")` in WIT). Calls of one that is
+//! in Squire, `squire_optional::imports!` in Rust). Calls of one that is
 //! linked to nothing, or to an instance that was left out, return errors.
 //!
 //! An instance with `restart` is restarted when it traps (milestone 8): a

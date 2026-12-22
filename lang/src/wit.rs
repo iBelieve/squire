@@ -6,7 +6,7 @@
 use crate::abi::{AbiType, TypeDef, note_case_fields};
 use crate::ast::{Block, Holds, StmtKind, TypeBody};
 use crate::module::{
-    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, OPTIONAL, Use, field_name,
+    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, Use, field_name,
     param_name, type_name, value_name,
 };
 use crate::package::{Calls, Source, Wrong};
@@ -268,9 +268,19 @@ fn built_in(resolve: &mut Resolve, path: &str, wit: &str) -> Result<String, Stri
     })
 }
 
+/// The line of an import's doc comment in WIT that says its component can do
+/// without it, as notes on a function do ([`Notes`]): WIT has no attribute
+/// to say it with. The component says it in a section
+/// ([`squire_optional`]).
+const OPTIONAL: &str = "@optional";
+
 /// Whether the import `item` says that its component can do without it.
 fn is_optional(item: &WorldItem) -> bool {
-    matches!(item, WorldItem::Interface { external_id: Some(id), .. } if id == OPTIONAL)
+    let WorldItem::Interface { docs, .. } = item else {
+        return false;
+    };
+    let mut lines = docs.contents.iter().flat_map(|docs| docs.lines());
+    lines.any(|line| line.trim() == OPTIONAL)
 }
 
 /// The first function of `iface` that could not tell its caller that nothing
@@ -364,7 +374,7 @@ enum Base {
 
 /// Make the world of a file with `use` lines in `resolve`: `base` and
 /// each interface the lines name, with what a line says it is for as its
-/// `@external-id`, [`OPTIONAL`] for a `use optional` line.
+/// `@external-id`, and [`OPTIONAL`] in the docs of a `use optional` line's.
 ///
 /// A line's `as Tasks` is only the file's name for the interface, which it
 /// imports as itself, unless the import needs a name of its own to be told
@@ -428,8 +438,8 @@ fn file_world(
     let mut aliases = HashMap::new();
     let mut plain = HashMap::new();
     let mut types = HashMap::new();
-    // Each line's import in the world, and what it is for.
-    let mut external_ids = Vec::new();
+    // Each line's import in the world, and what the line says of it.
+    let mut said = Vec::new();
     for &(one, name, alias, id, iface) in &found {
         let at = |e: String| format!("line {}: {e}", one.line);
         let times = found.iter().filter(|f| f.4 == iface).count();
@@ -472,11 +482,7 @@ fn file_world(
                 WorldKey::Interface(iface)
             }
         };
-        let external_id = match one.optional {
-            true => Some(OPTIONAL.to_string()),
-            false => one.external_id.clone(),
-        };
-        external_ids.push((key, external_id));
+        said.push((key, one));
         // Two interfaces under one name would be one Squire type.
         let ty = alias.cloned().unwrap_or_else(|| type_name(name));
         if let Some(line) = types.insert(ty.clone(), one.line) {
@@ -494,12 +500,17 @@ fn file_world(
         .map_err(|e| format!("the file's use lines: {e:#}"))?;
     // Set here, not in the text: WIT drops an import's ID if an interface
     // before it, whose types come from this one, has brought it already.
-    for (key, id) in external_ids {
-        let Some(WorldItem::Interface { external_id, .. }) = resolve.worlds[world].imports.get_mut(&key)
+    for (key, one) in said {
+        let Some(WorldItem::Interface {
+            external_id, docs, ..
+        }) = resolve.worlds[world].imports.get_mut(&key)
         else {
             unreachable!("the world imports what the lines name");
         };
-        *external_id = id;
+        *external_id = one.external_id.clone();
+        if one.optional {
+            docs.contents = Some(OPTIONAL.to_string());
+        }
     }
     // An interface that WIT added, as one of an optional interface's types
     // is from it, is optional too, unless something the file needs has
@@ -518,11 +529,11 @@ fn file_world(
     let needed = with_deps(resolve, lines(false).chain(exports));
     let optional = with_deps(resolve, lines(true));
     for item in resolve.worlds[world].imports.values_mut() {
-        if let WorldItem::Interface { id, external_id, .. } = item
+        if let WorldItem::Interface { id, docs, .. } = item
             && optional.contains(id)
             && !needed.contains(id)
         {
-            *external_id = Some(OPTIONAL.to_string());
+            docs.contents = Some(OPTIONAL.to_string());
         }
     }
     // Nor may a line name an interface as the world does another one: the
@@ -860,7 +871,8 @@ pub fn component_in(
     componentize(core, &resolve, world)
 }
 
-/// A core module of `world` as a component.
+/// A core module of `world` as a component, which says what it can do
+/// without.
 pub fn componentize(
     mut core: Vec<u8>,
     resolve: &Resolve,
@@ -874,10 +886,17 @@ pub fn componentize(
         false,
     )
     .map_err(|e| format!("{e:#}"))?;
-    wit_component::ComponentEncoder::default()
+    let mut component = wit_component::ComponentEncoder::default()
         .module(&core)
         .and_then(|encoder| encoder.validate(true).encode())
-        .map_err(|e| format!("making a component: {e:#}"))
+        .map_err(|e| format!("making a component: {e:#}"))?;
+    let imports = resolve.worlds[world].imports.iter();
+    let optional: Vec<String> = imports
+        .filter(|(_, item)| is_optional(item))
+        .map(|(key, _)| resolve.name_world_key(key))
+        .collect();
+    squire_optional::add(&mut component, optional.iter().map(String::as_str));
+    Ok(component)
 }
 
 /// Every WIT file in each of `paths`, each a folder of them or a WIT

@@ -145,7 +145,7 @@ impl launcher::HostComponent for Guest {
         Ok(imports
             .into_iter()
             .map(|i| ComponentImport {
-                optional: i.optional(),
+                optional: i.optional,
                 name: i.name,
                 interface: i.interface,
             })
@@ -185,7 +185,7 @@ impl launcher::HostInstance for Guest {
             }
         }
         // What it can do without, and was given nothing for.
-        for import in imports.iter().filter(|i| i.optional()) {
+        for import in imports.iter().filter(|i| i.optional) {
             if !providers.iter().any(|(name, _)| *name == import.name) {
                 providers.push((import.name.clone(), Provided::Nothing));
             }

@@ -10,7 +10,7 @@ use crate::devices::resource_interfaces;
 use crate::devices::{Claim, Device, Slot};
 use crate::launch::Grant;
 use crate::{
-    Budget, Guest, LINK, MAX_RESTARTS, OPTIONAL, Platform, RESTART_WINDOW_NS, console, link_device_types,
+    Budget, Guest, LINK, MAX_RESTARTS, Platform, RESTART_WINDOW_NS, console, link_device_types,
     link_optional, link_to_device, link_to_kernel,
 };
 use alloc::boxed::Box;
@@ -128,7 +128,7 @@ impl Loaded {
             Err(e) => return Ok(Err(e)),
         };
         let (component, _) = compiled.current();
-        Ok(Ok(linkable_imports(&component)))
+        Ok(squire_optional::read(&self.wasm).map(|optional| linkable_imports(&component, &optional)))
     }
 }
 
@@ -141,22 +141,17 @@ pub(crate) struct Import {
     pub name: String,
     /// Its interface's full name.
     pub interface: String,
-    /// What the component says it is for, if anything: a device's ID, or
-    /// [`OPTIONAL`].
+    /// What the component says it is for, if anything: a device's ID.
     pub external_id: Option<String>,
-}
-
-impl Import {
-    /// Whether the component can do without it.
-    pub fn optional(&self) -> bool {
-        self.external_id.as_deref() == Some(OPTIONAL)
-    }
+    /// Whether the component can do without it ([`squire_optional`]).
+    pub optional: bool,
 }
 
 /// The imports of `component` that something has to be linked to: all
 /// but the shared modules it imports, and the interface it asks about its
-/// own links ([`LINK`]), which the kernel gives it.
-fn linkable_imports(component: &Component) -> Vec<Import> {
+/// own links ([`LINK`]), which the kernel gives it. It can do without those
+/// that `optional` names.
+fn linkable_imports(component: &Component, optional: &[String]) -> Vec<Import> {
     component
         .component_type()
         .imports(component.engine())
@@ -165,6 +160,7 @@ fn linkable_imports(component: &Component) -> Vec<Import> {
             name: name.into(),
             interface: item.implements.unwrap_or(name).into(),
             external_id: item.external_id.map(Into::into),
+            optional: optional.iter().any(|o| o == name),
         })
         .collect()
 }
@@ -309,6 +305,7 @@ impl Context {
             context: self.clone(),
             name: name.clone(),
             compiled: compiled.clone(),
+            optional: squire_optional::read(&loaded.wasm)?,
             links,
             stop: stop.clone(),
         };
@@ -458,6 +455,8 @@ struct Recipe {
     /// Its code: whatever is the best there is when it starts (see
     /// [`Compiled`]), so that a restart may run faster code.
     compiled: Compiled,
+    /// The names of the imports it can do without.
+    optional: Vec<String>,
     /// Who provides each of its imports.
     links: Vec<(String, Provided)>,
     /// Set when someone stops it: it is not restarted then.
@@ -476,7 +475,7 @@ fn check_links(
     links: &[(String, Provided)],
     cannot_fail: impl Fn(&str) -> Option<String>,
 ) -> Result<(), String> {
-    for import in imports.iter().filter(|i| i.optional()) {
+    for import in imports.iter().filter(|i| i.optional) {
         if let Some(function) = cannot_fail(&import.name) {
             return Err(format!(
                 "its import {} cannot be optional: {function} has no way to return an error",
@@ -506,7 +505,7 @@ fn check_links(
             Provided::NoDevice(device) if resource_interfaces(&import.interface).is_empty() => {
                 return Err(format!("the device {device} cannot provide {}", import.interface));
             }
-            Provided::Nothing if !import.optional() => {
+            Provided::Nothing if !import.optional => {
                 return Err(format!(
                     "nothing provides its import {link}, which is not optional"
                 ));
@@ -544,7 +543,7 @@ fn with_a_device(interface: &str, imports: &[Import], links: &[(String, Provided
 fn missing(imports: &[Import], links: &[(String, Provided)]) -> Option<String> {
     links.iter().find_map(|(link, provider)| match provider {
         Provided::NoDevice(device) => Some(format!("the machine has no {device}")),
-        Provided::Absent(callee) if !imports.iter().any(|i| i.name == *link && i.optional()) => {
+        Provided::Absent(callee) if !imports.iter().any(|i| i.name == *link && i.optional) => {
             Some(format!("it needs {link}: {}", callee.stopped()?))
         }
         _ => None,
@@ -557,7 +556,7 @@ fn missing(imports: &[Import], links: &[(String, Provided)]) -> Option<String> {
 async fn start(recipe: Recipe, restart: bool) -> Result<(Arc<Callee<Guest>>, Outcome), String> {
     let name = recipe.name.clone();
     let (component, _) = recipe.compiled.current();
-    let imports = linkable_imports(&component);
+    let imports = linkable_imports(&component, &recipe.optional);
     check_links(&name, &imports, &recipe.links, |import| {
         cannot_fail(&component, import)
     })?;
@@ -632,7 +631,7 @@ async fn instantiate(
     guest.stop = recipe.stop.clone();
     let mut linker = Linker::new(&engine);
     let mut kernel_links = Links::new(context.scheduler.clone(), context.cleanups.clone());
-    let imports = linkable_imports(&component);
+    let imports = linkable_imports(&component, &recipe.optional);
     for (name, provider) in &recipe.links {
         let interface = interface_of(name, &imports);
         let linked = match provider {
@@ -673,7 +672,7 @@ async fn instantiate(
             }
         };
         let import = imports.iter().find(|i| i.name == *name);
-        if import.is_some_and(Import::optional) {
+        if import.is_some_and(|i| i.optional) {
             guest.optional.push((name.clone(), provider.clone()));
         }
         linked.map_err(|e| NotStarted::Links(format!("cannot link {name}: {}", e.root_cause())))?;
@@ -946,7 +945,7 @@ mod tests {
     fn a_device_links_only_to_an_import_for_it() {
         let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
-        let imports = linkable_imports(&component);
+        let imports = linkable_imports(&component, &[]);
         let link = |name: &str, device| (String::from(name), Provided::Device(device));
         let check = |links: &[(String, Provided)]| check_links("two", &imports, links, |_| None);
         assert_eq!(check(&[link("entropy", &RNG), link("card", &NET)]), Ok(()));
@@ -974,7 +973,7 @@ mod tests {
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
         let no_card = (String::from("card"), Provided::NoDevice("virtio-net".into()));
         let links = [(String::from("entropy"), Provided::Device(&RNG)), no_card];
-        let imports = linkable_imports(&component);
+        let imports = linkable_imports(&component, &[]);
         assert_eq!(check_links("two", &imports, &links, |_| None), Ok(()));
         assert_eq!(
             missing(&imports, &links).as_deref(),
@@ -987,6 +986,7 @@ mod tests {
             name: "squire:block/block-device@0.1.0".into(),
             interface: "squire:block/block-device@0.1.0".into(),
             external_id: None,
+            optional: false,
         }];
         let links = [(imports[0].name.clone(), Provided::NoDevice("uart".into()))];
         assert_eq!(
@@ -1003,16 +1003,11 @@ mod tests {
         provided: Provided,
     ) -> (Component, Vec<Import>, [(String, Provided); 1]) {
         let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
-        let id = if optional {
-            r#"(external-id "optional")"#
-        } else {
-            ""
-        };
-        let wat = format!(
-            r#"(component (import "a:b/c" {id} (instance (export "mac" (func (result {result}))))))"#
-        );
+        let wat =
+            format!(r#"(component (import "a:b/c" (instance (export "mac" (func (result {result}))))))"#);
         let component = Component::new(&engine, wat).unwrap();
-        let imports = linkable_imports(&component);
+        let names = if optional { &["a:b/c".into()][..] } else { &[] };
+        let imports = linkable_imports(&component, names);
         (component, imports, [("a:b/c".into(), provided)])
     }
 
@@ -1082,7 +1077,7 @@ mod tests {
         );
         let component = Component::new(&engine, asks).unwrap();
         // It needs no link.
-        assert_eq!(linkable_imports(&component), []);
+        assert_eq!(linkable_imports(&component, &[]), []);
         let scheduler = squire_sched::Scheduler::new(&Nothing);
         for (provided, there) in [
             (Provided::Kernel, true),

@@ -1,7 +1,7 @@
 //! What a composed component's imports are for: `wac-graph` leaves out
 //! the external ID of each import it leaves open (`(external-id
-//! "virtio:rng")`), without which the kernel gives a driver no device.
-//! [`keep`] puts them back.
+//! "virtio:rng")`), without which the kernel gives a driver no device, and
+//! which of them it can do without. [`keep`] puts both back.
 
 use std::collections::HashMap;
 
@@ -9,16 +9,17 @@ use wasm_encoder::reencode::{ReencodeComponent, RoundtripReencoder};
 use wasm_encoder::{Component, ComponentExternName, ComponentImportSection, RawSection};
 use wasmparser::{BinaryReaderError, Chunk, Parser, Payload};
 
-/// The ID of an import that a component can do without
-/// (`squire_runtime::OPTIONAL`).
-const OPTIONAL: &str = "optional";
+/// What a component says of its imports.
+pub struct Imports {
+    /// The external ID of each, by the import's name.
+    pub ids: HashMap<String, Option<String>>,
+    /// The names of those it can do without.
+    pub optional: Vec<String>,
+}
 
-/// The external ID of each of a component's imports, by the import's name.
-pub type Ids = HashMap<String, Option<String>>;
-
-/// The IDs of the imports of `component`.
-pub fn of(component: &[u8]) -> Result<Ids, String> {
-    let mut ids = Ids::new();
+/// What `component` says of its imports.
+pub fn of(component: &[u8]) -> Result<Imports, String> {
+    let mut ids = HashMap::new();
     for payload in top_level(component).map_err(|e| e.to_string())? {
         if let Payload::ComponentImportSection(imports) = payload {
             for import in imports {
@@ -27,32 +28,37 @@ pub fn of(component: &[u8]) -> Result<Ids, String> {
             }
         }
     }
-    Ok(ids)
+    Ok(Imports {
+        ids,
+        optional: squire_optional::read(component)?,
+    })
 }
 
 /// `composed` with the ID that each of its imports has in `parts`, the
 /// components it is made of. Where parts share an import, they have to
 /// agree on what it is for. If only some can do without it, the whole needs
 /// it.
-pub fn keep(composed: &[u8], parts: &[Ids]) -> Result<Vec<u8>, String> {
+pub fn keep(composed: &[u8], parts: &[Imports]) -> Result<Vec<u8>, String> {
     let mut out = Component::new();
+    let mut optional = Vec::new();
     for payload in top_level(composed).map_err(|e| e.to_string())? {
         if let Payload::ComponentImportSection(imports) = payload {
             let mut section = ComponentImportSection::new();
             for import in imports {
                 let import = import.map_err(|e| e.to_string())?;
                 let name = import.name.name;
-                let ids = parts.iter().filter_map(|ids| ids.get(name));
-                let optional = ids.clone().all(|id| id.as_deref() == Some(OPTIONAL));
-                let mut ids = ids.map(|id| id.clone().filter(|id| optional || id != OPTIONAL));
-                let id = ids.next().flatten();
-                if let Some(other) = ids.find(|other| *other != id) {
+                let mut users = parts.iter().filter(|part| part.ids.contains_key(name));
+                if users.clone().all(|part| part.optional.iter().any(|o| o == name)) {
+                    optional.push(name);
+                }
+                let id = users.next().and_then(|part| part.ids[name].clone());
+                if let Some(other) = users.map(|part| &part.ids[name]).find(|other| **other != id) {
                     let what =
                         |id: &Option<String>| id.clone().unwrap_or_else(|| "nothing in particular".into());
                     return Err(format!(
                         "two of the components import {name}, one for {} and one for {}",
                         what(&id),
-                        what(&other)
+                        what(other)
                     ));
                 }
                 let mut name = ComponentExternName::from(import.name);
@@ -70,7 +76,9 @@ pub fn keep(composed: &[u8], parts: &[Ids]) -> Result<Vec<u8>, String> {
             });
         }
     }
-    Ok(out.finish())
+    let mut out = out.finish();
+    squire_optional::add(&mut out, optional);
+    Ok(out)
 }
 
 /// The payloads of `component` itself, not those of what is nested in it.
