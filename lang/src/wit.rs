@@ -4,7 +4,7 @@
 //! ([`component`]).
 
 use crate::abi::{AbiType, TypeDef, note_case_fields};
-use crate::ast::{AVAILABLE, Block, Holds, StmtKind, TypeBody};
+use crate::ast::{AVAILABLE, Block, Holds, StmtKind, TypeBody, WHY_MISSING};
 use crate::module::{
     CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, Use, field_name,
     param_name, type_name, value_name,
@@ -945,6 +945,25 @@ pub fn describe(
     describe_as(resolve, world_id, source, &HashMap::new(), false)
 }
 
+/// The interfaces that the program in `source` asks why they are missing,
+/// `Clock.why_missing()`.
+fn asks_why(source: &Source) -> Result<HashSet<String>, String> {
+    use crate::lexer::Tok;
+    let mut asked = HashSet::new();
+    for file in source.calls()? {
+        // A file that does not lex fails to check, with a better message.
+        let tokens = crate::export::program_tokens(&file.code).unwrap_or_default();
+        for w in tokens.windows(3) {
+            if let (Tok::Ident(of), Tok::Dot, Tok::Ident(name)) = (&w[0].tok, &w[1].tok, &w[2].tok)
+                && &**name == WHY_MISSING
+            {
+                asked.insert(of.to_string());
+            }
+        }
+    }
+    Ok(asked)
+}
+
 /// The world in Squire's terms, each interface in `aliases` going by the
 /// type name it gives; for a `package_file`, whose exports are static
 /// functions of their interfaces (`Todos.add`).
@@ -976,8 +995,17 @@ pub fn describe_as(
         ..Descriptor::default()
     };
     let mut names = CoreNames::default();
-    let mut imported = world.imports.keys().map(|key| resolve.name_world_key(key));
-    let link = imported.find(|name| name.split('@').next() == Some(LINK));
+    // What a file asks of its links, and which interfaces it asks why they are
+    // missing: only then does it have the type of the answer.
+    let mut imported = world.imports.iter().filter_map(|(key, item)| match item {
+        WorldItem::Interface { id, .. } => Some((resolve.name_world_key(key), *id)),
+        _ => None,
+    });
+    let link = imported.find(|(name, _)| name.split('@').next() == Some(LINK));
+    let asks_why = match &link {
+        Some(_) => asks_why(&desc.source)?,
+        None => HashSet::new(),
+    };
     for (imports, items) in [(true, &world.imports), (false, &world.exports)] {
         for (key, item) in items {
             let (interface, funcs, iface_id): (Option<String>, Vec<&wit_parser::Function>, _) = match item {
@@ -1025,20 +1053,29 @@ pub fn describe_as(
                 && funcs
                     .iter()
                     .any(|f| !matches!(f.kind, FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)))
-                && let Some(link) = &link
+                && let Some((link, link_id)) = &link
             {
                 desc.optional.push((name.clone(), module.clone()));
-                desc.imports.push(Func {
-                    interface: Some(name.clone()),
-                    name: AVAILABLE.into(),
-                    params: vec![AbiType::String],
-                    names: vec!["name".into()],
-                    notes: Notes::default(),
-                    result: Some(AbiType::Bool),
-                    kind: FuncKind::Available,
-                    is_async: false,
-                });
-                names.imports.push((link.clone(), "is-available".into()));
+                let mut asks = vec![(AVAILABLE, "is-available", AbiType::Bool)];
+                let own = funcs.iter().any(|f| f.name == "why-missing");
+                if !own && asks_why.contains(&type_name(name)) {
+                    let why = &resolve.interfaces[*link_id].functions["why-missing"];
+                    let why = why.result.as_ref().ok_or("why-missing gives no reason")?;
+                    asks.push((WHY_MISSING, "why-missing", types.abi(why)?));
+                }
+                for (name, wit_name, result) in asks {
+                    desc.imports.push(Func {
+                        interface: interface.clone(),
+                        name: name.into(),
+                        params: vec![AbiType::String],
+                        names: vec!["name".into()],
+                        notes: Notes::default(),
+                        result: Some(result),
+                        kind: FuncKind::Link,
+                        is_async: false,
+                    });
+                    names.imports.push((link.clone(), wit_name.into()));
+                }
             }
             // Each resource the interface defines: a Squire type, and for
             // an imported one, its drop; for an exported one, its

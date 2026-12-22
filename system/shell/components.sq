@@ -141,7 +141,7 @@ pub fn build(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
         return Err("takes nothing (for the REPL), or build FILE.sq [OUT.wasm]")
     }
     if !available Compiler {
-        return Err("the Squire compiler is not on this machine")
+        return Err("no Squire compiler: {Compiler.why_missing().message()}")
     }
     let source = args[1]
     let out = args.get(2).unwrap_or(wasm_name(source))

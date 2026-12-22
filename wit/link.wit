@@ -11,4 +11,20 @@ interface optional {
   /// still trap later, as any provider can. Always true for an import that
   /// is not optional.
   is-available: func(name: string) -> bool;
+
+  /// Why the component's import `name`, which `is-available` is false of, is
+  /// not there. Traps if it is.
+  why-missing: func(name: string) -> missing;
+
+  /// Why an import is not there, with a line for people.
+  variant missing {
+    /// Nothing provides it to the component: no part of the image does, or
+    /// whoever started the component gave it none.
+    no-provider,
+    /// The machine lacks the device that provides it, or that its provider
+    /// needs.
+    no-device(string),
+    /// Its provider did not start, or trapped before the component did.
+    failed(string),
+  }
 }

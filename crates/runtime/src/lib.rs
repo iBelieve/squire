@@ -70,7 +70,7 @@ use core::future::Future;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use squire_link::Links;
 use squire_sched::Handle;
-use wasmtime::component::{Accessor, Component, HasSelf, Linker};
+use wasmtime::component::{Accessor, Component, ComponentType, HasSelf, Linker, Lower};
 use wasmtime::{
     Engine, ResourceLimiter, Result, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, bail,
 };
@@ -374,8 +374,9 @@ struct Guest {
     /// Set when someone stops it: the next timer tick while it runs traps
     /// it.
     stop: Arc<core::sync::atomic::AtomicBool>,
-    /// Its optional imports, and whether each was there as it started.
-    optional: Vec<(String, bool)>,
+    /// Its optional imports, and why each was not there as it started, if it
+    /// was not.
+    optional: Vec<(String, Option<Missing>)>,
     /// Its launcher, if it is linked to one.
     launcher: Option<launch::Launcher>,
 }
@@ -484,14 +485,38 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
     }
 }
 
+/// Why an optional import is not there, as `wit/link.wit` has it.
+#[derive(Clone, Debug, PartialEq, Eq, ComponentType, Lower)]
+#[component(variant)]
+enum Missing {
+    #[component(name = "no-provider")]
+    NoProvider,
+    #[component(name = "no-device")]
+    NoDevice(String),
+    #[component(name = "failed")]
+    Failed(String),
+}
+
+impl Guest {
+    /// Why its import `name` is not there, if it is not.
+    fn missing(&self, name: &str) -> Option<&Missing> {
+        let import = self.optional.iter().find(|(import, _)| *import == name);
+        import.and_then(|(_, missing)| missing.as_ref())
+    }
+}
+
 /// Link [`LINK`] in `linker`.
 fn link_optional(linker: &mut Linker<Guest>) -> Result<()> {
-    linker.instance(LINK)?.func_wrap(
-        "is-available",
-        |store: wasmtime::StoreContextMut<'_, Guest>, (name,): (String,)| {
-            let optional = &store.data().optional;
-            let import = optional.iter().find(|(import, _)| *import == name);
-            Ok((import.is_none_or(|(_, there)| *there),))
+    type Store<'a> = wasmtime::StoreContextMut<'a, Guest>;
+    let mut link = linker.instance(LINK)?;
+    link.func_wrap("is-available", |store: Store<'_>, (name,): (String,)| {
+        Ok((store.data().missing(&name).is_none(),))
+    })?;
+    link.func_wrap(
+        "why-missing",
+        |store: Store<'_>, (name,): (String,)| match store.data().missing(&name) {
+            Some(why) => Ok((why.clone(),)),
+            None => bail!("{name} is not missing"),
         },
     )
 }

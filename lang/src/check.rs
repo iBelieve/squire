@@ -701,10 +701,12 @@ pub struct Checker {
     /// The methods only their own file can call, in a package.
     pub private: crate::package::Private,
     /// The functions of interfaces that may be missing (`use optional`),
-    /// each with its interface.
-    pub optional: BTreeMap<Rc<str>, Rc<str>>,
-    /// Which of those interfaces are there wherever the code being checked
-    /// runs: an `if available Clock` or a `requires Clock` around it says so.
+    /// each with its interface, and whether that has to be there to call it,
+    /// or to be missing.
+    pub optional: BTreeMap<Rc<str>, (Rc<str>, bool)>,
+    /// Which of those interfaces are there, and which are missing, wherever
+    /// the code being checked runs: an `if available Clock` or a `requires
+    /// Clock` around it says so.
     /// It never changes while a component runs, so it is as true in a
     /// closure, which may run later.
     available: Known,
@@ -712,7 +714,7 @@ pub struct Checker {
     /// functions can be called before the line they are on.
     available_at_start: Known,
     /// Those that some code checked so far needed.
-    relied_on: Known,
+    relied_on: BTreeSet<Rc<str>>,
     /// Whether `?` on a `Result<_, Str>` works in the top-level code: a
     /// module's, whose `Err` fails its start with the message.
     pub top_fails: bool,
@@ -1343,7 +1345,8 @@ impl Checker {
         self.in_test = true;
         // A test calls the file's functions as code that has asked does, so
         // it has to have fakes of what they call.
-        self.available = self.optional.values().cloned().collect();
+        let interfaces = self.optional.values().map(|(interface, _)| interface);
+        self.available = interfaces.map(|i| (i.clone(), true)).collect();
         let ty = self.expr(body);
         self.available.clear();
         self.in_test = false;
@@ -5563,10 +5566,10 @@ impl Checker {
     /// Check a function's body against its type `ty`, where the interfaces
     /// it requires are there: each of which it has to need.
     fn function(&mut self, def: &FnDef, ty: &Ty) -> Checked<()> {
-        let mut known: Known = def.requires.iter().map(|r| r.node.clone()).collect();
+        let mut known: Known = def.requires.iter().map(|r| (r.node.clone(), true)).collect();
         // A fake's functions are the interface's own.
         if let Some((owner, _)) = def.name.as_deref().and_then(|name| name.split_once('.')) {
-            known.insert(owner.into());
+            known.insert((owner.into(), true));
         }
         let relied_on = std::mem::take(&mut self.relied_on);
         let result = self.knowing(&known, |c| c.function_body(def, ty));
@@ -7245,11 +7248,21 @@ impl Checker {
     /// Fail if the function `name` calls an interface that may be missing
     /// here: it is one of its functions, or it `requires` it.
     fn can_be_called(&mut self, name: &str) -> Checked<()> {
-        let own = self.optional.get(name).cloned();
+        let own = match self.optional.get(name).cloned() {
+            Some((interface, false)) => {
+                if self.available.contains(&(interface.clone(), false)) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "{name} says why {interface} is missing, so it is for where that is known: put this in if !available {interface} {{ ... }}, or in the else of an if available {interface}"
+                ));
+            }
+            own => own.map(|(interface, _)| interface),
+        };
         let requires = self.globals.get(name).map(|g| g.requires.clone());
         for interface in own.iter().chain(requires.iter().flat_map(|r| r.iter())) {
             self.relied_on.insert(interface.clone());
-            if !self.available.contains(interface) {
+            if !self.available.contains(&(interface.clone(), true)) {
                 let why = match own {
                     Some(_) => "which may be missing (its use line says optional)",
                     None => "which it requires and which may be missing",
@@ -7267,14 +7280,14 @@ impl Checker {
         self.globals.contains_key(&*format!("{interface}.{AVAILABLE}"))
     }
 
-    /// Check a condition, for which interfaces are there if it holds, and
-    /// which if it does not.
+    /// Check a condition, for what is known of interfaces if it holds, and
+    /// what if it does not.
     fn condition(&mut self, cond: &At<Expr>) -> Checked<[Known; 2]> {
         self.expect(cond, &Ty::Bool, "the condition")?;
         Ok(known_after(cond))
     }
 
-    /// Run `f` where the interfaces `known` are there too.
+    /// Run `f` where `known` is known too.
     fn knowing<T>(&mut self, known: &Known, f: impl FnOnce(&mut Self) -> T) -> T {
         let outer = self.available.clone();
         self.available.extend(known.iter().cloned());
@@ -7853,14 +7866,15 @@ fn defined_names(stmt: &StmtKind) -> Vec<&Rc<str>> {
     }
 }
 
-/// Interfaces, by name.
-type Known = BTreeSet<Rc<str>>;
+/// What is known of interfaces: that one is there, or (false) that it is
+/// missing.
+type Known = BTreeSet<(Rc<str>, bool)>;
 
-/// Which interfaces are there if the condition `cond` holds, and which if it
+/// What is known of interfaces if the condition `cond` holds, and what if it
 /// does not.
 fn known_after(cond: &Expr) -> [Known; 2] {
     if let Some(interface) = asks_about(cond) {
-        return [Known::from([interface.clone()]), Known::new()];
+        return [true, false].map(|there| Known::from([(interface.clone(), there)]));
     }
     match cond {
         Expr::Unary(UnOp::Not, cond) => {

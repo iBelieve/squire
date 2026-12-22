@@ -10,7 +10,7 @@ use crate::devices::resource_interfaces;
 use crate::devices::{Claim, Device, Slot};
 use crate::launch::Grant;
 use crate::{
-    Budget, Guest, LINK, MAX_RESTARTS, Platform, RESTART_WINDOW_NS, console, link_device_types,
+    Budget, Guest, LINK, MAX_RESTARTS, Missing, Platform, RESTART_WINDOW_NS, console, link_device_types,
     link_optional, link_to_device, link_to_kernel,
 };
 use alloc::boxed::Box;
@@ -218,15 +218,22 @@ pub(crate) enum Outcome {
 }
 
 impl Provided {
-    /// Whether it is there as an instance linked to it starts, which is what
-    /// that goes by for as long as it runs.
-    fn is_available(&self) -> bool {
+    /// Why it is not there as an instance linked to it starts, if it is not:
+    /// what that goes by for as long as it runs.
+    fn missing(&self) -> Option<Missing> {
         match self {
-            Provided::Kernel | Provided::Device(_) => true,
-            Provided::NoDevice(_) | Provided::Absent(_) | Provided::Nothing => false,
-            Provided::Instance(callee) => callee.stopped().is_none(),
+            Provided::Kernel | Provided::Device(_) => None,
+            Provided::Nothing => Some(Missing::NoProvider),
+            Provided::NoDevice(device) => Some(Missing::NoDevice(no_device(device))),
+            Provided::Absent(callee) => callee.stopped().map(Missing::NoDevice),
+            Provided::Instance(callee) => callee.stopped().map(Missing::Failed),
         }
     }
+}
+
+/// Why a driver of `device` cannot run on this machine.
+fn no_device(device: &str) -> String {
+    format!("the machine has no {device}")
 }
 
 impl Context {
@@ -533,7 +540,7 @@ fn missing(imports: &[Import], links: &[(String, Provided)]) -> Option<String> {
     let optional = |link: &str| imports.iter().any(|i| i.name == link && i.optional);
     let mut needed = links.iter().filter(|(link, _)| !optional(link));
     needed.find_map(|(link, provider)| match provider {
-        Provided::NoDevice(device) => Some(format!("the machine has no {device}")),
+        Provided::NoDevice(device) => Some(no_device(device)),
         Provided::Absent(callee) => Some(format!("it needs {link}: {}", callee.stopped()?)),
         _ => None,
     })
@@ -664,7 +671,7 @@ async fn instantiate(
         };
         let import = imports.iter().find(|i| i.name == *name);
         if import.is_some_and(|i| i.optional) {
-            guest.optional.push((name.clone(), provider.is_available()));
+            guest.optional.push((name.clone(), provider.missing()));
         }
         linked.map_err(|e| NotStarted::Links(format!("cannot link {name}: {}", e.root_cause())))?;
     }
@@ -1093,16 +1100,22 @@ mod tests {
         let Provided::Absent(failed) = no_driver() else {
             unreachable!()
         };
-        for (provided, there) in [
-            (Provided::Kernel, true),
-            (Provided::Nothing, false),
-            (no_driver(), false),
-            (Provided::Instance(failed), false),
+        let why = "nic is not there: the machine has no virtio-net";
+        for (provided, missing) in [
+            (Provided::Kernel, None),
+            (Provided::Nothing, Some(Missing::NoProvider)),
+            (
+                Provided::NoDevice("uart".into()),
+                Some(Missing::NoDevice("the machine has no uart".into())),
+            ),
+            (no_driver(), Some(Missing::NoDevice(why.into()))),
+            (Provided::Instance(failed), Some(Missing::Failed(why.into()))),
         ] {
+            assert_eq!(provided.missing(), missing);
             let mut linker = Linker::new(&engine);
             link_optional(&mut linker).unwrap();
             let mut guest = Guest::new(&Nothing, &scheduler.handle(), "asks", &Budget::new(1 << 20));
-            guest.optional.push(("a:b/c".into(), provided.is_available()));
+            guest.optional.push(("a:b/c".into(), provided.missing()));
             let mut store = Guest::store(&engine, guest);
             let answers = ready(async {
                 let instance = linker.instantiate_async(&mut store, &component).await.unwrap();
@@ -1113,7 +1126,7 @@ mod tests {
                 // `a:b` is not one of its optional imports.
                 (known, ask.call_async(&mut store, (3,)).await.unwrap().0)
             });
-            assert_eq!(answers, (there, true));
+            assert_eq!(answers, (missing.is_none(), true));
         }
     }
 

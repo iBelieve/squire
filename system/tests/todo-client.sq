@@ -32,7 +32,7 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     if available Entropy {
         print("{Entropy.read(u32(4))?.len()} random bytes")
     } else {
-        print("no entropy")
+        print("no entropy: {Entropy.why_missing().message()}")
     }
     Ok(nil)
 }

@@ -810,7 +810,7 @@ expected_tests=(
     "[todo-client] refused: there is no item 99"
     "[todo-client] [x] 1 milk"
     "[todo-client] [ ] 2 eggs"
-    "[todo-client] no entropy"
+    "[todo-client] no entropy: nothing provides it"
     "[init] todo-client finished"
     # A service whose calls overlap: each returns when it is due, and a
     # trap ends those that wait, and not their caller.

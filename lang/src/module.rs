@@ -26,6 +26,8 @@
 //! checker sees that the file asks before it calls the interface: in an `if
 //! available Clock { ... }`, after an `if !available Clock { return ... }`,
 //! or in a function that `requires Clock`, which only such code can call.
+//! Where it is known to be missing, `Clock.why_missing()` says why, as a
+//! `Missing` (`wit/link.wit`), whose `message` is a line for people.
 //! Without `optional`, the component needs a provider to start.
 //!
 //! ```text
@@ -36,7 +38,11 @@
 //! }
 //!
 //! fn run(_args: List<Str>) -> Result<Nil, Str> {
-//!     if available Clock { print(stamp()) }
+//!     if available Clock {
+//!         print(stamp())
+//!     } else {
+//!         print("no clock: {Clock.why_missing().message()}")
+//!     }
 //!     Ok(nil)
 //! }
 //! ```
@@ -96,7 +102,7 @@
 //! returns.
 
 use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
-use crate::ast::{Block, Constant, Expr, FnDef, Node, StmtKind};
+use crate::ast::{Block, Constant, Expr, FnDef, Node, StmtKind, WHY_MISSING};
 use crate::check::{Checker, Kind, same_param};
 use crate::diag::{Diagnostic, Kind as DiagKind};
 use crate::interp::{Flow, Host, Interp, PrintFn, is_place};
@@ -290,15 +296,17 @@ pub enum FuncKind {
     Static(u32),
     /// An imported resource's `drop`: the handle's `[resource-drop]`.
     Drop(u32),
-    /// `available Clock`, of an interface the file can do without: a call of [`LINK`] with the import's name, its one parameter in WIT.
-    Available,
+    /// What the file asks about an interface it can do without, whether it is
+    /// there (`available Clock`) or why it is not (`Clock.why_missing()`): a
+    /// call of [`LINK`] with the import's name, its one parameter in WIT.
+    Link,
 }
 
 impl FuncKind {
     /// The resource it belongs to.
     pub fn resource(self) -> Option<u32> {
         match self {
-            FuncKind::Free | FuncKind::Available => None,
+            FuncKind::Free | FuncKind::Link => None,
             FuncKind::Constructor(t) | FuncKind::Method(t) | FuncKind::Static(t) | FuncKind::Drop(t) => {
                 Some(t)
             }
@@ -914,7 +922,7 @@ impl Descriptor {
         match func.kind {
             FuncKind::Constructor(_) | FuncKind::Static(_) => true,
             FuncKind::Free => self.package_file && func.interface.is_some(),
-            FuncKind::Method(_) | FuncKind::Drop(_) | FuncKind::Available => false,
+            FuncKind::Method(_) | FuncKind::Drop(_) | FuncKind::Link => false,
         }
     }
 
@@ -1088,10 +1096,10 @@ impl Descriptor {
 
     /// The Squire type of a function.
     pub fn fn_type(&self, func: &Func) -> Ty {
-        if func.kind == FuncKind::Available {
-            return Ty::func(Vec::new(), Ty::Bool);
-        }
-        let params = func.params.iter().map(|t| self.squire_type(t)).collect();
+        let params = match func.kind {
+            FuncKind::Link => Vec::new(),
+            _ => func.params.iter().map(|t| self.squire_type(t)).collect(),
+        };
         let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
         Ty::func(params, ret)
     }
@@ -1100,7 +1108,7 @@ impl Descriptor {
     /// `Counter.add`, or `Clock.now`, a function of an interface.
     pub fn import_name(&self, func: &Func) -> String {
         match (&func.interface, func.kind) {
-            (Some(interface), FuncKind::Free | FuncKind::Available) => {
+            (Some(interface), FuncKind::Free | FuncKind::Link) => {
                 format!("{}.{}", type_name(interface), func.name)
             }
             _ => func.squire_name(self),
@@ -1127,20 +1135,20 @@ impl Descriptor {
         (!taken).then_some(says)
     }
 
-    /// The functions that call an interface the file can do without, each
-    /// with the interface. (A resource's methods need no provider: whoever
-    /// has the resource got it from one.)
-    fn optional_functions(&self) -> BTreeMap<Rc<str>, Rc<str>> {
-        let calls = |f: &&Func| {
-            matches!(
-                f.kind,
-                FuncKind::Free | FuncKind::Constructor(_) | FuncKind::Static(_)
-            )
-        };
-        let functions = self.imports.iter().filter(calls).filter_map(|f| {
+    /// The functions of interfaces the file can do without, each with its
+    /// interface, and whether that has to be there to call it (or missing,
+    /// for `why_missing`). A resource's methods need no provider: whoever has
+    /// the resource got it from one.
+    fn optional_functions(&self) -> BTreeMap<Rc<str>, (Rc<str>, bool)> {
+        let functions = self.imports.iter().filter_map(|f| {
+            let there = match f.kind {
+                FuncKind::Free | FuncKind::Constructor(_) | FuncKind::Static(_) => true,
+                FuncKind::Link if f.name == WHY_MISSING => false,
+                _ => return None,
+            };
             let interface = f.interface.as_ref()?;
             let optional = self.optional.iter().any(|(name, _)| name == interface);
-            optional.then(|| (self.import_name(f).into(), type_name(interface).into()))
+            optional.then(|| (self.import_name(f).into(), (type_name(interface).into(), there)))
         });
         functions.collect()
     }
@@ -1221,6 +1229,8 @@ impl Descriptor {
             }
         }
         let mut interfaces = BTreeSet::new();
+        // Whether the type of why one is missing has its method.
+        let mut explained = false;
         for (index, func) in self.imports.iter().enumerate() {
             if let (Some(interface), None) = (&func.interface, func.kind.resource())
                 && interfaces.insert(interface.clone())
@@ -1237,28 +1247,35 @@ impl Descriptor {
             if self.is_faked(func, fakes) {
                 continue;
             }
-            if let (Some(interface), FuncKind::Available) = (&func.interface, func.kind) {
+            if let (Some(interface), FuncKind::Link, Some(result)) =
+                (&func.interface, func.kind, &func.result)
+            {
                 let import = self.optional.iter().find(|(name, _)| name == interface);
                 let (_, import) = import.ok_or("an optional import without a name")?;
+                let fake = fakes.iter().find(|f| *f.name == *type_name(interface));
                 let says = self.fake_says(interface);
-                let there = match (
-                    fakes.iter().find(|f| *f.name == *type_name(interface)),
-                    self.source.is_for_tests(),
-                ) {
-                    (Some(fake), _) if fake.fns.iter().any(|(name, _)| Some(&**name) == says.as_deref()) => {
-                        format!("{}()", says.expect("a name"))
-                    }
-                    (Some(_), _) => "true".into(),
+                let says = says.filter(|s| fake.is_some_and(|f| f.fns.iter().any(|(name, _)| **name == **s)));
+                let result = self.squire_type(result);
+                let answer = match (func.name == WHY_MISSING, says, fake) {
+                    (false, Some(says), _) => format!("{says}()"),
+                    (false, None, Some(_)) => "true".into(),
                     // Nothing is there in a test but what it has fakes of.
-                    (None, true) => "false".into(),
-                    (None, false) => format!("{HOST}({index}, 0, {import:?})"),
+                    (false, None, None) if self.source.is_for_tests() => "false".into(),
+                    (true, ..) if self.source.is_for_tests() => "NoProvider".into(),
+                    _ => format!("{HOST}({index}, 0, {import:?})"),
                 };
                 _ = writeln!(
                     out,
-                    "fn {}.{}() -> Bool {{ {there} }}",
+                    "fn {}.{}() -> {result} {{ {answer} }}",
                     type_name(interface),
                     func.name
                 );
+                if func.name == WHY_MISSING && !std::mem::replace(&mut explained, true) {
+                    _ = writeln!(
+                        out,
+                        "fn {result}.message(self) -> Str {{ match self {{ NoProvider => \"nothing provides it\", NoDevice(why) | Failed(why) => why }} }}"
+                    );
+                }
                 continue;
             }
             let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));

@@ -652,6 +652,9 @@ pub enum Target {
 /// `available Clock` calls. No WIT name becomes it.
 pub const AVAILABLE: &str = "__available";
 
+/// The static function of an interface that says why it is not there.
+pub const WHY_MISSING: &str = "why_missing";
+
 /// The interface that `expr` asks about, if it is `available Clock`.
 pub fn asks_about(expr: &Expr) -> Option<&Rc<str>> {
     match expr {

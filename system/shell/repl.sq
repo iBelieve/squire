@@ -26,7 +26,7 @@ pub fn Conversation.open() -> Result<Conversation, Str> {
 }
 
 fn new_session() -> Result<Session, Str> {
-    if available Repl { Repl.open() } else { Err("the Squire language is not on this machine") }
+    if available Repl { Repl.open() } else { Err("no Squire language: {Repl.why_missing().message()}") }
 }
 
 /// `sq> `, or for more lines of unfinished code, `..> `.

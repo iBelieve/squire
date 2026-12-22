@@ -1478,8 +1478,14 @@ fn world_interpreted(source: &Source, steps: &[Step]) -> Vec<String> {
             }
             let ints: Vec<i128> = args.iter().filter_map(|a| a.int().map(|(_, n)| n)).collect();
             let yes = matches!(args.last(), Some(Value::Bool(true)));
-            if func.kind == crate::module::FuncKind::Available {
-                return Ok(Value::Bool(args[0].display() == HERE));
+            if func.kind == crate::module::FuncKind::Link {
+                return Ok(match func.result {
+                    Some(crate::abi::AbiType::Bool) => Value::Bool(args[0].display() == HERE),
+                    _ => Value::Case(
+                        "Failed".into(),
+                        Some(crate::value::Held::new(Value::Str("no go".into()))),
+                    ),
+                });
             }
             Ok(match host_result(&func.name, &ints, yes) {
                 Some(n) => Value::of_int(crate::types::Width::U32, n).expect("a u32"),
@@ -1653,6 +1659,15 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
         .instance("squire:link/optional@0.1.0")
         .unwrap()
         .func_wrap("is-available", |_, (name,): (String,)| Ok((name == HERE,)))
+        .unwrap();
+    linker
+        .instance("squire:link/optional@0.1.0")
+        .unwrap()
+        .func_new("why-missing", |_, _, _, results| {
+            let why = Val::String("no go".into());
+            results[0] = Val::Variant("failed".into(), Some(Box::new(why)));
+            Ok(())
+        })
         .unwrap();
     let wakers = Wakers::default();
     let mut waiter = linker.instance("test:abi/waiter@0.1.0").unwrap();
@@ -2012,7 +2027,12 @@ fn both() -> U32 requires Spare, Other {
 }
 
 fn early() -> Str {
-    if !available Other { return \"no other\" }
+    if !available Other {
+        return match Other.why_missing() {
+            Failed(why) => \"no other: {why}, {Other.why_missing().message()}\",
+            NoProvider | NoDevice(_) => \"?\",
+        }
+    }
     Other.clear()
     \"cleared\"
 }
@@ -2026,7 +2046,7 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
 }
 ";
     let printed = worlds_agree(source, &[("run", vec![Strs(vec!["optional"])])]);
-    assert_eq!(printed, ["true false", "7", "no other"]);
+    assert_eq!(printed, ["true false", "7", "no other: no go, no go"]);
 
     let (resolve, packages) = world_wit();
     let optional = |source: &str| {
@@ -2095,6 +2115,10 @@ fn uses_of_an_optional_interface_are_checked() {
         "fn f() -> U32 { if available Spare { fn g() -> U32 { needs() }; g() } else { u32(0) } }",
         "class Ticker { var n: U32 }\nfn Ticker.tick(self) requires Spare { self.n = Spare.ask() }\nfn f(t: Ticker) { if available Spare { t.tick() } }",
         "let first = if available Spare { needs() } else { u32(0) }\nfn f() -> U32 { first }",
+        // Why it is missing, where it is.
+        "fn f() -> Str { if available Spare { all(); \"\" } else { Spare.why_missing().message() } }",
+        "fn f() -> Str { if available Spare && available Absent { return \"\" }; if !available Spare { return Spare.why_missing().message() }; \"\" }",
+        "fn f() -> Bool { available Spare || Spare.why_missing() == NoProvider }",
         // They are names of their own elsewhere.
         "fn f(available: Bool, requires: Int) -> Int { if available { requires } else { 0 } }",
     ];
@@ -2107,6 +2131,7 @@ fn uses_of_an_optional_interface_are_checked() {
     let direct = "Spare.ask needs Spare, which may be missing (its use line says optional): put this in if available Spare { ... }, or in a function that requires Spare";
     let through =
         "needs needs Spare, which it requires and which may be missing: put this in if available Spare";
+    let why = "Spare.why_missing says why Spare is missing, so it is for where that is known: put this in if !available Spare";
     let wrong = [
         ("fn f() -> U32 { Spare.ask() }", direct),
         ("fn f() -> U32 { needs() }", through),
@@ -2134,6 +2159,23 @@ fn uses_of_an_optional_interface_are_checked() {
         ),
         (
             "fn f() -> Bool { available Spare || Spare.ask() == u32(1) }",
+            direct,
+        ),
+        ("fn f() -> Missing { Spare.why_missing() }", why),
+        (
+            "fn f() -> Bool { available Spare && Spare.why_missing() == NoProvider }",
+            why,
+        ),
+        (
+            "fn f() -> Bool { !available Absent && Spare.why_missing() == NoProvider }",
+            why,
+        ),
+        (
+            "fn f() -> Bool { if !available Spare || !available Absent { Spare.why_missing() == NoProvider } else { true } }",
+            why,
+        ),
+        (
+            "fn f() -> U32 { if !available Spare { Spare.ask() } else { u32(0) } }",
             direct,
         ),
         // The right of && may not have run.

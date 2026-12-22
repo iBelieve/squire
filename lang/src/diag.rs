@@ -351,7 +351,7 @@ static CODES: &[Code] = &[
                   requires, nor can a trait's methods: ask inside those.\n\n\
                   use optional squire:clock/Clock\n\
                   fn stamp() -> Str requires Clock { \"at {Clock.now()}\" }\n\
-                  fn show() { if available Clock { print(stamp()) } else { print(\"no clock\") } }",
+                  fn show() { if available Clock { print(stamp()) } else { print(Clock.why_missing().message()) } }",
         patterns: &[
             "which may be missing",
             "which it requires and which may be missing",
@@ -359,6 +359,7 @@ static CODES: &[Code] = &[
             "cannot have requires",
             "have requires:",
             "but nothing in it needs that: leave requires",
+            "so it is for where that is known",
         ],
     },
     Code {

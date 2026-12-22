@@ -1,5 +1,5 @@
 // The commands that ask other services: `random`, `fetch` and `todo`. The
-// shell can do without each of them: its command says that it is missing.
+// shell can do without each of them: its command says why it is missing.
 use optional squire:net/Http
 use optional squire:random/Entropy
 use optional squire:todo/Todos
@@ -17,7 +17,7 @@ let WIDTH = 100
 /// `random [N]`: N bytes from the entropy device, in hex.
 pub fn random(args: List<Str>) -> Result<List<Str>, Str> {
     if !available Entropy {
-        return Err("nothing on this machine makes random numbers")
+        return Err("no random numbers: {Entropy.why_missing().message()}")
     }
     Ok(hex_lines(Entropy.read(random_count(args)?)?))
 }
@@ -38,7 +38,7 @@ fn hex_lines(random: Bytes) -> List<Str> {
 /// It reaches the hosts the shell was granted, and nothing else.
 pub fn fetch(url: Str) -> Result<List<Str>, Str> {
     if !available Http {
-        return Err("the HTTP service is not on this machine")
+        return Err("no HTTP service: {Http.why_missing().message()}")
     }
     Ok(page(Http.get(url)?))
 }
@@ -58,7 +58,7 @@ fn page(response: Response) -> List<Str> {
 /// of the service returns a result, so if it traps the command prints the
 /// error and the shell carries on.
 pub fn todo_list(args: List<Str>) -> Result<List<Str>, Str> {
-    if available Todos { ask_todos(args) } else { Err("the to-do list is not on this machine") }
+    if available Todos { ask_todos(args) } else { Err("no to-do list: {Todos.why_missing().message()}") }
 }
 
 fn ask_todos(args: List<Str>) -> Result<List<Str>, Str> requires Todos {
@@ -120,12 +120,12 @@ test "todo shows what is done, and how it is used" {
     }
 }
 
-test "a command says that its service is missing" {
+test "a command says why its service is missing" {
     // A test has none of them, as it has no fakes.
     for (made, why) in [
-        (random([]), "nothing on this machine makes random numbers"),
-        (fetch("https://example.com/"), "the HTTP service is not on this machine"),
-        (todo_list([]), "the to-do list is not on this machine"),
+        (random([]), "no random numbers: nothing provides it"),
+        (fetch("https://example.com/"), "no HTTP service: nothing provides it"),
+        (todo_list([]), "no to-do list: nothing provides it"),
     ] {
         assert_eq(made, Err(why))
     }
