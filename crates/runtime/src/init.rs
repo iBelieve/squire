@@ -53,6 +53,7 @@ mod bindings {
             "../../wit/hw.wit",
             "../../wit/virtio.wit",
             "../../wit/launch.wit",
+            "../../wit/power.wit",
             "../../wit/init.wit",
         ],
         world: "squire:init/init",
@@ -305,7 +306,11 @@ impl kernel::HostInstance for Init {
         }
         let loaded = self.components.get_mut(&component)?;
         let restart = matches!(on_trap, OnTrap::Restart);
-        match self.context.start(name, loaded, providers, restart, 0).await? {
+        match self
+            .context
+            .start(name, loaded, providers, restart, false, 0)
+            .await?
+        {
             Ok((running, outcome)) => {
                 let started = match outcome {
                     Outcome::Running => Started::Running,

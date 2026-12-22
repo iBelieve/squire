@@ -12,6 +12,7 @@
 //         IMPORT <- nothing                      or to nothing, if it is optional
 //     run INSTANCE [ARG...]                      call the instance's run export
 //     spawn INSTANCE [ARG...]                    the same in a task of its own
+//     spawn-with INSTANCE PATH                   with the text of the file PATH as its argument
 //     keep-compiled INSTANCE                     keep compiled code on disk through it
 //
 // The indented lines after an `instance` line are its links: one for each
@@ -37,6 +38,10 @@
 // step; `spawn` does not wait, and the instance keeps running, alongside
 // the rest of the graph and after it, for as long as it likes.
 //
+// `spawn-with` is for what only some images configure, like the keys that
+// may log in over SSH: if the boot image has no file at PATH, the instance
+// does not run, and that is not a failure.
+//
 // `keep-compiled` has the kernel keep the components it compiles from then
 // on in the instance's compile cache export (a store's), and look for them
 // there first, so that the next boot need not compile them.
@@ -57,6 +62,8 @@ pub enum Action {
     Start { name: Str, component: Str, links: List<Wire>, restart: Bool },
     Run { instance: Str, args: List<Str> },
     Spawn { instance: Str, args: List<Str> },
+    /// Spawn it with the text of a file in the boot image as its argument.
+    SpawnWith { instance: Str, path: Str },
     KeepCompiled(Str),
 }
 
@@ -194,12 +201,15 @@ fn Reader.read_action(self, words: List<Str>) -> Result<Action, Str> {
         "spawn" => if n >= 2 {
             return Ok(Spawn { instance: self.instance(words[1])?, args: words.slice(start: 2, end: n) })
         },
+        "spawn-with" => if n == 3 {
+            return Ok(SpawnWith { instance: self.instance(words[1])?, path: words[2] })
+        },
         "keep-compiled" => if n == 2 {
             return Ok(KeepCompiled(self.instance(words[1])?))
         },
         _ => {}
     }
-    Err("expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE or keep-compiled INSTANCE")
+    Err("expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE, spawn-with INSTANCE PATH or keep-compiled INSTANCE")
 }
 
 fn Reader.read_compose(self, name: Str, parts: List<Str>) -> Result<Action, Str> {
@@ -306,6 +316,7 @@ test "every kind of step" {
         "instance uart = pong restart",
         "    device <- kernel uart0",
         "keep-compiled pong",
+        "spawn-with pong system/keys",
         "",
     ])?
     assert_eq(got, [
@@ -332,6 +343,7 @@ test "every kind of step" {
             restart: true,
         }),
         (17, KeepCompiled("pong")),
+        (18, SpawnWith { instance: "pong", path: "system/keys" }),
     ])
 }
 
@@ -347,6 +359,7 @@ test "names are defined before use" {
     for verb in ["run", "spawn", "keep-compiled"] {
         assert_wrong(["{verb} x"], "line 1: no instance x is started above")
     }
+    assert_wrong(["spawn-with x keys"], "line 1: no instance x is started above")
     assert_wrong(["component a = a.wasm", "component b = compose a c"], "line 2: no component c is defined above")
 }
 
@@ -374,8 +387,8 @@ test "links belong under an instance" {
 
 test "malformed steps are errors" {
     let a = "component a = a.wasm"
-    let expected = "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE or keep-compiled INSTANCE"
-    for wrong in ["start x", "run", "spawn", "component a a.wasm", "component a = a.wasm b", "instance x a", "instance x ="] {
+    let expected = "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE, spawn-with INSTANCE PATH or keep-compiled INSTANCE"
+    for wrong in ["start x", "run", "spawn", "spawn-with x", "component a a.wasm", "component a = a.wasm b", "instance x a", "instance x ="] {
         assert_wrong([wrong], "line 1: {expected}")
     }
     assert_wrong([a, "instance x = a", "keep-compiled x extra"], "line 3: {expected}")

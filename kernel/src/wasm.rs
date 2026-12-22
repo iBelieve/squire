@@ -38,7 +38,7 @@ use squire_engine::{DEVICE_TARGET, Tier};
 use squire_kernel::bootimage::BootImage;
 use squire_kernel::console::Untrusted;
 use squire_kernel::paging::PAGE_SIZE;
-use squire_runtime::{Engines, File, Platform};
+use squire_runtime::{Engines, File, Platform, PowerChange};
 use squire_sched::{Clock, Handle};
 use wasmtime::{CustomCodeMemory, Engine, Result, format_err};
 
@@ -246,6 +246,19 @@ impl Platform for Kernel {
 
     fn unix_time(&self) -> u64 {
         crate::rtc::unix_time()
+    }
+
+    fn change_power(&self, asker: &str, change: PowerChange) -> Result<(), &'static str> {
+        if !crate::power::available() {
+            return Err("the kernel cannot power this machine off or restart it");
+        }
+        crate::power::request(change);
+        println!(
+            "{}: {} once compiled code is saved",
+            Untrusted(asker),
+            change.doing()
+        );
+        Ok(())
     }
 
     fn devices(&self) -> &'static [&'static squire_runtime::devices::Device] {

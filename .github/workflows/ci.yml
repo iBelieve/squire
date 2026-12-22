@@ -15,7 +15,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+  # Not RUSTFLAGS, which would replace the flags in .cargo/config.toml.
+  CARGO_BUILD_WARNINGS: deny
   RUSTDOCFLAGS: -D warnings
 
 jobs:

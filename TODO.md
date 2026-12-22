@@ -43,3 +43,15 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
+- Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
+- Linear memories: put them at addresses of their own too, as garbage-collected heaps are (`kernel/src/gc_heap.rs`), so that programs from Rust and other languages need no check on each access.
+- Garbage-collected heaps: there is room for 127 at once, and a program that would need one more does not start.
+- Array accesses in Squire programs check the index twice, once for Squire's error and once for WebAssembly's. Dropping one takes a change to Cranelift, and made tight loops up to 8% faster and the lexer at most 3%.
+
+## The shell and SSH
+
+- Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
+- Restart the SSH server if it traps. It stays stopped now.
+- Copy files over SSH, with `scp` and `sftp`.
+- Compile a program that one login runs without holding up the shells of the others.
+- Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.
