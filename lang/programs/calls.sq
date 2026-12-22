@@ -1,0 +1,159 @@
+// Calls of small functions, which the compiler replaces by their code: the
+// arguments run first, in order, and each function's names are its own.
+class Log { var text: Str }
+let log = Log { text: "" }
+fn note(n: Int) -> Int {
+    log.text = log.text + str(n)
+    n
+}
+let n = 100
+fn with_global(a: Int) -> Int { a + n }
+fn minus(a: Int, b: Int) -> Int { a - b }
+fn unused(_a: Int, b: Int) -> Int { b }
+fn twice(x: Int) -> Int { let y = x + x; y }
+fn sign(x: Int) -> Int {
+    if x < 0 { return -1 }
+    if x == 0 { return 0 }
+    1
+}
+fn main() {
+    // Names here that the functions use for something else.
+    let n = 1
+    var y = 5
+    let a = 7
+    print(with_global(n), minus(a: note(3), b: note(1)), unused(a: note(4), b: note(2)), log.text)
+    print(twice(twice(y)), y, a, minus(a, b: minus(a: y, b: n)))
+    y = twice(y) + twice(y + 1)
+    print(y, sign(y) + sign(-y) * 10 + sign(0), [sign(3), sign(-3)])
+    var total = 0
+    for i in 0..5 {
+        total += if sign(i - 2) == 0 { continue } else { sign(i - 2) * i }
+    }
+    print(total)
+}
+main()
+print(sign(-4), twice(n), minus(a: 10, b: 1))
+---
+// Functions that call each other or themselves, take functions, or leave
+// with `?`.
+fn even(n: Int) -> Bool { if n == 0 { true } else { odd(n - 1) } }
+fn odd(n: Int) -> Bool { if n == 0 { false } else { even(n - 1) } }
+fn down(n: Int) -> Int { if n <= 0 { n } else { down(n - 1) } }
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { await f(x) }
+fn inc(x: Int) -> Int { x + 1 }
+fn first(xs: List<Int>) -> Option<Int> { if xs.len() > 0 { Some(xs[0]) } else { None } }
+fn after_first(xs: List<Int>) -> Option<Int> { Some(first(xs)? + 1) }
+fn both(xs: List<Int>, ys: List<Int>) -> Option<Int> { Some(after_first(xs)? * after_first(ys)?) }
+print(even(10), odd(10), even(7), down(20))
+let k = 3
+print(apply(inc, 1), apply(fn(x) { x * k }, 5), [1, 2].iter().map(inc).to_list())
+print(both(xs: [1], ys: [2]), both(xs: [], ys: [2]), both(xs: [1], ys: []))
+---
+// Generic functions, methods, and a trait's.
+fn same<T>(x: T) -> T { x }
+fn pair<A, B>(a: A, b: B) -> (B, A) { (b, a) }
+trait Area {
+    fn area(self) -> Int
+    fn double(self) -> Int { self.area() * 2 }
+}
+record Square { side: Int }
+record Rect { w: Int, h: Int }
+impl Area for Square { fn area(self) -> Int { self.side * self.side } }
+impl Area for Rect {
+    fn area(self) -> Int { self.w * self.h }
+    fn double(self) -> Int { self.area() + self.area() }
+}
+fn total<T: Area>(a: T, b: T) -> Int { a.double() + b.double() }
+print(same(1), same("a"), same('b'), same(1.5), same(nil), pair(1, "x"), same(true))
+print(total(a: Square { side: 2 }, b: Square { side: 3 }), total(a: Rect { w: 1, h: 2 }, b: Rect { w: 3, h: 4 }))
+---
+// Objects a small function changes, and what it reads after.
+class Reader { text: Str, var at: Int }
+fn Reader.peek(self, n: Int) -> U8 {
+    let at = self.at + n
+    if at < self.text.byte_len() { self.text.byte_at(at) } else { 0 }
+}
+fn Reader.next(self) -> U8 {
+    let b = self.peek(0)
+    self.at += 1
+    b
+}
+fn Reader.skip(self) { while self.peek(0) == u8(' ') { self.at += 1 } }
+fn number(r: Reader) -> Int {
+    var n = 0
+    while r.peek(0).is_ascii_digit() {
+        n = n * 10 + int(r.next()) - 48
+    }
+    n
+}
+let r = Reader { text: "12  345 x", at: 0 }
+print(number(r), r.at)
+r.skip()
+print(number(r), r.at, r.next(), r.peek(0), r.peek(1), r.next(), r.next())
+---
+// In functions that suspend: an argument may, and what small functions
+// gave before is kept.
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n
+}
+fn add(a: Int, b: Int) -> Int { a + b }
+fn cap(n: Int) -> Int {
+    if n > 10 { return 10 }
+    n
+}
+fn work(from: Int) -> Int {
+    let a = add(a: from, b: 1)
+    let b = add(a: cap(a), b: await slow(a))
+    var total = add(a: await slow(b), b: cap(b))
+    for i in 0..3 {
+        total += cap(add(a: await slow(i), b: total))
+        print(from, i, total)
+    }
+    add(a: total, b: a)
+}
+print(await at_once([fn() { await work(1) }, fn() { await work(20) }]))
+---
+// A resource drops where it did, whatever is compiled in place.
+resource File { name: Str, var next: Option<File> }
+fn File.drop(self) { print("drop {self.name}") }
+fn File.title(self) -> Str { self.name }
+fn open(name: Str) -> File { File { name, next: None } }
+fn keep(own f: File) -> File { f }
+fn swap(f: File) { f.next = Some(open("{f.name}+")) }
+fn end(own f: File) { print("end", f.title()) }
+fn main() {
+    let a = keep(open("a"))
+    swap(a)
+    swap(a)
+    print("swapped", open("b").title())
+    end(keep(open("c")))
+    print("done")
+}
+main()
+---
+// Adding a number known here checks for overflow with one comparison.
+let big = 0x7fff_ffff_ffff_ffff
+var x = big - 1
+x += 1
+print(x == big, x + 0 == x, x - 0 == x, x + -1 < x)
+x = -big
+x -= 1
+print(x, x - 0, x + 1, x - -1)
+fn less(n: Int) -> Int { n - 1 }
+print(less(x + 1))
+print(less(x))
+---
+var x = 0x7fff_ffff_ffff_ffff
+x += 0
+x += 1
+---
+var x = 0x7fff_ffff_ffff_fffe
+print(x - -1)
+print(x - -2)
+---
+let lowest = -0x7fff_ffff_ffff_ffff - 1
+var x = lowest + 1
+x += -1
+print(x)
+x += -1

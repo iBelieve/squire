@@ -1,0 +1,77 @@
+got 1
+got 3
+left [5]
+left []
+[3, 13, 23]
+---
+number 7 0
+number 8 1
+sign +
+stopped at 4
+Ok(4)
+---
+Ok(12) Err("no row 3")
+---
+closing b0
+have a0
+closing a0
+closing b1
+have a1
+closing a1
+round 2
+closing b2
+have a2
+round 3
+closing a2
+closing b3
+have a3
+round 4
+closing a3
+closing last
+done
+between b0
+closing b0
+closing a0
+kept a0
+both a1 b1
+closing b1
+closing a1
+end
+---
+reading f2
+closing f2
+reading f1
+closing f1
+n 0
+---
+reading h 1
+reading h 2
+still 2
+closing h
+---
+read a2
+read b1
+after a2
+after b1
+read a1
+read b0
+read a0
+after b0
+after a0
+[Ok(8), Ok(8)]
+---
+closing z0
+closing x0
+back y0
+closing y0
+closing z1
+closing x1
+back y1
+closing y1
+---
+half 10
+half 5
+half 2
+7
+---
+1.5 0.5 got 3

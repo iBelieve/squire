@@ -58,6 +58,9 @@ interface types {
     smalls: list<small>,
     deep: option<option<u8>>,
     unit: result,
+    pair: tuple<u8, f64>,
+    pairs: list<tuple<string, option<s64>>>,
+    either: result<tuple<char, small>, tuple<bool, bool>>,
   }
 
   /// Lists of every kind of number, which cross many items at a time.
@@ -81,6 +84,9 @@ interface host {
   echo-all: func(x: all) -> all;
   echo-shape: func(x: shape) -> shape;
   /// `a + 1000` if `f`, else `a`.
+  ///
+  /// @default e = 'x'
+  /// @default f = false
   many: func(a: u8, b: f32, c: option<f64>, d: shape, e: char, f: bool) -> u32;
   echo-color: func(c: color) -> color;
   echo-char: func(c: char) -> char;
@@ -88,6 +94,9 @@ interface host {
   echo-s8: func(x: s8) -> s8;
   echo-names: func(x: list<string>) -> list<string>;
   echo-numbers: func(x: numbers) -> numbers;
+  /// A tuple's parts are flat parameters.
+  echo-pair: func(x: tuple<s8, tuple<string, u16>>) -> tuple<s8, tuple<string, u16>>;
+  echo-pairs: func(x: list<tuple<string, string>>) -> list<tuple<string, string>>;
   maybe: func(x: option<u16>) -> option<u16>;
   nothing: func();
 }
@@ -109,6 +118,7 @@ interface api {
   take-char: func(c: char) -> char;
   take-f32: func(x: f32) -> f32;
   take-s8: func(x: s8) -> s8;
+  take-pair: func(x: tuple<u8, string>) -> tuple<string, u8>;
   calls: func() -> u32;
   fail: func(i: s32) -> s32;
   bad-char: func() -> char;
@@ -118,6 +128,20 @@ world tester {
   import console;
   import host;
   export api;
+}
+
+/// One that a file can do without: each function can say that nothing is
+/// there.
+interface spare {
+  ask: func() -> u32;
+}
+
+/// Another, with another interface's types.
+interface absent {
+  use types.{color};
+
+  paint: func(c: color) -> result<_, string>;
+  clear: func();
 }
 
 interface swapper {
@@ -154,16 +178,56 @@ world with-id {
   import gadget;
 }
 
+/// It says what it can do without.
+world can-do-without {
+  /// Something spare.
+  /// @optional
+  import spare;
+  export ask: func() -> result<u32, string>;
+}
+
+/// Something outside to wait for, on a clock of the tests' own: it moves
+/// only when nothing else can happen.
 interface waiter {
-  /// Gives `n` back, after waiting (or not) for something outside.
+  use types.{shape};
+
+  /// Gives `n` back `n` ticks later: at once, if that is 0.
   wait: async func(n: u32) -> u32;
+  /// Gives `names` back `after` ticks later.
+  fetch: async func(names: list<string>, after: u32) -> list<string>;
+  /// Gives `s` back `after` ticks later: more parameters than an async
+  /// call passes outside memory.
+  reshape: async func(after: u32, s: shape, note: string) -> shape;
+  /// Gives nothing back, `n` ticks later.
+  rest: async func(n: u32);
+  /// Done soon, whatever the clock says.
+  soon: async func();
 }
 
 interface tasker {
   /// Runs tasks, which wait on `waiter` and yield to each other.
   both: async func(n: u32) -> u32;
+  /// Waits for several calls at once, of each kind.
+  overlaps: async func() -> u32;
+  /// Keeps yielding until another task's call is done.
+  spins: async func() -> bool;
+  /// Fetches `rounds` times in each of two tasks, a call of one always
+  /// under way as the other's ends.
+  churns: async func(rounds: u32) -> u32;
   /// Fails in one of its tasks.
   fails: async func() -> u32;
+  /// Gives `names` back `after` ticks later.
+  later: async func(names: list<string>, after: u32) -> list<string>;
+  /// Lends the lamp to a task for `ticks` ticks: its name.
+  glow: async func(ticks: u32) -> string;
+  /// Puts another lamp in its place.
+  swap: func(name: string);
+  /// The same for a lamp in an object's field.
+  glow-held: async func(ticks: u32) -> string;
+  swap-held: func(name: string);
+  /// Done once `raise` is called.
+  until-raised: async func();
+  raise: func();
 }
 
 /// Async functions: tasks in an export call (`tasks.sq`).

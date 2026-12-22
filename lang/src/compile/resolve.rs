@@ -140,6 +140,11 @@ impl Resolver {
                 self.expr(value);
                 self.pattern(pattern);
             }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                self.expr(value);
+                self.block(otherwise);
+                self.pattern(pattern);
+            }
             StmtKind::Fn(def) => self.function(def, true),
             StmtKind::Type(_)
             | StmtKind::Trait(_)
@@ -172,6 +177,8 @@ impl Resolver {
             Pattern::Bind(name) => self.bind(name, key(pattern), false),
             Pattern::Case(_, Some(inner)) => self.pattern(inner),
             Pattern::Tuple(parts) => parts.iter().for_each(|p| self.pattern(p)),
+            // Its first pattern stands for all: they name the same things.
+            Pattern::Or(either) => self.pattern(&either[0]),
             Pattern::Fields(p) => p.fields.iter().for_each(|(_, p)| self.pattern(p)),
             _ => {}
         }
@@ -179,7 +186,7 @@ impl Resolver {
 
     fn expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(_) | Expr::Str(_) => {}
+            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Str(_) => {}
             Expr::Var(name) => self.use_name(name),
             Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| self.expr(e)),
             Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => self.expr(e),
@@ -193,11 +200,11 @@ impl Resolver {
             }
             Expr::Call(callee, args, _) => {
                 self.expr(callee);
-                args.iter().for_each(|e| self.expr(e));
+                args.given.iter().for_each(|e| self.expr(e));
             }
             Expr::Method(receiver, _, args, _) => {
                 self.expr(receiver);
-                args.iter().for_each(|e| self.expr(e));
+                args.given.iter().for_each(|e| self.expr(e));
             }
             Expr::Block(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {
@@ -210,6 +217,13 @@ impl Resolver {
             Expr::While(cond, body) => {
                 self.expr(cond);
                 self.block(body);
+            }
+            Expr::WhileLet(pattern, value, body) => {
+                self.expr(value);
+                self.scopes.push(Vec::new());
+                self.pattern(pattern);
+                self.block(body);
+                self.scopes.pop();
             }
             Expr::For(name, iter, body) => {
                 self.expr(iter);
@@ -232,11 +246,14 @@ impl Resolver {
                     self.expr(base);
                 }
             }
-            Expr::Match(subject, arms) => {
+            Expr::Match(subject, arms, _) => {
                 self.expr(subject);
                 for arm in arms {
                     self.scopes.push(Vec::new());
                     self.pattern(&arm.pattern);
+                    if let Some(guard) = &arm.guard {
+                        self.expr(guard);
+                    }
                     self.expr(&arm.body);
                     self.scopes.pop();
                 }
@@ -266,6 +283,10 @@ fn walk_block(block: &Block, add: &mut impl FnMut(&Rc<str>)) {
     for stmt in &block.stmts {
         match &stmt.kind {
             StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => walk(value, add),
+            StmtKind::LetElse(_, value, otherwise) => {
+                walk(value, add);
+                walk_block(otherwise, add);
+            }
             StmtKind::Fn(def) => walk_block(&def.body, add),
             StmtKind::Assign(target, _, value) => {
                 match target {
@@ -295,11 +316,11 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
         }
         Expr::Call(callee, args, _) => {
             walk(callee, add);
-            args.iter().for_each(|e| walk(e, add));
+            args.given.iter().for_each(|e| walk(e, add));
         }
         Expr::Method(receiver, _, args, _) => {
             walk(receiver, add);
-            args.iter().for_each(|e| walk(e, add));
+            args.given.iter().for_each(|e| walk(e, add));
         }
         Expr::Block(block) => walk_block(block, add),
         Expr::If(cond, then, otherwise) => {
@@ -309,7 +330,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
                 walk(otherwise, add);
             }
         }
-        Expr::While(cond, body) => {
+        Expr::While(cond, body) | Expr::WhileLet(_, cond, body) => {
             walk(cond, add);
             walk_block(body, add);
         }
@@ -331,10 +352,15 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
                 walk(base, add);
             }
         }
-        Expr::Match(subject, arms) => {
+        Expr::Match(subject, arms, _) => {
             walk(subject, add);
-            arms.iter().for_each(|arm| walk(&arm.body, add));
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    walk(guard, add);
+                }
+                walk(&arm.body, add);
+            }
         }
-        Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(_) | Expr::Str(_) => {}
+        Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Str(_) => {}
     }
 }

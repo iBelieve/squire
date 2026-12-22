@@ -40,6 +40,8 @@ pub enum AbiType {
     Option(Box<AbiType>),
     /// `result<T, E>`; a missing type is Squire's `Nil`.
     Result(Option<Box<AbiType>>, Option<Box<AbiType>>),
+    /// A tuple of two or more: laid out as a record of its parts.
+    Tuple(Vec<AbiType>),
     /// A record or variant, by its index in the module's [`TypeDef`]s.
     Named(u32),
     /// A handle owning a resource, by its index in the module's
@@ -157,7 +159,62 @@ pub enum Core {
 /// The most flat values a function's parameters take before they go
 /// through memory, and its results.
 pub const MAX_FLAT_PARAMS: usize = 16;
+/// The same for the parameters of an async import, called with the async
+/// ABI.
+pub const MAX_FLAT_ASYNC_PARAMS: usize = 4;
 pub const MAX_FLAT_RESULTS: usize = 1;
+
+/// What a record or tuple holds, in order.
+#[derive(Clone, Copy)]
+pub enum Parts<'a> {
+    /// A record's name and fields.
+    Record(&'a str, &'a [(String, AbiType)]),
+    Tuple(&'a [AbiType]),
+}
+
+impl<'a> Parts<'a> {
+    fn len(self) -> usize {
+        match self {
+            Parts::Record(_, fields) => fields.len(),
+            Parts::Tuple(parts) => parts.len(),
+        }
+    }
+
+    /// The parts' types.
+    pub fn types(self) -> impl Iterator<Item = &'a AbiType> {
+        (0..self.len()).map(move |i| match self {
+            Parts::Record(_, fields) => &fields[i].1,
+            Parts::Tuple(parts) => &parts[i],
+        })
+    }
+
+    /// The record or tuple of `values`.
+    fn value(self, values: Vec<Value>) -> Value {
+        match self {
+            Parts::Record(name, fields) => {
+                let names = fields.iter().map(|(field, _)| Rc::from(field.as_str()));
+                Value::record(name.into(), names.zip(values).collect())
+            }
+            Parts::Tuple(_) => Value::tuple(values),
+        }
+    }
+
+    /// The values in `value`, if it is such a record or tuple.
+    fn values(self, value: &Value) -> Result<Vec<&Value>, String> {
+        match (self, value) {
+            (Parts::Record(name, fields), Value::Record(r))
+                if *r.name == *name && r.fields.len() == fields.len() =>
+            {
+                Ok(r.fields.iter().map(|(_, v)| v).collect())
+            }
+            (Parts::Tuple(parts), Value::Tuple(t)) if t.parts.len() == parts.len() => {
+                Ok(t.parts.iter().collect())
+            }
+            (Parts::Record(name, _), v) => Err(format!("expected a {name}, not {}", v.repr())),
+            (Parts::Tuple(parts), v) => Err(format!("expected a tuple of {}, not {}", parts.len(), v.repr())),
+        }
+    }
+}
 
 /// The cases of a variant-like type: its payloads, in order.
 enum Cases<'a> {
@@ -257,6 +314,7 @@ pub fn imported_resource(name: &str, handle: u32) -> Value {
         name: name.into(),
         fields: std::cell::RefCell::new(fields.into()),
         resource: true,
+        resources: 0,
     }))
 }
 
@@ -296,6 +354,18 @@ impl<'a> Abi<'a> {
         &self.defs[index as usize]
     }
 
+    /// What `ty` holds, if it is a record or a tuple.
+    pub fn parts(&self, ty: &'a AbiType) -> Option<Parts<'a>> {
+        match ty {
+            AbiType::Tuple(parts) => Some(Parts::Tuple(parts)),
+            AbiType::Named(i) => match self.def(*i) {
+                TypeDef::Record { name, fields } => Some(Parts::Record(name, fields)),
+                TypeDef::Enum { .. } | TypeDef::Resource { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
     fn cases(&self, ty: &'a AbiType) -> Option<Cases<'a>> {
         match ty {
             AbiType::Option(t) => Some(Cases::Option(t)),
@@ -319,8 +389,8 @@ impl<'a> Abi<'a> {
             F32 => out.push(Core::F32),
             F64 => out.push(Core::F64),
             String | List(_) => out.extend([Core::I32, Core::I32]),
-            Named(i) if let TypeDef::Record { fields, .. } = self.def(*i) => {
-                fields.iter().for_each(|(_, t)| self.flatten(t, out));
+            _ if let Some(parts) = self.parts(ty) => {
+                parts.types().for_each(|t| self.flatten(t, out));
             }
             _ => {
                 let cases = self.cases(ty).expect("a variant");
@@ -353,9 +423,18 @@ impl<'a> Abi<'a> {
     /// they go through memory instead (then the one flat parameter is a
     /// pointer to them, laid out as a record).
     pub fn flat_params(&self, params: &[AbiType]) -> (Vec<Core>, bool) {
+        self.flat_params_up_to(params, MAX_FLAT_PARAMS)
+    }
+
+    /// [`flat_params`](Self::flat_params), for an async import.
+    pub fn flat_async_params(&self, params: &[AbiType]) -> (Vec<Core>, bool) {
+        self.flat_params_up_to(params, MAX_FLAT_ASYNC_PARAMS)
+    }
+
+    fn flat_params_up_to(&self, params: &[AbiType], most: usize) -> (Vec<Core>, bool) {
         let mut flat = Vec::new();
         params.iter().for_each(|t| self.flatten(t, &mut flat));
-        if flat.len() > MAX_FLAT_PARAMS {
+        if flat.len() > most {
             (vec![Core::I32], true)
         } else {
             (flat, false)
@@ -382,9 +461,7 @@ impl<'a> Abi<'a> {
             S32 | U32 | F32 | Char | Own(_) | Borrow(_) => (4, 4),
             S64 | U64 | F64 => (8, 8),
             String | List(_) => (8, 4),
-            Named(i) if let TypeDef::Record { fields, .. } = self.def(*i) => {
-                self.record_layout(fields.iter().map(|(_, t)| t))
-            }
+            _ if let Some(parts) = self.parts(ty) => self.record_layout(parts.types()),
             _ => {
                 let cases = self.cases(ty).expect("a variant");
                 let (offset, size, align) = self.variant_layout(&cases);
@@ -452,12 +529,12 @@ impl<'a> Abi<'a> {
                 let len = next()? as u32;
                 self.lift_buffer(mem, ty, ptr, len, owned)?
             }
-            Named(i) if let TypeDef::Record { name, fields } = self.def(*i) => {
-                let mut values = Vec::with_capacity(fields.len());
-                for (field, t) in fields {
-                    values.push((Rc::from(field.as_str()), self.lift_flat(mem, t, flat, owned)?));
+            _ if let Some(parts) = self.parts(ty) => {
+                let mut values = Vec::with_capacity(parts.len());
+                for t in parts.types() {
+                    values.push(self.lift_flat(mem, t, flat, owned)?);
                 }
-                record(name, values)
+                parts.value(values)
             }
             _ => {
                 let cases = self.cases(ty).expect("a variant");
@@ -571,16 +648,16 @@ impl<'a> Abi<'a> {
                 let words = int(mem, 8)?;
                 self.lift_buffer(mem, ty, words as u32, (words >> 32) as u32, owned)?
             }
-            Named(i) if let TypeDef::Record { name, fields } = self.def(*i) => {
-                let mut values = Vec::with_capacity(fields.len());
+            _ if let Some(parts) = self.parts(ty) => {
+                let mut values = Vec::with_capacity(parts.len());
                 let mut offset = 0;
-                for (field, t) in fields {
+                for t in parts.types() {
                     let (s, a) = self.layout(t);
                     offset = align_to(offset, a);
-                    values.push((Rc::from(field.as_str()), self.load(mem, t, ptr + offset, owned)?));
+                    values.push(self.load(mem, t, ptr + offset, owned)?);
                     offset += s;
                 }
-                record(name, values)
+                parts.value(values)
             }
             _ => {
                 let cases = self.cases(ty).expect("a variant");
@@ -598,25 +675,6 @@ impl<'a> Abi<'a> {
                 case_value(&cases, case, held)
             }
         })
-    }
-
-    /// Load parameters stored in memory at `ptr`, laid out as a record.
-    pub fn load_params(
-        &self,
-        mem: &mut dyn Memory,
-        params: &[AbiType],
-        ptr: u32,
-        owned: bool,
-    ) -> Result<Vec<Value>, String> {
-        let mut values = Vec::with_capacity(params.len());
-        let mut offset = 0;
-        for t in params {
-            let (s, a) = self.layout(t);
-            offset = align_to(offset, a);
-            values.push(self.load(mem, t, ptr + offset, owned)?);
-            offset += s;
-        }
-        Ok(values)
     }
 
     // Lowering: Squire values to core values and memory.
@@ -645,9 +703,9 @@ impl<'a> Abi<'a> {
                 let (ptr, len) = self.lower_buffer(mem, ty, value, allocs)?;
                 out.extend([ptr as u64, len as u64]);
             }
-            Named(i) if let TypeDef::Record { name, fields } = self.def(*i) => {
-                let values = record_fields(name, fields, value)?;
-                for ((_, t), v) in fields.iter().zip(values) {
+            _ if let Some(parts) = self.parts(ty) => {
+                let values = parts.values(value)?;
+                for (t, v) in parts.types().zip(values) {
                     self.lower_flat(mem, t, v, out, allocs)?;
                 }
             }
@@ -736,10 +794,10 @@ impl<'a> Abi<'a> {
                 let (p, len) = self.lower_buffer(mem, ty, value, allocs)?;
                 put(mem, p as u64 | (len as u64) << 32, 8)
             }
-            Named(i) if let TypeDef::Record { name, fields } = self.def(*i) => {
-                let values = record_fields(name, fields, value)?;
+            _ if let Some(parts) = self.parts(ty) => {
+                let values = parts.values(value)?;
                 let mut offset = 0;
-                for ((_, t), v) in fields.iter().zip(values) {
+                for (t, v) in parts.types().zip(values) {
                     let (s, a) = self.layout(t);
                     offset = align_to(offset, a);
                     self.store(mem, t, v, ptr + offset, allocs)?;
@@ -765,25 +823,6 @@ impl<'a> Abi<'a> {
             }
         }
     }
-
-    /// Store parameters in memory at `ptr`, laid out as a record.
-    pub fn store_params(
-        &self,
-        mem: &mut dyn Memory,
-        params: &[AbiType],
-        values: &[Value],
-        ptr: u32,
-        allocs: &mut Allocs,
-    ) -> Result<(), String> {
-        let mut offset = 0;
-        for (t, v) in params.iter().zip(values) {
-            let (s, a) = self.layout(t);
-            offset = align_to(offset, a);
-            self.store(mem, t, v, ptr + offset, allocs)?;
-            offset += s;
-        }
-        Ok(())
-    }
 }
 
 /// The sized integer type a WIT integer type is.
@@ -804,10 +843,6 @@ fn width(ty: &AbiType) -> Width {
 fn char_value(c: u32) -> Result<Value, String> {
     let c = char::from_u32(c).ok_or_else(|| format!("{c:#x} is not a character"))?;
     Ok(Value::Char(c))
-}
-
-fn record(name: &str, fields: Vec<(Rc<str>, Value)>) -> Value {
-    Value::record(name.into(), fields.into())
 }
 
 fn case_value(cases: &Cases, case: usize, held: Option<Value>) -> Value {
@@ -831,6 +866,7 @@ fn type_word(ty: &AbiType) -> &'static str {
         AbiType::List(_) => "List",
         AbiType::Option(_) | AbiType::Result(..) | AbiType::Named(_) => "case or record",
         AbiType::Own(_) | AbiType::Borrow(_) => "resource",
+        AbiType::Tuple(_) => "tuple",
         _ => "Int",
     }
 }
@@ -861,19 +897,6 @@ fn int_bits(ty: &AbiType, value: &Value) -> Result<u64, String> {
     match value.bits() {
         Some((w, bits)) if w == width(ty) => Ok(bits),
         _ => Err(format!("expected a {}, not {}", width(ty).ty(), value.repr())),
-    }
-}
-
-fn record_fields<'v>(
-    name: &str,
-    fields: &[(String, AbiType)],
-    value: &'v Value,
-) -> Result<Vec<&'v Value>, String> {
-    match value {
-        Value::Record(r) if *r.name == *name && r.fields.len() == fields.len() => {
-            Ok(r.fields.iter().map(|(_, v)| v).collect())
-        }
-        v => Err(format!("expected a {name}, not {}", v.repr())),
     }
 }
 
@@ -978,13 +1001,14 @@ mod tests {
     fn values_round_trip() {
         let defs = defs();
         let abi = Abi { defs: &defs };
-        let item = record(
-            "Item",
-            vec![
+        let item = Value::record(
+            "Item".into(),
+            [
                 ("id".into(), Value::Sized(Width::U32, 7)),
                 ("text".into(), Value::str("milk")),
                 ("done".into(), Value::Bool(true)),
-            ],
+            ]
+            .into(),
         );
         let items = AbiType::List(Box::new(AbiType::Named(0)));
         round_trip(
@@ -1010,6 +1034,14 @@ mod tests {
             &opt,
             "Some('é')",
             Value::Case("Some".into(), Some(Held::new(Value::Char('é')))),
+        );
+        let pairs = AbiType::List(Box::new(AbiType::Tuple(vec![AbiType::U8, AbiType::String])));
+        let pair = |n, text| Value::tuple(vec![Value::Sized(Width::U8, n), Value::str(text)]);
+        round_trip(
+            abi,
+            &pairs,
+            "[(1, \"a\"), (2, \"\")]",
+            Value::list(vec![pair(1, "a"), pair(2, "")]),
         );
         let s8 = |n| Value::of_int(Width::S8, n).unwrap();
         round_trip(abi, &AbiType::S8, "-128", s8(-128));
@@ -1037,6 +1069,10 @@ mod tests {
         let abi = Abi { defs: &defs };
         // id: u32 at 0, text at 4, done at 12: 13, aligned to 16.
         assert_eq!(abi.layout(&AbiType::Named(0)), (16, 4));
+        // The same without a name.
+        let item = AbiType::Tuple(vec![AbiType::U32, AbiType::String, AbiType::Bool]);
+        assert_eq!(abi.layout(&item), (16, 4));
+        assert_eq!(abi.flat(&item), abi.flat(&AbiType::Named(0)));
         // A u8 discriminant, then the payload at 8.
         assert_eq!(abi.layout(&AbiType::Named(1)), (16, 8));
         // f32 and s64 join to i64.

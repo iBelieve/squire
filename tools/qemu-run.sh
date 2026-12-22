@@ -26,6 +26,8 @@
 #   SQUIRE_IMAGE    boot image to use instead of building one
 #   SQUIRE_DISK     disk image to use instead of disk.img next to the boot
 #                   image (made from the fresh disk if it does not exist)
+#   SQUIRE_WITHOUT  devices to leave out of the machine: any of rng, net and
+#                   disk, separated by spaces
 #   SQUIRE_GDB=1    wait for a debugger on localhost:1234 before booting
 #   SQUIRE_SERIAL   send the serial console here (a file) instead of the terminal
 #   SQUIRE_DISPLAY=1  show the screen in a window (otherwise there is none:
@@ -49,11 +51,21 @@ if [[ ! -x "$objcopy" ]]; then
     exit 1
 fi
 image="$kernel.bin"
-"$objcopy" -O binary "$kernel" "$image"
+# Renamed into place whole: tools/qemu-test.sh starts several of these at once.
+"$objcopy" -O binary "$kernel" "$image.$$"
+mv "$image.$$" "$image"
+
+without=" ${SQUIRE_WITHOUT:-} "
+for device in $without; do
+    [[ "$device" =~ ^(rng|net|disk)$ ]] || {
+        echo "SQUIRE_WITHOUT takes rng, net and disk, not $device" >&2
+        exit 2
+    }
+done
 
 boot_image="${SQUIRE_IMAGE:-$("$root/tools/build-image.sh")}"
 disk="${SQUIRE_DISK:-$(dirname "$boot_image")/disk.img}"
-if [[ ! -e "$disk" ]]; then
+if [[ "$without" != *" disk "* && ! -e "$disk" ]]; then
     fresh="${boot_image%.img}-fresh-disk.img"
     [[ -e "$fresh" ]] || fresh="$(dirname "$("$root/tools/build-image.sh")")/boot-fresh-disk.img"
     cp "$fresh" "$disk"
@@ -65,18 +77,17 @@ args=(
     -cpu cortex-a72
     -m 1G
     -global virtio-mmio.force-legacy=false
-    -device virtio-rng-device
     -nic none
-    -netdev "user,id=net0"
-    -device "virtio-net-device,netdev=net0"
-    -drive "file=$disk,if=none,format=raw,id=disk"
-    -device "virtio-blk-device,drive=disk"
     -device virtio-gpu-device
     -device virtio-keyboard-device
     -device virtio-tablet-device
     -kernel "$image"
     -initrd "$boot_image"
 )
+[[ "$without" == *" rng "* ]] || args+=(-device virtio-rng-device)
+[[ "$without" == *" net "* ]] || args+=(-netdev "user,id=net0" -device "virtio-net-device,netdev=net0")
+[[ "$without" == *" disk "* ]] ||
+    args+=(-drive "file=$disk,if=none,format=raw,id=disk" -device "virtio-blk-device,drive=disk")
 if [[ -n "${SQUIRE_SERIAL:-}" ]]; then
     args+=(-display none -monitor none -serial "file:$SQUIRE_SERIAL")
 elif [[ "${SQUIRE_DISPLAY:-}" == 1 ]]; then

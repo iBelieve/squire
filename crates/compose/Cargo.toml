@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+squire-optional.workspace = true
 wac-graph = "0.12.1"
 # Keeping what the composed components' imports are for (src/ids.rs).
 wasm-encoder = { workspace = true, features = ["wasmparser", "component-model"] }

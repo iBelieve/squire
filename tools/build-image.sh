@@ -3,8 +3,8 @@
 # components the composition graph names to WebAssembly (with the Squire
 # files among them compiled by tools/mkimage), build the TypeScript apps
 # into components (tools/js/build.mjs), then have
-# tools/mkimage precompile the compiler (to native code and to Pulley) and
-# init and the services (to native code), and pack everything into a tar
+# tools/mkimage precompile the compiler, init and the services to native
+# code, and pack everything into a tar
 # archive the kernel gets as its initrd.
 #
 #   tools/build-image.sh [--wire] [out.img [PATH=FILE...]]
@@ -49,13 +49,10 @@ mkdir -p "$(dirname "$out")"
 # the folder decides what a component may use (tools/mkimage/src/wiring.rs).
 components=(
     init=system/init.wasm
-    beat=apps/beat.wasm
     netstack=services/network/netstack.wasm
     egress=services/network/egress.wasm
-    lang=services/language/lang.wasm
     rogue-driver=system/tests/rogue-driver.wasm
     rogue-gpu=system/tests/rogue-gpu.wasm
-    store=services/storage/store.wasm
     wasi-adapter=system/wasi.wasm
 )
 
@@ -85,7 +82,7 @@ disk_files=(
     lang/examples/fib.sq=user/fib.sq
 )
 
-wasm_crates=(-p squire-compiler)
+wasm_crates=(-p squire-compiler -p lang)
 for component in "${components[@]}"; do
     wasm_crates+=(-p "${component%%=*}")
 done
@@ -101,6 +98,10 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
+# The language, whose lexer is written in Squire.
+lang="$target_dir/squire/lang.wasm"
+"$target_dir/release/squire-mkimage" lang "$wasm_dir/lang.wasm" "$lang"
+files+=("services/language/lang.wasm=$lang")
 # Components written in Squire: mkimage checks each file (or package, a
 # folder of files) against its WIT
 # world (or the one its use lines and exports make) and compiles it to
@@ -110,12 +111,14 @@ squire_files=(
     services/network/http.wasm=components/http
     apps/hello.wasm=apps/hello.sq
     apps/spinner.wasm=apps/spinner.sq
+    apps/beat.wasm=apps/beat.sq
     apps/ping.wasm=apps/ping.sq
     apps/fetch.wasm=apps/fetch
     apps/pong.wasm=components/pong.sq
     services/random/drivers/virtio-rng.wasm=drivers/virtio-rng.sq
     services/network/drivers/virtio-net.wasm=drivers/virtio-net.sq
     services/storage/drivers/virtio-blk.wasm=drivers/virtio-blk.sq
+    services/storage/store.wasm=system/store
     services/shell/drivers/pl011.wasm=drivers/pl011.sq
     services/shell/shell.wasm=system/shell
     services/graphics/drivers/virtio-gpu.wasm=drivers/virtio-gpu.sq
@@ -169,5 +172,5 @@ for file in "${disk_files[@]}"; do
         disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
     fi
 done
-"$target_dir/release/squire-mkimage" disk --squire "$root/wit" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
+"$target_dir/release/squire-mkimage" disk "$root/wit" "$root/system/store" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
 echo "$out"

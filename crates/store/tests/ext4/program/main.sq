@@ -1,0 +1,107 @@
+// Uses lib/ext4 as the tests in ../main.rs tell it to:
+//
+//     program walk MOST          prints every file, with a sum of its first MOST
+//                                bytes
+//     program read START COUNT PATH    prints a sum of a part of one file
+//     program change CHANGE...   makes changes (changes.sq), such as
+//                                "write|/a.txt|0|100|7"
+use squire:block/BlockDevice
+use @/changes/change
+use @/data/{SUM, sum}
+use ext4/{Disk, Inode, Kind, MAX_READ, Volume}
+
+record Device {}
+
+impl Disk for Device {
+    fn sectors(self) -> Result<Int, Str> {
+        Ok(int(BlockDevice.sectors()?))
+    }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        BlockDevice.read(u64(sector), u32(count))
+    }
+
+    fn write(self, sector: Int, data: Bytes) -> Result<Nil, Str> {
+        BlockDevice.write(u64(sector), data)
+    }
+
+    fn flush(self) -> Result<Nil, Str> {
+        BlockDevice.flush()
+    }
+}
+
+// Folders deeper than this are a damaged disk's circles.
+let MAX_DEPTH = 8
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    if args.get(1) == Some("change") {
+        let changed = Volume.open_to_write(Device {})?
+        for line in args.iter().skip(2) {
+            change(changed, line)?
+        }
+        return Ok(nil)
+    }
+    let volume = Volume.open(Device {})?
+    match args.get(1).unwrap_or("") {
+        "walk" => walk(volume, volume.root()?, "", most: args[2].parse_int()?, depth: 0),
+        "read" => {
+            let path = args[4]
+            match volume.find(path)? {
+                Some(file) => {
+                    let data = volume.read(file, start: args[2].parse_int()?, count: args[3].parse_int()?)?
+                    print(data.len(), sum(SUM, data).hex())
+                    Ok(nil)
+                }
+                None => Err("no {path}"),
+            }
+        }
+        _ => Err("walk, read or change?"),
+    }
+}
+
+// Print `folder`, which is at `path`, and all in it. What cannot be read is
+// printed as an error, and the walk goes on.
+fn walk(volume: Volume<Device>, folder: Inode, path: Str, most: Int, depth: Int) -> Result<Nil, Str> {
+    for entry in volume.list(folder)? {
+        let name = "{path}/{entry.name}"
+        match show(volume, entry.inode, name, most) {
+            Ok(inode) => {
+                if inode.kind != entry.kind {
+                    print("{name} error: its folder says it is a {entry.kind}")
+                } else if inode.kind == Folder && depth < MAX_DEPTH {
+                    match walk(volume, inode, name, most, depth: depth + 1) {
+                        Ok(_) => {}
+                        Err(e) => print("{name} error: {e}"),
+                    }
+                }
+            }
+            Err(e) => print("{name} error: {e}"),
+        }
+    }
+    Ok(nil)
+}
+
+fn show(volume: Volume<Device>, number: Int, name: Str, most: Int) -> Result<Inode, Str> {
+    let inode = volume.inode(number)?
+    let attributes = volume.attributes(inode)?.iter().map(fn(a) { " {a.name}={a.value.hex()}" }).to_list().sort().join("")
+    let about = match inode.kind {
+        File => "{inode.size} {sum_of(volume, inode, most)?}",
+        Link => "-> {volume.link_target(inode)?}",
+        _ => "",
+    }
+    let who = "{inode.owner}:{inode.group}"
+    print("{name} {inode.kind} {inode.mode} {who} {inode.links} {inode.modified}{attributes} {about}")
+    Ok(inode)
+}
+
+fn sum_of(volume: Volume<Device>, file: Inode, most: Int) -> Result<Str, Str> {
+    let end = min(file.size, most)
+    var all = SUM
+    var at = 0
+    while at < end {
+        let data = volume.read(file, start: at, count: min(end - at, MAX_READ))?
+        all = sum(all, data)
+        at += data.len()
+    }
+    Ok(all.hex())
+}

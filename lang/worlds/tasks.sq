@@ -1,7 +1,6 @@
 // An async export runs tasks: they yield to each other, wait on an async
-// import, and the call returns when all of them are done. Neither the
-// export nor the import is lowered with the async ABI yet: the call
-// blocks the component until it returns.
+// import, and the call returns when all of them are done. While one waits
+// for the import, the others run, and so do the component's other calls.
 world test:abi/tasks
 
 var calls = 0
@@ -23,6 +22,74 @@ fn both(n: U32) -> U32 {
     got[0] + got[1]
 }
 
+// Print what a task got, once `got` gives it.
+fn told(what: Str, got: fn() -> Str) {
+    print("{what}: {await got()}")
+}
+
+fn overlaps() -> U32 {
+    let shape = Named("a rather long name for a shape")
+    await at_once([
+        fn() { await told("slow", fn() { str(await Waiter.wait(u32(30))) }) },
+        fn() { await told("names", fn() { (await Waiter.fetch(["ada", "", "grace"], u32(20))).join("+") }) },
+        fn() { await told("shape", fn() { str(await Waiter.reshape(u32(10), shape, "note")) }) },
+        fn() { await told("rest", fn() { await Waiter.rest(u32(20)); "done" }) },
+        fn() { await told("at once", fn() { str(await Waiter.wait(u32(0))) }) },
+        // Two waits one after the other, among the others'.
+        fn() {
+            let first = await Waiter.wait(u32(5))
+            print("first of two: {first}")
+            await told("second of two", fn() { str(await Waiter.wait(u32(20))) })
+        },
+        fn() {
+            let inner = await at_once([fn() { await Waiter.wait(u32(12)) }, fn() { await Waiter.wait(u32(8)) }])
+            print("inner: {inner}")
+        }
+    ])
+    u32(7)
+}
+
+var soon_is_done = false
+
+fn spins() -> Bool {
+    await at_once([
+        fn() {
+            await Waiter.soon()
+            soon_is_done = true
+        },
+        fn() {
+            while !soon_is_done {
+                await yield_now()
+            }
+        }
+    ])
+    print("soon came while the other ran")
+    soon_is_done
+}
+
+fn churn(name: Str, rounds: U32, after: U32) -> Int {
+    var total = 0
+    for _ in 0..int(rounds) {
+        let back = await Waiter.fetch([name, "x"], after)
+        total += back[0].byte_len() + back[1].byte_len()
+    }
+    total
+}
+
+fn churns(rounds: U32) -> U32 {
+    // 64 KiB.
+    var long = "0123456789abcdef"
+    for _ in 0..12 {
+        long = long + long
+    }
+    let totals = await at_once([
+        fn() { await churn(long, rounds, after: u32(2)) },
+        fn() { await churn(long, rounds, after: u32(3)) }
+    ])
+    print("churned {totals}")
+    u32(totals[0] + totals[1])
+}
+
 fn fails() -> U32 {
     let got = await at_once([fn() { await step("ok", u32(1)) }, fn() -> U32 {
         await yield_now()
@@ -30,4 +97,52 @@ fn fails() -> U32 {
         none[0]
     }])
     got[0]
+}
+
+fn later(names: List<Str>, after: U32) -> List<Str> {
+    let back = await Waiter.fetch(names, after)
+    print("later: {back}")
+    back
+}
+
+resource Lamp { name: Str }
+
+fn Lamp.drop(self) { print("{self.name} is out") }
+
+var lamp = Lamp { name: "red" }
+
+fn lit(lamp: Lamp, ticks: U32) -> Str {
+    print("{lamp.name} glows")
+    await Waiter.rest(ticks)
+    print("{lamp.name} glowed")
+    lamp.name
+}
+
+fn glow(ticks: U32) -> Str { await lit(lamp, ticks) }
+
+// While a call lends the old lamp to a task, it is not out yet.
+fn swap(name: Str) { lamp = Lamp { name: name } }
+
+resource Holder { var lamp: Lamp }
+
+fn Holder.swap(self, name: Str) { self.lamp = Lamp { name: name } }
+
+let holder = Holder { lamp: Lamp { name: "old" } }
+
+fn glow_held(ticks: U32) -> Str { await lit(holder.lamp, ticks) }
+
+fn swap_held(name: Str) { holder.swap(name) }
+
+var raised = false
+
+fn until_raised() {
+    while !raised {
+        await yield_now()
+    }
+    print("it is raised")
+}
+
+fn raise() {
+    print("raising")
+    raised = true
 }

@@ -10,7 +10,7 @@
 use super::func::FnGen;
 use super::helpers;
 use super::ints;
-use super::{Compiler, Lowered, reference, rt};
+use super::{Compiler, Constant, Lowered, reference, rt};
 use crate::ast::BinOp;
 use crate::types::{Ty, Width};
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
@@ -178,7 +178,26 @@ pub fn char_len(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
 }
 
 pub fn byte_at(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
-    f.emit(I::Call(rt::func::str_byte_at));
+    let s = f.scratch(reference(rt::ty::bytes), 0);
+    let i = f.scratch(ValType::I64, 0);
+    f.emit(I::LocalSet(i));
+    f.emit(I::LocalSet(s));
+    // Unsigned, so a negative place is past the end.
+    f.emit(I::LocalGet(i));
+    f.emit(I::LocalGet(s));
+    f.emit(I::ArrayLen);
+    f.emit(I::I64ExtendI32U);
+    f.emit(I::I64GeU);
+    f.open(I::If(BlockType::Empty));
+    f.emit(I::LocalGet(s));
+    f.emit(I::LocalGet(i));
+    f.emit(I::Call(rt::func::fail_byte_at));
+    f.close();
+    f.emit(I::LocalGet(s));
+    f.emit(I::LocalGet(i));
+    f.emit(I::I32WrapI64);
+    f.emit(I::ArrayGetU(rt::ty::bytes));
+    f.emit(I::I64ExtendI32U);
     Ok(())
 }
 
@@ -223,6 +242,13 @@ pub fn push_str(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
 
 pub fn push_bytes(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
     f.emit(I::Call(rt::func::bytes_push_bytes));
+    f.emit(I::I32Const(0));
+    Ok(())
+}
+
+pub fn set_bytes(f: &mut FnGen, c: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.text(c, "set_bytes");
+    f.emit(I::Call(rt::func::bytes_set_bytes));
     f.emit(I::I32Const(0));
     Ok(())
 }
@@ -464,8 +490,8 @@ pub fn utf8(f: &mut FnGen, c: &mut Compiler, _: &[Ty], result: &Ty) -> Gen {
     f.emit(I::LocalTee(s));
     f.emit(I::RefIsNull);
     f.open(I::If(BlockType::Result(reference(base))));
-    f.emit(I::I32Const(1));
-    f.emit(I::StructNew(base));
+    let none = c.constant_case(base, base, 1, Constant::Nothing);
+    f.emit(I::GlobalGet(none));
     f.emit(I::Else);
     f.emit(I::I32Const(0));
     f.emit(I::LocalGet(s));

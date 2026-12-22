@@ -1,8 +1,8 @@
 //! Devices that drivers get: a device's registers and its interrupt line,
-//! as `squire:hw/device` (`wit/hw.wit`) hands them to the one component
-//! the composition graph links to the device (milestone 8), or a virtio
-//! device, as `squire:virtio/device` (`wit/virtio.wit`) hands it out, with
-//! the kernel in charge of its queues and memory (see [`crate::virtio`]).
+//! as `squire:hw/device` (`wit/hw.wit`) hands them to the one component the
+//! composition graph links to the device, or a virtio device, as
+//! `squire:virtio/device` (`wit/virtio.wit`) hands it out, with the kernel
+//! in charge of its queues and memory (see [`crate::virtio`]).
 //!
 //! The platform says which devices there are ([`Platform::devices`]) and
 //! does the actual register access and interrupt masking ([`DeviceIo`],
@@ -18,6 +18,7 @@ use crate::capabilities::named_imports::squire::hw::device;
 use crate::capabilities::squire::hw::{irq, mmio};
 use crate::{Guest, Platform};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use squire_sched::Signal;
@@ -138,15 +139,6 @@ impl Device {
         }
     }
 
-    /// The interfaces of the resources it hands out, which its driver
-    /// imports too: linking the driver to the device covers them.
-    pub fn resource_interfaces(&self) -> &'static [&'static str] {
-        match self.kind {
-            Kind::Registers { .. } => &crate::DEVICE_TYPES,
-            Kind::Virtio { .. } => &crate::VIRTIO_TYPES,
-        }
-    }
-
     /// The register at `offset`, if the driver may use it.
     fn register(&self, offset: u32) -> Result<&Register> {
         let Kind::Registers { registers, .. } = &self.kind else {
@@ -170,6 +162,17 @@ impl Device {
     }
 }
 
+/// The interfaces of the resources that `interface`, a device's (see
+/// [`Device::interface`]), hands out. A driver imports them too, and its
+/// link to the device covers them. Other interfaces have none.
+pub(crate) fn resource_interfaces(interface: &str) -> &'static [&'static str] {
+    match interface {
+        crate::DEVICE => &crate::DEVICE_TYPES,
+        crate::VIRTIO_DEVICE => &crate::VIRTIO_TYPES,
+        _ => &[],
+    }
+}
+
 /// A device that an instance holds, from when it is linked to it until its
 /// store is dropped. One instance at a time can hold a device, and an
 /// instance holds one for each of its device imports: its number among them
@@ -180,6 +183,8 @@ pub struct Claim {
     /// The virtio device, once its driver started it. Dropped first, which
     /// resets the device before its memory goes back.
     pub(crate) session: Option<Session>,
+    /// Whether a `wait-up-to` for it is under way.
+    pub(crate) waiting: Arc<AtomicBool>,
 }
 
 impl Claim {
@@ -199,6 +204,7 @@ impl Claim {
             device,
             platform,
             session: None,
+            waiting: Arc::default(),
         })
     }
 }
@@ -247,6 +253,12 @@ fn check_write(device: &Device, register: &Register, value: u32) -> Result<()> {
 /// device's registers or line has it as its representation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot(pub(crate) u32);
+
+impl Slot {
+    /// That of a device the machine does not have, which its driver can do
+    /// without: every use of it traps.
+    pub(crate) const NONE: Slot = Slot(u32::MAX);
+}
 
 /// What `mmio.registers` handles stand for (in the guest's store data).
 pub struct Registers;

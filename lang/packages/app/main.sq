@@ -5,7 +5,7 @@ use test:abi/Host
 use @/shapes/{Shape, Named, describe as describe_shape, area}
 use @/shapes/round/Circle
 use @/counts/{next, times, Tally, limits}
-use geometry/{Point, origin, Corner as Bend, middle}
+use geometry/{Point, origin, Corner as Bend, Stored, middle}
 use text/{shout, Padded}
 
 record Unit { n: Int }
@@ -25,7 +25,7 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     print(tally, tally.total(), limits)
     let p = Point { x: 1, y: 2 }
     print(p, p.norm(), p.plus(Point { x: 10, ..p }), p == origin, Point.parse("4,5"))
-    print(middle(p, Point.at(5, 6)), Left(p), corner(Left(p)), corner(Right))
+    print(middle(p, Point.at(x: 5, y: 6)), Left(p), corner(Left(p)), corner(Right))
     print(shout("hi"), Padded { text: "x", width: 3 }.show(), Host.echo_char('q'))
     print(Circle.new(9).name(), shapes_of([Square(1), Round(Circle.new(1))]))
     print(shapes_of, name_of(Square(1)))
@@ -33,7 +33,15 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     print(wide, describe_shape(wide), wide == Oblong { width: 2, height: 4 }, width_of(wide), across(p))
     let Point { x, y: up } = p
     for Point { x: across, .. } in [origin, p] { print(across, up + x) }
+    var folded = wide
+    while let Oblong { width, height } = folded {
+        folded = if width > 1 { Oblong { width: width / 2, height } } else { Square(height) }
+    }
+    print(folded)
     print(times([p, origin, p]), Set.from([p, p].iter()).len())
+    var raw = Stored { x: 1, y: -2 }.to_bytes()
+    Stored { x: 3, y: 4 }.write_to(raw, 0)
+    print(raw, Stored.from_bytes(raw, 0)?, Stored.from_bytes(raw, 1), Stored.size())
     match args.get(1) {
         Some(text) => Err(shout(text)),
         None => Ok(nil),

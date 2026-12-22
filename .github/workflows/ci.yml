@@ -34,6 +34,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Mark what the cache brought (tools/prune-target.sh)
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh mark
       - name: clippy (kernel, aarch64)
         working-directory: kernel
         run: cargo clippy --all-features -- -D warnings
@@ -41,12 +44,15 @@ jobs:
         working-directory: kernel
         run: cargo clippy --lib --tests --target x86_64-unknown-linux-gnu -- -D warnings
       - name: clippy (WebAssembly)
-        run: cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p squire-store -p init -p beat -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p rogue-gpu -p paint -p wasi-adapter -- -D warnings
+        run: cargo clippy-wasm -- -D warnings
       - name: clippy (host tools)
-        run: cargo clippy --all-targets -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p init -p beat -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p rogue-gpu -p paint -p wasi-adapter -- -D warnings
+        run: cargo clippy --all-targets --workspace --exclude squire-kernel -- -D warnings
       - name: rustdoc (kernel)
         working-directory: kernel
         run: cargo doc --no-deps --document-private-items
+      - name: Prune old builds from the cache
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh prune
 
   test:
     name: unit tests
@@ -56,6 +62,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Mark what the cache brought (tools/prune-target.sh)
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh mark
       - name: kernel library
         working-directory: kernel
         run: cargo test --lib --target x86_64-unknown-linux-gnu
@@ -69,13 +78,16 @@ jobs:
         # The store's tests check its disks with e2fsprogs (on the runner).
         env:
           SQUIRE_REQUIRE_JUDGES: 1
-        run: cargo nextest run --no-fail-fast -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p init -p beat -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p rogue-gpu -p paint -p wasi-adapter
+        run: cargo nextest run --no-fail-fast --workspace --exclude squire-kernel
       - name: Squire code
         # Its `test` blocks, each interpreted and compiled.
-        run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/packages/geometry lang/packages/text
+        run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/lexer lang/packages/geometry lang/packages/text
       - name: doc tests
         # nextest does not run them.
-        run: cargo test --doc -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p init -p beat -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p rogue-gpu -p paint -p wasi-adapter
+        run: cargo test --doc --workspace --exclude squire-kernel
+      - name: Prune old builds from the cache
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh prune
 
   miri:
     name: unit tests under Miri
@@ -117,6 +129,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Mark what the cache brought (tools/prune-target.sh)
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh mark
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -141,6 +156,9 @@ jobs:
           name: web-repl
           path: web/public
           if-no-files-found: error
+      - name: Prune old builds from the cache
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh prune
 
   qemu:
     name: boot in QEMU (${{ matrix.profile }})
@@ -154,7 +172,7 @@ jobs:
       - name: Install QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-arm
+          sudo apt-get install -y --no-install-recommends qemu-system-arm mtools
           qemu-system-aarch64 --version
       - uses: Swatinem/rust-cache@v2
         with:
@@ -164,6 +182,9 @@ jobs:
           # push master's out of the repository's 10 GB.
           key: ${{ matrix.profile }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Mark what the cache brought (tools/prune-target.sh)
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh mark
       # StarlingMonkey's componentizer, for the TypeScript apps: built from
       # source (starlingmonkey-ng has no releases yet), once per pinned
       # commit, which is in the script.
@@ -200,6 +221,27 @@ jobs:
           # Linux mounts the disk after the first boot too (sudo works here).
           SQUIRE_TEST_MOUNT: 1
         run: tools/qemu-test.sh ${{ matrix.profile == 'debug' && '--debug' || '' }}
+      # The same kernel and boot image on a Raspberry Pi 4. The release
+      # kernel is enough: what differs from the `virt` machine is small.
+      - name: Cache the Raspberry Pi 4 emulator
+        if: matrix.profile == 'release'
+        id: pi-qemu
+        uses: actions/cache@v5
+        with:
+          path: |
+            target/pi/qemu-system-aarch64
+            target/pi/installed
+          key: pi-qemu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/install-pi-qemu.sh') }}
+      - name: Install what building the emulator needs
+        if: matrix.profile == 'release' && steps.pi-qemu.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y --no-install-recommends ninja-build python3-venv pkg-config \
+            flex bison libglib2.0-dev libpixman-1-dev libfdt-dev
+      - name: Boot test (Raspberry Pi 4)
+        if: matrix.profile == 'release'
+        env:
+          SQUIRE_TEST_LOG: ${{ runner.temp }}/serial.log.pi
+        run: tools/pi-test.sh
       - name: Save precompiled code
         if: matrix.profile == 'release' && github.ref == 'refs/heads/master'
         uses: actions/cache/save@v5
@@ -217,4 +259,11 @@ jobs:
           path: |
             ${{ runner.temp }}/serial.log
             ${{ runner.temp }}/serial.log.second
+            ${{ runner.temp }}/serial.log.pi
+            ${{ runner.temp }}/serial.log.demos
+            ${{ runner.temp }}/serial.log.tests
+            ${{ runner.temp }}/serial.log.bare
           if-no-files-found: ignore
+      - name: Prune old builds from the cache
+        if: github.ref == 'refs/heads/master'
+        run: tools/prune-target.sh prune

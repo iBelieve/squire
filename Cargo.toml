@@ -5,17 +5,16 @@ members = [
     "crates/compose",
     "crates/engine",
     "crates/link",
+    "crates/optional",
     "crates/runtime",
     "crates/sched",
     "crates/virtio",
     "crates/store",
     "components/compiler",
-    "apps/beat",
     "components/wasi-adapter",
     "components/netstack",
     "components/egress",
     "system/init",
-    "system/store",
     "components/paint",
     "lang",
     "lang/packages/rust/crate",
@@ -50,6 +49,7 @@ wat = "1.264.0"
 squire-compose = { path = "crates/compose" }
 squire-engine = { path = "crates/engine" }
 squire-link = { path = "crates/link" }
+squire-optional = { path = "crates/optional" }
 squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
 squire-virtio = { path = "crates/virtio" }
@@ -64,9 +64,9 @@ parley = { version = "0.14.0", default-features = false, features = ["std"] }
 # compiled. Every crate Squire names that the fork builds comes from it, so
 # that there is one copy of each. See SQUIRE.md on the fork's branch.
 [patch.crates-io]
-wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-5" }
-cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-5" }
-winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-5" }
+wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-6" }
+cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-6" }
+winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-6" }
 
 [profile.dev]
 panic = "abort"
@@ -79,12 +79,6 @@ panic = "abort"
 [profile.dev.package."*"]
 opt-level = 2
 
-# Debug kernels still run WebAssembly at a usable speed: every component is
-# interpreted by Pulley (and the on-device compiler too, with
-# `compiler=pulley`).
-[profile.dev.package.pulley-interpreter]
-opt-level = 3
-
 [profile.release]
 panic = "abort"
 debug = true
@@ -95,11 +89,6 @@ inherits = "release"
 debug = false
 strip = true
 
-# The store's tests replay hundreds of crashes, hashing every file each
-# time: quick enough only optimized.
+# The store's tests replay hundreds of crashes: quick enough only optimized.
 [profile.dev.package.squire-store]
-opt-level = 2
-[profile.dev.package.ext4plus]
-opt-level = 2
-[profile.dev.package.sha2]
 opt-level = 2

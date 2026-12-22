@@ -321,7 +321,11 @@ mod tests {
 
     /// Each test of `source`, as `squire test` shows it.
     fn run(source: Source) -> Vec<String> {
-        let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit");
+        run_in(source, Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"))
+    }
+
+    /// [`run`], with the WIT files in `wit`.
+    fn run_in(source: Source, wit: PathBuf) -> Vec<String> {
         let tests = move || {
             assert_eq!(crate::check_source(&source, &wit), Ok(vec![]));
             let suite = suite(&source, &wit).unwrap();
@@ -412,7 +416,7 @@ mod tests {
     fn a_test_has_no_other_components() {
         let source = "use squire:clock/Clock\nlet start = Clock.now()\nfn since() -> U64 { Clock.now() - start }\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(since())\n    Ok(nil)\n}\ntest \"beside it\" { assert_eq(run([]).is_ok(), true) }\ntest \"uses it\" { print(start) }\ntest \"needs none\" { assert_eq(1 + 1, 2) }\n";
         let source = source.replace("assert_eq(run([]).is_ok(), true)", "run([])?");
-        let refused = "a test cannot call Clock.now: it is another component's";
+        let refused = "a test cannot call Clock.now: it is another component's (fake Clock { ... } can stand in for it)";
         assert_eq!(
             run(Source::from(source.as_str())),
             [
@@ -422,6 +426,275 @@ mod tests {
                 ),
                 "ok    : needs none".into(),
             ]
+        );
+    }
+
+    /// A file that uses the clock and egress, with `rest`: its fakes and
+    /// tests.
+    fn with_egress(rest: &str) -> Source {
+        let code = "use squire:clock/Clock\nuse squire:net/Egress\nlet start = Clock.now()\nfn ask(host: Str) -> Result<Bytes, Str> {\n    let c = await Egress.connect(host, u16(443))?\n    await c.write(bytes(host))?\n    Ok(match await c.read()? { Some(b) => b, None => bytes(0) })\n}\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print((await ask(\"a\")?).len())\n    print(start)\n    Ok(nil)\n}\n";
+        Source::from(format!("{code}{rest}").as_str())
+    }
+
+    const EGRESS: &str = "fake Egress {\n    var log: List<Str> = []\n    resource Connection { host: Str, var left: Int }\n    fn connect(host: Str, _port: U16) -> Result<Connection, Str> {\n        if host == \"\" { return Err(\"no host\") }\n        Ok(Connection { host: host, left: 1 })\n    }\n    fn Connection.write(self, data: Bytes) -> Result<Nil, Str> {\n        Egress.note(\"{self.host} got {data.len()}\")\n        Ok(nil)\n    }\n    fn Connection.read(self) -> Result<Option<Bytes>, Str> {\n        self.left -= 1\n        Ok(if self.left < 0 { None } else { Some(bytes(3)) })\n    }\n    fn Connection.drop(self) { Egress.note(\"{self.host} dropped\") }\n    fn note(what: Str) { log.push(what) }\n}\n";
+
+    /// Fakes stand in for interfaces, start anew for each test, and are set
+    /// before the file's lets; what one lacks fails the test.
+    #[test]
+    fn fakes_stand_in_for_interfaces() {
+        let clock = "fake Clock {\n    var time = u64(7)\n    fn now() -> U64 { time += u64(1); time }\n}\n";
+        let tests = "test \"asks\" {\n    assert_eq(await ask(\"ab\")?, bytes(3))\n    assert_eq(log, [\"ab got 2\", \"ab dropped\"])\n    assert_eq(start, u64(8))\n}\ntest \"anew\" {\n    assert_eq(await ask(\"\"), Err(\"no host\"))\n    assert_eq(log.len(), 0)\n    assert_eq(Clock.now(), u64(9))\n}\ntest \"lacks\" {\n    let c = await Egress.connect(\"a\", u16(1))?\n    c.close()?\n}\n";
+        for source in [
+            format!("{clock}{EGRESS}{tests}"),
+            format!("{tests}{EGRESS}{clock}"),
+        ] {
+            let shown = run(with_egress(&source));
+            assert_eq!(shown[..2], ["ok    : asks", "ok    : anew"]);
+            assert!(
+                shown[2].contains("a test cannot call Connection.close: its fake does not have it"),
+                "{shown:?}"
+            );
+            assert!(!shown[2].contains("differ"), "{shown:?}");
+        }
+    }
+
+    /// What is wrong with a fake, each at its place.
+    #[test]
+    fn a_fake_is_held_to_its_interface() {
+        let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit");
+        let errors = |rest: &str| -> Vec<String> {
+            let found = lang::wit::diagnostics(&with_egress(rest), &wit).unwrap();
+            found
+                .iter()
+                .map(|d| format!("{}:{}[{}]: {}", i64::from(d.line) - 13, d.col, d.code, d.message))
+                .collect()
+        };
+        assert_eq!(errors(EGRESS), Vec::<String>::new());
+        for (fake, want) in [
+            (
+                "fake Clock {\n    fn now() -> Int { 1 }\n}",
+                "2:5[fake]: the interface has Clock.now : fn() -> U64, not fn() -> Int",
+            ),
+            (
+                "fake Clock {\n    fn now() -> U64 { await yield_now(); u64(1) }\n}",
+                "2:5[fake]: Clock.now suspends, but the interface has it as a func, not an async func: only an async func can wait",
+            ),
+            (
+                "fake Rng { }",
+                "1:1[fake]: a fake stands in for an interface the file uses, and it uses no Rng",
+            ),
+            (
+                "fake Egress {\n    fn Connection.close(self) -> Result<Nil, Str> { Ok(nil) }\n}",
+                "2:5[fake]: the fake has Connection.close, so it also needs the resource Connection it hands out: resource Connection { ... }, with the fields it wants",
+            ),
+            (
+                "fake Egress {\n    class Connection { }\n}",
+                "2:5[fake]: Connection is a resource of the interface: write resource Connection { ... }",
+            ),
+            (
+                "fake Clock { }\nfake Clock { }",
+                "2:1[syntax]: the file has two fakes of Clock: one is on line 14",
+            ),
+            (
+                "fake Clock {\n    print(1)\n}",
+                "2:5[syntax]: a fake holds what stands in for the interface: functions, types, and the lets and vars they use",
+            ),
+            (
+                "fn f() { fake Clock { } }",
+                "1:10[syntax]: fakes are defined at the top level, not inside a block",
+            ),
+            // The program has nothing of a fake's.
+            (
+                "fake Clock {\n    fn set(_to: Int) { }\n}\nfn f() { Clock.set(1) }",
+                "4:16[undefined]: Clock has no static function set",
+            ),
+            (
+                "fake Clock {\n    var time = 1\n}\nfn f() { print(time) }",
+                "4:16[undefined]: time is not defined",
+            ),
+        ] {
+            let found = errors(fake);
+            assert!(found[0].starts_with(want), "{fake}: {found:#?}");
+        }
+        // A program uses no interface.
+        let found = lang::diag::check_program("fake Clock { }\n");
+        assert!(
+            found[0].message.starts_with("a fake stands in for an interface"),
+            "{found:?}"
+        );
+    }
+
+    /// Calls of a fake go by the interface's names and defaults.
+    #[test]
+    fn a_fake_takes_the_interface_s_arguments() {
+        let wit = std::env::temp_dir().join(format!("squire-fake-arguments-{}", std::process::id()));
+        std::fs::create_dir_all(&wit).unwrap();
+        let far = "package test:far@0.1.0;\ninterface far {\n  /// @default times = 2\n  copy: func(%from: string, to: string, times: u32) -> string;\n  /// @symmetric a, b\n  mix: func(a: u32, b: u32) -> u32;\n}\n";
+        std::fs::write(wit.join("far.wit"), far).unwrap();
+        let console = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/console.wit");
+        std::fs::copy(console, wit.join("console.wit")).unwrap();
+        let source = |copy: &str| {
+            let code = format!(
+                "use test:far/Far\nfn run(_args: List<Str>) -> Result<Nil, Str> {{\n    print(Far.copy(from: \"a\", to: \"b\"), Far.mix(u32(1), u32(2)))\n    Ok(nil)\n}}\nfake Far {{\n    fn copy({copy}) -> Str {{ \"{{from}} x{{times}}\" }}\n    fn mix(x: U32, y: U32) -> U32 {{ x + y }}\n}}\ntest \"t\" {{\n    run([])?\n    assert_eq(Far.copy(from: \"a\", to: \"b\"), \"a x2\")\n    assert_eq(Far.copy(from: \"c\", to: \"d\", times: 3), \"c x3\")\n}}\n"
+            );
+            Source::from(code.as_str())
+        };
+        let shown = run_in(source("from: Str, _to: Str, times: U32"), wit.clone());
+        for (copy, want) in [
+            (
+                "to: Str, from: Str, times: U32",
+                "the interface has Far.copy with from where its fake has to",
+            ),
+            (
+                "from: Str, _to: Str, times: U32 = 2",
+                "leave out what it says of times",
+            ),
+        ] {
+            let found = lang::wit::diagnostics(&source(copy), &wit).unwrap();
+            assert!(found[0].message.contains(want), "{found:?}");
+        }
+        std::fs::remove_dir_all(&wit).unwrap();
+        assert!(shown[0].starts_with("ok"), "{shown:?}");
+    }
+
+    /// A fake in a package's module serves the tests of every file, and its
+    /// state is the module's own. A fake of an async function suspends.
+    #[test]
+    fn a_package_s_fakes_serve_all_its_files() {
+        let dir = std::env::temp_dir().join(format!("squire-fake-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        write(
+            "wit/console.wit",
+            &std::fs::read_to_string(repo.join("wit/console.wit")).unwrap(),
+        );
+        write(
+            "wit/box.wit",
+            "package test:box@0.1.0;\ninterface boxes {\n  enum size { small, big }\n  record found { item: thing, size: size }\n  resource thing { constructor(name: string); name: func() -> string; }\n  find: async func(name: string) -> found;\n  keep: func(item: thing);\n}\n",
+        );
+        write("p/package.sqd", "package: \"test:p@0.1.0\"\n");
+        write(
+            "p/main.sq",
+            "use test:box/Boxes\nuse @/shelf/look\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(await look(\"a\"))\n    Boxes.keep(Thing(\"b\"))\n    Ok(nil)\n}\ntest \"root\" {\n    run_it()?\n    assert_eq(await at_once([fn() { await look(\"x\") }, fn() { await look(\"y\") }]), [\"x big\", \"y big\"])\n}\nfn run_it() -> Result<Nil, Str> {\n    Boxes.keep(Thing(\"b\"))\n    Ok(nil)\n}\n",
+        );
+        write(
+            "p/shelf.sq",
+            "use test:box/Boxes\nlet count = 5\npub fn look(name: Str) -> Str {\n    let found = await Boxes.find(name)\n    let size = match found.size { Small => \"small\", Big => \"big\" }\n    print(count)\n    \"{found.item.name()} {size}\"\n}\nfake Boxes {\n    var kept: List<Str> = []\n    record Note { text: Str }\n    var notes: List<Note> = []\n    resource Thing { name: Str }\n    fn Thing.new(name: Str) -> Thing { Thing { name: name } }\n    fn Thing.name(self) -> Str { self.name }\n    fn find(name: Str) -> Found {\n        notes.push(Note { text: name })\n        Found { item: Thing(name), size: Big }\n    }\n    fn keep(own item: Thing) { kept.push(item.name) }\n}\ntest \"module\" {\n    assert_eq(await look(\"a\"), \"a big\")\n    Boxes.keep(Thing(\"c\"))\n    assert_eq(kept, [\"c\"])\n    assert_eq(notes, [Note { text: \"a\" }])\n}\n",
+        );
+        let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
+        let twice = {
+            let shelf = std::fs::read_to_string(dir.join("p/shelf.sq")).unwrap();
+            let main = std::fs::read_to_string(dir.join("p/main.sq")).unwrap();
+            write("p/shelf.sq", &shelf);
+            write("p/main.sq", &format!("{main}fake Boxes {{ }}\n"));
+            let source = Source::load(&dir.join("p")).unwrap();
+            lang::wit::diagnostics(&source, &dir.join("wit")).unwrap()
+        };
+        std::fs::remove_dir_all(&dir).unwrap();
+        let shown = shown.unwrap();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(shown.iter().all(|s| s.starts_with("ok ")), "{shown:?}");
+        assert_eq!(twice[0].code, "fake", "{twice:?}");
+        assert!(
+            twice[0].message.starts_with("the package has two fakes of Boxes"),
+            "{twice:?}"
+        );
+    }
+
+    /// A file can name an optional interface only to say that its functions
+    /// require it, and a fake's functions can call each other.
+    #[test]
+    fn a_file_can_only_require_an_interface() {
+        let dir = std::env::temp_dir().join(format!("squire-requires-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        write(
+            "wit/console.wit",
+            &std::fs::read_to_string(repo.join("wit/console.wit")).unwrap(),
+        );
+        write(
+            "wit/link.wit",
+            &std::fs::read_to_string(repo.join("wit/link.wit")).unwrap(),
+        );
+        write(
+            "wit/dice.wit",
+            "package test:dice@0.1.0;\ninterface dice { roll: func() -> u32; }\ninterface coin { flip: func() -> u32; }\n",
+        );
+        write("p/package.sqd", "package: \"test:p@0.1.0\"\n");
+        write(
+            "p/main.sq",
+            "use optional test:dice/{Dice, Coin}\nuse @/twice/twice\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    if available Coin && available Dice { print(twice()) }\n    Ok(nil)\n}\n",
+        );
+        write(
+            "p/once.sq",
+            "use optional test:dice/{Dice, Coin}\npub fn once() -> U32 requires Dice, Coin { Dice.roll() + Coin.flip() }\n",
+        );
+        let twice = "use optional test:dice/{Dice, Coin}\nuse @/once/once\npub fn twice() -> U32\n    requires Coin,\n        Dice { once() + once() }\n";
+        let fakes = "fake Coin { fn flip() -> U32 { u32(0) } }\nfake Dice {\n    fn roll() -> U32 { u32(3) }\n    fn both() -> U32 { Dice.roll() + Dice.roll() }\n}\ntest \"t\" { assert_eq(twice(), Dice.both()) }\n";
+        write("p/twice.sq", &format!("{twice}{fakes}"));
+        let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let twice = dir.join("p/twice.sq");
+        assert_eq!(shown.unwrap(), [format!("ok    {}: t", twice.display())]);
+    }
+
+    /// A package whose fake and tests alone use an item of a module, which
+    /// has a private type with a faked one's name; and a fake that replaces a
+    /// record. An async function's fake can end in a `return`.
+    #[test]
+    fn fakes_leave_the_rest_of_a_package_alone() {
+        let dir = std::env::temp_dir().join(format!("squire-fake-names-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        write(
+            "wit/console.wit",
+            &std::fs::read_to_string(repo.join("wit/console.wit")).unwrap(),
+        );
+        write(
+            "wit/box.wit",
+            "package test:box@0.1.0;\ninterface boxes {\n  record found { size: u32 }\n  resource thing { name: func() -> string; }\n  find: func() -> found;\n  count: async func() -> u32;\n  make: func() -> thing;\n}\n",
+        );
+        write("p/package.sqd", "package: \"test:p@0.1.0\"\n");
+        write(
+            "p/util.sq",
+            "pub fn seven() -> Int { 7 }\npub class Thing { var n: Int }\npub fn Thing.up(self) { self.n += 1 }\npub fn Thing.new() -> Thing { Thing { n: 1 } }\n",
+        );
+        let main = "use test:box/Boxes\nuse @/util/{seven, Thing as Mine}\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    let mine = Mine()\n    mine.up()\n    print(mine.n + int(await Boxes.count()))\n    print(Boxes.make().name())\n    print(Boxes.find().size)\n    Ok(nil)\n}\ntest \"t\" { assert_eq(await Boxes.count(), u32(seven())); assert_eq(Boxes.make().name(), \"a\"); await run([])? }\n";
+        write(
+            "p/main.sq",
+            &format!(
+                "{main}fake Boxes {{\n    resource Thing {{ s: Str }}\n    fn Thing.name(self) -> Str {{ self.s }}\n    fn make() -> Thing {{ Thing {{ s: \"a\" }} }}\n    fn find() -> Found {{ Found {{ size: u32(1) }} }}\n    fn count() -> U32 {{ return u32(seven()) }}\n}}\n"
+            ),
+        );
+        let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
+        write(
+            "p/main.sq",
+            &format!(
+                "{main}fake Boxes {{\n    resource Found {{ size: Str }}\n    fn find() -> Found {{ Found {{ size: \"big\" }} }}\n}}\n"
+            ),
+        );
+        let replaced = lang::wit::diagnostics(&Source::load(&dir.join("p")).unwrap(), &dir.join("wit"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            shown.unwrap(),
+            [format!("ok    {}: t", dir.join("p/main.sq").display())]
+        );
+        let replaced = replaced.unwrap();
+        assert!(
+            replaced[0].message.starts_with("the interface defines Found"),
+            "{replaced:?}"
         );
     }
 
@@ -436,7 +709,7 @@ mod tests {
             );
             run(Source::from(source.as_str()))
         };
-        let refused = "a test cannot call Clock.now: it is another component's";
+        let refused = "a test cannot call Clock.now: it is another component's (fake Clock { ... } can stand in for it)";
         for lets in [
             "let (later, last) = (after(1), 2)\nlet _both = u64(last) + later",
             "let first = after(1)\nlet later = first + 1",

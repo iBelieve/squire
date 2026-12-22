@@ -1,5 +1,5 @@
-//! The Squire language: a REPL component (the language milestone's first
-//! step).
+//! The Squire language: its parser, checker, interpreter and compiler, and
+//! the REPL component.
 //!
 //! Squire is statically typed with familiar syntax (braces, `let`, `fn`),
 //! designed to compile to WebAssembly GC; see the language section of the
@@ -26,11 +26,16 @@
 //! what it is passed (`await f(x)` in `map`), which suspend only when
 //! that does. `yield_now()` suspends; `at_once(fs)` runs a list of
 //! closures as tasks, each until it is done or suspends, in turn, and
-//! gives their results in order; a world's async import suspends too. The
+//! gives their results in order; a world's async import suspends too, and
+//! the component's other tasks run until it is done. The
 //! interpreter evaluates with Rust futures, and the compiler makes only
 //! the functions that can suspend resumable ([`compile`]'s `suspend`). A
 //! world's async export may suspend; its sync exports and its top-level
-//! code may not.
+//! code may not. While a call of an async export waits, the component
+//! takes other calls, each with tasks of its own: another call may run,
+//! and change the program's globals, at any `await` and nowhere else. (A
+//! list a loop walks cannot change, whichever call the loop is in: one that
+//! awaits is best over a copy, `list(items)`.)
 //!
 //! A Squire file that names a WIT world, that starts with `use` lines
 //! naming the interfaces it imports, or that is a package file defining its
@@ -59,6 +64,7 @@ pub mod dupes;
 pub mod effects;
 pub mod export;
 pub mod interp;
+pub mod layout;
 pub mod lexer;
 pub mod module;
 pub mod package;
@@ -70,7 +76,7 @@ pub mod testing;
 pub mod text;
 pub mod types;
 pub mod value;
-#[cfg(any(test, feature = "wit"))]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod wit;
 
 /// The component's stack, in bytes (set in `build.rs`).
@@ -78,8 +84,18 @@ pub const STACK_SIZE: usize = 8 << 20;
 
 #[cfg(feature = "repl")]
 wit_bindgen::generate!({
-    path: ["../wit/lang.wit"],
-    world: "squire:lang/lang",
+    inline: "
+        package squire:parts;
+
+        // The build joins the lexer to this, so the language component is
+        // of the world `squire:lang/lang`.
+        world parts {
+          include squire:lang/lang@0.1.0;
+          import squire:lexer/tokens@0.1.0;
+        }
+    ",
+    path: ["../wit/lang.wit", "../wit/gen/squire-lexer.wit"],
+    generate_all,
 });
 
 #[cfg(feature = "repl")]

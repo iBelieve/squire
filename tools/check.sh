@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run the same checks as CI: formatting, lints, unit tests (also under Miri
 # if a nightly toolchain with Miri is installed), cargo-deny and ShellCheck
-# when installed, the web REPL's tests when npm is installed, and the QEMU
-# end-to-end test.
+# when installed, the web REPL's tests when npm is installed, the QEMU
+# end-to-end test, and a boot on an emulated Raspberry Pi 4.
 #
 #   tools/check.sh [--fix]    --fix applies rustfmt instead of checking it,
 #                             and writes the package files' WIT (tools/gen-wit.sh)
@@ -37,19 +37,19 @@ step "rustdoc (kernel)"
 (cd kernel && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items)
 
 step "clippy (WebAssembly: compiler component and apps)"
-cargo clippy --target wasm32-unknown-unknown -p squire-compiler -p squire-store -p init -p beat -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p rogue-gpu -p paint -p wasi-adapter -- -D warnings
+cargo clippy-wasm -- -D warnings
 
 step "clippy (host tools, $host)"
-cargo clippy --all-targets -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p init -p beat -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p rogue-gpu -p paint -p wasi-adapter -- -D warnings
+cargo clippy --all-targets --workspace --exclude squire-kernel -- -D warnings
 
 step "unit tests ($host)"
 # The store's tests check its disks with e2fsprogs; they skip without it
 # unless SQUIRE_REQUIRE_JUDGES=1.
 (cd kernel && cargo test --lib --target "$host")
-cargo test -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p init -p beat -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p rogue-gpu -p paint -p wasi-adapter
+cargo test --workspace --exclude squire-kernel
 
 step "unit tests of the Squire code"
-cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/packages/geometry lang/packages/text
+cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/lexer lang/packages/geometry lang/packages/text
 
 if cargo +nightly miri --version >/dev/null 2>&1; then
     step "kernel, scheduler and virtio unit tests under Miri"
@@ -91,3 +91,6 @@ fi
 
 step "QEMU end-to-end test"
 "$root/tools/qemu-test.sh"
+
+step "Raspberry Pi 4 boot test"
+"$root/tools/pi-test.sh"

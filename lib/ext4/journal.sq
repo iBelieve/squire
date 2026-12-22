@@ -1,0 +1,383 @@
+// The journal, by which a change of many blocks happens as a whole or not
+// at all, whenever the power fails. (The disk layout's description calls it
+// JBD2.) File contents go through it too.
+//
+// The blocks of a transaction are first written to the journal, with a
+// block before them that says where they belong. `Journal.commit` has the
+// steps, each of which is durable before the next one starts. The journal
+// has one transaction at a time, from its first block on, so it never wraps
+// around its end, though one that Linux wrote may.
+//
+// Its numbers are big-endian, unlike the rest of ext4's. Of its features
+// (checksums, wider block numbers, blocks not to be replayed) it uses none,
+// and refuses to replay a journal that has some.
+use @/disk/{Blocks, Disk, read_bytes}
+use @/superblock/{START, SIZE, recovering}
+
+/// What each of its own blocks starts with.
+record Header be {
+    magic: U32 at 0
+    kind: U32 at 4
+    /// The number of the transaction the block is of.
+    sequence: U32 at 8
+}
+
+/// Its first block: where the transactions are.
+record Log be {
+    magic: U32 at 0
+    kind: U32 at 4
+    block_size: U32 at 0xc
+    /// How many blocks the journal has.
+    length: U32 at 0x10
+    /// The first block of transactions.
+    first: U32 at 0x14
+    /// The number of the transaction at `start`, or of the next one.
+    sequence: U32 at 0x18
+    /// The block the oldest transaction starts at: 0 if there is none.
+    start: U32 at 0x1c
+}
+
+/// The features it has: what they are matters only in that there are none.
+record Features be {
+    compat: U32 at 0x24
+    incompat: U32 at 0x28
+    read_only: U32 at 0x2c
+}
+
+/// Where a block that follows belongs.
+record Tag be {
+    block: U32 at 0
+    checksum: U16 at 4 = 0
+    flags: U16 at 6
+}
+
+let MAGIC = u32(0xc03b3998)
+
+/// Kinds of blocks: one of tags, the end of a transaction, and the two
+/// versions of the first block, of which only the second has features.
+let TAGS = u32(1)
+let END = u32(2)
+let LOG_1 = u32(3)
+let LOG_2 = u32(4)
+
+/// A tag's flags. A block that starts as the journal's own do has zeros
+/// there in the journal, and is ESCAPED. A tag that is not SAME has the 16
+/// bytes of a UUID after it.
+let ESCAPED = u16(1)
+let SAME = u16(2)
+let LAST = u16(8)
+let UUID_SIZE = 16
+
+/// The most blocks a journal has: more would not fit in a Map.
+pub let MAX_JOURNAL = 500_000
+
+pub class Journal {
+    /// Where each of its blocks is on the disk.
+    places: List<Int>,
+    first: Int,
+    uuid: Bytes,
+    /// Its first block.
+    var log: Bytes,
+    /// The next transaction's number.
+    var sequence: U32,
+    /// Whether the first block on the disk is as it was found, not as `log`
+    /// and `sequence` have it.
+    var stale: Bool,
+    /// Whether a commit failed: until the journal is opened again, and
+    /// replayed, nobody knows what is on the disk.
+    var broken: Bool,
+}
+
+/// The journal in the blocks `places`, after finishing what a crash left in
+/// it.
+pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<Int>) -> Result<Journal, Str> {
+    if places.len() < 2 {
+        return damaged()
+    }
+    let raw = read_block(blocks, places[0])?
+    let log = Log.from_bytes(raw, 0)?
+    let length = int(log.length)
+    let first = int(log.first)
+    if log.magic != MAGIC || (log.kind != LOG_1 && log.kind != LOG_2) ||
+        int(log.block_size) != blocks.size || length > places.len() || first < 1 || first >= length {
+        return damaged()
+    }
+    let journal = Journal {
+        places: places.iter().take(length).to_list(),
+        first: first,
+        uuid: raw[0x30..0x40],
+        log: bytes(raw),
+        sequence: log.sequence,
+        stale: true,
+        broken: false,
+    }
+    journal.replay(blocks)?
+    Ok(journal)
+}
+
+fn damaged<T>() -> Result<T, Str> {
+    Err("the file system's journal is damaged")
+}
+
+fn read_block<D: Disk>(blocks: Blocks<D>, number: Int) -> Result<Bytes, Str> {
+    read_bytes(blocks.disk, start: number * blocks.size, count: blocks.size)
+}
+
+/// How many tags fit in a block: the first has a UUID after it.
+fn Journal.tags_per_block(self) -> Int {
+    (self.log.len() - Header.size() - UUID_SIZE) / Tag.size()
+}
+
+/// The most blocks a transaction can change.
+pub fn Journal.capacity(self) -> Int {
+    // All but the block that ends it, less a block of tags for so many.
+    let most = self.places.len() - self.first - 1
+    let per_block = self.tags_per_block() + 1
+    most - (most + per_block - 1) / per_block
+}
+
+/// Write the first block: transactions start at `start`, or there are none
+/// (0).
+fn Journal.write_log<D: Disk>(self, blocks: Blocks<D>, start: Int) -> Result<Nil, Str> {
+    let log = Log.from_bytes(self.log, 0)?
+    Log { sequence: self.sequence, start: u32(start), ..log }.write_to(self.log, 0)
+    blocks.queue(self.places[0] * blocks.size, self.log)
+}
+
+/// Say on the disk that there are no transactions, and which number is next.
+fn Journal.write_empty<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
+    self.write_log(blocks, 0)?
+    blocks.flush()?
+    self.stale = false
+    Ok(nil)
+}
+
+/// Say on the disk whether the journal has changes to replay: `raw` is the
+/// superblock as it is, or will be.
+fn write_superblock<D: Disk>(blocks: Blocks<D>, own raw: Bytes, replay: Bool) -> Result<Nil, Str> {
+    blocks.queue(START, recovering(raw, 0, replay))
+}
+
+/// Do all that the blocks changed in `blocks` say, as one transaction. An
+/// error leaves the journal broken, but for a transaction it does not
+/// start.
+pub fn Journal.commit<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
+    let numbers = blocks.changed.keys().to_list().sort()
+    if numbers.len() == 0 {
+        return Ok(nil)
+    }
+    if numbers.len() > self.capacity() {
+        return Err("a change of {numbers.len()} blocks is too large for the journal, which takes {self.capacity()}")
+    }
+    if numbers[numbers.len() - 1] >= 1 << 32 {
+        return Err("the disk is too large for the journal")
+    }
+    self.broken = true
+    if self.stale {
+        // Before any block has the new number.
+        self.write_empty(blocks)?
+    }
+    let size = blocks.size
+    let superblock = read_bytes(blocks.disk, start: START, count: SIZE)?
+
+    // 1. The blocks go to the journal, and the superblock says to look in
+    // it. The journal still says that it has nothing.
+    let (home, at) = (START / size, START % size)
+    if blocks.changed.contains_key(home) {
+        // Its copy says so too: who finishes this may be cut short as well.
+        blocks.put(home, recovering(bytes(blocks.changed[home]), at, true))
+    }
+    let end = self.write_blocks(blocks, numbers)?
+    write_superblock(blocks, bytes(superblock), true)?
+    blocks.flush()?
+
+    // 2. The transaction gets its end, and the journal says that it has it:
+    // from here on, a crash finishes it.
+    var last = bytes(size)
+    Header { magic: MAGIC, kind: END, sequence: self.sequence }.write_to(last, 0)
+    blocks.queue(self.places[end] * size, last)?
+    self.write_log(blocks, self.first)?
+    blocks.flush()?
+    self.sequence = self.sequence.wrapping_add(1)
+
+    // 3. The blocks go where they belong.
+    for number in numbers {
+        blocks.queue(number * size, blocks.changed[number])?
+    }
+    blocks.flush()?
+
+    // 4. The journal is empty again.
+    self.write_log(blocks, 0)?
+    let after = if blocks.changed.contains_key(home) {
+        blocks.changed[home][at..at + SIZE]
+    } else {
+        superblock
+    }
+    write_superblock(blocks, bytes(after), false)?
+    blocks.flush()?
+    blocks.settle()
+    self.broken = false
+    Ok(nil)
+}
+
+/// Write the blocks `numbers`, as `blocks` has them changed, to the journal,
+/// each lot behind a block of tags. Gives the journal's block after them.
+fn Journal.write_blocks<D: Disk>(self, blocks: Blocks<D>, numbers: List<Int>) -> Result<Int, Str> {
+    let size = blocks.size
+    var at = self.first
+    var done = 0
+    while done < numbers.len() {
+        let count = min(self.tags_per_block(), numbers.len() - done)
+        var tags = bytes(size)
+        Header { magic: MAGIC, kind: TAGS, sequence: self.sequence }.write_to(tags, 0)
+        var place = Header.size()
+        for i in 0..count {
+            let number = numbers[done + i]
+            let same = if i > 0 { SAME } else { 0 }
+            let last = if i == count - 1 { LAST } else { 0 }
+            let escaped = if blocks.changed[number].u32_be(0) == MAGIC { ESCAPED } else { 0 }
+            Tag { block: u32(number), flags: same | last | escaped }.write_to(tags, place)
+            place += Tag.size()
+            if i == 0 {
+                tags.set_bytes(place, self.uuid)
+                place += UUID_SIZE
+            }
+        }
+        blocks.queue(self.places[at] * size, tags)?
+        for i in 0..count {
+            let to = self.places[at + 1 + i] * size
+            let number = numbers[done + i]
+            if blocks.changed[number].u32_be(0) == MAGIC {
+                var escaped = bytes(blocks.changed[number])
+                escaped.set_be(0, u32(0))
+                blocks.queue(to, escaped)?
+            } else {
+                blocks.queue(to, blocks.changed[number])?
+            }
+        }
+        at += 1 + count
+        done += count
+    }
+    Ok(at)
+}
+
+/// Finish the transactions that a crash left in the journal, and empty it. If
+/// there are none, this writes nothing, so that a disk that cannot be written
+/// can still be read.
+fn Journal.replay<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
+    let log = Log.from_bytes(self.log, 0)?
+    let features = if log.kind == LOG_2 { Features.from_bytes(self.log, 0)? } else { NO_FEATURES }
+    if log.start != 0 {
+        if features.incompat != 0 {
+            return Err("the journal has changes to replay in a form that cannot be read yet: let e2fsck do it")
+        }
+        let found = self.ended(blocks, int(log.start))?
+        // Where a block is in several transactions, the last one holds.
+        var latest: Map<Int, Int> = Map()
+        for i in 0..found.len() {
+            latest.insert(found[i].to, i)
+        }
+        for i in 0..found.len() {
+            let copy = found[i]
+            if latest[copy.to] != i {
+                continue
+            }
+            var data = read_block(blocks, self.places[copy.from])?
+            if copy.escaped {
+                data.set_be(0, MAGIC)
+            }
+            if copy.to == START / blocks.size {
+                // Until all blocks are where they belong.
+                data = recovering(data, START % blocks.size, true)
+            }
+            blocks.queue(copy.to * blocks.size, data)?
+        }
+        blocks.flush()?
+    }
+    // Linux gives an empty journal features again as it needs them.
+    if log.kind == LOG_2 {
+        NO_FEATURES.write_to(self.log, 0)
+    }
+    // A commit that failed may have left blocks with the next number. None
+    // may ever have it again, however often that happens.
+    self.sequence = self.sequence.wrapping_add(1)
+    if log.start != 0 {
+        self.write_empty(blocks)?
+    }
+    let superblock = read_bytes(blocks.disk, start: START, count: SIZE)?
+    if recovering(bytes(superblock), 0, false) != superblock {
+        write_superblock(blocks, bytes(superblock), false)?
+        blocks.flush()?
+    }
+    Ok(nil)
+}
+
+let NO_FEATURES = Features { compat: 0, incompat: 0, read_only: 0 }
+
+/// A block in the journal, and the disk's block it is to be.
+record Copy {
+    from: Int,
+    to: Int,
+    escaped: Bool,
+}
+
+/// The blocks of the transactions from the journal's block `start` on that
+/// have an end, in their order. Goes on to the number after them.
+fn Journal.ended<D: Disk>(self, blocks: Blocks<D>, start: Int) -> Result<List<Copy>, Str> {
+    if start < self.first || start >= self.places.len() {
+        return damaged()
+    }
+    var ended = []
+    var under_way = []
+    var at = start
+    // No more than the journal has: a damaged one could go round and round.
+    var left = self.places.len() - self.first
+    while left > 0 {
+        let raw = read_block(blocks, self.places[at])?
+        let header = Header.from_bytes(raw, 0)?
+        if header.magic != MAGIC || header.sequence != self.sequence {
+            break
+        }
+        at = self.after(at)
+        left -= 1
+        if header.kind == TAGS {
+            for tag in tags_in(raw)? {
+                let to = int(tag.block)
+                if !blocks.has(start: to, count: 1) && to != START / blocks.size {
+                    return damaged()
+                }
+                under_way.push(Copy { from: at, to: to, escaped: tag.flags & ESCAPED != 0 })
+                at = self.after(at)
+                left -= 1
+            }
+        } else if header.kind == END {
+            for copy in under_way {
+                ended.push(copy)
+            }
+            under_way = []
+            self.sequence = self.sequence.wrapping_add(1)
+        } else {
+            break
+        }
+    }
+    Ok(ended)
+}
+
+/// The journal's block after its block `at`, which can be its first again.
+fn Journal.after(self, at: Int) -> Int {
+    if at + 1 < self.places.len() { at + 1 } else { self.first }
+}
+
+fn tags_in(raw: Bytes) -> Result<List<Tag>, Str> {
+    var tags = []
+    var at = Header.size()
+    while at + Tag.size() <= raw.len() {
+        let tag = Tag.from_bytes(raw, at)?
+        tags.push(tag)
+        if tag.flags & LAST != 0 {
+            return Ok(tags)
+        }
+        at += Tag.size() + if tag.flags & SAME != 0 { 0 } else { UUID_SIZE }
+    }
+    damaged()
+}

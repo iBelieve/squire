@@ -1,0 +1,331 @@
+// Several patterns in one arm: characters, numbers, strings and cases.
+fn kind(c: Char) -> Str {
+    match c {
+        '+' | '-' | '*' | '/' => "operator",
+        ' ' | '\t' |
+        '\n' => "space",
+        _ => "other",
+    }
+}
+print(kind('+'), kind('/'), kind('\t'), kind('\n'), kind('é'))
+enum Op { Add, Sub, Mul, Div }
+fn binds(op: Op) -> Int {
+    match op {
+        Add | Sub => 1
+        Mul | Div => 2
+    }
+}
+print(binds(Add), binds(Sub), binds(Mul), binds(Div))
+fn small(n: Int) -> Bool { match n { 1 | 2 | -3 => true, _ => false } }
+print(small(1), small(-3), small(3))
+fn yes(s: Str) -> Bool { match s { "y" | "yes" => true, _ => false } }
+print(yes("y"), yes("yes"), yes("no"))
+print(match true { true | false => "either" })
+---
+// Within a tuple, a case or a record; and one that names what it holds.
+enum Shape { Dot, Circle(Int), Square(Int), Rect { w: Int, h: Int }, Pair(Int) }
+fn size(s: Shape) -> Int {
+    match s {
+        Dot => 0,
+        Circle(n) | Square(n) | Rect { w: n, h: 1 } | Rect { w: 1, h: n } => n,
+        Rect { w, h } => w * h,
+        Pair(1 | 2) => 12,
+        Pair(n) => -n,
+    }
+}
+print(size(Circle(3)), size(Square(4)), size(Rect { w: 5, h: 1 }), size(Rect { w: 1, h: 6 }), size(Rect { w: 2, h: 3 }))
+print(size(Dot), size(Pair(2)), size(Pair(3)))
+fn either(a: Option<Int>, b: Option<Int>) -> Str symmetric(a, b) {
+    match (a, b) {
+        (Some(x), Some(y)) => "both {x} {y}",
+        (Some(x), None) | (None, Some(x)) => "one {x}",
+        (None, None) => "none",
+    }
+}
+print(either(Some(1), Some(2)), either(Some(1), None), either(None, Some(2)), either(None, None))
+// Two names, in another order; one inside another.
+fn two(p: (Int, Int, Int)) -> Str {
+    match p {
+        (1, a, b) | (b, 1, a) => "{a} {b}",
+        (0, a, 2 | 3 | 4) => "in {a}",
+        _ => "no",
+    }
+}
+print(two((1, 5, 6)), two((7, 1, 8)), two((0, 9, 3)), two((0, 9, 4)), two((0, 9, 5)))
+fn deep(o: Option<Result<Int, Int>>) -> Int {
+    match o { Some(Ok(n) | Err(n)) => n, None => 0 }
+}
+print(deep(Some(Ok(1))), deep(Some(Err(2))), deep(None))
+// A closure keeps the names.
+fn adder(o: Result<Int, Int>) -> fn(Int) -> Int {
+    match o { Ok(n) | Err(n) => fn(m) { n + m } }
+}
+print(adder(Ok(1))(10), adder(Err(2))(10))
+// And in a while let.
+fn step(n: Int) -> Result<Int, Str> { if n < 3 { Ok(n) } else { Err("done") } }
+var n = 0
+while let Ok(0 | 1) = step(n) { n += 1 }
+print(n)
+---
+// Resources: those the fitting pattern does not name end at once, and what
+// it names with the arm.
+resource File { name: Str }
+fn File.drop(self) { print("closed {self.name}") }
+fn file(name: Str) -> File { File { name: name } }
+enum Held { One(File), Two { a: File, b: File }, Named(Str) }
+fn look(own h: Held) {
+    match h {
+        One(f) | Two { a: f, b: _ } => print("has {f.name}"),
+        Named(n) => print(n),
+    }
+    print("looked")
+}
+look(One(file("one")))
+look(Two { a: file("a"), b: file("b") })
+look(Named("none"))
+fn ignore(own h: Held) {
+    match h {
+        One(_) | Two { .. } => print("a file"),
+        Named(_) => print("a name"),
+    }
+}
+ignore(One(file("c")))
+ignore(Two { a: file("d"), b: file("e") })
+ignore(Named(""))
+// Nested, and one that fits only in part before another does.
+fn nested(own p: (Held, Held, Int)) {
+    match p {
+        (One(f) | Two { b: f, .. }, _, 1) | (_, One(f) | Two { a: f, .. }, 2) => print("{f.name}"),
+        _ => print("neither"),
+    }
+    print("end")
+}
+nested((One(file("f")), Two { a: file("g"), b: file("h") }, 1))
+nested((Two { a: file("i"), b: file("j") }, One(file("k")), 1))
+nested((Two { a: file("l"), b: file("m") }, Two { a: file("n"), b: file("o") }, 2))
+nested((One(file("p")), Named(""), 2))
+// A field is only looked at.
+resource Desk { var held: Held }
+fn Desk.show(self) {
+    match self.held { One(f) | Two { b: f, .. } => print("sees {f.name}"), Named(_) => print("sees none") }
+}
+fn round() {
+    let desk = Desk { held: Two { a: file("t"), b: file("u") } }
+    desk.show()
+    let files = [One(file("q")), Two { a: file("r"), b: file("s") }]
+    for h in files {
+        match h { One(f) | Two { a: f, b: _ } => print("sees {f.name}"), Named(_) => {} }
+    }
+}
+round()
+---
+// The names last over a wait.
+fn later(n: Int) -> Int { await yield_now(); n }
+fn sum(o: Result<Int, Int>) -> Int {
+    match o { Ok(n) | Err(n) => await later(n) + n }
+}
+print(await sum(Ok(1)), await sum(Err(2)))
+---
+// A character literal is a U8 where one is wanted.
+fn digit(b: U8) -> Bool { b >= '0' && b <= '9' }
+fn quote(b: U8) -> Str {
+    match b {
+        '"' | '\'' => "quote",
+        '\\' => "backslash",
+        0 => "zero",
+        _ => "other",
+    }
+}
+print(digit('7'), digit('x'), quote('"'), quote('\''), quote('\\'), quote(0), quote(200))
+let b: U8 = 'a'
+print(b, b == 'a', 'b' == b, b != 'a', b - 'A', 'z' - b, b | ' ')
+fn escape(b: U8) -> U8 {
+    match b {
+        'n' => '\n',
+        't' => { '\t' }
+        '0' => if digit(b) { '\0' } else { b }
+        other => other,
+    }
+}
+print(escape('n'), escape('t'), escape('0'), escape('q'))
+fn sign(negative: Bool) -> U8 { if negative { '-' } else { '+' } }
+print(sign(true), sign(false))
+fn early(b: Bool) -> U8 { if b { return '!' }; '?' }
+print(early(true), early(false))
+var out = bytes([])
+out.push('h')
+out.push('i')
+out[1] = 'o'
+let none: List<U8> = []
+let more = none + [b, 'c']
+print(more)
+print(out.utf8().unwrap_or(""))
+record Sep { by: U8 = ',' }
+print(Sep {}, Sep { by: ';' })
+var sum: U8 = 1
+sum += ' '
+print(sum)
+// Without a U8 to go by, it is a Char.
+let c = 'a'
+print(c, [c, 'b'], if true { 'x' } else { 'y' })
+print(match ("k", b) { ("k", 'a' | 'b') => "in a tuple", _ => "no" })
+---
+// Ranges of numbers and of characters.
+fn grade(n: Int) -> Str {
+    match n {
+        ..0 => "below",
+        0..50 => "low",
+        50 => "half",
+        51..=100 => "high",
+        101.. => "above",
+    }
+}
+print([-1, 0, 49, 50, 51, 100, 101].iter().map(grade).to_list())
+// Nothing is below an unsigned type's least number.
+fn sign(n: U64) -> Str { match n { ..0 => "below", 0..=9 => "low", _ => "rest" } }
+print(sign(0), sign(5), sign(0xffff_ffff_ffff_ffff))
+fn least(n: S8) -> Bool { match n { ..-128 => true, _ => false } }
+print(least(-128), least(127))
+fn around(n: Int) -> Bool { match n { -2..=2 => true, _ => false } }
+print(around(-3), around(-2), around(2), around(3))
+fn class_of(c: Char) -> Str {
+    match c {
+        '0'..='9' => "digit",
+        'a'..='z' | 'A'..='Z' | '_' => "letter",
+        ..=' ' => "space",
+        'é'.. => "wide",
+        _ => "sign",
+    }
+}
+print(class_of('0'), class_of('9'), class_of('q'), class_of('Z'), class_of('_'), class_of('\n'), class_of('+'), class_of('日'))
+fn byte(b: U8) -> Int {
+    match b {
+        '0'..='9' => 1,
+        0x80..=0xff => 2,
+        0..=47 | ':'..='~' | 0x7f => 3,
+    }
+}
+print(byte('5'), byte(200), byte('/'), byte(':'), byte(127))
+---
+// Every integer type, at its ends.
+fn u(n: U64) -> Int { match n { 0..=9 => 0, 10..=0x7fff_ffff_ffff_ffff => 1, 0x8000_0000_0000_0000.. => 2 } }
+print(u(u64(9)), u(u64(10)), u(u64(0x8000_0000_0000_0000)), u(u64(0xffff_ffff_ffff_ffff)))
+fn s(n: S8) -> Int { match n { -128..=-1 => -1, 0 => 0, 1..=127 => 1 } }
+print(s(s8(-128)), s(s8(-1)), s(s8(0)), s(s8(127)))
+fn i(n: Int) -> Int { match n { ..=-9223372036854775807 => 0, 9223372036854775807 => 1, _ => 2 } }
+print(i(-9223372036854775807 - 1), i(-9223372036854775807), i(9223372036854775807), i(0))
+print(match (Some(3), 'x') { (Some(1..=3), 'a'..='z') => "both", _ => "no" })
+---
+// ..= in a loop.
+for i in 1..=3 { print(i) }
+let last = 5
+print((1..=last).iter().sum(), 0..=2, (3..=2).iter().count())
+for i in 0..=9223372036854775807 - 1 { if i == 2 { break }; print(i) }
+let top = 9223372036854775807
+print("then")
+for i in 0..=top { print(i) }
+---
+// Guards: a condition on an arm, once its pattern fits.
+fn size(n: Int, limit: Int) -> Str {
+    match n {
+        0 => "none",
+        m if m < 0 => "below",
+        m if m < limit => "small {m}",
+        1..=100 if limit > 50 => "never",
+        _ => "big",
+    }
+}
+print(size(n: 0, limit: 10), size(n: -4, limit: 10), size(n: 3, limit: 10), size(n: 30, limit: 10))
+enum Shape { Circle(Int), Square(Int), Rect { w: Int, h: Int } }
+fn show(s: Shape) -> Str {
+    match s {
+        Circle(n) | Square(n) if n > 9 => "wide",
+        Rect { w, h } if w == h => "square {w}",
+        Circle(_) => "circle",
+        Square(_) | Rect { .. } => "corners",
+    }
+}
+print(show(Circle(10)), show(Square(12)), show(Square(2)), show(Circle(1)), show(Rect { w: 3, h: 3 }), show(Rect { w: 3, h: 4 }))
+// A guard can return, and use a closure or a name of the function's.
+fn first(xs: List<Int>, wanted: Int) -> Int {
+    for x in xs {
+        match x {
+            n if { if n < 0 { return -1 }; n == wanted } => { return 100 + n }
+            _ => {}
+        }
+    }
+    0
+}
+print(first([1, 2, 3], 2), first([1, -2, 3], 3), first([1], 5))
+fn any(o: Option<Int>, xs: List<Int>) -> Str {
+    match o { Some(n) if xs.iter().any(fn(x) { x == n }) => "in", Some(_) => "out", None => "none" }
+}
+print(any(Some(2), [1, 2]), any(Some(3), [1, 2]), any(None, []))
+---
+// A guard only looks: what is matched stays whole for the next arm.
+resource File { name: Str }
+fn File.drop(self) { print("closed {self.name}") }
+fn file(name: Str) -> File { File { name: name } }
+fn File.is(self, name: Str) -> Bool { print("is it {name}?"); self.name == name }
+fn pick(own p: (File, File)) -> Str {
+    match p {
+        (a, _) if a.is("a") => "first {a.name}",
+        (_, b) if b.is("b") => "second {b.name}",
+        (x, y) if { if x.is("x") { return "left" }; false } => "never {y.name}",
+        _ => "none",
+    }
+}
+print(pick((file("a"), file("1"))))
+print(pick((file("2"), file("b"))))
+print(pick((file("x"), file("3"))))
+print(pick((file("4"), file("5"))))
+enum Held { One(File), Two { a: File, b: File } }
+fn either(own h: Held) {
+    match h {
+        One(f) | Two { a: f, .. } if f.is("k") => print("kept {f.name}"),
+        One(_) | Two { .. } => print("left"),
+    }
+}
+either(One(file("k")))
+either(Two { a: file("k"), b: file("l") })
+either(Two { a: file("m"), b: file("n") })
+---
+// A guard that waits.
+fn later(n: Int) -> Int { await yield_now(); print("asked {n}"); n }
+fn slow(o: Option<Int>) -> Str {
+    let shown = match o {
+        Some(n) if await later(n) > 5 => "big {n}",
+        Some(n) if await later(n) > 2 => "middle {await later(n)}",
+        Some(n) => "small {n}",
+        None => "none",
+    }
+    "<{shown}>"
+}
+print(await slow(Some(9)), await slow(Some(4)), await slow(Some(1)), await slow(None))
+print(await at_once([fn() { await slow(Some(7)) }, fn() { await slow(Some(3)) }]))
+---
+// The type of a character literal comes from around it, as a number's does.
+fn after(b: U8) -> Option<U8> { match b { 'a' => Some('b'), 'z' => None, _ => Some(b + 1) } }
+print(after('a'), after('z'), after('b') == Some('c'))
+let letters: List<U8> = ['a', 'b']
+print(letters, bytes(['h', 'i']).utf8().unwrap_or(""), [u8(1), 'c'])
+let pair: (U8, Char) = ('x', 'x')
+print(pair)
+let c = 'q'
+fn is_q(b: U8) -> Bool { b == c }
+print(is_q('q'), c)
+print('a' < 'b', max('a', 'b'), ['b', 'a'].sort(), 'x'.is_ascii_digit(), int('a'), u8('a'), "{'x'}")
+print(letters.iter().map(fn(b) { b == 'a' }).to_list(), letters.iter().any(fn(b) { b > 'a' }))
+fn same<T: Eq>(a: T, b: T) -> Bool symmetric(a, b) { a == b }
+print(same('a', letters[0]), same('a', 'b'))
+var found: Option<U8> = None
+found = Some('!')
+print(found)
+fn listed(a: U8, by: U8 = ',') -> List<U8> { [a, by] }
+print(listed('a'), listed('a', by: ';'))
+// Ranges and | in an if let and a let ... else.
+fn near(o: Option<Int>) -> Str {
+    let Some(0..=99) = o else { return "far" }
+    if let Some(0..10 | 90..) = o { "edge" } else { "middle" }
+}
+print(near(Some(5)), near(Some(50)), near(Some(95)), near(Some(100)), near(None))

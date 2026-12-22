@@ -74,7 +74,7 @@ print(Point { x: 1, y: 2 }.hash(), Dot(Point { x: 1, y: 2 }).hash(), Named("a").
 let ok: Result<Int, Str> = Ok(1)
 print(ok.hash(), u8(200).hash(), u16(200).hash(), u32(200).hash(), s16(-200).hash(), s32(-200).hash())
 print(Some(3).hash() == Some(3).hash(), Some(3).hash() == Some(4).hash())
-fn same_hash<T: Hash>(a: T, b: T) -> Bool { a == b && a.hash() == b.hash() }
+fn same_hash<T: Hash>(a: T, b: T) -> Bool symmetric(a, b) { a == b && a.hash() == b.hash() }
 print(same_hash("ab", "a" + "b"), same_hash((1, 2), (2, 1)))
 ---
 // Many keys, with some taken out again.

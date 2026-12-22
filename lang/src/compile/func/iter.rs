@@ -77,12 +77,12 @@ pub(super) struct Consumer {
 /// What names mean in the code being compiled, and where `break`,
 /// `continue` and `return` go.
 pub(super) struct Ctx {
-    scopes: Vec<Vec<(Rc<str>, Binding)>>,
-    loops: Vec<(u32, u32, usize)>,
-    subst: Rc<[Ty]>,
-    effs: Rc<[bool]>,
-    ret: Ty,
-    inline: Option<Inline>,
+    pub(super) scopes: Vec<Vec<(Rc<str>, Binding)>>,
+    pub(super) loops: Vec<Loop>,
+    pub(super) subst: Rc<[Ty]>,
+    pub(super) effs: Rc<[bool]>,
+    pub(super) ret: Ty,
+    pub(super) inline: Option<Inline>,
 }
 
 /// Where `return` goes in a function compiled into its caller: the label
@@ -90,9 +90,9 @@ pub(super) struct Ctx {
 /// whose `return` ends it), and how many frames were open outside it.
 #[derive(Clone, Copy)]
 pub(super) struct Inline {
-    label: u32,
-    result: Option<u32>,
-    frames: usize,
+    pub(super) label: u32,
+    pub(super) result: Option<u32>,
+    pub(super) frames: usize,
 }
 
 /// An Iter's code being compiled for `consumer`, and the code around it.
@@ -103,7 +103,7 @@ pub(super) struct Expansion {
 
 impl FnGen {
     /// Put `ctx` in place, giving back the one it replaces.
-    fn swap_ctx(&mut self, ctx: Ctx) -> Ctx {
+    pub(super) fn swap_ctx(&mut self, ctx: Ctx) -> Ctx {
         Ctx {
             scopes: std::mem::replace(&mut self.scopes, ctx.scopes),
             loops: std::mem::replace(&mut self.loops, ctx.loops),
@@ -124,12 +124,12 @@ impl FnGen {
                 _ => Err(format!("{name} is not an Iter here")),
             },
             Expr::Call(callee, args, new) => match (&callee.node, &*new.borrow()) {
-                (Expr::Var(name), None) => self.iter_call(c, e, name, None, args),
+                (Expr::Var(name), None) => self.iter_call(c, e, name, None, &args.all()),
                 _ => Err("this call cannot make an Iter".into()),
             },
             Expr::Method(receiver, _, args, chosen) => match chosen.borrow().clone() {
-                Callee::Method(method) => self.iter_call(c, e, &method, Some(receiver), args),
-                Callee::Static(f) => self.iter_call(c, e, &f, None, args),
+                Callee::Method(method) => self.iter_call(c, e, &method, Some(receiver), &args.all()),
+                Callee::Static(f) => self.iter_call(c, e, &f, None, &args.all()),
                 _ => Err("a trait's method cannot make an Iter (not yet)".into()),
             },
             _ => Err("only a call makes an Iter".into()),
@@ -144,7 +144,7 @@ impl FnGen {
         e: &Expr,
         name: &Rc<str>,
         receiver: Option<&Expr>,
-        args: &[At<Expr>],
+        args: &[&At<Expr>],
     ) -> Result<Rc<IterCall>, String> {
         let CalleeDef {
             def,
@@ -249,18 +249,22 @@ impl FnGen {
         c: &mut Compiler,
         e: &Expr,
         f: &ClosureArg,
-        args: &[At<Expr>],
+        args: &[&At<Expr>],
     ) -> Gen {
         self.inlining("a function")?;
         let Ty::Fn(params, ret, _) = &f.ty else {
             return Err("not a function".into());
         };
         let ret = (**ret).clone();
+        // A function literal is lent what it is given: what was made just
+        // for that drops once it returns.
+        let nodes: Vec<&Expr> = args.iter().map(|arg| &arg.node).collect();
+        let temps = self.args(c, &nodes, &[])?;
         let mut scope = Vec::new();
-        for ((param, ty), arg) in f.def.params.iter().zip(params.iter()).zip(args) {
-            self.take(c, arg)?;
+        for (param, ty) in f.def.params.iter().zip(params.iter()).rev() {
             let local = self.local(c.val(ty));
             self.emit(I::LocalSet(local));
+            self.lent.insert(local);
             scope.push((param.name.clone(), Binding::Local(local)));
         }
         let _ = e;
@@ -285,6 +289,7 @@ impl FnGen {
         self.swap_ctx(outer);
         generated?;
         self.close();
+        self.drop_all(c, &temps, true)?;
         self.emit(I::LocalGet(result));
         self.inlined -= 1;
         Ok(())
@@ -449,16 +454,16 @@ impl FnGen {
         let consumed = self.enter_consumer(consumer.level);
         let others = self.expansions.split_off(consumer.level);
         let next = self.open(I::Block(BlockType::Empty));
-        self.loops.push((consumer.done, next, consumer.frames));
-        self.scopes.push(Vec::new());
-        self.emit(I::LocalGet(item));
-        let lending = std::mem::replace(&mut self.lending, true);
-        self.bind_value(c, &consumer.name, consumer.site, &consumer.item);
-        self.lending = lending;
-        let result = self.block(c, &consumer.body).and_then(|()| {
-            let ty = self.block_ty(c, &consumer.body);
-            self.discard(c, &ty)
+        self.loops.push(Loop {
+            done: consumer.done,
+            next,
+            outside: consumer.frames,
+            round: self.frames.len(),
         });
+        self.scopes.push(Vec::new());
+        // The round owns its item, unless it moves it on.
+        self.frames.push(Vec::new());
+        let result = self.round(c, &consumer, item);
         self.scopes.pop();
         self.loops.pop();
         self.close();
@@ -471,6 +476,20 @@ impl FnGen {
         Ok(())
     }
 
+    /// A round of the loop `consumer`, whose item is in the local `item`.
+    fn round(&mut self, c: &mut Compiler, consumer: &Consumer, item: u32) -> Gen {
+        // As it resumes, the round under way has its item, or moved it on.
+        self.resumable(c, false, None, |f, c| {
+            f.emit(I::LocalGet(item));
+            f.bind_value(c, &consumer.name, consumer.site, &consumer.item);
+            Ok(())
+        })?;
+        self.block(c, &consumer.body)?;
+        let ty = self.block_ty(c, &consumer.body);
+        self.discard(c, &ty)?;
+        self.close_frame(c)
+    }
+
     /// The call `e` of `name` (with `receiver` as self if it is a method),
     /// a function taking an Iter: its code, compiled here.
     pub(super) fn inline_call(
@@ -479,7 +498,7 @@ impl FnGen {
         e: &Expr,
         name: &Rc<str>,
         receiver: Option<&Expr>,
-        args: &[At<Expr>],
+        args: &[&At<Expr>],
     ) -> Gen {
         // A call making an Iter is compiled where the Iter is used: here,
         // only its arguments.
@@ -732,7 +751,7 @@ fn converts_to(f: &FnDef, captured: &[(Rc<str>, Binding)]) -> Option<Width> {
     let Expr::Call(callee, args, _) = &**e else {
         return None;
     };
-    let (Expr::Var(name), [arg]) = (&callee.node, &**args) else {
+    let (Expr::Var(name), [arg]) = (&callee.node, &*args.given) else {
         return None;
     };
     let is_param = matches!(&arg.node, Expr::Var(x) if *x == param.name);

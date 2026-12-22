@@ -1,0 +1,120 @@
+// Generated from system/storage.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change system/storage.sq and run it again.
+package squire:storage@0.1.0;
+
+/// Folders and files, as capabilities.
+///
+/// A `Folder` is a folder and everything in it, and nothing else: paths are
+/// relative, names separated by `/`, with no `.` or `..`, so none leads to
+/// its parent. It knows its name for people, never a path. Handing someone a
+/// Folder or a File is granting them that folder or file.
+///
+/// A file keeps every version saved to it: saving adds a version, and an old
+/// one can be read or made the newest again. Contents are checked against
+/// their hash when they are read.
+///
+/// Every function returns a result with a message as the error, so a caller
+/// linked to the store through the kernel gets an error, not a trap, if the
+/// store traps. Folders and files from a store that trapped are gone with
+/// it: using one fails.
+interface files {
+  /// What is in a folder: a file or another folder.
+  record entry {
+    name: string,
+    /// What the file is like; None for a folder.
+    file: option<file-info>,
+  }
+
+  record file-info {
+    /// Its size in bytes.
+    size: u64,
+    /// How many versions it has.
+    versions: u32,
+  }
+
+  /// One version of a file.
+  record version {
+    /// From 1, oldest first.
+    number: u32,
+    /// Its size in bytes.
+    size: u64,
+    /// SHA-256 of its contents, in hex.
+    hash: string,
+  }
+
+  resource folder {
+    /// Its name, for people: "Files", "Documents".
+    name: func() -> result<string, string>;
+    /// What is in it, by name.
+    entries: func() -> result<list<entry>, string>;
+    /// The folder `path` inside it.
+    open-folder: func(path: string) -> result<folder, string>;
+    /// Make the folder `path` inside it (its parent has to exist), and
+    /// return it.
+    create-folder: func(path: string) -> result<folder, string>;
+    /// The file `path` inside it, which has to exist, or is made empty if
+    /// `create`.
+    open-file: func(path: string, create: bool) -> result<file, string>;
+    /// Remove the file, or empty folder, `path`.
+    remove: func(path: string) -> result<_, string>;
+    /// Move the file `old_path` to `new_path`, both inside it.
+    rename: func(old-path: string, new-path: string) -> result<_, string>;
+  }
+
+  resource file {
+    /// Its name, for people: "note.txt".
+    name: func() -> result<string, string>;
+    /// Its newest version's contents.
+    read: func() -> result<list<u8>, string>;
+    /// Save `data`, at most 1 MiB, as its newest version, and return its
+    /// number.
+    write: func(data: list<u8>) -> result<u32, string>;
+    /// Its versions, oldest first.
+    versions: func() -> result<list<version>, string>;
+    /// The contents of version `number`.
+    read-version: func(number: u32) -> result<list<u8>, string>;
+    /// Make version `number` the newest again, as a new version, and return
+    /// the new version's number.
+    revert: func(number: u32) -> result<u32, string>;
+    /// Its labels, such as "private" for the user's content.
+    labels: func() -> result<list<string>, string>;
+  }
+}
+
+/// The zones: the system's storage, the user's content, and one private
+/// folder per app. Whoever holds this holds all of them, so the graph gives
+/// it only to trusted components (the shell, for now).
+interface zones {
+  use files.{folder};
+
+  /// The system's own storage.
+  system: func() -> result<folder, string>;
+
+  /// The user's content.
+  user: func() -> result<folder, string>;
+
+  /// The app `name`'s private storage, made if it has none yet.
+  app: func(name: string) -> result<folder, string>;
+}
+
+/// Compiled components, kept across reboots. The kernel links its compile
+/// cache to this (init's `keep-compiled`); the kernel signs what it puts here
+/// and checks what it gets back, so the store and the block driver can lose
+/// entries but not forge them.
+///
+/// Entries are written and read in parts, so that a big one never keeps the
+/// store's other callers waiting for long.
+interface compile-cache {
+  /// The part from byte `offset` on of the entry for `key` (64 hex digits):
+  /// at most 256 KiB, and empty at its end. None if there is no entry.
+  get-part: func(key: string, offset: u64) -> result<option<list<u8>>, string>;
+
+  /// Write `part` at byte `offset` of a new entry for `key`: parts in
+  /// order, starting at 0 (which starts the entry afresh), each at most
+  /// 256 KiB. The entry is not there for `get_part` until `put_done`.
+  put-part: func(key: string, offset: u64, part: list<u8>) -> result<_, string>;
+
+  /// Keep the entry for `key` whose parts were put, `size` bytes, in place
+  /// of what it had.
+  put-done: func(key: string, size: u64) -> result<_, string>;
+}

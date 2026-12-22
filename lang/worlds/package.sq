@@ -48,12 +48,31 @@ provide Points {
         Point { x: x, y: y, label: None, use: Warm }
     }
 
-    fn shift(p: Point, by: S32) -> Point {
-        Point { x: p.x + by, label: Some("moved"), ..p }
+    /// Move `p` right.
+    fn shift(p: Point, by: S32 = 1, label: Option<Str> = Some("moved")) -> Point {
+        Point { x: p.x + by, label, ..p }
+    }
+
+    /// How far apart.
+    fn apart(p: Point, q: Point) -> S32
+    symmetric(p, q) {
+        let moved = Points.shift(q, label: None)
+        print("{Points.shift(q)} {moved} {Host.many(u8(1), 0.0, None, Dot)}")
+        print("{Points.counted()} {Points.counted(xs: [])}")
+        (p.x - q.x).abs()
     }
 
     fn names(xs: List<Str>) -> List<Str> {
         Host.echo_names(xs)
+    }
+
+    /// The sum of what `xs` have, and `hue`.
+    fn counted(xs: List<(Str, U32)> = [("a", 2)], hue: (Hue, Bool) = (Cool, true)) -> (U32, (Hue, Bool)) {
+        var all = u32(0)
+        for (_, n) in xs {
+            all += n
+        }
+        (all, hue)
     }
 
     fn later(n: U32) -> U32 {
@@ -94,7 +113,7 @@ interface Archive {
     fn Shelf.new(name: Str) -> Shelf
 
     /// Put `p` on it.
-    fn Shelf.put(self, p: Point) -> Result<Nil, Str>
+    fn Shelf.put(self, p: Point, at: U32 = 0, why: Str = "{{new}}") -> Result<Nil, Str>
 
     /// Move what is on `other` here, and give both back as one.
     fn Shelf.merge(self, other: Shelf, own last: Shelf) -> Shelf
@@ -104,9 +123,10 @@ interface Archive {
     fn Shelf.all() -> List<Shelf>
 
     /// Keep `p`; whether there was room.
-    fn keep(p: Point, why: Option<Str>) -> Bool
+    fn keep(p: Point, why: Option<Str> = None) -> Bool
 
-    fn find(name: Str) -> Result<Shelf, Str>
+    fn find(name: Str, or_name: Str) -> Result<Shelf, Str>
+        symmetric(name, or_name)
 
     fn burn(own shelves: List<Shelf>)
 }

@@ -130,8 +130,8 @@ fn both(a: Int, b: Int) -> Option<Int> {
     let y = half(b)?
     Some(x + y)
 }
-print(both(4, 6))
-print(both(4, 5))
+print(both(a: 4, b: 6))
+print(both(a: 4, b: 5))
 fn takes(own a: File, n: Int) -> Int { n }
 fn try_args(n: Int) -> Option<Int> {
     Some(takes(File { name: "arg" }, half(n)?))
@@ -414,7 +414,6 @@ fn by_return(stop: Int) -> Int {
         }
         i += 1
     }
-    -1
 }
 by_break(1)
 by_break(9)
@@ -440,4 +439,75 @@ fn look(o: Option<File>) -> Str { match o { Some(f) => f.name, None => "none" } 
     let x = o
     let plain: Option<Int> = o
     print(x == plain)
+}
+---
+// Moving a resource out of a record whose fields are kept in another order
+// leaves the rest as it was: the other file still closes.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+record Entry { on: Bool, size: U8, file: File, at: Int, spare: File, low: S8 }
+fn use_up(own f: File) { print("using {f.name}") }
+{
+    let entry = Entry {
+        on: true, size: 250, file: File { name: "a" }, at: -7, spare: File { name: "b" }, low: -8,
+    }
+    print(entry.on, entry.size, entry.at, entry.low)
+    use_up(entry.file)
+    print("end")
+}
+---
+// Generic functions take resources, if their code moves each once or only
+// looks at it.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn give<T>(own x: T) -> T { x }
+fn twice<T>(own x: T) -> T { give(give(x)) }
+fn wrap<T>(own x: T) -> Option<T> { Some(x) }
+fn or_else<T>(own o: Option<T>, own other: T) -> T {
+    match o {
+        Some(x) => x,
+        None => other,
+    }
+}
+fn show<T>(x: T) -> Str { str(x) }
+fn end<T>(own _x: T) -> Nil { print("ending") }
+record Box<T> { held: T, n: Int }
+fn Box<T>.open(own self) -> T { self.held }
+fn Box<T>.look(self) -> Int { self.n }
+resource Guard<T> { held: T }
+fn Guard<T>.drop(self) -> Nil { print("guard of {self.held}") }
+fn go() {
+    let a = twice(File { name: "a" })
+    let b = or_else(wrap(File { name: "b" }), other: File { name: "other" })
+    print(show(b), a.name)
+    end(a)
+    let box = Box { held: File { name: "boxed" }, n: 3 }
+    print(box.look())
+    let out = box.open()
+    print("out {out.name}")
+    let g = Guard { held: File { name: "guarded" } }
+    print(g.held.name)
+}
+go()
+print(twice(3), wrap("s"))
+---
+// A generic resource's drop knows which of its type arguments are
+// resources, so it copies the others' values as any code does.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Pair<A, B> { file: A, n: B }
+fn Pair<A, B>.drop(self) -> Nil {
+    let ns = [self.n]
+    let same = ns
+    print(ns, same)
+    let files: List<A> = []
+    var others: List<B> = []
+    others.push(self.n)
+    print(files.len(), others)
+}
+fn pair<A, B>(own file: A, own n: B) -> Pair<A, B> { Pair { file: file, n: n } }
+{
+    let _made = Pair { file: File { name: "a" }, n: 1 }
+    let _passed = pair(File { name: "b" }, "two")
+    let _plain = pair(3, 4)
 }

@@ -32,11 +32,15 @@ pub enum MemoryKind {
     Normal = 0,
     /// Device-nGnRE: MMIO registers.
     Device = 1,
+    /// Normal memory that is not cached, where writes may be combined: a
+    /// framebuffer, which what shows it reads past the caches.
+    Uncached = 2,
 }
 
 /// MAIR_EL1 value matching [`MemoryKind`]: attribute 0 is normal write-back
-/// read/write-allocate memory (0xff), attribute 1 is Device-nGnRE (0x04).
-pub const MAIR: u64 = 0xff | (0x04 << 8);
+/// read/write-allocate memory (0xff), attribute 1 is Device-nGnRE (0x04),
+/// attribute 2 is normal non-cacheable memory (0x44).
+pub const MAIR: u64 = 0xff | (0x04 << 8) | (0x44 << 16);
 
 /// What a mapping allows. Kernel (EL1) access only; EL0 gets nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +72,12 @@ impl Permissions {
     /// MMIO registers.
     pub const DEVICE: Permissions = Permissions {
         kind: MemoryKind::Device,
+        writable: true,
+        executable: false,
+    };
+    /// A framebuffer.
+    pub const FRAMEBUFFER: Permissions = Permissions {
+        kind: MemoryKind::Uncached,
         writable: true,
         executable: false,
     };
@@ -406,10 +416,10 @@ impl<A: TableAllocator> AddressSpace<A> {
                 continue;
             }
             let base = (desc & ADDRESS_MASK) as usize & !(entry_size(level) - 1);
-            let kind = if (desc >> ATTR_INDEX_SHIFT) & 0b111 == MemoryKind::Device as u64 {
-                MemoryKind::Device
-            } else {
-                MemoryKind::Normal
+            let kind = match (desc >> ATTR_INDEX_SHIFT) & 0b111 {
+                1 => MemoryKind::Device,
+                2 => MemoryKind::Uncached,
+                _ => MemoryKind::Normal,
             };
             let perms = Permissions {
                 kind,

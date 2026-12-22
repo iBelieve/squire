@@ -1,0 +1,120 @@
+// The file system the store is in, and how it changes.
+use ext4/{Disk, Inode, Volume}
+
+/// The folder all of it is in, and the file there that says what it is.
+let FORMAT = "/squire/format"
+let FORMAT_TEXT = "squire-store 1\n"
+
+/// Compile cache entries that are not all there yet.
+pub let TMP = "/squire/tmp"
+
+let FOLDERS = [
+    "/squire/blobs",
+    "/squire/zones/system",
+    "/squire/zones/user",
+    "/squire/zones/apps",
+    "/squire/compile-cache",
+    TMP,
+]
+
+/// The store on a disk.
+pub class Store<D: Disk> {
+    disk: D,
+    var volume: Volume<D>,
+    /// Whether the disk failed as a change was made: whether the change is
+    /// there is unknown until the disk is read again.
+    var unsure: Bool,
+}
+
+/// The store on `disk`, after finishing what a crash left half done, and
+/// making its folders if they are missing.
+pub fn Store<D>.open(disk: D) -> Result<Store<D>, Str> {
+    let store = Store { disk: disk, volume: Volume.open_to_write(disk)?, unsure: false }
+    store.change(fn() {
+        for path in FOLDERS {
+            store.make_folders(path)?
+        }
+        if store.volume.find(FORMAT)? == None {
+            let _ = store.make_file(FORMAT, bytes(FORMAT_TEXT))?
+        }
+        Ok(nil)
+    })?
+    if store.contents(store.inode(FORMAT)?)? != bytes(FORMAT_TEXT) {
+        return Err("the disk has a Squire store of another version")
+    }
+    for left in store.volume.list(store.inode(TMP)?)? {
+        store.change(fn() { store.volume.remove(store.inode(TMP)?, left.name) })?
+    }
+    Ok(store)
+}
+
+/// Do `f`, which makes changes: all of them if it succeeds, or none.
+pub fn Store<D>.change<T>(self, f: fn() -> Result<T, Str>) -> Result<T, Str> {
+    self.recover()?
+    match await f() {
+        Ok(value) => {
+            self.unsure = true
+            self.volume.commit()?
+            self.unsure = false
+            Ok(value)
+        }
+        Err(why) => {
+            self.volume.abort()
+            Err(why)
+        }
+    }
+}
+
+/// After the disk failed, open the volume again: that finishes the change, or
+/// drops it, whichever the journal says.
+pub fn Store<D>.recover(self) -> Result<Nil, Str> {
+    if self.unsure {
+        self.volume = Volume.open_to_write(self.disk)?
+        self.unsure = false
+    }
+    Ok(nil)
+}
+
+/// What is at `path` on the disk.
+pub fn Store<D>.find(self, path: Str) -> Result<Option<Inode>, Str> {
+    self.recover()?
+    self.volume.find(path)
+}
+
+/// What is at `path` on the disk, or an error if nothing is.
+pub fn Store<D>.inode(self, path: Str) -> Result<Inode, Str> {
+    match self.find(path)? {
+        Some(inode) => Ok(inode),
+        None => Err("there is no such file or folder"),
+    }
+}
+
+/// All of the small file `file`.
+pub fn Store<D>.contents(self, file: Inode) -> Result<Bytes, Str> {
+    self.volume.read(file, start: 0, count: file.size)
+}
+
+/// Make the file `path` with `data` in it, in a folder that exists.
+pub fn Store<D>.make_file(self, path: Str, data: Bytes) -> Result<Inode, Str> {
+    let (folder, name) = parted(path)
+    let file = self.volume.create(self.inode(folder)?, name)?
+    self.volume.write(file, 0, data)
+}
+
+/// Make the folder `path`, and those it is in, where they are missing.
+pub fn Store<D>.make_folders(self, path: Str) -> Result<Nil, Str> {
+    var folder = self.volume.root()?
+    for name in path.split("/").iter().skip(1) {
+        folder = match self.volume.lookup(folder, name)? {
+            Some(there) => there,
+            None => self.volume.create_folder(folder, name)?,
+        }
+    }
+    Ok(nil)
+}
+
+/// The folder that `path` is in, and its name there.
+fn parted(path: Str) -> (Str, Str) {
+    let names = path.split("/")
+    (names[0..names.len() - 1].join("/"), names[names.len() - 1])
+}

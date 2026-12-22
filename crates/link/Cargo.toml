@@ -7,13 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
+spin = { version = "0.12", default-features = false, features = ["spin_mutex"] }
 squire-sched.workspace = true
 wasmtime = { workspace = true, features = ["runtime", "component-model-async"] }
 
 [dev-dependencies]
 squire-engine.workspace = true
 squire-sched.workspace = true
-wasmtime = { workspace = true, features = ["cranelift", "pulley", "std", "wat"] }
+wasmtime = { workspace = true, features = ["cranelift", "std", "wat"] }
 
 [[bench]]
 name = "copy"

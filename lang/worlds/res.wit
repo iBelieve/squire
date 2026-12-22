@@ -27,6 +27,8 @@ interface host {
   maybe: func(yes: bool) -> option<tally>;
   /// Take `ts` for good: their totals, added.
   sum: func(ts: list<tally>) -> u32;
+  /// Take `t` and its name, and give them back the other way around.
+  flip: func(t: tuple<tally, string>) -> tuple<string, tally>;
 }
 
 /// Like `squire:console/console`: `print` prints here.
@@ -56,6 +58,8 @@ interface api {
   run: func();
   /// The total of the host's `t`, lent.
   peek: func(t: borrow<tally>) -> u32;
+  /// The same, once other tasks had a turn.
+  peek-later: async func(t: borrow<tally>) -> u32;
   /// Keep the host's `t`, after adding 100: its total.
   keep: func(t: tally) -> u32;
   /// A new tally of the host's, given back to it.
