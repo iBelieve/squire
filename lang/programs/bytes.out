@@ -47,3 +47,9 @@ error: push: lists and strings can hold at most 1048576 items
 error: Bytes can hold at most 1 MiB
 ---
 error: hex: lists and strings can hold at most 1048576 items
+---
+Some("012abc6789")
+Some("c6789c6789")
+error: set_bytes: 3 bytes at 8 are not within the 10 there are
+---
+error: set_bytes: 1 bytes at -1 are not within the 2 there are
