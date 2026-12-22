@@ -1,8 +1,8 @@
 //! Devices that drivers get: a device's registers and its interrupt line,
-//! as `squire:hw/device` (`wit/hw.wit`) hands them to the one component
-//! the composition graph links to the device (milestone 8), or a virtio
-//! device, as `squire:virtio/device` (`wit/virtio.wit`) hands it out, with
-//! the kernel in charge of its queues and memory (see [`crate::virtio`]).
+//! as `squire:hw/device` (`wit/hw.wit`) hands them to the one component the
+//! composition graph links to the device, or a virtio device, as
+//! `squire:virtio/device` (`wit/virtio.wit`) hands it out, with the kernel
+//! in charge of its queues and memory (see [`crate::virtio`]).
 //!
 //! The platform says which devices there are ([`Platform::devices`]) and
 //! does the actual register access and interrupt masking ([`DeviceIo`],

@@ -1854,7 +1854,7 @@ fn fresh<T>(node: &mut Rc<T>) -> &mut T {
 }
 
 /// Reading packages from disk, for the host tools and the tests.
-#[cfg(any(test, feature = "wit"))]
+#[cfg(not(target_arch = "wasm32"))]
 mod load {
     use super::*;
     use std::fs;
@@ -2145,7 +2145,7 @@ mod load {
     }
 }
 
-#[cfg(any(test, feature = "wit"))]
+#[cfg(not(target_arch = "wasm32"))]
 pub use load::sources;
 
 #[cfg(test)]

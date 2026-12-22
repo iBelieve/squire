@@ -179,7 +179,7 @@ fn begin(request: Sent, end: U64) -> Result<Incoming, Str> {
         Some(connection) => {
             let incoming = Incoming(request.method, url, Line { connection: connection, place: places.take()? })
             match incoming.start(head, body: request.body, end) {
-                Ok(_) => { return Ok(incoming) }
+                Ok(_) => return Ok(incoming)
                 // The server may have closed the connection just as the
                 // request went out. It is sent again if no answer came, and
                 // only if twice does what once does. If the connection is
@@ -248,7 +248,6 @@ fn Incoming.next(self, end: U64) -> Result<Option<Bytes>, Str> {
         in_time(end)?
         self.receive()?
     }
-    Ok(None)
 }
 
 /// Read what comes next from the connection. If that was the end of the

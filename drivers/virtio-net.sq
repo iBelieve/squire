@@ -1,5 +1,5 @@
 // The virtio network driver, written in Squire: an ordinary untrusted
-// component, like the entropy driver (the network milestone).
+// component, like the entropy driver.
 //
 // All it gets from the kernel is the console to log on and a virtio
 // network card, which init's graph links to it (`device <- kernel
@@ -116,7 +116,7 @@ fn mac_text() -> Str {
 // if it has all there may be, the next it is done with.
 fn free_buffer() -> Result<Buffer, Str> {
     match transmitting.poll() {
-        Some(used) => { return Ok(buffer_of(used)) }
+        Some(used) => return Ok(buffer_of(used))
         None => {}
     }
     if allocated < QUEUE_SIZE {
@@ -144,7 +144,7 @@ fn arrived() -> List<Bytes> {
     for _ in 0..QUEUE_SIZE {
         match receiving.poll() {
             Some(used) => { frames = frames + frame_in(used) }
-            None => { return frames }
+            None => return frames
         }
     }
     frames

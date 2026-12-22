@@ -1,4 +1,4 @@
-//! The kernel's scheduler (milestone 6): a single-core async executor.
+//! The kernel's scheduler: a single-core async executor.
 //!
 //! Everything that runs in Squire is a task here: init, each instance that
 //! init spawns, and the kernel's own bookkeeping. A task is a Rust future.
@@ -23,9 +23,8 @@
 //! came: a component instance runs one call at a time, and callers queue
 //! for it.
 //!
-//! A [`Signal`] is how interrupts reach tasks (milestone 8): an interrupt
-//! handler raises it, and the scheduler wakes the task that waits for it on
-//! its next pass.
+//! A [`Signal`] is how interrupts reach tasks: an interrupt handler raises
+//! it, and the scheduler wakes the task that waits for it on its next pass.
 
 #![no_std]
 

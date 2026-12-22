@@ -1,9 +1,8 @@
 package squire:launch@0.1.0;
 
-/// Starting components while the system runs (the storage milestone): what
-/// lets the shell load a component from storage and run it. A capability
-/// the kernel provides, like the clock; init's graph gives it only to the
-/// shell.
+/// Starting components while the system runs: what lets the shell load a
+/// component from storage and run it. A capability the kernel provides,
+/// like the clock; init's graph gives it only to the shell.
 ///
 /// What its holder can start is limited by what its holder has: each
 /// import of a new instance is linked to whatever provides the same

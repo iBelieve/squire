@@ -1,5 +1,5 @@
 // The virtio entropy driver, written in Squire: an ordinary untrusted
-// component (the virtio foundation milestone).
+// component.
 //
 // All it gets from the kernel is the console to log on and a virtio
 // device (its `use` line: `squire:virtio/device` in wit/virtio.wit,

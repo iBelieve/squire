@@ -1,4 +1,4 @@
-//! Init: the root component (milestone 5).
+//! Init: the root component.
 //!
 //! The kernel starts init at boot, and nothing else. Init reads the
 //! composition graph (`system/boot.graph`, unless its arguments name other
@@ -17,9 +17,9 @@
 //! out its link to the console and it cannot log; in fact it cannot start,
 //! because a component only runs with every import linked.
 //!
-//! An instance can be restarted when it traps (milestone 8), a driver
-//! linked to a device, and the kernel told to keep compiled code on disk
-//! through a store (the storage milestone); see `graph`.
+//! An instance can be restarted when it traps, a driver linked to a device,
+//! and the kernel told to keep compiled code on disk through a store; see
+//! `graph`.
 //!
 //! A machine need not have every device the graph names. A driver without
 //! its device is left out, which is no failure, and so is what needs it. A
@@ -35,8 +35,8 @@
 //! component that did not load, or an instance whose links were wrong,
 //! fails too). A graph that does not parse
 //! runs no steps at all. Once a graph's last step has run, init lets go of
-//! its instances: those that were spawned keep running in tasks of their own
-//! (milestone 6), and the rest stop.
+//! its instances: those that were spawned keep running in tasks of their own,
+//! and the rest stop.
 
 mod graph;
 

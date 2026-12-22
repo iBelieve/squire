@@ -1,7 +1,7 @@
 //! Kernel links: wiring one component instance's imports to another
 //! instance's exports, with each instance in a store of its own.
 //!
-//! Squire links components in two ways (milestone 4):
+//! Squire links components in two ways:
 //!
 //! - A **fused link** composes the caller and the callee into one component
 //!   ahead of time (the compiler component's `compose`). Wasmtime then
@@ -9,23 +9,22 @@
 //!   runs, but the two share one store, so a trap in either ends both.
 //! - A **kernel link**, this crate, keeps them apart: each has its own store,
 //!   memory limit and instance state, and the kernel forwards every call.
-//!   That costs more per call, and buys the planning doc's crash decision
-//!   (milestone 8): the two survive each other's traps.
+//!   That costs more per call, and buys the planning doc's crash decision:
+//!   the two survive each other's traps.
 //!
 //! A [`Callee`] is an instance that serves calls through kernel links. Many
-//! callers can link to the same one (milestone 5: init's composition graph
-//! shares one `pong` between its callers). Each caller has its own
-//! [`Links`], holding the callees it is linked to and the resources it holds
-//! in each.
+//! callers can link to the same one (init's composition graph shares one
+//! `pong` between its callers). Each caller has its own [`Links`], holding
+//! the callees it is linked to and the resources it holds in each.
 //!
-//! Calls are async (milestone 6): each caller runs in a task of the kernel's
-//! scheduler (`squire-sched`). A callee whose functions are not async runs
-//! one call at a time. A call to one that is busy, say with another caller's
-//! call that was preempted halfway, waits its turn instead of failing; other
-//! tasks run meanwhile. A callee that exports an async function serves many
-//! calls at once (see `serve.rs`): each starts right away, and goes on as the
-//! others wait. Callers can only link to instances started before them, so
-//! calls cannot go round in a cycle and wait for each other forever.
+//! Calls are async: each caller runs in a task of the kernel's scheduler
+//! (`squire-sched`). A callee whose functions are not async runs one call at
+//! a time. A call to one that is busy, say with another caller's call that
+//! was preempted halfway, waits its turn instead of failing; other tasks run
+//! meanwhile. A callee that exports an async function serves many calls at
+//! once (see `serve.rs`): each starts right away, and goes on as the others
+//! wait. Callers can only link to instances started before them, so calls
+//! cannot go round in a cycle and wait for each other forever.
 //!
 //! While a call of a function that is not async runs, its caller waits as a
 //! whole. An async function (`async func` in WIT) is called as the

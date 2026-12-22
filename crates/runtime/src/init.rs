@@ -21,17 +21,16 @@
 //! What failed to start is as one that trapped: its users start.
 //!
 //! Init is a task on the kernel's scheduler, and so is each instance it
-//! spawns (milestone 6): `spawn` runs an instance's `run` export in a task
-//! of its own, which outlives init's handle to the instance. Every instance
-//! alive is in the kernel's registry ([`crate::instances`]), whoever
-//! started it, so names stay unique and the number of instances bounded.
+//! spawns: `spawn` runs an instance's `run` export in a task of its own,
+//! which outlives init's handle to the instance. Every instance alive is in
+//! the kernel's registry ([`crate::instances`]), whoever started it, so
+//! names stay unique and the number of instances bounded.
 //!
-//! Init also says what happens when an instance traps (milestone 8): it
-//! stays stopped, or a fresh instance of the same component, linked the
-//! same way, takes its place. Init can link a driver to a device
-//! ([`crate::devices`]), which the instance holds until it is gone. And it
-//! says where compiled components are kept across reboots (the storage
-//! milestone): `keep-compiled` names the store.
+//! Init also says what happens when an instance traps: it stays stopped, or a
+//! fresh instance of the same component, linked the same way, takes its
+//! place. Init can link a driver to a device ([`crate::devices`]), which the
+//! instance holds until it is gone. And it says where compiled components are
+//! kept across reboots: `keep-compiled` names the store.
 
 use crate::compiler::Compiler;
 use crate::instances::{Context, Loaded, Outcome, Provided, Running, short_name};

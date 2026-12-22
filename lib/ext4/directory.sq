@@ -63,7 +63,7 @@ pub fn entries(block: Bytes) -> Result<List<Entry>, Str> {
         }
         let name = match here.name(block).utf8() {
             Some(name) => name,
-            None => { return Err("a folder has a name that is not UTF-8: {here.name(block).hex()}") }
+            None => return Err("a folder has a name that is not UTF-8: {here.name(block).hex()}")
         }
         if name == "." || name == ".." {
             continue
@@ -87,6 +87,99 @@ pub fn inode_of(block: Bytes, name: Bytes) -> Result<Option<Int>, Str> {
         at = here.end
     }
     Ok(None)
+}
+
+/// The longest name, in bytes.
+let MAX_NAME = 255
+
+/// Fail unless `name` can be a file's or a folder's.
+pub fn check_name(name: Str) -> Result<Nil, Str> {
+    if name == "" || name == "." || name == ".." || name.contains("/") || name.contains("\0") {
+        return Err("'{name}' cannot be a name")
+    }
+    if name.byte_len() > MAX_NAME {
+        return Err("a name has at most {MAX_NAME} bytes")
+    }
+    Ok(nil)
+}
+
+/// How many bytes an entry takes with a name of `length`: entries start at
+/// multiples of 4.
+fn entry_size(length: Int) -> Int {
+    (Head.size() + length + 3) / 4 * 4
+}
+
+/// `block`, with an entry named `name` for `inode`; None if it has no room.
+pub fn add(own block: Bytes, name: Bytes, inode: Int, kind: Kind) -> Result<Option<Bytes>, Str> {
+    let needed = entry_size(name.len())
+    var at = 0
+    while at < block.len() {
+        let here = place(block, at)?
+        // The room after its name; all of it if it is unused.
+        let start = if here.head.inode == 0 { at } else { at + entry_size(int(here.head.name_length)) }
+        if here.end - start >= needed {
+            if start > at {
+                Head { size: u16(start - at), ..here.head }.write_to(block, at)
+            }
+            return Ok(Some(put(block, at: start, end: here.end, name, inode, kind)))
+        }
+        at = here.end
+    }
+    Ok(None)
+}
+
+/// `block`, without the entry named `name`; None if it has none.
+pub fn remove(own block: Bytes, name: Bytes) -> Result<Option<Bytes>, Str> {
+    var at = 0
+    // Where the entry before it starts.
+    var before = 0
+    while at < block.len() {
+        let here = place(block, at)?
+        if here.head.inode != 0 && here.name(block) == name {
+            if at == 0 {
+                Head { inode: 0, ..here.head }.write_to(block, 0)
+            } else {
+                // The one before it gets its room.
+                let head = Head.from_bytes(block, before)?
+                Head { size: u16(here.end - before), ..head }.write_to(block, before)
+            }
+            return Ok(Some(block))
+        }
+        before = at
+        at = here.end
+    }
+    Ok(None)
+}
+
+/// The first block, of `size` bytes, of the new folder `inode` in the folder
+/// `parent`.
+pub fn first_block(inode: Int, parent: Int, size: Int) -> Bytes {
+    let own_size = entry_size(1)
+    put(put(bytes(size), at: 0, end: own_size, bytes("."), inode, Folder), at: own_size, end: size, bytes(".."), parent, Folder)
+}
+
+/// Another block of `size` bytes, with an entry.
+pub fn next_block(name: Bytes, inode: Int, kind: Kind, size: Int) -> Bytes {
+    put(bytes(size), at: 0, end: size, name, inode, kind)
+}
+
+/// `block`, with an entry from byte `at` to `end`.
+fn put(own block: Bytes, at: Int, end: Int, name: Bytes, inode: Int, kind: Kind) -> Bytes {
+    let head = Head { inode: u32(inode), size: u16(end - at), name_length: u8(name.len()), kind: code(kind) }
+    head.write_to(block, at)
+    block.set_bytes(at + Head.size(), name)
+    block
+}
+
+fn code(kind: Kind) -> U8 {
+    match kind {
+        File => 1,
+        Folder => 2,
+        Link => 7,
+        // The disk tells devices, pipes and sockets apart. 0 is for not
+        // knowing.
+        Special => 0,
+    }
 }
 
 fn kind(code: Int) -> Kind {
@@ -133,4 +226,35 @@ test "damaged entries are an error, not an endless loop" {
         let refused = Err("the file system is damaged: a folder has a name that cannot be one")
         assert_eq(entries(entry(12, name, length: 12, code: 1)), refused)
     }
+}
+
+test "entries go where there is room, and leave it to the one before them" {
+    let block = first_block(inode: 12, parent: 2, size: 64)
+    assert_eq(inode_of(block, name: bytes("."))?, Some(12))
+    assert_eq(inode_of(block, name: bytes(".."))?, Some(2))
+    let one = add(block: bytes(block), name: bytes("abcde"), 13, File)?.unwrap_or(bytes(0))
+    // The 24 bytes that are left take a name of up to 16.
+    assert_eq(add(block: bytes(one), name: bytes("a name of 17 byte"), 14, File)?, None)
+    let two = add(block: bytes(one), name: bytes("a name of 16 byt"), 14, Folder)?.unwrap_or(bytes(0))
+    assert_eq(entries(two)?, [
+        Entry { name: "abcde", inode: 13, kind: File },
+        Entry { name: "a name of 16 byt", inode: 14, kind: Folder },
+    ])
+    assert_eq(add(block: bytes(two), name: bytes("x"), 15, File)?, None)
+    let less = remove(block: bytes(two), name: bytes("abcde"))?.unwrap_or(bytes(0))
+    assert_eq(entries(less)?, [Entry { name: "a name of 16 byt", inode: 14, kind: Folder }])
+    assert_eq(remove(block: bytes(less), name: bytes("abcde"))?, None)
+    assert(add(block: bytes(less), name: bytes("x"), 15, File)? != None, "the room is free again")
+    // The first entry has none before it.
+    var alone = remove(block: next_block(bytes("x"), 15, File, 32), name: bytes("x"))?.unwrap_or(bytes(0))
+    assert_eq(entries(alone)?, [])
+    let again = add(block: alone, name: bytes("a name of 24 bytes, whole"), 16, File)?
+    assert_eq(again, None)
+}
+
+test "what cannot be a name" {
+    for name in ["", ".", "..", "a/b", "a\0"] {
+        assert(check_name(name) != Ok(nil), name)
+    }
+    assert_eq(check_name("..."), Ok(nil))
 }

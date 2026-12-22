@@ -20,6 +20,7 @@
 //! types and their fields). Engines show them in backtraces, and printing
 //! the module as text shows them instead of indices.
 
+use super::layout::Layout;
 use super::rt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use wasm_encoder::{
@@ -33,6 +34,9 @@ pub struct ModuleBuilder {
     /// The program's types, by index from the runtime's last: reserved
     /// (`None`) until defined, so a type can refer to itself.
     types: Vec<Option<SubType>>,
+    /// The layouts of the structs whose fields are not kept as code
+    /// handles them.
+    layouts: HashMap<u32, Layout>,
     func_types: HashMap<(Vec<ValType>, Vec<ValType>), u32>,
     /// Functions: type, and body once generated.
     funcs: Vec<(u32, Option<FuncBody>)>,
@@ -63,20 +67,8 @@ struct Names {
     funcs: BTreeMap<u32, String>,
     locals: BTreeMap<u32, BTreeMap<u32, String>>,
     types: BTreeMap<u32, String>,
-    fields: BTreeMap<u32, BTreeMap<u32, String>>,
+    fields: BTreeMap<u32, Vec<String>>,
     globals: BTreeMap<u32, String>,
-}
-
-impl Names {
-    /// The runtime's field names, then the program's.
-    fn all_fields(&self) -> BTreeMap<u32, BTreeMap<u32, String>> {
-        let mut out: BTreeMap<u32, BTreeMap<u32, String>> = BTreeMap::new();
-        for &(ty, field, name) in rt::names::FIELDS {
-            out.entry(ty).or_default().insert(field, name.to_string());
-        }
-        out.extend(self.fields.clone());
-        out
-    }
 }
 
 /// Where [`ModuleBuilder::plain_func_type`]'s stand-in indices start.
@@ -91,6 +83,20 @@ impl ModuleBuilder {
 
     pub fn define_type(&mut self, index: u32, ty: SubType) {
         self.types[(index - rt::count::types) as usize] = Some(ty);
+    }
+
+    /// Define the struct type `index`, whose fields are kept as `layout`
+    /// says: final, or open to subtypes, and its supertype.
+    pub fn define_struct(&mut self, index: u32, layout: Layout, is_final: bool, supertype: Option<u32>) {
+        let fields = layout.stored().into();
+        let ty = CompositeInnerType::Struct(StructType { fields });
+        self.define_type(index, sub(ty, is_final, supertype));
+        self.layouts.insert(index, layout);
+    }
+
+    /// The layouts of the structs that have one.
+    pub fn layouts(&self) -> &HashMap<u32, Layout> {
+        &self.layouts
     }
 
     pub fn add_type(&mut self, ty: SubType) -> u32 {
@@ -255,17 +261,35 @@ impl ModuleBuilder {
         }
     }
 
-    /// Name the type `index`, and its fields (a struct's, in order).
+    /// Name the type `index`, and its fields (a struct's, in the order
+    /// the compiler lists them).
     pub fn name_type(&mut self, index: u32, name: impl Into<String>, fields: &[&str]) {
         self.names.types.insert(index, name.into());
         if !fields.is_empty() {
-            let fields = (0..).zip(fields.iter().map(|f| f.to_string())).collect();
+            let fields = fields.iter().map(|f| f.to_string()).collect();
             self.names.fields.insert(index, fields);
         }
     }
 
     pub fn name_global(&mut self, index: u32, name: impl Into<String>) {
         self.names.globals.insert(index, name.into());
+    }
+
+    /// The runtime's field names, then the program's, where its structs
+    /// have those fields.
+    fn all_fields(&self) -> BTreeMap<u32, BTreeMap<u32, String>> {
+        let mut out: BTreeMap<u32, BTreeMap<u32, String>> = BTreeMap::new();
+        for &(ty, field, name) in rt::names::FIELDS {
+            out.entry(ty).or_default().insert(field, name.to_string());
+        }
+        for (&ty, names) in &self.names.fields {
+            let names = names.iter().enumerate().map(|(i, name)| {
+                let at = self.layouts.get(&ty).map_or(i as u32, |layout| layout.at(i));
+                (at, name.clone())
+            });
+            out.insert(ty, names.collect());
+        }
+        out
     }
 
     /// The name section: the runtime's names and the program's, for the
@@ -313,7 +337,7 @@ impl ModuleBuilder {
         section.types(&map(rt_names(rt::names::TYPES).chain(own(&self.names.types))));
         section.globals(&map(own(&self.names.globals)));
         section.data(&map(rt_datas.chain(texts)));
-        section.fields(&indirect(&self.names.all_fields()));
+        section.fields(&indirect(&self.all_fields()));
         section.tags(&map(rt_names(rt::names::TAGS)));
         section
     }

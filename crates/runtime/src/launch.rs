@@ -1,7 +1,6 @@
 //! The launcher: starting components while the system runs, for whoever
-//! init's graph gives it to (`squire:launch/launcher` in
-//! `wit/launch.wit`; the storage milestone). It is how the shell runs a
-//! component it loaded from storage.
+//! init's graph gives it to (`squire:launch/launcher` in `wit/launch.wit`).
+//! It is how the shell runs a component it loaded from storage.
 //!
 //! A launcher can only pass on what its holder was given: each import of
 //! an instance it starts is linked to whatever provides the same interface

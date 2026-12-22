@@ -713,7 +713,7 @@ expected_demos=(
     "[init] following system/tests/no-console.graph"
     "[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0"
     "[init] line 7: the instance hello did not start"
-    # The same composition again: found in the compile cache (milestone 7).
+    # The same composition again: found in the compile cache.
     "[init] following system/tests/cache.graph"
     "wasm: composing ping+pong on the device (fused links)"
     "wasm: ping+pong ("
@@ -1075,9 +1075,9 @@ wasm: init failed: 2 steps failed"
     # ping+pong, composed twice, came from the compile cache the second time.
     grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{12}\)" <<<"$serial" ||
         fail "expected ping+pong from the compile cache"
-    # The milestone 6 check: with init done, both spinners kept counting, each
-    # printing a line about once a second, though neither ever waits. Their
-    # counts only go up.
+    # With init done, both spinners kept counting, each printing a line
+    # about once a second, though neither ever waits. Their counts only go
+    # up.
     grep -qE "^ran [0-9]+s after init \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
         fail "expected the kernel to count preemptions after init"
     after_init=$(sed -n '/^wasm: init failed: /,$p' <<<"$serial")
@@ -1105,8 +1105,8 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
 [init] line 58: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
 [init] line 62: fetch failed: elsewhere.test is not granted
-wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
-[init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
+wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
+[init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
 wasm: alarm trapped: wasm trap: wasm \`unreachable\` instruction executed
 wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 17: unreachable failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
