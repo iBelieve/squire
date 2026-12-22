@@ -16,7 +16,7 @@
 //! | Char | i32, its code point |
 //! | Str | a GC array of UTF-8 bytes |
 //! | Bytes | a GC struct: its length, and a GC array of bytes with room for more |
-//! | `List<T>` | a GC struct: its length, and a GC array with room for more |
+//! | `List<T>` | a GC struct: its length, and a GC array with room for more; small integers take only their own size in it (`List<U16>` has an array of i16) |
 //! | a function value | a GC struct with a typed function reference and how it prints, and a subtype per closure holding what it captured |
 //! | a record | a GC struct |
 //! | an enum, Option, Result | a GC struct holding a tag, and a subtype for each case that holds a value |
@@ -65,7 +65,7 @@ use crate::ast::{Block, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, U
 use crate::check::{Body, Checker, Recorded, replace_params};
 use crate::parser::parse;
 use crate::session::PRELUDE;
-use crate::types::{Eff, Ty};
+use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
 use module::{FuncBody, ModuleBuilder, sub};
 use std::collections::{HashMap, HashSet};
@@ -1088,18 +1088,25 @@ impl<'a> Compiler<'a> {
                     list: rt::ty::list_str,
                     array: rt::ty::arr_str,
                 },
-                // Sized integers are i64s too.
-                Ty::Int | Ty::Sized(_) => Lowered::List {
+                Ty::Sized(Width::U8 | Width::S8) => Lowered::List {
+                    list: rt::ty::list_8,
+                    array: rt::ty::bytes,
+                },
+                Ty::Sized(Width::U16 | Width::S16) => Lowered::List {
+                    list: rt::ty::list_16,
+                    array: rt::ty::arr_16,
+                },
+                Ty::Char | Ty::Sized(Width::U32 | Width::S32) => Lowered::List {
+                    list: rt::ty::list_32,
+                    array: rt::ty::arr_32,
+                },
+                Ty::Int | Ty::Sized(Width::U64 | Width::S64) => Lowered::List {
                     list: rt::ty::list_int,
                     array: rt::ty::arr_int,
                 },
                 Ty::Float => Lowered::List {
                     list: rt::ty::list_float,
                     array: rt::ty::arr_float,
-                },
-                Ty::Char => Lowered::List {
-                    list: rt::ty::list_char,
-                    array: rt::ty::arr_char,
                 },
                 item => {
                     let list = self.m.reserve_type();
