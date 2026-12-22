@@ -374,8 +374,8 @@ struct Guest {
     /// Set when someone stops it: the next timer tick while it runs traps
     /// it.
     stop: Arc<core::sync::atomic::AtomicBool>,
-    /// Who provides each of its optional imports.
-    optional: Vec<(String, instances::Provided)>,
+    /// Its optional imports, and whether each was there as it started.
+    optional: Vec<(String, bool)>,
     /// Its launcher, if it is linked to one.
     launcher: Option<launch::Launcher>,
 }
@@ -491,29 +491,25 @@ fn link_optional(linker: &mut Linker<Guest>) -> Result<()> {
         |store: wasmtime::StoreContextMut<'_, Guest>, (name,): (String,)| {
             let optional = &store.data().optional;
             let import = optional.iter().find(|(import, _)| *import == name);
-            Ok((import.is_none_or(|(_, provider)| provider.is_available()),))
+            Ok((import.is_none_or(|(_, there)| *there),))
         },
     )
 }
 
-/// Link the import `name` to `device`, which is in `slot` of the guest's, in
-/// `linker`: `squire:hw/device` or `squire:virtio/device`, whichever the
-/// device provides.
+/// Link the import `name`, of `interface`, to the device in `slot` of the
+/// guest's, in `linker`: `squire:hw/device` or `squire:virtio/device`.
 fn link_to_device(
     linker: &mut Linker<Guest>,
     name: &str,
-    device: &devices::Device,
+    interface: &str,
     slot: devices::Slot,
 ) -> Result<()> {
     use capabilities::named_imports::squire::{hw, virtio};
     let linker = &mut linker.instance(name)?;
-    match device.kind {
-        devices::Kind::Registers { .. } => {
-            hw::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
-        }
-        devices::Kind::Virtio { .. } => {
-            virtio::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
-        }
+    match interface {
+        DEVICE => hw::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g),
+        VIRTIO_DEVICE => virtio::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g),
+        _ => bail!("no device provides {interface}"),
     }
 }
 

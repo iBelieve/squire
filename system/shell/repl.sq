@@ -22,7 +22,11 @@ pub enum Entered {
 }
 
 pub fn Conversation.open() -> Result<Conversation, Str> {
-    Ok(Conversation { session: Repl.open()?, pending: "" })
+    Ok(Conversation { session: new_session()?, pending: "" })
+}
+
+fn new_session() -> Result<Session, Str> {
+    if available Repl { Repl.open() } else { Err("the Squire language is not on this machine") }
 }
 
 /// `sq> `, or for more lines of unfinished code, `..> `.
@@ -59,7 +63,7 @@ pub fn Conversation.enter(self, line: Str) -> Entered {
 // The language component failed, for the reason `why`: open a new session.
 fn Conversation.start_again(self, why: Str) -> Entered {
     let gone = "the language component failed ({why}); your definitions are gone"
-    match Repl.open() {
+    match new_session() {
         Ok(session) => {
             self.session = session
             Show([gone, "started a new session"])

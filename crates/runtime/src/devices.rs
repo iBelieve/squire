@@ -250,6 +250,12 @@ fn check_write(device: &Device, register: &Register, value: u32) -> Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot(pub(crate) u32);
 
+impl Slot {
+    /// That of a device the machine does not have, which its driver can do
+    /// without: every use of it traps.
+    pub(crate) const NONE: Slot = Slot(u32::MAX);
+}
+
 /// What `mmio.registers` handles stand for (in the guest's store data).
 pub struct Registers;
 

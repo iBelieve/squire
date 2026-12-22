@@ -4,7 +4,7 @@
 //! ([`component`]).
 
 use crate::abi::{AbiType, TypeDef, note_case_fields};
-use crate::ast::{Block, Holds, StmtKind, TypeBody};
+use crate::ast::{AVAILABLE, Block, Holds, StmtKind, TypeBody};
 use crate::module::{
     CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, Use, field_name,
     param_name, type_name, value_name,
@@ -13,6 +13,7 @@ use crate::package::{Calls, Source, Wrong};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use wit_parser::{
     FunctionKind, InterfaceId, PackageId, Resolve, Type, TypeDefKind, TypeId, WorldItem, WorldKey,
 };
@@ -87,17 +88,6 @@ fn world_of(
                     return Err(format!(
                         "world {name}: its import {} has to say what it is for, such as `@external-id(\"{example}\")`",
                         resolve.name_world_key(key)
-                    ));
-                }
-            }
-            for (key, item) in &resolve.worlds[named].imports {
-                if let WorldItem::Interface { id, .. } = item
-                    && is_optional(item)
-                    && let Some(function) = cannot_fail(&resolve, *id)
-                {
-                    return Err(format!(
-                        "world {name}: its import {} cannot be optional: {function} returns no result with a string as its error, or none, so it cannot say that nothing is there",
-                        resolve.name_world_key(key),
                     ));
                 }
             }
@@ -283,36 +273,6 @@ fn is_optional(item: &WorldItem) -> bool {
     lines.any(|line| line.trim() == OPTIONAL)
 }
 
-/// The first function of `iface` that could not tell its caller that nothing
-/// provides it: it does not return a `result` whose error is a `string` or
-/// nothing. A resource's methods do not count: with no provider, nobody has
-/// a resource. (The kernel checks the same, `squire_link::cannot_fail`.)
-fn cannot_fail(resolve: &Resolve, iface: InterfaceId) -> Option<&str> {
-    let can = |f: &wit_parser::Function| {
-        let mut ty = f.result.as_ref();
-        while let Some(Type::Id(id)) = ty {
-            match &resolve.types[*id].kind {
-                TypeDefKind::Type(alias) => ty = Some(alias),
-                TypeDefKind::Result(result) => {
-                    let mut err = result.err.as_ref();
-                    while let Some(Type::Id(id)) = err
-                        && let TypeDefKind::Type(alias) = &resolve.types[*id].kind
-                    {
-                        err = Some(alias);
-                    }
-                    return matches!(err, None | Some(Type::String));
-                }
-                _ => return false,
-            }
-        }
-        false
-    };
-    let mut functions = resolve.interfaces[iface].functions.values();
-    functions
-        .find(|f| !matches!(f.kind, FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)) && !can(f))
-        .map(|f| f.item_name())
-}
-
 /// The interfaces that `roots` take types from, and those that these do, and
 /// so on, with `roots`.
 fn with_deps(resolve: &Resolve, roots: impl Iterator<Item = InterfaceId>) -> HashSet<InterfaceId> {
@@ -450,15 +410,6 @@ fn file_world(
                 "{} has to say what it is for: add `for` and an ID to a use line of its own, such as `use {} for \"{example}\"`",
                 one.path(name),
                 one.path(name)
-            )));
-        }
-        if one.optional
-            && let Some(function) = cannot_fail(resolve, iface)
-        {
-            return Err(at(format!(
-                "{} cannot be optional: its {} does not return a Result whose error is a Str or nothing, so it could not say that nothing is there",
-                one.path(name),
-                value_name(function)?
             )));
         }
         let path = path(resolve, id, name);
@@ -786,10 +737,17 @@ fn unused_in(file: &Calls, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
     };
     // What only a test calls, the component does not need.
     let program = crate::export::program_tokens(&file.code).unwrap_or_default();
+    // `Clock.now()`, or `available Clock`.
+    fn names<'a>(first: &'a Tok, second: &'a Tok) -> Option<&'a Rc<str>> {
+        match (first, second) {
+            (Tok::Ident(ty), Tok::Dot) => Some(ty),
+            (Tok::Ident(word), Tok::Ident(ty)) if &**word == "available" => Some(ty),
+            _ => None,
+        }
+    }
     let called = |ty: &str| {
-        program
-            .windows(2)
-            .any(|w| matches!(&w[0].tok, Tok::Ident(name) if **name == *ty) && w[1].tok == Tok::Dot)
+        let mut pairs = program.windows(2);
+        pairs.any(|w| names(&w[0].tok, &w[1].tok).is_some_and(|name| **name == *ty))
     };
     for one in &file.uses {
         for (name, alias) in &one.interfaces {
@@ -821,7 +779,7 @@ fn unused_in(file: &Calls, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
         })
     };
     for w in tokens.windows(2) {
-        let (Tok::Ident(ty), Tok::Dot) = (&w[0].tok, &w[1].tok) else {
+        let Some(ty) = names(&w[0].tok, &w[1].tok) else {
             continue;
         };
         if imported.iter().any(|i| **i == **ty) || defined(ty) {
@@ -1056,7 +1014,7 @@ pub fn describe_as(
                 names.lifecycle = Some(format!("{module}#start"));
                 continue;
             }
-            // What `is_available` asks: not the file's to call.
+            // What `available Clock` asks: not the file's to call.
             if imports && module.split('@').next() == Some(LINK) {
                 continue;
             }
@@ -1064,14 +1022,15 @@ pub fn describe_as(
             if imports
                 && is_optional(item)
                 && let Some(name) = &interface
-                && funcs.iter().any(|f| f.kind.resource().is_none())
-                && !funcs.iter().any(|f| f.name == "is-available")
+                && funcs
+                    .iter()
+                    .any(|f| !matches!(f.kind, FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)))
                 && let Some(link) = &link
             {
                 desc.optional.push((name.clone(), module.clone()));
                 desc.imports.push(Func {
                     interface: Some(name.clone()),
-                    name: "is_available".into(),
+                    name: AVAILABLE.into(),
                     params: vec![AbiType::String],
                     names: vec!["name".into()],
                     notes: Notes::default(),

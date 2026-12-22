@@ -21,11 +21,25 @@
 //! an interface it does not use.
 //!
 //! `use optional` is for an interface the file can do without. The
-//! component starts where nothing provides it, and its calls return errors,
-//! so each of the interface's functions has to return a `Result` whose error
-//! is a `Str` or nothing. `Entropy.is_available()` asks whether it is there,
-//! to offer only what works. Without `optional`, the component needs a
-//! provider to start.
+//! component starts where nothing provides it, and `available Clock` says
+//! whether it is there, which stays as it is while the component runs. The
+//! checker sees that the file asks before it calls the interface: in an `if
+//! available Clock { ... }`, after an `if !available Clock { return ... }`,
+//! or in a function that `requires Clock`, which only such code can call.
+//! Without `optional`, the component needs a provider to start.
+//!
+//! ```text
+//! use optional squire:clock/Clock
+//!
+//! fn stamp() -> Str requires Clock {
+//!     "at {Clock.now()}"
+//! }
+//!
+//! fn run(_args: List<Str>) -> Result<Nil, Str> {
+//!     if available Clock { print(stamp()) }
+//!     Ok(nil)
+//! }
+//! ```
 //!
 //! ```text
 //! use squire:todo/Todos
@@ -92,7 +106,7 @@ use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::{Scheme, Ty, Width};
 use crate::value::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -276,8 +290,7 @@ pub enum FuncKind {
     Static(u32),
     /// An imported resource's `drop`: the handle's `[resource-drop]`.
     Drop(u32),
-    /// `Entropy.is_available()`, of an interface the file can do without:
-    /// a call of [`LINK`] with the import's name, its one parameter in WIT.
+    /// `available Clock`, of an interface the file can do without: a call of [`LINK`] with the import's name, its one parameter in WIT.
     Available,
 }
 
@@ -474,14 +487,14 @@ pub struct Use {
     /// checks before the file's code runs.
     pub external_id: Option<String>,
     /// Whether the file can do without them (`use optional`): it runs where
-    /// nothing provides them, and its calls of them return errors.
+    /// nothing provides them, and asks before it calls them.
     pub optional: bool,
     /// Its line, from 1.
     pub line: usize,
 }
 
 /// The interface that says whether an optional import is there, which an
-/// interface's `is_available` asks.
+/// `available Clock` asks.
 pub const LINK: &str = "squire:link/optional";
 
 impl Use {
@@ -1105,6 +1118,33 @@ impl Descriptor {
         }
     }
 
+    /// The function with which a fake of the optional `interface` says
+    /// whether it is there, `fn available() -> Bool`; without it, it is. None
+    /// if that is a function of the interface.
+    fn fake_says(&self, interface: &str) -> Option<String> {
+        let says = format!("{}.available", type_name(interface));
+        let taken = self.imports.iter().any(|f| self.import_name(f) == says);
+        (!taken).then_some(says)
+    }
+
+    /// The functions that call an interface the file can do without, each
+    /// with the interface. (A resource's methods need no provider: whoever
+    /// has the resource got it from one.)
+    fn optional_functions(&self) -> BTreeMap<Rc<str>, Rc<str>> {
+        let calls = |f: &&Func| {
+            matches!(
+                f.kind,
+                FuncKind::Free | FuncKind::Constructor(_) | FuncKind::Static(_)
+            )
+        };
+        let functions = self.imports.iter().filter(calls).filter_map(|f| {
+            let interface = f.interface.as_ref()?;
+            let optional = self.optional.iter().any(|(name, _)| name == interface);
+            optional.then(|| (self.import_name(f).into(), type_name(interface).into()))
+        });
+        functions.collect()
+    }
+
     /// Whether one of `fakes` stands in for the import `func`. With a
     /// resource goes its drop: the fake's resource has its own, or none.
     fn is_faked(&self, func: &Func, fakes: &[Faked]) -> bool {
@@ -1186,8 +1226,13 @@ impl Descriptor {
                 && interfaces.insert(interface.clone())
             {
                 let ty = type_name(interface);
-                taken(&ty)?;
-                _ = writeln!(out, "record {ty} {{}}");
+                // An interface of one resource, both of one name.
+                let resource = |def: &TypeDef| matches!(def, TypeDef::Resource { .. }) && def.name() == ty;
+                let free = |f: &Func| f.kind == FuncKind::Free && f.interface.as_ref() == Some(interface);
+                if self.imports.iter().any(free) || !self.types.iter().any(resource) {
+                    taken(&ty)?;
+                    _ = writeln!(out, "record {ty} {{}}");
+                }
             }
             if self.is_faked(func, fakes) {
                 continue;
@@ -1195,9 +1240,22 @@ impl Descriptor {
             if let (Some(interface), FuncKind::Available) = (&func.interface, func.kind) {
                 let import = self.optional.iter().find(|(name, _)| name == interface);
                 let (_, import) = import.ok_or("an optional import without a name")?;
+                let says = self.fake_says(interface);
+                let there = match (
+                    fakes.iter().find(|f| *f.name == *type_name(interface)),
+                    self.source.is_for_tests(),
+                ) {
+                    (Some(fake), _) if fake.fns.iter().any(|(name, _)| Some(&**name) == says.as_deref()) => {
+                        format!("{}()", says.expect("a name"))
+                    }
+                    (Some(_), _) => "true".into(),
+                    // Nothing is there in a test but what it has fakes of.
+                    (None, true) => "false".into(),
+                    (None, false) => format!("{HOST}({index}, 0, {import:?})"),
+                };
                 _ = writeln!(
                     out,
-                    "fn {}.{}() -> Bool {{ {HOST}({index}, 0, {import:?}) }}",
+                    "fn {}.{}() -> Bool {{ {there} }}",
                     type_name(interface),
                     func.name
                 );
@@ -1585,6 +1643,12 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
     for func in &desc.exports {
         let name = desc.export_name(func);
         let is_static = desc.export_is_static(func);
+        let requires = checker.globals().get(&*name).and_then(|g| g.requires.first());
+        if let Some(interface) = requires {
+            return Err(Found::Message(format!(
+                "type error: the world exports {name}, which any component can call, so it cannot have requires: ask inside it, with if available {interface} {{ ... }}"
+            )));
+        }
         let Some(misfit) = misfit(desc, checker, func, &name, is_static) else {
             continue;
         };
@@ -1689,6 +1753,19 @@ fn wrong_fakes(desc: &Descriptor, fakes: &[Faked]) -> Vec<(Pos, String)> {
                 format!("a fake stands in for an interface the file uses, and it uses no {name}"),
             ));
             continue;
+        }
+        let says = fake.fns.iter().find(|(f, _)| {
+            let optional = desc.optional.iter().find(|(i, _)| type_name(i) == **name);
+            optional.and_then(|(i, _)| desc.fake_says(i)).as_deref() == Some(&**f)
+        });
+        if let Some((_, pos)) = says
+            && !fake.says_available
+        {
+            wrong.push((
+                *pos,
+                "the fake's available says whether the interface is there: fn available() -> Bool { ... }"
+                    .into(),
+            ));
         }
         for ty in &fake.types {
             let of_world = desc.types.iter().find(|t| t.name() == &*ty.name);
@@ -1926,6 +2003,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
     for (block, text, what) in parts {
         if what.is_empty() {
             checker.private = std::mem::take(&mut private);
+            checker.optional = desc.optional_functions();
         }
         checker.host_lines = match what {
             "" => IMPORTS_LINE..u32::MAX,

@@ -2,9 +2,7 @@
 //! model's text format: a provider exporting `test:link/api` and a caller
 //! importing it.
 
-use squire_link::{
-    Callee, Cleanups, Links, MAX_CALLS, MAX_HANDLES, ProviderId, Restarted, Supervisor, cannot_fail,
-};
+use squire_link::{Callee, Cleanups, Links, MAX_CALLS, MAX_HANDLES, ProviderId, Restarted, Supervisor};
 use squire_sched::{Clock, Handle, Scheduler};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -775,30 +773,6 @@ fn an_empty_place_is_type_checked() -> Result<()> {
         );
         Ok(())
     })
-}
-
-#[test]
-fn functions_that_cannot_fail_are_found() -> Result<()> {
-    let engine = engine();
-    let find = |imports: &str| {
-        let caller = Component::new(&engine, caller(imports, "", ""))?;
-        Ok::<_, wasmtime::Error>(cannot_fail(&caller, API))
-    };
-    let results = r#"
-        (export "try-add" (func (param "a" u32) (param "b" u32) (result (result u32 (error string)))))
-        (export "maybe-boom" (func (result (result))))"#;
-    assert_eq!(find(results)?, None);
-    // A method needs a resource, which only a running callee gives out.
-    let method = r#"(export "[method]counter.get" (func (param "self" (borrow $counter)) (result u32)))"#;
-    assert_eq!(find(&format!("{results} {method}"))?, None);
-    let constructor = r#"(export "[constructor]counter" (func (param "start" u32) (result (own $counter))))"#;
-    assert_eq!(
-        find(&format!("{results} {constructor}"))?.as_deref(),
-        Some("[constructor]counter")
-    );
-    let one = format!(r#"{results} (export "boom" (func))"#);
-    assert_eq!(find(&one)?.as_deref(), Some("boom"));
-    Ok(())
 }
 
 #[test]

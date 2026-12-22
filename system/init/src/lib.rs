@@ -24,11 +24,12 @@
 //! A machine need not have every device the graph names. A driver without
 //! its device is left out, which is no failure, and so is what needs it. A
 //! component that can do without another says that the import is optional: it
-//! starts all the same, and its calls return errors. The network stack does
+//! starts all the same, and asks whether it is there. The network stack does
 //! so for its driver, so a machine with no network card has everything
 //! above the stack, and its shell's `fetch` says why it cannot.
 //! An instance that fails to start is as one that trapped: its step failed,
-//! but what uses it starts, and gets errors. Steps that run or use an
+//! but what uses it starts. Its calls fail, unless the import is optional:
+//! then it is not there. Steps that run or use an
 //! instance that was left out are left out too.
 //!
 //! A step that fails is reported and the others still run (one that names a

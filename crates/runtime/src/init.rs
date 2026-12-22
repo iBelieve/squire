@@ -15,10 +15,11 @@
 //!
 //! A link can lead to an instance that is not there, though: the machine
 //! lacks the device it drives, or it failed to start. Its place is empty
-//! ([`squire_link::Callee::empty`]), and calls to it return errors. What
+//! ([`squire_link::Callee::empty`]), and calls to it fail. What
 //! needs one that the machine cannot have is left out too, unless its import
 //! says that it is optional. Such an import can also be linked to nothing.
-//! What failed to start is as one that trapped: its users start.
+//! What failed to start is as one that trapped: its users start, and those
+//! that say it is optional find that it is not there.
 //!
 //! Init is a task on the kernel's scheduler, and so is each instance it
 //! spawns: `spawn` runs an instance's `run` export in a task of its own,

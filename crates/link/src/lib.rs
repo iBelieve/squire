@@ -44,10 +44,9 @@
 //!
 //! A link is to a callee's place, which can be empty from the start
 //! ([`Callee::empty`]): the machine lacks the device it drives, say. Calls
-//! then fail as they do after a trap, so a caller that uses functions with
-//! such results can run without it ([`cannot_fail`] finds the others). An
-//! import that no callee provides at all is linked to nothing
-//! ([`Links::link_nothing`]), which fails the same way.
+//! then fail as they do after a trap. An import that no callee provides at
+//! all is linked to nothing ([`Links::link_nothing`]), which fails the same
+//! way. A caller that is to run without either asks before it calls.
 //!
 //! The caller imports an interface; [`Links::link`] defines each function in
 //! it, in the caller's [`Linker`], as a call to the function of the same
@@ -550,27 +549,6 @@ impl ErrorResult {
             Some(_) => None,
         }
     }
-}
-
-/// The first function of `component`'s import `name` that cannot tell its
-/// caller that a call failed, if there is one: it does not return a `result`
-/// whose error is a `string` or nothing. Linked to nothing, or to a callee
-/// with nothing in it ([`Callee::empty`]), calling it traps. A resource's
-/// methods do not count: no one has a resource of what is not there.
-pub fn cannot_fail(component: &Component, name: &str) -> Option<String> {
-    let engine = component.engine();
-    let component = component.component_type();
-    let ComponentItem::ComponentInstance(import) = component.get_import(engine, name)?.ty else {
-        return None;
-    };
-    import.exports(engine).find_map(|(name, item)| match item.ty {
-        ComponentItem::ComponentFunc(ty)
-            if !name.starts_with("[method]") && ErrorResult::of(&ty).is_none() =>
-        {
-            Some(name.into())
-        }
-        _ => None,
-    })
 }
 
 /// Fail a call with `message`: as an error result if the function has one

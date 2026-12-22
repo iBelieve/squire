@@ -126,7 +126,7 @@ world tester {
 /// One that a file can do without: each function can say that nothing is
 /// there.
 interface spare {
-  ask: func() -> result<u32, string>;
+  ask: func() -> u32;
 }
 
 /// Another, with another interface's types.
@@ -134,7 +134,7 @@ interface absent {
   use types.{color};
 
   paint: func(c: color) -> result<_, string>;
-  clear: func() -> result;
+  clear: func();
 }
 
 interface swapper {

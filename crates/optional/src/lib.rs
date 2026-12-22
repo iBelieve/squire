@@ -1,5 +1,8 @@
 //! Which of its imports a component can do without, such as entropy: it
-//! starts where nothing provides them, and its calls to them return errors.
+//! starts where nothing provides them. Its calls to them fail then: with an
+//! error if they return a `result` whose error is a `string` or nothing, and
+//! else with a trap, so it asks first (`squire:link/optional`), as Squire's
+//! compiler checks.
 //!
 //! WIT has no way to say it, so the component has a custom section
 //! ([`SECTION`]) that names them, each name on a line of its own. The

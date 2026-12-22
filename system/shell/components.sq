@@ -140,6 +140,9 @@ pub fn build(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     if args[0] != "build" || args.len() < 2 || args.len() > 3 {
         return Err("takes nothing (for the REPL), or build FILE.sq [OUT.wasm]")
     }
+    if !available Compiler {
+        return Err("the Squire compiler is not on this machine")
+    }
     let source = args[1]
     let out = args.get(2).unwrap_or(wasm_name(source))
     match place.open_file(source, false)?.read()?.utf8() {

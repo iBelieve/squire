@@ -4,10 +4,11 @@ package squire:link@0.1.0;
 /// any component that imports it, with no link to say so: it tells nothing
 /// about anyone else.
 interface optional {
-  /// Whether something that provides the component's import `name` is there
-  /// now, such as `squire:random/entropy@0.1.0`: calls to it can work. One
-  /// that is there can still trap, so the answer is for choosing what to
-  /// offer, not for leaving out what to do about an error. Always true for
-  /// an import that is not optional.
+  /// Whether something provided the component's import `name`, such as
+  /// `squire:random/entropy@0.1.0`, as this instance started. The answer is
+  /// the same for as long as it runs, so asking once is enough. If it is
+  /// false, calls of the import fail: ask before them. What is there can
+  /// still trap later, as any provider can. Always true for an import that
+  /// is not optional.
   is-available: func(name: string) -> bool;
 }

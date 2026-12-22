@@ -29,10 +29,10 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     for item in Todos.all()? {
         print(show(item))
     }
-    print("entropy is there: {Entropy.is_available()}")
-    match Entropy.read(u32(4)) {
-        Ok(_) => print("some entropy"),
-        Err(e) => print("no entropy: {e}"),
+    if available Entropy {
+        print("{Entropy.read(u32(4))?.len()} random bytes")
+    } else {
+        print("no entropy")
     }
     Ok(nil)
 }
