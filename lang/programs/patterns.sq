@@ -323,3 +323,9 @@ found = Some('!')
 print(found)
 fn listed(a: U8, by: U8 = ',') -> List<U8> { [a, by] }
 print(listed('a'), listed('a', by: ';'))
+// Ranges and | in an if let and a let ... else.
+fn near(o: Option<Int>) -> Str {
+    let Some(0..=99) = o else { return "far" }
+    if let Some(0..10 | 90..) = o { "edge" } else { "middle" }
+}
+print(near(Some(5)), near(Some(50)), near(Some(95)), near(Some(100)), near(None))

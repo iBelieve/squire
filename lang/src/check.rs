@@ -30,8 +30,9 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    Args, Arm, At, BinOp, Block, Callee, Expr, Fields, FieldsPattern, FnDef, Holds, ImplDef, Pattern, Piece,
-    Pos, RangePattern, Stmt, StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr, UnOp, same_constants,
+    Args, Arm, At, BinOp, Block, Callee, Expr, Fields, FieldsPattern, FnDef, Form, Holds, ImplDef, Pattern,
+    Piece, Pos, RangePattern, Stmt, StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr, UnOp,
+    same_constants,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
@@ -2949,7 +2950,9 @@ impl Checker {
         for stmt in &block.stmts {
             let defined: Vec<&Rc<str>> = match &stmt.kind {
                 StmtKind::Let(name, ..) => vec![name],
-                StmtKind::Unpack(pattern, _) => pattern.names(),
+                StmtKind::Unpack(pattern, _) | StmtKind::LetElse(At { node: pattern, .. }, ..) => {
+                    pattern.names()
+                }
                 StmtKind::Fn(def) => vec![def.name.as_ref().expect("named")],
                 StmtKind::Type(def) => vec![&def.name],
                 StmtKind::Trait(def) => vec![&def.name],
@@ -5221,42 +5224,28 @@ impl Checker {
                 Ok(Ty::Nil)
             }
             StmtKind::Unpack(pattern, value) => {
-                let ty = self.expr(value)?;
-                // Taking apart a lent variable lends its parts, as a
-                // match on it does. A global's or a field's resources
-                // would be lent for the rest of the block: match on it.
-                let lends = match &value.node {
-                    Expr::Var(name) => match self.local_at(name) {
-                        Some((_, local)) => local.lent,
-                        None => !self.scopes.is_empty(),
-                    },
-                    value => is_place(value),
-                };
-                if lends
-                    && self.affine(&ty)
-                    && !matches!(&value.node, Expr::Var(name) if self.local_at(name).is_some())
-                {
-                    return Err(format!(
-                        "this would lend the resources in a {} for the rest of the block: match on it to look at its parts",
-                        if matches!(&value.node, Expr::Var(_)) {
-                            "global"
-                        } else {
-                            "field"
-                        }
-                    ));
-                }
-                if !lends {
-                    self.consume(value, &ty)?;
-                }
+                let (ty, lends) = self.unpacked(value)?;
                 self.always_fits(pattern)?;
-                self.pattern(pattern, &ty)?;
-                if lends && let Some(scope) = self.scopes.last_mut() {
-                    for name in pattern.names() {
-                        if let Some(local) = scope.get_mut(name) {
-                            local.lent = true;
-                        }
-                    }
+                self.names_of(pattern, &ty, lends)?;
+                Ok(Ty::Nil)
+            }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                let (ty, lends) = self.unpacked(value)?;
+                // It leaves, so what it moves does not count after it.
+                let moved = self.moved.clone();
+                self.diverges = false;
+                self.block(otherwise)?;
+                if !self.diverges && !ends_in_todo(otherwise) {
+                    self.pos = pattern.pos;
+                    return Err(
+                        "the else of this let goes on, with no value for its names: end it with return, break or continue".into(),
+                    );
                 }
+                self.diverges = false;
+                self.moved = moved;
+                self.pos = pattern.pos;
+                self.names_of(pattern, &ty, lends)?;
+                self.may_not_fit(pattern, &ty)?;
                 Ok(Ty::Nil)
             }
             // Defined before the program's statements; checked by `top`.
@@ -6119,21 +6108,29 @@ impl Checker {
                 Ty::tuple(tys)
             }
             Expr::Field(base, field) => self.field(base, field)?,
-            Expr::Match(subject, arms) => {
+            Expr::Match(subject, arms, form) => {
                 let (subject_ty, lends) = self.subject(subject)?;
                 let result = self.fresh();
                 // What the guards so far moved: they ran before a later arm.
                 let mut guards = Moved::new();
                 let tys = self.branches(arms.len(), |c, i| {
                     let arm = &arms[i];
-                    let what = "this match's arm";
                     add_moves(&mut c.moved, guards.clone());
+                    let what = match form {
+                        Form::Match => "this match's arm",
+                        Form::IfLet | Form::IfLetElse => "this if let",
+                    };
                     c.matched(&arm.pattern, arm.pos, subject, &subject_ty, lends, what, |c| {
                         if let Some(guard) = &arm.guard {
                             c.guard(guard, lends)?;
                             guards = c.moved.clone();
                         }
                         let ty = c.expr(&arm.body)?;
+                        // Without an else, nothing takes the value.
+                        if let (Form::IfLet, Expr::Block(body)) = (form, &arm.body.node) {
+                            c.block_value_unused(body, &ty)?;
+                            return Ok(Ty::Nil);
+                        }
                         c.consume(&arm.body, &ty)?;
                         Ok(ty)
                     })
@@ -6141,12 +6138,20 @@ impl Checker {
                 for (arm, ty) in arms.iter().zip(tys) {
                     self.pos = arm.pos;
                     if !self.unify(&ty, &result) {
-                        return Err(format!(
-                            "the arms of this match give different types, {} and {}: end them all with the same type",
-                            self.display(&result),
-                            self.display(&ty)
-                        ));
+                        let (first, second) = (self.display(&result), self.display(&ty));
+                        return Err(match form {
+                            Form::Match => format!(
+                                "the arms of this match give different types, {first} and {second}: end them all with the same type"
+                            ),
+                            Form::IfLet | Form::IfLetElse => format!(
+                                "the branches of this if give different types, {first} and {second}: end both with the same type"
+                            ),
+                        });
                     }
+                }
+                if *form != Form::Match {
+                    self.pos = arms[0].pos;
+                    self.may_not_fit(&arms[0].pattern, &subject_ty)?;
                 }
                 let patterns: Vec<&Pattern> = arms
                     .iter()
@@ -6641,6 +6646,18 @@ impl Checker {
         }
     }
 
+    /// Fail if `pattern`, an `if let`'s or a `let ... else`'s, fits every
+    /// value of `ty`.
+    fn may_not_fit(&self, pattern: &Pattern, ty: &Ty) -> Checked<()> {
+        match self.missing(&[pattern], ty) {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "this pattern fits every {}, so there is no else to go to: use a plain let",
+                self.display(ty)
+            )),
+        }
+    }
+
     /// Check `name { fields }` as [`Self::pattern`]: a record's, or a
     /// case's with named fields.
     fn fields_pattern(&mut self, pattern: &FieldsPattern, ty: &Ty) -> Checked<()> {
@@ -6857,6 +6874,53 @@ impl Checker {
                 self.missing_in(&rows, rest).map(|found| with("_".into(), found))
             }
         }
+    }
+
+    /// The type of what a `let` takes apart, and whether it only looks at
+    /// it.
+    fn unpacked(&mut self, value: &At<Expr>) -> Checked<(Ty, bool)> {
+        let ty = self.expr(value)?;
+        // Taking apart a lent variable lends its parts, as a
+        // match on it does. A global's or a field's resources
+        // would be lent for the rest of the block: match on it.
+        let lends = match &value.node {
+            Expr::Var(name) => match self.local_at(name) {
+                Some((_, local)) => local.lent,
+                None => !self.scopes.is_empty(),
+            },
+            value => is_place(value),
+        };
+        if lends
+            && self.affine(&ty)
+            && !matches!(&value.node, Expr::Var(name) if self.local_at(name).is_some())
+        {
+            return Err(format!(
+                "this would lend the resources in a {} for the rest of the block: match on it to look at its parts",
+                if matches!(&value.node, Expr::Var(_)) {
+                    "global"
+                } else {
+                    "field"
+                }
+            ));
+        }
+        if !lends {
+            self.consume(value, &ty)?;
+        }
+        Ok((ty, lends))
+    }
+
+    /// Define the names of a `let`'s `pattern`, taking apart a value of
+    /// type `ty`, lent if `lends`.
+    fn names_of(&mut self, pattern: &Pattern, ty: &Ty, lends: bool) -> Checked<()> {
+        self.pattern(pattern, ty)?;
+        if lends && let Some(scope) = self.scopes.last_mut() {
+            for name in pattern.names() {
+                if let Some(local) = scope.get_mut(name) {
+                    local.lent = true;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn in_loop(&mut self, f: impl FnOnce(&mut Self) -> Checked<Ty>) -> Checked<Ty> {
@@ -7737,11 +7801,19 @@ fn capitalize(name: &str) -> String {
     }
 }
 
-/// The globals a `let` or `fn` statement defines.
+/// Whether `block` ends by calling `todo`, which stops the program.
+fn ends_in_todo(block: &Block) -> bool {
+    matches!(
+        block.stmts.last().map(|stmt| &stmt.kind),
+        Some(StmtKind::Expr(At { node: Expr::Call(f, ..), .. })) if matches!(&f.node, Expr::Var(name) if &**name == "todo")
+    )
+}
+
+/// The names a `let` or `fn` statement defines.
 fn defined_names(stmt: &StmtKind) -> Vec<&Rc<str>> {
     match stmt {
         StmtKind::Let(name, ..) => vec![name],
-        StmtKind::Unpack(pattern, _) => pattern.names(),
+        StmtKind::Unpack(pattern, _) | StmtKind::LetElse(At { node: pattern, .. }, ..) => pattern.names(),
         StmtKind::Fn(def) => def.name.iter().collect(),
         _ => Vec::new(),
     }
@@ -7811,7 +7883,7 @@ fn tails(expr: &Expr) -> Vec<&Expr> {
             }
             all
         }
-        Expr::Match(_, arms) => arms
+        Expr::Match(_, arms, _) => arms
             .iter()
             .flat_map(|arm| outside(tails(&arm.body), &arm.pattern.names()))
             .collect(),

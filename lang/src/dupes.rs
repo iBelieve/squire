@@ -427,6 +427,9 @@ impl Names {
                 Node::Stmt(StmtKind::Unpack(pattern, _)) => {
                     locals.extend(pattern.names().into_iter().cloned())
                 }
+                Node::Stmt(StmtKind::LetElse(pattern, ..)) => {
+                    locals.extend(pattern.names().into_iter().cloned())
+                }
                 Node::Stmt(StmtKind::Fn(def)) => locals.extend(def.name.clone()),
                 Node::Expr(Expr::For(name, ..)) => {
                     locals.insert(name.clone());
@@ -434,7 +437,7 @@ impl Names {
                 Node::Expr(Expr::WhileLet(pattern, ..)) => {
                     locals.extend(pattern.names().into_iter().cloned());
                 }
-                Node::Expr(Expr::Match(_, arms)) => {
+                Node::Expr(Expr::Match(_, arms, _)) => {
                     for arm in arms {
                         locals.extend(arm.pattern.names().into_iter().cloned());
                     }
@@ -548,6 +551,12 @@ impl Items<'_> {
                 self.label("unpack");
                 self.pattern(pattern);
                 self.expr(value);
+            }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                self.label("let else");
+                self.expr(value);
+                self.block(otherwise);
+                self.pattern(pattern);
             }
             StmtKind::Type(def) => self.label(format!("type {}", def.name)),
             StmtKind::Trait(def) => self.label(format!("trait {}", def.name)),
@@ -726,8 +735,8 @@ impl Items<'_> {
                     self.expr(base);
                 }
             }
-            Expr::Match(scrutinee, arms) => {
-                self.label(format!("match {}", arms.len()));
+            Expr::Match(scrutinee, arms, form) => {
+                self.label(format!("{form:?} {}", arms.len()));
                 self.expr(scrutinee);
                 for arm in arms {
                     self.pattern(&arm.pattern);

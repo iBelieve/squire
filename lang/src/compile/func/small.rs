@@ -220,6 +220,11 @@ impl Size {
                 self.pattern(pattern)?;
                 self.expr(value)
             }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                self.pattern(pattern)?;
+                self.expr(value)?;
+                self.block(otherwise)
+            }
             StmtKind::Assign(target, op, value) => {
                 self.add(1 + u32::from(op.is_some()))?;
                 match target {
@@ -321,7 +326,7 @@ impl Size {
                 self.block(then)?;
                 self.all(otherwise.as_deref())
             }
-            Expr::Match(subject, arms) => {
+            Expr::Match(subject, arms, _) => {
                 self.expr(subject)?;
                 arms.iter().try_for_each(|arm| {
                     self.pattern(&arm.pattern)?;
