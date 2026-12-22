@@ -172,47 +172,27 @@ impl Func {
     }
 }
 
-/// Squire's words, which a WIT name cannot become.
-const KEYWORDS: &[&str] = &[
-    "let",
-    "var",
-    "fn",
-    "record",
-    "enum",
-    "match",
-    "if",
-    "else",
-    "while",
-    "for",
-    "in",
-    "return",
-    "break",
-    "continue",
-    "true",
-    "false",
-    "nil",
-    "self",
-    "class",
-    "resource",
-    "own",
-    "trait",
-    "impl",
-    "use",
-    "pub",
-    "provide",
-    "interface",
-];
+/// Whether `name` is one of Squire's words, which a WIT name cannot
+/// become.
+fn is_keyword(name: &str) -> bool {
+    name == "self" || crate::lexer::keyword(name).is_some()
+}
 
 /// A WIT name (`wall-clock`) as a Squire value or function name
 /// (`wall_clock`).
 pub fn value_name(wit: &str) -> Result<String, String> {
-    let name = wit.replace('-', "_");
-    if KEYWORDS.contains(&name.as_str()) {
+    let name = field_name(wit);
+    if is_keyword(&name) {
         return Err(format!(
             "{wit} is a Squire keyword, so it cannot name a function or value"
         ));
     }
     Ok(name)
+}
+
+/// A WIT name as a Squire field's, which can be any word.
+pub fn field_name(wit: &str) -> String {
+    wit.replace('-', "_")
 }
 
 /// A WIT name (`wall-clock`), or the value name made of one
@@ -276,19 +256,24 @@ impl std::fmt::Display for Package {
 }
 
 /// A `package` line's text after `package `.
-pub(crate) fn parse_package(text: &str, line: usize) -> Result<Package, String> {
-    let bad = |why: String| {
-        Err(format!(
+fn package_line(text: &str, line: usize) -> Result<Package, String> {
+    parse_package(text, line).map_err(|why| {
+        format!(
             "syntax error: line {line}: {why}: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`"
-        ))
-    };
+        )
+    })
+}
+
+/// A package's name and version, `squire:todo@0.1.0`, on line `line`; or
+/// why `text` is not that.
+pub(crate) fn parse_package(text: &str, line: usize) -> Result<Package, String> {
     let text = text.trim();
     let Some((name, version)) = text.split_once('@') else {
-        return bad(format!("`{text}` has no version"));
+        return Err(format!("`{text}` has no version"));
     };
     match name.split_once(':') {
         Some((ns, n)) if wit_word(ns) && wit_word(n) => {}
-        _ => return bad(format!("`{name}` is not a package name")),
+        _ => return Err(format!("`{name}` is not a package name")),
     }
     let parts: Vec<&str> = version.split('.').collect();
     if parts.len() != 3
@@ -296,7 +281,7 @@ pub(crate) fn parse_package(text: &str, line: usize) -> Result<Package, String> 
             .iter()
             .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
     {
-        return bad(format!("`{version}` is not a version of three numbers"));
+        return Err(format!("`{version}` is not a version of three numbers"));
     }
     Ok(Package {
         name: name.to_string(),
@@ -508,7 +493,7 @@ impl ModuleUse {
 fn item_name(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !KEYWORDS.contains(&s)
+        && !is_keyword(s)
 }
 
 /// The text after `use `, for a line that names items of a module.
@@ -633,7 +618,7 @@ pub fn file_header(source: &str, base: usize) -> Result<FileHeader, String> {
             }
             blank(&mut out);
         } else if let Some(text) = trimmed.strip_prefix("package ") {
-            let package = parse_package(text, index + 1)?;
+            let package = package_line(text, index + 1)?;
             header = match header {
                 Header::Program => Header::Package(package, Vec::new()),
                 Header::Uses(uses) => Header::Package(package, uses),

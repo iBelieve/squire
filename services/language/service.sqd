@@ -1,0 +1,6 @@
+description: "The Squire language: its REPL and its compiler"
+
+// The REPL's interpreter imports nothing, so code typed into it can only
+// compute.
+provide Repl
+provide Compiler

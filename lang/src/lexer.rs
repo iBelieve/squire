@@ -268,6 +268,41 @@ impl fmt::Display for SyntaxError {
     }
 }
 
+/// The keyword `word`, if it is one.
+pub fn keyword(word: &str) -> Option<Tok> {
+    Some(match word {
+        "let" => Tok::Let,
+        "var" => Tok::Var,
+        "record" => Tok::Record,
+        "class" => Tok::Class,
+        "resource" => Tok::Resource,
+        "own" => Tok::Own,
+        "enum" => Tok::Enum,
+        "trait" => Tok::Trait,
+        "impl" => Tok::Impl,
+        "use" => Tok::Use,
+        "pub" => Tok::Pub,
+        "provide" => Tok::Provide,
+        "interface" => Tok::Interface,
+        "match" => Tok::Match,
+        "await" => Tok::Await,
+        "fn" => Tok::Fn,
+        "if" => Tok::If,
+        "else" => Tok::Else,
+        "while" => Tok::While,
+        "for" => Tok::For,
+        "in" => Tok::In,
+        "return" => Tok::Return,
+        "yield" => Tok::Yield,
+        "break" => Tok::Break,
+        "continue" => Tok::Continue,
+        "true" => Tok::True,
+        "false" => Tok::False,
+        "nil" => Tok::Nil,
+        _ => return None,
+    })
+}
+
 /// Split `source` into tokens, ending with [`Tok::Eof`].
 pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
     lex_from(source, 1)
@@ -470,36 +505,14 @@ pub fn lex_from(source: &str, mut line: u32) -> Result<Vec<Token>, SyntaxError> 
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                let tok = match &source[start..i] {
-                    "let" => Tok::Let,
-                    "var" => Tok::Var,
-                    "record" => Tok::Record,
-                    "class" => Tok::Class,
-                    "resource" => Tok::Resource,
-                    "own" => Tok::Own,
-                    "enum" => Tok::Enum,
-                    "trait" => Tok::Trait,
-                    "impl" => Tok::Impl,
-                    "use" => Tok::Use,
-                    "pub" => Tok::Pub,
-                    "provide" => Tok::Provide,
-                    "interface" => Tok::Interface,
-                    "match" => Tok::Match,
-                    "await" => Tok::Await,
-                    "fn" => Tok::Fn,
-                    "if" => Tok::If,
-                    "else" => Tok::Else,
-                    "while" => Tok::While,
-                    "for" => Tok::For,
-                    "in" => Tok::In,
-                    "return" => Tok::Return,
-                    "yield" => Tok::Yield,
-                    "break" => Tok::Break,
-                    "continue" => Tok::Continue,
-                    "true" => Tok::True,
-                    "false" => Tok::False,
-                    "nil" => Tok::Nil,
-                    name => Tok::Ident(name.into()),
+                // Before a colon or after a dot, a name is a field's (or a
+                // parameter's), and can be any word: `{ provide: x }`.
+                let field = source[i..].trim_start_matches([' ', '\t']).starts_with(':')
+                    || matches!(tokens.last(), Some(Token { tok: Tok::Dot, .. }));
+                let word = &source[start..i];
+                let tok = match keyword(word) {
+                    Some(tok) if !field => tok,
+                    _ => Tok::Ident(word.into()),
                 };
                 push(&mut tokens, tok);
             }
@@ -783,5 +796,22 @@ mod tests {
                 Tok::Eof
             ]
         );
+    }
+
+    #[test]
+    fn a_field_can_have_any_name() {
+        let name = |name: &str| Tok::Ident(name.into());
+        assert_eq!(
+            toks("use : x.provide"),
+            [
+                name("use"),
+                Tok::Colon,
+                name("x"),
+                Tok::Dot,
+                name("provide"),
+                Tok::Eof
+            ]
+        );
+        assert_eq!(toks("0..match"), [Tok::Int(0), Tok::DotDot, Tok::Match, Tok::Eof]);
     }
 }

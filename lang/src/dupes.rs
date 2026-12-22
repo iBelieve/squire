@@ -690,7 +690,7 @@ impl Items<'_> {
                     }
                 }
             }
-            Expr::Record(name, fields, base) => {
+            Expr::Record(name, fields, base, _) => {
                 self.label(format!("record {name} {} {}", fields.len(), base.is_some()));
                 for (field, value) in fields {
                     self.label(format!("field {field}"));
