@@ -6,10 +6,11 @@
 # elsewhere, no virtio devices, a screen, and firmware that cannot power it
 # off. (QEMU does not run the real firmware: it loads the files itself and
 # answers the kernel's requests for a framebuffer.) Init must follow
-# system/boot.graph to its end, with the serial driver and the services
-# that need no device running, and the timer must tick; and the screen must
-# show the same lines as the serial console. The shell needs a disk and a
-# network card so far, so it does not start.
+# system/boot.graph to its end, and leave out what needs a device that is
+# not there: the disk, the network and entropy. Then the test types into the
+# shell on a USB keyboard, which is plugged into a hub, as everything is on
+# the real board; and the screen must show the same lines as the serial
+# console.
 #
 #   tools/pi-test.sh
 #
@@ -44,38 +45,48 @@ mcopy -i "$work/card.img@@1M" ::/kernel8.img ::/squire.img ::/bcm2711-rpi-4-b.dt
 "$root/target/pi/qemu-system-aarch64" -machine raspi4b -display none -monitor none \
     -global bcm2835-fb.xres=1920 -global bcm2835-fb.yres=1080 \
     -dtb "$work/bcm2711-rpi-4-b.dtb" -kernel "$work/kernel8.img" -initrd "$work/squire.img" \
-    -append "test-exit-after=2" -serial "file:$log" \
+    -device qemu-xhci,bus=pcie.1 -device usb-hub,port=1 -device usb-kbd,port=1.3 \
+    -serial "file:$log" \
     -qmp "unix:$work/qmp.sock,server=on,wait=off" </dev/null &
 qemu=$!
 
-# The kernel cannot power the machine off, so it halts, and this stops QEMU.
-finished="test run complete, powering off"
-for ((i = 0; i < timeout_s * 10; i++)); do
-    if grep -qF -e "$finished" -e "kernel panic" "$log"; then
-        break
-    fi
-    kill -0 "$qemu" 2>/dev/null || fail "QEMU stopped"
-    sleep 0.1
-done
+# Wait until the log has a line that matches the extended regular expression
+# $1. The last line counts too, though it has no end yet.
+wait_for() {
+    local i
+    for ((i = 0; i < timeout_s * 10; i++)); do
+        tr -d '\r' <"$log" | grep -qxE -- "$1" && return
+        grep -qF "kernel panic" "$log" && fail "the kernel panicked"
+        kill -0 "$qemu" 2>/dev/null || fail "QEMU stopped"
+        sleep 0.1
+    done
+    fail "not in the log after $timeout_s seconds: $1"
+}
 
-grep -qF "kernel panic" "$log" && fail "the kernel panicked"
-grep -qF "$finished" "$log" || fail "not done after $timeout_s seconds"
+wait_for "squire> "
+"$root/tools/type-keys.py" "$work/qmp.sock" 'echo Typed onn\b a "USB" keyboard!\nuptime\n'
+wait_for 'Typed on a "USB" keyboard!'
+wait_for "up 0:00:[0-9]{2}"
 for line in \
-    "memory: 0x1000\.\.0x3c000000 \(959 MiB\)" \
+    "memory: 0x1000\.\.0x800000 \(7 MiB\)" \
+    "memory: 0xa00000\.\.0x3c000000 \(950 MiB\)" \
     "memory: 0x40000000\.\.0x80000000 \(1024 MiB\)" \
     "screen: 120 columns, 33 rows" \
+    "usb: a controller, interrupt 175" \
     "\[pl011\] PL011 driver ready" \
-    "\[init\] started todo .*" \
-    "ran [0-9]+s after init \([0-9]{3,} timer interrupts, [0-9]+ preemptions\)"; do
-    # About 200 interrupts in 2 seconds; a busy host can make both more.
+    "\[usb-keyboard\] keyboard 2 in port 3 of hub 1" \
+    "\[init\] left out virtio-blk: .*" \
+    "\[init\] started todo .*"; do
     grep -qxE -- "$line"$'\r?' "$log" || fail "missing from the log: $line"
 done
 
-# The end of the log, in lines of the screen's width; its last line is empty.
-tr -d '\r' <"$log" | fold -w 120 | sed 's/ *$//' | tail -n 32 >"$work/expected"
-echo >>"$work/expected"
-# The kernel prints to the serial console first, so give it a moment.
+# The end of the log, in lines of the screen's width, without what was taken
+# back with Backspace. (The kernel prints to the serial console first, so
+# give it a moment.)
 sleep 1
+tr -d '\r' <"$log" | sed -E ':again; s/[^\x08]\x08//; t again' | fold -w 120 | sed 's/ *$//' |
+    tail -n 33 >"$work/expected"
+echo >>"$work/expected"
 "$root/tools/read-screen.py" "$work/qmp.sock" >"$work/screen" || fail "could not read the screen"
 diff "$work/expected" "$work/screen" >&2 || fail "the screen (>) does not show the end of the log (<)"
-echo "PASS: booted on an emulated Raspberry Pi 4 (serial log: $log)"
+echo "PASS: booted and typed on an emulated Raspberry Pi 4 (serial log: $log)"

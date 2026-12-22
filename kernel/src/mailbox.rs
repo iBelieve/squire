@@ -75,15 +75,21 @@ impl Mailbox {
     /// Send the firmware one message of several requests, each a tag and the
     /// words that go with it, and put its answers in their place. `None` if
     /// it does not answer, or not all of them.
-    pub fn ask<const N: usize>(&mut self, mut requests: [(u32, [u32; 2]); N]) -> Option<[[u32; 2]; N]> {
+    pub fn ask<const N: usize, const WORDS: usize>(
+        &mut self,
+        mut requests: [(u32, [u32; WORDS]); N],
+    ) -> Option<[[u32; WORDS]; N]> {
         // Per request: the tag, room for the answer in bytes, a word the
-        // firmware sets, and the two words. Then an end tag, 0.
-        const REQUEST: usize = 5;
+        // firmware sets, and the words. Then an end tag, 0.
+        let request = 3 + WORDS;
         let mut message = Message::new();
-        let len = 2 + N * REQUEST + 1;
+        let len = 2 + N * request + 1;
         message.0[0] = (len * size_of::<u32>()) as u32;
         for (i, (tag, words)) in requests.iter().enumerate() {
-            message.0[2 + i * REQUEST..][..REQUEST].copy_from_slice(&[*tag, 8, 0, words[0], words[1]]);
+            let at = &mut message.0[2 + i * request..][..request];
+            at[0] = *tag;
+            at[1] = (WORDS * size_of::<u32>()) as u32;
+            at[3..].copy_from_slice(words);
         }
 
         let address = self.memory as usize;
@@ -113,7 +119,7 @@ impl Mailbox {
             return None;
         }
         for (i, (_, words)) in requests.iter_mut().enumerate() {
-            let answer = &message.0[2 + i * REQUEST..][..REQUEST];
+            let answer = &message.0[2 + i * request..][..request];
             if answer[2] & RESPONSE_OK == 0 {
                 return None;
             }

@@ -138,7 +138,7 @@ pub fn init(machine: &Machine, pcie: &Pcie) -> Result<UsbController, &'static st
         return Err("the PCI device is not a USB controller");
     }
     if id == VL805 {
-        load_firmware(machine)?;
+        load_firmware(machine);
     }
 
     // How large its register window is: the address bits it lets change.
@@ -202,17 +202,25 @@ fn start_bridge(bridge: &Bridge, pcie: &Pcie) -> Result<(), &'static str> {
     Err("the PCI Express link does not come up")
 }
 
-fn load_firmware(machine: &Machine) -> Result<(), &'static str> {
+/// Have the firmware load the VL805's. Without it, the controller does not
+/// start, but it can have loaded it by itself: a failure is not the end.
+fn load_firmware(machine: &Machine) {
+    if let Err(e) = ask_for_firmware(machine) {
+        println!("usb: the controller's firmware: {e}");
+    }
+    // The controller takes a moment to start it.
+    timer::delay_us(1000);
+}
+
+fn ask_for_firmware(machine: &Machine) -> Result<(), &'static str> {
     let registers = machine.firmware_mailbox.as_ref();
-    let registers = registers.ok_or("there is no mailbox to load the USB controller's firmware")?;
+    let registers = registers.ok_or("there is no mailbox to ask for it")?;
     let memory = UncachedDma.alloc(1).ok_or("no memory for a message")?;
     // SAFETY: the device tree says where the mailbox is. Nothing else uses
     // it now, or this memory, which is not cached, ever.
     let mut mailbox = unsafe { Mailbox::new(registers, memory.virt.cast::<Message>().as_ptr()) };
     mailbox
-        .ask([(LOAD_USB_FIRMWARE, [USB_PLACE, 0])])
-        .ok_or("the firmware did not load the USB controller's")?;
-    // The controller takes a moment to start it.
-    timer::delay_us(1000);
-    Ok(())
+        .ask([(LOAD_USB_FIRMWARE, [USB_PLACE])])
+        .map(|_| ())
+        .ok_or("not loaded")
 }

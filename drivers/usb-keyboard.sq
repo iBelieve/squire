@@ -11,8 +11,9 @@
 // as all do that a PC's firmware can use. Mice and the like are left alone.
 //
 // It serves `squire:input/Keyboard` (system/input.sq) through its `provide`
-// block. All its work happens while someone waits there for keys: only then
-// does it look at what was plugged in or pulled out.
+// block. It looks for keyboards as it starts, and from then on works only
+// while someone waits there for keys: only then does it see what was plugged
+// in or pulled out.
 //
 // Numbers and names are those of the USB 2.0 specification (chapters 9 and
 // 11) and of the HID class (1.11, appendix B).
@@ -67,6 +68,10 @@ let MS = 1_000_000
 let SETTLE_NS = 100 * MS
 let RESET_STEP_NS = 10 * MS
 let RESET_STEPS = 80
+// How long nothing happens before the driver takes it that it found all that
+// was plugged in when it started, and how long it looks at most.
+let QUIET_NS = 300 * MS
+let LOOK_NS = 3000 * MS
 
 // How long a key is held before it repeats, and how often it does then.
 let REPEAT_AFTER_NS = 400 * MS
@@ -117,6 +122,7 @@ var events: List<Event> = []
 
 let ports = Host.start()?
 print("USB driver ready: a controller with {ports} ports")
+find_first()
 
 provide squire:input/Keyboard {
     fn read(timeout_ns: U64) -> Result<List<KeyEvent>, Str> {
@@ -139,6 +145,19 @@ provide squire:input/Keyboard {
 
 fn now() -> Int {
     int(Clock.now())
+}
+
+// Find what is plugged in already, so that whoever uses the driver has a
+// keyboard from the start.
+fn find_first() {
+    let deadline = now() + LOOK_NS
+    while let Some(event) = next_event(QUIET_NS) {
+        happened(event)
+        catch_up()
+        if now() >= deadline {
+            break
+        }
+    }
 }
 
 // Handle what happens within `timeout_ns`, up to the first event and those

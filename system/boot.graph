@@ -60,6 +60,12 @@ component todo = services/todo/todo.wasm
 instance todo = todo restart
     console <- kernel
 
+component usb-keyboard = services/shell/drivers/usb-keyboard.wasm
+instance usb-keyboard = usb-keyboard restart
+    clock <- kernel
+    console <- kernel
+    host <- kernel usb
+
 component shell = services/shell/shell.wasm
 instance shell = shell
     clock <- kernel
@@ -68,6 +74,7 @@ instance shell = shell
     entropy <- virtio-rng
     files <- store
     http <- shell-http
+    keyboard <- usb-keyboard
     launcher <- kernel
     port <- pl011
     repl <- lang

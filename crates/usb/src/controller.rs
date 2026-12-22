@@ -45,6 +45,8 @@ const PORT_POWER: u32 = 1 << 9;
 const PORT_SPEED_SHIFT: u32 = 10;
 /// What changed: written as 1 to clear.
 const PORT_CHANGES: u32 = 0x7f << 17;
+/// Of these: something was plugged in or pulled out.
+const PORT_PLUGGED: u32 = 1 << 17;
 /// The bits to write back as they are: the power, the indicator, and what
 /// wakes the system. Others do something when written as 1.
 const PORT_KEEP: u32 = PORT_POWER | 0b11 << 14 | 0b111 << 25;
@@ -385,6 +387,7 @@ impl Controller {
         self.process();
         self.pending.clear();
         for port in 1..=self.ports {
+            self.set_port(port, self.port(port) & PORT_CHANGES);
             if self.port(port) & PORT_CONNECTED != 0 {
                 self.pending.push_back(Event::PortChanged(port));
             }
@@ -470,7 +473,12 @@ impl Controller {
                     if port == 0 || port > self.ports {
                         continue;
                     }
-                    self.set_port(port, self.port(port) & PORT_CHANGES);
+                    let changes = self.port(port) & PORT_CHANGES;
+                    self.set_port(port, changes);
+                    // The end of a reset is one too.
+                    if changes & PORT_PLUGGED == 0 {
+                        continue;
+                    }
                     let event = Event::PortChanged(port);
                     if !self.pending.contains(&event) {
                         self.pending.push_back(event);

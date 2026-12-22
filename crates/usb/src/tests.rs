@@ -364,10 +364,12 @@ impl Registers for Hardware {
             0x38 => state.commands = Cursor::new(u64::from(value)),
             0x3c => state.commands.at |= u64::from(value) << 32,
             0x420..0x450 => {
-                let port = &mut state.ports[(offset - 0x420) / 0x10];
+                let number = (offset - 0x420) / 0x10;
+                let port = &mut state.ports[number];
                 *port &= !(value & 0x7f << 17);
                 if value & 1 << 4 != 0 {
                     *port |= 1 << 1 | 1 << 21;
+                    self.event(state, [(number as u32 + 1) << 24, 0, 1 << 24, 34 << 10]);
                 }
             }
             DOORBELLS => self.run_commands(state),
@@ -445,6 +447,8 @@ fn reads_a_keyboard() {
         assert_eq!(usb.next_event(&wait, 0).await, Ok(None));
         assert_eq!((usb.connected(1), usb.connected(2)), (Ok(false), Ok(true)));
         assert_eq!(usb.reset_port(&wait, 2).await, Ok(Speed::Full));
+        // Nothing was plugged in or pulled out.
+        assert_eq!(usb.next_event(&wait, 0).await, Ok(None));
 
         let keyboard = usb.attach(&wait, None, 2, Speed::Full).await.unwrap();
         assert_eq!(keyboard, 1);
