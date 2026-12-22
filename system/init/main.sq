@@ -157,14 +157,14 @@ fn System.take(self, action: Action, components: Components) -> Result<Nil, Str>
             }
             Ok(nil)
         }
-        Spawn { instance, args } => {
-            let at = self.place(instance)?
-            if !self.places[at].absent {
-                self.places[at].instance.spawn([instance] + args).map_err(fn(e) { "cannot spawn {instance}: {e}" })?
-                print("spawned {instance}")
+        Spawn { instance, args } => self.spawn(instance, args),
+        SpawnWith { instance, path } => match Kernel.read(path) {
+            Ok(text) => self.spawn(instance, [text]),
+            Err(e) => {
+                print("{instance} does not run: {e}")
+                Ok(nil)
             }
-            Ok(nil)
-        }
+        },
         KeepCompiled(instance) => {
             let at = self.place(instance)?
             if !self.places[at].absent {
@@ -173,6 +173,15 @@ fn System.take(self, action: Action, components: Components) -> Result<Nil, Str>
             Ok(nil)
         }
     }
+}
+
+fn System.spawn(self, instance: Str, args: List<Str>) -> Result<Nil, Str> {
+    let at = self.place(instance)?
+    if !self.places[at].absent {
+        self.places[at].instance.spawn([instance] + args).map_err(fn(e) { "cannot spawn {instance}: {e}" })?
+        print("spawned {instance}")
+    }
+    Ok(nil)
 }
 
 // Call the component at `index` in `components` `name`.
@@ -407,6 +416,13 @@ test "what the machine has nothing for is left out, which is no failure" {
         "run user",
     ])?
     assert_eq(asked.slice(start: asked.len() - 2, end: asked.len()), ["start user = a.wasm, test:a/device <- gone", "run user"])
+}
+
+test "a file can be an instance's argument, and without it the instance does not run" {
+    files.insert("keys", "a key\nanother")
+    Kernel.follow(["component a = a.wasm", "instance x = a", "spawn-with x nothing", "spawn-with x keys"])?
+    let spawned = asked.iter().filter(fn(line) { line.starts_with("spawn") }).to_list()
+    assert_eq(spawned, ["spawn x a key\nanother"])
 }
 
 test "steps that fail are counted, and the others still run" {

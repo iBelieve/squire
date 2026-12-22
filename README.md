@@ -64,6 +64,17 @@ cargo run --release       # build everything and boot to the shell; quit with sh
 
 Type `help` at the shell to see its commands, or `squire` for the language's REPL. The disk (`target/squire/disk.img`) keeps what you write from one boot to the next. [kernel/README.md](kernel/README.md) has more ways to run the kernel, including on a Raspberry Pi 4.
 
+To log in over SSH, name your ed25519 public key when you build:
+
+```sh
+cd kernel
+SQUIRE_SSH_KEYS=~/.ssh/id_ed25519.pub SQUIRE_SSH_PORT=2222 cargo run --release
+ssh -p 2222 localhost             # the shell, from another terminal
+ssh -p 2222 localhost ls          # or one command
+```
+
+Whoever has that key can do all that the shell can. There are no passwords, any user name will do, and an image built without a key serves no SSH. The image holds the server's own secret key, so do not share it. `tools/make-pi-card.sh` takes `SQUIRE_SSH_KEYS` too.
+
 To work on Squire code from the host:
 
 ```sh
