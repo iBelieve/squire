@@ -150,22 +150,12 @@ impl<L: Link> Stack<L> {
         stack
     }
 
-    /// A stack with the fixed `address`, as in `192.168.2.250/24`, which only
-    /// reaches what is on the same network.
-    pub fn with_address(link: L, mac: [u8; 6], seed: u64, address: &str) -> Result<Self, String> {
-        let address: Ipv4Cidr = address.parse().map_err(|()| {
-            format!("the network card's address is set to {address:?}, which is not like 192.168.2.250/24")
-        })?;
+    /// A stack with a fixed address, for tests.
+    #[cfg(test)]
+    pub fn with_settings(link: L, mac: [u8; 6], seed: u64, settings: Settings) -> Self {
         let mut stack = Self::unconfigured(link, mac, seed);
+        stack.configure(Some(settings));
         stack
-            .link
-            .log(&format!("address {address}, as set, with no gateway"));
-        stack.configure(Some(Settings {
-            address,
-            gateway: None,
-            dns_servers: Vec::new(),
-        }));
-        Ok(stack)
     }
 
     fn unconfigured(link: L, mac: [u8; 6], seed: u64) -> Self {

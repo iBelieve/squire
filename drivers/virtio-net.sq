@@ -66,11 +66,6 @@ provide squire:ethernet/Link {
         Ok(mac_address)
     }
 
-    // Nothing says one: a virtual network has DHCP.
-    fn address() -> Result<Option<Str>, Str> {
-        Ok(None)
-    }
-
     fn send(frame: Bytes) -> Result<Nil, Str> {
         let size = frame.len()
         if size < MIN_FRAME || size > MAX_FRAME {

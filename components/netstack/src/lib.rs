@@ -93,10 +93,7 @@ fn with_stack<T>(f: impl FnOnce(&mut Stack<DriverLink>) -> Result<T, String>) ->
                 .map_err(|_| "the network driver gave a MAC address that is not 6 bytes".to_string())?;
             let seed = entropy::read(8)?;
             let seed = u64::from_le_bytes(seed.try_into().map_err(|_| "short entropy".to_string())?);
-            *stack = Some(match link::address()? {
-                Some(address) => Stack::with_address(DriverLink, mac, seed, &address)?,
-                None => Stack::new(DriverLink, mac, seed),
-            });
+            *stack = Some(Stack::new(DriverLink, mac, seed));
         }
         f(stack.as_mut().expect("started above"))
     })

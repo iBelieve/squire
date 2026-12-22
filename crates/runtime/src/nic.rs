@@ -17,10 +17,6 @@ const MAX_FRAMES: usize = 16;
 pub trait NetworkCard: Sync {
     fn mac(&self) -> [u8; 6];
 
-    /// The IP address and prefix length it is to have, as written, if whoever
-    /// set the machine up chose one.
-    fn address(&self) -> Option<&str>;
-
     /// The link's speed in words, if there is a link.
     fn link(&self) -> Option<String>;
 
@@ -48,10 +44,6 @@ impl Guest {
 impl card::Host for Guest {
     fn mac(&mut self, slot: Slot) -> Result<Vec<u8>> {
         Ok(self.network_card(slot)?.1.mac().into())
-    }
-
-    fn address(&mut self, slot: Slot) -> Result<Option<String>> {
-        Ok(self.network_card(slot)?.1.address().map(Into::into))
     }
 
     fn link(&mut self, slot: Slot) -> Result<Option<String>> {

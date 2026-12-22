@@ -9,11 +9,6 @@ interface Link {
     /// The network card's MAC address: 6 bytes.
     fn mac() -> Result<Bytes, Str>
 
-    /// The IP address that whoever set the machine up chose for this card, with
-    /// the length of its network's prefix: `192.168.2.250/24`. None if it is
-    /// to get one from the network (DHCP).
-    fn address() -> Result<Option<Str>, Str>
-
     /// Send one Ethernet frame: destination and source address, type and
     /// payload, without the checksum. 14 to 1514 bytes.
     fn send(frame: Bytes) -> Result<Nil, Str>
