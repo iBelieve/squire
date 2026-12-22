@@ -157,8 +157,10 @@ fn most(written: Bool) -> Int {
     if written { UNWRITTEN } else { UNWRITTEN - 1 }
 }
 
-/// The most pieces a file that changes can be in.
-let MAX_PIECES = 80000
+/// The most pieces a file can be in: to be read, so that it can be cut or
+/// removed, and to be written.
+let MAX_READ = 1_000_000
+let MAX_PIECES = 80_000
 
 /// All of a file's extents, to change them.
 pub class Tree {
@@ -201,8 +203,8 @@ fn Tree.gather<D: Disk>(self, blocks: Blocks<D>, node: Bytes, depth: Int) -> Res
         if piece.count == 0 || piece.block < self.end() || !blocks.has(piece.start, piece.count) {
             return damaged()
         }
-        if self.pieces.len() >= MAX_PIECES {
-            return Err("a file is in more than {MAX_PIECES} pieces, which is too many to change it")
+        if self.pieces.len() >= MAX_READ {
+            return Err("a file is in more than {MAX_READ} pieces, which is too many to change it")
         }
         self.pieces.push(piece)
     }
@@ -329,6 +331,9 @@ pub fn Tree.nodes_needed(self, size: Int) -> Int {
 /// Write the nodes to `self.nodes`, of which there are as many as needed.
 /// Gives the root.
 pub fn Tree.write<D: Disk>(self, blocks: Blocks<D>) -> Result<Bytes, Str> {
+    if self.pieces.len() > MAX_PIECES {
+        return Err("a file would be in more than {MAX_PIECES} pieces")
+    }
     // The entries of a level, from the leaves up, as they are in a node.
     var entries = bytes(self.pieces.len() * ENTRY)
     for i in 0..self.pieces.len() {

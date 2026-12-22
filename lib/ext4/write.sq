@@ -9,7 +9,7 @@ use @/attributes/{Attribute, check_attribute, files_of, laid_out, with_one_less}
 use @/directory/{add, check_name, first_block, next_block, remove}
 use @/extents/{Piece, ROOT_SIZE, Tree, empty_root}
 use @/inode/{Base, INDEXED, Inode, Kind, new_inode, stamp}
-use @/journal/Journal
+use @/journal/{Journal, MAX_JOURNAL}
 use @/superblock/Superblock
 use @/volume/{Volume, volume}
 
@@ -39,6 +39,9 @@ pub fn Volume<D>.open_to_write(disk: D) -> Result<Volume<D>, Str> {
     for piece in Tree.read(found.blocks, file.map)?.pieces {
         if piece.block != places.len() {
             return Err("the file system's journal is damaged")
+        }
+        if places.len() + piece.count > MAX_JOURNAL {
+            return Err("the file system's journal is too large, or damaged")
         }
         for place in piece.start..piece.start + piece.count {
             places.push(place)
@@ -91,6 +94,8 @@ fn Volume<D>.writable(self) -> Result<Nil, Str> {
         (_, None) => Err(READ_ONLY),
         (_, Some(journal)) => if journal.broken {
             Err("the disk failed: the volume has to be opened again")
+        } else if self.blocks.changed.len() > journal.capacity() {
+            Err("more has changed than fits in the journal: commit more often")
         } else {
             Ok(nil)
         },
@@ -209,9 +214,7 @@ fn Volume<D>.put_tree(self, number: Int, tree: Tree, size: Int) -> Result<Nil, S
     let base = self.base(number)?
     let attributes = if base.attribute_block_low != 0 || base.attribute_block_high != 0 { 1 } else { 0 }
     let sectors = (tree.size() + attributes) * (block_size / 512)
-    if sectors >= 1 << 48 {
-        return Err("a file of 2 TiB or more cannot be written yet")
-    }
+    self.check_sectors(sectors)?
     self.put_base(number, Base {
         size_low: u32(size & 0xffff_ffff),
         size_high: u32(size >> 32),
@@ -220,6 +223,17 @@ fn Volume<D>.put_tree(self, number: Int, tree: Tree, size: Int) -> Result<Nil, S
         map: root,
         ..base
     }, true)
+}
+
+/// Fail unless a file can have `sectors` sectors on the disk.
+fn Volume<D>.check_sectors(self, sectors: Int) -> Result<Nil, Str> {
+    if sectors < 0 {
+        return Err("the file system is damaged: a file has more blocks than it says")
+    }
+    if sectors >= 1 << if self.superblock.huge_files { 48 } else { 32 } {
+        return Err("the file system cannot have a file that large")
+    }
+    Ok(nil)
 }
 
 /// The first block of the group that inode `number` is in: its contents
@@ -231,7 +245,7 @@ fn Volume<D>.home_of(self, number: Int) -> Int {
 
 fn Volume<D>.write_to(self, inode: Inode, start: Int, data: Bytes) -> Result<Inode, Str> {
     let file = self.now_of_kind(inode, File)?
-    if start < 0 || start > MAX_BLOCKS * self.superblock.block_size - data.len() {
+    if start < 0 {
         return Err("a file cannot have bytes at {start}")
     }
     if data.len() > 0 {
@@ -243,6 +257,9 @@ fn Volume<D>.write_to(self, inode: Inode, start: Int, data: Bytes) -> Result<Ino
 /// Write `data` in the file or folder `file` from byte `start` on.
 fn Volume<D>.put_contents(self, file: Inode, start: Int, data: Bytes) -> Result<Nil, Str> {
     let size = self.superblock.block_size
+    if start > MAX_BLOCKS * size - data.len() {
+        return Err("a file cannot have bytes at {start}")
+    }
     let tree = Tree.read(self.blocks, file.map)?
     let end = start + data.len()
     let end_block = (end + size - 1) / size
@@ -468,9 +485,7 @@ fn Volume<D>.put_attribute(self, inode: Inode, name: Str, value: Option<Bytes>) 
     let has = if block != 0 { 1 } else { 0 }
     let before = int(base.sectors_low) | int(base.sectors_high) << 32
     let sectors = before + (has - had) * (layout.block_size / 512)
-    if sectors < 0 {
-        return Err("the file system is damaged: inode {file.number} has more blocks than it says")
-    }
+    self.check_sectors(sectors)?
     self.put_base(file.number, Base {
         sectors_low: u32(sectors & 0xffff_ffff),
         sectors_high: u16(sectors >> 32),

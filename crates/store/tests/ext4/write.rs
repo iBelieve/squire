@@ -546,6 +546,7 @@ fn a_crash_leaves_all_of_a_commit_or_none() {
 
             judges.check(&disk, true, &what);
             let theirs = walk(&judges.checked(), &what);
+            not_read_half_done(&disk, &theirs, &what);
             assert!(
                 allowed.contains(&theirs),
                 "{what}: {theirs:#?}\nis none of {allowed:#?}"
@@ -561,6 +562,9 @@ fn a_crash_leaves_all_of_a_commit_or_none() {
             if rng.below(8) == 0 {
                 for (disk, at) in crashes(&disk, &machine.log, &mut rng) {
                     let what = format!("{what}, which crashed after {at}");
+                    judges.check(&disk, true, &what);
+                    same(&walk(&judges.checked(), &what), &theirs, &what);
+                    not_read_half_done(&disk, &theirs, &what);
                     let mut machine = Machine::on(&disk);
                     assert_eq!(run(&mut machine, &["change"], &what), Ok(()), "{what}");
                     judges.check(&machine.data, false, &what);
@@ -568,6 +572,68 @@ fn a_crash_leaves_all_of_a_commit_or_none() {
                 }
             }
         }
+    });
+}
+
+/// A disk whose journal has changes to finish cannot be opened to read only.
+fn not_read_half_done(disk: &Arc<Vec<u8>>, whole: &[String], what: &str) {
+    let mut machine = Machine::on(disk);
+    if run(&mut machine, &["walk", "1000000000"], what).is_ok() {
+        same(&walk(disk, what), whole, &format!("{what}, read as it is"));
+    }
+}
+
+/// Two crashes, one after the other: the end of the first transaction, which
+/// was never whole, must not be taken for the second's.
+#[test]
+fn a_crash_after_a_crash_brings_nothing_back() {
+    let kind = &kinds()[1];
+    let first = |kib: usize, seed: u8| format!("write|/a|0|{}|{seed}", kib * 1024);
+    // What a commit writes until its first flush (with what opening the
+    // volume wrote before), and until its second.
+    let commit = |disk: &Arc<Vec<u8>>, line: &str| {
+        let mut machine = Machine::on(disk);
+        assert_eq!(run(&mut machine, &["change", line, "commit"], line), Ok(()));
+        // A commit has four flushes, and nothing follows the last.
+        let mut parts: Vec<&[Op]> = machine.log.split(|op| matches!(op, Op::Flush)).collect();
+        let parts = parts.split_off(parts.len() - 4);
+        let second = parts[0].to_vec();
+        let before = machine.log.len() - parts.iter().map(|part| part.len() + 1).sum::<usize>();
+        [machine.log[..before].to_vec(), second]
+    };
+    let write = |disk: &mut Arc<Vec<u8>>, ops: &[Op]| {
+        for op in ops {
+            let Op::Write(sector, data) = op else { continue };
+            let at = *sector as usize * SECTOR_SIZE;
+            Arc::make_mut(disk)[at..at + data.len()].copy_from_slice(data);
+        }
+    };
+    in_threads("ext4-crashes", 24, |i, judges| {
+        let mut machine = Machine::on(&judges.empty(&kind.args, kind.least));
+        let args = ["change", "file|/a", &first(300, 1), "commit"];
+        assert_eq!(run(&mut machine, &args, "a good disk"), Ok(()));
+        let whole = walk(&machine.data, "a good disk");
+
+        // One with several blocks of tags gets its end, but the journal does
+        // not say that it has it.
+        let mut disk = machine.data;
+        let parts = commit(&disk, &first(300, 2));
+        assert_eq!(parts[1].len(), 2, "the end, and the journal's first block");
+        write(&mut disk, &parts[0]);
+        write(&mut disk, &parts[1][..1]);
+        // With the next one it is the other way round. One of these fills a
+        // block of tags, so that the first's second follows.
+        let parts = commit(&disk, &first(102 + i, 3));
+        write(&mut disk, &parts[0]);
+        write(&mut disk, &parts[1][1..]);
+
+        let what = format!("{} KiB", 102 + i);
+        judges.check(&disk, true, &what);
+        same(&walk(&judges.checked(), &what), &whole, &what);
+        let mut machine = Machine::on(&disk);
+        assert_eq!(run(&mut machine, &["change"], &what), Ok(()));
+        judges.check(&machine.data, false, &what);
+        same(&walk(&machine.data, &what), &whole, &what);
     });
 }
 
@@ -858,4 +924,71 @@ fn damaged_disks_do_not_stop_its_changes() {
             let _ = run(&mut Machine::on(&disk), &script.args(), &what);
         }
     });
+}
+
+/// Damage that random bytes hardly ever make, in the numbers that changes
+/// work with.
+#[test]
+fn impossible_numbers_do_not_stop_its_changes() {
+    let Some(judges) = judges("ext4-impossible") else {
+        return;
+    };
+    let kind = &kinds()[1];
+    let mut machine = Machine::on(&judges.empty(&kind.args, 16));
+    let args = [
+        "change",
+        "folder|/f",
+        "files|/f|25",
+        "file|/a",
+        "write|/a|0|5000|1",
+        "commit",
+    ];
+    assert_eq!(run(&mut machine, &args, "a good disk"), Ok(()));
+    let good = machine.data;
+    let u32_at = |disk: &[u8], at: usize| u32::from_le_bytes(disk[at..at + 4].try_into().unwrap()) as usize;
+    let change = |disk: Vec<u8>, line: &str| {
+        run(
+            &mut Machine::on(&Arc::new(disk)),
+            &["change", line, "commit"],
+            line,
+        )
+    };
+
+    // Every group has as many free blocks as fit in the number for them.
+    let mut disk = good.to_vec();
+    for group in 0..2 {
+        let at = 2048 + group * 64;
+        disk[at + 0xc..at + 0xe].fill(0xff);
+        disk[at + 0x2c..at + 0x2e].fill(0xff);
+    }
+    let why = "the file system is damaged: what it says is free is not";
+    assert_eq!(change(disk, "remove|/a"), Err(why.into()));
+
+    // A folder ends where no file can.
+    let path = judges.dir.join("folder.img");
+    fs::write(&path, &*good).unwrap();
+    judges.debugfs(&path, &format!("set_inode_field /f size {}", 1u64 << 42));
+    let result = change(fs::read(&path).unwrap(), &format!("file|/f/{}", "n".repeat(250)));
+    assert!(
+        result.as_ref().is_err_and(|e| e.contains("cannot have bytes at")),
+        "{result:?}"
+    );
+
+    // The journal has the same blocks many times.
+    let mut disk = good.to_vec();
+    let journal = u32_at(&disk, 2048 + 8) * 1024 + 7 * 256 + 0x28;
+    let node = 15_000;
+    let header = |entries: u8, most: u8, depth: u8| [0x0a, 0xf3, entries, 0, most, 0, depth, 0, 0, 0, 0, 0];
+    disk[journal..journal + 12].copy_from_slice(&header(1, 4, 1));
+    disk[journal + 12..journal + 24].fill(0);
+    disk[journal + 16..journal + 20].copy_from_slice(&(node as u32).to_le_bytes());
+    disk[node * 1024..node * 1024 + 12].copy_from_slice(&header(80, 84, 0));
+    for i in 0..80 {
+        let at = node * 1024 + 12 + i * 12;
+        disk[at..at + 4].copy_from_slice(&(i as u32 * 14_000).to_le_bytes());
+        disk[at + 4..at + 8].copy_from_slice(&14_000u32.to_le_bytes());
+        disk[at + 8..at + 12].copy_from_slice(&100u32.to_le_bytes());
+    }
+    let why = "the file system's journal is too large, or damaged";
+    assert_eq!(change(disk, "remove|/a"), Err(why.into()));
 }

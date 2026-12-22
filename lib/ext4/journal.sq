@@ -68,6 +68,9 @@ let SAME = u16(2)
 let LAST = u16(8)
 let UUID_SIZE = 16
 
+/// The most blocks a journal has: more would not fit in a Map.
+pub let MAX_JOURNAL = 500_000
+
 pub class Journal {
     /// Where each of its blocks is on the disk.
     places: List<Int>,
@@ -105,8 +108,6 @@ pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<Int>) -> Result
         broken: false,
     }
     journal.replay(blocks)?
-    // A commit that failed may have left blocks with the next number.
-    journal.sequence = journal.sequence.wrapping_add(1)
     Ok(journal)
 }
 
@@ -165,6 +166,11 @@ pub fn Journal.commit<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
 
     // 1. The blocks go to the journal, and the superblock says to look in
     // it. The journal still says that it has nothing.
+    let (home, at) = (START / size, START % size)
+    if blocks.changed.contains_key(home) {
+        // Its copy says so too: who finishes this may be cut short as well.
+        blocks.put(home, recovering(bytes(blocks.changed[home]), at, true))
+    }
     let end = self.write_blocks(blocks, numbers)?
     write_superblock(blocks, bytes(superblock), true)?
     blocks.flush()?
@@ -179,13 +185,8 @@ pub fn Journal.commit<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
     self.sequence = self.sequence.wrapping_add(1)
 
     // 3. The blocks go where they belong.
-    let (home, at) = (START / size, START % size)
     for number in numbers {
-        if number == home {
-            blocks.queue(number * size, recovering(bytes(blocks.changed[number]), at, true))?
-        } else {
-            blocks.queue(number * size, blocks.changed[number])?
-        }
+        blocks.queue(number * size, blocks.changed[number])?
     }
     blocks.flush()?
 
@@ -266,18 +267,23 @@ fn Journal.replay<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
             if copy.escaped {
                 data.set_be(0, MAGIC)
             }
+            if copy.to == START / blocks.size {
+                // Until all blocks are where they belong.
+                data = recovering(data, START % blocks.size, true)
+            }
             blocks.queue(copy.to * blocks.size, data)?
         }
         blocks.flush()?
     }
     // Linux gives an empty journal features again as it needs them.
-    if log.start != 0 || features != NO_FEATURES {
-        if log.kind == LOG_2 {
-            NO_FEATURES.write_to(self.log, 0)
-        }
-        self.write_log(blocks, 0)?
-        blocks.flush()?
+    if log.kind == LOG_2 {
+        NO_FEATURES.write_to(self.log, 0)
     }
+    // A commit that failed may have left blocks with the next number. None
+    // may ever have it again, however often that happens.
+    self.sequence = self.sequence.wrapping_add(1)
+    self.write_log(blocks, 0)?
+    blocks.flush()?
     let superblock = read_bytes(blocks.disk, START, SIZE)?
     if recovering(bytes(superblock), 0, false) != superblock {
         write_superblock(blocks, bytes(superblock), false)?

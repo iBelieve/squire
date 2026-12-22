@@ -17,6 +17,8 @@ pub record Superblock {
     label: Str,
     /// The journal's inode: 0 if there is none on this disk.
     journal: Int,
+    /// Whether files can have 2 TiB or more on the disk.
+    huge_files: Bool,
 }
 
 /// Where the superblock is, and its size, in bytes.
@@ -88,7 +90,8 @@ let JOURNAL = u32(0x4)
 /// the superblock in some groups only, files of 2 GiB and more, files of
 /// 2 TiB and more, folders of any number of folders, and larger inodes.
 let LARGE_FILES = u32(0x2)
-let WRITES = u32(0x1) | LARGE_FILES | u32(0x8) | u32(0x20) | u32(0x40)
+let HUGE_FILES = u32(0x8)
+let WRITES = u32(0x1) | LARGE_FILES | HUGE_FILES | u32(0x20) | u32(0x40)
 
 /// The state of a file system found to have errors.
 let ERRORS = u16(0x2)
@@ -130,6 +133,7 @@ pub fn Superblock.read<D: Disk>(disk: D, written: Bool) -> Result<Superblock, St
         uuid: raw.uuid,
         label: label(raw.label),
         journal: int(raw.journal),
+        huge_files: raw.read_only & HUGE_FILES != 0,
     }
     superblock.check(size)?
     Ok(superblock)
@@ -256,6 +260,7 @@ test "a superblock whose numbers do not fit is refused" {
         uuid: bytes(16),
         label: "",
         journal: 8,
+        huge_files: true,
     }
     let disk = 9000 * 1024
     assert_eq(good.groups(), 2)

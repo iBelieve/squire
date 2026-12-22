@@ -95,6 +95,8 @@ fn Volume<D>.group_to_change(self, number: Int) -> Result<Group, Str> {
 /// by as much.
 fn Volume<D>.put_counts(self, number: Int, group: Group) -> Result<Nil, Str> {
     let before = self.group(number)?
+    self.check_counts(before)?
+    self.check_counts(group)?
     let (block, at) = self.descriptor(number)
     var raw = self.blocks.block(block)?
     Narrow {
@@ -128,6 +130,18 @@ fn Volume<D>.put_counts(self, number: Int, group: Group) -> Result<Nil, Str> {
     }
     self.blocks.put(home, superblock)
     Ok(nil)
+}
+
+/// Fail unless a group can have the counts of `group`.
+fn Volume<D>.check_counts(self, group: Group) -> Result<Nil, Str> {
+    // The most that a descriptor has room for.
+    let room = if self.is_wide() { 0xffff_ffff } else { 0xffff }
+    let blocks = min(room, self.superblock.blocks_per_group)
+    let inodes = min(room, self.superblock.inodes_per_group)
+    let fit = group.free_blocks >= 0 && group.free_blocks <= blocks &&
+        group.free_inodes >= 0 && group.free_inodes <= inodes &&
+        group.folders >= 0 && group.folders <= inodes
+    if fit { Ok(nil) } else { damaged() }
 }
 
 fn damaged<T>() -> Result<T, Str> {
