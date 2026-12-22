@@ -179,10 +179,12 @@ pub enum Piece {
     Code(At<Expr>),
 }
 
-/// `pattern => body`, in a match.
+/// `pattern => body` or `pattern if guard => body`, in a match.
 #[derive(Debug)]
 pub struct Arm {
     pub pattern: Pattern,
+    /// Asked once the pattern fits: if it is false, the next arm is tried.
+    pub guard: Option<At<Expr>>,
     pub body: At<Expr>,
     /// Where its pattern starts.
     pub pos: Pos,
@@ -198,6 +200,8 @@ pub enum Pattern {
     Int(i128),
     /// A character, of a `Char` or a `U8`.
     Char(char),
+    /// `1..5`, `1..=5`, `1..`, `'a'..='z'` and the like.
+    Range(RangePattern),
     Str(Rc<str>),
     Bool(bool),
     /// `Case` or `Case(pattern)`.
@@ -210,6 +214,46 @@ pub enum Pattern {
     /// `a | b`: what fits any of these, two or more, tried in order. Each
     /// names the same things, of the same types.
     Or(Vec<Pattern>),
+}
+
+/// A range of integers, or of characters (by their numbers), in a pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangePattern {
+    /// Whether its ends are characters.
+    pub chars: bool,
+    /// Where it starts: `None` for the least value.
+    pub start: Option<i128>,
+    /// Where it ends: `None` for the greatest value.
+    pub end: Option<i128>,
+    /// Whether it includes its end: written `..=`, not `..`.
+    pub included: bool,
+}
+
+impl RangePattern {
+    /// The last value in it, if it has an end.
+    pub fn last(&self) -> Option<i128> {
+        self.end.map(|end| if self.included { end } else { end - 1 })
+    }
+
+    pub fn contains(&self, n: i128) -> bool {
+        self.start.is_none_or(|start| start <= n) && self.last().is_none_or(|last| n <= last)
+    }
+}
+
+impl fmt::Display for RangePattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let chars = self.chars;
+        let end =
+            |f: &mut fmt::Formatter<'_>, n: Option<i128>| match (n, n.and_then(|n| char::from_u32(n as u32)))
+            {
+                (None, _) => Ok(()),
+                (_, Some(c)) if chars => write!(f, "{c:?}"),
+                (Some(n), _) => write!(f, "{n}"),
+            };
+        end(f, self.start)?;
+        f.write_str(if self.included { "..=" } else { ".." })?;
+        end(f, self.end)
+    }
 }
 
 /// `Name { field: pattern, ... }`, in a pattern.
@@ -938,6 +982,9 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
         Expr::Match(scrutinee, arms, _) => {
             go(scrutinee, visit);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    go(guard, visit);
+                }
                 go(&arm.body, visit);
             }
         }

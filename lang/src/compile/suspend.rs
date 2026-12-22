@@ -168,7 +168,11 @@ impl FnGen {
                     | base.as_ref().is_some_and(|b| self.has_sites(c, b))
             }
             Expr::Match(subject, arms, _) => {
-                self.has_sites(c, subject) | arms.iter().any(|arm| self.has_sites(c, &arm.body))
+                self.has_sites(c, subject)
+                    | arms.iter().any(|arm| {
+                        let guard = arm.guard.as_ref().is_some_and(|guard| self.has_sites(c, guard));
+                        guard | self.has_sites(c, &arm.body)
+                    })
             }
         }
     }

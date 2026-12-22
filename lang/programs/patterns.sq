@@ -170,6 +170,140 @@ let c = 'a'
 print(c, [c, 'b'], if true { 'x' } else { 'y' })
 print(match ("k", b) { ("k", 'a' | 'b') => "in a tuple", _ => "no" })
 ---
+// Ranges of numbers and of characters.
+fn grade(n: Int) -> Str {
+    match n {
+        ..0 => "below",
+        0..50 => "low",
+        50 => "half",
+        51..=100 => "high",
+        101.. => "above",
+    }
+}
+print([-1, 0, 49, 50, 51, 100, 101].iter().map(grade).to_list())
+// Nothing is below an unsigned type's least number.
+fn sign(n: U64) -> Str { match n { ..0 => "below", 0..=9 => "low", _ => "rest" } }
+print(sign(0), sign(5), sign(0xffff_ffff_ffff_ffff))
+fn least(n: S8) -> Bool { match n { ..-128 => true, _ => false } }
+print(least(-128), least(127))
+fn around(n: Int) -> Bool { match n { -2..=2 => true, _ => false } }
+print(around(-3), around(-2), around(2), around(3))
+fn class_of(c: Char) -> Str {
+    match c {
+        '0'..='9' => "digit",
+        'a'..='z' | 'A'..='Z' | '_' => "letter",
+        ..=' ' => "space",
+        'é'.. => "wide",
+        _ => "sign",
+    }
+}
+print(class_of('0'), class_of('9'), class_of('q'), class_of('Z'), class_of('_'), class_of('\n'), class_of('+'), class_of('日'))
+fn byte(b: U8) -> Int {
+    match b {
+        '0'..='9' => 1,
+        0x80..=0xff => 2,
+        0..=47 | ':'..='~' | 0x7f => 3,
+    }
+}
+print(byte('5'), byte(200), byte('/'), byte(':'), byte(127))
+---
+// Every integer type, at its ends.
+fn u(n: U64) -> Int { match n { 0..=9 => 0, 10..=0x7fff_ffff_ffff_ffff => 1, 0x8000_0000_0000_0000.. => 2 } }
+print(u(u64(9)), u(u64(10)), u(u64(0x8000_0000_0000_0000)), u(u64(0xffff_ffff_ffff_ffff)))
+fn s(n: S8) -> Int { match n { -128..=-1 => -1, 0 => 0, 1..=127 => 1 } }
+print(s(s8(-128)), s(s8(-1)), s(s8(0)), s(s8(127)))
+fn i(n: Int) -> Int { match n { ..=-9223372036854775807 => 0, 9223372036854775807 => 1, _ => 2 } }
+print(i(-9223372036854775807 - 1), i(-9223372036854775807), i(9223372036854775807), i(0))
+print(match (Some(3), 'x') { (Some(1..=3), 'a'..='z') => "both", _ => "no" })
+---
+// ..= in a loop.
+for i in 1..=3 { print(i) }
+let last = 5
+print((1..=last).iter().sum(), 0..=2, (3..=2).iter().count())
+for i in 0..=9223372036854775807 - 1 { if i == 2 { break }; print(i) }
+let top = 9223372036854775807
+print("then")
+for i in 0..=top { print(i) }
+---
+// Guards: a condition on an arm, once its pattern fits.
+fn size(n: Int, limit: Int) -> Str {
+    match n {
+        0 => "none",
+        m if m < 0 => "below",
+        m if m < limit => "small {m}",
+        1..=100 if limit > 50 => "never",
+        _ => "big",
+    }
+}
+print(size(n: 0, limit: 10), size(n: -4, limit: 10), size(n: 3, limit: 10), size(n: 30, limit: 10))
+enum Shape { Circle(Int), Square(Int), Rect { w: Int, h: Int } }
+fn show(s: Shape) -> Str {
+    match s {
+        Circle(n) | Square(n) if n > 9 => "wide",
+        Rect { w, h } if w == h => "square {w}",
+        Circle(_) => "circle",
+        Square(_) | Rect { .. } => "corners",
+    }
+}
+print(show(Circle(10)), show(Square(12)), show(Square(2)), show(Circle(1)), show(Rect { w: 3, h: 3 }), show(Rect { w: 3, h: 4 }))
+// A guard can return, and use a closure or a name of the function's.
+fn first(xs: List<Int>, wanted: Int) -> Int {
+    for x in xs {
+        match x {
+            n if { if n < 0 { return -1 }; n == wanted } => { return 100 + n }
+            _ => {}
+        }
+    }
+    0
+}
+print(first([1, 2, 3], 2), first([1, -2, 3], 3), first([1], 5))
+fn any(o: Option<Int>, xs: List<Int>) -> Str {
+    match o { Some(n) if xs.iter().any(fn(x) { x == n }) => "in", Some(_) => "out", None => "none" }
+}
+print(any(Some(2), [1, 2]), any(Some(3), [1, 2]), any(None, []))
+---
+// A guard only looks: what is matched stays whole for the next arm.
+resource File { name: Str }
+fn File.drop(self) { print("closed {self.name}") }
+fn file(name: Str) -> File { File { name: name } }
+fn File.is(self, name: Str) -> Bool { print("is it {name}?"); self.name == name }
+fn pick(own p: (File, File)) -> Str {
+    match p {
+        (a, _) if a.is("a") => "first {a.name}",
+        (_, b) if b.is("b") => "second {b.name}",
+        (x, y) if { if x.is("x") { return "left" }; false } => "never {y.name}",
+        _ => "none",
+    }
+}
+print(pick((file("a"), file("1"))))
+print(pick((file("2"), file("b"))))
+print(pick((file("x"), file("3"))))
+print(pick((file("4"), file("5"))))
+enum Held { One(File), Two { a: File, b: File } }
+fn either(own h: Held) {
+    match h {
+        One(f) | Two { a: f, .. } if f.is("k") => print("kept {f.name}"),
+        One(_) | Two { .. } => print("left"),
+    }
+}
+either(One(file("k")))
+either(Two { a: file("k"), b: file("l") })
+either(Two { a: file("m"), b: file("n") })
+---
+// A guard that waits.
+fn later(n: Int) -> Int { await yield_now(); print("asked {n}"); n }
+fn slow(o: Option<Int>) -> Str {
+    let shown = match o {
+        Some(n) if await later(n) > 5 => "big {n}",
+        Some(n) if await later(n) > 2 => "middle {await later(n)}",
+        Some(n) => "small {n}",
+        None => "none",
+    }
+    "<{shown}>"
+}
+print(await slow(Some(9)), await slow(Some(4)), await slow(Some(1)), await slow(None))
+print(await at_once([fn() { await slow(Some(7)) }, fn() { await slow(Some(3)) }]))
+---
 // The type of a character literal comes from around it, as a number's does.
 fn after(b: U8) -> Option<U8> { match b { 'a' => Some('b'), 'z' => None, _ => Some(b + 1) } }
 print(after('a'), after('z'), after('b') == Some('c'))
@@ -189,3 +323,9 @@ found = Some('!')
 print(found)
 fn listed(a: U8, by: U8 = ',') -> List<U8> { [a, by] }
 print(listed('a'), listed('a', by: ';'))
+// Ranges and | in an if let and a let ... else.
+fn near(o: Option<Int>) -> Str {
+    let Some(0..=99) = o else { return "far" }
+    if let Some(0..10 | 90..) = o { "edge" } else { "middle" }
+}
+print(near(Some(5)), near(Some(50)), near(Some(95)), near(Some(100)), near(None))
