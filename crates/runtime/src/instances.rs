@@ -90,6 +90,7 @@ pub(crate) struct Listed {
 }
 
 /// A component, which init or a launcher holds a handle to.
+#[derive(Clone)]
 pub struct Loaded {
     /// A short name for the log, such as `hello` for `apps/hello.wasm`.
     pub(crate) name: String,
@@ -169,6 +170,7 @@ fn linkable_imports(component: &Component, optional: &[String]) -> Vec<Import> {
 }
 
 /// A running instance, which init or a launcher holds a handle to.
+#[derive(Clone)]
 pub struct Running {
     pub(crate) callee: Arc<Callee<Guest>>,
     pub(crate) name: String,
