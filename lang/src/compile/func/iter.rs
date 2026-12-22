@@ -502,7 +502,7 @@ impl FnGen {
         Ok(())
     }
 
-    /// `count` of the items of a list, a range or a string, as their
+    /// `count` of the items of a list, a range, a string or Bytes, as their
     /// length, without walking them (nothing else happens as they are
     /// walked, so it is the same). Whether it was one.
     fn count_at_once(&mut self, c: &mut Compiler, name: &str, bound: &[Binding]) -> Result<bool, String> {
@@ -526,6 +526,7 @@ impl FnGen {
             },
             "Range.iter" => Ty::Range,
             "Str.chars" => Ty::Str,
+            "Bytes.iter" => Ty::Bytes,
             _ => return Ok(false),
         };
         self.get(&call.args[0]);

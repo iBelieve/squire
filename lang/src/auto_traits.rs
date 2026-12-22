@@ -7,7 +7,7 @@
 //! `Ord`, and the keys of a `Map` and the items of a `Set` need `Hash`.
 //! A type parameter has one if its bounds say so: `fn f<T: Hash>(x: T)`.
 
-use crate::check::{Body, Checker, collection, replace_params};
+use crate::check::{Checker, collection, replace_params};
 use crate::types::{Bounds, Ty};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -150,11 +150,8 @@ impl Search<'_> {
                     };
                 }
                 self.seen.push(ty.clone());
-                let held: Vec<&Ty> = match &info.body {
-                    Body::Record(fields) => fields.iter().map(|(_, ty)| ty).collect(),
-                    Body::Enum(cases) => cases.iter().filter_map(|(_, ty)| ty.as_ref()).collect(),
-                };
-                held.into_iter()
+                info.body
+                    .types()
                     .find_map(|held| self.lacking(&replace_params(held, args)))
             }
         }

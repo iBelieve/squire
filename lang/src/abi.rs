@@ -16,7 +16,7 @@
 //! `Int`), and `list<u8>` is `Bytes`.
 
 use crate::types::Width;
-use crate::value::{Held, Record, Value};
+use crate::value::{Held, Value};
 use std::rc::Rc;
 
 /// A WIT type, as a module's imports and exports use it.
@@ -63,6 +63,9 @@ pub enum TypeDef {
     Enum {
         name: String,
         cases: Vec<(String, Option<AbiType>)>,
+        /// Whether each case has named fields, which WIT holds in a record
+        /// ([`note_case_fields`]).
+        with_fields: Vec<bool>,
     },
     /// A WIT `resource`. One the world imports is a Squire resource
     /// holding its handle, which only generated code sees
@@ -71,6 +74,61 @@ pub enum TypeDef {
     /// keeps each one it hands out in a table, its index the handle's
     /// representation.
     Resource { name: String, imported: bool },
+}
+
+/// Find the cases with named fields of the enums in `defs`: `Rect { width:
+/// Float, height: Float }` of `Shape`. WIT has no such cases, so there it
+/// is `rect(shape-rect)`, holding a record named after the enum and the
+/// case. The name alone says so, both ways: the build writes such a record
+/// for a case with named fields, and refuses a type of a program's own with
+/// that name in that place. But a case whose name is a type's too (`taken`
+/// says which others there are) just holds the record, `Rect(ShapeRect)`,
+/// as `Rect { ... }` could be either.
+pub fn note_case_fields(defs: &mut [TypeDef], taken: impl Fn(&str) -> bool) {
+    let names: Vec<(String, bool)> = defs
+        .iter()
+        .map(|d| (d.name().to_string(), matches!(d, TypeDef::Record { .. })))
+        .collect();
+    for def in defs {
+        let TypeDef::Enum {
+            name,
+            cases,
+            with_fields,
+        } = def
+        else {
+            continue;
+        };
+        *with_fields = cases
+            .iter()
+            .map(|(case, holds)| {
+                let Some(AbiType::Named(i)) = holds else {
+                    return false;
+                };
+                let (held, record) = &names[*i as usize];
+                *record
+                    && held.strip_prefix(&**name) == Some(case)
+                    && !taken(case)
+                    && !names.iter().any(|(n, _)| n == case)
+            })
+            .collect();
+    }
+}
+
+/// The named fields of the case at `case` of the enum `def`, if it has them
+/// ([`note_case_fields`]).
+pub fn case_fields<'a>(defs: &'a [TypeDef], def: &TypeDef, case: usize) -> Option<&'a [(String, AbiType)]> {
+    match def {
+        TypeDef::Enum {
+            cases, with_fields, ..
+        } if with_fields[case] => match &cases[case].1 {
+            Some(AbiType::Named(i)) => match &defs[*i as usize] {
+                TypeDef::Record { fields, .. } => Some(fields),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The field of an imported resource holding its handle. Only generated
@@ -105,14 +163,15 @@ pub const MAX_FLAT_RESULTS: usize = 1;
 enum Cases<'a> {
     Option(&'a AbiType),
     Result(Option<&'a AbiType>, Option<&'a AbiType>),
-    Enum(&'a [(String, Option<AbiType>)]),
+    /// An enum's: its cases, and whether each has named fields.
+    Enum(&'a [(String, Option<AbiType>)], &'a [bool]),
 }
 
 impl<'a> Cases<'a> {
     fn len(&self) -> usize {
         match self {
             Cases::Option(_) | Cases::Result(..) => 2,
-            Cases::Enum(cases) => cases.len(),
+            Cases::Enum(cases, _) => cases.len(),
         }
     }
 
@@ -120,7 +179,7 @@ impl<'a> Cases<'a> {
         match self {
             Cases::Option(t) => (case == 1).then_some(*t),
             Cases::Result(ok, err) => [*ok, *err][case],
-            Cases::Enum(cases) => cases[case].1.as_ref(),
+            Cases::Enum(cases, _) => cases[case].1.as_ref(),
         }
     }
 
@@ -128,7 +187,7 @@ impl<'a> Cases<'a> {
         match self {
             Cases::Option(_) => ["None", "Some"][case],
             Cases::Result(..) => ["Ok", "Err"][case],
-            Cases::Enum(cases) => &cases[case].0,
+            Cases::Enum(cases, _) => &cases[case].0,
         }
     }
 }
@@ -242,7 +301,9 @@ impl<'a> Abi<'a> {
             AbiType::Option(t) => Some(Cases::Option(t)),
             AbiType::Result(ok, err) => Some(Cases::Result(ok.as_deref(), err.as_deref())),
             AbiType::Named(i) => match self.def(*i) {
-                TypeDef::Enum { cases, .. } => Some(Cases::Enum(cases)),
+                TypeDef::Enum {
+                    cases, with_fields, ..
+                } => Some(Cases::Enum(cases, with_fields)),
                 TypeDef::Record { .. } | TypeDef::Resource { .. } => None,
             },
             _ => None,
@@ -746,12 +807,7 @@ fn char_value(c: u32) -> Result<Value, String> {
 }
 
 fn record(name: &str, fields: Vec<(Rc<str>, Value)>) -> Value {
-    let owns = fields.iter().any(|(_, value)| value.holds_resource());
-    Value::Record(Rc::new(Record {
-        name: name.into(),
-        fields: fields.into(),
-        owns,
-    }))
+    Value::record(name.into(), fields.into())
 }
 
 fn case_value(cases: &Cases, case: usize, held: Option<Value>) -> Value {
@@ -760,7 +816,9 @@ fn case_value(cases: &Cases, case: usize, held: Option<Value>) -> Value {
         (Cases::Result(..), None) => Some(Value::Nil),
         (_, held) => held,
     };
-    Value::Case(cases.name(case).into(), held.map(Held::new))
+    let named = matches!(cases, Cases::Enum(_, with_fields) if with_fields[case]);
+    let hold = if named { Held::named } else { Held::new };
+    Value::Case(cases.name(case).into(), held.map(hold))
 }
 
 fn type_word(ty: &AbiType) -> &'static str {
@@ -885,6 +943,7 @@ mod tests {
                     ("Square".into(), Some(AbiType::S64)),
                     ("Empty".into(), None),
                 ],
+                with_fields: vec![false; 3],
             },
         ]
     }

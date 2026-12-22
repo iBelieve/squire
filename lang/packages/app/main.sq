@@ -29,6 +29,8 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     print(shout("hi"), Padded { text: "x", width: 3 }.show(), Host.echo_char('q'))
     print(Circle.new(9).name(), shapes_of([Square(1), Round(Circle.new(1))]))
     print(shapes_of, name_of(Square(1)))
+    let wide = Oblong { width: 4, height: 2 }
+    print(wide, describe_shape(wide), wide == Oblong { width: 2, height: 4 }, width_of(wide), across(p))
     print(times([p, origin, p]), Set.from([p, p].iter()).len())
     match args.get(1) {
         Some(text) => Err(shout(text)),
@@ -37,6 +39,22 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
 }
 
 fn name_of<T: Named>(x: T) -> Str { x.name() }
+
+fn width_of(shape: Shape) -> Int {
+    match shape {
+        Oblong { width, .. } => width,
+        Square(side) => side,
+        Round(c) => c.name().char_len(),
+    }
+}
+
+// A library's record, taken apart.
+fn across(p: Point) -> Int {
+    match p {
+        Point { x: 0, y } => y,
+        Point { x, y } => x + y,
+    }
+}
 
 fn corner(c: Bend) -> Str {
     match c {
