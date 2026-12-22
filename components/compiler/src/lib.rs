@@ -3,18 +3,16 @@
 //!
 //! It exports three functions (`wit/compiler.wit`): `compile-component`
 //! turns a WebAssembly component into Wasmtime's precompiled format, as
-//! native code from Winch (quick to compile) or Cranelift (quick to run), or
-//! as Pulley bytecode, with the engine configuration the kernel runs that
+//! native code from Winch (quick to compile) or Cranelift (quick to run),
+//! with the engine configuration the kernel runs that
 //! tier with (`squire_engine::Tier`); `compile-module` does the same for a
 //! core module that components share (a JavaScript engine); `compose` links
 //! components into one, so that their calls to each other need no kernel
 //! code (milestone 4).
 //!
 //! The boot image carries this component already compiled to native
-//! aarch64 code, and to Pulley to compare with (by `tools/mkimage`, the one
-//! host compilation step), and the kernel uses it to compile everything else
-//! on the device (milestone 7: native, it compiles about 17 times faster
-//! than interpreted). It is built for
+//! aarch64 code (by `tools/mkimage`), and the kernel uses it to compile everything else
+//! on the device. It is built for
 //! `wasm32-unknown-unknown`, so it imports nothing: no WASI, no clock, no
 //! filesystem. A pure function from bytes to bytes.
 
@@ -72,7 +70,6 @@ fn compile_module(wasm: &[u8], tier: Tier, target: &str) -> Result<Vec<u8>, Stri
 fn engine(tier: Tier, target: &str) -> Result<wasmtime::Engine, String> {
     timing::set_thread_profiler(Box::new(NoTiming));
     let tier = match tier {
-        Tier::Pulley => squire_engine::Tier::Pulley,
         Tier::Baseline => squire_engine::Tier::Baseline,
         Tier::Optimized => squire_engine::Tier::Optimized,
     };
@@ -109,7 +106,7 @@ mod tests {
 
     #[test]
     fn every_tier_compiles_for_the_device() {
-        for tier in [Tier::Pulley, Tier::Baseline, Tier::Optimized] {
+        for tier in [Tier::Baseline, Tier::Optimized] {
             let code = compile(&wasm(PLUG), tier, squire_engine::DEVICE_TARGET).unwrap();
             assert!(!code.is_empty());
         }
@@ -125,11 +122,9 @@ mod tests {
         (func (export "f") (result u32) (canon lift (core func $i "f"))))"#;
 
     #[test]
-    fn gc_code_compiles_with_cranelift_and_pulley_but_not_winch() {
-        for tier in [Tier::Pulley, Tier::Optimized] {
-            let code = compile(&wasm(GC), tier, squire_engine::DEVICE_TARGET).unwrap();
-            assert!(!code.is_empty());
-        }
+    fn gc_code_compiles_with_cranelift_but_not_winch() {
+        let code = compile(&wasm(GC), Tier::Optimized, squire_engine::DEVICE_TARGET).unwrap();
+        assert!(!code.is_empty());
         // The runtime then compiles it with Cranelift instead.
         let err = compile(&wasm(GC), Tier::Baseline, squire_engine::DEVICE_TARGET).unwrap_err();
         assert!(err.contains("without the gc feature"), "{err}");
@@ -150,16 +145,14 @@ mod tests {
     #[test]
     fn components_that_load_from_arrays_compose_and_compile() {
         let composed = squire_compose::compose(wasm(SOCKET), vec![wasm(ARRAY_PLUG)]).unwrap();
-        for tier in [Tier::Pulley, Tier::Optimized] {
-            let code = compile(&composed, tier, squire_engine::DEVICE_TARGET).unwrap();
-            assert!(!code.is_empty());
-        }
+        let code = compile(&composed, Tier::Optimized, squire_engine::DEVICE_TARGET).unwrap();
+        assert!(!code.is_empty());
     }
 
     #[test]
     fn modules_compile_for_the_device_and_components_import_them() {
         let module = wasm(r#"(module (func (export "f") (result i32) (i32.const 42)))"#);
-        for tier in [Tier::Pulley, Tier::Baseline, Tier::Optimized] {
+        for tier in [Tier::Baseline, Tier::Optimized] {
             let code = compile_module(&module, tier, squire_engine::DEVICE_TARGET).unwrap();
             assert!(!code.is_empty());
         }
