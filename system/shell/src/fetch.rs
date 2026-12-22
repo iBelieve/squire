@@ -1,24 +1,14 @@
-//! The `fetch` command: GET an `https` URL through egress, and print the
-//! start of the response (the network milestone).
+//! The `fetch` command: GET an `https` URL, and print the start of the
+//! response (the network milestone).
 
-use crate::squire::net::egress;
-use squire_http::{Response, Url, read_response, text_lines};
+use crate::squire::net::http::Response;
 
-/// What fetches a URL: egress, or something else in tests.
+/// What fetches a URL: `http::get`, or something else in tests.
 pub type Get = dyn FnMut(&str) -> Result<Response, String>;
 
-/// The most bytes of a body it keeps, and the lines it prints.
-const MAX_BODY: usize = 64 * 1024;
+/// The lines it prints, and how much of each.
 const MAX_LINES: usize = 20;
 const WIDTH: usize = 100;
-
-/// GET `url` through egress.
-pub fn get(url: &str) -> Result<Response, String> {
-    let url = Url::parse(url)?;
-    let connection = egress::connect(&url.host, url.port)?;
-    connection.write(&url.request())?;
-    read_response(|| connection.read(), MAX_BODY)
-}
 
 /// The lines `fetch URL` prints.
 pub fn lines(url: &str, get: &mut Get) -> Vec<String> {
@@ -39,6 +29,29 @@ pub fn lines(url: &str, get: &mut Get) -> Vec<String> {
         out.push(format!("({more} more lines)"));
     }
     out
+}
+
+/// `body` as lines of text for a terminal: at most `max_lines` lines of at
+/// most `width` characters, with anything that is not printable ASCII
+/// shown as `?` (tabs as spaces). And how many lines were left out.
+fn text_lines(body: &[u8], max_lines: usize, width: usize) -> (Vec<String>, usize) {
+    let text = String::from_utf8_lossy(body);
+    let all: Vec<&str> = text.lines().collect();
+    let lines = all
+        .iter()
+        .take(max_lines)
+        .map(|line| {
+            line.chars()
+                .map(|c| match c {
+                    '\t' => ' ',
+                    ' '..='~' => c,
+                    _ => '?',
+                })
+                .take(width)
+                .collect()
+        })
+        .collect();
+    (lines, all.len().saturating_sub(max_lines))
 }
 
 #[cfg(test)]
@@ -70,5 +83,12 @@ mod tests {
             lines("https://not-granted.test/", &mut refuse),
             ["fetch: not-granted.test is not granted"]
         );
+    }
+
+    #[test]
+    fn text_is_made_safe_for_a_terminal() {
+        let (lines, more) = text_lines(b"a\tb\x1b[31m\r\nline 2\n\xff\nlast", 3, 6);
+        assert_eq!(lines, ["a b?[3", "line 2", "?"]);
+        assert_eq!(more, 1);
     }
 }

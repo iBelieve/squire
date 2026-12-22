@@ -1,0 +1,42 @@
+// HTTP for apps, on top of egress: an app asks for a URL and gets the
+// response, and never holds a connection.
+//
+// Each app has an instance of its own, linked to an egress instance that
+// reaches only the hosts the app was granted, so apps share nothing here.
+// Egress does the granting, the names and the encryption; this component
+// makes the requests and reads what servers answer, which is untrusted, so
+// a server that breaks it breaks no more than this one app's HTTP.
+use squire:clock/Clock
+use squire:net/Egress
+use http/{ResponseReader, Url}
+
+// The most bytes of a body it keeps (system/net.sq says so too).
+let MAX_BODY = 256 * 1024
+
+// The longest a whole response may take, in seconds. Egress limits each
+// read, but a server that sends a byte now and then would never end.
+let MAX_SECONDS = 60
+
+provide squire:net/Http {
+    fn get(url: Str) -> Result<Response, Str> {
+        let address = Url.parse(url)?
+        let end = Clock.now() + u64(MAX_SECONDS) * u64(1_000_000_000)
+        let connection = Egress.connect(address.host, address.port)?
+        connection.write(address.request())?
+        let reader = ResponseReader(MAX_BODY)
+        while !reader.is_done() {
+            reader.add(connection.read()?)?
+            if !reader.is_done() && Clock.now() > end {
+                return Err("{address.host} took more than {MAX_SECONDS} seconds to answer")
+            }
+        }
+        let response = reader.response()
+        Ok(Response {
+            status: u16(response.status),
+            reason: response.reason,
+            headers: response.headers.iter().map(fn(h) { Header { name: h.0, value: h.1 } }).to_list(),
+            body: response.body,
+            truncated: response.truncated,
+        })
+    }
+}
