@@ -37,6 +37,17 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- Give each interface's types their own names in a component. Two interfaces with a `Dimensions` record, or a case and an interface both called `Pointer`, cannot be used together, so the graphics interfaces had to be renamed around each other.
+
+## Graphics (`components/compositor`, `components/paint`, `drivers/virtio-gpu.sq`, `drivers/virtio-input.sq`)
+
+- Pass pixels between components without copying them. Paint's result, the compositor's bands and the GPU driver's backing are three copies of each frame.
+- Wait for the keyboard, the pointer and the timer at once. The compositor reads the devices in 50 ms slices while an app waits, and overlapping calls take turns in 5 ms steps.
+- Tell input devices apart by their device ID (`virtio:input/tablet`), not by asking each device for its axes in the driver.
+- Keyboard layouts other than US, and keys such as arrows, Home and End in text fields.
+- More kinds of nodes: scrolling, lists, images, checkboxes, and text that wraps.
+- Resize, minimize and close windows from their title bars.
+- Show the windows on the Raspberry Pi's display, through the firmware's framebuffer.
 
 ## System
 
