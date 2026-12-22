@@ -572,7 +572,7 @@ expected=(
     "heap: ok"
     "timer: 100 Hz"
     "wasm: loaded the compiler component"
-    "wasm: loaded 18 components precompiled in the boot image ("
+    "wasm: loaded 17 components precompiled in the boot image ("
     "wasm: init ("
     "wasm: starting init"
     "[init] following system/boot.graph"
@@ -611,10 +611,8 @@ expected=(
     "wasm: shell ("
     "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- shell-http, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
     "[init] spawned shell"
-    # Graphics: paint, the GPU's and the input devices' drivers and the
-    # compositor, and two apps with windows, all but paint in Squire.
-    "wasm: paint ("
-    "[init] started paint (restarts if it traps), with no links"
+    # Graphics: the GPU's and the input devices' drivers and the compositor
+    # (paint, in Rust, joined into it), and two apps with windows, in Squire.
     "wasm: virtio-gpu ("
     "[virtio-gpu] virtio-gpu driver ready: 1280x800"
     "[init] started virtio-gpu (restarts if it traps): console <- kernel, device <- kernel virtio-gpu"
@@ -623,7 +621,7 @@ expected=(
     "[init] started virtio-input (restarts if it traps): console <- kernel, first <- kernel virtio-input, second <- kernel virtio-input-2"
     "wasm: compositor ("
     "[compositor] showing windows on a 1280x800 screen"
-    "[init] started compositor (restarts if it traps): console <- kernel, display <- virtio-gpu, keyboard <- virtio-input, paint <- paint, pointer <- virtio-input"
+    "[init] started compositor (restarts if it traps): console <- kernel, display <- virtio-gpu, keyboard <- virtio-input, pointer <- virtio-input"
     "wasm: sketch ("
     "[init] started sketch: console <- kernel, windows <- compositor"
     "[init] spawned sketch"
@@ -800,7 +798,7 @@ expected=(
     "[divide] trapping with a division by zero"
     "wasm: divide trapped: wasm trap: integer divide by zero"
     "wasm: init failed: 15 steps failed"
-    "wasm: compiled 14 components, found 1 in the compile cache, 0 on disk and 18 precompiled in the boot image"
+    "wasm: compiled 14 components, found 1 in the compile cache, 0 on disk and 17 precompiled in the boot image"
     # help
     "commands:"
     "  echo TEXT         print TEXT"
@@ -918,7 +916,7 @@ grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 co
     fail "expected the native compiler"
 # Init and boot.graph's services but the serial driver came precompiled
 # in the boot image, and the device compiled none of them.
-precompiled_names="init virtio-blk store pl011 virtio-rng lang todo virtio-net netstack egress http shell paint virtio-gpu virtio-input compositor sketch counter"
+precompiled_names="init virtio-blk store pl011 virtio-rng lang todo virtio-net netstack egress http shell virtio-gpu virtio-input compositor sketch counter"
 for name in $precompiled_names; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image \(optimized \(Cranelift\) code\), found in [0-9]+ us\$" <<<"$serial" ||
         fail "expected $name precompiled in the boot image"
@@ -1124,7 +1122,7 @@ for name in $precompiled_names; do
 done
 # The shell runs hello.wasm while init loads the TypeScript apps, so hello
 # may be counted or not.
-grep -qE "^wasm: compiled 0 components, found 0 in the compile cache, [34] on disk and 18 precompiled in the boot image\$" <<<"$second" ||
+grep -qE "^wasm: compiled 0 components, found 0 in the compile cache, [34] on disk and 17 precompiled in the boot image\$" <<<"$second" ||
     fail "expected the second boot to compile nothing"
 for name in pong hello; do
     grep -qE "^wasm: $name \([0-9]+ bytes\) was on disk \((baseline \(Winch\)|optimized \(Cranelift\)) code, [0-9a-f]{12}\), loaded in [0-9]+ ms\$" <<<"$second" ||
@@ -1153,4 +1151,4 @@ failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$s
 $failures"
 log=$first_log
 
-echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, written in Squire, linked ping to pong both ways and timed the calls, ran beat's two timers at once, ran two TypeScript apps on one SpiderMonkey engine precompiled in the boot image, one holding pong's counter with \`using\` and awaiting the timer, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; a driver was refused a device it is not for; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; the compositor, written in Squire, showed two Squire apps' windows from their trees, where the tablet clicked buttons and drew on a canvas and the keyboard typed into a text field, through the GPU's and input devices' drivers, written in Squire too, and paint drew them; a rogue GPU driver was refused 3D and trapped making its own attach request; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners, written in Squire, both made progress for the ${ran}s after init until the test pressed the power button, and the kernel powered off once its work in the background was done. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm and the TypeScript apps came from the compile cache on the disk"
+echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, written in Squire, linked ping to pong both ways and timed the calls, ran beat's two timers at once, ran two TypeScript apps on one SpiderMonkey engine precompiled in the boot image, one holding pong's counter with \`using\` and awaiting the timer, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; a driver was refused a device it is not for; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; the compositor, written in Squire, showed two Squire apps' windows from their trees, where the tablet clicked buttons and drew on a canvas and the keyboard typed into a text field, through the GPU's and input devices' drivers, written in Squire too, and paint, a Rust crate joined into the compositor, drew them; a rogue GPU driver was refused 3D and trapped making its own attach request; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners, written in Squire, both made progress for the ${ran}s after init until the test pressed the power button, and the kernel powered off once its work in the background was done. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm and the TypeScript apps came from the compile cache on the disk"

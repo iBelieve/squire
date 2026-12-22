@@ -75,9 +75,6 @@ instance shell = shell
     zones <- store
 spawn shell
 
-component paint = services/graphics/paint.wasm
-instance paint = paint restart
-
 component virtio-gpu = services/graphics/drivers/virtio-gpu.wasm
 instance virtio-gpu = virtio-gpu restart
     console <- kernel
@@ -94,7 +91,6 @@ instance compositor = compositor restart
     console <- kernel
     display <- virtio-gpu
     keyboard <- virtio-input
-    paint <- paint
     pointer <- virtio-input
 
 component sketch = services/sketch/sketch.wasm

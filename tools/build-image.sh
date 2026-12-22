@@ -56,7 +56,6 @@ components=(
     shell=services/shell/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
     rogue-gpu=system/tests/rogue-gpu.wasm
-    paint=services/graphics/paint.wasm
     store=services/storage/store.wasm
     wasi-adapter=system/wasi.wasm
 )
