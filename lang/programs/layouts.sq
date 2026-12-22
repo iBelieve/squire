@@ -1,0 +1,49 @@
+// Records with a byte layout: their numbers and Bytes have places.
+record Extent le {
+    block: U32 at 0
+    length: U16 at 4, start_high: U16 at 0x6
+    start: U32 at 8
+}
+let e = Extent { block: 1, length: 2, start_high: 3, start: 0xffffffff }
+// What no field has stays as it is.
+var b = bytes(14)
+b[13] = 9
+b[0] = 9
+e.write_to(b, 1)
+print(b, e.to_bytes(), Extent.size())
+print(Extent.from_bytes(b, 1) == Ok(e), Extent.from_bytes(b, 3), Extent.from_bytes(b, -1))
+let longer = Extent { length: 500, ..e }
+longer.write_to(b, 2)
+print(b, Extent.from_bytes(b, 2))
+---
+// Every type, big-endian; a default value; gaps; fields in any order.
+record Every be {
+    kind: U16 at 0 = 0xabcd
+    last: S8 at 63
+    type: S8 at 2, id: Bytes at 3..6
+    a: U8 at 6, b: S16 at 8, c: U32 at 12, d: S32 at 16, e: U64 at 24, f: Int at 32
+}
+let every = Every { last: -1, type: -2, id: bytes("abc"), a: 255, b: -3, c: 4000000000, d: -4, e: 0xffff_ffff_ffff_fff0, f: -5 }
+let raw = every.to_bytes()
+print(raw.hex(), Every.size())
+print(Every.from_bytes(raw, 0))
+print(Every.from_bytes(raw, 0) == Ok(every))
+---
+// The Bytes a class holds, or a function owns.
+record Count le { n: U32 at 0 }
+class Page { var raw: Bytes }
+fn counted(own raw: Bytes) -> Bytes {
+    Count { n: 7 }.write_to(raw, 0)
+    raw
+}
+let page = Page { raw: bytes(6) }
+Count { n: 5 }.write_to(page.raw, 2)
+print(page.raw, counted(bytes(4)))
+---
+record Count le { n: U32 at 0 }
+var b = bytes(6)
+Count { n: 5 }.write_to(b, 3)
+---
+record Name le { name: Bytes at 2..6 }
+print(Name { name: bytes("four") }.to_bytes())
+print(Name { name: bytes("five!") }.to_bytes())

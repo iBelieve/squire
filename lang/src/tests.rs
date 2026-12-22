@@ -1999,6 +1999,113 @@ fn classes() {
 }
 
 #[test]
+fn byte_layouts() {
+    let extent = "record Extent le { block: U32 at 0, length: U16 at 4 }";
+    let e = "let e = Extent { block: 1, length: 2 }";
+    assert_eq!(
+        eval(&[extent, e, "e.to_bytes()"]),
+        ["bytes([0x01, 0x00, 0x00, 0x00, 0x02, 0x00]) : Bytes"]
+    );
+    // The Bytes it writes into have to be ones that can change.
+    let last = |lines: &[&str]| eval(lines).pop().unwrap();
+    assert_eq!(
+        last(&[extent, e, "let b = bytes(6)", "e.write_to(b, 0)"]),
+        "type error: b is not a var, so the Bytes in it cannot change: define it with var b = ..., take it with own, or change a copy: var copy = bytes(b)"
+    );
+    assert!(last(&[extent, "fn put(e: Extent, b: Bytes) { e.write_to(b, 0) }"]).contains("b is not a var"));
+    // Defined again without a layout, it loses the functions, unless code
+    // uses them.
+    let plain = "record Extent { start: U32 }";
+    assert_eq!(
+        last(&[extent, plain, "Extent.size()"]),
+        "type error: Extent has no static function size: fn Extent.size(...) defines one"
+    );
+    assert_eq!(
+        last(&[extent, "fn f() -> Int { Extent.size() }", plain]),
+        "type error: Extent.size would go, its type no longer having a byte layout, but f uses it: redefine it too, in the same input"
+    );
+    assert_eq!(
+        eval(&[
+            extent,
+            "record Extent be { start: U16 at 2 }",
+            "Extent { start: 1 }.to_bytes()"
+        ]),
+        ["bytes([0x00, 0x00, 0x00, 0x01]) : Bytes"]
+    );
+    // Code that lends it Bytes that cannot change does not keep doing so.
+    assert_eq!(
+        last(&[
+            "record E { a: U32 }",
+            "fn E.write_to(self, raw: Bytes, at: Int) -> Nil { print(self.a, raw, at) }",
+            "let b = bytes(4)",
+            "fn f() { E { a: 1 }.write_to(b, 0) }",
+            "record E le { a: U32 at 0 }",
+        ]),
+        "type error: E.write_to would change the Bytes it is given, but f uses it: redefine it too, in the same input"
+    );
+    // Its functions are taken.
+    assert!(
+        last(&[&format!("{extent}; fn Extent.size() -> Int {{ 1 }}")])
+            .contains("Extent.size is defined twice"),
+    );
+}
+
+#[test]
+fn byte_layout_errors() {
+    let error = |source: &str| crate::parser::parse(source).unwrap_err().to_string();
+    for (source, message) in [
+        (
+            "record R { a: U8 at 0 }",
+            "say the order of the numbers' bytes, for its fields to have places: record R le { ... }, or be",
+        ),
+        (
+            "record R le { a: U8 }",
+            "expected at, and the byte a is at, found }",
+        ),
+        ("record R le { a: U8 at x }", "expected a byte's number, found x"),
+        (
+            "record R le { a: Str at 0 }",
+            "a field of a byte layout is an integer or Bytes: a is neither",
+        ),
+        (
+            "record R le { a: Bytes at 4 }",
+            "expected where a ends, like at 4..20, found }",
+        ),
+        (
+            "record R le { a: Bytes at 4..4 }",
+            "a has no bytes: its range is empty",
+        ),
+        (
+            "record R le { a: U32 at 0, b: U8 at 3 }",
+            "b (bytes 3..4) overlaps a (bytes 0..4)",
+        ),
+        (
+            "record R le { a: U8 at 1048576 }",
+            "a ends past 1048576, the most Bytes can hold",
+        ),
+        (
+            "record R le { a: U8 at 0xffff_ffff_ffff_ffff }",
+            "a ends past 1048576, the most Bytes can hold",
+        ),
+        ("record R le { }", "R has no fields, so it has no byte layout"),
+        (
+            "record R<T> le { a: U8 at 0 }",
+            "only a plain record, with no type parameters, has a byte layout",
+        ),
+        (
+            "class R le { a: U8 at 0 }",
+            "only a plain record, with no type parameters, has a byte layout",
+        ),
+        (
+            "enum R le { A }",
+            "only a plain record, with no type parameters, has a byte layout",
+        ),
+    ] {
+        assert_eq!(error(source), format!("line 1: {message}"), "{source}");
+    }
+}
+
+#[test]
 fn class_errors() {
     let counter = "class Counter { name: Str, var count: Int }";
     let new = "fn Counter.new(name: Str) -> Counter { Counter { name, count: 0 } }";
