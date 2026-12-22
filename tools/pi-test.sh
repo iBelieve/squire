@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Make an SD card for a Raspberry Pi 4 (tools/make-pi-card.sh) and boot
+# what is on it in QEMU's Raspberry Pi 4, with the device tree of the real
+# board. It is the same kernel and boot image that run in QEMU's `virt`
+# machine, but the Raspberry Pi has its RAM, UART and interrupt controller
+# elsewhere, no virtio devices, a screen, and firmware that cannot power it
+# off. (QEMU does not run the real firmware: it loads the files itself and
+# answers the kernel's requests for a framebuffer.) Init must follow
+# system/boot.graph to its end, with the serial driver and the services
+# that need no device running, and the timer must tick; and the screen must
+# show the same lines as the serial console. The shell needs a disk and a
+# network card so far, so it does not start.
+#
+#   tools/pi-test.sh
+#
+# Environment:
+#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 120)
+#   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file)
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+timeout_s="${SQUIRE_TEST_TIMEOUT:-120}"
+log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-pi.XXXXXX)}"
+
+fail() {
+    echo "FAIL: $*" >&2
+    echo "serial log ($log):" >&2
+    cat "$log" >&2
+    exit 1
+}
+
+"$root/tools/install-pi-qemu.sh"
+work="$(mktemp -d -t squire-pi.XXXXXX)"
+qemu=
+cleanup() {
+    [[ -n "$qemu" ]] && kill "$qemu" 2>/dev/null
+    rm -rf "$work"
+}
+trap cleanup EXIT
+"$root/tools/make-pi-card.sh" "$work/card.img"
+mcopy -i "$work/card.img@@1M" ::/kernel8.img ::/squire.img ::/bcm2711-rpi-4-b.dtb "$work/"
+
+: >"$log"
+"$root/target/pi/qemu-system-aarch64" -machine raspi4b -display none -monitor none \
+    -global bcm2835-fb.xres=1920 -global bcm2835-fb.yres=1080 \
+    -dtb "$work/bcm2711-rpi-4-b.dtb" -kernel "$work/kernel8.img" -initrd "$work/squire.img" \
+    -append "test-exit-after=2" -serial "file:$log" \
+    -qmp "unix:$work/qmp.sock,server=on,wait=off" </dev/null &
+qemu=$!
+
+# The kernel cannot power the machine off, so it halts, and this stops QEMU.
+finished="test run complete, powering off"
+for ((i = 0; i < timeout_s * 10; i++)); do
+    if grep -qF -e "$finished" -e "kernel panic" "$log"; then
+        break
+    fi
+    kill -0 "$qemu" 2>/dev/null || fail "QEMU stopped"
+    sleep 0.1
+done
+
+grep -qF "kernel panic" "$log" && fail "the kernel panicked"
+grep -qF "$finished" "$log" || fail "not done after $timeout_s seconds"
+for line in \
+    "memory: 0x1000\.\.0x3c000000 \(959 MiB\)" \
+    "memory: 0x40000000\.\.0x80000000 \(1024 MiB\)" \
+    "screen: 120 columns, 33 rows" \
+    "\[pl011\] PL011 driver ready" \
+    "\[init\] started todo .*" \
+    "ran [0-9]+s after init \([0-9]{3,} timer interrupts, [0-9]+ preemptions\)"; do
+    # About 200 interrupts in 2 seconds; a busy host can make both more.
+    grep -qxE -- "$line"$'\r?' "$log" || fail "missing from the log: $line"
+done
+
+# The end of the log, in lines of the screen's width; its last line is empty.
+tr -d '\r' <"$log" | fold -w 120 | sed 's/ *$//' | tail -n 32 >"$work/expected"
+echo >>"$work/expected"
+# The kernel prints to the serial console first, so give it a moment.
+sleep 1
+"$root/tools/read-screen.py" "$work/qmp.sock" >"$work/screen" || fail "could not read the screen"
+diff "$work/expected" "$work/screen" >&2 || fail "the screen (>) does not show the end of the log (<)"
+echo "PASS: booted on an emulated Raspberry Pi 4 (serial log: $log)"

@@ -3920,6 +3920,7 @@ fn a_package_s_modules_and_libraries_are_one_component() {
             "1 3",
             "Square(2)",
             "Map { Point { x: 1, y: 2 }: 2, Point { x: 0, y: 0 }: 1 } 1",
+            r#"bytes([0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04]) Stored { x: 3, y: 4 } Err("Stored takes 8 bytes, which do not fit at byte 1 of 8") 8"#,
         ]
     };
     // A module's var lasts from one call to the next, as the root's do.

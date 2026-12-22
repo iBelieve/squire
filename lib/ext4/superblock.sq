@@ -21,7 +21,29 @@ pub record Superblock {
 let START = 1024
 let SIZE = 1024
 
-let MAGIC = 0xef53
+/// The superblock on the disk: the fields this uses.
+record OnDisk le {
+    inodes: U32 at 0x0
+    blocks_low: U32 at 0x4
+    first_block: U32 at 0x14
+    /// The block size is 1 KiB shifted by this.
+    block_shift: U32 at 0x18
+    blocks_per_group: U32 at 0x20
+    inodes_per_group: U32 at 0x28
+    magic: U16 at 0x38
+    /// 0 in the first ext2 version, which has none of the fields below.
+    revision: U32 at 0x4c
+    inode_size: U16 at 0x58
+    /// The features a program has to know to read the disk.
+    incompat: U32 at 0x60
+    uuid: Bytes at 0x68..0x78
+    label: Bytes at 0x78..0x88
+    /// These two count only with the feature WIDE.
+    descriptor_size: U16 at 0xfe
+    blocks_high: U32 at 0x150
+}
+
+let MAGIC = u16(0xef53)
 
 /// Features a program has to know to read the disk ("incompat"): those this
 /// one needs or can read, then the names of those it cannot. Others only
@@ -52,32 +74,31 @@ pub fn Superblock.read<D: Disk>(disk: D) -> Result<Superblock, Str> {
     if size < START + SIZE {
         return Err("the disk is too small to have a file system")
     }
-    let raw = read_bytes(disk, start: START, count: SIZE)?
-    if int(raw.u16_le(0x38)) != MAGIC {
+    let raw = OnDisk.from_bytes(read_bytes(disk, start: START, count: SIZE)?, 0)?
+    if raw.magic != MAGIC {
         return Err("the disk has no ext4 file system")
     }
-    if raw.u32_le(0x4c) == 0 {
+    if raw.revision == 0 {
         return Err("the file system is of the first ext2 version, which has no features")
     }
-    check_features(raw.u32_le(0x60))?
+    check_features(raw.incompat)?
 
-    let block_shift = int(raw.u32_le(0x18))
-    if block_shift > 5 {
+    if raw.block_shift > 5 {
         return Err("the file system's blocks are larger than 32 KiB")
     }
-    let block_size = 1024 << block_shift
-    let wide = raw.u32_le(0x60) & WIDE != 0
+    let block_size = 1024 << raw.block_shift
+    let wide = raw.incompat & WIDE != 0
     let superblock = Superblock {
         block_size: block_size,
-        blocks: int(raw.u32_le(0x4)) + if wide { int(raw.u32_le(0x150)) << 32 } else { 0 },
-        first_block: int(raw.u32_le(0x14)),
-        blocks_per_group: int(raw.u32_le(0x20)),
-        inodes: int(raw.u32_le(0x0)),
-        inodes_per_group: int(raw.u32_le(0x28)),
-        inode_size: int(raw.u16_le(0x58)),
-        descriptor_size: if wide { int(raw.u16_le(0xfe)) } else { 32 },
-        uuid: raw[0x68..0x78],
-        label: label(raw[0x78..0x88]),
+        blocks: int(raw.blocks_low) + if wide { int(raw.blocks_high) << 32 } else { 0 },
+        first_block: int(raw.first_block),
+        blocks_per_group: int(raw.blocks_per_group),
+        inodes: int(raw.inodes),
+        inodes_per_group: int(raw.inodes_per_group),
+        inode_size: int(raw.inode_size),
+        descriptor_size: if wide { int(raw.descriptor_size) } else { 32 },
+        uuid: raw.uuid,
+        label: label(raw.label),
     }
     superblock.check(size)?
     Ok(superblock)
