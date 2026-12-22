@@ -567,6 +567,11 @@ fn parse_module_use(text: &str, public: bool, line: usize) -> Result<ModuleUse, 
                 "{alias} cannot stand for {name}: a type is Capitalized, and nothing else is"
             ));
         }
+        if let Some(alias) = alias
+            && crate::builtins::find(alias).is_some()
+        {
+            return bad(format!("{alias} is built in: pick another name"));
+        }
         named.push((name.to_string(), alias.map(String::from)));
     }
     Ok(ModuleUse {

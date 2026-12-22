@@ -2192,6 +2192,7 @@ mod tests {
             ("use f", "`f` has no item, only a module"),
             ("use @/f", "`@/f` names no module"),
             ("use @/a/f as F", "F cannot stand for f"),
+            ("use @/a/f as str", "str is built in: pick another name"),
             ("use @/a/{f", "no } after the items"),
             ("use @/A/f", "`A` is not a module's name"),
             ("use @/a/{f, 2x}", "`2x` is not an item's name"),
