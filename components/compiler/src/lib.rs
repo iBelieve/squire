@@ -87,6 +87,7 @@ fn engine(tier: Tier, target: &str) -> Result<wasmtime::Engine, String> {
 /// they were for ([`ids`]).
 fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
     use wac_graph::{CompositionGraph, EncodeOptions, types::Package};
+    use wasmparser::{Validator, WasmFeatures};
 
     let mut graph = CompositionGraph::new();
     let mut parts = Vec::new();
@@ -105,8 +106,19 @@ fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
         .map(|(i, bytes)| register(&format!("plug {i}"), bytes))
         .collect::<Result<Vec<_>, _>>()?;
     wac_graph::plug(&mut graph, plugs, socket).map_err(|e| chain(&e))?;
-    let composed = graph.encode(EncodeOptions::default()).map_err(|e| chain(&e))?;
-    ids::keep(&composed, &parts)
+    // Validated below instead, with the parser Wasmtime uses: wac-graph's is
+    // older and does not know all that Squire's Wasmtime runs, such as
+    // `v128.load` from a GC array.
+    let options = EncodeOptions {
+        validate: false,
+        ..EncodeOptions::default()
+    };
+    let composed = graph.encode(options).map_err(|e| chain(&e))?;
+    let composed = ids::keep(&composed, &parts)?;
+    Validator::new_with_features(WasmFeatures::all())
+        .validate_all(&composed)
+        .map_err(|e| format!("the composed component is invalid: {e}"))?;
+    Ok(composed)
 }
 
 /// An error and its causes, as one message.
@@ -254,6 +266,27 @@ mod tests {
         assert!(err.contains("without the gc feature"), "{err}");
     }
 
+    /// `PLUG`, reading its number with a load from a GC array
+    /// (multibyte-array-access), as compiled Squire code copies bytes.
+    const ARRAY_PLUG: &str = r#"(component
+        (core module $m
+            (type $bytes (array (mut i8)))
+            (func (export "f") (result i32)
+                (i32.load (type $bytes) (array.new_default $bytes (i32.const 4)) (i32.const 0))))
+        (core instance $i (instantiate $m))
+        (func $f (result u32) (canon lift (core func $i "f")))
+        (instance $api (export "f" (func $f)))
+        (export "test:x/api" (instance $api)))"#;
+
+    #[test]
+    fn components_that_load_from_arrays_compose_and_compile() {
+        let composed = compose(wasm(SOCKET), vec![wasm(ARRAY_PLUG)]).unwrap();
+        for tier in [Tier::Pulley, Tier::Optimized] {
+            let code = compile(&composed, tier, squire_engine::DEVICE_TARGET).unwrap();
+            assert!(!code.is_empty());
+        }
+    }
+
     #[test]
     fn modules_compile_for_the_device_and_components_import_them() {
         let module = wasm(r#"(module (func (export "f") (result i32) (i32.const 42)))"#);
@@ -264,6 +297,14 @@ mod tests {
         // A component is not a module.
         let err = compile_module(&wasm(PLUG), Tier::Baseline, squire_engine::DEVICE_TARGET).unwrap_err();
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn composing_invalid_code_is_an_error() {
+        // `f` returns an i64 where it promises an i32.
+        let plug = PLUG.replace("i32.const 42", "i64.const 42");
+        let err = compose(wasm(SOCKET), vec![wasm(&plug)]).unwrap_err();
+        assert!(err.contains("type mismatch"), "{err}");
     }
 
     #[test]
