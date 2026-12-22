@@ -7,6 +7,7 @@ use crate::{Machine, Op, Rng, damage, run, tool, walk};
 use squire_store::{MKE2FS_ARGS, SECTOR_SIZE};
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -484,16 +485,64 @@ fn kinds() -> Vec<DiskKind> {
             start: 1_800_000_000,
             least: 16,
         },
+        // What `mke2fs` does unless it is told otherwise: checksums, and most
+        // block groups without maps.
+        DiskKind {
+            name: "checksums and many block groups",
+            args: with(&["-b", "1024"]),
+            attributes: 800,
+            start: 1_800_000_000,
+            least: 32,
+        },
+        DiskKind {
+            name: "checksums from a seed, half of them in small descriptors",
+            args: with(&[
+                "-b",
+                "1024",
+                "-O",
+                "^64bit,^flex_bg,metadata_csum_seed,orphan_file",
+            ]),
+            attributes: 800,
+            start: 1_800_000_000,
+            least: 32,
+        },
+        DiskKind {
+            name: "checksums in small inodes, and two copies of the superblock",
+            args: with(&[
+                "-b",
+                "2048",
+                "-I",
+                "128",
+                "-g",
+                "8192",
+                "-O",
+                "sparse_super2,^resize_inode",
+            ]),
+            attributes: 1500,
+            start: 1_800_000_000,
+            least: 64,
+        },
     ]
 }
 
 impl Judges {
     /// An empty disk of `megabytes`.
-    fn empty(&self, args: &[&str], megabytes: usize) -> Arc<Vec<u8>> {
+    pub fn empty(&self, args: &[&str], megabytes: usize) -> Arc<Vec<u8>> {
         let path = self.dir.join("empty.img");
-        fs::write(&path, vec![0u8; megabytes << 20]).unwrap();
-        tool(Command::new(&self.mke2fs).args(args).arg(&path), &[0]);
-        Arc::new(fs::read(&path).unwrap())
+        self.format(&path, args, vec![0; megabytes << 20])
+    }
+
+    /// `disk`, with a new file system over what it had.
+    fn format(&self, path: &Path, args: &[&str], disk: Vec<u8>) -> Arc<Vec<u8>> {
+        fs::write(path, disk).unwrap();
+        tool(
+            Command::new(&self.mke2fs)
+                .args(args)
+                .args(["-E", "nodiscard"])
+                .arg(path),
+            &[0],
+        );
+        Arc::new(fs::read(path).unwrap())
     }
 
     /// What `check` checked, after its recovery.
@@ -538,7 +587,7 @@ fn in_threads(test: &str, count: usize, work: impl Fn(usize, &Judges) + Sync) {
 #[test]
 fn it_writes_what_it_is_told() {
     let kinds = kinds();
-    in_threads("ext4-write", 24, |seed, judges| {
+    in_threads("ext4-write", 32, |seed, judges| {
         let kind = &kinds[seed % kinds.len()];
         let what = format!("{}, seed {seed}", kind.name);
         let mut machine = Machine::on(&judges.empty(&kind.args, 64));
@@ -564,7 +613,7 @@ fn it_writes_what_it_is_told() {
 #[test]
 fn a_crash_leaves_all_of_a_commit_or_none() {
     let kinds = kinds();
-    in_threads("ext4-crash", 12, |seed, judges| {
+    in_threads("ext4-crash", 16, |seed, judges| {
         let kind = &kinds[seed % kinds.len()];
         let what = format!("{}, seed {seed}", kind.name);
         let empty = judges.empty(&kind.args, kind.least);
@@ -723,7 +772,7 @@ fn crashes(disk: &Arc<Vec<u8>>, log: &[Op], rng: &mut Rng) -> Vec<(Arc<Vec<u8>>,
 #[test]
 fn a_failing_disk_stops_it() {
     let kinds = kinds();
-    in_threads("ext4-failing", 24, |seed, judges| {
+    in_threads("ext4-failing", 32, |seed, judges| {
         let kind = &kinds[seed % kinds.len()];
         let what = format!("{}, seed {seed}", kind.name);
         let empty = judges.empty(&kind.args, kind.least);
@@ -767,7 +816,9 @@ fn it_fills_a_disk_and_frees_it() {
     let kinds = kinds();
     in_threads("ext4-full", kinds.len(), |i, judges| {
         let what = kinds[i].name;
-        let mut machine = Machine::on(&judges.empty(&kinds[i].args, 40));
+        // What was there before must not matter.
+        let path = judges.dir.join("full.img");
+        let mut machine = Machine::on(&judges.format(&path, &kinds[i].args, vec![0xa5; 40 << 20]));
         let mut sizes = Vec::new();
         for _ in 0..2 {
             let args = [
@@ -871,10 +922,22 @@ fn it_changes_what_e2fsprogs_wrote() {
         // This makes the index.
         tool(Command::new(&judges.e2fsck).arg("-fyD").arg(&path), &[0, 1]);
         let mut machine = Machine::on(&Arc::new(fs::read(&path).unwrap()));
-        let mut expected = walk(&machine.data, what);
         let folder = "/folder/a file with number";
+        // A folder that moves keeps its index.
+        let there = ["change", "folder|/to", "rename|/folder|/to/folder", "commit"];
+        let back = ["change", "rename|/to/folder|/folder", "remove|/to", "commit"];
+        for moves in [there, back] {
+            assert_eq!(run(&mut machine, &moves, what), Ok(()));
+            judges.check(&machine.data, false, what);
+        }
+        // This changes one block, and leaves the others, which can have a
+        // part of the index, without it.
+        let last = format!("remove|{folder} 499");
+        assert_eq!(run(&mut machine, &["change", &last, "commit"], what), Ok(()));
+        judges.check(&machine.data, false, what);
+        let mut expected = walk(&machine.data, what);
         let mut changes = vec!["change".to_string(), "time|1800000000".into()];
-        for i in (0..500).step_by(3) {
+        for i in (0..499).step_by(3) {
             changes.push(format!("remove|{folder} {i}"));
             expected.retain(|line| !line.starts_with(&format!("{folder} {i} ")));
         }
@@ -920,8 +983,8 @@ fn it_refuses_what_it_cannot_write() {
             "the file system has no journal, so a crash could damage it: it cannot be written to",
         ),
         (
-            vec!["-O", "metadata_csum"],
-            "the file system has features that cannot be written yet (00000400)",
+            vec!["-O", "^metadata_csum,uninit_bg"],
+            "the file system has features that cannot be written yet (00000010)",
         ),
     ];
     for (args, why) in refused {
@@ -933,7 +996,8 @@ fn it_refuses_what_it_cannot_write() {
     }
 
     // One that has errors, as its superblock says.
-    let mut disk = judges.empty(&MKE2FS_ARGS, 64);
+    let plain = [&MKE2FS_ARGS[..], &["-O", "^metadata_csum"]].concat();
+    let mut disk = judges.empty(&plain, 64);
     let state = 1024 + 0x3a;
     Arc::make_mut(&mut disk)[state] |= 2;
     let why = "the file system has errors to repair, with e2fsck, before it can be written to";
@@ -947,7 +1011,7 @@ fn it_refuses_what_it_cannot_write() {
 #[test]
 fn damaged_disks_do_not_stop_its_changes() {
     let kinds = kinds();
-    in_threads("ext4-damaged-write", 60, |seed, judges| {
+    in_threads("ext4-damaged-write", 80, |seed, judges| {
         let kind = &kinds[seed % kinds.len()];
         let mut script = Script::new(3000 + (seed % 8) as u64, kind);
         while script.states.len() < 4 || script.model.files.is_empty() {

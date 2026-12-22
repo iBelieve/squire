@@ -20,10 +20,10 @@
 //     volume.commit()?
 //
 // It reads disks with the features `mke2fs -t ext4` gives them, and those
-// Squire's own disks have (crates/store/src/layout.rs), and refuses others
-// (superblock.sq). Checksums, which Squire's disks do not have, are not
-// checked, and disks that have them cannot be written to. What is on a disk
-// is not trusted: a damaged one gives errors, and never stops the program.
+// Squire's own disks have (crates/store/src/lib.rs), and refuses others
+// (superblock.sq). On disks with checksums, it checks those of all it reads,
+// but files' contents, which have none (checksum.sq). What is on a disk is
+// not trusted: a damaged one gives errors, and never stops the program.
 pub use @/disk/Disk
 pub use @/volume/{Volume, MAX_READ}
 pub use @/inode/{Inode, Kind}

@@ -1,6 +1,7 @@
 // What is in use: the disk is in groups of blocks, each with a map of its
 // blocks and one of its inodes, a bit for each, and a table of its inodes.
 // A group's descriptor says where these are, and how much is free.
+use @/checksum/{Holds, crc32c, sum_without}
 use @/volume/Volume
 
 /// A descriptor on the disk. Its numbers go on in Wide where descriptors
@@ -13,7 +14,14 @@ record Narrow le {
     free_inodes: U16 at 0xe
     folders: U16 at 0x10
     flags: U16 at 0x12
+    block_map_sum: U16 at 0x18
+    inode_map_sum: U16 at 0x1a
+    unused_inodes: U16 at 0x1c
+    checksum: U16 at 0x1e
 }
+
+/// Where a descriptor's own checksum is.
+let SUM_AT = 0x1e
 
 record Wide le {
     block_map: U32 at 0x20
@@ -22,12 +30,27 @@ record Wide le {
     free_blocks: U16 at 0x2c
     free_inodes: U16 at 0x2e
     folders: U16 at 0x30
+    unused_inodes: U16 at 0x32
+    block_map_sum: U16 at 0x38
+    inode_map_sum: U16 at 0x3a
 }
 
-let NO_WIDE = Wide { block_map: 0, inode_map: 0, inode_table: 0, free_blocks: 0, free_inodes: 0, folders: 0 }
+let NO_WIDE = Wide {
+    block_map: 0,
+    inode_map: 0,
+    inode_table: 0,
+    free_blocks: 0,
+    free_inodes: 0,
+    folders: 0,
+    unused_inodes: 0,
+    block_map_sum: 0,
+    inode_map_sum: 0,
+}
 
-/// The flags of maps that are not written yet, but known to be all free.
-let NOT_WRITTEN = u16(0x3)
+/// The flags of a group whose map of inodes, or of blocks, is not written yet,
+/// as nothing was taken there. `mke2fs` leaves most groups so.
+let NO_INODE_MAP = u16(0x1)
+let NO_BLOCK_MAP = u16(0x2)
 
 /// What is free on all of the disk, in the superblock.
 record Free le {
@@ -48,6 +71,13 @@ pub record Group {
     /// How many of its inodes are folders.
     folders: Int,
     flags: U16,
+    /// How many of its last inodes were never taken: their bytes can be
+    /// anything.
+    unused_inodes: Int,
+    /// The checksums of the maps: half of each on disks whose descriptors
+    /// are not wide.
+    block_map_sum: U32,
+    inode_map_sum: U32,
 }
 
 /// The block with group `number`'s descriptor, and where in it. They come
@@ -60,7 +90,10 @@ fn Volume<D>.descriptor(self, number: Int) -> (Int, Int) {
 
 pub fn Volume<D>.group(self, number: Int) -> Result<Group, Str> {
     let (block, at) = self.descriptor(number)
-    let raw = self.blocks.block(block)?
+    let raw = self.blocks.block(block, Several)?
+    if self.superblock.seed != None && raw.u16_le(at + SUM_AT) != self.descriptor_sum(number, raw, at) {
+        return Err("the file system is damaged: block group {number}'s descriptor is not as it was written")
+    }
     let low = Narrow.from_bytes(raw, at)?
     let high = if self.is_wide() { Wide.from_bytes(raw, at)? } else { NO_WIDE }
     let group = Group {
@@ -71,6 +104,9 @@ pub fn Volume<D>.group(self, number: Int) -> Result<Group, Str> {
         free_inodes: int(low.free_inodes) | int(high.free_inodes) << 16,
         folders: int(low.folders) | int(high.folders) << 16,
         flags: low.flags,
+        unused_inodes: int(low.unused_inodes) | int(high.unused_inodes) << 16,
+        block_map_sum: u32(low.block_map_sum) | u32(high.block_map_sum) << 16,
+        inode_map_sum: u32(low.inode_map_sum) | u32(high.inode_map_sum) << 16,
     }
     if !self.blocks.has(start: group.inode_table, count: 1) {
         return Err("the file system is damaged: a block group's inodes are not on the disk")
@@ -82,27 +118,87 @@ fn Volume<D>.is_wide(self) -> Bool {
     self.superblock.descriptor_size >= 64
 }
 
-/// Group `number`, to change what is in use in it.
-fn Volume<D>.group_to_change(self, number: Int) -> Result<Group, Str> {
-    let group = self.group(number)?
-    if group.flags & NOT_WRITTEN != 0 {
-        return Err("the file system has maps that are not written yet, which cannot be changed")
-    }
-    Ok(group)
+/// The checksum of group `number`'s descriptor, at byte `at` of `raw`.
+fn Volume<D>.descriptor_sum(self, number: Int, raw: Bytes, at: Int) -> U16 {
+    var group = bytes(4)
+    group.set_le(0, u32(number))
+    let start = crc32c(self.superblock.seed.unwrap_or(0), group)
+    let all = raw[at..at + self.superblock.descriptor_size]
+    u16(sum_without(start, all, at: SUM_AT, size: 2) & 0xffff)
 }
 
-/// Change group `number`'s counts to those of `group`, and the superblock's
-/// by as much.
-fn Volume<D>.put_counts(self, number: Int, group: Group) -> Result<Nil, Str> {
+/// The checksum that a descriptor has of `map`, for `count` blocks or inodes:
+/// 0 if the disk has none.
+fn Volume<D>.map_sum(self, map: Bytes, count: Int) -> U32 {
+    match self.superblock.seed {
+        Some(seed) => crc32c(seed, map[0..count / 8]) & self.map_mask(),
+        None => 0,
+    }
+}
+
+fn Volume<D>.map_mask(self) -> U32 {
+    if self.is_wide() { 0xffff_ffff } else { 0xffff }
+}
+
+/// Group `number`'s map of its blocks, and that of its inodes.
+fn Volume<D>.block_map(self, number: Int, group: Group) -> Result<Bytes, Str> {
+    if group.flags & NO_BLOCK_MAP != 0 {
+        return self.new_block_map(number, group)
+    }
+    let size = self.superblock.blocks_per_group / 8
+    self.blocks.block(group.block_map, InUse { sum: group.block_map_sum, size: size, mask: self.map_mask() })
+}
+
+fn Volume<D>.inode_map(self, group: Group) -> Result<Bytes, Str> {
+    let count = self.superblock.inodes_per_group
+    if group.flags & NO_INODE_MAP != 0 {
+        let size = self.superblock.block_size
+        return Ok(with_bits(bytes(size), from: count, end: size * 8))
+    }
+    self.blocks.block(group.inode_map, InUse { sum: group.inode_map_sum, size: count / 8, mask: self.map_mask() })
+}
+
+/// The map of the blocks of group `number`, which has none yet: only the file
+/// system's own structures are in use there.
+fn Volume<D>.new_block_map(self, number: Int, group: Group) -> Result<Bytes, Str> {
+    let layout = self.superblock
+    let size = layout.block_size
+    let first = layout.first_block + number * layout.blocks_per_group
+    let count = min(layout.blocks_per_group, layout.blocks - first)
+    // What the group does not have is never free.
+    var map = with_bits(bytes(size), from: count, end: size * 8)
+    if layout.has_copy(number) {
+        let descriptors = (layout.groups() * layout.descriptor_size + size - 1) / size
+        map = with_bits(map, from: 0, end: min(count, 1 + descriptors + layout.spare_blocks))
+    }
+    let table = (layout.inodes_per_group * layout.inode_size + size - 1) / size
+    let home = number / layout.groups_together * layout.groups_together
+    for other in home..min(home + layout.groups_together, layout.groups()) {
+        let its = self.group(other)?
+        for (start, length) in [(its.block_map, 1), (its.inode_map, 1), (its.inode_table, table)] {
+            map = with_bits(map, from: max(0, start - first), end: min(count, start + length - first))
+        }
+    }
+    // Whatever else is there, this program does not know of.
+    if count_free(map, count) == group.free_blocks { Ok(map) } else { damaged() }
+}
+
+/// Change group `number` to `group`, and the superblock's counts by as much as
+/// the group's.
+fn Volume<D>.put_group(self, number: Int, group: Group) -> Result<Nil, Str> {
     let before = self.group(number)?
     self.check_counts(before)?
     self.check_counts(group)?
     let (block, at) = self.descriptor(number)
-    var raw = self.blocks.block(block)?
+    var raw = self.blocks.block(block, Several)?
     Narrow {
         free_blocks: u16(group.free_blocks & 0xffff),
         free_inodes: u16(group.free_inodes & 0xffff),
         folders: u16(group.folders & 0xffff),
+        flags: group.flags,
+        unused_inodes: u16(group.unused_inodes & 0xffff),
+        block_map_sum: u16(group.block_map_sum & 0xffff),
+        inode_map_sum: u16(group.inode_map_sum & 0xffff),
         ..Narrow.from_bytes(raw, at)?
     }.write_to(raw, at)
     if self.is_wide() {
@@ -110,8 +206,14 @@ fn Volume<D>.put_counts(self, number: Int, group: Group) -> Result<Nil, Str> {
             free_blocks: u16(group.free_blocks >> 16),
             free_inodes: u16(group.free_inodes >> 16),
             folders: u16(group.folders >> 16),
+            unused_inodes: u16(group.unused_inodes >> 16),
+            block_map_sum: u16(group.block_map_sum >> 16),
+            inode_map_sum: u16(group.inode_map_sum >> 16),
             ..Wide.from_bytes(raw, at)?
         }.write_to(raw, at)
+    }
+    if self.superblock.seed != None {
+        raw.set_le(at + SUM_AT, self.descriptor_sum(number, raw, at))
     }
     self.blocks.put(block, raw)
 
@@ -160,13 +262,13 @@ pub fn Volume<D>.take_blocks(self, goal: Int, most: Int) -> Result<(Int, Int), S
     for i in 0..groups + 1 {
         let number = (home + i) % groups
         let first = layout.first_block + number * layout.blocks_per_group
-        let group = self.group_to_change(number)?
+        let group = self.group(number)?
         if group.free_blocks == 0 {
             continue
         }
         let from = if i == 0 { wanted % layout.blocks_per_group } else { 0 }
         let end = min(layout.blocks_per_group, layout.blocks - first)
-        var map = self.blocks.block(group.block_map)?
+        var map = self.block_map(number, group)?
         match find_free(map, from, end, most) {
             Some((at, count)) => {
                 if count > group.free_blocks {
@@ -175,8 +277,13 @@ pub fn Volume<D>.take_blocks(self, goal: Int, most: Int) -> Result<(Int, Int), S
                 for bit in at..at + count {
                     map[bit / 8] |= bit_of(bit)
                 }
+                self.put_group(number, Group {
+                    free_blocks: group.free_blocks - count,
+                    flags: group.flags & !NO_BLOCK_MAP,
+                    block_map_sum: self.map_sum(map, layout.blocks_per_group),
+                    ..group
+                })?
                 self.blocks.put(group.block_map, map)
-                self.put_counts(number, Group { free_blocks: group.free_blocks - count, ..group })?
                 return Ok((first + at, count))
             }
             None => {}
@@ -196,8 +303,11 @@ pub fn Volume<D>.give_blocks(self, start: Int, count: Int) -> Result<Nil, Str> {
         let number = (next - layout.first_block) / layout.blocks_per_group
         let at = (next - layout.first_block) % layout.blocks_per_group
         let here = min(start + count - next, layout.blocks_per_group - at)
-        let group = self.group_to_change(number)?
-        var map = self.blocks.block(group.block_map)?
+        let group = self.group(number)?
+        if group.flags & NO_BLOCK_MAP != 0 {
+            return damaged()
+        }
+        var map = self.block_map(number, group)?
         for bit in at..at + here {
             if map[bit / 8] & bit_of(bit) == 0 {
                 return damaged()
@@ -205,8 +315,12 @@ pub fn Volume<D>.give_blocks(self, start: Int, count: Int) -> Result<Nil, Str> {
             map[bit / 8] ^= bit_of(bit)
             self.blocks.forget(next + bit - at)
         }
+        self.put_group(number, Group {
+            free_blocks: group.free_blocks + here,
+            block_map_sum: self.map_sum(map, layout.blocks_per_group),
+            ..group
+        })?
         self.blocks.put(group.block_map, map)
-        self.put_counts(number, Group { free_blocks: group.free_blocks + here, ..group })?
         next += here
     }
     Ok(nil)
@@ -224,17 +338,24 @@ pub fn Volume<D>.take_inode(self, home: Int, folder: Bool) -> Result<Int, Str> {
     let per_group = self.superblock.inodes_per_group
     for i in 0..groups {
         let number = (home + i) % groups
-        let group = self.group_to_change(number)?
+        let group = self.group(number)?
         if group.free_inodes == 0 {
             continue
         }
-        var map = self.blocks.block(group.inode_map)?
+        var map = self.inode_map(group)?
         match find_free(map, from: 0, end: per_group, most: 1) {
             Some((at, _)) => {
                 map[at / 8] |= bit_of(at)
+                let unused = if group.flags & NO_INODE_MAP != 0 { per_group } else { group.unused_inodes }
+                self.put_group(number, Group {
+                    free_inodes: group.free_inodes - 1,
+                    folders: group.folders + if folder { 1 } else { 0 },
+                    flags: group.flags & !NO_INODE_MAP,
+                    unused_inodes: min(unused, per_group - at - 1),
+                    inode_map_sum: self.map_sum(map, per_group),
+                    ..group
+                })?
                 self.blocks.put(group.inode_map, map)
-                let folders = group.folders + if folder { 1 } else { 0 }
-                self.put_counts(number, Group { free_inodes: group.free_inodes - 1, folders: folders, ..group })?
                 return Ok(number * per_group + at + 1)
             }
             None => { return damaged() }
@@ -246,19 +367,38 @@ pub fn Volume<D>.take_inode(self, home: Int, folder: Bool) -> Result<Int, Str> {
 /// Give back inode `number`.
 pub fn Volume<D>.give_inode(self, inode: Int, folder: Bool) -> Result<Nil, Str> {
     let (number, at) = self.group_of(inode)
-    let group = self.group_to_change(number)?
-    var map = self.blocks.block(group.inode_map)?
+    let group = self.group(number)?
+    var map = self.inode_map(group)?
     let folders = group.folders - if folder { 1 } else { 0 }
-    if map[at / 8] & bit_of(at) == 0 || folders < 0 {
+    if group.flags & NO_INODE_MAP != 0 || map[at / 8] & bit_of(at) == 0 || folders < 0 {
         return damaged()
     }
     map[at / 8] ^= bit_of(at)
+    self.put_group(number, Group {
+        free_inodes: group.free_inodes + 1,
+        folders: folders,
+        inode_map_sum: self.map_sum(map, self.superblock.inodes_per_group),
+        ..group
+    })?
     self.blocks.put(group.inode_map, map)
-    self.put_counts(number, Group { free_inodes: group.free_inodes + 1, folders: folders, ..group })
+    Ok(nil)
 }
 
 fn bit_of(bit: Int) -> U8 {
     u8(1) << (bit % 8)
+}
+
+/// `map` with the bits from `from` on and before `end` set, if any.
+fn with_bits(own map: Bytes, from: Int, end: Int) -> Bytes {
+    for bit in from..end {
+        map[bit / 8] |= bit_of(bit)
+    }
+    map
+}
+
+/// How many of the first `count` bits of `map` are not set.
+fn count_free(map: Bytes, count: Int) -> Int {
+    (0..count).iter().filter(fn(bit) { map[bit / 8] & bit_of(bit) == 0 }).count()
 }
 
 /// The first bit from `from` on, and before `end`, that is not set in `map`,
