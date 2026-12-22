@@ -1,0 +1,2 @@
+// The SHA-256 hash: see lib.sq.
+package: "squire:sha256@0.1.0"

@@ -1177,3 +1177,20 @@ print(s8(127))
 ---
 // A constant.
 print(u64(18446744073709551615))
+---
+// Shifts and sums of numbers known as the program is compiled, also by way
+// of a small function.
+fn turned(x: U32, by: Int) -> U32 { (x >> by) | (x << (32 - by)) }
+fn low(x: S8, by: U8) -> S8 { (x << by) >> by }
+let x = u32(0x8000_0001)
+print(turned(x, 1), turned(x, 31), turned(x, 16).hex(), low(s8(-1), 7), low(s8(127), 0))
+print(u8(255) << 7, s16(-32768) >> 15, u64(1) << 63, 1 << 63, -1 >> 63)
+print(turned(x, 0))
+---
+fn left(by: Int) -> Int { 1 << (by - 1) }
+print(left(1), left(64))
+print(left(0))
+---
+fn more(by: Int) -> Int { 9223372036854775807 + by }
+print(more(-1))
+print(more(1))
