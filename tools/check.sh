@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Run the same checks as CI: formatting, lints, unit tests (also under Miri
-# if a nightly toolchain with Miri is installed), cargo-deny and ShellCheck
-# when installed, the web REPL's tests when npm is installed, the QEMU
-# end-to-end test, and a boot on an emulated Raspberry Pi 4.
+# if a nightly toolchain with Miri is installed), the Raspberry Pi boot
+# server's tests, cargo-deny and ShellCheck when installed, the web REPL's
+# tests when npm is installed, the QEMU end-to-end test, and a boot on an
+# emulated Raspberry Pi 4.
 #
 #   tools/check.sh [--fix]    --fix applies rustfmt instead of checking it,
 #                             and writes the package files' WIT (tools/gen-wit.sh)
@@ -50,6 +51,9 @@ cargo test -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -
 
 step "unit tests of the Squire code"
 cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/packages/geometry lang/packages/text
+
+step "Raspberry Pi boot server"
+tools/pi-boot-server-test.py
 
 if cargo +nightly miri --version >/dev/null 2>&1; then
     step "kernel, scheduler and virtio unit tests under Miri"

@@ -3,8 +3,15 @@
 //!
 //! It holds the precompiled compiler component and the WebAssembly to run.
 //! Only regular files are read; everything else in the archive is skipped.
+//!
+//! The archive can be compressed, for a boot loader that is slow to load it
+//! (a Raspberry Pi's, over the network): [`unpack`].
 
+extern crate alloc;
+
+use alloc::{borrow::Cow, vec};
 use core::fmt;
+use miniz_oxide::inflate::decompress_slice_iter_to_slice;
 
 const BLOCK: usize = 512;
 
@@ -23,6 +30,8 @@ pub enum Error {
     BadChecksum { offset: usize },
     /// A header field is not what ustar allows.
     BadHeader { offset: usize },
+    /// The image is compressed, but not as `gzip -n` does it, or damaged.
+    BadGzip,
 }
 
 impl fmt::Display for Error {
@@ -31,8 +40,41 @@ impl fmt::Display for Error {
             Error::Truncated => write!(f, "boot image is truncated"),
             Error::BadChecksum { offset } => write!(f, "bad header checksum at offset {offset}"),
             Error::BadHeader { offset } => write!(f, "bad header at offset {offset}"),
+            Error::BadGzip => write!(f, "boot image is damaged: it cannot be unpacked"),
         }
     }
+}
+
+/// The archive in a boot image: unpacked if the image is compressed
+/// (`gzip -n`), and otherwise the image itself.
+pub fn unpack(image: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
+    if !image.starts_with(&[0x1f, 0x8b]) {
+        return Ok(Cow::Borrowed(image));
+    }
+    // RFC 1952: a header of 10 bytes, with no optional fields after it (the
+    // flags are 0), deflate's data, then the CRC-32 and the length of what
+    // was compressed.
+    let Some(([_, _, 8, 0, ..], rest)) = image.split_first_chunk::<10>() else {
+        return Err(Error::BadGzip);
+    };
+    let Some((rest, length)) = rest.split_last_chunk() else {
+        return Err(Error::BadGzip);
+    };
+    let Some((data, checksum)) = rest.split_last_chunk() else {
+        return Err(Error::BadGzip);
+    };
+    let length = u32::from_le_bytes(*length) as usize;
+    // Deflate never does better than this, so a damaged length cannot ask
+    // for more memory than there is.
+    if length / 1032 > data.len() {
+        return Err(Error::BadGzip);
+    }
+    let mut archive = vec![0; length];
+    let unpacked = decompress_slice_iter_to_slice(&mut archive, core::iter::once(data), false, true);
+    if unpacked != Ok(length) || crc32fast::hash(&archive) != u32::from_le_bytes(*checksum) {
+        return Err(Error::BadGzip);
+    }
+    Ok(Cow::Owned(archive))
 }
 
 /// A tar archive in memory.
@@ -167,6 +209,8 @@ fn c_str(field: &[u8]) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::{Compression, GzBuilder};
+    use std::io::Write;
     use std::vec::Vec;
 
     /// Build a ustar archive like `tools/mkimage` does.
@@ -251,6 +295,42 @@ mod tests {
             Err(Error::Truncated)
         );
         assert_eq!(BootImage::new(&tar[..100]).file("a"), Err(Error::Truncated));
+    }
+
+    /// Compress like `gzip -n`.
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut out = GzBuilder::new().write(Vec::new(), Compression::best());
+        out.write_all(data).unwrap();
+        out.finish().unwrap()
+    }
+
+    #[test]
+    fn unpacks_compressed_images() {
+        let tar = archive(&[("a", b'0', &[7; 3000]), ("b", b'0', b"data")]);
+        assert!(matches!(unpack(&tar), Ok(Cow::Borrowed(same)) if same == tar));
+        assert_eq!(unpack(&gzip(&tar)), Ok(Cow::Owned(tar)));
+        assert_eq!(unpack(&gzip(b"")), Ok(Cow::Owned(Vec::new())));
+        assert_eq!(unpack(b""), Ok(Cow::Borrowed(&b""[..])));
+    }
+
+    #[test]
+    fn rejects_damaged_compressed_images() {
+        // What is in it does not matter, and Miri is slow with much of it.
+        let data = b"not an archive, not an archive";
+        let image = gzip(data);
+        for end in 2..image.len() {
+            assert_eq!(unpack(&image[..end]), Err(Error::BadGzip), "cut at {end}");
+        }
+        // Some bits mean nothing, such as those after the end of deflate's
+        // data in its last byte. No other may go unnoticed.
+        for i in 2..image.len() {
+            let mut damaged = image.clone();
+            damaged[i] ^= 0x10;
+            match unpack(&damaged) {
+                Ok(archive) => assert_eq!(*archive, data[..], "byte {i}"),
+                Err(e) => assert_eq!(e, Error::BadGzip),
+            }
+        }
     }
 
     #[test]

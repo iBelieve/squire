@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Make an SD card for a Raspberry Pi 4 (tools/make-pi-card.sh) and boot
-# what is on it in QEMU's Raspberry Pi 4, with the device tree of the real
-# board. It is the same kernel and boot image that run in QEMU's `virt`
-# machine, but the Raspberry Pi has its RAM, UART and interrupt controller
-# elsewhere, no virtio devices, a screen, and firmware that cannot power it
-# off. (QEMU does not run the real firmware: it loads the files itself and
-# answers the kernel's requests for a framebuffer.) Init must follow
-# system/boot.graph to its end, with the serial driver and the services
-# that need no device running, and the timer must tick; and the screen must
-# show the same lines as the serial console. The shell needs a disk and a
-# network card so far, so it does not start.
+# Make an SD card for a Raspberry Pi 4 (tools/make-pi-card.sh) and boot what
+# is on it in QEMU's Raspberry Pi 4, with the device tree of the real board.
+# It is the same kernel that runs in QEMU's `virt` machine, but its boot
+# image is compressed, and without the TypeScript apps; and the Raspberry Pi
+# has its RAM, UART and interrupt controller elsewhere, no virtio devices, a
+# screen, and firmware that cannot power it off. (QEMU does not run the real
+# firmware: it loads the files itself and answers the kernel's requests for
+# a framebuffer.) Init must follow system/boot.graph to its end, with the
+# serial driver and the services that need no device running, and the timer
+# must tick; and the screen must show the same lines as the serial console.
+# The shell needs a disk and a network card so far, so it does not start.
 #
 #   tools/pi-test.sh
 #
@@ -38,12 +38,12 @@ cleanup() {
 }
 trap cleanup EXIT
 "$root/tools/make-pi-card.sh" "$work/card.img"
-mcopy -i "$work/card.img@@1M" ::/kernel8.img ::/squire.img ::/bcm2711-rpi-4-b.dtb "$work/"
+mcopy -i "$work/card.img@@1M" ::/kernel8.img ::/squire.img.gz ::/bcm2711-rpi-4-b.dtb "$work/"
 
 : >"$log"
 "$root/target/pi/qemu-system-aarch64" -machine raspi4b -display none -monitor none \
     -global bcm2835-fb.xres=1920 -global bcm2835-fb.yres=1080 \
-    -dtb "$work/bcm2711-rpi-4-b.dtb" -kernel "$work/kernel8.img" -initrd "$work/squire.img" \
+    -dtb "$work/bcm2711-rpi-4-b.dtb" -kernel "$work/kernel8.img" -initrd "$work/squire.img.gz" \
     -append "test-exit-after=2" -serial "file:$log" \
     -qmp "unix:$work/qmp.sock,server=on,wait=off" </dev/null &
 qemu=$!
@@ -64,6 +64,7 @@ for line in \
     "memory: 0x1000\.\.0x3c000000 \(959 MiB\)" \
     "memory: 0x40000000\.\.0x80000000 \(1024 MiB\)" \
     "screen: 120 columns, 33 rows" \
+    "boot image: unpacked to [0-9]+ KiB in [0-9]+ ms" \
     "\[pl011\] PL011 driver ready" \
     "\[init\] started todo .*" \
     "ran [0-9]+s after init \([0-9]{3,} timer interrupts, [0-9]+ preemptions\)"; do

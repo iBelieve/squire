@@ -82,6 +82,8 @@ jobs:
       - name: Squire code
         # Its `test` blocks, each interpreted and compiled.
         run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/packages/geometry lang/packages/text
+      - name: Raspberry Pi boot server
+        run: tools/pi-boot-server-test.py
       - name: doc tests
         # nextest does not run them.
         run: cargo test --doc -p squire-mkimage -p squire-cli -p squire-engine -p squire-compiler -p squire-compose -p squire-link -p squire-runtime -p squire-sched -p squire-virtio -p squire-store -p init -p store -p netstack -p egress -p lang -p test-upper -p web-printer -p rogue-driver -p wasi-adapter
@@ -221,8 +223,8 @@ jobs:
           # Linux mounts the disk after the first boot too (sudo works here).
           SQUIRE_TEST_MOUNT: 1
         run: tools/qemu-test.sh ${{ matrix.profile == 'debug' && '--debug' || '' }}
-      # The same kernel and boot image on a Raspberry Pi 4. The release
-      # kernel is enough: what differs from the `virt` machine is small.
+      # The same kernel on a Raspberry Pi 4. The release kernel is enough:
+      # what differs from the `virt` machine is small.
       - name: Cache the Raspberry Pi 4 emulator
         if: matrix.profile == 'release'
         id: pi-qemu
