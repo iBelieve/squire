@@ -23,9 +23,10 @@
 //!   (an `Option`'s value without `Some`), or a record, in braces and
 //!   without its type's name: `size: { width: 3 }`.
 //! - `field value`, an item: a field that is a `List` has a line for each
-//!   of its items, in order. If they are records, the value is that of the
-//!   record's first field, and braces hold the others. A name after a
-//!   field needs no quotes, so `provide Files` is `provide "Files"`.
+//!   of its items, in order. If they are records, the value goes into the
+//!   field called `name`, which the record has to have, and braces hold the
+//!   others: `provide Files` is `provide { name: "Files" }`. A name after a
+//!   field needs no quotes.
 //!
 //! A line ends the field, or a comma does: `{ restricted: true, per_app:
 //! true }`. A string holds no code, so `{` in one is written `{{`, as in
