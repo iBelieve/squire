@@ -1022,7 +1022,7 @@ shell_machine() {
         copy="$log.mount.img"
         cp --sparse=always "$disk" "$copy"
         sudo mount -o loop "$copy" "$mnt"
-        newest=$(sudo tail -n 1 "$mnt/squire/zones/user/note.txt" | cut -d' ' -f1)
+        newest=$(sudo tail -n 1 "$mnt/squire/zones/user/note.txt" | cut -d' ' -f2)
         blob="$mnt/squire/blobs/${newest:0:2}/$newest"
         [[ "$(sudo cat "$blob")" == first ]] || fail "expected note.txt's newest blob to say \"first\" under Linux"
         [[ "$(sudo sha256sum "$blob" | cut -d' ' -f1)" == "$newest" ]] || fail "note.txt's blob is not named by its SHA-256 under Linux"
