@@ -3566,7 +3566,9 @@ impl Checker {
             }
             // Out of a record (or tuple) the code owns: that is done with
             // too, and what else it holds drops when its scope ends.
-            Expr::Field(base, _) if let Some(base_ty) = self.owned_record(base) => self.consume(base, &base_ty),
+            Expr::Field(base, _) if let Some(base_ty) = self.owned_record(base) => {
+                self.consume(base, &base_ty)
+            }
             Expr::Field(_, field) => Err(format!(
                 "a resource cannot be moved out of its field (.{field}): lend it, like x.{field}.f()"
             )),
@@ -3592,7 +3594,10 @@ impl Checker {
         };
         match self.concrete(&ty) {
             Ty::Tuple(_) => Some(ty),
-            Ty::Named(name, _) => self.type_info(&name).is_some_and(|info| !info.class).then_some(ty),
+            Ty::Named(name, _) => self
+                .type_info(&name)
+                .is_some_and(|info| !info.class)
+                .then_some(ty),
             _ => None,
         }
     }
