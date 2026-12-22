@@ -602,6 +602,8 @@ impl Reader<'_> {
             (int, _, node) if let Some(width) = int_type(int) => match node {
                 Raw::Int(n) if width.fits(*n) => Value::Int(*n),
                 Raw::Int(n) => return self.error(pos, format!("{n} does not fit in {}", width.a_name())),
+                // As in a program, an ASCII character is a byte.
+                Raw::Char(c) if width == Width::U8 && c.is_ascii() => Value::Int(i128::from(u32::from(*c))),
                 _ => return self.wrong(raw, field, &format!("{}, like 12", width.a_name())),
             },
             _ => {
@@ -649,7 +651,10 @@ impl Reader<'_> {
             Expr::Int(n, _) => Value::Int(*n),
             Expr::Float(x) => Value::Float(*x),
             Expr::Unary(UnOp::Neg, x) if let Expr::Float(x) = x.node => Value::Float(-x),
-            Expr::Char(c) => Value::Char(*c),
+            Expr::Char(c, _) => match ty {
+                TypeExpr::Named(name, _) if &**name == "U8" => Value::Int(i128::from(u32::from(*c))),
+                _ => Value::Char(*c),
+            },
             Expr::Str(text) => Value::Str(text.clone()),
             Expr::List(items, _) if let Some(item) = held => {
                 let items: Vec<_> = items.iter().map(|i| self.default(i, item, pos)).collect();
@@ -853,6 +858,18 @@ mod tests {
         .unwrap();
         assert!(ports.contains("ports: [[1, -2], []]"), "{ports}");
         assert!(ports.contains("note: Some(\"hi\")"), "{ports}");
+    }
+
+    /// An ASCII character is a U8, as in a program.
+    #[test]
+    fn a_character_can_be_a_byte() {
+        let types = "record Settings { by: U8 = ',', end: U8 = 0 }";
+        assert_eq!(read_as(types, "end: '\\n'").unwrap(), "{by: 44, end: 10}");
+        assert!(
+            read_as(types, "end: 'é'")
+                .unwrap_err()
+                .contains("not a character")
+        );
     }
 
     /// Squire's keywords mean nothing in a file.

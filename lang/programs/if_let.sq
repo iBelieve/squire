@@ -205,3 +205,40 @@ fn name_of(own x: Option<File>) -> Str {
     f.name
 }
 print(name_of(Some(File { name: "a" })), name_of(None))
+---
+// Either may take several patterns.
+enum Shape { Dot, Circle(Int), Square(Int) }
+fn size(s: Shape) -> Int {
+    if let Circle(n) | Square(n) = s { n } else { -1 }
+}
+print(size(Dot), size(Circle(2)), size(Square(3)))
+fn twice(s: Shape) -> Int {
+    let Circle(n) | Square(n) = s else { return 0 }
+    let more = fn() { n * 2 }
+    fn next() -> Int { n + 1 }
+    more() + next()
+}
+print(twice(Dot), twice(Circle(2)), twice(Square(3)))
+fn vowel(b: U8) -> Bool {
+    let 'a' | 'e' | 'i' | 'o' | 'u' = b else { return false }
+    true
+}
+print(vowel(u8(101)), vowel(u8(102)))
+fn some(x: Option<Int>) -> Str {
+    let None | Some(0) = x else { return "some" }
+    "none"
+}
+print(some(None), some(Some(0)), some(Some(1)))
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+enum Held { Left((File, File)), Right((File, File)), Neither(File) }
+fn keep(own h: Held) -> Str {
+    let Left((f, _)) | Right((_, f)) = h else { return "neither" }
+    print("kept", f.name)
+    await yield_now()
+    f.name
+}
+fn file(name: Str) -> File { File { name: name } }
+print(await keep(Left((file("a"), file("b")))))
+print(await keep(Right((file("a"), file("b")))))
+print(await keep(Neither(file("c"))))

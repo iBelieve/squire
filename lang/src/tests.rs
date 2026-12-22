@@ -2554,6 +2554,119 @@ fn if_let_and_let_else_try_a_pattern() {
 }
 
 #[test]
+fn an_arm_takes_several_patterns() {
+    let shape = "enum Shape { Dot, Circle(Int), Square(Int), Named(Str) }";
+    let run = |code: &str| {
+        eval(&[
+            shape,
+            &format!("fn f(s: Shape) -> Int {{ match s {{ {code} }} }}"),
+        ])
+    };
+    let f = "f : fn(Shape) -> Int";
+    assert_eq!(run("Dot | Named(_) => 0, Circle(n) | Square(n) => n"), [f]);
+    // Every case still has to be there.
+    assert_eq!(
+        run("Dot | Circle(_) => 0, Named(_) => 1"),
+        ["type error: this match does not cover Square(_): add an arm for it"]
+    );
+    assert_eq!(
+        run("Dot | Named(_) | Circle(1 | 2) | Square(_) => 0"),
+        ["type error: this match does not cover Circle(_): add an arm for it"]
+    );
+    // Each names the same things.
+    let some = |name: &str| {
+        format!(
+            "type error: only some of the patterns between | name {name}: name it in each, or write _ for it"
+        )
+    };
+    assert_eq!(
+        run("Dot | Circle(n) | Square(n) => n, Named(_) => 0"),
+        [some("n")]
+    );
+    assert_eq!(
+        run("Circle(n) | Square(m) => n, Dot | Named(_) => 0"),
+        [some("n")]
+    );
+    assert_eq!(
+        run("Circle(n) | Square(n) | Named(n) => 1, Dot => 0"),
+        [
+            "type error: n is a different type in the patterns between |, Int and Str: use another name in an arm of its own"
+        ]
+    );
+    assert_eq!(
+        run("Circle(n) | Square(n) => 1, Dot | Named(_) => 0"),
+        ["type error: n is never used: use it, delete it, or name it _n"]
+    );
+    assert_eq!(
+        eval(&["match (1, 2) { (x, 1 | x) => x, _ => 0 }"]),
+        ["type error: x is already defined on line 1: pick another name for this one"]
+    );
+    // Tuples and Bools are covered part by part.
+    let both = |code: &str| {
+        eval(&[&format!(
+            "fn g(a: Bool, b: Option<Bool>) -> Int {{ match (a, b) {{ {code} }} }}"
+        )])
+    };
+    assert_eq!(
+        both("(true, _) | (false, None) => 1, (_, Some(true | false)) => 2"),
+        ["g : fn(Bool, Option<Bool>) -> Int"]
+    );
+    assert_eq!(
+        both("(true, _) | (_, Some(true)) => 1, (_, None) => 2"),
+        ["type error: this match does not cover (false, Some(false)): add an arm for it"]
+    );
+    // It can always fit, but let and for take one pattern.
+    assert_eq!(
+        eval(&["while let true | false = true { }"]),
+        [
+            "type error: this pattern fits every Bool, so the while let would never end: use while true, with a let in it"
+        ]
+    );
+    let taken = eval(&["let (a, 1 | _) = (1, 2)"]);
+    assert!(
+        taken[0].starts_with("syntax error: let and for take a tuple or a record apart"),
+        "{taken:?}"
+    );
+}
+
+#[test]
+fn a_character_literal_is_a_byte_where_one_is_wanted() {
+    assert_eq!(eval(&["let b = u8(120)", "b == 'x'"]), ["true : Bool"]);
+    assert_eq!(
+        eval(&[
+            "fn f(b: U8) -> Int { match b { 'x' | '\\n' => 1, _ => 2 } }",
+            "f('\\n')"
+        ]),
+        ["1 : Int"]
+    );
+    assert_eq!(eval(&["'x'"]), ["'x' : Char"]);
+    // Only one that is one byte, and only a literal.
+    let long = "type error: 'é' is more than one byte, so it is not a U8: only an ASCII character can be one";
+    assert_eq!(eval(&["u8(1) == 'é'"]), [long]);
+    assert_eq!(eval(&["match u8(1) { 'é' => 1, _ => 2 }"]), [long]);
+    assert_eq!(eval(&["let b: U8 = 'é'"]), [long]);
+    assert_eq!(
+        eval(&["fn f(c: Char, b: U8) -> Bool { c == b }"]),
+        ["type error: cannot use == on Char and U8"]
+    );
+    assert_eq!(
+        eval(&["let n: Int = 'x'"]),
+        ["type error: n should be Int, not Char"]
+    );
+    assert_eq!(eval(&["'x' + 1"]), ["type error: cannot use + on Char and Int"]);
+    assert_eq!(
+        eval(&["1 << 'x'"]),
+        ["type error: << shifts by an integer, not a Char"]
+    );
+    // Where nothing says, it is a Char, in errors too.
+    assert_eq!(
+        eval(&["'x'()"]),
+        ["type error: this function is a Char, not a function"]
+    );
+    assert_eq!(eval(&["'x'[0]"]), ["type error: cannot index a Char"]);
+}
+
+#[test]
 fn what_never_ends_does_not_undo_a_move() {
     for (code, want) in [
         (

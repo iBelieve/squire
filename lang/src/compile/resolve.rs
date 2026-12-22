@@ -177,6 +177,8 @@ impl Resolver {
             Pattern::Bind(name) => self.bind(name, key(pattern), false),
             Pattern::Case(_, Some(inner)) => self.pattern(inner),
             Pattern::Tuple(parts) => parts.iter().for_each(|p| self.pattern(p)),
+            // Its first pattern stands for all: they name the same things.
+            Pattern::Or(either) => self.pattern(&either[0]),
             Pattern::Fields(p) => p.fields.iter().for_each(|(_, p)| self.pattern(p)),
             _ => {}
         }
@@ -184,7 +186,7 @@ impl Resolver {
 
     fn expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(_) | Expr::Str(_) => {}
+            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Str(_) => {}
             Expr::Var(name) => self.use_name(name),
             Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| self.expr(e)),
             Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => self.expr(e),
@@ -351,6 +353,6 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
             walk(subject, add);
             arms.iter().for_each(|arm| walk(&arm.body, add));
         }
-        Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(_) | Expr::Str(_) => {}
+        Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Str(_) => {}
     }
 }

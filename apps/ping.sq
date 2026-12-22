@@ -120,9 +120,7 @@ fn checksum(call: Call, n: Int) -> Int {
         Local => n / 2,
         // One for each call (the counter starts at 0 and gains 1 per
         // call).
-        Nop => n,
-        CounterAdd => n,
-        CounterNew => n,
+        Nop | CounterAdd | CounterNew => n,
         Echo(size) => n * size,
     }
 }

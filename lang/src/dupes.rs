@@ -624,7 +624,10 @@ impl Items<'_> {
             Expr::Bool(b) => self.literal("Bool", b.to_string()),
             Expr::Int(n, width) => self.literal(format!("{:?}", width.get()), n.to_string()),
             Expr::Float(x) => self.literal("Float", format!("{x:?}")),
-            Expr::Char(c) => self.literal("Char", format!("{c:?}")),
+            Expr::Char(c, byte) => {
+                let ty = if byte.get() { "U8" } else { "Char" };
+                self.literal(ty, format!("{c:?}"))
+            }
             Expr::Str(s) => self.literal("Str", format!("{s:?}")),
             Expr::List(items, _) => self.exprs("list", items),
             Expr::Tuple(items) => self.exprs("tuple", items),
@@ -771,6 +774,12 @@ impl Items<'_> {
                 self.label(format!("tuple pattern {}", parts.len()));
                 for part in parts {
                     self.pattern(part);
+                }
+            }
+            Pattern::Or(either) => {
+                self.label(format!("either pattern {}", either.len()));
+                for pattern in either {
+                    self.pattern(pattern);
                 }
             }
         }

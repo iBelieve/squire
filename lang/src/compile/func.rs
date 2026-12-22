@@ -89,6 +89,20 @@ struct Walk {
     on: u32,
 }
 
+/// A part of a value matched, holding a resource, that the pattern does not
+/// name.
+struct Unbound {
+    local: u32,
+    ty: Ty,
+    /// Left out only if each of these locals holds the number beside it:
+    /// the patterns between `|`s it is in, and which of them fits.
+    when: Vec<(u32, i32)>,
+}
+
+/// What a pattern between `|`s names: the name, the local its value is in,
+/// and its type.
+type Named = (Rc<str>, u32, Ty);
+
 pub struct FnGen {
     /// What each type parameter stands for in this copy of the function.
     subst: Rc<[Ty]>,
@@ -127,7 +141,10 @@ pub struct FnGen {
     unpacking: bool,
     /// The parts holding resources that the pattern being compiled does
     /// not name, in locals: if it matches (and does not lend), they drop.
-    unbound: Vec<(u32, Ty)>,
+    unbound: Vec<Unbound>,
+    /// In a pattern between `|`s: what it names, each in a local. It is
+    /// bound once one of them fits.
+    named: Option<Vec<Named>>,
     /// The local holding how many values the function's caller owed
     /// before the call: fields it replaced drop when it returns.
     deferred: Option<u32>,
@@ -171,6 +188,7 @@ impl FnGen {
             lending: false,
             unpacking: false,
             unbound: Vec::new(),
+            named: None,
             deferred: None,
             top,
             name: String::new(),
@@ -952,16 +970,21 @@ impl FnGen {
             false => owned.iter().collect(),
         };
         for (local, ty) in order {
-            let drop = helpers::drop(c, ty)?;
-            let local = *local;
-            self.guarded(c, first, |f| {
-                f.emit(I::LocalGet(local));
-                f.emit(I::Call(drop));
-                Ok(())
-            })?;
+            self.drop_guarded(c, *local, ty, first)?;
         }
         self.throw_first(first);
         Ok(())
+    }
+
+    /// Drop the value in `local`, of type `ty`, catching what that throws
+    /// (see [`Self::guarded`]).
+    fn drop_guarded(&mut self, c: &mut Compiler, local: u32, ty: &Ty, first: u32) -> Gen {
+        let drop = helpers::drop(c, ty)?;
+        self.guarded(c, first, |f| {
+            f.emit(I::LocalGet(local));
+            f.emit(I::Call(drop));
+            Ok(())
+        })
     }
 
     /// Run `code`, catching what it throws: the first message caught goes
@@ -1301,7 +1324,7 @@ impl FnGen {
                 let s = self.local(c.val(&ty));
                 self.emit(I::LocalSet(s));
                 let unbound = self.match_pattern(c, pattern, s, &ty, lends, true, None)?;
-                self.drop_all(c, &unbound, true)?;
+                self.drop_unbound(c, &unbound)?;
                 self.emit(I::I32Const(0));
             }
             StmtKind::LetElse(pattern, value, otherwise) => {
@@ -1527,7 +1550,8 @@ impl FnGen {
                 self.emit(I::I64Const(ints::repr(*n)));
             }
             Expr::Float(x) => self.emit(I::F64Const((*x).into())),
-            Expr::Char(ch) => self.emit(I::I32Const(*ch as i32)),
+            Expr::Char(ch, byte) if byte.get() => self.emit(I::I64Const(*ch as i64)),
+            Expr::Char(ch, _) => self.emit(I::I32Const(*ch as i32)),
             Expr::Str(s) => self.text(c, s),
             Expr::List(items, _) => {
                 let ty = self.ty(c, e);
@@ -1963,7 +1987,7 @@ impl FnGen {
                             f.match_pattern(c, &arm.pattern, s, &subject_ty, lends, false, Some(next))?;
                         // Resources the pattern does not name end here;
                         // those it names are the arm's.
-                        f.drop_all(c, &unbound, true)
+                        f.drop_unbound(c, &unbound)
                     })?;
                     let body = self.take(c, &arm.body);
                     self.scopes.pop();
@@ -2014,7 +2038,7 @@ impl FnGen {
         let unbound = self.match_pattern(c, pattern, s, &ty, lends, true, Some(misfit));
         let named = self.scopes.pop().expect("pushed");
         let owned = self.frames.pop().expect("pushed");
-        self.drop_all(c, &unbound?, true)?;
+        self.drop_unbound(c, &unbound?)?;
         self.br(fits);
         self.close();
         if !lends && c.checker.affine(&ty) {
@@ -2045,7 +2069,7 @@ impl FnGen {
         // Resuming in the body, its names have their values already.
         self.resumable(c, false, None, |f, c| {
             let unbound = f.match_pattern(c, pattern, s, ty, lends, false, Some(misfit))?;
-            f.drop_all(c, &unbound, true)
+            f.drop_unbound(c, &unbound)
         })?;
         self.block(c, body)?;
         let ty = self.block_ty(c, body);
@@ -2478,7 +2502,7 @@ impl FnGen {
         lends: bool,
         unpacking: bool,
         fail: Option<u32>,
-    ) -> Result<Vec<(u32, Ty)>, String> {
+    ) -> Result<Vec<Unbound>, String> {
         let lending = std::mem::replace(&mut self.lending, lends);
         let unpacking = std::mem::replace(&mut self.unpacking, unpacking);
         let outer = std::mem::take(&mut self.unbound);
@@ -2500,13 +2524,17 @@ impl FnGen {
         match pattern {
             Pattern::Any => {
                 if !self.lending && c.checker.affine(ty) {
-                    self.unbound.push((s, ty.clone()));
+                    self.leave_out(s, ty);
                 }
             }
-            Pattern::Bind(name) => {
-                self.emit(I::LocalGet(s));
-                self.bind_value(c, name, key(pattern), ty);
-            }
+            Pattern::Bind(name) => match &mut self.named {
+                Some(named) => named.push((name.clone(), s, ty.clone())),
+                None => {
+                    self.emit(I::LocalGet(s));
+                    self.bind_value(c, name, key(pattern), ty);
+                }
+            },
+            Pattern::Or(either) => self.either(c, pattern, either, s, ty, fail)?,
             Pattern::Tuple(parts) => {
                 let Lowered::Record { ty: st, fields } = c.lower(ty) else {
                     return Err(format!("a {ty} is not a tuple"));
@@ -2532,6 +2560,13 @@ impl FnGen {
                     self.br_if(fail);
                 }
             },
+            Pattern::Char(ch) if ty.width().is_some() => {
+                note(|| "pattern Char for a U8".into());
+                self.emit(I::LocalGet(s));
+                self.emit(I::I64Const(*ch as i64));
+                self.emit(I::I64Ne);
+                self.br_if(fail);
+            }
             Pattern::Char(ch) => {
                 self.emit(I::LocalGet(s));
                 self.emit(I::I32Const(*ch as i32));
@@ -2621,6 +2656,106 @@ impl FnGen {
                 _ => return Err(format!("a {ty} has no fields")),
             },
         }
+        Ok(())
+    }
+
+    /// Match `either`, the patterns of the [`Pattern::Or`] `pattern`, as
+    /// [`Self::pattern`]: the first that fits. What it names goes in the
+    /// same locals, whichever that is.
+    fn either(
+        &mut self,
+        c: &mut Compiler,
+        pattern: &Pattern,
+        either: &[Pattern],
+        s: u32,
+        ty: &Ty,
+        fail: u32,
+    ) -> Gen {
+        let names = pattern.names();
+        let outer = self.named.replace(Vec::new());
+        let left_out = self.unbound.len();
+        let mut bound: Vec<Named> = Vec::new();
+        // Which one fits, if they may leave out different parts.
+        let which =
+            (!names.is_empty() && !self.lending && c.checker.affine(ty)).then(|| self.local(ValType::I32));
+        let fits = self.open(I::Block(BlockType::Empty));
+        for (i, pattern) in either.iter().enumerate() {
+            let next = self.open(I::Block(BlockType::Empty));
+            let from = self.unbound.len();
+            self.pattern(c, pattern, s, ty, next)?;
+            let named = std::mem::take(self.named.as_mut().expect("set above"));
+            for (n, name) in names.iter().enumerate() {
+                let (_, local, ty) = named
+                    .iter()
+                    .find(|(other, ..)| other == *name)
+                    .ok_or_else(|| format!("a pattern between | does not name {name}"))?;
+                if i == 0 {
+                    let kept = self.local(c.val(ty));
+                    bound.push(((*name).clone(), kept, ty.clone()));
+                }
+                self.emit(I::LocalGet(*local));
+                self.emit(I::LocalSet(bound[n].1));
+            }
+            if let Some(which) = which {
+                self.emit(I::I32Const(i as i32));
+                self.emit(I::LocalSet(which));
+                for part in &mut self.unbound[from..] {
+                    part.when.push((which, i as i32));
+                }
+            }
+            self.br(fits);
+            self.close();
+        }
+        self.br(fail);
+        self.close();
+        self.named = outer;
+        if names.is_empty() {
+            // The whole value is left out, whichever fits.
+            self.unbound.truncate(left_out);
+            if !self.lending && c.checker.affine(ty) {
+                self.leave_out(s, ty);
+            }
+        }
+        let mut sites = Vec::new();
+        bind_sites(pattern, &mut sites);
+        for ((name, local, ty), site) in bound.into_iter().zip(sites) {
+            match &mut self.named {
+                Some(named) => named.push((name, local, ty)),
+                None => {
+                    self.emit(I::LocalGet(local));
+                    self.bind_value(c, &name, site, &ty);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The part in the local `local`, holding a resource, has no name.
+    fn leave_out(&mut self, local: u32, ty: &Ty) {
+        self.unbound.push(Unbound {
+            local,
+            ty: ty.clone(),
+            when: Vec::new(),
+        });
+    }
+
+    /// Drop the parts a match left out, the last first.
+    fn drop_unbound(&mut self, c: &mut Compiler, unbound: &[Unbound]) -> Gen {
+        if unbound.is_empty() {
+            return Ok(());
+        }
+        let first = self.local(reference(rt::ty::bytes));
+        for Unbound { local, ty, when } in unbound.iter().rev() {
+            for &(which, i) in when {
+                self.emit(I::LocalGet(which));
+                self.emit(I::I32Const(i));
+                self.emit(I::I32Eq);
+                self.open(I::If(BlockType::Empty));
+            }
+            self.drop_guarded(c, *local, ty, first)?;
+            when.iter().for_each(|_| self.close());
+        }
+        self.throw_first(first);
         Ok(())
     }
 
@@ -3101,6 +3236,19 @@ fn case_fields(
     Err(format!("{ty} has no case {name} with named fields"))
 }
 
+/// The sites of the names `pattern` binds (see [`key`]), in the order of
+/// [`Pattern::names`].
+fn bind_sites(pattern: &Pattern, out: &mut Vec<usize>) {
+    match pattern {
+        Pattern::Bind(_) => out.push(key(pattern)),
+        Pattern::Case(_, Some(inner)) => bind_sites(inner, out),
+        Pattern::Tuple(parts) => parts.iter().for_each(|p| bind_sites(p, out)),
+        Pattern::Fields(FieldsPattern { fields, .. }) => fields.iter().for_each(|(_, p)| bind_sites(p, out)),
+        Pattern::Or(either) => bind_sites(&either[0], out),
+        _ => {}
+    }
+}
+
 /// A name a `let`'s pattern binds, its site, and the type of what it names.
 type Part<'p> = (&'p Rc<str>, usize, Ty);
 
@@ -3108,6 +3256,7 @@ type Part<'p> = (&'p Rc<str>, usize, Ty);
 fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Result<Vec<Part<'p>>, String> {
     match pattern {
         Pattern::Bind(name) => return Ok(vec![(name, key(pattern), ty.clone())]),
+        Pattern::Or(either) => return parts_of(c, &either[0], ty),
         Pattern::Tuple(_) | Pattern::Fields(_) | Pattern::Case(_, Some(_)) => {}
         Pattern::Any
         | Pattern::Case(_, None)

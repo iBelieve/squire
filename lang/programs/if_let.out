@@ -61,3 +61,18 @@ opened
 100
 closing a
 a none
+---
+-1 2 3
+0 7 10
+true false
+none none some
+closing b
+kept a
+closing a
+a
+closing a
+kept b
+closing b
+b
+closing c
+neither
