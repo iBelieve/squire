@@ -11,7 +11,6 @@ members = [
     "components/compiler",
     "apps/beat",
     "components/wasi-adapter",
-    "drivers/pl011",
     "components/netstack",
     "components/egress",
     "crates/http",
