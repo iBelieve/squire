@@ -1501,7 +1501,7 @@ fn strings_of_every_length_cross_a_world() {
     let steps: Vec<Step> = (0..=TEXT.len())
         .map(|len| ("take-shape", vec![named(&TEXT[..len])]))
         .collect();
-    let printed = worlds_agree(&abi_source(), &steps);
+    let printed = worlds_agree(abi_source(), &steps);
     for len in 0..=TEXT.len() {
         let quoted = format!("\"{}\"", &TEXT[..len]);
         assert!(
