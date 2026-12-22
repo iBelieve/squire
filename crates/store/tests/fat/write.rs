@@ -274,6 +274,12 @@ fn it_changes_what_mtools_wrote() {
         let machine = change(&full, &lines, what);
         tools.check(&machine.data, what);
 
+        // A new case does not change the short name.
+        assert!(
+            !machine.data.windows(11).any(|name| name == b"UPPER~1 TXT"),
+            "{what}"
+        );
+
         wanted
             .retain(|line| !line.starts_with("/small.txt ") && !line.starts_with("/many/a file, number 77 "));
         let mut wanted: Vec<String> = wanted
@@ -326,7 +332,6 @@ fn it_refuses_what_it_cannot_write() {
     let mut machine = Machine::on(&disk);
     let mut args = vec!["change"];
     args.extend(lines.iter().map(String::as_str));
-    args.push("save|/a/file|5|5");
     assert_eq!(run(&mut machine, &args, "refused"), Ok(()));
     let mut printed = machine.printed();
     printed.retain(|line| line != "done");
@@ -389,6 +394,44 @@ fn a_crash_leaves_a_folder_that_grows_whole() {
         .chain((0..11).map(make))
         .collect();
     crash("fat-crash-folder", &FAT16, &lines, 8);
+}
+
+/// On FAT12 the entry of a folder's last cluster can be in two sectors: that
+/// of cluster 341 has 4 bits in the first one, and that of 682 has 8.
+#[test]
+fn a_crash_leaves_a_folder_that_grows_whole_on_fat12() {
+    let kind = Kind {
+        name: "FAT12 with small clusters",
+        kib: 1 << 10,
+        args: &["-F", "12", "-s", "1"],
+    };
+    for last in [341, 682] {
+        // The first cluster is 2.
+        let before = format!("save|/before|{}|1", (last - 2) * SECTOR);
+        let make = |i| format!("save|/sub/a name that takes some slots, for a folder that grows {i}|0|0");
+        let lines: Vec<String> = ["time|1000000000".into(), before, "folder|/sub".into()]
+            .into_iter()
+            .chain((0..5).map(make))
+            .collect();
+        crash("fat-crash-two-sectors", &kind, &lines, 12);
+    }
+}
+
+/// What another system left without closing it.
+#[test]
+fn it_does_not_write_to_what_is_not_in_order() {
+    let Some(tools) = fat_tools("fat-order") else {
+        return;
+    };
+    for (kind, at) in [(&FAT12, 37), (&FAT16, 37), (&FAT32, 65), (&FAT16, 1027)] {
+        let mut disk = tools.empty(kind).to_vec();
+        disk[at] ^= if at < 512 { 1 } else { 0x80 };
+        let (_, said, _) = tools.fsck(&disk, "-n");
+        assert!(said.contains("Dirty bit is set"), "{}: {said}", kind.name);
+        let mut machine = Machine::on(&Arc::new(disk));
+        let result = run(&mut machine, &["change", "save|/a|0|0"], kind.name);
+        assert!(result.unwrap_err().contains("has to be checked"), "{}", kind.name);
+    }
 }
 
 /// Write some of `ops`, which were not made durable: each sector of them,
@@ -472,8 +515,7 @@ impl Tools {
         let more = ["change", "save|/after|3000|1"];
         let result = run(&mut machine, &more, what);
         if line.starts_with("rename") {
-            // Only FAT12 cannot say that it is not in order.
-            assert!(!both || result.is_err() || what.starts_with("FAT12"), "{what}");
+            assert!(!both || result.is_err(), "{what}");
         } else {
             assert_eq!(result, Ok(()), "{what}");
             let (_, _, repaired) = self.fsck(&machine.data, "-a");

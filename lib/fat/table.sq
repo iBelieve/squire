@@ -187,9 +187,36 @@ fn Table<D>.find_free(self, from: Int) -> Result<Int, Str> {
     Err("the disk is full")
 }
 
-/// Make cluster `next` follow cluster `last`.
+/// Take a free cluster to follow `last`, the last one of a folder, by
+/// `link`. An entry of 12 bits can be in two sectors, of which a crash can
+/// leave one written. With the first one written it has to be the last
+/// cluster still, which depends on the number that it is to have.
+pub fn Table<D>.take_for(self, last: Int) -> Result<Int, Str> {
+    if self.layout.bits != 12 || (last + last / 2) % SECTOR != SECTOR - 1 {
+        return self.take(None)
+    }
+    // The bits that are in the first sector: the lowest 4 or 8.
+    let first = if last % 2 == 0 { 0xff } else { 0xf }
+    for number in 2..self.layout.last + 1 {
+        if number & first >= first - 7 && self.get(number)? == 0 {
+            self.next = number
+            return self.take(None)
+        }
+    }
+    Err("the folder cannot grow: no cluster that can follow its last one is free")
+}
+
+/// Make cluster `next`, which `take_for` gave, follow cluster `last`, on the
+/// disk too. All other changes have to be there.
 pub fn Table<D>.link(self, last: Int, next: Int) -> Result<Nil, Str> {
-    self.set(number: last, value: next)
+    self.set(number: last, value: next)?
+    let sectors = replace(self.changed, Set()).iter().to_list().sort()
+    self.write_sectors(sectors[0..1])?
+    if sectors.len() > 1 {
+        self.disk.flush()?
+        self.write_sectors(sectors[1..sectors.len()])?
+    }
+    Ok(nil)
 }
 
 /// Free the clusters of a file, from `first` on. If the table makes no sense
@@ -210,13 +237,20 @@ pub fn Table<D>.give_back(self, first: Int) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-/// Write what changed, to all tables that are kept up to date.
+/// Write what changed.
 pub fn Table<D>.write(self) -> Result<Nil, Str> {
-    let layout = self.layout
     let sectors = replace(self.changed, Set()).iter().to_list().sort()
     if sectors.len() == 0 {
         return Ok(nil)
     }
+    self.write_sectors(sectors)?
+    self.write_info()
+}
+
+/// Write the table's sectors `sectors`, to all tables that are kept up to
+/// date.
+fn Table<D>.write_sectors(self, sectors: List<Int>) -> Result<Nil, Str> {
+    let layout = self.layout
     let tables = match layout.active {
         Some(one) => one..one + 1,
         None => 0..layout.tables,
@@ -237,6 +271,12 @@ pub fn Table<D>.write(self) -> Result<Nil, Str> {
             self.disk.write(layout.table + table * layout.table_sectors + first, data)?
         }
     }
+    Ok(nil)
+}
+
+/// Write how many clusters are free, if there is a place for it.
+fn Table<D>.write_info(self) -> Result<Nil, Str> {
+    let layout = self.layout
     let Some(info) = self.info()? else { return Ok(nil) }
     let Some(sector) = layout.info else { return Ok(nil) }
     var raw = self.disk.read(start: sector, count: 1)?
@@ -261,7 +301,7 @@ pub fn Table<D>.is_in_order(self) -> Result<Bool, Str> {
     Ok(self.get(1)? & both == both)
 }
 
-/// Say whether the volume is in order.
+/// Say whether the volume is in order, unless this is FAT12.
 pub fn Table<D>.set_in_order(self, yes: Bool) -> Result<Nil, Str> {
     let bit = self.in_order()
     if bit == 0 {

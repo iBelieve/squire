@@ -145,6 +145,25 @@ fn it_refuses_what_makes_no_sense() {
     refuse(&gpt, damaged, &|d| d.truncate(1024));
 }
 
+/// A disk that is one file system, without partitions.
+#[test]
+fn it_finds_no_table_on_a_disk_without_one() {
+    let Some(([fat, copy], dir)) = tools("disk-none", "dosfstools and mtools", ["mkfs.fat", "mformat"])
+    else {
+        return;
+    };
+    let path = dir.join("disk.img");
+    let mut make = Command::new(fat);
+    let mut format = Command::new(copy);
+    format.args(["-T", "16384", "-h", "16", "-s", "63", "-i"]);
+    for (command, after) in [(&mut make, None), (&mut format, Some("::"))] {
+        fs::write(&path, vec![0; DISK_SIZE]).unwrap();
+        assert!(command.arg(&path).args(after).status().unwrap().success());
+        let why = Err("the disk has no partition table".to_string());
+        assert_eq!(list(fs::read(&path).unwrap()), why);
+    }
+}
+
 /// Damaged tables, with checksums that are right again: they give errors or
 /// wrong partitions, but never trap or a partition outside the disk.
 #[test]

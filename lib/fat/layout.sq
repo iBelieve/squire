@@ -30,6 +30,9 @@ pub record Layout {
     /// The sector that says how many clusters are free, if there is one.
     info: Option<Int>,
     label: Bytes,
+    /// Whether the first sector says that the volume was not closed, as some
+    /// systems do there and not in the table.
+    unclosed: Bool,
 }
 
 /// The first sector, up to where FAT32 differs from the others.
@@ -45,6 +48,8 @@ record Boot le {
     /// 0 on FAT32.
     table_sectors: U16 at 22
     sectors: U32 at 32
+    /// Its lowest bit is set while the volume is not in order.
+    state: U8 at 37
     label: Bytes at 43..54
     magic: U16 at 510
 }
@@ -57,6 +62,7 @@ record Boot32 le {
     version: U16 at 42
     root_cluster: U32 at 44
     info: U16 at 48
+    state: U8 at 65
     label: Bytes at 71..82
 }
 
@@ -75,6 +81,9 @@ let MOST = 65525
 let MOST_32 = 0x0fff_fff5
 
 let DAMAGED = "the file system's first sector is damaged"
+
+/// Where FAT12 has the state in the first sector: its table has none.
+pub let STATE_AT = 37
 
 /// How the volume on `disk` is laid out, or why it cannot be read.
 pub fn Layout.read<D: Disk>(disk: Sectors<D>, disk_sectors: Int) -> Result<Layout, Str> {
@@ -150,6 +159,7 @@ fn layout(boot: Boot, more: Boot32, disk_sectors: Int) -> Result<Layout, Str> {
         last: last,
         info: if wide && info > 0 && info < int(boot.reserved) { Some(info * scale) } else { None },
         label: if wide { more.label } else { boot.label },
+        unclosed: (if wide { more.state } else { boot.state }) & 1 != 0,
     })
 }
 
@@ -183,6 +193,7 @@ test "how a volume is laid out decides what FAT it has" {
         few_sectors: 0,
         table_sectors: 64,
         sectors: 1 + 128 + 32 + 4 * 4085,
+        state: 0,
         label: bytes(11),
         magic: MAGIC,
     }
@@ -192,6 +203,7 @@ test "how a volume is laid out decides what FAT it has" {
         version: 0,
         root_cluster: 2,
         info: 1,
+        state: 0,
         label: bytes(11),
     }
     fn bits(first: Boot, rest: Boot32) -> Result<Int, Str> {

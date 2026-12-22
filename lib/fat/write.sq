@@ -10,8 +10,9 @@
 // file with both names. If one were removed then, the other would lose its
 // contents. So the volume says that it is not in order meanwhile, and
 // `open_to_write` refuses it if it still does, until some other program has
-// checked it. FAT12 cannot say so.
+// checked it.
 use @/folder/{Entry, Kind, MAX_SLOTS, SLOT, Slot, Slots, first_slots, has_parent, long_slots, new_slot, removed}
+use @/layout/STATE_AT
 use @/names/{check_name, to_short}
 use @/volume/{Volume, named, volume}
 use disk/{Disk, SECTOR}
@@ -29,7 +30,7 @@ let CHUNK = 65536
 /// be written to: `open` may still read it.
 pub fn Volume<D>.open_to_write(disk: D) -> Result<Volume<D>, Str> {
     let found = volume(disk, true)?
-    if !found.table.is_in_order()? {
+    if found.layout.unclosed || !found.table.is_in_order()? {
         return Err("the file system was not closed, or its disk failed: it has to be checked, with fsck, before it can be written to")
     }
     Ok(found)
@@ -180,10 +181,7 @@ fn NewFile<D>.send(self) -> Result<Nil, Str> {
 fn NewFile<D>.give_up(self, why: Str) -> Result<Nil, Str> {
     self.closed = Some(why)
     self.rest = bytes(0)
-    if let Some(first) = take(self.first) {
-        self.volume.table.give_back(first)?
-    }
-    Ok(nil)
+    self.volume.free_unsaved(take(self.first).unwrap_or(0))
 }
 
 /// Free what it takes up, instead of saving it.
@@ -221,7 +219,7 @@ fn NewFile<D>.finish(self, path: Str) -> Result<Nil, Str> {
     let cluster = self.first.unwrap_or(0)
     let Some(old) = place.found else {
         let slot = new_slot(NO_NAME, File, volume.now).with(cluster, size: self.size, now: volume.now)
-        return volume.enter(place.folder, place.name, slot)
+        return volume.enter(place.folder, place.name, slot, None)
     }
     let slots = volume.slots(place.folder)?
     let slot = Slot.from_bytes(slots.raw(old.last), 0)?
@@ -239,9 +237,15 @@ pub fn Volume<D>.create_folder(self, path: Str) -> Result<Nil, Str> {
     let cluster = self.table.take(None)?
     let made = self.fill_folder(cluster, place)
     if made.is_err() {
-        self.table.give_back(cluster)?
+        self.free_unsaved(cluster)?
     }
     made
+}
+
+/// Free the clusters from `first` on, of what is in no folder after an
+/// error. If it was the disk that failed, nothing more can be done.
+fn Volume<D>.free_unsaved(self, first: Int) -> Result<Nil, Str> {
+    if self.disk.check().is_err() { Ok(nil) } else { self.free(first) }
 }
 
 fn Volume<D>.fill_folder(self, cluster: Int, place: Place) -> Result<Nil, Str> {
@@ -250,7 +254,7 @@ fn Volume<D>.fill_folder(self, cluster: Int, place: Place) -> Result<Nil, Str> {
     self.disk.write(self.layout.sector_of(cluster), data)?
     self.table.write()?
     self.disk.flush()?
-    self.enter(place.folder, place.name, new_slot(NO_NAME, Folder, self.now).at(cluster))
+    self.enter(place.folder, place.name, new_slot(NO_NAME, Folder, self.now).at(cluster), None)
 }
 
 /// Remove the file or the empty folder `path`.
@@ -285,7 +289,7 @@ pub fn Volume<D>.rename(self, path: Str, new_path: Str) -> Result<Nil, Str> {
     let inside = if moves && entry.kind == Folder { Some(self.slots(entry)?) } else { None }
 
     self.set_in_order(false)?
-    let entered = self.enter(to.folder, to.name, slot)
+    let entered = self.enter(to.folder, to.name, slot, if moves { None } else { Some(entry.last) })
     if let Err(why) = entered {
         // Nothing has changed, unless the disk failed.
         self.set_in_order(true)?
@@ -303,6 +307,12 @@ pub fn Volume<D>.rename(self, path: Str, new_path: Str) -> Result<Nil, Str> {
 
 /// Say on the disk whether the volume is in order.
 fn Volume<D>.set_in_order(self, yes: Bool) -> Result<Nil, Str> {
+    if self.layout.bits == 12 {
+        var first = self.disk.read(start: 0, count: 1)?
+        first[STATE_AT] = if yes { first[STATE_AT] & 0xfe } else { first[STATE_AT] | 1 }
+        self.disk.write(0, first)?
+        return self.disk.flush()
+    }
     self.table.set_in_order(yes)?
     self.table.write()?
     self.disk.flush()
@@ -320,11 +330,12 @@ fn Volume<D>.free(self, first: Int) -> Result<Nil, Str> {
     self.disk.flush()
 }
 
-/// Enter `slot`, of a file or folder, in `folder` with the name `name`.
-fn Volume<D>.enter(self, folder: Entry, name: Str, slot: Slot) -> Result<Nil, Str> {
+/// Enter `slot`, of a file or folder, in `folder` with the name `name`. The
+/// one in slot `leaving`, if any, is about to go, so its short name is free.
+fn Volume<D>.enter(self, folder: Entry, name: Str, slot: Slot, leaving: Option<Int>) -> Result<Nil, Str> {
     var slots = self.slots(folder)?
     let contents = self.contents(folder)?
-    let taken = Set.from(contents.entries.iter().map(fn(one) { one.short.hex() }))
+    let taken = Set.from(contents.entries.iter().filter(fn(one) { Some(one.last) != leaving }).map(fn(one) { one.short.hex() }))
     let (short, whole) = to_short(name, taken)?
     var raw = if whole { bytes(0) } else { long_slots(name, short) }
     raw.push_bytes(Slot { name: short, small: 0, ..slot }.to_bytes())
@@ -373,14 +384,13 @@ fn Volume<D>.extend(self, folder: Entry, slots: Slots) -> Result<Slots, Str> {
     }
     let Some(last) = slots.places.last() else { return Err("the folder has no clusters") }
     let before = self.layout.cluster_at(last)
-    let cluster = self.table.take(None)?
+    let cluster = self.table.take_for(last: before)?
     self.disk.write(self.layout.sector_of(cluster), bytes(size))?
     self.table.write()?
     self.disk.flush()?
     // Only now is there something to lead to. This need not be on the disk
     // before what goes there is: that cannot be found without it.
     self.table.link(last: before, next: cluster)?
-    self.table.write()?
     self.slots(folder)
 }
 
