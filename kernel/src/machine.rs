@@ -48,6 +48,19 @@ pub struct VirtioSlot {
     pub intid: u32,
 }
 
+/// A Raspberry Pi 4's PCI Express host bridge. Its USB controller is behind
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pcie {
+    pub registers: Range<usize>,
+    /// The CPU's addresses that lead to PCI's memory space.
+    pub window: Range<usize>,
+    /// The address in PCI's memory space where `window` starts.
+    pub window_target: usize,
+    /// The ID at the GIC of the interrupt that devices raise with INTA.
+    pub intid: u32,
+}
+
 pub struct Machine {
     /// RAM, in whole pages, without what nothing may map (`no-map`,
     /// and the page at address 0).
@@ -70,6 +83,11 @@ pub struct Machine {
     pub power_button: Option<PowerButton>,
     /// The registers of the mailbox to a Raspberry Pi's firmware.
     pub firmware_mailbox: Option<Range<usize>>,
+    pub pcie: Option<Pcie>,
+    /// Memory for the devices that do not see what is in the CPU's caches
+    /// (those behind `pcie`), so it is mapped without caching. It is not in
+    /// `ram`.
+    pub uncached: Option<Range<usize>>,
     tree: Tree<'static>,
 }
 
@@ -166,8 +184,29 @@ impl Machine {
             firmware_mailbox: tree
                 .find_compatible(&["brcm,bcm2835-mbox"])
                 .and_then(|node| registers(&tree, node, 0)),
+            pcie: pcie(&tree),
+            uncached: None,
             tree,
         }
+    }
+
+    /// Take `len` bytes out of RAM as [`Machine::uncached`], if there is a
+    /// device that needs it. `len` is a power of two, and `kernel` is where
+    /// the kernel is.
+    pub fn set_uncached_apart(&mut self, kernel: Range<usize>, len: usize) {
+        if self.pcie.is_none() {
+            return;
+        }
+        let mut taken = self.reserved.clone();
+        taken.insert(kernel);
+        // The first there is: the devices reach no more than 3 GiB, and the
+        // firmware 1.
+        let memory = self
+            .ram
+            .find_free(&taken, len, len)
+            .expect("no memory for devices");
+        self.ram.remove(memory.clone());
+        self.uncached = Some(memory);
     }
 
     /// The virtio-mmio transports (`virtio,mmio` nodes), in device tree
@@ -196,6 +235,7 @@ impl Machine {
             .chain(self.uart.iter().map(|u| u.registers.clone()))
             .chain(self.rtc.clone())
             .chain(self.firmware_mailbox.clone())
+            .chain(self.pcie.iter().map(|p| p.registers.clone()))
             .chain(self.power_button.iter().map(|b| b.registers.clone()))
             .chain(self.virtio_slots().map(|s| s.registers))
         {
@@ -269,6 +309,27 @@ fn power_button(tree: &Tree<'static>) -> Option<PowerButton> {
             registers: registers(tree, controller, 0)?,
             pin: cell(gpios, 1)?,
         })
+    })
+}
+
+/// The host bridge, with the first window in its `ranges` and the first
+/// interrupt in its `interrupt-map`, INTA's.
+fn pcie(tree: &Tree<'static>) -> Option<Pcie> {
+    let node = tree.find_compatible(&["brcm,bcm2711-pcie"])?;
+    // An address in PCI's space takes 3 cells: what kind it is, and 64 bits.
+    // The parent's takes as many as it says, and the size 2.
+    let ranges = node.property("ranges")?.value;
+    let parent_cells = ranges.len() / 4 - 5;
+    let window = number(ranges, 3, parent_cells)?;
+    let len = number(ranges, 3 + parent_cells, 2)?;
+    // PCI's address, the pin, the controller, and the interrupt there.
+    let map = node.property("interrupt-map")?.value;
+    let intid = (cell(map, 5)? == 0).then_some(32 + cell(map, 6)?)?;
+    Some(Pcie {
+        registers: registers(tree, node, 0)?,
+        window: window..window.checked_add(len)?,
+        window_target: number(ranges, 1, 2)?,
+        intid,
     })
 }
 
@@ -429,6 +490,19 @@ mod tests {
                     t.cells("reg", &[0x4004_1000, 0x1000, 0x4004_2000, 0x2000]);
                 });
             });
+            t.node("scb", |t| {
+                t.cells("#address-cells", &[2]).cells("#size-cells", &[2]);
+                t.cells("ranges", &[0, 0x7c00_0000, 0, 0xfc00_0000, 0, 0x380_0000]);
+                t.node("pcie@7d500000", |t| {
+                    t.text("compatible", "brcm,bcm2711-pcie");
+                    t.cells("reg", &[0, 0x7d50_0000, 0, 0x9310]);
+                    t.cells("ranges", &[0x200_0000, 0, 0xc000_0000, 6, 0, 0, 0x4000_0000]);
+                    t.cells(
+                        "interrupt-map",
+                        &[0, 0, 0, 1, 1, 0, 143, 4, 0, 0, 0, 2, 1, 0, 144, 4],
+                    );
+                });
+            });
             // One node with two regions, the upper one first.
             t.node("memory@0", |t| {
                 t.text("device_type", "memory");
@@ -481,7 +555,31 @@ mod tests {
         assert_eq!(machine.virtio_slots().count(), 0);
         assert_eq!(
             machine.device_memory(0x20_0000).as_slice(),
-            [0xfe00_0000..0xfe40_0000, 0xff80_0000..0xffa0_0000]
+            [
+                0xfd40_0000..0xfd60_0000,
+                0xfe00_0000..0xfe40_0000,
+                0xff80_0000..0xffa0_0000
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_the_way_to_the_usb_controller() {
+        let mut machine = raspberry_pi_4("serial0");
+        assert_eq!(
+            machine.pcie,
+            Some(Pcie {
+                registers: 0xfd50_0000..0xfd50_9310,
+                window: 0x6_0000_0000..0x6_4000_0000,
+                window_target: 0xc000_0000,
+                intid: 175,
+            })
+        );
+        machine.set_uncached_apart(0x20_0000..0x50_0000, 0x20_0000);
+        assert_eq!(machine.uncached, Some(0x60_0000..0x80_0000));
+        assert_eq!(
+            machine.ram.as_slice()[..2],
+            [0x1000..0x60_0000, 0x80_0000..0x300_0000]
         );
     }
 

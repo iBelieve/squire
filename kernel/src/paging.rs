@@ -32,8 +32,8 @@ pub enum MemoryKind {
     Normal = 0,
     /// Device-nGnRE: MMIO registers.
     Device = 1,
-    /// Normal memory that is not cached, where writes may be combined: a
-    /// framebuffer, which what shows it reads past the caches.
+    /// Normal memory that is not cached, where writes may be combined:
+    /// what devices read and write past the caches, such as a framebuffer.
     Uncached = 2,
 }
 
@@ -75,8 +75,8 @@ impl Permissions {
         writable: true,
         executable: false,
     };
-    /// A framebuffer.
-    pub const FRAMEBUFFER: Permissions = Permissions {
+    /// Memory that a device uses too, which does not see the caches.
+    pub const UNCACHED: Permissions = Permissions {
         kind: MemoryKind::Uncached,
         writable: true,
         executable: false,

@@ -25,6 +25,15 @@ pub fn counter() -> u64 {
     read_sysreg!(cntvct_el0)
 }
 
+/// Do nothing for `us` microseconds.
+pub fn delay_us(us: u64) {
+    let ticks = counter_freq() * us / 1_000_000;
+    let start = counter();
+    while counter() - start <= ticks {
+        core::hint::spin_loop();
+    }
+}
+
 /// Start ticking `hz` times a second.
 pub fn init(hz: u64) {
     let interval = counter_freq() / hz;

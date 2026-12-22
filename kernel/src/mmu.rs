@@ -196,12 +196,13 @@ pub fn init(machine: &Machine, framebuffer: Option<Range<usize>>) {
         .as_slice()
         .iter()
         .map(|r| (r.start, r.end, Permissions::DEVICE));
-    let framebuffer = framebuffer.map(|r| (r.start, r.end, Permissions::FRAMEBUFFER));
+    let uncached = framebuffer.into_iter().chain(machine.uncached.clone());
+    let uncached = uncached.map(|r| (r.start, r.end, Permissions::UNCACHED));
     for (start, end, perms) in regions
         .into_iter()
         .chain(other_ram)
         .chain(devices)
-        .chain(framebuffer)
+        .chain(uncached)
     {
         if let Err(e) = space.map(start, start, end - start, perms) {
             panic!("cannot map {start:#x}..{end:#x}: {e}");
@@ -226,6 +227,10 @@ pub fn init(machine: &Machine, framebuffer: Option<Range<usize>>) {
     // Linux does for its early tables.
     invalidate_dcache(pool_range());
     invalidate_dcache(rodata_start..kernel_end);
+    // Nor may one be written back over what a device wrote.
+    if let Some(memory) = &machine.uncached {
+        invalidate_dcache(memory.clone());
+    }
     // SAFETY: the tables identity map all of RAM, including this code, its
     // stack and its data, with the permissions they need, and the devices
     // the kernel uses, so execution carries on unchanged once the MMU is on.

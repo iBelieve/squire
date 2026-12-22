@@ -1922,6 +1922,7 @@ dependencies = [
  "squire-engine",
  "squire-runtime",
  "squire-sched",
+ "squire-usb",
  "squire-virtio",
  "wasmtime",
 ]

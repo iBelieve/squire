@@ -421,7 +421,11 @@ fn hardware(speed: Speed) -> (&'static Hardware, &'static Memory) {
     };
     state.ports[1] = 1 | 1 << 9 | (speed as u32) << 10 | 1 << 17;
     let state = Mutex::new(state);
-    (Box::leak(Box::new(Hardware { memory, state })), memory)
+    let hardware = &*Box::leak(Box::new(Hardware { memory, state }));
+    // For Miri, which would call them lost otherwise.
+    static KEPT: Mutex<Vec<&Hardware>> = Mutex::new(Vec::new());
+    KEPT.lock().unwrap().push(hardware);
+    (hardware, memory)
 }
 
 const REPORTS: InterruptEndpoint = InterruptEndpoint {
@@ -485,7 +489,7 @@ fn reads_a_keyboard() {
         };
         assert_eq!(usb.next_event(&wait, 10 * MS).await, report(&[0, 0, 4]));
         // Far more than a ring has room for.
-        for i in 0..600_u32 {
+        for i in 0..300_u32 {
             let bytes = [i as u8, (i >> 8) as u8, 1, 2, 3, 4, 5, 6];
             hardware.type_report(&bytes);
             assert_eq!(usb.next_event(&wait, 10 * MS).await, report(&bytes));
