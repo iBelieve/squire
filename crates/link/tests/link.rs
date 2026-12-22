@@ -843,6 +843,25 @@ fn resources_shared_between_interfaces_link() -> Result<()> {
     })
 }
 
+/// A caller can import an interface under a name of its own: the provider
+/// exports it by the interface's.
+#[test]
+fn an_import_with_a_name_of_its_own_links() -> Result<()> {
+    run(|scheduler| async move {
+        let import = r#"(import "test:link/api" "#;
+        let named = r#"(import "mine" (implements "test:link/api") "#;
+        let caller = full_caller();
+        assert!(caller.contains(import));
+        let (mut store, instance, _) = link(&scheduler, &caller.replace(import, named)).await?;
+        assert_eq!(call::<(), (u32,)>(&mut store, &instance, "add", ()).await?, (42,));
+        assert_eq!(
+            call::<(), (u32,)>(&mut store, &instance, "counters", ()).await?,
+            (82,)
+        );
+        Ok(())
+    })
+}
+
 #[test]
 fn callers_share_a_callee() -> Result<()> {
     run(|scheduler| async move {

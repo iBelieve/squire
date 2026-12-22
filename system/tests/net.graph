@@ -8,21 +8,21 @@
 # A stack of its own on that card (with entropy from a third entropy
 # device), an egress instance for the test, and fetch, which gets egress
 # and nothing else of the network.
-component virtio-rng = drivers/virtio-rng.wasm
+component virtio-rng = services/random/drivers/virtio-rng.wasm
 instance rng-3 = virtio-rng restart
     console <- kernel
     device <- kernel virtio-rng-3
-component virtio-net = drivers/virtio-net.wasm
+component virtio-net = services/network/drivers/virtio-net.wasm
 instance nic-2 = virtio-net restart
     console <- kernel
     device <- kernel virtio-net-2
-component netstack = services/netstack.wasm
+component netstack = services/network/netstack.wasm
 instance net-2 = netstack restart
     console <- kernel
     clock <- kernel
     entropy <- rng-3
     link <- nic-2
-component egress = services/egress.wasm
+component egress = services/network/egress.wasm
 instance test-egress = egress
     console <- kernel
     clock <- kernel

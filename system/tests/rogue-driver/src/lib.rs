@@ -25,7 +25,8 @@ wit_bindgen::generate!({
         package squire:tests;
 
         world rogue-driver {
-          include squire:virtio/driver@0.1.0;
+          @external-id(\"virtio:rng\")
+          import squire:virtio/device@0.1.0;
           include squire:console/app@0.1.0;
         }
     ",

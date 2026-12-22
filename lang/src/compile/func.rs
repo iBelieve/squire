@@ -15,10 +15,11 @@ use super::module::FuncBody;
 use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{Compiler, Lowered, concrete_in, reference, rt};
-use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
+use crate::ast::{At, BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
 use crate::check::{built_in_case, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
@@ -123,6 +124,10 @@ pub struct FnGen {
     deferred: Option<u32>,
     /// Whether this is `main`, where names outside any block are globals.
     top: bool,
+    /// The function's name, for the name section and its closures' names.
+    pub name: String,
+    /// Its parameters' and locals' names, for the name section.
+    local_names: BTreeMap<u32, String>,
     /// Whether it can suspend, and how (see `suspend`).
     pub(super) suspending: Suspending,
     /// In a function compiled into its caller, where `return` goes.
@@ -157,12 +162,24 @@ impl FnGen {
             unbound: Vec::new(),
             deferred: None,
             top,
+            name: String::new(),
+            local_names: BTreeMap::new(),
             suspending: Suspending::default(),
             inline: None,
             expansions: Vec::new(),
             handed_on: None,
             inlined: 0,
         }
+    }
+
+    /// Finish the function (see [`finish`](Self::finish)) as function
+    /// `index` of the module, with its names.
+    pub fn define(mut self, c: &mut Compiler, index: u32) -> Result<(), String> {
+        c.m.name_func(index, std::mem::take(&mut self.name));
+        c.m.name_locals(index, std::mem::take(&mut self.local_names));
+        let body = self.finish()?;
+        c.m.define_func(index, body);
+        Ok(())
     }
 
     /// The function's code, or an error if it needs more locals than
@@ -279,6 +296,12 @@ impl FnGen {
     }
 
     fn bind(&mut self, name: &Rc<str>, binding: Binding) {
+        // Internal names (" box f") start with a space.
+        if let Binding::Local(local) | Binding::Boxed(local, _) = binding
+            && !name.starts_with(' ')
+        {
+            self.local_names.entry(local).or_insert_with(|| name.to_string());
+        }
         self.scopes
             .last_mut()
             .expect("in a scope")
@@ -675,8 +698,12 @@ impl FnGen {
         let mut param_vals = vec![reference(closure)];
         param_vals.extend(params.iter().map(|p| c.val(p)));
         let mut inner = FnGen::new(self.subst.clone(), param_vals, (**ret).clone(), false);
+        c.closures += 1;
+        inner.name = format!("{}.fn#{}", self.name, c.closures);
+        inner.local_names.insert(0, "closure".into());
         inner.effs = self.effs.clone();
         let env_local = inner.local(reference(env));
+        inner.local_names.insert(env_local, "env".into());
         inner.emit(I::LocalGet(0));
         inner.emit(I::RefCastNullable(HeapType::Concrete(env)));
         inner.emit(I::LocalSet(env_local));
@@ -706,8 +733,7 @@ impl FnGen {
         if inner.can_suspend() && !suspends(ty) {
             return Err("internal error: a function that can suspend, typed as one that cannot".into());
         }
-        let body = inner.finish()?;
-        c.m.define_func(func, body);
+        inner.define(c, func)?;
 
         // The closure itself.
         self.emit(I::RefFunc(func));
@@ -1188,7 +1214,7 @@ impl FnGen {
             StmtKind::Assign(Target::Var(name), op, value) => {
                 let value_ty = self.ty(c, value);
                 // The variable's type (a shift's value may differ).
-                let ty = match c.rec.targets.get(&(value as *const Expr)) {
+                let ty = match c.rec.targets.get(&(&value.node as *const Expr)) {
                     Some(ty) => self.concrete(ty),
                     None => value_ty.clone(),
                 };
@@ -1428,7 +1454,7 @@ impl FnGen {
                 self.expr(c, left)?;
                 self.expr(c, right)?;
                 // A number known here can make the check for overflow simpler.
-                let known = match &**right {
+                let known = match &right.node {
                     // As the i64 it is held as (a U64's bits).
                     Expr::Int(n, _) => Some(*n as i64),
                     Expr::Var(name) if self.lookup(name).is_none() => c.consts.get(name).copied(),
@@ -1478,7 +1504,7 @@ impl FnGen {
                     }
                     Callee::Builtin => {
                         let mut all: Vec<&Expr> = vec![receiver];
-                        all.extend(args.iter());
+                        all.extend(args.iter().map(|a| &a.node));
                         self.builtin(c, e, name, &all)?;
                     }
                 }
@@ -1851,7 +1877,7 @@ impl FnGen {
         e: &Expr,
         name: &Rc<str>,
         receiver: Option<&Expr>,
-        args: &[Expr],
+        args: &[At<Expr>],
     ) -> Gen {
         let callee_ty = self.concrete(
             c.rec
@@ -1870,7 +1896,7 @@ impl FnGen {
         self.check_suspends(c, e, name, &type_args, &effs)?;
         let func = c.instance(name, type_args, effs)?;
         let mut all: Vec<&Expr> = receiver.into_iter().collect();
-        all.extend(args);
+        all.extend(args.iter().map(|a| &a.node));
         let own = owns(&c.fns[name]);
         let temps = self.args(c, &all, &own)?;
         self.emit(I::Call(func));
@@ -1880,12 +1906,12 @@ impl FnGen {
 
     /// `take(place)` or `replace(place, new)`: put the new value (None for
     /// take) in the place, leaving what it held on the stack.
-    fn change_place(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[Expr]) -> Gen {
+    fn change_place(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[At<Expr>]) -> Gen {
         let ty = self.ty(c, e);
         let val = c.val(&ty);
         // The place's object first, then the new value, as for an
         // assignment: nothing is taken until both are known.
-        let field = match &args[0] {
+        let field = match &args[0].node {
             Expr::Var(_) => None,
             Expr::Field(object, field) => {
                 let object_ty = self.ty(c, object);
@@ -1911,7 +1937,7 @@ impl FnGen {
         let new = self.local(val);
         self.emit(I::LocalSet(new));
         let old = self.local(val);
-        match (&args[0], field) {
+        match (&args[0].node, field) {
             (_, Some((o, st, index))) => {
                 note(|| format!("call {name} field"));
                 self.emit(I::LocalGet(o));
@@ -1949,7 +1975,7 @@ impl FnGen {
         Ok(())
     }
 
-    fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[Expr]) -> Gen {
+    fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[At<Expr>]) -> Gen {
         if let Expr::Var(name) = callee
             && let Some(Binding::Closure(f)) = self.lookup(name)
         {
@@ -1975,7 +2001,7 @@ impl FnGen {
                     self.check_suspends(c, e, name, &type_args, &effs)?;
                     let func = c.instance(name, type_args, effs)?;
                     let own = owns(&c.fns[name]);
-                    let all: Vec<&Expr> = args.iter().collect();
+                    let all: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
                     let temps = self.args(c, &all, &own)?;
                     self.emit(I::Call(func));
                     self.site(c, e)?;
@@ -1983,7 +2009,7 @@ impl FnGen {
                 }
                 if c.checker.case_type(name).is_some() || built_in_case(name).is_some() {
                     let ty = self.ty(c, e);
-                    return self.case(c, name, &ty, args.first());
+                    return self.case(c, name, &ty, args.first().map(|a| &a.node));
                 }
                 if crate::builtins::is_place_form(name, args.len()) {
                     return self.change_place(c, e, name, args);
@@ -2008,7 +2034,7 @@ impl FnGen {
                 if **name == *crate::module::HOST {
                     return self.host(c, args);
                 }
-                let args: Vec<&Expr> = args.iter().collect();
+                let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
                 return self.builtin(c, e, name, &args);
             }
         }
@@ -2030,7 +2056,7 @@ impl FnGen {
         let f = self.local(reference(closure));
         self.emit(I::LocalTee(f));
         // A function value lends what it is given.
-        let all: Vec<&Expr> = args.iter().collect();
+        let all: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
         let temps = self.args(c, &all, &[])?;
         self.emit(I::LocalGet(f));
         self.emit(I::StructGet {
@@ -2044,8 +2070,19 @@ impl FnGen {
 
     /// `__host(i, args...)`, in the preamble of a world's file: call
     /// import `i` (see `wit`).
-    fn host(&mut self, c: &mut Compiler, args: &[Expr]) -> Gen {
-        let [Expr::Int(i, _), Expr::Int(owns, _), args @ ..] = args else {
+    fn host(&mut self, c: &mut Compiler, args: &[At<Expr>]) -> Gen {
+        let [
+            At {
+                node: Expr::Int(i, _),
+                ..
+            },
+            At {
+                node: Expr::Int(owns, _),
+                ..
+            },
+            args @ ..,
+        ] = args
+        else {
             return Err("__host takes an import's index, then which arguments it owns".into());
         };
         let glue = usize::try_from(*i)
@@ -2055,7 +2092,7 @@ impl FnGen {
         let owns: Vec<bool> = (0..args.len())
             .map(|i| *owns as u64 >> i.min(63) & 1 == 1)
             .collect();
-        let args: Vec<&Expr> = args.iter().collect();
+        let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
         let temps = self.args(c, &args, &owns)?;
         self.emit(I::Call(glue));
         self.drop_all(c, &temps, true)

@@ -294,7 +294,8 @@ fn parse_package(text: &str, line: usize) -> Result<Package, String> {
 }
 
 /// One `use` line: `use squire:todo/Todos`, `use squire:todo/Todos@0.1`,
-/// `use squire:todo/Todos as Tasks`, `use squire:clock/{Timer, WallClock}`.
+/// `use squire:todo/Todos as Tasks`, `use squire:clock/{Timer, WallClock}`,
+/// `use squire:virtio/Device for "virtio:rng"`.
 /// The package is named as WIT names it, and each interface as Squire
 /// code calls it.
 #[derive(Debug, Clone, PartialEq)]
@@ -307,6 +308,11 @@ pub struct Use {
     /// Each interface's WIT name (`wall-clock`), and the type name it
     /// goes by if not its own (`as Tasks`).
     pub interfaces: Vec<(String, Option<String>)>,
+    /// What its one interface is for (`for "virtio:rng"`): a string for
+    /// whoever links the import, WIT's `@external-id`. For an interface
+    /// that hands out a device, it is the device's ID, which the kernel
+    /// checks before the file's code runs.
+    pub external_id: Option<String>,
     /// Its line, from 1.
     pub line: usize,
 }
@@ -341,9 +347,9 @@ fn interface_wit_name(name: &str) -> Option<String> {
 }
 
 /// A colon path's text, `squire:todo/Todos@0.1` or `squire:clock/{Timer,
-/// WallClock}`, with any `as Name` after it: what `use` lines and
-/// `provide squire:hw/Rng { ... }` blocks name. `bad` makes the error for
-/// what is wrong.
+/// WallClock}`, with any `as Name` and `for "id"` after it: what `use`
+/// lines and `provide squire:hw/Rng { ... }` blocks name. `bad` makes the
+/// error for what is wrong.
 pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) -> Result<Use, String> {
     let text = text.trim();
     let Some((package, rest)) = text.split_once('/') else {
@@ -354,7 +360,7 @@ pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) 
         Some((ns, name)) if wit_word(ns) && wit_word(name) => {}
         _ => return Err(bad(&format!("`{package}` is not a package name"))),
     }
-    // The interfaces, then a version and an alias, in that order.
+    // The interfaces, then a version, an alias and an ID, in that order.
     let (names, rest) = match rest.strip_prefix('{') {
         Some(list) => {
             let Some((names, rest)) = list.split_once('}') else {
@@ -386,7 +392,8 @@ pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) 
     }
     let mut alias = None;
     if let Some(a) = rest.strip_prefix("as ") {
-        let a = a.trim();
+        let a = a.trim_start();
+        let (a, after) = a.split_once(' ').unwrap_or((a, ""));
         if !a.chars().next().is_some_and(|c| c.is_ascii_uppercase())
             || !a.chars().all(|c| c.is_ascii_alphanumeric())
         {
@@ -398,6 +405,31 @@ pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) 
             return Err(bad("`as` names one interface, not a list"));
         }
         alias = Some(a.to_string());
+        rest = after.trim_start();
+    }
+    let mut external_id = None;
+    if let Some(id) = rest.strip_prefix("for ") {
+        let id = id.trim();
+        let Some(id) = id
+            .strip_prefix('"')
+            .and_then(|id| id.strip_suffix('"'))
+            .filter(|id| {
+                !id.is_empty()
+                    && id
+                        .chars()
+                        .all(|c| (c.is_ascii_graphic() || c == ' ') && !matches!(c, '"' | '\\'))
+            })
+        else {
+            return Err(bad(&format!(
+                "`for` takes an ID in quotes, like `for \"virtio:rng\"`, not `{id}`"
+            )));
+        };
+        if names.len() != 1 {
+            return Err(bad(
+                "`for` says what one interface is for, not a list: give that interface a use line of its own",
+            ));
+        }
+        external_id = Some(id.to_string());
         rest = "";
     }
     if !rest.is_empty() {
@@ -421,6 +453,7 @@ pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) 
         package: package.to_string(),
         version,
         interfaces,
+        external_id,
         line,
     })
 }
@@ -429,7 +462,7 @@ pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) 
 fn parse_use(text: &str, line: usize) -> Result<Use, String> {
     parse_path(text, line, &|why| {
         format!(
-            "syntax error: line {line}: {why}: a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks` or `use squire:clock/{{Timer, WallClock}}`"
+            "syntax error: line {line}: {why}: a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks`, `use squire:clock/{{Timer, WallClock}}` or `use squire:virtio/Device for \"virtio:rng\"`"
         )
     })
 }
@@ -1025,11 +1058,23 @@ pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
 /// errors (and `todo()`s), as [`diagnostics`] gives them.
 pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
     let mut checker = Checker::default();
-    let found = match check_world_in(desc, &mut checker, true) {
+    let checked = check_world_in(desc, &mut checker, true);
+    // The `todo()`s, placed in the file as the person sees it.
+    let shifts = body(&desc.source).map(|b| b.2).unwrap_or_default();
+    let todos = || -> Vec<Diagnostic> {
+        crate::diag::with_todos(Vec::new(), &checker)
+            .into_iter()
+            .map(|mut d| {
+                d.col = crate::export::unshift(&shifts, d.line, d.col);
+                d
+            })
+            .collect()
+    };
+    let mut found = match checked {
         Ok(mut checked) => {
-            let (_, source) = body(&desc.source).map_err(|e| vec![Diagnostic::from_message(&e)])?;
+            let (_, source, _) = body(&desc.source).map_err(|e| vec![Diagnostic::from_message(&e)])?;
             let program = checked.blocks.pop().expect("the file's own code");
-            let todos = crate::diag::with_todos(Vec::new(), &checker);
+            let todos = todos();
             return Ok(crate::diag::Checked {
                 source,
                 program,
@@ -1039,10 +1084,16 @@ pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagn
         Err(Found::All(diagnostics)) => diagnostics,
         Err(Found::Message(message)) => {
             let message = message.strip_prefix("type error: ").unwrap_or(&message);
-            vec![Diagnostic::new(DiagKind::Type, 1, message.to_string())]
+            vec![Diagnostic::new(
+                DiagKind::Type,
+                crate::lexer::Pos::line(1),
+                message.to_string(),
+            )]
         }
     };
-    Err(crate::diag::with_todos(found, &checker))
+    found.extend(todos());
+    found.sort_by_key(|d| (d.line, d.col));
+    Err(found)
 }
 
 /// What checking a world's file found.
@@ -1126,11 +1177,15 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
 
 /// A file's code, without its header lines (blanked) and, in a package file,
 /// with its exports taken out ([`crate::export::rewrite`]).
-pub fn body(source: &str) -> Result<(Header, String), String> {
+/// And where the rewrite moved code within its lines, to place errors.
+pub fn body(source: &str) -> Result<(Header, String, Vec<crate::export::Shift>), String> {
     let (head, body) = header(source)?;
     match head {
-        Header::Package(..) => Ok((head, crate::export::rewrite(&body)?.0)),
-        _ => Ok((head, body)),
+        Header::Package(..) => {
+            let (code, exports) = crate::export::rewrite(&body)?;
+            Ok((head, code, exports.shifts))
+        }
+        _ => Ok((head, body, Vec::new())),
     }
 }
 
@@ -1158,7 +1213,12 @@ fn check_file(desc: &Descriptor, checker: &mut Checker) -> Result<Vec<Block>, St
 
 /// [`check_file`], and with `all`, every error in the file itself.
 fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<Vec<Block>, Found> {
-    let (head, source) = body(&desc.source).map_err(Found::Message)?;
+    let (head, source, shifts) = body(&desc.source).map_err(Found::Message)?;
+    // An error's place in the file, as the person sees it.
+    let placed = |mut d: Diagnostic| {
+        d.col = crate::export::unshift(&shifts, d.line, d.col);
+        d
+    };
     if head == Header::Program {
         return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:demo/spinner`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
     }
@@ -1171,7 +1231,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
     ];
     for (text, what) in parts {
         let block = parse(text).map_err(|e| match what {
-            "" if all => Found::All(vec![Diagnostic::syntax(&e)]),
+            "" if all => Found::All(vec![placed(Diagnostic::syntax(&e))]),
             "" => Found::Message(format!("syntax error: {e}")),
             what => Found::Message(format!("syntax error in {what}: {e}\n{text}")),
         })?;
@@ -1184,9 +1244,9 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         // Its `?` on an Err fails the start.
         checker.top_fails = what.is_empty();
         let checked = match what {
-            "" if all => checker
-                .check_program_all(&block)
-                .map_err(|errors| Found::All(errors.iter().map(Diagnostic::type_error).collect())),
+            "" if all => checker.check_program_all(&block).map_err(|errors| {
+                Found::All(errors.iter().map(|e| placed(Diagnostic::type_error(e))).collect())
+            }),
             "" => checker
                 .check_program(&block)
                 .map_err(|e| Found::Message(format!("type error: {e}"))),
@@ -1513,9 +1573,28 @@ fn all() -> List<Item> { swap(); list(items) }",
             "use Squire:todo/Todos\n",
             "use squire:todo/todos\n",
             "use squire:clock/Wall_clock\n",
+            "use a:b/C for\n",
+            "use a:b/C for x\n",
+            "use a:b/C for \"\"\n",
+            "use a:b/C for \"x\n",
+            "use a:b/C for \"x\" y\n",
+            "use a:b/C for \"x\\\"\n",
+            "use a:b/C for \"x\" as D\n",
+            "use a:b/{C, D} for \"x\"\n",
         ] {
             let err = header(bad).unwrap_err();
             assert!(err.starts_with("syntax error: line 1:"), "{bad:?}: {err}");
+        }
+        // What an interface is for.
+        for (line, alias) in [
+            ("use a:b/C for \"virtio:rng\"\n", None),
+            ("use a:b/C@0.1 as  D  for \"virtio:rng\"\n", Some("D")),
+        ] {
+            let Header::Uses(uses) = header(line).unwrap().0 else {
+                panic!("{line:?}")
+            };
+            assert_eq!(uses[0].external_id.as_deref(), Some("virtio:rng"), "{line:?}");
+            assert_eq!(uses[0].interfaces[0].1.as_deref(), alias, "{line:?}");
         }
         // The WIT spelling is refused with the Squire one to write.
         let err = header("use squire:clock/wall-clock\n").unwrap_err();

@@ -190,6 +190,12 @@ fn shared() -> Config {
     config.max_wasm_stack(1 << 20);
     config.wasm_component_model_async(true);
 
+    // Components may import one interface under several names, and say what
+    // an import is for (`(implements ..)` and `(external-id ..)`): how a
+    // driver declares the device it drives (`wit/virtio.wit`). An engine
+    // without this refuses such a component.
+    config.wasm_component_model_implements(true);
+
     // The kernel gives Wasmtime no virtual memory tricks yet, so linear
     // memories are plain heap allocations: no address space reservation, no
     // guard pages, explicit bounds checks, and memories that move when they
