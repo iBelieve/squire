@@ -1,5 +1,4 @@
-// Beat, written in Squire: two timers at once in one component (milestone
-// 6).
+// Beat, written in Squire: two timers at once in one component.
 //
 // It waits on the kernel's timer with `wait_for`, an async function of the
 // component model, as in WASI 0.3. It runs two loops at once inside the
@@ -17,7 +16,7 @@ let millisecond: U64 = 1000000
 // Print `what` and a count `times` times, waiting `period` nanoseconds
 // before each.
 fn every(period: U64, what: Str, times: Int) {
-    for i in 1..times + 1 {
+    for i in 1..=times {
         await Timer.wait_for(period)
         print("{what} {i}")
     }

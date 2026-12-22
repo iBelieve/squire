@@ -7,8 +7,8 @@
 //! stack bounded.
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, Stmt, StmtKind, Target,
-    TypeBody, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, Stmt, StmtKind,
+    Target, TypeBody, UnOp,
 };
 use crate::builtins;
 use crate::check::built_in_case;
@@ -181,7 +181,7 @@ fn simple(expr: &Expr) -> bool {
         | Expr::Bool(_)
         | Expr::Int(..)
         | Expr::Float(_)
-        | Expr::Char(_)
+        | Expr::Char(..)
         | Expr::Str(_)
         | Expr::Var(_) => true,
         Expr::Binary(_, left, right) => simple(left) && simple(right),
@@ -1124,6 +1124,26 @@ impl Interp {
                 }
                 Ok(Value::Nil)
             }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                let (subject, lends) = self.subject(value, env).await?;
+                let Some((parts, unbound)) = self.fits(pattern, &subject, lends, env) else {
+                    // What does not fit ends here, before the else.
+                    if !lends {
+                        self.drop_value(subject)?;
+                    }
+                    Box::pin(self.block(otherwise, env)).await?;
+                    return self.fail("the else of this let did not leave".into());
+                };
+                drop(subject);
+                self.drop_all(unbound)?;
+                for (name, part) in std::mem::take(&mut *parts.vars.borrow_mut()) {
+                    self.define(&name, part, env);
+                    if lends && let Some(scope) = env {
+                        scope.lent.borrow_mut().push(name);
+                    }
+                }
+                Ok(Value::Nil)
+            }
             // Defined when the block started.
             StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Value::Nil),
             // No part of the program: `run_test` runs it.
@@ -1358,7 +1378,10 @@ impl Interp {
                 None => return self.fail(format!("{n} does not fit in {}", width.get().name())),
             },
             Expr::Float(x) => Value::Float(*x),
-            Expr::Char(c) => Value::Char(*c),
+            Expr::Char(c, byte) => match byte.get() {
+                true => Value::Sized(Width::U8, u64::from(u32::from(*c))),
+                false => Value::Char(*c),
+            },
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Var(name) => match self.lookup(name, env) {
                 Some(value) => value,
@@ -1424,7 +1447,7 @@ impl Interp {
             | Expr::Bool(_)
             | Expr::Int(..)
             | Expr::Float(_)
-            | Expr::Char(_)
+            | Expr::Char(..)
             | Expr::Str(_)
             | Expr::Var(_)
             | Expr::Await(_) => {
@@ -1745,16 +1768,42 @@ impl Interp {
                     ));
                 }
             },
-            Expr::Match(subject_expr, arms) => {
+            Expr::Match(subject_expr, arms, form) => {
                 let (subject, lends) = self.subject(subject_expr, env).await?;
                 let line = self.line.get();
                 for arm in arms {
                     if let Some((scope, unbound)) = self.fits(&arm.pattern, &subject, lends, env) {
+                        if let Some(guard) = &arm.guard {
+                            self.line.set(arm.pos.line);
+                            // The guard only looks at what the pattern names.
+                            let names = scope.vars.borrow().iter().map(|(n, _)| n.clone()).collect();
+                            let lent = scope.lent.replace(names);
+                            let passes = self.truth(guard, &Some(scope.clone())).await;
+                            scope.lent.replace(lent);
+                            self.line.set(line);
+                            match passes {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                // Leaving ends the value matched.
+                                Err(flow) => {
+                                    return Err(match lends {
+                                        true => flow,
+                                        false => self.abandon(flow, vec![subject]),
+                                    });
+                                }
+                            }
+                        }
                         drop(subject);
                         self.drop_all(unbound)?;
                         self.line.set(arm.pos.line);
                         let scope = Some(scope);
                         let mut value = self.take(&arm.body, &scope).await;
+                        // Without an else, nothing takes the value.
+                        if *form == Form::IfLet
+                            && let Ok(made) = value
+                        {
+                            value = self.drop_value(made).map(|()| Value::Nil);
+                        }
                         if !matches!(value, Err(Flow::Error(_)))
                             && let Some(scope) = &scope
                             && let Err(e) = self.drop_scope(scope)
@@ -1895,6 +1944,45 @@ impl Interp {
                 value.int().is_some_and(|(_, m)| *n == m)
             }
             (Pattern::Char(c), Value::Char(d)) => c == d,
+            // One of a byte: the checker made sure it is ASCII.
+            (Pattern::Char(c), Value::Sized(..)) => {
+                value.int() == Some((Width::U8, i128::from(u32::from(*c))))
+            }
+            // What a pattern named, or left out, before it did not fit is
+            // forgotten.
+            (Pattern::Or(either), value) => {
+                let names = either[0].names();
+                if names.is_empty() {
+                    if !either
+                        .iter()
+                        .any(|p| self.matches(p, value, scope, &mut Vec::new()))
+                    {
+                        return false;
+                    }
+                    if value.holds_resource() {
+                        unbound.push(value.clone());
+                    }
+                    return true;
+                }
+                either.iter().any(|pattern| {
+                    let inner = Scope::new(None);
+                    let mut left_out = Vec::new();
+                    if !self.matches(pattern, value, &inner, &mut left_out) {
+                        return false;
+                    }
+                    unbound.append(&mut left_out);
+                    let vars = inner.vars.borrow();
+                    for name in &names {
+                        let (_, value) = vars.iter().find(|(n, _)| n == *name).expect("each names it");
+                        scope.define(name, value.clone());
+                    }
+                    true
+                })
+            }
+            (Pattern::Range(range), Value::Char(c)) => range.contains(u32::from(*c).into()),
+            (Pattern::Range(range), value @ (Value::Int(_) | Value::Sized(..))) => {
+                value.int().is_some_and(|(_, n)| range.contains(n))
+            }
             (Pattern::Str(s), Value::Str(t)) => s == t,
             (Pattern::Bool(b), Value::Bool(c)) => b == c,
             (Pattern::Case(name, inner), Value::Case(case, holds)) => {

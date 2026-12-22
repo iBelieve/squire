@@ -103,7 +103,7 @@ fn Lexer.word_end(self, i: Int) -> Int {
     var at = i
     while at < self.end {
         let b = self.source.byte_at(at)
-        if !b.is_ascii_alphanumeric() && b != u8('_') {
+        if !b.is_ascii_alphanumeric() && b != '_' {
             return at
         }
         at += 1
@@ -112,7 +112,7 @@ fn Lexer.word_end(self, i: Int) -> Int {
 }
 
 fn Lexer.skip_digits(self) {
-    while self.peek(0).is_ascii_digit() || self.peek(0) == u8('_') {
+    while self.peek(0).is_ascii_digit() || self.peek(0) == '_' {
         self.i += 1
     }
 }
@@ -123,7 +123,7 @@ fn Lexer.after_dot(self) -> Bool {
         return false
     }
     let last = self.tokens[n - 1]
-    last.end - last.pos == 1 && self.source.byte_at(int(last.pos)) == u8('.')
+    last.end - last.pos == 1 && self.source.byte_at(int(last.pos)) == '.'
 }
 
 /// Count the characters from `counted` to the next byte into the column.
@@ -152,30 +152,31 @@ fn Lexer.run(self) -> Result<Nil, SyntaxError> {
 fn Lexer.next(self) -> Result<Nil, SyntaxError> {
     let start = self.i
     let c = self.peek(0)
-    if c == u8('\n') {
-        self.newline()
-    } else if c == u8(' ') || c == u8('\t') || c == u8('\r') {
-        self.i += 1
-    } else if c == u8('/') && self.peek(1) == u8('/') {
-        var i = self.i
-        while i < self.end && self.source.byte_at(i) != u8('\n') {
-            i += 1
+    match c {
+        '\n' => self.newline(),
+        ' ' | '\t' | '\r' => { self.i += 1 }
+        '/' if self.peek(1) == '/' => {
+            var i = self.i
+            while i < self.end && self.source.byte_at(i) != '\n' {
+                i += 1
+            }
+            self.i = i
         }
-        self.i = i
-    } else if c.is_ascii_digit() {
-        let tok = self.number()?
-        self.push(start, tok)
-    } else if c == u8('"') {
-        let tok = self.string()?
-        self.push(start, tok)
-    } else if c == u8('\'') {
-        self.i += 1
-        let ch = self.character()?
-        self.push(start, CharLit(ch))
-    } else if c.is_ascii_alphabetic() || c == u8('_') {
-        self.word()
-    } else {
-        self.operator()?
+        '"' => {
+            let tok = self.string()?
+            self.push(start, tok)
+        }
+        '\'' => {
+            self.i += 1
+            let ch = self.character()?
+            self.push(start, CharLit(ch))
+        }
+        _ if c.is_ascii_digit() => {
+            let tok = self.number()?
+            self.push(start, tok)
+        }
+        _ if c.is_ascii_alphabetic() || c == '_' => self.word(),
+        _ => self.operator()?,
     }
     Ok(nil)
 }
@@ -183,7 +184,7 @@ fn Lexer.next(self) -> Result<Nil, SyntaxError> {
 fn Lexer.newline(self) {
     let n = self.tokens.len()
     let depth = self.open.len()
-    let significant = depth == 0 || self.open[depth - 1] == u8('{')
+    let significant = depth == 0 || self.open[depth - 1] == '{'
     if significant && n > 0 && self.tokens[n - 1].tok != Newline {
         self.push(self.i, Newline)
     }
@@ -198,16 +199,16 @@ fn Lexer.word(self) {
     self.i = self.word_end(self.i)
     let word = self.source.byte_slice(start, end: self.i)
     var n = 0
-    while self.peek(n) == u8(' ') || self.peek(n) == u8('\t') {
+    while self.peek(n) == ' ' || self.peek(n) == '\t' {
         n += 1
     }
-    let field = self.peek(n) == u8(':') || self.after_dot()
+    let field = self.peek(n) == ':' || self.after_dot()
     self.push(start, if !field && KEYWORDS.contains(word) { Word } else { Name })
 }
 
 /// Take the next byte if it is `b`.
-fn Lexer.take(self, b: Char) -> Bool {
-    let is = self.peek(0) == u8(b)
+fn Lexer.take(self, b: U8) -> Bool {
+    let is = self.peek(0) == b
     if is {
         self.i += 1
     }
@@ -215,13 +216,13 @@ fn Lexer.take(self, b: Char) -> Bool {
 }
 
 /// Take the next byte if it is `b` or `=`.
-fn Lexer.take_or_equals(self, b: Char) {
+fn Lexer.take_or_equals(self, b: U8) {
     let _ = self.take(b) || self.take('=')
 }
 
 /// The rest of an operator that began with `c`, a `<` or a `>`: `<<`, `<=` or
 /// `<<=`.
-fn Lexer.shift(self, c: Char) {
+fn Lexer.shift(self, c: U8) {
     let _ = self.take(c)
     let _ = self.take('=')
 }
@@ -237,31 +238,16 @@ fn Lexer.operator(self) -> Result<Nil, SyntaxError> {
     let start = self.i
     let c = self.peek(0)
     self.i += 1
-    match char(c) {
-        '(' => self.open.push(c),
-        '[' => self.open.push(c),
-        '{' => self.open.push(c),
-        ')' => self.close(),
-        ']' => self.close(),
-        '}' => self.close(),
-        ',' => {}
-        ':' => {}
-        ';' => {}
-        '?' => {}
-        '%' => {}
-        '.' => { let _ = self.take('.') }
-        '+' => self.take_or_equals('='),
-        '*' => self.take_or_equals('='),
-        '/' => self.take_or_equals('='),
-        '^' => self.take_or_equals('='),
-        '!' => self.take_or_equals('='),
-        '-' => self.take_or_equals('>'),
-        '=' => self.take_or_equals('>'),
-        '&' => self.take_or_equals('&'),
-        '|' => self.take_or_equals('|'),
-        '<' => self.shift('<'),
-        '>' => self.shift('>'),
-        _ => { return Err(self.error("unexpected {described(self.source.char_at_byte(start))}")) }
+    match c {
+        '(' | '[' | '{' => self.open.push(c),
+        ')' | ']' | '}' => self.close(),
+        ',' | ':' | ';' | '?' | '%' => {}
+        '.' => { let _ = self.take('.') && self.take('=') }
+        '+' | '*' | '/' | '^' | '!' => { let _ = self.take('=') }
+        '-' | '=' => self.take_or_equals('>'),
+        '&' | '|' => self.take_or_equals(c),
+        '<' | '>' => self.shift(c),
+        _ => return Err(self.error("unexpected {described(self.source.char_at_byte(start))}")),
     }
     self.push(start, Word)
     Ok(nil)
@@ -271,10 +257,11 @@ fn Lexer.operator(self) -> Result<Nil, SyntaxError> {
 /// characters, spaces other than ' ', and characters that only change how
 /// others look (zero-width ones, the byte order mark).
 fn is_invisible(c: Char) -> Bool {
-    let n = int(c)
-    n < 0x20 || (n >= 0x7f && n <= 0xa0) || n == 0xad || n == 0x61c || n == 0x1680 || n == 0x180e ||
-        (n >= 0x2000 && n <= 0x200f) || (n >= 0x2028 && n <= 0x202f) || (n >= 0x205f && n <= 0x206f) ||
-        n == 0x3000 || (n >= 0xfe00 && n <= 0xfe0f) || n == 0xfeff || (n >= 0xe0000 && n <= 0xe0fff)
+    match int(c) {
+        ..0x20 | 0x7f..0xa1 | 0xad | 0x61c | 0x1680 | 0x180e | 0x2000..0x2010 | 0x2028..0x2030 | 0x205f..0x2070 |
+            0x3000 | 0xfe00..0xfe10 | 0xfeff | 0xe0000..0xe1000 => true,
+        _ => false,
+    }
 }
 
 /// `c` for an error: as it is, or its number if it would not show.
@@ -299,7 +286,7 @@ fn Lexer.parse(self, text: Str, digits: Str, radix: Int) -> Result<U64, SyntaxEr
     var any = false
     let most = 0xffff_ffff_ffff_ffff
     for b in bytes(digits) {
-        if b != u8('_') {
+        if b != '_' {
             let d = digit(b)
             if d >= radix {
                 return Err(self.error("bad number {text}"))
@@ -316,8 +303,12 @@ fn Lexer.parse(self, text: Str, digits: Str, radix: Int) -> Result<U64, SyntaxEr
 
 fn Lexer.number(self) -> Result<Tok, SyntaxError> {
     let start = self.i
-    let mark = self.peek(1)
-    let radix = if self.peek(0) != u8('0') { 10 } else if mark == u8('x') { 16 } else if mark == u8('b') { 2 } else if mark == u8('o') { 8 } else { 10 }
+    let radix = match (self.peek(0), self.peek(1)) {
+        ('0', 'x') => 16,
+        ('0', 'o') => 8,
+        ('0', 'b') => 2,
+        _ => 10,
+    }
     if radix != 10 {
         self.i += 2
         self.i = self.word_end(self.i)
@@ -325,7 +316,7 @@ fn Lexer.number(self) -> Result<Tok, SyntaxError> {
         return Ok(IntLit(self.parse(text, digits: text.byte_slice(start: 2, end: text.byte_len()), radix)?))
     }
     self.skip_digits()
-    if self.peek(0) == u8('.') && self.peek(1).is_ascii_digit() && !self.after_dot() {
+    if self.peek(0) == '.' && self.peek(1).is_ascii_digit() && !self.after_dot() {
         self.i += 1
         self.skip_digits()
         return Ok(FloatLit(float(self.source.byte_slice(start, end: self.i).replace(from: "_", to: ""))))
@@ -336,7 +327,7 @@ fn Lexer.number(self) -> Result<Tok, SyntaxError> {
 
 /// The character an escape stands for: `b` came after a backslash.
 fn escape(b: U8) -> Option<Char> {
-    match char(b) {
+    match b {
         'n' => Some('\n'),
         'r' => Some('\r'),
         't' => Some('\t'),
@@ -352,7 +343,7 @@ fn escape(b: U8) -> Option<Char> {
 fn Lexer.escaped(self) -> Result<Char, SyntaxError> {
     let b = self.peek(0)
     self.i += 1
-    match if b == u8('u') { self.numbered() } else { escape(b) } {
+    match if b == 'u' { self.numbered() } else { escape(b) } {
         Some(c) => Ok(c),
         None => Err(self.error(UNKNOWN_ESCAPE)),
     }
@@ -360,12 +351,12 @@ fn Lexer.escaped(self) -> Result<Char, SyntaxError> {
 
 /// The rest of `\u{200d}` after its `u`: a character by its number, in hex.
 fn Lexer.numbered(self) -> Option<Char> {
-    if self.peek(0) != u8('{') || self.peek(1) == u8('}') {
+    if self.peek(0) != '{' || self.peek(1) == '}' {
         return None
     }
     self.i += 1
     var n = 0
-    while self.peek(0) != u8('}') {
+    while self.peek(0) != '}' {
         let b = self.peek(0)
         // More than the last character stays so, however many digits follow.
         if !char(b).is_ascii_hexdigit() || n > 0x10ffff {
@@ -375,7 +366,10 @@ fn Lexer.numbered(self) -> Option<Char> {
         self.i += 1
     }
     self.i += 1
-    if n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) { None } else { Some(char(n)) }
+    match n {
+        0..0xd800 | 0xe000..0x110000 => Some(char(n)),
+        _ => None,
+    }
 }
 
 /// The rest of a character, after its first quote.
@@ -389,7 +383,7 @@ fn Lexer.character(self) -> Result<Char, SyntaxError> {
     }
     self.i += c.len_utf8()
     let ch = if c == '\\' { self.escaped()? } else { c }
-    if self.peek(0) != u8('\'') {
+    if self.peek(0) != '\'' {
         return Err(self.error(BAD_CHAR))
     }
     self.i += 1
@@ -402,7 +396,7 @@ fn Lexer.string(self) -> Result<Tok, SyntaxError> {
     var text = StrBuilder()
     var pieces: List<Piece> = []
     while true {
-        if self.i >= self.end || self.peek(0) == u8('\n') {
+        if self.i >= self.end || self.peek(0) == '\n' {
             return Err(self.error("this string has no closing quote"))
         }
         let c = self.source.char_at_byte(self.i)
@@ -417,50 +411,44 @@ fn Lexer.string(self) -> Result<Tok, SyntaxError> {
                 }
                 return Ok(Interp(pieces))
             }
-            '{' => {
-                if self.peek(0) == u8('{') {
-                    self.i += 1
-                    text.push_char(c)
-                } else {
-                    let code = self.code(start)?
-                    if text.byte_len() > 0 {
-                        pieces.push(Text(text.to_str()))
-                        text = StrBuilder()
-                    }
-                    pieces.push(code)
-                }
-            }
-            '}' => {
-                if self.peek(0) != u8('}') {
-                    return Err(self.error("a }} on its own in a string: write }}}} for one"))
-                }
+            '{' if self.peek(0) == '{' => {
                 self.i += 1
                 text.push_char(c)
             }
+            '{' => {
+                let code = self.code(start)?
+                if text.byte_len() > 0 {
+                    pieces.push(Text(text.to_str()))
+                    text = StrBuilder()
+                }
+                pieces.push(code)
+            }
+            '}' if self.peek(0) == '}' => {
+                self.i += 1
+                text.push_char(c)
+            }
+            '}' => return Err(self.error("a }} on its own in a string: write }}}} for one")),
             '\\' => text.push_char(self.escaped()?),
             _ => text.push_char(c),
         }
     }
-    Err(self.error(BAD_CHAR))
 }
 
 /// The code inside a string's braces, after the first; the string began at
 /// `start`.
 fn Lexer.code(self, start: Int) -> Result<Piece, SyntaxError> {
     let from = self.i
-    match code_end(self.source, from) {
-        None => Err(self.error("this string's {{ has no closing }} on its line")),
-        Some(end) => {
-            let raw = self.source.byte_slice(start: from, end)
-            let text = raw.trim()
-            if text == "" {
-                return Err(self.error("{{}} in a string needs code in it: write {{{{ for a {{"))
-            }
-            let skipped = self.source.byte_slice(start, end: from).char_len() + raw.byte_len() - raw.trim_start().byte_len()
-            self.i = end + 1
-            Ok(Code { text, line: u32(self.line), col: u32(self.col + skipped) })
-        }
+    let Some(end) = code_end(self.source, from) else {
+        return Err(self.error("this string's {{ has no closing }} on its line"))
     }
+    let raw = self.source.byte_slice(start: from, end)
+    let text = raw.trim()
+    if text == "" {
+        return Err(self.error("{{}} in a string needs code in it: write {{{{ for a {{"))
+    }
+    let skipped = self.source.byte_slice(start, end: from).char_len() + raw.byte_len() - raw.trim_start().byte_len()
+    self.i = end + 1
+    Ok(Code { text, line: u32(self.line), col: u32(self.col + skipped) })
 }
 
 /// Where the code that starts at `start` ends: its closing brace.
@@ -469,24 +457,19 @@ fn code_end(source: Str, start: Int) -> Option<Int> {
     var depth = 0
     var i = start
     while i < end {
-        let c = char(source.byte_at(i))
-        match c {
-            '\n' => { return None }
+        match source.byte_at(i) {
+            '\n' => return None,
             '{' => { depth += 1 }
-            '}' => {
-                if depth == 0 {
-                    return Some(i)
-                }
-                depth -= 1
-            }
+            '}' if depth == 0 => return Some(i),
+            '}' => { depth -= 1 }
             '\'' => {
                 // A character: `'}'`, `'\''` or `'\u{7d}'`.
-                if i + 1 < end && source.byte_at(i + 1) == u8('\\') {
+                if i + 1 < end && source.byte_at(i + 1) == '\\' {
                     i += 3
-                    while i < end && source.byte_at(i) != u8('\'') && source.byte_at(i) != u8('\n') {
+                    while i < end && source.byte_at(i) != '\'' && source.byte_at(i) != '\n' {
                         i += 1
                     }
-                    if i >= end || source.byte_at(i) == u8('\n') {
+                    if i >= end || source.byte_at(i) == '\n' {
                         return None
                     }
                 } else if i + 1 < end {
@@ -495,11 +478,11 @@ fn code_end(source: Str, start: Int) -> Option<Int> {
             }
             '"' => {
                 i += 1
-                while i < end && source.byte_at(i) != u8('"') {
-                    if source.byte_at(i) == u8('\n') {
+                while i < end && source.byte_at(i) != '"' {
+                    if source.byte_at(i) == '\n' {
                         return None
                     }
-                    i += if source.byte_at(i) == u8('\\') { 2 } else { 1 }
+                    i += if source.byte_at(i) == '\\' { 2 } else { 1 }
                 }
             }
             _ => {}
@@ -538,10 +521,7 @@ fn shown(token: Token, source: Str) -> Str {
 }
 
 fn is_refused(source: Str) -> Bool {
-    match toks(source) {
-        Ok(_) => false,
-        Err(_) => true,
-    }
+    toks(source).is_err()
 }
 
 test "characters" {
@@ -612,6 +592,7 @@ test "a character that does not belong is shown, or its number if it is invisibl
 test "a field can have any name" {
     assert_eq(toks("use : x.provide")?, ["name use", ":", "name x", ".", "name provide", "eof"])
     assert_eq(toks("0..match")?, ["int 0", "..", "match", "eof"])
+    assert_eq(toks("0..=match .. =")?, ["int 0", "..=", "match", "..", "=", "eof"])
 }
 
 test "tokens know where they start" {

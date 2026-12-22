@@ -43,8 +43,8 @@ provide Source {
     /// How many bytes `s` has.
     fn count(own s: Stream<Bytes, Str>) -> Result<U32, Str> {
         var n = 0
-        for await part in s {
-            n += part?.len()
+        for await part? in s {
+            n += part.len()
         }
         Ok(u32(n))
     }
@@ -83,8 +83,8 @@ provide Reader {
     /// The sum of the bytes, or why they broke off.
     fn sum(parts: U32, size: U32, at: U32) -> Result<U32, Str> {
         var sum = 0
-        for await part in await Middle.more(parts, size, at) {
-            for b in part? {
+        for await part? in await Middle.more(parts, size, at) {
+            for b in part {
                 sum += int(b)
             }
         }

@@ -503,7 +503,12 @@ impl Precompile<'_> {
         let engine = Engine::new(&config)?;
         let mut engine_hash = DefaultHasher::new();
         engine.precompile_compatibility_hash().hash(&mut engine_hash);
-        let key = format!("{source_hash} {:016x}\n", engine_hash.finish());
+        // The engine's hash does not tell our Wasmtime tags apart.
+        let key = format!(
+            "{source_hash} {:016x} {}\n",
+            engine_hash.finish(),
+            squire_engine::WASMTIME_TAG
+        );
         let key_path = cached.with_extension("cwasm.key");
         if fs::read_to_string(&key_path).is_ok_and(|k| k == key)
             && let Ok(cwasm) = fs::read(&cached)
@@ -571,16 +576,21 @@ fn load(file: &Path, wit: Option<&Path>) -> Result<Vec<u8>> {
 }
 
 /// Turn the core module at `path`, which carries its WIT world in a custom
-/// section (as `wit-bindgen` puts it there), into a component.
+/// section (as `wit-bindgen` puts it there), into a component, which can do
+/// without the same imports (`squire_optional::imports!`).
 fn componentize(path: &Path) -> Result<Vec<u8>> {
     let core = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if is_component(&core) {
         return Ok(core);
     }
-    wit_component::ComponentEncoder::default()
+    let mut component = wit_component::ComponentEncoder::default()
         .module(&core)
         .and_then(|encoder| encoder.validate(true).encode())
-        .map_err(|e| Error::msg(format!("turning {} into a component: {e:#}", path.display())))
+        .map_err(|e| Error::msg(format!("turning {} into a component: {e:#}", path.display())))?;
+    let optional =
+        squire_optional::read(&core).map_err(|e| Error::msg(format!("{}: {e}", path.display())))?;
+    squire_optional::add(&mut component, optional.iter().map(String::as_str));
+    Ok(component)
 }
 
 /// Make the language component at `out`: the part of it written in Rust (the
@@ -642,13 +652,17 @@ mod tests {
         assert_eq!((path.as_str(), file), ("a", PathBuf::from("b=c")));
     }
 
-    /// The engine fingerprint names the Wasmtime version that the workspace
+    /// The engine fingerprint names the Wasmtime tag that the workspace
     /// pins.
     #[test]
-    fn the_engine_knows_its_wasmtime_version() {
+    fn the_engine_knows_its_wasmtime_tag() {
         let manifest = include_str!("../../../Cargo.toml");
-        let pinned = format!("wasmtime = {{ version = \"={}\"", squire_engine::WASMTIME_VERSION);
-        assert!(manifest.contains(&pinned), "Cargo.toml does not pin {pinned}");
+        let pinned = format!("tag = \"{}\"", squire_engine::WASMTIME_TAG);
+        let tags = manifest.lines().filter(|line| line.contains("tag = "));
+        assert!(tags.clone().count() > 0);
+        for line in tags {
+            assert!(line.contains(&pinned), "not {pinned}: {line}");
+        }
     }
 
     #[test]

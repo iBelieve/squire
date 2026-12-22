@@ -24,8 +24,8 @@
 //!   background and swaps it in (the compile cache's tiers). The compiler
 //!   component itself is this too.
 //!
-//! Native code has no guard pages yet (the native code milestone): it checks
-//! the bounds of every memory access.
+//! Native code has no guard pages yet: it checks the bounds of every memory
+//! access.
 //!
 //! Components may use the WebAssembly GC proposal: structs, arrays and
 //! `i31ref`, typed function references, and exceptions, which Wasmtime
@@ -57,9 +57,11 @@ pub const COLLECTOR: Collector = Collector::Copying;
 /// The kernel's target: what native code for the device is compiled for.
 pub const DEVICE_TARGET: &str = "aarch64-unknown-none";
 
-/// The Wasmtime version that the workspace pins (`Cargo.toml`). Part of
-/// [`Tier::fingerprint`]; a unit test in `tools/mkimage` keeps it in step.
-pub const WASMTIME_VERSION: &str = "52.0.0";
+/// The tag of Squire's Wasmtime that the workspace pins (`Cargo.toml`). Part
+/// of [`Tier::fingerprint`]; a unit test in `tools/mkimage` keeps it in step.
+/// The tag, not the version: a patch can change what compiled code looks
+/// like (where a GC object's fields are), and Wasmtime would not notice.
+pub const WASMTIME_TAG: &str = "squire-52.0.0-6";
 
 /// What kind of code a component is compiled to. See the crate docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,7 +113,7 @@ impl Tier {
     }
 
     /// A summary of what code of this tier, for `target`, depends on
-    /// besides its source: the Wasmtime version, the tier, the target and
+    /// besides its source: the Wasmtime tag, the tier, the target and
     /// the engine configuration. Compile caches key their entries by it
     /// along with the component's own hash, so that a new Wasmtime or a
     /// changed setting (the collector too) never picks up old code.
@@ -125,7 +127,7 @@ impl Tier {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(
                     f,
-                    "wasmtime {WASMTIME_VERSION} {:?} {COLLECTOR:?} {:?}",
+                    "wasmtime {WASMTIME_TAG} {:?} {COLLECTOR:?} {:?}",
                     self.0, self.1
                 )
             }
@@ -141,7 +143,7 @@ fn shared() -> Config {
     // The timer interrupt bumps the engine's epoch, and compiled code checks
     // it at function entries and loop headers. When it has moved on, the
     // running guest yields to the kernel's scheduler: that is how guests that
-    // never call the kernel still share the CPU (milestone 6).
+    // never call the kernel still share the CPU.
     config.epoch_interruption(true);
 
     // Components may use the component model's async ABI (async functions,

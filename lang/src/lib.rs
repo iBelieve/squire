@@ -1,5 +1,5 @@
-//! The Squire language: a REPL component (the language milestone's first
-//! step).
+//! The Squire language: its parser, checker, interpreter and compiler, and
+//! the REPL component.
 //!
 //! Squire is statically typed with familiar syntax (braces, `let`, `fn`),
 //! designed to compile to WebAssembly GC; see the language section of the

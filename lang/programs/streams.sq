@@ -202,6 +202,40 @@ fn mixed(n: Int) -> Stream<Int, Str> {
 for n in [2, 5] {
     for await item in mixed(n) { print(item) }
 }
+
+// `part?`: each item, or the error, which leaves the function.
+fn total(own s: Stream<Int, Str>) -> Result<Int, Str> {
+    var sum = 0
+    for await n? in s {
+        sum += n
+    }
+    Ok(sum)
+}
+fn pairs(n: Int) -> Stream<(Int, Str), Str> {
+    for i in 0..n {
+        yield (i, "{i}!")
+    }
+    if n > 2 { Err("too many")? }
+}
+fn shown(own s: Stream<(Int, Str), Str>) -> Result<Str, Str> {
+    var all = ""
+    for await (i, text)? in s { all += "{i} {text} " }
+    Ok(all)
+}
+fn ends(own s: Stream<Int, Str>) -> Result<Str, Str> {
+    for await _? in s {}
+    Ok("it ended well")
+}
+fn all_of(xs: List<Result<Int, Str>>) -> Result<Int, Str> {
+    var sum = 0
+    for x? in xs { sum += x }
+    Ok(sum)
+}
+for n in [2, 5] {
+    print(await total(mixed(n)), await shown(pairs(n)), await ends(mixed(n)))
+}
+print(all_of([Ok(1), Ok(2)]), all_of([Ok(1), Err("no"), Ok(2)]))
+
 ---
 // How a writer ends, and what its Stream can hold and be held in.
 resource R { n: Int }

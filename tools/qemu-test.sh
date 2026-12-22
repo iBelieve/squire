@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test: build the kernel and the boot image, boot them in QEMU,
-# type into it and check the serial output. It boots three machines at the
-# same time, each with a disk of its own. On each, init follows
+# type into it and check the serial output. It boots four machines at the
+# same time, all but the last with a disk of its own. On each, init follows
 # system/boot.graph (the drivers, the store, the network and the shell),
 # and then:
 #
@@ -47,6 +47,9 @@
 #   Winch's code, three ways (system/tests/crash.wat): Winch's code raises
 #   traps by faulting, so the kernel hands each fault to Wasmtime, which
 #   reports the trap the instruction raised.
+# - bare: a machine with no network card and no disk. Init leaves their
+#   drivers out, the shell starts all the same, and `fetch` and `ls` say what
+#   is missing.
 #
 # Init and the services boot.graph starts come precompiled in the boot image
 # (Cranelift's code, compiled on the host); everything else is compiled on
@@ -73,7 +76,8 @@
 #                        1800 with --debug)
 #   SQUIRE_TEST_LOG      where to keep the shell machine's serial log
 #                        (default: a temp file); the others' go next to it
-#                        (.demos, .tests, and .second for the second boot)
+#                        (.demos, .tests, .bare, and .second for the
+#                        second boot)
 #   SQUIRE_TEST_MOUNT=1  also mount the disk with Linux (needs sudo)
 set -euo pipefail
 
@@ -430,6 +434,18 @@ tests_typist() {
     press_power_button
 }
 
+bare_typist() {
+    wait_for_line "Squire shell. Type help for the commands." || return 0
+    printf 'fetch https://example.com/\r'
+    wait_for_match "^fetch: .*virtio-net is not there: the machine has no virtio-net\$" || return 0
+    printf 'ls\r'
+    wait_for_line "ls: there is no storage" || return 0
+    printf 'random 8\r'
+    wait_for_match "^[0-9a-f]{16}\$" || return 0
+    touch "$typing/done"
+    press_power_button
+}
+
 # The second boot's typing: the file saved in the first boot is there, and
 # hello.wasm runs from the disk again.
 second_typist() {
@@ -697,7 +713,7 @@ expected_demos=(
     "[init] following system/tests/no-console.graph"
     "[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0"
     "[init] line 7: the instance hello did not start"
-    # The same composition again: found in the compile cache (milestone 7).
+    # The same composition again: found in the compile cache.
     "[init] following system/tests/cache.graph"
     "wasm: composing ping+pong on the device (fused links)"
     "wasm: ping+pong ("
@@ -787,13 +803,14 @@ expected_tests=(
     "wasm: Winch cannot compile todo-client ("
     "wasm: compiled todo-client ("
     "[init] started todo-list: console <- kernel"
-    "[init] started todo-client: console <- kernel, todos <- todo-list"
+    "[init] started todo-client: console <- kernel, entropy <- nothing, todos <- todo-list"
     "[todo-list] added item 1"
     "[todo-list] added item 2"
     "[todo-client] refused: say what to do: todo add TEXT"
     "[todo-client] refused: there is no item 99"
     "[todo-client] [x] 1 milk"
     "[todo-client] [ ] 2 eggs"
+    "[todo-client] no entropy: nothing provides it"
     "[init] todo-client finished"
     # A service whose calls overlap: each returns when it is due, and a
     # trap ends those that wait, and not their caller.
@@ -1057,9 +1074,9 @@ wasm: init failed: 2 steps failed"
     # ping+pong, composed twice, came from the compile cache the second time.
     grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{12}\)" <<<"$serial" ||
         fail "expected ping+pong from the compile cache"
-    # The milestone 6 check: with init done, both spinners kept counting, each
-    # printing a line about once a second, though neither ever waits. Their
-    # counts only go up.
+    # With init done, both spinners kept counting, each printing a line
+    # about once a second, though neither ever waits. Their counts only go
+    # up.
     grep -qE "^ran [0-9]+s after init \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
         fail "expected the kernel to count preemptions after init"
     after_init=$(sed -n '/^wasm: init failed: /,$p' <<<"$serial")
@@ -1087,8 +1104,8 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
 [init] line 58: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
 [init] line 62: fetch failed: elsewhere.test is not granted
-wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
-[init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
+wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
+[init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
 wasm: alarm trapped: wasm trap: wasm \`unreachable\` instruction executed
 wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 17: unreachable failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
@@ -1121,9 +1138,29 @@ wasm: init failed: 12 steps failed"
     [[ "$connections" == 1 ]] || fail "expected one connection to the HTTPS server, got ${connections:-none}"
 }
 
+# No network card and no disk: init leaves out the two drivers, and starts
+# what uses them.
+bare_machine() {
+    local want
+    log="$log.bare"
+    disk="" # it has none
+    SQUIRE_WITHOUT="net disk" boot "test-exit-after=$seconds -- system/boot.graph" bare_typist
+    serial=$(tr -d '\r' <"$log")
+    for want in \
+        "[init] left out virtio-blk: the machine has no virtio-blk" \
+        "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel" \
+        "[init] left out virtio-net: the machine has no virtio-net" \
+        "[init] shell-egress finished" \
+        "[init] spawned shell" \
+        "wasm: init finished"; do
+        has_line "$want" || fail "expected \"$want\""
+    done
+    check_failures ""
+}
+
 # Boot the machines at the same time, and show what each did when it is done.
 results="$(mktemp -d -t squire-machines.XXXXXX)"
-machines=(shell demos tests)
+machines=(shell demos tests bare)
 pids=()
 for machine in "${machines[@]}"; do
     ("${machine}_machine") >"$results/$machine" 2>&1 &
@@ -1139,8 +1176,9 @@ rm -rf "$results"
 ((${#failed[@]} == 0)) || fail "on these machines (see above): ${failed[*]}"
 
 cat <<'PASS'
-PASS: on three machines at once, the kernel booted, with init and the services precompiled in the boot image.
+PASS: on four machines at once, the kernel booted, with init and the services precompiled in the boot image.
 - shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing and found the saved file.
 - demos: ping called pong over both kinds of link, and two endless spinners made progress while the shell answered.
 - tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, and traps in Winch's code reached Wasmtime.
+- bare: with no network card and no disk, the shell started, and said what was missing.
 PASS

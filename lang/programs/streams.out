@@ -85,6 +85,9 @@ Ok(3)
 Ok(1)
 Ok(-1)
 Err("three")
+Ok(6) Ok("0 0! 1 1! ") Ok("it ended well")
+Err("three") Err("too many") Err("three")
+Ok(3) Err("no")
 ---
 Ok(0)
 drop 0

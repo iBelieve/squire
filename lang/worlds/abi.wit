@@ -58,6 +58,9 @@ interface types {
     smalls: list<small>,
     deep: option<option<u8>>,
     unit: result,
+    pair: tuple<u8, f64>,
+    pairs: list<tuple<string, option<s64>>>,
+    either: result<tuple<char, small>, tuple<bool, bool>>,
   }
 
   /// Lists of every kind of number, which cross many items at a time.
@@ -91,6 +94,9 @@ interface host {
   echo-s8: func(x: s8) -> s8;
   echo-names: func(x: list<string>) -> list<string>;
   echo-numbers: func(x: numbers) -> numbers;
+  /// A tuple's parts are flat parameters.
+  echo-pair: func(x: tuple<s8, tuple<string, u16>>) -> tuple<s8, tuple<string, u16>>;
+  echo-pairs: func(x: list<tuple<string, string>>) -> list<tuple<string, string>>;
   maybe: func(x: option<u16>) -> option<u16>;
   nothing: func();
 }
@@ -112,6 +118,7 @@ interface api {
   take-char: func(c: char) -> char;
   take-f32: func(x: f32) -> f32;
   take-s8: func(x: s8) -> s8;
+  take-pair: func(x: tuple<u8, string>) -> tuple<string, u8>;
   calls: func() -> u32;
   fail: func(i: s32) -> s32;
   bad-char: func() -> char;
@@ -121,6 +128,20 @@ world tester {
   import console;
   import host;
   export api;
+}
+
+/// One that a file can do without: each function can say that nothing is
+/// there.
+interface spare {
+  ask: func() -> u32;
+}
+
+/// Another, with another interface's types.
+interface absent {
+  use types.{color};
+
+  paint: func(c: color) -> result<_, string>;
+  clear: func();
 }
 
 interface swapper {
@@ -155,6 +176,14 @@ world no-id {
 world with-id {
   @external-id("test:gadget")
   import gadget;
+}
+
+/// It says what it can do without.
+world can-do-without {
+  /// Something spare.
+  /// @optional
+  import spare;
+  export ask: func() -> result<u32, string>;
 }
 
 /// Something outside to wait for, on a clock of the tests' own: it moves

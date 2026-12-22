@@ -1,7 +1,6 @@
 //! The launcher: starting components while the system runs, for whoever
-//! init's graph gives it to (`squire:launch/launcher` in
-//! `wit/launch.wit`; the storage milestone). It is how the shell runs a
-//! component it loaded from storage.
+//! init's graph gives it to (`squire:launch/launcher` in `wit/launch.wit`).
+//! It is how the shell runs a component it loaded from storage.
 //!
 //! A launcher can only pass on what its holder was given: each import of
 //! an instance it starts is linked to whatever provides the same interface
@@ -9,7 +8,7 @@
 //! passed on (a device has one driver), and the launcher itself is passed
 //! on with what the new instance was given, so it cannot grow either.
 
-use crate::instances::{Context, Loaded, Provided, Running, short_name, valid_name};
+use crate::instances::{Context, Loaded, Outcome, Provided, Running, left_open, short_name, valid_name};
 use crate::table::Table;
 use crate::{Guest, capabilities};
 use alloc::format;
@@ -145,6 +144,7 @@ impl launcher::HostComponent for Guest {
         Ok(imports
             .into_iter()
             .map(|i| ComponentImport {
+                optional: i.optional,
                 name: i.name,
                 interface: i.interface,
             })
@@ -183,13 +183,15 @@ impl launcher::HostInstance for Guest {
                 Err(e) => return Ok(Err(e)),
             }
         }
+        // What it can do without, and was given nothing for.
+        providers.extend(left_open(&imports, &providers));
         match launcher
             .context
             .start(name, loaded, providers, false, launcher.number)
             .await?
         {
-            Ok(running) => launcher.instances.insert(Instance(running)),
-            Err(e) => Ok(Err(e)),
+            Ok((running, Outcome::Running)) => launcher.instances.insert(Instance(running)),
+            Ok((_, Outcome::Absent(e) | Outcome::Failed(e))) | Err(e) => Ok(Err(e)),
         }
     }
 

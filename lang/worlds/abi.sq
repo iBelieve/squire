@@ -33,6 +33,9 @@ fn make_all() -> All {
         smalls: [Small { byte: u8(1), short: s16(-1) }, Small { byte: u8(255), short: s16(32767) }],
         deep: Some(None),
         unit: Ok(nil),
+        pair: (u8(250), -0.25),
+        pairs: [("a", Some(-1)), ("", None)],
+        either: Ok(('ß', Small { byte: u8(4), short: s16(-4) })),
     }
 }
 
@@ -42,7 +45,7 @@ fn take_all(x: All) -> All {
     let back = Host.echo_all(x)
     print("the host gave back {back}")
     print("the same: {back == x}")
-    let other = All { maybe: None, outcome: Ok("fine"), deep: Some(Some(u8(9))), unit: Err(nil), ..back }
+    let other = All { maybe: None, outcome: Ok("fine"), deep: Some(Some(u8(9))), unit: Err(nil), either: Err((true, false)), ..back }
     print("another {Host.echo_all(other)}")
     // The compiled glue copies eight bytes at a time, then the rest.
     let letters = "abcdefghijklmnopqrs"
@@ -121,6 +124,13 @@ fn take_s8(x: S8) -> S8 {
     print("names {Host.echo_names([])} {Host.echo_names(["x", "yz"])}")
     print("maybe {Host.maybe(None)} {Host.maybe(Some(u16(65535)))}")
     back
+}
+
+fn take_pair(x: (U8, Str)) -> (Str, U8) {
+    let (n, text) = x
+    print("take_pair {x} -> {Host.echo_pair((s8(-1), (text, u16(n))))}")
+    print("pairs {Host.echo_pairs([])} {Host.echo_pairs([("one", text), ("", "two")])}")
+    (text, n)
 }
 
 fn calls() -> U32 {

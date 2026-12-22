@@ -1,8 +1,7 @@
 //! PL011 UART driver for the serial console.
 //!
 //! The kernel only sends, what it prints (`output.rs`); input belongs to a
-//! driver component (`devices.rs`, milestone 7). The device tree says where
-//! the UART is.
+//! driver component (`devices.rs`). The device tree says where the UART is.
 
 use core::fmt::{self, Write};
 use core::ptr::{read_volatile, write_volatile};

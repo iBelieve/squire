@@ -20,8 +20,8 @@ provide Flow {
     /// How many bytes `s` has.
     fn total(own s: Stream<Bytes, Str>) -> Result<U32, Str> {
         var n = 0
-        for await part in s {
-            n += part?.len()
+        for await part? in s {
+            n += part.len()
         }
         Ok(u32(n))
     }

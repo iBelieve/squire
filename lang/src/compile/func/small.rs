@@ -220,6 +220,11 @@ impl Size {
                 self.pattern(pattern)?;
                 self.expr(value)
             }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                self.pattern(pattern)?;
+                self.expr(value)?;
+                self.block(otherwise)
+            }
             StmtKind::Assign(target, op, value) => {
                 self.add(1 + u32::from(op.is_some()))?;
                 match target {
@@ -256,7 +261,7 @@ impl Size {
     fn expr(&mut self, e: &Expr) -> Option<()> {
         self.exprs.push(e);
         match e {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(_) | Expr::Var(_) => {
+            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Var(_) => {
                 Some(())
             }
             Expr::Str(_) => self.add(CALL),
@@ -292,7 +297,7 @@ impl Size {
             // `u8('a')`: a number.
             Expr::Call(callee, args, _)
                 if matches!(&callee.node, Expr::Var(f) if Width::ALL.iter().any(|w| w.name().to_lowercase() == **f))
-                    && matches!(&args.given[..], [arg] if matches!(arg.node, Expr::Int(..) | Expr::Char(_))) =>
+                    && matches!(&args.given[..], [arg] if matches!(arg.node, Expr::Int(..) | Expr::Char(..))) =>
             {
                 Some(())
             }
@@ -321,10 +326,11 @@ impl Size {
                 self.block(then)?;
                 self.all(otherwise.as_deref())
             }
-            Expr::Match(subject, arms) => {
+            Expr::Match(subject, arms, _) => {
                 self.expr(subject)?;
                 arms.iter().try_for_each(|arm| {
                     self.pattern(&arm.pattern)?;
+                    self.all(arm.guard.as_ref())?;
                     self.expr(&arm.body)
                 })
             }
@@ -347,6 +353,7 @@ impl Size {
                 self.add(2)?;
                 inner.iter().try_for_each(|p| self.pattern(p))
             }
+            Pattern::Or(either) => either.iter().try_for_each(|p| self.pattern(p)),
             _ => self.add(2),
         }
     }

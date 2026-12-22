@@ -279,6 +279,8 @@ pub struct Faked {
     /// The types it defines, but for those of its own, which have the names
     /// of what its file defines.
     pub types: Vec<FakedType>,
+    /// Whether it has a function `available() -> Bool`.
+    pub says_available: bool,
 }
 
 /// The methods not marked `pub`, by global name, each with the lines of
@@ -339,6 +341,10 @@ impl Source {
             testing: true,
             ..self.clone()
         }
+    }
+
+    pub fn is_for_tests(&self) -> bool {
+        self.testing
     }
 
     /// Whether it is a package that is a library.
@@ -451,6 +457,14 @@ impl Source {
                     .filter(same)
                     .find(|u| u.interfaces[0].1 == *alias && u.external_id == one.external_id)
                 {
+                    if other.optional != one.optional {
+                        return Err(format!(
+                            "type error: line {}: line {} says otherwise about whether {} is optional: a package can do without it, or not",
+                            one.line,
+                            other.line,
+                            one.path(name)
+                        ));
+                    }
                     if other.version != one.version {
                         return Err(format!(
                             "type error: line {}: line {} uses another version of {}: a package uses one",
@@ -676,9 +690,16 @@ impl Source {
                 return wrong(fake.pos, crate::parser::NO_FAKES.into());
             }
             let (mut fns, mut types) = (Vec::new(), Vec::new());
+            let mut says_available = false;
             for stmt in &fake.stmts {
                 match &stmt.kind {
-                    StmtKind::Fn(def) => fns.push((def.name.clone().expect("named"), stmt.pos)),
+                    StmtKind::Fn(def) => {
+                        let name = def.name.clone().expect("named");
+                        let gives_bool =
+                            matches!(&def.ret, Some(TypeExpr::Named(ret, _)) if &**ret == "Bool");
+                        says_available |= name.ends_with(".available") && def.params.is_empty() && gives_bool;
+                        fns.push((name, stmt.pos));
+                    }
                     StmtKind::Type(def) if world.contains(&*def.name) => types.push(FakedType {
                         name: def.name.clone(),
                         pos: stmt.pos,
@@ -692,6 +713,7 @@ impl Source {
                 pos: fake.pos,
                 fns,
                 types,
+                says_available,
             });
             lines.push(fake.pos.line..=fake.end);
         }
@@ -1664,6 +1686,7 @@ impl Names<'_, '_> {
                 if let Some(ret) = &mut def.ret {
                     n.ty(ret);
                 }
+                def.requires.iter_mut().for_each(|r| n.global(&mut r.node));
                 n.block(&mut def.body);
             });
         });
@@ -1713,6 +1736,12 @@ impl Names<'_, '_> {
                 self.expr(value);
                 self.pattern(pattern);
             }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                self.expr(value);
+                self.block(otherwise);
+                self.pos = pattern.pos;
+                self.pattern(&mut pattern.node);
+            }
             StmtKind::Fn(def) => self.function(fresh(def), Named::Locally),
             StmtKind::Assign(target, _, value) => {
                 match target {
@@ -1741,7 +1770,7 @@ impl Names<'_, '_> {
     fn expr(&mut self, expr: &mut At<Expr>) {
         self.pos = expr.pos;
         match &mut expr.node {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(_) | Expr::Str(_) => {}
+            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Str(_) => {}
             Expr::Var(name) => self.value(name),
             Expr::List(items, _) | Expr::Tuple(items) => self.exprs(items),
             Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => self.expr(e),
@@ -1809,12 +1838,15 @@ impl Names<'_, '_> {
                     self.expr(base);
                 }
             }
-            Expr::Match(subject, arms) => {
+            Expr::Match(subject, arms, _) => {
                 self.expr(subject);
                 for arm in arms {
                     self.pos = arm.pos;
                     self.scoped(|n| {
                         n.pattern(&mut arm.pattern);
+                        if let Some(guard) = &mut arm.guard {
+                            n.expr(guard);
+                        }
                         n.expr(&mut arm.body);
                     });
                 }
@@ -1835,8 +1867,13 @@ impl Names<'_, '_> {
                 fields.iter_mut().for_each(|(_, p)| self.pattern(p));
             }
             Pattern::Bind(name) => self.define(name),
-            Pattern::Tuple(parts) => parts.iter_mut().for_each(|p| self.pattern(p)),
-            Pattern::Any | Pattern::Int(_) | Pattern::Char(_) | Pattern::Str(_) | Pattern::Bool(_) => {}
+            Pattern::Tuple(parts) | Pattern::Or(parts) => parts.iter_mut().for_each(|p| self.pattern(p)),
+            Pattern::Any
+            | Pattern::Int(_)
+            | Pattern::Char(_)
+            | Pattern::Range(_)
+            | Pattern::Str(_)
+            | Pattern::Bool(_) => {}
         }
     }
 }
