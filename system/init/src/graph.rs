@@ -22,22 +22,20 @@
 //! are used, so the graph has no cycles, and `kernel` is not an instance
 //! name, nor is `init`.
 //!
-//! An instance with `restart` is restarted when it traps (milestone 8): a
-//! fresh instance of the same component, linked the same way, takes its
-//! place. Without it, an instance that traps stays stopped. A link to the
-//! kernel with a device gives a driver the device's registers and
-//! interrupt (`device <- kernel uart`), or a virtio device with its queues
-//! (`device <- kernel virtio-rng`).
+//! An instance with `restart` is restarted when it traps: a fresh instance
+//! of the same component, linked the same way, takes its place. Without it,
+//! an instance that traps stays stopped. A link to the kernel with a device
+//! gives a driver the device's registers and interrupt (`device <- kernel
+//! uart`), or a virtio device with its queues (`device <- kernel
+//! virtio-rng`).
 //!
 //! `run` waits for the instance's `run` export to return before the next
 //! step; `spawn` does not wait, and the instance keeps running, alongside
-//! the rest of the graph and after it, for as long as it likes (milestone
-//! 6).
+//! the rest of the graph and after it, for as long as it likes.
 //!
-//! `keep-compiled` has the kernel keep the components it compiles from
-//! then on in the instance's compile cache export (a store's), and look
-//! for them there first, so that the next boot need not compile them (the
-//! storage milestone).
+//! `keep-compiled` has the kernel keep the components it compiles from then
+//! on in the instance's compile cache export (a store's), and look for them
+//! there first, so that the next boot need not compile them.
 
 use std::fmt;
 

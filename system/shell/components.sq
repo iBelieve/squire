@@ -245,7 +245,7 @@ test "a build is saved next to its source" {
 test "a component's error stays on its line, and is cut" {
     assert_eq(end_line("a", Ok(nil)), "a finished")
     assert_eq(end_line("a", Err("x\r\nFiles> ls")), "a failed: x??Files> ls")
-    let long = bytes((0..MAX_ERROR * 2).iter().map(fn(_) { u8('x') }).to_list()).utf8().unwrap_or("")
+    let long = bytes((0..MAX_ERROR * 2).iter().map(fn(_) { 'x' }).to_list()).utf8().unwrap_or("")
     assert_eq(end_line("a", Err(long)).byte_len(), "a failed: ".byte_len() + MAX_ERROR)
 }
 

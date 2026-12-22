@@ -92,6 +92,7 @@ use wasmtime::{Error, Result, bail};
 
 const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
        squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
+       squire-mkimage lang [--browser] <lang.wasm> <out.wasm>
        squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
        squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]";
 
@@ -158,6 +159,11 @@ fn main() -> Result<()> {
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
             make_disk(out, mib, &files, wit)
         }
+        Some((cmd, args)) if cmd == "lang" => match args {
+            [flag, core, out] if flag == "--browser" => join_lang(core, out, true),
+            [core, out] => join_lang(core, out, false),
+            _ => bail!("{USAGE}"),
+        },
         _ => bail!("{USAGE}"),
     }
 }
@@ -497,7 +503,12 @@ impl Precompile<'_> {
         let engine = Engine::new(&config)?;
         let mut engine_hash = DefaultHasher::new();
         engine.precompile_compatibility_hash().hash(&mut engine_hash);
-        let key = format!("{source_hash} {:016x}\n", engine_hash.finish());
+        // The engine's hash does not tell our Wasmtime tags apart.
+        let key = format!(
+            "{source_hash} {:016x} {}\n",
+            engine_hash.finish(),
+            squire_engine::WASMTIME_TAG
+        );
         let key_path = cached.with_extension("cwasm.key");
         if fs::read_to_string(&key_path).is_ok_and(|k| k == key)
             && let Ok(cwasm) = fs::read(&cached)
@@ -577,6 +588,27 @@ fn componentize(path: &Path) -> Result<Vec<u8>> {
         .map_err(|e| Error::msg(format!("turning {} into a component: {e:#}", path.display())))
 }
 
+/// Make the language component at `out`: the part of it written in Rust (the
+/// core module at `core`) joined with the part written in Squire, the lexer.
+/// `browser` keeps the Squire part to what browsers can run.
+fn join_lang(core: &Path, out: &Path, browser: bool) -> Result<()> {
+    let lexer = match browser {
+        true => lang::lexer::component_for_browsers(),
+        false => lang::lexer::component(),
+    };
+    let joined = squire_compose::compose(componentize(core)?, vec![lexer.map_err(Error::msg)?])
+        .map_err(|e| Error::msg(format!("joining {} with the lexer: {e}", core.display())))?;
+    // Written only if it changed: the boot image is made again when a file
+    // that goes into it is newer.
+    if fs::read(out).is_ok_and(|old| old == joined) {
+        return Ok(());
+    }
+    if let Some(dir) = out.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(out, joined).with_context(|| format!("writing {}", out.display()))
+}
+
 /// Whether `wasm` is a component already (a TypeScript app, which
 /// `tools/js/build.mjs` builds), not a core module: its preamble's layer
 /// field (the last two of its eight bytes) is 1.
@@ -615,13 +647,17 @@ mod tests {
         assert_eq!((path.as_str(), file), ("a", PathBuf::from("b=c")));
     }
 
-    /// The engine fingerprint names the Wasmtime version that the workspace
+    /// The engine fingerprint names the Wasmtime tag that the workspace
     /// pins.
     #[test]
-    fn the_engine_knows_its_wasmtime_version() {
+    fn the_engine_knows_its_wasmtime_tag() {
         let manifest = include_str!("../../../Cargo.toml");
-        let pinned = format!("wasmtime = {{ version = \"={}\"", squire_engine::WASMTIME_VERSION);
-        assert!(manifest.contains(&pinned), "Cargo.toml does not pin {pinned}");
+        let pinned = format!("tag = \"{}\"", squire_engine::WASMTIME_TAG);
+        let tags = manifest.lines().filter(|line| line.contains("tag = "));
+        assert!(tags.clone().count() > 0);
+        for line in tags {
+            assert!(line.contains(&pinned), "not {pinned}: {line}");
+        }
     }
 
     #[test]

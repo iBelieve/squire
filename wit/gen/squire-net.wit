@@ -74,7 +74,7 @@ interface sockets {
 }
 
 /// The one way out: TLS connections to the hosts a component was granted,
-/// by name (the network milestone).
+/// by name.
 ///
 /// Egress looks names up (DNS) and does TLS itself, so its clients never
 /// see an address or a key, and never send a byte in the clear. Each

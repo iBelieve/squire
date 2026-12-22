@@ -4,11 +4,11 @@
 //! It exports three functions (`wit/compiler.wit`): `compile-component`
 //! turns a WebAssembly component into Wasmtime's precompiled format, as
 //! native code from Winch (quick to compile) or Cranelift (quick to run),
-//! with the engine configuration the kernel runs that
-//! tier with (`squire_engine::Tier`); `compile-module` does the same for a
-//! core module that components share (a JavaScript engine); `compose` links
+//! with the engine configuration the kernel runs that tier with
+//! (`squire_engine::Tier`); `compile-module` does the same for a core
+//! module that components share (a JavaScript engine); `compose` links
 //! components into one, so that their calls to each other need no kernel
-//! code (milestone 4).
+//! code.
 //!
 //! The boot image carries this component already compiled to native
 //! aarch64 code (by `tools/mkimage`), and the kernel uses it to compile everything else

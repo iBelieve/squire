@@ -1,5 +1,4 @@
-// fetch: get an `https` URL, or post to one, and print the response (the
-// network milestone).
+// fetch: get an `https` URL, or post to one, and print the response.
 //
 // A console app: all it can reach of the network is HTTP, which init's
 // graph links it to, and through it only the hosts it was granted. It never
@@ -120,7 +119,7 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
                 let rest = value.byte_slice(start: colon + 1, end: value.byte_len())
                 headers.push(Header { name: value.byte_slice(start: 0, end: colon), value: rest.trim() })
             }
-            _ => { return Err(usage) }
+            _ => return Err(usage)
         }
     }
     let request = Request { method: method, url: needed(url, usage)?, headers: headers, body: body }

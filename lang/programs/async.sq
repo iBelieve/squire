@@ -79,7 +79,6 @@ fn loop_forever() -> Int {
         n += 1
         await yield_now()
     }
-    n
 }
 await at_once([fn() { await loop_forever() }, fn() { await boom() }])
 print("not reached")

@@ -1,0 +1,19 @@
+[alias]
+# Clippy for the crates that build to WebAssembly. A new one goes in this
+# list. The lints and tests for the host take every crate of the workspace
+# but the kernel, so they need no list.
+clippy-wasm = [
+    "clippy",
+    "--target=wasm32-unknown-unknown",
+    "--package=squire-compiler",
+    "--package=squire-store",
+    "--package=init",
+    "--package=store",
+    "--package=netstack",
+    "--package=egress",
+    "--package=lang",
+    "--package=test-upper",
+    "--package=web-printer",
+    "--package=rogue-driver",
+    "--package=wasi-adapter",
+]

@@ -191,22 +191,19 @@ fn begin(request: Sent, end: U64) -> Result<Incoming, Str> {
     // First, so that a bad request goes nowhere.
     let head = request.head()?
     let url = request.url
-    match pool.take(url) {
-        Some(connection) => {
-            let incoming = Incoming(request.method, url, Line { connection: connection, place: places.take()? })
-            match incoming.start(head, body: request.body, end) {
-                Ok(_) => { return Ok(incoming) }
-                // The server may have closed the connection just as the
-                // request went out. It is sent again if no answer came, and
-                // only if twice does what once does. If the connection is
-                // still open, the server is only slow, and may be at work
-                // on it.
-                Err(e) => if incoming.reader.has_begun() || !request.may_repeat() || incoming.is_slow {
-                    return Err(e)
-                },
-            }
+    if let Some(connection) = pool.take(url) {
+        let incoming = Incoming(request.method, url, Line { connection: connection, place: places.take()? })
+        match incoming.start(head, body: request.body, end) {
+            Ok(_) => return Ok(incoming)
+            // The server may have closed the connection just as the
+            // request went out. It is sent again if no answer came, and
+            // only if twice does what once does. If the connection is
+            // still open, the server is only slow, and may be at work
+            // on it.
+            Err(e) => if incoming.reader.has_begun() || !request.may_repeat() || incoming.is_slow {
+                return Err(e)
+            },
         }
-        None => {}
     }
     let place = places.take()?
     let line = Line { connection: Egress.connect(url.host, url.port)?, place: place }
@@ -264,7 +261,6 @@ fn Incoming.next(self, end: U64) -> Result<Option<Bytes>, Str> {
         in_time(end)?
         self.receive()?
     }
-    Ok(None)
 }
 
 /// Read what comes next from the connection. If that was the end of the
@@ -477,10 +473,7 @@ test "each method's function sends that method, the body and the headers" {
 
 test "a bad request goes nowhere" {
     for url in ["http://example.com/", "example.com", "https://"] {
-        match Http.get(url) {
-            Ok(_) => assert(false, "{url} is no https address"),
-            Err(_) => {}
-        }
+        assert(Http.get(url).is_err(), "{url} is no https address")
     }
     assert_eq(called.len(), 0)
 }

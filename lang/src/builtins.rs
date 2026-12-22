@@ -455,7 +455,8 @@ pub const BUILTINS: &[Builtin] = &[
             arity(args, 1)?;
             match c.resolve(&args[0]) {
                 _ if c.is_integer(&args[0]) => Ok(Ty::Int),
-                Ty::Float | Ty::Char | Ty::Str => Ok(Ty::Int),
+                _ if c.is_char(&args[0]) => Ok(Ty::Int),
+                Ty::Float | Ty::Str => Ok(Ty::Int),
                 ty => Err(format!(
                     "takes an integer, Float, Char or Str, not {}",
                     c.display(&ty)
@@ -962,7 +963,9 @@ pub const BUILTINS: &[Builtin] = &[
                 Ty::Str | Ty::Bytes => {}
                 Ty::List(_) => c.want(&args[0], &Ty::list(Ty::Sized(Width::U8)), "the list")?,
                 _ if c.is_integer(&args[0]) => c.want(&args[0], &Ty::Int, "the length")?,
-                Ty::Var(_) => return Err("cannot tell what to make Bytes of: add a type".into()),
+                Ty::Var(_) if !c.is_char(&args[0]) => {
+                    return Err("cannot tell what to make Bytes of: add a type".into());
+                }
                 ty => {
                     return Err(format!(
                         "takes an Int, a List<U8>, a Str or Bytes, not {}",
@@ -1087,6 +1090,33 @@ pub const BUILTINS: &[Builtin] = &[
         check: write_check,
         run: |_, args| write(&args, false),
     },
+    Builtin {
+        name: "set_bytes",
+        // It charges for what it copies.
+        walks: false,
+        method: true,
+        compile: compiled::set_bytes,
+        doc: "b.set_bytes(at, from)   write the Bytes from over those of b from byte at on",
+        check: |c, args| {
+            arity(args, 3)?;
+            c.want(&args[0], &Ty::Bytes, "the Bytes")?;
+            c.want(&args[1], &Ty::Int, "where to write")?;
+            c.want(&args[2], &Ty::Bytes, "the Bytes to write")?;
+            Ok(Ty::Nil)
+        },
+        run: |interp, args| {
+            let (Value::Bytes(bytes), Value::Bytes(from)) = (&args[0], &args[2]) else {
+                return Err("bad arguments".into());
+            };
+            interp.charge_builtin(from.borrow().len())?;
+            // A copy first: they can be the same Bytes.
+            let from = from.borrow().clone();
+            let mut bytes = bytes.borrow_mut();
+            let at = place(&bytes, &args[1], from.len())?;
+            bytes[at].copy_from_slice(&from);
+            Ok(Value::Nil)
+        },
+    },
 ];
 /// Why `s.len()` and `s.slice(...)` take no string: it has two units.
 const STR_UNITS: &str = "a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)";
@@ -1160,7 +1190,7 @@ fn integer(c: &mut Checker, ty: &Ty, what: &str) -> Result<Ty, String> {
 /// Char (its code point).
 fn to_width(c: &mut Checker, args: &[Ty], width: Width) -> Result<Ty, String> {
     arity(args, 1)?;
-    if c.resolve(&args[0]) == Ty::Char {
+    if c.is_char(&args[0]) {
         return Ok(width.ty());
     }
     // (A literal argument was checked as a `width` already.)

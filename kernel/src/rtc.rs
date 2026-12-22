@@ -1,6 +1,6 @@
 //! The real-time clock: a PL031, which QEMU's `virt` machine has, counting
-//! seconds since 1970 (the network milestone, for checking certificates).
-//! Read only: the kernel never sets it.
+//! seconds since 1970 (for checking certificates). Read only: the kernel
+//! never sets it.
 
 use core::ops::Range;
 use core::ptr::read_volatile;

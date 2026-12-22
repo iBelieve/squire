@@ -1,11 +1,10 @@
-# ping composed with pong once more, as system/demos.graph does, and
-# started (without running it: the kernel compiles a component when
-# something first starts it). Composing gives the same component, so the
-# kernel finds it in its compile cache rather than compiling it twice
-# (milestone 7). Init loads each file once by
-# itself (it keeps what it compiled by path); the cache catches the same
-# code coming back any other way. tools/qemu-test.sh follows this graph
-# last and checks that ping+pong was compiled once.
+# ping composed with pong once more, as system/demos.graph does, and started
+# (without running it: the kernel compiles a component when something first
+# starts it). Composing gives the same component, so the kernel finds it in
+# its compile cache rather than compiling it twice. Init loads each file once
+# by itself (it keeps what it compiled by path); the cache catches the same
+# code coming back any other way. tools/qemu-test.sh follows this graph last
+# and checks that ping+pong was compiled once.
 component ping = apps/ping.wasm
 component pong = apps/pong.wasm
 component ping+pong = compose ping pong
