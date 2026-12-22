@@ -1,3 +1,5 @@
+// Generated from system/net.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change system/net.sq and run it again.
 package squire:net@0.1.0;
 
 /// TCP and UDP over IPv4, as the network stack serves them.
@@ -6,10 +8,15 @@ package squire:net@0.1.0;
 /// it for long: a call that waits for the network waits a slice of time
 /// (50 ms) at most, and returns empty-handed if nothing came; the caller
 /// calls again until its own deadline. Errors are messages, as for the
-/// network driver's `squire:ethernet/link` (system/ethernet.sq).
+/// network driver's `squire:ethernet/Link` (system/ethernet.sq).
 interface sockets {
-  /// An IPv4 address.
-  type ipv4-address = tuple<u8, u8, u8, u8>;
+  /// An IPv4 address, `a.b.c.d`.
+  record ipv4-address {
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+  }
 
   /// What DHCP gave the stack.
   record settings {
@@ -20,33 +27,21 @@ interface sockets {
     dns-servers: list<ipv4-address>,
   }
 
-  /// The stack's settings, once DHCP gave it some: none if it has none
-  /// yet, after waiting a slice for them.
-  current-settings: func() -> result<option<settings>, string>;
-
-  /// A TCP connection.
+  /// A TCP connection. Dropping it closes it.
   resource tcp-connection {
     /// Whether it is established, after waiting a slice for it. An error
     /// if it never will be: refused, reset, or timed out.
     established: func() -> result<bool, string>;
-
     /// Queue `bytes` to send, and return how many fit: none if there was
     /// no room, after waiting a slice for some.
     send: func(bytes: list<u8>) -> result<u32, string>;
-
     /// Up to `max` bytes that arrived, after waiting a slice for some
     /// (empty if none came). None once the peer has closed its side and
     /// every byte it sent has been read.
     receive: func(max: u32) -> result<option<list<u8>>, string>;
-
-    /// Close the sending side, once everything queued is sent. Dropping
-    /// the connection closes it too.
+    /// Close the sending side, once everything queued is sent.
     close: func() -> result<_, string>;
   }
-
-  /// Start connecting to `address` on `port`, from a fresh local port.
-  /// `established` says when it is connected.
-  tcp-connect: func(address: ipv4-address, port: u16) -> result<tcp-connection, string>;
 
   /// A datagram, with where it came from.
   record datagram {
@@ -59,22 +54,20 @@ interface sockets {
   resource udp-socket {
     /// Send `data` to `address` on `port`.
     send-to: func(address: ipv4-address, port: u16, data: list<u8>) -> result<_, string>;
-
     /// A datagram that arrived, after waiting a slice for one.
     receive-from: func() -> result<option<datagram>, string>;
   }
 
+  /// The stack's settings, once DHCP gave it some: none if it has none
+  /// yet, after waiting a slice for them.
+  current-settings: func() -> result<option<settings>, string>;
+
+  /// Start connecting to `address` on `port`, from a fresh local port.
+  /// `established` says when it is connected.
+  tcp-connect: func(address: ipv4-address, port: u16) -> result<tcp-connection, string>;
+
   /// A UDP socket on a fresh local port.
   udp-bind: func() -> result<udp-socket, string>;
-}
-
-/// The network stack: TCP/IP on a network driver's link.
-world stack {
-  import squire:console/console@0.1.0;
-  import squire:clock/clock@0.1.0;
-  import squire:random/entropy@0.1.0;
-  import squire:ethernet/link@0.1.0;
-  export sockets;
 }
 
 /// The one way out: TLS connections to the hosts a component was granted,
@@ -87,18 +80,17 @@ world stack {
 /// before it even looks the name up, so a name it was not granted never
 /// leaves the machine.
 interface egress {
-  /// A TLS connection to a host.
+  /// A TLS connection to a host. Dropping it tells the host we are done,
+  /// as `close` does.
   resource connection {
     /// Send all of `bytes`.
     write: func(bytes: list<u8>) -> result<_, string>;
-
     /// The next bytes from the host, waiting for them. None at the end:
     /// once the host has closed the connection properly (TLS's
     /// `close_notify`). An error if it closed it any other way, since what
     /// came may have been cut short.
     read: func() -> result<option<list<u8>>, string>;
-
-    /// Tell the host we are done (`close_notify`). Dropping it does too.
+    /// Tell the host we are done (`close_notify`).
     close: func() -> result<_, string>;
   }
 
@@ -106,18 +98,4 @@ interface egress {
   /// (its certificate, from a root egress trusts). An error if the host is
   /// not granted, cannot be found or reached, or is not who it says.
   connect: func(host: string, port: u16) -> result<connection, string>;
-}
-
-/// The egress service. Its `run` takes its configuration, which init's
-/// graph gives it: `allow HOST...` (a name, `*.` and a domain for its
-/// subdomains, or an IPv4 address), `trust CERT` (a root certificate as
-/// base64 DER, besides the built-in roots), `dns ADDRESS[:PORT]` (a DNS
-/// server instead of DHCP's).
-world service {
-  include squire:console/app@0.1.0;
-  import squire:clock/clock@0.1.0;
-  import squire:clock/wall-clock@0.1.0;
-  import squire:random/entropy@0.1.0;
-  import sockets;
-  export egress;
 }

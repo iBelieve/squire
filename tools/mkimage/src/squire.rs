@@ -81,50 +81,65 @@ fn wit_in(root: &Path, wit_dir: &Path, files: &[PathBuf], check: bool) -> Result
         }
     }
     programs.sort();
+    let mut packages = Vec::new();
     for path in &programs {
         // As given, for the generated file's header.
-        let file = path.strip_prefix(root).unwrap_or(path);
+        let shown = path.strip_prefix(root).unwrap_or(path).display().to_string();
         let source = load(path)?;
-        let at = |e: String| Error::msg(format!("{}: {e}", file.display()));
-        let header = source.header().map_err(|e| at(source.locate(e)))?;
-        let lang::module::Header::Package(package, _) = header else {
-            continue;
+        let at = |e: String| Error::msg(format!("{shown}: {}", source.locate(e)));
+        if let lang::module::Header::Package(package, _) = source.header().map_err(at)? {
+            let needs = lang::wit::needs(&source).map_err(at)?;
+            packages.push((shown, source, package, needs));
+        }
+    }
+    let mut stale = Vec::new();
+    while !packages.is_empty() {
+        // A file whose interfaces come from others' files goes after them, so
+        // that it finds their WIT written (if none can go first, in order).
+        let next = packages
+            .iter()
+            .position(|(_, _, package, needs)| {
+                let mut others = packages.iter().map(|(_, _, p, _)| &p.name);
+                !others.any(|other| *other != package.name && needs.contains(other))
+            })
+            .unwrap_or(0);
+        let (shown, source, package, _) = packages.remove(next);
+        let at = |e: String| match stale.is_empty() {
+            true => Error::msg(format!("{shown}: {e}")),
+            // It may be wrong only because of those.
+            false => out_of_date(&stale),
         };
         let (resolve, _) = lang::wit::load_wits_for(&[wit_dir], Some(&package.name)).map_err(at)?;
-        let shown = file.display().to_string();
         let made = lang::wit::package_file(&source, &shown, resolve).map_err(at)?;
         // `squire:todo` -> `squire-todo.wit`: one file per package.
         let path = gen_dir.join(format!("{}.wit", package.name.replace(':', "-")));
         if let Some(wit) = made.wit {
-            if let Some((_, _, other)) = wanted.iter().find(|(p, _, _)| *p == path) {
+            if let Some((_, other)) = wanted.iter().find(|(p, _)| *p == path) {
                 bail!(
                     "{} and {other} are both in package {}: a package's contracts are in one file for now",
-                    file.display(),
+                    shown,
                     package.name
                 );
             }
-            wanted.push((path, wit, file.display().to_string()));
-        }
-    }
-    let mut stale = Vec::new();
-    for (path, text, _) in &wanted {
-        if fs::read_to_string(path).ok().as_deref() == Some(text.as_str()) {
-            continue;
-        }
-        match check {
-            true => stale.push(format!("{} is out of date", path.display())),
-            false => {
-                fs::create_dir_all(&gen_dir).with_context(|| format!("making {}", gen_dir.display()))?;
-                fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
-                println!("wrote {}", path.display());
+            if fs::read_to_string(&path).ok().as_deref() != Some(wit.as_str()) {
+                match check {
+                    true => stale.push(format!("{} is out of date", path.display())),
+                    false => {
+                        fs::create_dir_all(&gen_dir)
+                            .with_context(|| format!("making {}", gen_dir.display()))?;
+                        fs::write(&path, &wit).with_context(|| format!("writing {}", path.display()))?;
+                        println!("wrote {}", path.display());
+                    }
+                }
             }
+            wanted.push((path, shown));
         }
     }
     // Generated files no package file makes any more.
     if let Ok(entries) = fs::read_dir(&gen_dir) {
         for entry in entries {
             let path = entry?.path();
-            if wanted.iter().any(|(p, _, _)| *p == path) {
+            if wanted.iter().any(|(p, _)| *p == path) {
                 continue;
             }
             match check {
@@ -137,12 +152,18 @@ fn wit_in(root: &Path, wit_dir: &Path, files: &[PathBuf], check: bool) -> Result
         }
     }
     if !stale.is_empty() {
-        bail!(
-            "generated WIT is out of date:\n  {}\nrun tools/gen-wit.sh to write it again",
-            stale.join("\n  ")
-        );
+        return Err(out_of_date(&stale));
     }
     Ok(())
+}
+
+/// The error for the generated WIT files that `stale` says are not what
+/// the package files make.
+fn out_of_date(stale: &[String]) -> Error {
+    Error::msg(format!(
+        "generated WIT is out of date:\n  {}\nrun tools/gen-wit.sh to write it again",
+        stale.join("\n  ")
+    ))
 }
 
 #[cfg(test)]
@@ -222,6 +243,30 @@ mod tests {
             .to_string();
         fs::remove_dir_all(&dir).unwrap();
         assert!(err.contains("are both in package test:one"), "{err}");
+    }
+
+    /// A file that serves an interface comes after the one that defines it,
+    /// so that the WIT of both can be written at once.
+    #[test]
+    fn wit_is_generated_in_the_order_it_is_needed() {
+        let dir = std::env::temp_dir().join(format!("squire-wit-order-{}", std::process::id()));
+        fs::create_dir_all(dir.join("wit")).unwrap();
+        for wit in ["console.wit", "lifecycle.wit"] {
+            fs::copy(repo().join("wit").join(wit), dir.join("wit").join(wit)).unwrap();
+        }
+        let serves = "package test:a@0.1.0\nprovide test:b/P {\n    fn f() -> U32 { u32(1) }\n}\n";
+        let defines = "package test:b@0.1.0\ninterface P {\n    fn f() -> U32\n}\n";
+        fs::write(dir.join("a.sq"), serves).unwrap();
+        fs::write(dir.join("b.sq"), defines).unwrap();
+        let files = [PathBuf::from("a.sq"), PathBuf::from("b.sq")];
+        let run = |check| wit_in(&dir, Path::new("wit"), &files, check).map_err(|e| e.to_string());
+        let before = run(true).unwrap_err();
+        let made = run(false);
+        let after = run(true);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(before.contains("test-b.wit is out of date"), "{before}");
+        made.unwrap();
+        after.unwrap();
     }
 
     /// Async functions are lifted and lowered without the async ABI: a
