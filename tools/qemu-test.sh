@@ -447,8 +447,11 @@ bare_typist() {
     wait_for_match "^[0-9a-f]{16}\$" || return 0
     printf 'reboot now\r'
     wait_for_line "reboot: takes no arguments" || return 0
+    # They work before init has finished too, but the test looks for its end.
+    wait_for_line "wasm: init finished" || return 0
     printf 'reboot\r'
     wait_for_line "Squire shell. Type help for the commands." 2 || return 0
+    wait_for_line "wasm: init finished" 2 || return 0
     printf 'shutdown\r'
     wait_for_line "shell: powering off once compiled code is saved" || return 0
     touch "$typing/done"
@@ -463,6 +466,8 @@ second_typist() {
     printf 'cd apps\r'
     printf 'run hello.wasm again\r'
     wait_for_line "hello finished" || return 0
+    # Init still starts the TypeScript apps meanwhile.
+    wait_for_line "wasm: init finished" || return 0
     touch "$typing/done"
     press_power_button
 }
