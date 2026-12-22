@@ -166,8 +166,8 @@ impl fmt::Display for MapError {
     }
 }
 
-/// TLB maintenance for [`AddressSpace::protect`] and [`AddressSpace::unmap`]. The kernel's drops the
-/// CPU's TLB entries; tests can count calls.
+/// TLB maintenance for [`AddressSpace::protect`] and [`AddressSpace::unmap`].
+/// The kernel's drops the CPU's TLB entries; tests can count calls.
 pub trait Tlb {
     /// A descriptor translating `va` changed, or went away: no TLB entry
     /// from before may be used after this returns.

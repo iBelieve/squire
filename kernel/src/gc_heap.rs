@@ -8,7 +8,7 @@
 //! what is added to a reference to reach a field. Only what the heap has
 //! grown to is mapped, a [`CHUNK`] at a time, to memory from the kernel's
 //! heap. Any other access in the slot faults, and Wasmtime makes a trap of it
-//! (`wasm.rs`, `redirect_fault`). Growing maps more chunks, so a heap never
+//! (`wasm.rs`, `wasm_fault`). Growing maps more chunks, so a heap never
 //! moves and nothing is copied.
 //!
 //! Wasmtime still checks its own accesses to a GC heap, when it collects.

@@ -196,7 +196,11 @@ pub fn redirect_fault(frame: &mut TrapFrame, fault_address: Option<u64>) -> bool
 /// returns if it was not (a bug in the compiler or in Wasmtime).
 extern "C" fn wasm_fault(pc: usize, fp: usize, has_faulting_addr: bool, faulting_addr: usize) -> ! {
     let handler = TRAP_HANDLER.get().expect("only redirected with a handler");
-    handler(pc, fp, has_faulting_addr, faulting_addr);
+    // Wasmtime looks for the address in the store's linear memories, and
+    // panics if it is in none. It does not know of GC heaps, so it is not
+    // told of an address there: then the trap at `pc` is all that it reports.
+    let known_to_wasmtime = has_faulting_addr && faulting_addr < mmu::UPPER;
+    handler(pc, fp, known_to_wasmtime, faulting_addr);
     match has_faulting_addr {
         true => {
             panic!("WebAssembly code at {pc:#x} accessed {faulting_addr:#x}, and Wasmtime has no trap there")
