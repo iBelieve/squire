@@ -1,0 +1,123 @@
+// The commands that browse and edit storage, in the shell's folder. Each
+// returns the lines to print.
+use @/args/{number, one}
+use @/place/Place
+use terminal/{pad_end, pad_start, text_lines}
+
+// The most bytes `cat` prints. The serial port is for ASCII, so any other
+// character shows as `?`.
+let MAX_CAT = 4096
+
+pub fn ls(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    let entries = if args.len() == 0 {
+        place.entries()?
+    } else {
+        place.open_folder(one(args, "takes at most one path")?)?.entries()?
+    }
+    Ok(entries.iter().map(fn(e) { entry_line(e) }).to_list())
+}
+
+fn entry_line(entry: Entry) -> Str {
+    match entry.kind {
+        Folder => "{entry.name}/",
+        File(info) => "{pad_end(entry.name, 24)} {size(info.size)}  v{info.versions}",
+    }
+}
+
+fn size(bytes: U64) -> Str {
+    "{pad_start(str(bytes), 9)} bytes"
+}
+
+pub fn cat(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    let data = place.open_file(one(args, "takes a file")?, false)?.read()?
+    let lines = text_lines(data.slice(start: 0, end: min(data.len(), MAX_CAT)), MAX_CAT)
+    if data.len() > MAX_CAT {
+        return Ok(lines + ["({data.len() - MAX_CAT} more bytes)"])
+    }
+    Ok(lines)
+}
+
+pub fn write(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    if args.len() == 0 {
+        return Err("takes a file and its text")
+    }
+    let file = place.open_file(args[0], true)?
+    let version = file.write(bytes(args.slice(start: 1, end: args.len()).join(" ")))?
+    Ok(["saved {name_of(file, args[0])} version {version}"])
+}
+
+pub fn mkdir(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    drop(place.create_folder(one(args, "takes a path")?)?)
+    Ok([])
+}
+
+pub fn rm(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    place.remove(one(args, "takes a path")?)?
+    Ok([])
+}
+
+pub fn mv(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    if args.len() != 2 {
+        return Err("takes a file and its new path")
+    }
+    place.rename(from: args[0], to: args[1])?
+    Ok([])
+}
+
+pub fn versions(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    let file = place.open_file(one(args, "takes a file")?, false)?
+    var lines = ["labels: {file.labels()?.join(", ")}"]
+    for v in file.versions()? {
+        lines.push("v{pad_end(str(v.number), 4)} {size(v.size)}  {v.hash.byte_slice(start: 0, end: 16)}")
+    }
+    Ok(lines)
+}
+
+pub fn revert(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    if args.len() != 2 {
+        return Err("takes a file and a version number")
+    }
+    match number(args[1]) {
+        Some(n) => {
+            let file = place.open_file(args[0], false)?
+            let version = file.revert(n)?
+            Ok(["{name_of(file, args[0])} version {version} is version {n} again"])
+        }
+        None => Err("not a version number: {args[1]}"),
+    }
+}
+
+/// `file`'s name, or the last name in `path`, which opened it.
+pub fn name_of(file: File, path: Str) -> Str {
+    match file.name() {
+        Ok(name) => name,
+        Err(_) => last_name(path),
+    }
+}
+
+/// The last name in `path`.
+pub fn last_name(path: Str) -> Str {
+    let names = path.split("/")
+    names[names.len() - 1]
+}
+
+test "a folder's entries line up" {
+    assert_eq(entry_line(Entry { name: "apps", kind: Folder }), "apps/")
+    let file = Entry { name: "readme.txt", kind: File(FileInfo { size: u64(562), versions: u32(3) }) }
+    assert_eq(entry_line(file), "readme.txt                     562 bytes  v3")
+}
+
+test "the last name in a path" {
+    assert_eq([last_name("dir/notes"), last_name("notes")], ["notes", "notes"])
+}
+
+test "commands on files say how they are used" {
+    let place = Place()
+    assert_eq(ls(place, ["a", "b"]), Err("takes at most one path"))
+    assert_eq(cat(place, []), Err("takes a file"))
+    assert_eq(write(place, []), Err("takes a file and its text"))
+    assert_eq(mv(place, ["a"]), Err("takes a file and its new path"))
+    assert_eq(revert(place, ["a"]), Err("takes a file and a version number"))
+    assert_eq(revert(place, ["a", "x"]), Err("not a version number: x"))
+    assert_eq(cat(place, ["a"]), Err("there is no storage"))
+}

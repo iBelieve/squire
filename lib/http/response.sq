@@ -1,4 +1,4 @@
-use @/text/{decode, printable}
+use terminal/{decode, printable}
 use @/url/lower
 
 /// A response.
