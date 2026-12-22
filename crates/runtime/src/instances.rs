@@ -224,8 +224,8 @@ impl Provided {
         match self {
             Provided::Kernel | Provided::Device(_) => None,
             Provided::Nothing => Some(Missing::NoProvider),
-            Provided::NoDevice(device) => Some(Missing::NoDevice(no_device(device))),
-            Provided::Absent(callee) => callee.stopped().map(Missing::NoDevice),
+            Provided::NoDevice(device) => Some(Missing::Unsupported(no_device(device))),
+            Provided::Absent(callee) => callee.stopped().map(Missing::Unsupported),
             Provided::Instance(callee) => callee.stopped().map(Missing::Failed),
         }
     }
@@ -1106,9 +1106,9 @@ mod tests {
             (Provided::Nothing, Some(Missing::NoProvider)),
             (
                 Provided::NoDevice("uart".into()),
-                Some(Missing::NoDevice("the machine has no uart".into())),
+                Some(Missing::Unsupported("the machine has no uart".into())),
             ),
-            (no_driver(), Some(Missing::NoDevice(why.into()))),
+            (no_driver(), Some(Missing::Unsupported(why.into()))),
             (Provided::Instance(failed), Some(Missing::Failed(why.into()))),
         ] {
             assert_eq!(provided.missing(), missing);

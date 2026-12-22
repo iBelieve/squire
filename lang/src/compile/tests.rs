@@ -2030,7 +2030,7 @@ fn early() -> Str {
     if !available Other {
         return match Other.why_missing() {
             Failed(why) => \"no other: {why}, {Other.why_missing().message()}\",
-            NoProvider | NoDevice(_) => \"?\",
+            NoProvider | Unsupported(_) => \"?\",
         }
     }
     Other.clear()
@@ -2115,6 +2115,7 @@ fn uses_of_an_optional_interface_are_checked() {
         "fn f() -> U32 { if available Spare { fn g() -> U32 { needs() }; g() } else { u32(0) } }",
         "class Ticker { var n: U32 }\nfn Ticker.tick(self) requires Spare { self.n = Spare.ask() }\nfn f(t: Ticker) { if available Spare { t.tick() } }",
         "let first = if available Spare { needs() } else { u32(0) }\nfn f() -> U32 { first }",
+        "fn f(n: Int) -> U32 { match n { 0 if available Spare => needs(), _ => u32(0) } }",
         // Why it is missing, where it is.
         "fn f() -> Str { if available Spare { all(); \"\" } else { Spare.why_missing().message() } }",
         "fn f() -> Str { if available Spare && available Absent { return \"\" }; if !available Spare { return Spare.why_missing().message() }; \"\" }",
@@ -2177,6 +2178,10 @@ fn uses_of_an_optional_interface_are_checked() {
         (
             "fn f() -> U32 { if !available Spare { Spare.ask() } else { u32(0) } }",
             direct,
+        ),
+        (
+            "fn f(n: Int) -> U32 { match n { 0 if available Spare => u32(0), _ => needs() } }",
+            through,
         ),
         // The right of && may not have run.
         (

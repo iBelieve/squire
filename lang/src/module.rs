@@ -1273,7 +1273,7 @@ impl Descriptor {
                 if func.name == WHY_MISSING && !std::mem::replace(&mut explained, true) {
                     _ = writeln!(
                         out,
-                        "fn {result}.message(self) -> Str {{ match self {{ NoProvider => \"nothing provides it\", NoDevice(why) | Failed(why) => why }} }}"
+                        "fn {result}.message(self) -> Str {{ match self {{ NoProvider => \"nothing provides it\", Unsupported(why) | Failed(why) => why }} }}"
                     );
                 }
                 continue;

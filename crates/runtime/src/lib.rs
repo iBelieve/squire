@@ -491,8 +491,8 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
 enum Missing {
     #[component(name = "no-provider")]
     NoProvider,
-    #[component(name = "no-device")]
-    NoDevice(String),
+    #[component(name = "unsupported")]
+    Unsupported(String),
     #[component(name = "failed")]
     Failed(String),
 }

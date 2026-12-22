@@ -1843,6 +1843,9 @@ impl Names<'_, '_> {
                     self.pos = arm.pos;
                     self.scoped(|n| {
                         n.pattern(&mut arm.pattern);
+                        if let Some(guard) = &mut arm.guard {
+                            n.expr(guard);
+                        }
                         n.expr(&mut arm.body);
                     });
                 }
@@ -1864,7 +1867,12 @@ impl Names<'_, '_> {
             }
             Pattern::Bind(name) => self.define(name),
             Pattern::Tuple(parts) | Pattern::Or(parts) => parts.iter_mut().for_each(|p| self.pattern(p)),
-            Pattern::Any | Pattern::Int(_) | Pattern::Char(_) | Pattern::Str(_) | Pattern::Bool(_) => {}
+            Pattern::Any
+            | Pattern::Int(_)
+            | Pattern::Char(_)
+            | Pattern::Range(_)
+            | Pattern::Str(_)
+            | Pattern::Bool(_) => {}
         }
     }
 }

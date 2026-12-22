@@ -21,10 +21,12 @@ interface optional {
     /// Nothing provides it to the component: no part of the image does, or
     /// whoever started the component gave it none.
     no-provider,
-    /// The machine lacks the device that provides it, or that its provider
-    /// needs.
-    no-device(string),
-    /// Its provider did not start, or trapped before the component did.
+    /// Its provider cannot run on this machine: that lacks the device it
+    /// needs, say, or one that something it needs in turn does. Nothing is
+    /// wrong.
+    unsupported(string),
+    /// Its provider should be running, and is not: it did not start, or
+    /// trapped before the component started.
     failed(string),
   }
 }
