@@ -18,9 +18,9 @@ pub fn ls(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
 }
 
 fn entry_line(entry: Entry) -> Str {
-    match entry.kind {
-        .Folder => "{entry.name}/",
-        .File(info) => "{pad_end(entry.name, 24)} {size(info.size)}  v{info.versions}",
+    match entry.file {
+        None => "{entry.name}/",
+        Some(info) => "{pad_end(entry.name, 24)} {size(info.size)}  v{info.versions}",
     }
 }
 
@@ -102,8 +102,8 @@ pub fn last_name(path: Str) -> Str {
 }
 
 test "a folder's entries line up" {
-    assert_eq(entry_line(Entry { name: "apps", kind: .Folder }), "apps/")
-    let file = Entry { name: "readme.txt", kind: .File(FileInfo { size: u64(562), versions: u32(3) }) }
+    assert_eq(entry_line(Entry { name: "apps", file: None }), "apps/")
+    let file = Entry { name: "readme.txt", file: Some(FileInfo { size: u64(562), versions: u32(3) }) }
     assert_eq(entry_line(file), "readme.txt                     562 bytes  v3")
 }
 

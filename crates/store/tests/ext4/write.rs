@@ -4,8 +4,7 @@
 
 use crate::common::{Judges, bytes, judges, sum};
 use crate::{Machine, Op, Rng, damage, run, tool, walk};
-use squire_store::SECTOR_SIZE;
-use squire_store::layout::MKE2FS_ARGS;
+use squire_store::{MKE2FS_ARGS, SECTOR_SIZE};
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;

@@ -456,3 +456,13 @@ error: s8: 200 does not fit in an S8 (-128 to 127)
 127
 ---
 18446744073709551615
+---
+3221225472 3 00018000 -1 127
+128 -1 9223372036854775808 -9223372036854775808 -1
+error: cannot shift a U32 by 32: it has 32 bits
+---
+1 -9223372036854775808
+error: cannot shift an Int by -1: it has 64 bits
+---
+9223372036854775806
+error: Int overflow in +
