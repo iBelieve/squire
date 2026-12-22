@@ -14,10 +14,10 @@ use crate::types::{Ty, Width};
 use std::collections::HashMap;
 use wasm_encoder::{FieldType, Instruction as I, StorageType, ValType};
 
-/// Where a struct's first field is, from a multiple of 8 bytes: Wasmtime's
-/// copying collector puts 16 bytes before it. Only how well fields fit
-/// depends on it.
-const START: u32 = 0;
+/// Where a struct's first field is, from a multiple of 8 bytes: the copying
+/// collector of Squire's Wasmtime puts 12 bytes before it. Only how well
+/// fields fit depends on it.
+const START: u32 = 4;
 
 /// How a field is kept, if not as its value is in code.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -288,10 +288,10 @@ mod tests {
     /// How many bytes the fields take, as an engine lays them out: each at
     /// a multiple of its size.
     fn size(layout: &Layout) -> u32 {
-        layout.order().into_iter().fold(0, |end, i| {
+        layout.order().into_iter().fold(START, |end, i| {
             let size = layout.fields[i].size();
             end.next_multiple_of(size) + size
-        })
+        }) - START
     }
 
     #[test]
@@ -299,8 +299,8 @@ mod tests {
         let (u8, s16) = (Ty::Sized(Width::U8), Ty::Sized(Width::S16));
         let types = [Ty::Bool, Ty::Int, u8, Ty::Str, s16, Ty::Char];
         let layout = Layout::new(types.iter().map(field).collect(), 0);
-        // Str, Char, Int, S16, then the bytes.
-        assert_eq!(layout.at, [4, 2, 5, 0, 3, 1]);
+        // Str, Int, Char, S16, then the bytes.
+        assert_eq!(layout.at, [4, 1, 5, 0, 3, 2]);
         assert_eq!(size(&layout), 4 + 4 + 8 + 2 + 1 + 1);
     }
 
@@ -310,7 +310,8 @@ mod tests {
         fields.extend([Ty::Int, Ty::Str, Ty::Bool].iter().map(field));
         let layout = Layout::new(fields, 1);
         assert_eq!(layout.at, [0, 3, 2, 1]);
-        assert_eq!(size(&layout), 16);
+        // The tag and the Bool, 2 bytes empty, Str, 4 empty, Int.
+        assert_eq!(size(&layout), 20);
         assert!(Field::tag(256).size() == 1 && Field::tag(257).size() == 4);
     }
 }
