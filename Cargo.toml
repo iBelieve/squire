@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "kernel",
+    "crates/compose",
     "crates/engine",
     "crates/link",
     "crates/runtime",
@@ -17,6 +18,7 @@ members = [
     "system/shell",
     "system/store",
     "lang",
+    "lang/packages/rust/crate",
     "web/printer",
     "system/tests/rogue-driver",
     "tools/mkimage",
@@ -44,6 +46,7 @@ wasm-encoder = { version = "0.264.0", default-features = false, features = ["std
 wasmparser = "0.264.0"
 wasmprinter = { version = "0.264.0", default-features = false }
 wat = "1.264.0"
+squire-compose = { path = "crates/compose" }
 squire-engine = { path = "crates/engine" }
 squire-link = { path = "crates/link" }
 squire-runtime = { path = "crates/runtime" }

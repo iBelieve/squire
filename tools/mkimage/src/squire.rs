@@ -7,10 +7,15 @@
 //! never makes an image, and compiled (`lang::compile::world_module`, by
 //! way of `lang::wit`): the component is the file's own WebAssembly GC
 //! code and the compiler's runtime, with no interpreter in it.
+//!
+//! The Rust crates that a package's manifest names (`rust "paint"`) are
+//! built here too, by Cargo, and joined with it (`squire-compose`): the
+//! package's imports that a crate serves are calls inside the one component.
 
 use lang::package::Source;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
@@ -20,9 +25,75 @@ pub fn load(path: &Path) -> Result<Source> {
 }
 
 /// The component for the Squire file or package `file`, compiled, with the
-/// WIT files in `wit_dir`.
+/// WIT files in `wit_dir`, joined with its Rust crates.
 pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
-    lang::wit::component(load(file)?, wit_dir).map_err(|e| Error::msg(format!("{}: {e}", file.display())))
+    let source = load(file)?;
+    let at = |e: String| Error::msg(format!("{}: {e}", file.display()));
+    let component = lang::wit::component(&source, wit_dir).map_err(at)?;
+    let mut crates = Vec::new();
+    for folder in source.crates() {
+        let built = crate::componentize(&build_crate(&folder)?)?;
+        // Its calls cannot reach past the package it is in, which the
+        // package's `use` lines would not show.
+        let imports = imports(&built)?;
+        if !imports.is_empty() {
+            bail!(
+                "the Rust crate {} imports {}: a crate in a Squire package imports nothing, so that the package's use lines are all it can reach",
+                folder.display(),
+                imports.join(", ")
+            );
+        }
+        crates.push(built);
+    }
+    if crates.is_empty() {
+        return Ok(component);
+    }
+    squire_compose::compose(component, crates)
+        .map_err(|e| at(format!("joining the package and its Rust crates: {e}")))
+}
+
+/// Build the Rust crate in `folder` to WebAssembly, with Cargo (which does
+/// nothing if it is up to date); where the module is.
+pub fn build_crate(folder: &Path) -> Result<PathBuf> {
+    let manifest = fs::canonicalize(folder.join("Cargo.toml"))
+        .with_context(|| format!("reading the Rust crate {}", folder.display()))?;
+    let cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["build", "--quiet", "--lib", "--target", "wasm32-unknown-unknown"])
+        .args(["--profile", "wasm", "--message-format", "json-render-diagnostics"])
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .stderr(Stdio::inherit())
+        .output()
+        .context("running cargo")?;
+    if !cargo.status.success() {
+        bail!("building the Rust crate {}: cargo failed", folder.display());
+    }
+    // A message for each crate it built, this one's last; its `filenames`
+    // has the one module.
+    let messages = String::from_utf8_lossy(&cargo.stdout);
+    let module = messages
+        .lines()
+        .rev()
+        .filter(|line| line.contains(r#""reason":"compiler-artifact""#))
+        .flat_map(|line| line.split('"'))
+        .find(|text| text.ends_with(".wasm"));
+    match module {
+        Some(path) => Ok(path.into()),
+        None => bail!(
+            "the Rust crate {} makes no module: its Cargo.toml needs crate-type = [\"cdylib\"] under [lib]",
+            folder.display()
+        ),
+    }
+}
+
+/// The names of what `component` imports.
+fn imports(component: &[u8]) -> Result<Vec<String>> {
+    let decoded = wit_component::decode(component).map_err(|e| Error::msg(format!("{e:#}")))?;
+    let wit_component::DecodedWasm::Component(resolve, world) = decoded else {
+        bail!("a WIT package, not a component");
+    };
+    let imports = resolve.worlds[world].imports.keys();
+    Ok(imports.map(|key| resolve.name_world_key(key)).collect())
 }
 
 /// In CI (`lang::diag::in_ci`), fail if the Squire file `file`, which
@@ -216,6 +287,66 @@ mod tests {
             assert_eq!(names.exports.len(), desc.exports.len());
             compile(&repo().join(file), &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e:#}"));
         }
+    }
+
+    /// A package whose manifest names a Rust crate, joined with it, runs
+    /// as one component that imports nothing of the crate's.
+    #[test]
+    fn rust_crates_are_joined_with_their_package() {
+        use wasmtime::component::{Component, Linker};
+        let package = repo().join("lang/packages/rust");
+        let wit = std::env::temp_dir().join(format!("squire-rust-wit-{}", std::process::id()));
+        fs::create_dir_all(&wit).unwrap();
+        fs::copy(repo().join("wit/console.wit"), wit.join("console.wit")).unwrap();
+        fs::copy(package.join("wit/upper.wit"), wit.join("upper.wit")).unwrap();
+        let joined = compile(&package, &wit);
+        fs::remove_dir_all(&wit).unwrap();
+        let joined = joined.unwrap();
+        assert_eq!(imports(&joined).unwrap(), Vec::<String>::new());
+
+        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let component = Component::new(&engine, &joined).unwrap();
+        let mut store = wasmtime::Store::new(&engine, ());
+        store.set_epoch_deadline(1);
+        let instance = Linker::new(&engine).instantiate(&mut store, &component).unwrap();
+        let words = instance
+            .get_export_index(&mut store, None, "test:words/words@0.1.0")
+            .unwrap();
+        let shout = instance
+            .get_export_index(&mut store, Some(&words), "shout")
+            .unwrap();
+        type Shouted = (Result<String, String>,);
+        let shout = instance
+            .get_typed_func::<(Vec<String>,), Shouted>(&mut store, shout)
+            .unwrap();
+        let mut call = |words: &[&str]| {
+            let words = words.iter().map(|w| w.to_string()).collect();
+            shout.call(&mut store, (words,)).unwrap().0
+        };
+        assert_eq!(call(&["hey", "you"]), Ok("HEY!YOU!".into()));
+        assert_eq!(call(&["hey", ""]), Err("no text".into()));
+    }
+
+    /// A crate that would reach further than its package's use lines say.
+    #[test]
+    fn rust_crates_import_nothing() {
+        let dir = std::env::temp_dir().join(format!("squire-rust-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let beat = repo().canonicalize().unwrap().join("apps/beat");
+        std::os::unix::fs::symlink(&beat, dir.join("beat")).unwrap();
+        fs::write(
+            dir.join("package.sqd"),
+            "package: \"test:p@0.1.0\"\nrust \"beat\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("main.sq"),
+            "provide P {\n    fn one() -> U32 { u32(1) }\n}\n",
+        )
+        .unwrap();
+        let err = compile(&dir, &repo().join("wit")).unwrap_err().to_string();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(err.contains("beat imports squire:"), "{err}");
     }
 
     /// The WIT in wit/gen is what the package files make: tools/gen-wit.sh
