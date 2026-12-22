@@ -881,7 +881,7 @@ impl Interp {
                 let parts = Scope::new(None);
                 let mut unbound = Vec::new();
                 if !self.matches(pattern, &value, &parts, &mut unbound) {
-                    return self.fail(format!("{} does not fit this tuple's shape", value.repr()));
+                    return self.fail(format!("{} does not fit this pattern", value.repr()));
                 }
                 // What the pattern does not name ends here.
                 if !lends {
