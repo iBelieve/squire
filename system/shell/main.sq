@@ -89,7 +89,7 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
         match Port.read() {
             Ok(typed) => {
                 failures = 0
-                shell.take(editor, typed)
+                await shell.take(editor, typed)
             }
             Err(e) => {
                 failures += 1
@@ -132,7 +132,7 @@ fn Shell.take(self, editor: Editor, typed: Bytes) {
                 // The line as typed shows before the command runs.
                 out.push("\r\n")
                 write(replace(out, StrBuilder()).to_str())
-                for shown in self.enter(line) {
+                for shown in await self.enter(line) {
                     out.push(shown)
                     out.push("\r\n")
                     if out.byte_len() > MAX_WRITE {
@@ -169,7 +169,7 @@ fn Shell.enter(self, line: Str) -> List<Str> {
             self.repl = None
             lines
         }
-        None => self.command(words(line)),
+        None => await self.command(words(line)),
     }
 }
 
@@ -179,7 +179,7 @@ fn Shell.command(self, words: List<Str>) -> List<Str> {
         return []
     }
     let verb = words[0]
-    match self.lines(verb, words.slice(1, words.len())) {
+    match await self.lines(verb, words.slice(1, words.len())) {
         Ok(lines) => lines,
         Err(e) => {
             // A compile error can take more than one line.
@@ -195,7 +195,7 @@ fn Shell.lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, Str> {
         "help" => Ok(list(HELP)),
         "echo" => Ok([args.join(" ")]),
         "random" => random(args),
-        "fetch" => fetch(one(args, "takes one URL")?),
+        "fetch" => await fetch(one(args, "takes one URL")?),
         "uptime" => Ok(["up {hours(Clock.now())}"]),
         "todo" => todo_list(args),
         "ls" => ls(self.place, args),
@@ -248,16 +248,16 @@ test "without storage the prompt is the shell's name" {
 
 test "a line is a command and its words" {
     let shell = new_shell()
-    assert_eq(shell.enter("  echo  hello,   squire "), ["hello, squire"])
-    assert_eq(shell.enter(""), [])
-    assert_eq(shell.enter("frob x"), ["unknown command: frob (try help)"])
-    assert_eq(shell.enter("help"), HELP)
+    assert_eq(await shell.enter("  echo  hello,   squire "), ["hello, squire"])
+    assert_eq(await shell.enter(""), [])
+    assert_eq(await shell.enter("frob x"), ["unknown command: frob (try help)"])
+    assert_eq(await shell.enter("help"), HELP)
 }
 
 test "a command that fails says which it is" {
     let shell = new_shell()
-    assert_eq(shell.enter("fetch"), ["fetch: takes one URL"])
-    assert_eq(shell.enter("stop hello"), ["stop: you spawned no hello that still runs"])
+    assert_eq(await shell.enter("fetch"), ["fetch: takes one URL"])
+    assert_eq(await shell.enter("stop hello"), ["stop: you spawned no hello that still runs"])
 }
 
 test "every command in STORAGE_COMMANDS is one" {

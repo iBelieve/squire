@@ -1,12 +1,13 @@
 //! The stack itself, apart from the component's imports and exports: smoltcp
 //! on a [`Link`], so that host tests can run it against a simulated
-//! network.
+//! network. Nothing here waits: [`Net`](crate::net::Net) does, around it.
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::{Socket, dhcpv4, tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 
 /// What the stack needs from outside: the time, and frames in and out.
@@ -14,21 +15,30 @@ pub trait Link {
     /// Nanoseconds since some fixed point in the past.
     fn now_ns(&self) -> u64;
 
-    /// Send one Ethernet frame.
-    fn send(&mut self, frame: Vec<u8>) -> Result<(), String>;
+    /// Send one Ethernet frame, and return whether the link took it: if
+    /// not, it has no room now.
+    fn send(&mut self, frame: &[u8]) -> Result<bool, String>;
 
-    /// The frames that arrived, waiting up to `timeout_ns` for one if none
-    /// has.
-    fn receive(&mut self, timeout_ns: u64) -> Result<Vec<Vec<u8>>, String>;
+    /// The frames that arrived, without waiting for any.
+    fn receive(&mut self) -> Result<Vec<Vec<u8>>, String>;
+
+    /// Wait up to `timeout_ns` for frames to arrive, on the link of
+    /// `stack`. Others use the stack meanwhile, so it is not borrowed.
+    async fn arrival(stack: &RefCell<Stack<Self>>, timeout_ns: u64) -> Result<(), String>
+    where
+        Self: Sized;
 
     /// Log a line.
     fn log(&self, line: &str);
 }
 
-/// The longest a call waits for the network before it returns: the stack
-/// serves one call at a time, so this is the longest any caller holds up
-/// the others.
-pub const SLICE_NS: u64 = 50_000_000;
+/// The longest a call takes in frames before it looks at what they brought:
+/// more may keep coming.
+const SLICE_NS: u64 = 50_000_000;
+
+/// The most frames that may wait for room on the link before connections
+/// send no more.
+const MAX_WAITING: usize = 32;
 
 /// The most sockets at once, of either kind, for all callers together.
 pub const MAX_SOCKETS: usize = 32;
@@ -47,6 +57,9 @@ const TCP_TIMEOUT: Duration = Duration::from_secs(30);
 /// If nothing polled the stack for this long, frames may be waiting that
 /// change what is due.
 const STALE_NS: u64 = 1_000_000_000;
+
+/// How long to wait for the link to have room again.
+const ROOM_NS: u64 = 1_000_000;
 
 /// How long a dropped connection gets to close properly before it is
 /// reset.
@@ -72,12 +85,12 @@ pub struct Settings {
 #[derive(Default)]
 struct Frames {
     received: VecDeque<Vec<u8>>,
-    to_send: Vec<Vec<u8>>,
+    to_send: VecDeque<Vec<u8>>,
 }
 
 struct Rx(Vec<u8>);
 
-struct Tx<'a>(&'a mut Vec<Vec<u8>>);
+struct Tx<'a>(&'a mut VecDeque<Vec<u8>>);
 
 impl phy::RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -89,7 +102,7 @@ impl phy::TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut frame = vec![0; len];
         let result = f(&mut frame);
-        self.0.push(frame);
+        self.0.push_back(frame);
         result
     }
 }
@@ -104,7 +117,7 @@ impl Device for Frames {
     }
 
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
-        Some(Tx(&mut self.to_send))
+        (self.to_send.len() < MAX_WAITING).then_some(Tx(&mut self.to_send))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -133,6 +146,9 @@ pub struct Stack<L> {
     slow: Vec<(SocketHandle, Instant)>,
     /// When it was last polled.
     polled: u64,
+    /// Whether a call waits for frames to arrive. It takes them in then, so
+    /// that it knows, and can tell the others.
+    pub listening: bool,
 }
 
 /// smoltcp's time from the link's.
@@ -176,6 +192,7 @@ impl<L: Link> Stack<L> {
             closing: Vec::new(),
             slow: Vec::new(),
             polled,
+            listening: false,
         }
     }
 
@@ -208,34 +225,30 @@ impl<L: Link> Stack<L> {
         &mut self.link
     }
 
-    /// Run the stack for up to a [`SLICE_NS`], until `done` says so, and
-    /// return whether it did.
-    fn pump(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> Result<bool, String> {
-        let deadline = self.link.now_ns().saturating_add(SLICE_NS);
-        loop {
-            let now = self.link.now_ns();
-            self.poll(now)?;
-            if done(self) {
-                return Ok(true);
-            }
-            if now >= deadline {
-                return Ok(false);
-            }
-            let wait = match self.iface.poll_delay(instant(now), &self.sockets) {
-                Some(delay) => delay.total_micros().saturating_mul(1000),
-                None => u64::MAX,
-            };
-            let frames = self.link.receive(wait.min(deadline - now))?;
-            self.frames.received.extend(frames);
+    /// The time, by the link.
+    pub fn now_ns(&self) -> u64 {
+        self.link.now_ns()
+    }
+
+    /// How long until something is due, if nothing arrives before.
+    pub fn idle_ns(&mut self) -> u64 {
+        if !self.frames.to_send.is_empty() {
+            return ROOM_NS;
+        }
+        let now = instant(self.link.now_ns());
+        match self.iface.poll_delay(now, &self.sockets) {
+            Some(delay) => delay.total_micros().saturating_mul(1000),
+            None => u64::MAX,
         }
     }
 
     /// Let smoltcp handle what arrived and what is due, send what it made,
     /// and look after DHCP and closing connections.
-    fn poll(&mut self, now: u64) -> Result<(), String> {
+    pub fn poll(&mut self) -> Result<(), String> {
+        let now = self.link.now_ns();
         if now.saturating_sub(self.polled) >= STALE_NS {
             // A peer that was heard from in the meantime has not timed out.
-            self.take_waiting(now)?;
+            self.take_arrived()?;
         }
         self.polled = now;
         self.exchange(now)?;
@@ -318,17 +331,21 @@ impl<L: Link> Stack<L> {
         }
     }
 
-    /// Take the frames that the link has already, for a slice at most.
-    fn take_waiting(&mut self, now: u64) -> Result<(), String> {
-        let deadline = now.saturating_add(SLICE_NS);
-        while self.link.now_ns() < deadline {
-            let frames = self.link.receive(0)?;
+    /// Take the frames that the link has already, for a slice at most, and
+    /// return whether there were any. If a call is listening, leave them to
+    /// it.
+    pub fn take_arrived(&mut self) -> Result<bool, String> {
+        let deadline = self.link.now_ns().saturating_add(SLICE_NS);
+        let mut any = false;
+        while !self.listening && self.link.now_ns() < deadline {
+            let frames = self.link.receive()?;
             if frames.is_empty() {
                 break;
             }
+            any = true;
             self.frames.received.extend(frames);
         }
-        Ok(())
+        Ok(any)
     }
 
     /// Let smoltcp handle what arrived and what is due, and send what it
@@ -336,21 +353,22 @@ impl<L: Link> Stack<L> {
     fn exchange(&mut self, now: u64) -> Result<(), String> {
         self.iface.poll(instant(now), &mut self.frames, &mut self.sockets);
         self.spare_slow(instant(now));
-        for frame in self.frames.to_send.drain(..) {
-            self.link.send(frame)?;
+        while let Some(frame) = self.frames.to_send.front() {
+            match self.link.send(frame) {
+                Ok(true) => _ = self.frames.to_send.pop_front(),
+                Ok(false) => break,
+                Err(e) => {
+                    self.frames.to_send.clear();
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }
 
-    /// Send what smoltcp has to send now, without waiting for anything.
-    fn flush(&mut self) -> Result<(), String> {
-        self.poll(self.link.now_ns())
-    }
-
-    /// The settings DHCP gave, after waiting a slice for them.
-    pub fn settings(&mut self) -> Result<Option<Settings>, String> {
-        self.pump(|stack| stack.settings.is_some())?;
-        Ok(self.settings.clone())
+    /// The settings DHCP gave, if it has yet.
+    pub fn settings(&self) -> Option<&Settings> {
+        self.settings.as_ref()
     }
 
     fn local_port(&mut self) -> u16 {
@@ -367,7 +385,7 @@ impl<L: Link> Stack<L> {
         if self.open_sockets() >= MAX_SOCKETS {
             // Connections that their callers do not use time out as it
             // polls.
-            self.flush()?;
+            self.poll()?;
             self.empty_dead();
         }
         if self.open_sockets() >= MAX_SOCKETS {
@@ -424,7 +442,7 @@ impl<L: Link> Stack<L> {
             .connect(self.iface.context(), (IpAddress::Ipv4(address), port), local)
             .map_err(|e| format!("cannot connect to {address}:{port}: {e}"))?;
         let handle = self.add(socket)?;
-        self.flush()?;
+        self.poll()?;
         Ok(handle)
     }
 
@@ -432,10 +450,9 @@ impl<L: Link> Stack<L> {
         self.sockets.get_mut::<tcp::Socket>(handle)
     }
 
-    /// Whether the connection is established, after waiting a slice for
-    /// it.
+    /// Whether the connection is established, or an error if it never will
+    /// be.
     pub fn tcp_established(&mut self, handle: SocketHandle) -> Result<bool, String> {
-        self.pump(|stack| !connecting(stack.tcp(handle).state()))?;
         match self.tcp(handle).state() {
             state if connecting(state) => Ok(false),
             tcp::State::Closed => Err("the connection was refused, or timed out".into()),
@@ -443,12 +460,15 @@ impl<L: Link> Stack<L> {
         }
     }
 
-    /// Queue as much of `bytes` as fits, after waiting a slice for room.
+    /// Whether `tcp_send` has room for some bytes, or fails.
+    pub fn tcp_has_room(&mut self, handle: SocketHandle) -> bool {
+        let socket = self.tcp(handle);
+        socket.can_send() || !socket.may_send() && !connecting(socket.state())
+    }
+
+    /// Queue as much of `bytes` as fits.
     pub fn tcp_send(&mut self, handle: SocketHandle, bytes: &[u8]) -> Result<usize, String> {
-        self.pump(|stack| {
-            let socket = stack.tcp(handle);
-            socket.can_send() || !socket.may_send() && !connecting(socket.state())
-        })?;
+        self.poll()?;
         let socket = self.tcp(handle);
         if !socket.can_send() {
             if socket.may_send() || connecting(socket.state()) {
@@ -459,42 +479,28 @@ impl<L: Link> Stack<L> {
         let sent = socket.send_slice(bytes).map_err(|e| e.to_string())?;
         // The bytes are queued, so the caller must not send them again: a
         // link that fails now fails the next call instead.
-        let _ = self.flush();
+        let _ = self.poll();
         Ok(sent)
     }
 
-    /// Whether `tcp_receive` has something to return now, bytes or the end,
-    /// without waiting for it.
+    /// Whether `tcp_receive` has something to return, after taking in what
+    /// arrived.
     pub fn tcp_arrived(&mut self, handle: SocketHandle) -> Result<bool, String> {
-        // What the link has already, a few frames at a time, for a slice
-        // at most: other connections' frames may keep coming.
-        let deadline = self.link.now_ns().saturating_add(SLICE_NS);
-        loop {
-            self.flush()?;
-            if self.tcp_ready(handle) {
-                return Ok(true);
-            }
-            if self.link.now_ns() >= deadline {
-                return Ok(false);
-            }
-            let frames = self.link.receive(0)?;
-            if frames.is_empty() {
-                return Ok(false);
-            }
-            self.frames.received.extend(frames);
+        self.poll()?;
+        if !self.tcp_ready(handle) && self.take_arrived()? {
+            self.poll()?;
         }
+        Ok(self.tcp_ready(handle))
     }
 
     /// Whether the connection has bytes to read, or none will come.
-    fn tcp_ready(&mut self, handle: SocketHandle) -> bool {
+    pub fn tcp_ready(&mut self, handle: SocketHandle) -> bool {
         let socket = self.tcp(handle);
         socket.can_recv() || !socket.may_recv() && !connecting(socket.state())
     }
 
-    /// Up to `max` bytes that arrived, after waiting a slice for some.
-    /// `None` at the end.
+    /// Up to `max` of the bytes that arrived. `None` at the end.
     pub fn tcp_receive(&mut self, handle: SocketHandle, max: usize) -> Result<Option<Vec<u8>>, String> {
-        self.pump(|stack| stack.tcp_ready(handle))?;
         let socket = self.tcp(handle);
         if !socket.can_recv() {
             if socket.may_recv() || connecting(socket.state()) {
@@ -508,14 +514,14 @@ impl<L: Link> Stack<L> {
         // Tell the peer there is room again. The bytes are out of the
         // socket, so they go to the caller: a link that fails now fails
         // the next call instead.
-        let _ = self.flush();
+        let _ = self.poll();
         Ok(Some(bytes))
     }
 
     /// Close the sending side, once everything queued is sent.
     pub fn tcp_close(&mut self, handle: SocketHandle) -> Result<(), String> {
         self.tcp(handle).close();
-        self.flush()
+        self.poll()
     }
 
     /// The connection's caller is done with it: close it, and reset it if
@@ -525,7 +531,7 @@ impl<L: Link> Stack<L> {
         let reset_at = self.link.now_ns().saturating_add(LINGER_NS);
         self.closing.push((handle, reset_at));
         // A link that fails now fails the next call too.
-        let _ = self.flush();
+        let _ = self.poll();
     }
 
     /// A UDP socket on a fresh local port.
@@ -557,15 +563,19 @@ impl<L: Link> Stack<L> {
         self.udp(handle)
             .send_slice(data, endpoint)
             .map_err(|e| format!("cannot send to {endpoint}: {e}"))?;
-        self.flush()
+        self.poll()
     }
 
-    /// A datagram and where it came from, after waiting a slice for one.
+    /// Whether a datagram arrived.
+    pub fn udp_ready(&mut self, handle: SocketHandle) -> bool {
+        self.udp(handle).can_recv()
+    }
+
+    /// A datagram that arrived, and where it came from.
     pub fn udp_receive(
         &mut self,
         handle: SocketHandle,
     ) -> Result<Option<(Ipv4Address, u16, Vec<u8>)>, String> {
-        self.pump(|stack| stack.udp(handle).can_recv())?;
         match self.udp(handle).recv() {
             Ok((data, meta)) => match meta.endpoint.addr {
                 IpAddress::Ipv4(address) => Ok(Some((address, meta.endpoint.port, data.to_vec()))),

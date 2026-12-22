@@ -26,11 +26,13 @@ use crate::capabilities::squire::virtio::{dma, virtqueue};
 use crate::devices::{Device, Kind, Slot};
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 use squire_virtio::{Buffer, Dma, Mmio, PAGE_SIZE, Part, Session, transport};
-use wasmtime::component::Resource;
+use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime::{Result, bail, format_err};
 
 /// The most DMA memory one driver's buffers can take, in flight or not:
@@ -271,46 +273,68 @@ impl virtqueue::HostQueue for Guest {
         }
     }
 
+    fn drop(&mut self, _: Resource<QueueHandle>) -> Result<()> {
+        // The queue lives as long as the device is started: until the
+        // driver goes.
+        Ok(())
+    }
+}
+
+impl<T> virtqueue::HostQueueWithStore<T> for HasSelf<Guest> {
     /// `wait`, with the device's interrupt and the deadline racing: the
-    /// line is masked again if the deadline wins.
+    /// line is masked again if the deadline wins. The driver runs
+    /// meanwhile, so it holds none of the driver's state while it waits.
     async fn wait_up_to(
-        &mut self,
+        accessor: &Accessor<T, Self>,
         queue: Resource<QueueHandle>,
         timeout_ns: u64,
     ) -> Result<Option<virtqueue::Used>> {
-        let (slot, index) = self.queue(&queue)?;
-        let device = self.device(slot)?;
-        let deadline = self.scheduler.now_ns().saturating_add(timeout_ns);
+        let (slot, index, device, scheduler, waiting) = accessor.with(|mut access| -> Result<_> {
+            let guest = access.get();
+            let (slot, index) = guest.queue(&queue)?;
+            let waiting = guest.devices[slot.0 as usize].waiting.clone();
+            Ok((slot, index, guest.device(slot)?, guest.scheduler.clone(), waiting))
+        })?;
+        // Two would mask the line for each other.
+        if waiting.swap(true, Ordering::AcqRel) {
+            bail!("a wait for {} is under way already", device.name);
+        }
+        let _waiting = Waiting { device, waiting };
+        let deadline = scheduler.now_ns().saturating_add(timeout_ns);
         loop {
-            self.session(slot)?.acknowledge_interrupt();
-            if let Some(used) = self.pop_used(slot, index)? {
-                return Ok(Some(used));
+            let used = accessor.with(|mut access| {
+                let guest = access.get();
+                guest.session(slot)?.acknowledge_interrupt();
+                guest.pop_used(slot, index)
+            })?;
+            if used.is_some() || scheduler.now_ns() >= deadline {
+                return Ok(used);
             }
-            if self.scheduler.now_ns() >= deadline {
-                return Ok(None);
-            }
-            let mut wait = core::pin::pin!(self.scheduler.wait(device.irq));
-            let mut sleep = core::pin::pin!(self.scheduler.sleep_until(deadline));
+            let mut wait = core::pin::pin!(scheduler.wait(device.irq));
+            let mut sleep = core::pin::pin!(scheduler.sleep_until(deadline));
             device.interrupt.unmask();
-            let interrupted = core::future::poll_fn(|cx| {
-                if wait.as_mut().poll(cx).is_ready() {
-                    Poll::Ready(true)
-                } else if sleep.as_mut().poll(cx).is_ready() {
-                    Poll::Ready(false)
+            core::future::poll_fn(|cx| {
+                if wait.as_mut().poll(cx).is_ready() || sleep.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(())
                 } else {
                     Poll::Pending
                 }
             })
             .await;
-            if !interrupted {
-                device.interrupt.mask();
-            }
         }
     }
+}
 
-    fn drop(&mut self, _: Resource<QueueHandle>) -> Result<()> {
-        // The queue lives as long as the device is started: until the
-        // driver goes.
-        Ok(())
+/// A `wait-up-to` under way. When it ends, or the driver goes, the line is
+/// masked: nobody listens to it.
+struct Waiting {
+    device: &'static Device,
+    waiting: Arc<AtomicBool>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.device.interrupt.mask();
+        self.waiting.store(false, Ordering::Release);
     }
 }

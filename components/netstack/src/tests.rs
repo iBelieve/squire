@@ -2,13 +2,18 @@
 //! a TCP echo server and a UDP echo server, on the other end of the link,
 //! and a simulated clock that runs only while the stack waits.
 
+use crate::net::{Net, WAIT_NS};
 use crate::stack::{Link, Settings, Stack};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 
 const CLIENT: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
 const SERVER: Ipv4Address = Ipv4Address::new(10, 0, 0, 2);
@@ -71,6 +76,8 @@ struct Network {
     listening: bool,
     /// Whether frames get through.
     up: bool,
+    /// How many more frames the link has room for.
+    room: usize,
 }
 
 impl Network {
@@ -97,6 +104,7 @@ impl Network {
             udp,
             listening: false,
             up: true,
+            room: usize::MAX,
         }
     }
 
@@ -132,44 +140,151 @@ impl Link for Network {
         self.now_ns
     }
 
-    fn send(&mut self, frame: Vec<u8>) -> Result<(), String> {
+    fn send(&mut self, frame: &[u8]) -> Result<bool, String> {
         if !self.up {
             return Err("the link is down".into());
         }
-        self.wire.to_server.push_back(frame);
-        Ok(())
+        if self.room == 0 {
+            return Ok(false);
+        }
+        self.room -= 1;
+        self.wire.to_server.push_back(frame.to_vec());
+        Ok(true)
     }
 
-    fn receive(&mut self, timeout_ns: u64) -> Result<Vec<Vec<u8>>, String> {
+    fn receive(&mut self) -> Result<Vec<Vec<u8>>, String> {
         self.serve();
-        if self.wire.to_client.is_empty() {
-            // Nothing came: the time passes (a millisecond at least, so
-            // the stack's slice ends).
-            self.now_ns += timeout_ns.clamp(1_000_000, 100_000_000);
-            self.serve();
-        }
         Ok(std::mem::take(&mut self.wire.to_client))
+    }
+
+    async fn arrival(stack: &RefCell<Stack<Self>>, timeout_ns: u64) -> Result<(), String> {
+        // The other calls run meanwhile.
+        let mut waited = false;
+        std::future::poll_fn(|_| {
+            if std::mem::replace(&mut waited, true) {
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        })
+        .await;
+        let mut stack = stack.borrow_mut();
+        let network = stack.link_mut();
+        network.serve();
+        if network.wire.to_client.is_empty() {
+            // Nothing came: the time passes (a millisecond at least, so
+            // the wait ends).
+            network.now_ns += timeout_ns.max(1_000_000);
+            network.serve();
+        }
+        Ok(())
     }
 
     fn log(&self, _: &str) {}
 }
 
-fn stack() -> Stack<Network> {
+/// Poll `futures` in turn until all are done, and return what they gave.
+fn all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut futures: Vec<_> = futures.into_iter().map(Box::pin).collect();
+    let mut results: Vec<_> = futures.iter().map(|_| None).collect();
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..100_000 {
+        for (future, result) in futures.iter_mut().zip(&mut results) {
+            if result.is_none()
+                && let Poll::Ready(value) = future.as_mut().poll(&mut cx)
+            {
+                *result = Some(value);
+            }
+        }
+        if results.iter().all(Option::is_some) {
+            return results.into_iter().flatten().collect();
+        }
+    }
+    panic!("they never end");
+}
+
+fn one<F: Future>(future: F) -> F::Output {
+    all(vec![pin!(future)]).remove(0)
+}
+
+/// A stack whose calls are made one at a time.
+struct Single(Net<Network>);
+
+impl Single {
+    fn stack(&mut self) -> &mut Stack<Network> {
+        self.0.stack.get_mut()
+    }
+
+    fn link_mut(&mut self) -> &mut Network {
+        self.stack().link_mut()
+    }
+
+    fn tcp_connect(&mut self, address: Ipv4Address, port: u16) -> Result<SocketHandle, String> {
+        self.stack().tcp_connect(address, port)
+    }
+
+    fn tcp_established(&mut self, handle: SocketHandle) -> Result<bool, String> {
+        one(self.0.tcp_established(handle))
+    }
+
+    fn tcp_send(&mut self, handle: SocketHandle, bytes: &[u8]) -> Result<usize, String> {
+        self.stack().tcp_send(handle, bytes)
+    }
+
+    fn tcp_arrived(&mut self, handle: SocketHandle) -> Result<bool, String> {
+        self.stack().tcp_arrived(handle)
+    }
+
+    fn tcp_receive(&mut self, handle: SocketHandle, max: usize) -> Result<Option<Vec<u8>>, String> {
+        one(self.0.tcp_receive(handle, max))
+    }
+
+    fn tcp_close(&mut self, handle: SocketHandle) -> Result<(), String> {
+        self.stack().tcp_close(handle)
+    }
+
+    fn tcp_drop(&mut self, handle: SocketHandle) {
+        self.stack().tcp_drop(handle);
+    }
+
+    fn udp_bind(&mut self) -> Result<SocketHandle, String> {
+        self.stack().udp_bind()
+    }
+
+    fn udp_send(
+        &mut self,
+        handle: SocketHandle,
+        address: Ipv4Address,
+        port: u16,
+        data: &[u8],
+    ) -> Result<(), String> {
+        self.stack().udp_send(handle, address, port, data)
+    }
+
+    fn udp_receive(&mut self, handle: SocketHandle) -> Result<Option<(Ipv4Address, u16, Vec<u8>)>, String> {
+        one(self.0.udp_receive(handle))
+    }
+
+    fn udp_drop(&mut self, handle: SocketHandle) {
+        self.stack().udp_drop(handle);
+    }
+}
+
+fn stack() -> Single {
     let settings = Settings {
         address: Ipv4Cidr::new(CLIENT, 24),
         gateway: None,
         dns_servers: Vec::new(),
     };
-    Stack::with_settings(
+    Single(Net::new(Stack::with_settings(
         Network::new(),
         [2, 0, 0, 0, 0, 1],
         0x1234_5678_9abc_def0,
         settings,
-    )
+    )))
 }
 
-/// Call `f` until it returns something, as a caller does slice after
-/// slice, at most 100 times.
+/// Call `f` until it returns something, as a caller does wait after wait,
+/// at most 100 times.
 fn until<T>(mut f: impl FnMut() -> Result<Option<T>, String>) -> T {
     for _ in 0..100 {
         if let Some(value) = f().unwrap() {
@@ -213,7 +328,7 @@ fn a_dropped_connection_that_never_closes_is_reset() {
     stack.link_mut().listening = false;
     stack.tcp_drop(connection);
     let socket = stack.udp_bind().unwrap();
-    // Time passes, a slice per call, past the linger time.
+    // Time passes, a second per call, past the linger time.
     for _ in 0..300 {
         stack.udp_receive(socket).unwrap();
     }
@@ -240,20 +355,17 @@ fn a_refused_connection_is_an_error() {
 }
 
 #[test]
-fn every_call_returns_within_a_slice() {
+fn a_call_gives_up_after_a_while() {
     let mut stack = stack();
     stack.link_mut().listen();
     let connection = stack.tcp_connect(SERVER, 7).unwrap();
     until(|| Ok(stack.tcp_established(connection)?.then_some(())));
-    // Nothing to receive: the call gives up after a slice, empty-handed.
+    // Nothing to receive: the call gives up, empty-handed.
     let before = stack.link_mut().now_ns;
     assert_eq!(stack.tcp_receive(connection, 16).unwrap(), Some(Vec::new()));
     let waited = stack.link_mut().now_ns - before;
-    assert!(waited >= crate::stack::SLICE_NS, "waited {waited} ns");
-    assert!(
-        waited < 2 * crate::stack::SLICE_NS + 100_000_000,
-        "waited {waited} ns"
-    );
+    assert!(waited >= WAIT_NS, "waited {waited} ns");
+    assert!(waited < WAIT_NS + 100_000_000, "waited {waited} ns");
 }
 
 #[test]
@@ -265,7 +377,7 @@ fn what_arrived_is_known_without_waiting() {
     let before = stack.link_mut().now_ns;
     assert!(!stack.tcp_arrived(connection).unwrap());
     let waited = stack.link_mut().now_ns - before;
-    assert!(waited < crate::stack::SLICE_NS, "waited {waited} ns");
+    assert!(waited < 10_000_000, "waited {waited} ns");
     // Bytes.
     stack.tcp_send(connection, b"abc").unwrap();
     until(|| Ok(stack.tcp_arrived(connection)?.then_some(())));
@@ -296,7 +408,7 @@ fn an_unused_connection_ends_after_a_while() {
 }
 
 /// A connection whose server has sent more than there is room for.
-fn full_connection(stack: &mut Stack<Network>) -> SocketHandle {
+fn full_connection(stack: &mut Single) -> SocketHandle {
     stack.link_mut().listen();
     let connection = stack.tcp_connect(SERVER, 7).unwrap();
     until(|| Ok(stack.tcp_established(connection)?.then_some(())));
@@ -314,7 +426,7 @@ fn full_connection(stack: &mut Stack<Network>) -> SocketHandle {
 }
 
 /// Read what a [`full_connection`] has, and what the server sends then.
-fn read_on(stack: &mut Stack<Network>, connection: SocketHandle) {
+fn read_on(stack: &mut Single, connection: SocketHandle) {
     let mut len = 0;
     while len < 64 * 1024 + 4096 {
         let bytes = until(|| {
@@ -444,11 +556,67 @@ fn sockets_are_limited() {
 
 #[test]
 fn without_an_address_nothing_connects() {
-    let mut stack = Stack::new(Network::new(), [2, 0, 0, 0, 0, 1], 1);
+    let mut stack = Single(Net::new(Stack::new(Network::new(), [2, 0, 0, 0, 0, 1], 1)));
     // No DHCP server on this network.
-    assert_eq!(stack.settings().unwrap(), None);
+    assert_eq!(one(stack.0.settings()).unwrap(), None);
     assert_eq!(
         stack.tcp_connect(SERVER, 7).unwrap_err(),
         "the network stack has no address yet"
     );
+}
+
+#[test]
+fn a_call_that_waits_does_not_hold_up_another() {
+    let mut stack = stack();
+    stack.link_mut().listen();
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    until(|| Ok(stack.tcp_established(connection)?.then_some(())));
+    let socket = stack.udp_bind().unwrap();
+    stack.udp_send(socket, SERVER, 53, b"abc").unwrap();
+    let before = stack.link_mut().now_ns;
+    let net = &stack.0;
+    let now = || net.stack.borrow().now_ns();
+    // The first listens for both, and the server says nothing to it.
+    let tcp = async {
+        assert_eq!(net.tcp_receive(connection, 16).await.unwrap(), Some(Vec::new()));
+        now()
+    };
+    let udp = async {
+        assert_eq!(net.udp_receive(socket).await.unwrap().unwrap().2, b"cba");
+        now()
+    };
+    let done = all::<std::pin::Pin<Box<dyn Future<Output = u64>>>>(vec![Box::pin(tcp), Box::pin(udp)]);
+    assert!(done[0] - before >= WAIT_NS, "the first gave up early: {done:?}");
+    assert!(done[1] - before < 10_000_000, "the second had to wait: {done:?}");
+}
+
+#[test]
+fn when_the_call_that_listens_returns_another_does() {
+    let mut stack = stack();
+    stack.link_mut().listen();
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    until(|| Ok(stack.tcp_established(connection)?.then_some(())));
+    let socket = stack.udp_bind().unwrap();
+    stack.udp_send(socket, SERVER, 53, b"abc").unwrap();
+    let net = &stack.0;
+    let udp = async {
+        assert!(net.udp_receive(socket).await.unwrap().is_some());
+        // Now something for the other.
+        assert_eq!(net.stack.borrow_mut().tcp_send(connection, b"def"), Ok(3));
+    };
+    let tcp = async {
+        assert_eq!(net.tcp_receive(connection, 16).await.unwrap().unwrap(), b"def");
+    };
+    all::<std::pin::Pin<Box<dyn Future<Output = ()>>>>(vec![Box::pin(udp), Box::pin(tcp)]);
+}
+
+#[test]
+fn frames_wait_for_room_on_the_link() {
+    let mut stack = stack();
+    stack.link_mut().listen();
+    stack.link_mut().room = 0;
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    assert!(!stack.tcp_established(connection).unwrap());
+    stack.link_mut().room = usize::MAX;
+    assert!(stack.tcp_established(connection).unwrap());
 }

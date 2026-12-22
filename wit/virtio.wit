@@ -76,8 +76,10 @@ interface virtqueue {
     wait: func() -> used;
 
     /// Like `wait`, but for `timeout-ns` nanoseconds at most: none if the
-    /// device was not done with a chain by then.
-    wait-up-to: func(timeout-ns: u64) -> option<used>;
+    /// device was not done with a chain by then. An async function, so the
+    /// driver's own other tasks run meanwhile too. Traps if another one
+    /// waits for the same device.
+    wait-up-to: async func(timeout-ns: u64) -> option<used>;
   }
 }
 

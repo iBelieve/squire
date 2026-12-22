@@ -33,7 +33,7 @@ fn hex_lines(random: Bytes) -> List<Str> {
 /// `fetch URL`: GET an `https` address, and print the start of the answer.
 /// It reaches the hosts the shell was granted, and nothing else.
 pub fn fetch(url: Str) -> Result<List<Str>, Str> {
-    Ok(page(Http.get(url)?))
+    Ok(page(await Http.get(url)?))
 }
 
 fn page(response: Response) -> List<Str> {
