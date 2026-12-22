@@ -2580,6 +2580,114 @@ fn a_character_literal_is_a_byte_where_one_is_wanted() {
 }
 
 #[test]
+fn an_arm_has_ranges() {
+    let run = |ty: &str, code: &str| eval(&[&format!("fn f(n: {ty}) -> Int {{ match n {{ {code} }} }}")]);
+    // Every number has to be there: an arm that is missing says which.
+    assert_eq!(run("U8", "0..=127 => 0, 128.. => 1"), ["f : fn(U8) -> Int"]);
+    assert_eq!(
+        run("U8", "0..100 => 0, 120..=255 => 1"),
+        ["type error: this match does not cover 100..=119: add an arm for it"]
+    );
+    assert_eq!(
+        run("Int", "..10 => 0, 11.. => 1"),
+        ["type error: this match does not cover 10: add an arm for it"]
+    );
+    assert_eq!(
+        run("Int", "0..10 => 0, 10 => 1"),
+        ["type error: this match does not cover every Int: add an arm _ => ..."]
+    );
+    // A .. that misses one number before the next arm.
+    let gap = "type error: 0..9 leaves out 9, and no arm has it, though one starts at 10: write 0..=9, or give 9 an arm";
+    assert_eq!(run("Int", "0..9 => 0, 10..=20 => 1, _ => 2"), [gap]);
+    assert_eq!(run("Int", "0..9 | 10 => 0, _ => 2"), [gap]);
+    assert_eq!(
+        eval(&["match (1, Some(5)) { (_, Some(0..9)) => 1, (2, Some(10..)) => 2, _ => 3 }"]),
+        [gap]
+    );
+    for fine in [
+        "0..9 => 0, 9..=20 => 1, _ => 2",
+        "0..9 => 0, 10..=20 => 1, 9 => 3, _ => 2",
+        "0..9 => 0, 11..=20 => 1, _ => 2",
+        "0..9 => 0, _ => 2",
+    ] {
+        assert_eq!(run("Int", fine), ["f : fn(Int) -> Int"], "{fine}");
+    }
+    // The numbers are of the type matched.
+    assert!(run("U8", "0..=300 => 0, _ => 1")[0].starts_with("type error: 300 does not fit in a U8"));
+    assert_eq!(
+        run("Char", "1..=3 => 0, _ => 1"),
+        ["type error: the pattern 1 is an Int, but this matches a Char"]
+    );
+    assert_eq!(
+        run("U8", "'a'..='é' => 0, _ => 1"),
+        ["type error: 'é' is more than one byte, so it is not a U8: only an ASCII character can be one"]
+    );
+    for (pattern, error) in [
+        (
+            "'0'..'9'",
+            "'0'..'9' leaves out its last character: write '0'..='9' (characters take only ..=)",
+        ),
+        ("5..5", "nothing is in 5..5: a range goes from low to high"),
+        (
+            "'z'..='a'",
+            "nothing is in 'z'..='a': a range goes from low to high",
+        ),
+        (
+            "0..='9'",
+            "a range is between two numbers, or between two characters",
+        ),
+        ("1..=", "expected the end of the range, after ..="),
+        ("..", "expected where the range starts or ends"),
+    ] {
+        let found = run("Int", &format!("{pattern} => 0, _ => 1"));
+        assert!(found[0].contains(error), "{pattern}: {found:?}");
+    }
+}
+
+#[test]
+fn an_arm_has_a_guard() {
+    let run = |code: &str| eval(&[&format!("fn f(o: Option<Int>) -> Int {{ match o {{ {code} }} }}")]);
+    assert_eq!(
+        run("Some(n) if n > 3 => n, Some(_) | None => 0"),
+        ["f : fn(Option<Int>) -> Int"]
+    );
+    // It may be false, so its arm covers nothing for sure.
+    assert_eq!(
+        run("Some(n) if n > 3 => n, None => 0"),
+        ["type error: this match does not cover Some(_): add an arm for it"]
+    );
+    assert_eq!(
+        run("Some(n) if n => n, _ => 0"),
+        ["type error: the condition of this arm should be Bool, not Int"]
+    );
+    // It only looks at what the pattern names; what it moves of the rest is
+    // gone for the arms after it.
+    let eat = "fn eat(own f: File) -> Bool { f.name == \"\" }";
+    let moved = eval(&[
+        FILE,
+        eat,
+        "fn f(own a: File) -> Int { match a { b if eat(b) => 1, _ => 2 } }",
+    ]);
+    assert!(moved[0].starts_with("type error: b "), "{moved:?}");
+    assert_eq!(
+        eval(&[
+            FILE,
+            eat,
+            "fn f(n: Int, own a: File) -> Bool { match n { 1 if eat(a) => true, _ => eat(a) } }"
+        ]),
+        ["type error: a was moved on line 1, so it cannot be used after that"]
+    );
+    assert_eq!(
+        eval(&[
+            FILE,
+            eat,
+            "fn f(n: Int, own a: File) -> Bool { match n { 1 if n > 2 => eat(a), _ => eat(a) } }"
+        ]),
+        ["f : fn(Int, File) -> Bool"]
+    );
+}
+
+#[test]
 fn what_never_ends_does_not_undo_a_move() {
     for (code, want) in [
         (

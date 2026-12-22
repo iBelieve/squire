@@ -50,8 +50,8 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
 
 fn number_of_calls(arg: Str) -> Result<Int, Str> {
     match arg.parse_int() {
-        Ok(n) => if n > 0 { Ok(n) } else { Err("not a number of calls: {arg}") },
-        Err(_) => Err("not a number of calls: {arg}"),
+        Ok(n) if n > 0 => Ok(n),
+        Ok(_) | Err(_) => Err("not a number of calls: {arg}"),
     }
 }
 

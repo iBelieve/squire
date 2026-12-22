@@ -325,6 +325,7 @@ impl Size {
                 self.expr(subject)?;
                 arms.iter().try_for_each(|arm| {
                     self.pattern(&arm.pattern)?;
+                    self.all(arm.guard.as_ref())?;
                     self.expr(&arm.body)
                 })
             }

@@ -1978,13 +1978,18 @@ impl FnGen {
                     let next = self.open(I::Block(BlockType::Empty));
                     self.scopes.push(Vec::new());
                     self.frames.push(Vec::new());
+                    let mut unbound = Vec::new();
                     self.chosen(c, taken, i, next, |f, c| {
-                        let unbound =
+                        unbound =
                             f.match_pattern(c, &arm.pattern, s, &subject_ty, lends, false, Some(next))?;
-                        // Resources the pattern does not name end here;
-                        // those it names are the arm's.
-                        f.drop_unbound(c, &unbound)
+                        Ok(())
                     })?;
+                    if let Some(guard) = &arm.guard {
+                        self.guard(c, guard, s, &subject_ty, lends, next)?;
+                    }
+                    // Resources the pattern does not name end here; those
+                    // it names are the arm's.
+                    self.resumable(c, false, None, |f, c| f.drop_unbound(c, &unbound))?;
                     let body = self.take(c, &arm.body);
                     self.scopes.pop();
                     body?;
@@ -2011,6 +2016,36 @@ impl FnGen {
             false => self.take(c, subject)?,
         }
         Ok(lends)
+    }
+
+    /// The guard of a match's arm whose pattern fits: go to `next` if it is
+    /// false. It only looks at what the pattern names; until it is true,
+    /// the value matched, in the local `s`, is whole and the match's.
+    fn guard(&mut self, c: &mut Compiler, guard: &Expr, s: u32, ty: &Ty, lends: bool, next: u32) -> Gen {
+        note(|| "expr match with a guard".into());
+        let sites = self.can_suspend() && self.has_sites(c, guard);
+        if sites {
+            note(|| "expr match with a guard that suspends".into());
+        }
+        let names = self.scopes.last().expect("the arm's").iter();
+        let named: Vec<u32> = names
+            .filter_map(|(_, binding)| match binding {
+                Binding::Local(local) if !self.lent.contains(local) => Some(*local),
+                _ => None,
+            })
+            .collect();
+        self.lent.extend(&named);
+        let mut whole = Vec::new();
+        if !lends && c.checker.affine(ty) {
+            whole.push((s, ty.clone()));
+        }
+        let owned = std::mem::replace(self.frames.last_mut().expect("the arm's"), whole);
+        self.resumable(c, sites, Some(ValType::I32), |f, c| f.expr(c, guard))?;
+        self.emit(I::I32Eqz);
+        self.br_if(next);
+        *self.frames.last_mut().expect("the arm's") = owned;
+        named.iter().for_each(|local| _ = self.lent.remove(local));
+        Ok(())
     }
 
     /// One round of a `while let`, in a scope and a frame of its own: match
@@ -2532,6 +2567,30 @@ impl FnGen {
                 self.emit(I::LocalGet(s));
                 self.emit(I::I32Const(*ch as i32));
                 self.emit(I::I32Ne);
+                self.br_if(fail);
+            }
+            Pattern::Range(range) => {
+                // Within the range if as far from its start as it is long,
+                // or less: one test, unsigned.
+                let number = ty.width();
+                if number.is_some() && range.chars {
+                    note(|| "pattern range of characters for a U8".into());
+                }
+                let (min, max) = number.map_or((0, i128::from(u32::from(char::MAX))), |w| (w.min(), w.max()));
+                let start = range.start.unwrap_or(min);
+                let length = range.last().unwrap_or(max) - start;
+                self.emit(I::LocalGet(s));
+                if number.is_some() {
+                    self.emit(I::I64Const(ints::repr(start)));
+                    self.emit(I::I64Sub);
+                    self.emit(I::I64Const(ints::repr(length)));
+                    self.emit(I::I64GtU);
+                } else {
+                    self.emit(I::I32Const(start as i32));
+                    self.emit(I::I32Sub);
+                    self.emit(I::I32Const(length as i32));
+                    self.emit(I::I32GtU);
+                }
                 self.br_if(fail);
             }
             Pattern::Bool(b) => {

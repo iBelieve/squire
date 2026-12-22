@@ -1618,6 +1618,26 @@ impl Interp {
                 let line = self.line.get();
                 for arm in arms {
                     if let Some((scope, unbound)) = self.fits(&arm.pattern, &subject, lends, env) {
+                        if let Some(guard) = &arm.guard {
+                            self.line.set(arm.pos.line);
+                            // The guard only looks at what the pattern names.
+                            let names = scope.vars.borrow().iter().map(|(n, _)| n.clone()).collect();
+                            let lent = scope.lent.replace(names);
+                            let passes = self.truth(guard, &Some(scope.clone())).await;
+                            scope.lent.replace(lent);
+                            self.line.set(line);
+                            match passes {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                // Leaving ends the value matched.
+                                Err(flow) => {
+                                    return Err(match lends {
+                                        true => flow,
+                                        false => self.abandon(flow, vec![subject]),
+                                    });
+                                }
+                            }
+                        }
                         drop(subject);
                         self.drop_all(unbound)?;
                         self.line.set(arm.pos.line);
@@ -1797,6 +1817,10 @@ impl Interp {
                     }
                     true
                 })
+            }
+            (Pattern::Range(range), Value::Char(c)) => range.contains(u32::from(*c).into()),
+            (Pattern::Range(range), value @ (Value::Int(_) | Value::Sized(..))) => {
+                value.int().is_some_and(|(_, n)| range.contains(n))
             }
             (Pattern::Str(s), Value::Str(t)) => s == t,
             (Pattern::Bool(b), Value::Bool(c)) => b == c,

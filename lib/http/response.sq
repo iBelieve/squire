@@ -273,12 +273,8 @@ fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
     }
     let parts = line.split(" ")
     self.status = match parts.get(1).unwrap_or("").parse_int() {
-        Ok(status) => if status >= 100 && status <= 999 {
-            status
-        } else {
-            return Err("a bad status line: {line}")
-        },
-        Err(_) => return Err("a bad status line: {line}")
+        Ok(status) if status >= 100 && status <= 999 => status,
+        Ok(_) | Err(_) => return Err("a bad status line: {line}"),
     }
     // An older server closes it, unless asked not to.
     self.open = parts[0] == "HTTP/1.1"
@@ -346,8 +342,8 @@ fn ResponseReader.body_kind(self) -> Result<Next, Str> {
     }
     match find(self.headers, "content-length") {
         Some(length) => match length.parse_int() {
-            Ok(n) => if n >= 0 { Ok(Sized(n)) } else { Err("a bad Content-Length: {length}") },
-            Err(_) => Err("a bad Content-Length: {length}"),
+            Ok(n) if n >= 0 => Ok(Sized(n)),
+            Ok(_) | Err(_) => Err("a bad Content-Length: {length}"),
         },
         None => {
             self.open = false
