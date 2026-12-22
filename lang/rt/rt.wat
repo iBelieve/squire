@@ -101,25 +101,24 @@
     (field $number i64)))
   ;; What writes a Stream (`src/compile/stream.rs`): how to run its code,
   ;; until it is done, and what that was passed.
-  (rec
-    (type $writer_fn (func (param (ref null $writer))))
-    (type $writer (struct
-      (field $run (mut (ref null $writer_fn)))
-      (field $args (mut anyref))
-      ;; What it gave last: an item (a number in a box), or as it ended, its
-      ;; Result.
-      (field $given (mut anyref))
-      ;; Whether its reader left: then it returns where it yielded.
-      (field $stopped (mut i32))
-      ;; Whether it started, and whether it suspended to yield an item.
-      (field $started (mut i32))
-      (field $yielded (mut i32))
-      ;; Its frames and its fields replaced, while its code does not run: it
-      ;; has the running task's place for them as it does.
-      (field $frames (mut (ref null $frames)))
-      (field $n (mut i32))
-      (field $owed (mut (ref null $owed_list)))
-      (field $owed_len (mut i32)))))
+  (type $writer (struct
+    (field $run (mut funcref))
+    (field $args (mut anyref))
+    ;; What it gave last: an item (a number in a box), or as it ended, its
+    ;; Result.
+    (field $given (mut anyref))
+    ;; Whether its reader left: then it returns where it yielded.
+    (field $stopped (mut i32))
+    ;; Whether it started, and whether it suspended to yield an item.
+    (field $started (mut i32))
+    (field $yielded (mut i32))
+    ;; Its frames and its fields replaced, while its code does not run: it
+    ;; has the running task's place for them as it does.
+    (field $frames (mut (ref null $frames)))
+    (field $n (mut i32))
+    (field $owed (mut (ref null $owed_list)))
+    (field $owed_len (mut i32))))
+  (type $writer_fn (func (param (ref null $writer))))
   (type $open_calls (array (mut (ref null $call))))
   ;; The type of the `run` export, which the component model lifts: it must
   ;; be in a recursion group of its own (the program's types share one).
@@ -1640,7 +1639,7 @@
   ;; item, and only it unwinds: its reader goes on. When it waits for
   ;; something else, its reader waits with it, and both unwind.
   (func $writer_new (param $run funcref) (param $args anyref) (result (ref null $writer))
-    (struct.new $writer (ref.cast (ref null $writer_fn) (local.get $run)) (local.get $args) (ref.null any)
+    (struct.new $writer (local.get $run) (local.get $args) (ref.null any)
       (i32.const 0) (i32.const 0) (i32.const 0)
       (ref.null $frames) (i32.const 0) (ref.null $owed_list) (i32.const 0)))
 
@@ -1677,7 +1676,8 @@
     (block $ran
       (block $failed (result (ref null $bytes))
         (try_table (catch $fail $failed)
-          (call_ref $writer_fn (local.get $w) (struct.get $writer $run (local.get $w))))
+          (call_ref $writer_fn (local.get $w)
+            (ref.cast (ref $writer_fn) (struct.get $writer $run (local.get $w)))))
         (br $ran))
       (local.set $message)
       (call $swap_writer (local.get $w))
@@ -1687,7 +1687,7 @@
       (then
         (if (struct.get $writer $yielded (local.get $w)) (then (global.set $mode (i32.const 0))))
         (return (struct.get $writer $yielded (local.get $w)))))
-    (struct.set $writer $run (local.get $w) (ref.null $writer_fn))
+    (struct.set $writer $run (local.get $w) (ref.null func))
     (struct.set $writer $args (local.get $w) (ref.null any))
     (i32.const 0))
 
