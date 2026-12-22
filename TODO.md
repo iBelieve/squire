@@ -28,6 +28,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give Option and Result the usual methods, such as `is_err` and `is_some`, and lists `sort_by`.
 - Let a resource and an enum's case have the same name in a service. An interface can have both, but no service can then provide it.
 - Let a line start with an operator, such as `&&`.
+- Use `is` in the parser (`lang/parser`) and the prelude, which have matches that only give `true` or `false`. The seed that reads them does not know `is` yet: it takes a new one (`tools/seed.sh`).
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Order tuples and records with `<`, and sort by them.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
