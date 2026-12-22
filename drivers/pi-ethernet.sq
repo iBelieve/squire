@@ -1,0 +1,57 @@
+// The driver of the Raspberry Pi 4's Ethernet port, written in Squire: an
+// ordinary untrusted component.
+//
+// The kernel runs the network controller itself (crates/genet), because
+// the controller's registers hold the addresses it reads and writes in
+// memory, and because the kernel sends its log through it. What is left is
+// to serve the card's frames (`squire:nic/card` in wit/nic.wit) as
+// `squire:ethernet/link` (system/ethernet.sq) does, for the network stack
+// (components/netstack).
+package squire:pi-ethernet@0.1.0
+use squire:nic/Card for "dt:brcm,bcm2711-genet-v5"
+
+// The longest `arrival` waits, whatever it is asked.
+let MAX_WAIT_NS = u64(100_000_000)
+
+let mac_address = Card.mac()
+
+// Whether an `arrival` is waiting.
+var is_waiting = false
+
+print("Ethernet driver ready: MAC {mac_text()}, {link_text()}")
+
+provide squire:ethernet/Link {
+    fn mac() -> Result<Bytes, Str> {
+        Ok(mac_address)
+    }
+
+    fn send(frame: Bytes) -> Result<Bool, Str> {
+        Card.send(frame)
+    }
+
+    fn receive() -> Result<List<Bytes>, Str> {
+        Ok(Card.receive())
+    }
+
+    fn arrival(timeout_ns: U64) -> Result<Nil, Str> {
+        // The kernel takes one wait at a time. There is another only if a
+        // caller went while it waited, and then not for long.
+        if !is_waiting {
+            is_waiting = true
+            await Card.arrival(min(timeout_ns, MAX_WAIT_NS))
+            is_waiting = false
+        }
+        Ok(nil)
+    }
+}
+
+fn mac_text() -> Str {
+    list(mac_address).iter().map(fn(b) { b.hex() }).to_list().join(":")
+}
+
+fn link_text() -> Str {
+    match Card.link() {
+        Some(speed) => speed,
+        None => "no link yet",
+    }
+}

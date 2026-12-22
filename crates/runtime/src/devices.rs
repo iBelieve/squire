@@ -3,7 +3,8 @@
 //! composition graph links to the device, or a virtio device, as
 //! `squire:virtio/device` (`wit/virtio.wit`) hands it out, with the kernel
 //! in charge of its queues and memory (see [`crate::virtio`]). Or a USB
-//! host controller, as `squire:usb/host` (see [`crate::usb`]).
+//! host controller, as `squire:usb/host` (see [`crate::usb`]), or a
+//! network card, as `squire:nic/card` (see [`crate::nic`]).
 //!
 //! The platform says which devices there are ([`Platform::devices`]) and
 //! does the actual register access and interrupt masking ([`DeviceIo`],
@@ -17,8 +18,10 @@
 
 use crate::capabilities::named_imports::squire::hw::device;
 use crate::capabilities::squire::hw::{irq, mmio};
+use crate::nic::NetworkCard;
 use crate::{Guest, Platform};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -88,6 +91,9 @@ pub enum Kind {
         /// Where its rings and the data of its transfers go.
         dma: &'static dyn Dma,
     },
+    /// A network card, through `squire:nic/card`: the kernel drives it, and
+    /// the driver gets frames in and out.
+    NetworkCard(&'static dyn NetworkCard),
 }
 
 /// A device that a driver can be given.
@@ -131,6 +137,7 @@ impl Device {
             Kind::Registers { .. } => crate::DEVICE,
             Kind::Virtio { .. } => crate::VIRTIO_DEVICE,
             Kind::Usb { .. } => crate::USB_HOST,
+            Kind::NetworkCard(_) => crate::NETWORK_CARD,
         }
     }
 
@@ -166,7 +173,9 @@ impl Device {
     fn io(&self) -> Result<&'static dyn DeviceIo> {
         match self.kind {
             Kind::Registers { io, .. } => Ok(io),
-            Kind::Virtio { .. } | Kind::Usb { .. } => bail!("{} has no registers for its driver", self.name),
+            Kind::Virtio { .. } | Kind::Usb { .. } | Kind::NetworkCard(_) => {
+                bail!("{} has no registers for its driver", self.name)
+            }
         }
     }
 
@@ -193,9 +202,40 @@ impl Device {
     }
 }
 
+/// A wait for a device's interrupt under way. When it ends, or the driver
+/// goes, the line is masked: nobody listens to it.
+pub(crate) struct Waiting {
+    device: &'static Device,
+    waiting: Arc<AtomicBool>,
+}
+
+impl Waiting {
+    /// Fails if there is one for the device: two would mask the line for
+    /// each other.
+    pub(crate) fn start(device: &'static Device, waiting: Arc<AtomicBool>) -> Result<Self> {
+        if waiting.swap(true, Ordering::AcqRel) {
+            bail!("a wait for {} is under way already", device.name);
+        }
+        Ok(Waiting { device, waiting })
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.device.interrupt.mask();
+        self.waiting.store(false, Ordering::Release);
+    }
+}
+
 /// Whether `interface` is one that a device provides ([`Device::interface`]).
 pub(crate) fn is_a_device(interface: &str) -> bool {
-    [crate::DEVICE, crate::VIRTIO_DEVICE, crate::USB_HOST].contains(&interface)
+    [
+        crate::DEVICE,
+        crate::VIRTIO_DEVICE,
+        crate::USB_HOST,
+        crate::NETWORK_CARD,
+    ]
+    .contains(&interface)
 }
 
 /// The interfaces of the resources that `interface`, a device's (see
@@ -221,6 +261,8 @@ pub struct Claim {
     pub(crate) session: Option<Session>,
     /// The USB controller, likewise.
     pub(crate) controller: Option<Controller>,
+    /// Whether a wait for its interrupt is under way.
+    pub(crate) waiting: Arc<AtomicBool>,
 }
 
 impl Claim {
@@ -241,6 +283,7 @@ impl Claim {
             platform,
             session: None,
             controller: None,
+            waiting: Arc::default(),
         })
     }
 }

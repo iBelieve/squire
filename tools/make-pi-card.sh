@@ -7,6 +7,12 @@
 #
 #   tools/make-pi-card.sh [out.img]
 #
+# SQUIRE_CMDLINE has options for the kernel (kernel/src/main.rs lists them);
+# they are in cmdline.txt on the card. With "log-to-network
+# restart-from-network watchdog", tools/pi-log.py shows the kernel's log on
+# another computer on the same network, and can restart the board: only for a
+# network where everyone may do that.
+#
 # The default image is target/pi/squire-pi4.img. Prints the image's path on
 # the last line. Needs mtools (in Ubuntu and Homebrew), and what
 # tools/build-image.sh needs.
@@ -46,6 +52,8 @@ dtoverlay=disable-bt
 enable_uart=1
 EOF
 
+echo "${SQUIRE_CMDLINE:-}" >"$work/cmdline.txt"
+
 # One partition, 1 MiB into the card.
 rm -f "$out"
 python3 - "$out" <<'PY'
@@ -65,6 +73,6 @@ with open(sys.argv[1], "wb") as card:
 PY
 partition="$out@@1M"
 mformat -i "$partition" -F -c 8 -H 2048 -T $(((512 << 20) / 512)) -h 255 -s 63 -v SQUIRE ::
-mcopy -i "$partition" -s "$root/target/pi/firmware"/* "$work/kernel8.img" "$work/config.txt" ::/
+mcopy -i "$partition" -s "$root/target/pi/firmware"/* "$work"/{kernel8.img,config.txt,cmdline.txt} ::/
 mcopy -i "$partition" "$boot_image" ::/squire.img
 echo "$out"

@@ -1393,7 +1393,8 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     _ => None,
                 };
                 if let Some(method) = method.filter(|m| c.fns.contains_key(m)) {
-                    let func = c.instance(&method, vec![], vec![])?;
+                    let args = c.type_args(&method, &Ty::func(vec![ty.clone()], Ty::Nil));
+                    let func = c.instance(&method, args, vec![])?;
                     let first = f.local(reference(rt::ty::bytes));
                     f.guarded(c, first, |f| {
                         f.emit(I::LocalGet(v));

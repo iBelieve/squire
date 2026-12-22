@@ -23,6 +23,7 @@ wit_bindgen::generate!({
         "../../wit/clock.wit",
         "../../wit/virtio.wit",
         "../../wit/usb.wit",
+        "../../wit/nic.wit",
         "../../wit/gen/squire-random.wit",
         "../../wit/wasi/clocks.wit",
         "../../wit/wasi/random.wit",

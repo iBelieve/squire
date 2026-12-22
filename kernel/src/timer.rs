@@ -57,4 +57,5 @@ pub fn handle_irq() {
     write_sysreg!(cntv_cval_el0, deadline);
     TICKS.fetch_add(1, Ordering::Relaxed);
     crate::wasm::tick();
+    crate::network::tick();
 }

@@ -1,0 +1,42 @@
+package squire:nic@0.1.0;
+
+/// A network card, as the kernel hands it to its driver: init's graph links
+/// this import to the kernel with the card's name (`card <- kernel
+/// ethernet`). It is for cards that read and write memory by addresses in
+/// their own registers, where a driver that could write those could reach
+/// all of memory: the kernel drives the card, and frames go in and out as
+/// copies. (Virtio cards have `squire:virtio/device`.)
+///
+/// The kernel uses the card too: with `log-to-network` on its command line,
+/// it sends its log out as broadcasts, from before any driver starts.
+///
+/// The import says which card it is for, by its device tree ID:
+/// `@external-id("dt:brcm,bcm2711-genet-v5")` in WIT, `use squire:nic/Card
+/// for "dt:brcm,bcm2711-genet-v5"` in Squire. The next line has the Squire
+/// compiler refuse an import without an ID:
+///
+/// needs-id: dt:brcm,bcm2711-genet-v5
+interface card {
+  /// Its MAC address: 6 bytes.
+  mac: func() -> list<u8>;
+
+  /// The link's speed, such as `1000 Mbit/s, full duplex`. None if no cable
+  /// is connected, or its two ends have not agreed on a speed yet, which
+  /// takes a few seconds.
+  link: func() -> option<string>;
+
+  /// Send one Ethernet frame: destination and source address, type and
+  /// payload, without the checksum. 14 to 1514 bytes. Gives whether the card
+  /// took it: if there is no link yet, or no room, try again a little later.
+  send: func(frame: list<u8>) -> result<bool, string>;
+
+  /// Frames that arrived since the last call, oldest first, at most 16,
+  /// without waiting for any. Of the frames that nobody takes for long, the
+  /// oldest are dropped.
+  receive: func() -> list<list<u8>>;
+
+  /// Wait until `receive` has a frame, for `timeout-ns` nanoseconds at most.
+  /// An async function, so the driver's own other tasks run meanwhile. Traps
+  /// if another one for the same card is under way.
+  arrival: async func(timeout-ns: u64);
+}

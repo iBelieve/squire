@@ -52,9 +52,9 @@ step "unit tests of the Squire code"
 cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/lexer lang/packages/geometry lang/packages/text
 
 if cargo +nightly miri --version >/dev/null 2>&1; then
-    step "kernel, scheduler, USB and virtio unit tests under Miri"
+    step "kernel, scheduler, Ethernet, USB and virtio unit tests under Miri"
     (cd kernel && cargo +nightly miri test --lib --target "$host")
-    cargo +nightly miri test -p squire-sched -p squire-usb -p squire-virtio
+    cargo +nightly miri test -p squire-sched -p squire-genet -p squire-usb -p squire-virtio
 else
     step "skipping Miri (rustup +nightly component add miri)"
 fi

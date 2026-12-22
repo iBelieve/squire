@@ -61,6 +61,16 @@ pub struct Pcie {
     pub intid: u32,
 }
 
+/// The Raspberry Pi 4's Ethernet controller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ethernet {
+    pub registers: Range<usize>,
+    /// Its interrupt's ID at the GIC.
+    pub intid: u32,
+    /// The board's MAC address, which its firmware puts in the tree.
+    pub mac: Option<[u8; 6]>,
+}
+
 impl Pcie {
     /// Where the USB controller's registers can be: the window's first
     /// MiB, where the kernel puts them. They take less.
@@ -92,9 +102,16 @@ pub struct Machine {
     /// The registers of the mailbox to a Raspberry Pi's firmware.
     pub firmware_mailbox: Option<Range<usize>>,
     pub pcie: Option<Pcie>,
+    pub ethernet: Option<Ethernet>,
+    /// The registers of a Raspberry Pi 4's random number generator. (The tree
+    /// does not say which interrupt it has.)
+    pub rng: Option<Range<usize>>,
+    /// The registers of a Raspberry Pi's power manager, which has a
+    /// watchdog.
+    pub power_manager: Option<Range<usize>>,
     /// Memory for the devices that do not see what is in the CPU's caches
-    /// (those behind `pcie`), so it is mapped without caching. It is not in
-    /// `ram`.
+    /// (`ethernet`, and those behind `pcie`), so it is mapped without
+    /// caching. It is not in `ram`.
     pub uncached: Option<Range<usize>>,
     tree: Tree<'static>,
 }
@@ -193,6 +210,13 @@ impl Machine {
                 .find_compatible(&["brcm,bcm2835-mbox"])
                 .and_then(|node| registers(&tree, node, 0)),
             pcie: pcie(&tree),
+            ethernet: ethernet(&tree),
+            rng: tree
+                .find_compatible(&["brcm,bcm2711-rng200"])
+                .and_then(|node| registers(&tree, node, 0)),
+            power_manager: tree
+                .find_compatible(&["brcm,bcm2835-pm-wdt"])
+                .and_then(|node| registers(&tree, node, 0)),
             uncached: None,
             tree,
         }
@@ -202,7 +226,7 @@ impl Machine {
     /// device that needs it. `len` is a power of two, and `kernel` is where
     /// the kernel is.
     pub fn set_uncached_apart(&mut self, kernel: Range<usize>, len: usize) {
-        if self.pcie.is_none() {
+        if self.pcie.is_none() && self.ethernet.is_none() {
             return;
         }
         let mut taken = self.reserved.clone();
@@ -245,6 +269,9 @@ impl Machine {
             .chain(self.firmware_mailbox.clone())
             .chain(self.pcie.iter().map(|p| p.registers.clone()))
             .chain(self.pcie.iter().map(Pcie::usb_registers))
+            .chain(self.ethernet.iter().map(|e| e.registers.clone()))
+            .chain(self.rng.clone())
+            .chain(self.power_manager.clone())
             .chain(self.power_button.iter().map(|b| b.registers.clone()))
             .chain(self.virtio_slots().map(|s| s.registers))
         {
@@ -339,6 +366,17 @@ fn pcie(tree: &Tree<'static>) -> Option<Pcie> {
         window: window..window.checked_add(len)?,
         window_target: number(ranges, 1, 2)?,
         intid,
+    })
+}
+
+fn ethernet(tree: &Tree<'static>) -> Option<Ethernet> {
+    let node = tree.find_compatible(&["brcm,bcm2711-genet-v5"])?;
+    let mac = node.property("local-mac-address");
+    Some(Ethernet {
+        registers: registers(tree, node, 0)?,
+        intid: gic_intid(node)?,
+        // All zeros until the firmware fills it in.
+        mac: mac.and_then(|p| p.value.try_into().ok()).filter(|m| *m != [0; 6]),
     })
 }
 
@@ -494,6 +532,14 @@ mod tests {
                     t.cells("reg", &[0x7e20_1000, 0x200]);
                     t.cells("interrupts", &[0, 121, 4]).text("status", "okay");
                 });
+                t.node("watchdog@7e100000", |t| {
+                    t.text("compatible", "brcm,bcm2711-pm\0brcm,bcm2835-pm-wdt");
+                    t.cells("reg", &[0x7e10_0000, 0x114, 0x7e00_a000, 0x24]);
+                });
+                t.node("rng@7e104000", |t| {
+                    t.text("compatible", "brcm,bcm2711-rng200");
+                    t.cells("reg", &[0x7e10_4000, 0x28]);
+                });
                 t.node("interrupt-controller@40041000", |t| {
                     t.text("compatible", "arm,gic-400");
                     t.cells("reg", &[0x4004_1000, 0x1000, 0x4004_2000, 0x2000]);
@@ -510,6 +556,12 @@ mod tests {
                         "interrupt-map",
                         &[0, 0, 0, 1, 1, 0, 143, 4, 0, 0, 0, 2, 1, 0, 144, 4],
                     );
+                });
+                t.node("ethernet@7d580000", |t| {
+                    t.text("compatible", "brcm,bcm2711-genet-v5");
+                    t.cells("reg", &[0, 0x7d58_0000, 0, 0x1_0000]);
+                    t.cells("interrupts", &[0, 157, 4, 0, 158, 4]);
+                    t.prop("local-mac-address", &[0xdc, 0xa6, 0x32, 1, 2, 3]);
                 });
             });
             // One node with two regions, the upper one first.
@@ -561,6 +613,16 @@ mod tests {
         assert_eq!((machine.psci, machine.rtc.clone()), (None, None));
         assert_eq!(machine.power_button, None);
         assert_eq!(machine.firmware_mailbox, Some(0xfe00_b880..0xfe00_b8c0));
+        assert_eq!(
+            machine.ethernet,
+            Some(Ethernet {
+                registers: 0xfd58_0000..0xfd59_0000,
+                intid: 189,
+                mac: Some([0xdc, 0xa6, 0x32, 1, 2, 3]),
+            })
+        );
+        assert_eq!(machine.rng, Some(0xfe10_4000..0xfe10_4028));
+        assert_eq!(machine.power_manager, Some(0xfe10_0000..0xfe10_0114));
         assert_eq!(machine.virtio_slots().count(), 0);
         assert_eq!(
             machine.device_memory(0x20_0000).as_slice(),

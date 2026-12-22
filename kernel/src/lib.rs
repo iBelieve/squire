@@ -12,6 +12,7 @@ pub mod cmdline;
 pub mod console;
 pub mod devicetree;
 pub mod machine;
+pub mod netlog;
 pub mod paging;
 pub mod ranges;
 pub mod terminal;

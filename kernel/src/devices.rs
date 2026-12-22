@@ -13,11 +13,12 @@
 //! drives the transport and owns their queues (`squire-virtio`), with DMA
 //! memory from the frame allocator ([`FrameDma`]).
 //!
-//! And a Raspberry Pi 4's USB controller, `usb` (`pcie.rs` finds it), which
-//! the kernel drives too (`squire-usb`).
+//! And on a Raspberry Pi 4, its USB controller, `usb` (`pcie.rs` finds it),
+//! and its Ethernet port, `ethernet` (`network.rs`), which the kernel drives
+//! too, and the registers of its random number generator, `rng`.
 
 use crate::uncached::UncachedDma;
-use crate::{frame, gic, output, pcie};
+use crate::{frame, gic, network, output, pcie};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
@@ -64,6 +65,54 @@ static PL011_REGISTERS: [Register; 4] = [
     },
 ];
 
+/// What the driver of the Raspberry Pi 4's random number generator may
+/// touch: turn it on, and read how much it made and the numbers. Not its
+/// reset, or the clock it cannot do without.
+static RNG_REGISTERS: [Register; 5] = [
+    Register {
+        offset: 0x00, // control
+        read: true,
+        write: 0x1f_ffff,
+    },
+    Register {
+        offset: 0x0c, // bits so far
+        read: true,
+        write: 0,
+    },
+    Register {
+        offset: 0x10, // bits to throw away at the start
+        read: false,
+        write: u32::MAX,
+    },
+    Register {
+        offset: 0x20, // the next word
+        read: true,
+        write: 0,
+    },
+    Register {
+        offset: 0x24, // how many words wait
+        read: true,
+        write: 0,
+    },
+];
+
+/// The random number generator, whose registers start here.
+struct RngRegisters(usize);
+
+impl DeviceIo for RngRegisters {
+    fn read32(&self, offset: u32) -> u32 {
+        // SAFETY: `offset` is one of RNG_REGISTERS (squire-runtime checks
+        // before calling), in the generator's MMIO region.
+        unsafe { read_volatile((self.0 + offset as usize) as *const u32) }
+    }
+
+    fn write32(&self, offset: u32, value: u32) {
+        // SAFETY: as in `read32`, and `value` only has bits that
+        // RNG_REGISTERS lets the driver write.
+        unsafe { write_volatile((self.0 + offset as usize) as *mut u32, value) }
+    }
+}
+
 /// The PL011 UART, whose registers start here.
 struct Pl011(usize);
 
@@ -100,6 +149,15 @@ impl Interrupt for GicLine {
     }
 }
 
+/// For a device whose interrupt is not used.
+struct NoLine;
+
+impl Interrupt for NoLine {
+    fn unmask(&self) {}
+
+    fn mask(&self) {}
+}
+
 /// `byte`, if the driver may send it to the terminal: printable ASCII and
 /// what a line editor needs (CR, LF, backspace, tab). Anything else,
 /// escape sequences above all, which could move the cursor over the
@@ -127,7 +185,7 @@ fn uart_device(uart: &Uart, signal: &'static Signal) -> &'static Device {
     )))
 }
 
-/// Every device, for init: the UART, the virtio devices, the USB controller.
+/// Every device, for init.
 static DEVICES: Once<Vec<&'static Device>> = Once::new();
 
 /// The devices' interrupts, and the signal each raises.
@@ -211,7 +269,8 @@ unsafe impl Dma for FrameDma {
 
 /// Find the devices init can hand out: the UART, the virtio devices in the
 /// device tree that a driver component may have (see
-/// [`squire_virtio::driver_may_have`]), and the USB controller. Call once, with the heap up.
+/// [`squire_virtio::driver_may_have`]), and a Raspberry Pi 4's own. Call once, with
+/// the heap up.
 pub fn init(machine: &Machine) {
     let mut devices: Vec<&'static Device> = Vec::new();
     let mut irqs: Vec<(u32, &'static Signal)> = Vec::new();
@@ -269,6 +328,35 @@ pub fn init(machine: &Machine) {
         println!("virtio: {} at {:#x}, interrupt {}", device.name, base, slot.intid);
         devices.push(device);
         irqs.push((slot.intid, signal));
+    }
+    if let Some(rng) = &machine.rng {
+        devices.push(Box::leak(Box::new(Device::new(
+            "rng",
+            &["dt:brcm,bcm2711-rng200"],
+            Kind::Registers {
+                registers: &RNG_REGISTERS,
+                io: Box::leak(Box::new(RngRegisters(rng.start))),
+            },
+            &NoLine,
+            Box::leak(Box::new(Signal::new())),
+        ))));
+    }
+    if let Some(ethernet) = &machine.ethernet {
+        match network::init(ethernet) {
+            Ok(()) => {
+                println!("ethernet: a port, interrupt {}", ethernet.intid);
+                let signal = Box::leak(Box::new(Signal::new()));
+                devices.push(Box::leak(Box::new(Device::new(
+                    "ethernet",
+                    &["dt:brcm,bcm2711-genet-v5"],
+                    Kind::NetworkCard(&network::SharedPort),
+                    Box::leak(Box::new(GicLine(ethernet.intid))),
+                    signal,
+                ))));
+                irqs.push((ethernet.intid, signal));
+            }
+            Err(e) => println!("ethernet: {e}"),
+        }
     }
     if let Some(pcie) = &machine.pcie {
         match pcie::init(machine, pcie) {

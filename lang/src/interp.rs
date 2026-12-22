@@ -7,8 +7,8 @@
 //! stack bounded.
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, Stmt, StmtKind,
-    Target, TypeBody, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Pattern, Piece, Stmt,
+    StmtKind, Target, TypeBody, UnOp, resource_args,
 };
 use crate::builtins;
 use crate::check::built_in_case;
@@ -59,14 +59,25 @@ pub struct Scope {
     /// A function's parameters that borrow a resource for the call: the
     /// caller still owns them, so they are not dropped when it returns.
     lent: RefCell<Vec<Rc<str>>>,
+    /// The type parameters (as bits) of the function this is in that stand
+    /// for resources in this call of it.
+    resources: u64,
     parent: Option<Env>,
 }
 
 impl Scope {
     fn new(parent: Option<Env>) -> Env {
+        let resources = resources_in(&parent);
+        Scope::of_call(parent, resources)
+    }
+
+    /// The scope of a call where the type parameters `resources` stand for
+    /// resources.
+    fn of_call(parent: Option<Env>, resources: u64) -> Env {
         Rc::new(Scope {
             vars: RefCell::new(Vec::new()),
             lent: RefCell::new(Vec::new()),
+            resources,
             parent,
         })
     }
@@ -849,7 +860,8 @@ impl Interp {
                 Value::Object(object) if object.resource => {
                     let method = format!("{}.drop", object.name);
                     if let Some(f) = self.global(&method) {
-                        let dropped = self.call_once(&f, vec![Value::Object(object.clone())]);
+                        let this = vec![Value::Object(object.clone())];
+                        let dropped = self.call_once(&f, this, object.resources);
                         if first.is_ok() {
                             first = dropped.map(drop);
                         }
@@ -1148,22 +1160,33 @@ impl Interp {
         let mut running = self.start_iter(it)?;
         while let Some(item) = running.next(self).await {
             let item = item?;
+            // The round owns its item, unless it moves it on.
             let scope = Scope::new(env.clone());
-            scope.lent.borrow_mut().push(name.clone());
             scope.define(name, item);
+            let scope = Some(scope);
             self.steps.set(self.steps.get() + 1);
-            let ended = match self.block(body, &Some(scope)).await {
+            let mut ended = match self.block(body, &scope).await {
                 Ok(value) => self.drop_value(value),
-                Err(Flow::Continue) => Ok(()),
+                Err(flow) => Err(flow),
+            };
+            if !matches!(ended, Err(Flow::Error(_)))
+                && let Some(scope) = &scope
+                && let Err(e) = self.drop_scope(scope)
+            {
+                ended = Err(e);
+            }
+            match ended {
+                Ok(()) | Err(Flow::Continue) => {}
                 Err(Flow::Break) => {
                     running.stop(self).await?;
                     break;
                 }
-                Err(flow) => Err(flow),
-            };
-            if let Err(flow) = ended {
-                running.stop(self).await?;
-                return Err(flow);
+                // Nothing drops once the program failed.
+                Err(Flow::Error(e)) => return Err(Flow::Error(e)),
+                Err(flow) => {
+                    running.stop(self).await?;
+                    return Err(flow);
+                }
             }
         }
         Ok(Value::Nil)
@@ -1189,9 +1212,9 @@ impl Interp {
         let Some(args) = it.args.borrow_mut().take() else {
             return self.fail("this Iter was used already".into());
         };
-        let f = it.f.clone();
+        let (f, resources) = (it.f.clone(), it.resources);
         Ok(Running {
-            run: Box::pin(async move { self.generate(f, args).await }),
+            run: Box::pin(async move { self.generate(f, args, resources).await }),
             slot: Rc::default(),
             done: false,
         })
@@ -1200,8 +1223,8 @@ impl Interp {
     /// Run the function `f` of an Iter: what it yields goes to the loop
     /// using the Iter. One that does not yield hands on the Iter it
     /// returns.
-    async fn generate(&self, f: Value, args: Vec<Value>) -> Eval {
-        let value = self.apply_now(&f, args).await?;
+    async fn generate(&self, f: Value, args: Vec<Value>, resources: u64) -> Eval {
+        let value = self.apply_now(&f, args, resources).await?;
         if let Value::Iter(inner) = value {
             let mut inner = self.start_iter(&inner)?;
             while let Some(item) = inner.next(self).await {
@@ -1337,7 +1360,7 @@ impl Interp {
                         Err(flow) => return Err(self.abandon(flow, values)),
                     }
                 }
-                Value::list_of(values, owns.get())
+                Value::list_of(values, owns.get().given(resources_in(env)))
             }
             Expr::Tuple(parts) => {
                 let mut values = Vec::with_capacity(parts.len());
@@ -1543,14 +1566,14 @@ impl Interp {
                 }
                 Value::str(&text)
             }
-            Expr::Record(name, fields, base, defaults) => {
+            Expr::Record(name, fields, base, filled) => {
                 let case_fields = self.types.case_fields.get(name);
                 let order = case_fields
                     .or_else(|| self.types.records.get(name))
                     .cloned()
                     .unwrap_or_else(|| Rc::new([]));
                 let mut values: Vec<Option<Value>> = vec![None; order.len()];
-                for (field, expr) in fields.iter().chain(defaults.get().into_iter().flatten()) {
+                for (field, expr) in fields.iter().chain(Filled::defaults(filled)) {
                     let value = match self.take(expr, env).await {
                         Ok(value) => value,
                         Err(flow) => {
@@ -1589,6 +1612,9 @@ impl Interp {
                         name: name.clone(),
                         fields: RefCell::new(out.into()),
                         resource: self.types.resources.contains(name),
+                        resources: filled
+                            .get()
+                            .map_or(0, |filled| resource_args(&filled.resources, resources_in(env))),
                     }))
                 } else {
                     Value::record(name.clone(), out.into())
@@ -1693,16 +1719,17 @@ impl Interp {
     async fn eval_call(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
             Expr::Call(callee, args, new) => {
+                let resources = args.resources(resources_in(env));
                 let args: Vec<&Expr> = args.all().into_iter().map(|a| &a.node).collect();
                 let new = new.borrow().clone();
                 if let Some(f) = new {
-                    return self.call_global(&f, &args, env).await;
+                    return self.call_global(&f, &args, resources, env).await;
                 }
                 match &callee.node {
-                    Expr::Var(name) => self.call_named(name, &args, env).await?,
+                    Expr::Var(name) => self.call_named(name, &args, resources, env).await?,
                     callee => {
                         let f = self.expr(callee, env).await?;
-                        self.call_value(&f, &args, env).await?
+                        self.call_value(&f, &args, 0, env).await?
                     }
                 }
             }
@@ -1717,6 +1744,7 @@ impl Interp {
                 // What the checker chose: a later method of the same name
                 // does not change what this code calls.
                 let chosen = chosen.borrow().clone();
+                let resources = args.resources(resources_in(env));
                 let args = args.all();
                 let mut all: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
                 if !matches!(chosen, Callee::Static(_)) {
@@ -1724,7 +1752,9 @@ impl Interp {
                 }
                 all.extend(args.iter().map(|a| &a.node));
                 match chosen {
-                    Callee::Method(f) | Callee::Static(f) => self.call_global(&f, &all, env).await?,
+                    Callee::Method(f) | Callee::Static(f) => {
+                        self.call_global(&f, &all, resources, env).await?
+                    }
                     Callee::Builtin => {
                         let (values, temps) = self.args_for(&all, |i| builtins::owns(name, i), env).await?;
                         let value = self.call_builtin(name, values).await?;
@@ -1740,7 +1770,7 @@ impl Interp {
                             None => return self.fail(format!("a function has no method {name}")),
                         };
                         let value = match self.global(&method) {
-                            Some(f) => self.apply(&f, values).await?,
+                            Some(f) => self.apply(&f, values, 0).await?,
                             None => return self.fail(format!("no method {method}")),
                         };
                         self.drop_all(temps)?;
@@ -1910,9 +1940,9 @@ impl Interp {
         }
     }
 
-    async fn call_named(&self, name: &str, args: &[&Expr], env: &Option<Env>) -> Eval {
+    async fn call_named(&self, name: &str, args: &[&Expr], resources: u64, env: &Option<Env>) -> Eval {
         match self.lookup(name, env) {
-            Some(f) => self.call_value(&f, args, env).await,
+            Some(f) => self.call_value(&f, args, resources, env).await,
             None => self.call_unbound(name, args, env).await,
         }
     }
@@ -1995,22 +2025,22 @@ impl Interp {
     /// Call the method `name`, which the syntax being run stands for.
     async fn call_method(&self, name: &str, args: Vec<Value>) -> Eval {
         match self.global(name) {
-            Some(f) => Box::pin(self.apply(&f, args)).await,
+            Some(f) => Box::pin(self.apply(&f, args, 0)).await,
             None => self.fail(format!("no method {name}")),
         }
     }
 
     /// Call the global function `name`.
-    async fn call_global(&self, name: &str, args: &[&Expr], env: &Option<Env>) -> Eval {
+    async fn call_global(&self, name: &str, args: &[&Expr], resources: u64, env: &Option<Env>) -> Eval {
         match self.global(name) {
-            Some(f) => self.call_value(&f, args, env).await,
+            Some(f) => self.call_value(&f, args, resources, env).await,
             None => self.fail(format!("no function {name}")),
         }
     }
 
     /// Call the function `f` with `args`, moving them into its `own`
     /// parameters and lending them to the rest.
-    async fn call_value(&self, f: &Value, args: &[&Expr], env: &Option<Env>) -> Eval {
+    async fn call_value(&self, f: &Value, args: &[&Expr], resources: u64, env: &Option<Env>) -> Eval {
         let def = match f {
             Value::Fn(closure) => Some(closure.def.clone()),
             _ => None,
@@ -2019,7 +2049,7 @@ impl Interp {
         let (values, temps) = self
             .args_for(args, |i| params.get(i).is_some_and(|p| p.own), env)
             .await?;
-        let value = self.apply(f, values).await?;
+        let value = self.apply(f, values, resources).await?;
         self.drop_all(temps)?;
         Ok(value)
     }
@@ -2077,8 +2107,8 @@ impl Interp {
 
     /// Call the function `f`, which cannot suspend (the checker made
     /// sure): a `drop` method.
-    fn call_once(&self, f: &Value, args: Vec<Value>) -> Eval {
-        let mut call = pin!(self.apply(f, args));
+    fn call_once(&self, f: &Value, args: Vec<Value>, resources: u64) -> Eval {
+        let mut call = pin!(self.apply(f, args, resources));
         match call.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(value) => value,
             Poll::Pending => self.fail("a drop method suspended".into()),
@@ -2087,20 +2117,24 @@ impl Interp {
 
     /// Call the function `f`. One whose result is an Iter makes it, and
     /// runs as it is used.
-    async fn apply(&self, f: &Value, args: Vec<Value>) -> Eval {
+    ///
+    /// In this call, its type parameters `resources` (as bits) stand for
+    /// resources.
+    async fn apply(&self, f: &Value, args: Vec<Value>, resources: u64) -> Eval {
         if let Value::Fn(closure) = f
             && makes_iter(&closure.def)
         {
             return Ok(Value::Iter(Rc::new(IterCall {
                 f: f.clone(),
                 args: RefCell::new(Some(args)),
+                resources,
             })));
         }
-        self.apply_now(f, args).await
+        self.apply_now(f, args, resources).await
     }
 
     /// Run the function `f`'s code.
-    async fn apply_now(&self, f: &Value, args: Vec<Value>) -> Eval {
+    async fn apply_now(&self, f: &Value, args: Vec<Value>, resources: u64) -> Eval {
         let Value::Fn(f) = f else {
             return self.fail("only functions can be called".into());
         };
@@ -2112,7 +2146,9 @@ impl Interp {
                 args.len()
             ));
         }
-        let scope = Scope::new(f.env.clone());
+        // A function made in another's code is in that call still.
+        let resources = resources | resources_in(&f.env);
+        let scope = Scope::of_call(f.env.clone(), resources);
         for (param, arg) in def.params.iter().zip(args) {
             if !param.own {
                 scope.lent.borrow_mut().push(param.name.clone());
@@ -2369,6 +2405,12 @@ fn closure(def: &Rc<FnDef>, env: Option<Env>) -> Value {
     }))
 }
 
+/// The type parameters (as bits) that stand for resources in the code of
+/// `env`.
+fn resources_in(env: &Option<Env>) -> u64 {
+    env.as_ref().map_or(0, |scope| scope.resources)
+}
+
 /// Whether `name` is a local variable in `env` that owns its value: not
 /// a global, and not lent to the function.
 fn is_owned(name: &str, env: &Option<Env>) -> bool {
@@ -2585,7 +2627,7 @@ impl Interp {
             self.opened.set(self.opened.get() + 1);
             open.push(Some(Open {
                 number: self.opened.get(),
-                call: Box::pin(self.apply(f, args.clone())),
+                call: Box::pin(self.apply(f, args.clone(), 0)),
                 started: false,
                 tasks: Tasks::default(),
                 saved: Saved::default(),
@@ -2754,7 +2796,7 @@ impl Interp {
                 id
             };
             self.switch(id);
-            let mut call: Fut<'_, Eval> = Box::pin(async move { self.apply(&f, Vec::new()).await });
+            let mut call: Fut<'_, Eval> = Box::pin(async move { self.apply(&f, Vec::new(), 0).await });
             let mut kid = Kid {
                 id,
                 call: None,

@@ -102,7 +102,7 @@ jobs:
       - name: scheduler
         run: cargo +nightly miri test -p squire-sched
       - name: virtqueues and DMA buffers
-        run: cargo +nightly miri test -p squire-usb -p squire-virtio
+        run: cargo +nightly miri test -p squire-genet -p squire-usb -p squire-virtio
 
   deny:
     name: cargo deny

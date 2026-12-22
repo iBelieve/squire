@@ -306,9 +306,11 @@ mod tests {
             "components/todo.sq",
             "system/tests/todo-client.sq",
             "system/shell",
+            "system/store",
             "apps/hello.sq",
             "apps/beat.sq",
             "apps/spinner.sq",
+            "system/init",
             "apps/ping.sq",
             "apps/fetch",
             "components/http",
@@ -318,6 +320,8 @@ mod tests {
             "drivers/virtio-net.sq",
             "drivers/virtio-blk.sq",
             "drivers/usb-keyboard.sq",
+            "drivers/pi-ethernet.sq",
+            "drivers/pi-rng.sq",
         ] {
             let source = load(&repo().join(file)).unwrap();
             let (_, _, desc, names) =
