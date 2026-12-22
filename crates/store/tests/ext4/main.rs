@@ -257,17 +257,6 @@ impl Judges {
         );
         path
     }
-
-    fn debugfs(&self, disk: &Path, command: &str) {
-        let out = Command::new(&self.debugfs)
-            .args(["-w", "-R", command])
-            .arg(disk)
-            .output()
-            .unwrap();
-        // It exits with 0 whatever happens, and says its version on stderr.
-        let said = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(said.lines().count(), 1, "debugfs {command}: {said}");
-    }
 }
 
 /// Change up to 20 bytes of `disk`, in some of `sectors`.

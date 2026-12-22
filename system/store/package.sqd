@@ -1,0 +1,5 @@
+// The store: folders, files and the compile cache, on the disk (main.sq).
+package: "squire:store@0.1.0"
+
+library ext4 { path: "../../lib/ext4" }
+library sha256 { path: "../../lib/sha256" }

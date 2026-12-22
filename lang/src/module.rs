@@ -84,8 +84,8 @@
 //! function and `WallClock` as a type, and a WIT record `item` or variant
 //! `shape` is a Squire `record Item` or `enum Shape`, its cases
 //! capitalized too. WIT's integers are Squire's sized integers, checked as
-//! they cross (see [`crate::abi`]); tuples and flags are not supported
-//! yet.
+//! they cross (see [`crate::abi`]), and a WIT `tuple<string, u32>` is a
+//! `(Str, U32)`; flags are not supported yet.
 //!
 //! Resources cross both ways. One the world imports is a Squire resource
 //! (`Tally`) holding its handle, which only generated code sees: its
@@ -951,6 +951,7 @@ impl Descriptor {
                 };
                 Ty::result(or_nil(ok), or_nil(err))
             }
+            Tuple(parts) => Ty::tuple(parts.iter().map(|t| self.squire_type(t)).collect()),
             Named(i) | Own(i) | Borrow(i) => Ty::named(self.types[*i as usize].name(), vec![]),
         }
     }
@@ -971,6 +972,7 @@ impl Descriptor {
         match ty {
             AbiType::List(t) | AbiType::Option(t) => self.holds(t, is),
             AbiType::Result(a, b) => [a, b].into_iter().flatten().any(|t| self.holds(t, is)),
+            AbiType::Tuple(parts) => parts.iter().any(|t| self.holds(t, is)),
             AbiType::Named(i) => match &self.types[*i as usize] {
                 TypeDef::Record { fields, .. } => fields.iter().any(|(_, t)| self.holds(t, is)),
                 TypeDef::Enum { cases, .. } => cases
@@ -990,6 +992,7 @@ impl Descriptor {
             match ty {
                 AbiType::List(t) | AbiType::Option(t) => names(t, index),
                 AbiType::Result(a, b) => [a, b].into_iter().flatten().any(|t| names(t, index)),
+                AbiType::Tuple(parts) => parts.iter().any(|t| names(t, index)),
                 AbiType::Named(i) => *i == index,
                 _ => false,
             }

@@ -1317,6 +1317,13 @@ impl Types<'_> {
                         let err = r.err.as_ref().map(|t| self.abi(t).map(Box::new)).transpose()?;
                         return Ok(AbiType::Result(ok, err));
                     }
+                    TypeDefKind::Tuple(t) if t.types.len() < 2 => {
+                        return Err("a Squire tuple has two parts or more, so Squire modules cannot use WIT's shorter ones".into());
+                    }
+                    TypeDefKind::Tuple(t) => {
+                        let parts = t.types.iter().map(|t| self.abi(t));
+                        return Ok(AbiType::Tuple(parts.collect::<Result<_, _>>()?));
+                    }
                     TypeDefKind::Record(r) => TypeDef::Record {
                         name: name()?,
                         fields: r
