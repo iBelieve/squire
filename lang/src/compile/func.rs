@@ -544,7 +544,7 @@ impl FnGen {
                 // As the interpreter's `run_top`: the fields it replaced
                 // drop, then what it made.
                 if c.resources {
-                    f.settle(c, Owed::Deferred, None);
+                    f.settle(c, None);
                 }
                 if let Some((local, ty)) = made {
                     f.emit(I::LocalGet(local));
@@ -564,7 +564,8 @@ impl FnGen {
     pub fn drop_globals(&mut self, c: &mut Compiler) -> Gen {
         let first = self.local(reference(rt::ty::bytes));
         let settle = helpers::settle(c, Owed::Retired);
-        self.emit(I::I32Const(0));
+        let len = helpers::owed_len(c, Owed::Retired);
+        self.emit(I::GlobalGet(len));
         self.emit(I::Call(settle));
         self.emit(I::LocalSet(first));
         let mut held: Vec<(Rc<str>, u32, Ty)> = c
@@ -697,14 +698,14 @@ impl FnGen {
         self.emit(I::LocalGet(mark));
         self.emit(I::I32Ne);
         self.open(I::If(BlockType::Empty));
-        self.settle(c, Owed::Deferred, Some(mark));
+        self.settle(c, Some(mark));
         self.close();
     }
 
-    /// Drop what the list `which` owes past the mark in the local `mark`
-    /// (or 0), throwing the first failure.
-    pub(super) fn settle(&mut self, c: &mut Compiler, which: Owed, mark: Option<u32>) {
-        let settle = helpers::settle(c, which);
+    /// Drop the fields replaced past the mark in the local `mark` (or 0),
+    /// throwing the first failure.
+    fn settle(&mut self, c: &mut Compiler, mark: Option<u32>) {
+        let settle = helpers::settle(c, Owed::Deferred);
         match mark {
             Some(mark) => self.emit(I::LocalGet(mark)),
             None => self.emit(I::I32Const(0)),

@@ -222,7 +222,7 @@ impl Session {
                 self.checker.restore(saved_types);
                 (self.interp.globals, self.interp.types) = saved_values;
                 self.interp.start();
-                *self.interp.retired.get_mut() = doomed;
+                doomed.into_iter().for_each(|old| self.interp.retire(old));
                 let dropped = self.interp.finish();
                 out.append(self.interp.output.get_mut());
                 if let Err(e) = dropped {

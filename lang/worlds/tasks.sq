@@ -1,6 +1,6 @@
 // An async export runs tasks: they yield to each other, wait on an async
 // import, and the call returns when all of them are done. While one waits
-// for the import, the others run.
+// for the import, the others run, and so do the component's other calls.
 world test:abi/tasks
 
 var calls = 0
@@ -97,4 +97,52 @@ fn fails() -> U32 {
         none[0]
     }])
     got[0]
+}
+
+fn later(names: List<Str>, after: U32) -> List<Str> {
+    let back = await Waiter.fetch(names, after)
+    print("later: {back}")
+    back
+}
+
+resource Lamp { name: Str }
+
+fn Lamp.drop(self) { print("{self.name} is out") }
+
+var lamp = Lamp { name: "red" }
+
+fn lit(lamp: Lamp, ticks: U32) -> Str {
+    print("{lamp.name} glows")
+    await Waiter.rest(ticks)
+    print("{lamp.name} glowed")
+    lamp.name
+}
+
+fn glow(ticks: U32) -> Str { await lit(lamp, ticks) }
+
+// While a call lends the old lamp to a task, it is not out yet.
+fn swap(name: Str) { lamp = Lamp { name: name } }
+
+resource Holder { var lamp: Lamp }
+
+fn Holder.swap(self, name: Str) { self.lamp = Lamp { name: name } }
+
+let holder = Holder { lamp: Lamp { name: "old" } }
+
+fn glow_held(ticks: U32) -> Str { await lit(holder.lamp, ticks) }
+
+fn swap_held(name: Str) { holder.swap(name) }
+
+var raised = false
+
+fn until_raised() {
+    while !raised {
+        await yield_now()
+    }
+    print("it is raised")
+}
+
+fn raise() {
+    print("raising")
+    raised = true
 }
