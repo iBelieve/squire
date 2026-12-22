@@ -66,7 +66,7 @@ pub const DEVICE_TARGET: &str = "aarch64-unknown-none";
 
 /// The Wasmtime version that the workspace pins (`Cargo.toml`). Part of
 /// [`Tier::fingerprint`]; a unit test in `tools/mkimage` keeps it in step.
-pub const WASMTIME_VERSION: &str = "51.0.1";
+pub const WASMTIME_VERSION: &str = "52.0.0";
 
 /// What kind of code a component is compiled to. See the crate docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
