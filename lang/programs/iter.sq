@@ -343,6 +343,12 @@ for x in grows.iter() {
     grows.push(x)
 }
 print(grows)
+for part in grows.chunks(3) {
+    print(part)
+    grows[1] = 9
+    let _ = grows.pop()
+}
+print(grows)
 ---
 // Chunks: of Bytes as Bytes, of any Iter as lists; the last may be short.
 let b = bytes("abcdefg")
@@ -355,6 +361,8 @@ print([].iter().chunks(2).map(fn(c) { c.len() }).sum())
 for part in b.iter().map(fn(x) { u32(x) }).chunks(2) {
     print(part)
 }
+// Many chunks of many bytes: each costs what it copies.
+print(bytes(262144).chunks(16).count())
 // Each chunk is new: what is done to one stays there.
 var kept = []
 for part in ["a", "b", "c"].iter().chunks(2) {

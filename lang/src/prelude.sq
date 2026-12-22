@@ -58,10 +58,12 @@ fn Bytes.iter(self) -> Iter<U8> {
 // The bytes n at a time, each chunk new Bytes; the last has what is left.
 fn Bytes.chunks(self, n: Int) -> Iter<Bytes> {
     assert(n > 0, "chunks of {n} bytes: ask for at least 1")
+    // As iter does, go through the bytes as they are now.
+    let all = bytes(self)
     var at = 0
-    while at < self.len() {
-        let end = if n < self.len() - at { at + n } else { self.len() }
-        yield self.slice(at, end)
+    while at < all.len() {
+        let end = if n < all.len() - at { at + n } else { all.len() }
+        yield all.slice(at, end)
         at = end
     }
 }
