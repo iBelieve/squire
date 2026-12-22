@@ -1,0 +1,45 @@
+// Beat, written in Squire: two timers at once in one component (milestone
+// 6).
+//
+// It waits on the kernel's timer with `wait_for`, an async function of the
+// component model, as in WASI 0.3. It runs two loops at once inside the
+// component, a tick every 300 ms and a tock every 500 ms: while one waits,
+// the other can run, so the ticks and tocks interleave (tick, tock, tick,
+// tick, tock, tick) instead of one loop running after the other.
+//
+// Its first argument after its name is how many ticks to beat (default 4);
+// it beats half as many tocks.
+
+use squire:clock/Timer
+
+let millisecond: U64 = 1000000
+
+// Print `what` and a count `times` times, waiting `period` nanoseconds
+// before each.
+fn every(period: U64, what: Str, times: Int) {
+    for i in 1..times + 1 {
+        await Timer.wait_for(period)
+        print("{what} {i}")
+    }
+}
+
+fn ticks_asked(arg: Str) -> Result<Int, Str> {
+    match arg.parse_int() {
+        Ok(n) => Ok(n),
+        Err(_) => Err("not a number of ticks: {arg}")
+    }
+}
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    var ticks = 4
+    if args.len() > 1 {
+        ticks = ticks_asked(args[1])?
+    }
+    let tocks = ticks / 2
+    await at_once([
+        fn() { await every(u64(300) * millisecond, "tick", ticks) },
+        fn() { await every(u64(500) * millisecond, "tock", tocks) }
+    ])
+    print("{ticks} ticks and {tocks} tocks, at the same time")
+    Ok(nil)
+}

@@ -42,6 +42,7 @@ use crate::types::{Bounds, Eff, Scheme, Ty, Width};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::ops::Range;
 use std::rc::Rc;
 
 /// Why a program does not type-check.
@@ -100,6 +101,10 @@ pub struct Global {
     /// For a function, which parameters are `own`: it takes those
     /// resources for good.
     pub owns: Rc<[bool]>,
+    /// For a function, the parameter whose Bytes it changes, if any.
+    pub changes: Option<usize>,
+    /// Whether its type's byte layout gives it.
+    pub layout: bool,
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -387,6 +392,8 @@ struct Local {
     /// An `own` parameter: the function owns what it holds, so a list in
     /// it may change.
     own: bool,
+    /// A parameter whose Bytes the function changes for its caller.
+    changes: bool,
     /// The list (or Bytes) in it is lent: a plain parameter's, or an item
     /// of a list that can change. It cannot change here, but it may
     /// change later through another name, so it cannot be kept.
@@ -433,7 +440,7 @@ struct LoopMoves {
     outside: usize,
     /// What was moved as it started.
     before: Moved,
-    /// What was moved where a `break` leaves it.
+    /// What was moved where it can end.
     at_breaks: Moved,
 }
 
@@ -456,6 +463,7 @@ impl Local {
             used: false,
             changed: false,
             own: false,
+            changes: false,
             lends_list: None,
             captured: None,
             uses_lent: None,
@@ -557,9 +565,9 @@ struct Site {
 
 #[derive(Default)]
 pub struct Checker {
-    /// Whether code may call [`crate::module::HOST`]: only the code a
-    /// module generates for its imports (see [`crate::module`]).
-    pub allow_host: bool,
+    /// The lines whose code may call [`crate::module::HOST`]: only the code
+    /// a module generates for its imports (see [`crate::module`]).
+    pub host_lines: Range<u32>,
     /// Types recorded for the compiler, if it asked: what this input
     /// recorded is solved and added to `recorded` when the input checks.
     recording: Option<(Recorded, Recorded)>,
@@ -1276,6 +1284,8 @@ impl Checker {
                             uses: BTreeSet::new(),
                             static_fn: false,
                             owns: Rc::new([]),
+                            changes: None,
+                            layout: false,
                         },
                     );
                 }
@@ -1379,7 +1389,9 @@ impl Checker {
                 effects: global.scheme.effects,
             };
             if let Some(old) = saved.globals.get(name)
-                && (old.scheme != scheme || old.owns != global.owns)
+                && (old.scheme != scheme
+                    || old.owns != global.owns
+                    || (global.changes.is_some() && old.changes.is_none()))
             {
                 let def = program
                     .stmts
@@ -1410,10 +1422,12 @@ impl Checker {
                 }
                 if !users.is_empty() {
                     self.pos = program.stmts[def].pos;
-                    let change = if old.scheme == scheme {
+                    let change = if old.scheme != scheme {
+                        format!("would change type from {} to {scheme}", old.scheme)
+                    } else if old.owns != global.owns {
                         "would take its own parameters differently".to_string()
                     } else {
-                        format!("would change type from {} to {scheme}", old.scheme)
+                        "would change the Bytes it is given".to_string()
                     };
                     return Err(format!(
                         "{name} {change}, but {} {} it: redefine {} too, in the same input{}",
@@ -1465,6 +1479,7 @@ impl Checker {
                 .iter()
                 .filter(|(user, g)| {
                     !defined.contains(*user)
+                        && !self.removed.contains(*user)
                         && changed
                             .iter()
                             .any(|name| g.uses.contains(name) || g.scheme.mentions(name))
@@ -1492,7 +1507,7 @@ impl Checker {
                 ));
             }
         }
-        // A method an impl lost goes only if nothing uses it.
+        // A method an impl or a byte layout lost goes only if nothing uses it.
         for name in self.removed.clone() {
             if defined.contains(&name) {
                 continue;
@@ -1500,7 +1515,9 @@ impl Checker {
             let mut users: Vec<String> = saved
                 .globals
                 .iter()
-                .filter(|(user, g)| g.uses.contains(&name) && !defined.contains(*user))
+                .filter(|(user, g)| {
+                    g.uses.contains(&name) && !defined.contains(*user) && !self.removed.contains(*user)
+                })
                 .map(|(user, _)| user_name(user))
                 .collect();
             users.extend(trait_users(&name));
@@ -1512,11 +1529,22 @@ impl Checker {
                 let line = program
                     .stmts
                     .iter()
-                    .find(|s| matches!(&s.kind, StmtKind::Impl(def) if name.starts_with(&format!("{}.", def.target))))
+                    .find(|s| {
+                        let ty = match &s.kind {
+                            StmtKind::Impl(def) => &def.target,
+                            StmtKind::Type(def) => &def.name,
+                            _ => return false,
+                        };
+                        name.starts_with(&format!("{ty}."))
+                    })
                     .map_or(self.pos, |s| s.pos);
                 self.pos = line;
+                let why = match saved.globals.get(&name) {
+                    Some(global) if global.layout => "its type no longer having a byte layout",
+                    _ => "its trait no longer having it",
+                };
                 return Err(format!(
-                    "{name} would go, its trait no longer having it, but {} {} it: redefine {} too, in the same input",
+                    "{name} would go, {why}, but {} {} it: redefine {} too, in the same input",
                     users.join(", "),
                     if users.len() == 1 { "uses" } else { "use" },
                     if users.len() == 1 { "it" } else { "them" },
@@ -2658,6 +2686,8 @@ impl Checker {
                         uses: BTreeSet::new(),
                         static_fn: false,
                         owns: Rc::new([]),
+                        changes: None,
+                        layout: false,
                     },
                 );
             }
@@ -2888,6 +2918,8 @@ impl Checker {
                     let global = self.globals.get_mut(name).expect("defined");
                     global.static_fn = def.is_static();
                     global.owns = def.params.iter().map(|p| p.own).collect();
+                    global.changes = def.params.iter().position(|p| p.changes);
+                    global.layout = def.layout;
                 } else if def.params.iter().any(|p| p.own) {
                     return Err("only top-level functions take own parameters".into());
                 }
@@ -3409,6 +3441,8 @@ impl Checker {
                     uses,
                     static_fn: false,
                     owns: Rc::new([]),
+                    changes: None,
+                    layout: false,
                 },
             );
         }
@@ -3505,6 +3539,20 @@ impl Checker {
                 );
             }
             let name = &def.name;
+            // What an earlier byte layout gave it goes: a new one gives it
+            // again.
+            let prefix = format!("{name}.");
+            let given = |global: &str, g: &Global| g.layout && global.starts_with(&prefix);
+            let stale: Vec<Rc<str>> = self
+                .globals
+                .iter()
+                .filter(|(global, g)| given(global, g))
+                .map(|(global, _)| global.clone())
+                .collect();
+            for global in stale {
+                self.globals.remove(&global);
+                self.removed.insert(global);
+            }
             // (The prelude defines Map and Set, the first time.)
             let in_use = COLLECTIONS.contains(&own_name(name)) && self.types.contains_key(own_name(name));
             if BUILT_IN_TYPES.contains(&own_name(name)) || in_use {
@@ -3584,7 +3632,7 @@ impl Checker {
                     .map(|(f, _)| f)
                     .collect(),
             };
-            if !self.allow_host
+            if !self.host_lines.contains(&def.pos.line)
                 && let Some(field) = fields.iter().find(|f| f.starts_with("__"))
             {
                 return Err(format!(
@@ -4330,16 +4378,24 @@ impl Checker {
 
     /// Check a loop's body: it must not move what was defined outside it,
     /// which it would move again the next time round.
-    /// `endless` is a loop only a `break` ends (`while true`).
-    fn loop_body(&mut self, endless: bool, body: impl FnOnce(&mut Self) -> Checked<()>) -> Checked<()> {
+    /// `head` runs each time round too, but a break or continue in it is
+    /// the loop's around this one. `body`, given what `head` gives, notes
+    /// where the loop can end ([`Self::loop_can_end`]).
+    fn loop_body<T>(
+        &mut self,
+        head: impl FnOnce(&mut Self) -> Checked<T>,
+        body: impl FnOnce(&mut Self, T) -> Checked<()>,
+    ) -> Checked<()> {
+        let before = self.moved.clone();
+        let head = head(self)?;
         // A continue goes round again from where it is, and a break
         // leaves from there: noted there.
         self.loops_moved.push(LoopMoves {
             outside: self.scopes.len(),
-            before: self.moved.clone(),
+            before,
             at_breaks: Moved::new(),
         });
-        let result = body(self);
+        let result = body(self, head);
         let LoopMoves {
             outside,
             before,
@@ -4350,15 +4406,23 @@ impl Checker {
         if !self.diverges {
             self.not_moved_again(outside, &before)?;
         }
-        // What follows runs after a break, or once the loop is done:
-        // before a first time round, or after a last (which moved no
-        // more, as just checked).
+        // What follows runs from where the loop ended.
         self.moved = at_breaks;
-        if !endless {
-            add_moves(&mut self.moved, before);
-        }
         self.diverges = false;
         Ok(())
+    }
+
+    /// The loop being checked can end here, by a `break` or as its head is
+    /// done: what is moved now is moved after it.
+    fn loop_can_end(&mut self) {
+        let moved = self.moved.clone();
+        if let Some(this) = self.loops_moved.last_mut() {
+            let outside = this.outside;
+            add_moves(
+                &mut this.at_breaks,
+                moved.into_iter().filter(|((depth, _), _)| *depth < outside),
+            );
+        }
     }
 
     /// Fail if something defined outside a loop (scopes below `outside`)
@@ -5094,18 +5158,13 @@ impl Checker {
                 // What was moved here is moved when the loop goes round
                 // again (continue), or after it (break); the code after
                 // this branch runs only if it was not taken.
-                let moved = self.moved.clone();
                 if let StmtKind::Continue = stmt {
                     if let Some(LoopMoves { outside, before, .. }) = self.loops_moved.last() {
                         let (outside, before) = (*outside, before.clone());
                         self.not_moved_again(outside, &before)?;
                     }
-                } else if let Some(this) = self.loops_moved.last_mut() {
-                    let outside = this.outside;
-                    add_moves(
-                        &mut this.at_breaks,
-                        moved.into_iter().filter(|((depth, _), _)| *depth < outside),
-                    );
+                } else {
+                    self.loop_can_end();
                 }
                 self.diverges = true;
                 Ok(self.fresh())
@@ -5193,6 +5252,7 @@ impl Checker {
             }
             let mut local = Local::new(ty.clone(), Kind::Let, !param.own, line);
             local.own = param.own;
+            local.changes = param.changes;
             if !param.own {
                 local.lends_list = Some(Lender::Caller);
             }
@@ -5575,10 +5635,33 @@ impl Checker {
             Expr::While(cond, body) => {
                 // The condition runs again each time round, like the body.
                 let endless = matches!(cond.node, Expr::Bool(true));
-                self.loop_body(endless, |c| {
-                    c.expect(cond, &Ty::Bool, "the condition")?;
-                    let ty = c.in_loop(|c| c.block(body))?;
-                    c.block_value_unused(body, &ty)
+                self.loop_body(
+                    |c| c.expect(cond, &Ty::Bool, "the condition"),
+                    |c, _| {
+                        if !endless {
+                            c.loop_can_end();
+                        }
+                        let ty = c.in_loop(|c| c.block(body))?;
+                        c.block_value_unused(body, &ty)
+                    },
+                )?;
+                Ty::Nil
+            }
+            Expr::WhileLet(pattern, value, body) => {
+                self.loop_body(|c| c.subject(value), |c, (ty, lends)| {
+                    c.loop_can_end();
+                    c.matched(pattern, pattern.pos, value, &ty, lends, "this while let", |c| {
+                        let ty = c.in_loop(|c| c.block(body))?;
+                        c.block_value_unused(body, &ty)
+                    })?;
+                    if c.missing(&[&pattern.node], &ty).is_none() {
+                        c.pos = pattern.pos;
+                        return Err(format!(
+                            "this pattern fits every {}, so the while let would never end: use while true, with a let in it",
+                            c.display(&ty)
+                        ));
+                    }
+                    Ok(())
                 })?;
                 Ty::Nil
             }
@@ -5635,26 +5718,30 @@ impl Checker {
                 let mut local = Local::new(item, Kind::Let, owns, self.pos);
                 local.lends_list = lends_list;
                 scope.insert(name.clone(), local);
-                self.loop_body(false, |c| {
-                    let pushed = lent_place.is_some();
-                    if let Some(path) = lent_place {
-                        c.lent_places.push((path, "this loop"));
-                    }
-                    let walking = walked.is_some();
-                    c.walked.extend(walked);
-                    c.scopes.push(scope);
-                    let body = c
-                        .in_loop(|c| c.block(body))
-                        .and_then(|ty| c.block_value_unused(body, &ty));
-                    c.pop_scope(body.is_ok());
-                    if walking {
-                        c.walked.pop();
-                    }
-                    if pushed {
-                        c.lent_places.pop();
-                    }
-                    body
-                })?;
+                self.loop_body(
+                    |_| Ok(()),
+                    |c, ()| {
+                        c.loop_can_end();
+                        let pushed = lent_place.is_some();
+                        if let Some(path) = lent_place {
+                            c.lent_places.push((path, "this loop"));
+                        }
+                        let walking = walked.is_some();
+                        c.walked.extend(walked);
+                        c.scopes.push(scope);
+                        let body = c
+                            .in_loop(|c| c.block(body))
+                            .and_then(|ty| c.block_value_unused(body, &ty));
+                        c.pop_scope(body.is_ok());
+                        if walking {
+                            c.walked.pop();
+                        }
+                        if pushed {
+                            c.lent_places.pop();
+                        }
+                        body
+                    },
+                )?;
                 Ty::Nil
             }
             Expr::Fn(def) => {
@@ -5701,45 +5788,16 @@ impl Checker {
             }
             Expr::Field(base, field) => self.field(base, field)?,
             Expr::Match(subject, arms) => {
-                let subject_ty = self.expr(subject)?;
-                // A match on a field, a global or a lent variable only
-                // looks: what it names is lent to the arm. Otherwise it
-                // takes the subject.
-                let lends = match &subject.node {
-                    Expr::Var(name) => self.local_at(name).is_none_or(|(_, local)| local.lent),
-                    expr => is_place(expr),
-                };
-                if !lends {
-                    self.consume(subject, &subject_ty)?;
-                }
+                let (subject_ty, lends) = self.subject(subject)?;
                 let result = self.fresh();
                 let tys = self.branches(arms.len(), |c, i| {
                     let arm = &arms[i];
-                    c.pos = arm.pos;
-                    c.scopes.push(HashMap::new());
-                    // Its resource must stay put while the arm has it.
-                    let lent_place = match lends && c.affine(&subject_ty) {
-                        true => place_path(subject),
-                        false => None,
-                    };
-                    let pushed = lent_place.is_some();
-                    if let Some(path) = lent_place {
-                        c.lent_places.push((path, "this match's arm"));
-                    }
-                    let ty = c.pattern(&arm.pattern, &subject_ty).and_then(|()| {
-                        if lends {
-                            let scope = c.scopes.last_mut().expect("the arm's");
-                            scope.values_mut().for_each(|local| local.lent = true);
-                        }
+                    let what = "this match's arm";
+                    c.matched(&arm.pattern, arm.pos, subject, &subject_ty, lends, what, |c| {
                         let ty = c.expr(&arm.body)?;
                         c.consume(&arm.body, &ty)?;
                         Ok(ty)
-                    });
-                    c.pop_scope(ty.is_ok());
-                    if pushed {
-                        c.lent_places.pop();
-                    }
-                    ty
+                    })
                 })?;
                 for (arm, ty) in arms.iter().zip(tys) {
                     self.pos = arm.pos;
@@ -6305,6 +6363,59 @@ impl Checker {
         result
     }
 
+    /// The type of what a match or a `while let` matches, and whether it
+    /// only looks at it: what it names in a field, a global or a lent
+    /// variable is lent to its body. Otherwise it takes the value.
+    fn subject(&mut self, subject: &At<Expr>) -> Checked<(Ty, bool)> {
+        let ty = self.expr(subject)?;
+        let lends = match &subject.node {
+            Expr::Var(name) => self.local_at(name).is_none_or(|(_, local)| local.lent),
+            expr => is_place(expr),
+        };
+        if !lends {
+            self.consume(subject, &ty)?;
+        }
+        Ok((ty, lends))
+    }
+
+    /// Check `body` with the names of `pattern` (at `pos`), which matches
+    /// `subject`, of type `ty`, lent to `what` if `lends`.
+    #[allow(clippy::too_many_arguments)]
+    fn matched<T>(
+        &mut self,
+        pattern: &Pattern,
+        pos: Pos,
+        subject: &Expr,
+        ty: &Ty,
+        lends: bool,
+        what: &'static str,
+        body: impl FnOnce(&mut Self) -> Checked<T>,
+    ) -> Checked<T> {
+        self.pos = pos;
+        self.scopes.push(HashMap::new());
+        // Its resource must stay put while the body has it.
+        let lent_place = match lends && self.affine(ty) {
+            true => place_path(subject),
+            false => None,
+        };
+        let pushed = lent_place.is_some();
+        if let Some(path) = lent_place {
+            self.lent_places.push((path, what));
+        }
+        let result = self.pattern(pattern, ty).and_then(|()| {
+            if lends {
+                let scope = self.scopes.last_mut().expect("the pattern's");
+                scope.values_mut().for_each(|local| local.lent = true);
+            }
+            body(self)
+        });
+        self.pop_scope(result.is_ok());
+        if pushed {
+            self.lent_places.pop();
+        }
+        result
+    }
+
     /// How many loops the code being checked is in, in its function.
     fn loops(&mut self) -> &mut u32 {
         match self.fns.last_mut() {
@@ -6554,6 +6665,9 @@ impl Checker {
             self.list_may_change(receiver)?;
             self.not_walked(receiver)?;
         }
+        if let Some(i) = self.globals.get(method).and_then(|g| g.changes) {
+            self.list_may_change(all[i])?;
+        }
         Ok((**ret).clone())
     }
 
@@ -6623,7 +6737,7 @@ impl Checker {
             self.consume(args[0], &holds)?;
             return Ok(ty);
         }
-        if !defined && self.allow_host && **name == *crate::module::HOST {
+        if !defined && self.host_lines.contains(&self.pos.line) && **name == *crate::module::HOST {
             // `__host(import, args...)`: its type is the import's, which
             // the generated function around it declares.
             // Then which arguments the import takes for good, as bits.
@@ -6811,7 +6925,10 @@ impl Checker {
         };
         let Some(last) = path.iter().rposition(|f| &**f != "[]") else {
             let kind = self.kind_at(&root);
-            if self.local_at(&root).is_some_and(|(_, local)| local.own) {
+            if self
+                .local_at(&root)
+                .is_some_and(|(_, local)| local.own || local.changes)
+            {
                 return Ok(None);
             }
             return Ok(match self.kind_of(&root) {

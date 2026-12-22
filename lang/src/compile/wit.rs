@@ -6,7 +6,10 @@
 //!   which the preamble's `__host(i, ...)` calls: it copies the arguments
 //!   to core values and linear memory, calls the import, and copies its
 //!   result back into GC values. The import itself is a stand-in function
-//!   until [`super::link`] makes it a real import.
+//!   until [`super::link`] makes it a real import. An async import is
+//!   called with the component model's async ABI: if the call is not done
+//!   at once, the Squire task that made it suspends and the others run
+//!   (`rt.wat`'s `wait_host`), so only they wait whose call it is.
 //! - Each export is a function of the core signature the component model
 //!   lifts, named as `wit-component` expects (`squire:todo/todos@0.1.0#add`):
 //!   it copies its arguments into GC values, runs the file's top-level
@@ -23,8 +26,9 @@
 //! Flat values pass through `i64` locals holding their bits, as the
 //! interpreter's glue passes them through `u64` slots (`crate::abi`): an
 //! `i32` or `f32` zero-extended, so a variant's cases can share a slot
-//! with no conversion. Linear memory is scratch: what a call took is
-//! released when it ends (`rt.wat`'s `heap_mark` and `heap_release`).
+//! with no conversion. Nothing stays in linear memory: what the glue puts
+//! there for a call is a region, freed when the call is over, and what the
+//! host puts there is freed as it is lifted (`rt/fmt.rs`).
 //!
 //! The top-level code runs as the instance starts: the kernel calls the
 //! [`crate::module::LIFECYCLE`] export, whose error (the top-level code's)
@@ -193,18 +197,33 @@ impl<'d> Glue<'d> {
         func.result.as_ref().map_or(Ty::Nil, |t| self.squire(t))
     }
 
-    /// The core signature a function has, lowered (an import: a result in
-    /// memory is written where its last parameter points) or lifted (an
-    /// export: it returns where its result is).
-    pub fn core_signature(&self, func: &Func, lowered: bool) -> (Vec<Core>, Vec<Core>) {
+    /// The core signature of an import: a result in memory is written
+    /// where its last parameter points. An async one's result always is,
+    /// and the call returns its status.
+    pub fn lowered_signature(&self, func: &Func) -> (Vec<Core>, Vec<Core>) {
         let abi = self.abi();
-        let (mut params, _) = abi.flat_params(&func.params);
         let (results, in_memory) = abi.flat_results(func.result.as_ref());
-        if lowered && in_memory {
+        if func.is_async {
+            let (mut params, _) = abi.flat_async_params(&func.params);
+            params.extend(func.result.as_ref().map(|_| Core::I32));
+            return (params, vec![Core::I32]);
+        }
+        let (mut params, _) = abi.flat_params(&func.params);
+        if in_memory {
             params.push(Core::I32);
             return (params, Vec::new());
         }
         (params, results)
+    }
+
+    /// The core signature of an export: a result in memory is where it
+    /// returns.
+    fn lifted_signature(&self, func: &Func) -> (Vec<Core>, Vec<Core>) {
+        let abi = self.abi();
+        (
+            abi.flat_params(&func.params).0,
+            abi.flat_results(func.result.as_ref()).0,
+        )
     }
 
     // Lifting: flat values and memory to GC values.
@@ -385,11 +404,12 @@ impl<'d> Glue<'d> {
         (base, squire, abi_cases)
     }
 
-    /// With a string or list's address and length pushed, push its value.
+    /// With a string or list's address and length pushed, push its value,
+    /// its memory then free.
     fn lift_buffer(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType) -> Gen {
         match ty {
-            AbiType::String => f.emit(I::Call(rt::func::from_mem)),
-            AbiType::List(item) if **item == AbiType::U8 => f.emit(I::Call(rt::func::bytes_from_mem)),
+            AbiType::String => f.emit(I::Call(rt::func::str_given)),
+            AbiType::List(item) if **item == AbiType::U8 => f.emit(I::Call(rt::func::bytes_given)),
             AbiType::List(item) => {
                 let lift = self.lift_list(c, item)?;
                 f.emit(I::Call(lift));
@@ -400,7 +420,7 @@ impl<'d> Glue<'d> {
     }
 
     /// The function lifting a list of `item`s: (address, length) to a
-    /// Squire list.
+    /// Squire list, its memory then free.
     fn lift_list(&self, c: &mut Compiler, item: &AbiType) -> Result<u32, String> {
         let key = ("lift list", format!("{item:?}"));
         if let Some(&index) = c.wit_helpers.get(&key) {
@@ -453,6 +473,11 @@ impl<'d> Glue<'d> {
             f.close();
             f.close();
         }
+        f.emit(I::LocalGet(0));
+        f.emit(I::LocalGet(1));
+        f.emit(I::I32Const(size as i32));
+        f.emit(I::I32Mul);
+        f.emit(I::Call(rt::func::free));
         f.emit(I::LocalGet(1));
         f.emit(I::LocalGet(items));
         f.emit(I::I32Const(0));
@@ -755,7 +780,7 @@ impl<'d> Glue<'d> {
         let index = c.m.add_func(func_ty);
         c.wit_helpers.insert(key, index);
         let mut f = FnGen::new(Rc::new([]), vec![reference(list)], Ty::Nil, false);
-        let (size, align) = self.abi().layout(item);
+        let (size, _) = self.abi().layout(item);
         let len = f.local(ValType::I32);
         let ptr = f.local(ValType::I32);
         let i = f.local(ValType::I32);
@@ -783,7 +808,6 @@ impl<'d> Glue<'d> {
         f.emit(I::LocalGet(len));
         f.emit(I::I32Const(size as i32));
         f.emit(I::I32Mul);
-        f.emit(I::I32Const(align as i32));
         f.emit(I::Call(rt::func::alloc));
         f.emit(I::LocalSet(ptr));
         f.emit(I::LocalGet(0));
@@ -1209,19 +1233,15 @@ impl<'d> Glue<'d> {
 
     // The functions.
 
-    /// The function the preamble's `__host(import, ...)` calls: Squire
-    /// values in, the import's result as a Squire value out.
-    pub fn import(&self, c: &mut Compiler, func: &Func, stub: u32, index: u32) -> Gen {
-        let abi = self.abi();
-        let params: Vec<ValType> = func.params.iter().map(|t| c.val(&self.squire(t))).collect();
-        let mut f = FnGen::new(Rc::new([]), params, Ty::Nil, false);
-        let mark = f.local(ValType::I32);
-        f.emit(I::Call(rt::func::heap_mark));
-        f.emit(I::LocalSet(mark));
-        let ret = self.ret(func);
-        let value = f.local(c.val(&ret));
-        // What fails here (an argument that does not fit its WIT type)
-        // fails naming the import, as in the interpreter.
+    /// Fail naming the import `name`, as the interpreter does, if what
+    /// `code` does fails (an argument that does not fit its WIT type).
+    fn naming(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        name: &str,
+        code: impl FnOnce(&mut Compiler, &mut FnGen) -> Gen,
+    ) -> Gen {
         let bytes = reference(rt::ty::bytes);
         let ok = f.open(I::Block(BlockType::Empty));
         f.open(I::Block(BlockType::Result(bytes)));
@@ -1233,87 +1253,189 @@ impl<'d> Glue<'d> {
             }]
             .into(),
         ));
-        let (flat, in_memory) = abi.flat_params(&func.params);
-        let mut args: Vec<(u32, Core)> = Vec::new();
+        code(c, f)?;
+        f.close();
+        f.br(ok);
+        f.close();
+        let message = f.local(bytes);
+        f.emit(I::LocalSet(message));
+        f.text(c, &format!("{name}: "));
+        f.emit(I::LocalGet(message));
+        f.emit(I::Call(rt::func::concat));
+        f.emit(I::Call(rt::func::fail));
+        f.close();
+        Ok(())
+    }
+
+    /// Allocate room for a value of `layout` in the open region: a local
+    /// holding its address.
+    fn room(&self, f: &mut FnGen, (size, _): (u32, u32)) -> u32 {
+        let ptr = f.local(ValType::I32);
+        f.emit(I::I32Const(size as i32));
+        f.emit(I::Call(rt::func::alloc));
+        f.emit(I::LocalSet(ptr));
+        ptr
+    }
+
+    /// Lower the import `func`'s arguments, its first parameters, as
+    /// `flat` values or, if there are too many, `in_memory`: slots holding
+    /// what to call it with.
+    fn lower_args(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        func: &Func,
+        (flat, in_memory): (Vec<Core>, bool),
+    ) -> Result<Vec<(u32, Core)>, String> {
+        let abi = self.abi();
         if in_memory {
-            let (size, align) = abi.params_layout(&func.params);
-            let ptr = f.local(ValType::I32);
-            f.emit(I::I32Const(size as i32));
-            f.emit(I::I32Const(align as i32));
-            f.emit(I::Call(rt::func::alloc));
-            f.emit(I::LocalSet(ptr));
+            let ptr = self.room(f, abi.params_layout(&func.params));
             let mut at = 0;
             for (i, t) in func.params.iter().enumerate() {
                 let (size, align) = abi.layout(t);
                 at = align_to(at, align);
-                self.store(c, &mut f, t, i as u32, ptr, at)?;
+                self.store(c, f, t, i as u32, ptr, at)?;
                 at += size;
             }
             let slot = f.local(ValType::I64);
             f.emit(I::LocalGet(ptr));
             f.emit(I::I64ExtendI32U);
             f.emit(I::LocalSet(slot));
-            args.push((slot, Core::I32));
-        } else {
-            let slots: Vec<u32> = flat.iter().map(|_| f.local(ValType::I64)).collect();
-            let mut at = 0;
-            for (i, t) in func.params.iter().enumerate() {
-                let n = abi.flat(t).len();
-                self.lower_flat(c, &mut f, t, i as u32, &slots[at..at + n])?;
-                at += n;
-            }
-            args.extend(slots.into_iter().zip(flat));
+            return Ok(vec![(slot, Core::I32)]);
         }
-        let (results, ret_in_memory) = abi.flat_results(func.result.as_ref());
-        let ret_area = match (&func.result, ret_in_memory) {
-            (Some(t), true) => {
-                let (size, align) = abi.layout(t);
-                let ptr = f.local(ValType::I32);
-                f.emit(I::I32Const(size as i32));
-                f.emit(I::I32Const(align as i32));
-                f.emit(I::Call(rt::func::alloc));
-                f.emit(I::LocalSet(ptr));
-                Some(ptr)
-            }
-            _ => None,
-        };
-        for (slot, core) in &args {
-            f.emit(I::LocalGet(*slot));
-            from_slot(&mut f, *core);
+        let slots: Vec<u32> = flat.iter().map(|_| f.local(ValType::I64)).collect();
+        let mut at = 0;
+        for (i, t) in func.params.iter().enumerate() {
+            let n = abi.flat(t).len();
+            self.lower_flat(c, f, t, i as u32, &slots[at..at + n])?;
+            at += n;
         }
-        if let Some(ptr) = ret_area {
-            f.emit(I::LocalGet(ptr));
+        Ok(slots.into_iter().zip(flat).collect())
+    }
+
+    /// The function the preamble's `__host(import, ...)` calls: Squire
+    /// values in, the import's result as a Squire value out.
+    pub fn import(&self, c: &mut Compiler, func: &Func, stub: u32, index: u32) -> Gen {
+        let params: Vec<ValType> = func.params.iter().map(|t| c.val(&self.squire(t))).collect();
+        let mut f = FnGen::new(Rc::new([]), params, Ty::Nil, false);
+        let value = f.local(c.val(&self.ret(func)));
+        let region = f.local(ValType::I32);
+        match func.is_async {
+            true => self.call_async(c, &mut f, func, stub, value, region)?,
+            false => self.call_sync(c, &mut f, func, stub, value, region)?,
         }
-        f.emit(I::Call(stub));
-        match (&func.result, ret_area) {
-            (None, _) => emit_zero(&mut f, ValType::I32),
-            (Some(t), Some(ptr)) => self.load(c, &mut f, t, ptr, 0)?,
-            (Some(t), None) => {
-                let slot = f.local(ValType::I64);
-                to_slot(&mut f, results[0]);
-                f.emit(I::LocalSet(slot));
-                self.lift_flat(c, &mut f, t, &[slot])?;
-            }
-        }
-        f.emit(I::LocalSet(value));
-        f.close();
-        f.br(ok);
-        f.close();
-        let message = f.local(bytes);
-        f.emit(I::LocalSet(message));
-        f.emit(I::LocalGet(mark));
-        f.emit(I::Call(rt::func::heap_release));
-        f.text(c, &format!("{}: ", func.name));
-        f.emit(I::LocalGet(message));
-        f.emit(I::Call(rt::func::concat));
-        f.emit(I::Call(rt::func::fail));
-        f.close();
-        // What the arguments and result took, now copied.
-        f.emit(I::LocalGet(mark));
-        f.emit(I::Call(rt::func::heap_release));
+        f.emit(I::LocalGet(region));
+        f.emit(I::Call(rt::func::region_free));
         f.emit(I::LocalGet(value));
         let body = f.finish(c)?;
         c.m.define_func(index, body);
+        Ok(())
+    }
+
+    /// Call the import `func`, setting the local `value` to its result,
+    /// and `region` to what the call used of linear memory.
+    fn call_sync(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        func: &Func,
+        stub: u32,
+        value: u32,
+        region: u32,
+    ) -> Gen {
+        let abi = self.abi();
+        f.emit(I::Call(rt::func::region));
+        f.emit(I::LocalSet(region));
+        self.naming(c, f, &func.name, |c, f| {
+            let args = self.lower_args(c, f, func, abi.flat_params(&func.params))?;
+            let (results, in_memory) = abi.flat_results(func.result.as_ref());
+            let out = match &func.result {
+                Some(t) if in_memory => Some(self.room(f, abi.layout(t))),
+                _ => None,
+            };
+            push_args(f, &args, out);
+            f.emit(I::Call(stub));
+            match (&func.result, out) {
+                (None, _) => emit_zero(f, ValType::I32),
+                (Some(t), Some(out)) => self.load(c, f, t, out, 0)?,
+                (Some(t), None) => {
+                    let slot = f.local(ValType::I64);
+                    to_slot(f, results[0]);
+                    f.emit(I::LocalSet(slot));
+                    self.lift_flat(c, f, t, &[slot])?;
+                }
+            }
+            f.emit(I::LocalSet(value));
+            Ok(())
+        })?;
+        f.emit(I::LocalGet(region));
+        f.emit(I::Call(rt::func::region_end));
+        f.emit(I::LocalSet(region));
+        Ok(())
+    }
+
+    /// [`call_sync`](Self::call_sync) for an async import: if the call is
+    /// not done at once, the running task suspends here (as `rt.wat`'s
+    /// `yield_now` does), and the function runs again as the task resumes,
+    /// the call done.
+    fn call_async(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        func: &Func,
+        stub: u32,
+        value: u32,
+        region: u32,
+    ) -> Gen {
+        let abi = self.abi();
+        f.emit(I::GlobalGet(rt::global::mode));
+        f.emit(I::I32Const(super::suspend::REWINDING));
+        f.emit(I::I32Eq);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::Call(rt::func::resumed));
+        f.emit(I::GlobalGet(rt::global::current));
+        f.emit(I::StructGet {
+            struct_type_index: rt::ty::task,
+            field_index: super::suspend::TASK_MEMORY,
+        });
+        f.emit(I::LocalSet(region));
+        f.emit(I::Else);
+        f.emit(I::Call(rt::func::region));
+        f.emit(I::LocalSet(region));
+        let status = f.local(ValType::I32);
+        self.naming(c, f, &func.name, |c, f| {
+            let args = self.lower_args(c, f, func, abi.flat_async_params(&func.params))?;
+            // The last buffer of the region, which names it: as the task
+            // resumes, the result is there.
+            let out = func.result.as_ref().map(|t| self.room(f, abi.layout(t)));
+            f.emit(I::LocalGet(region));
+            f.emit(I::Call(rt::func::region_end));
+            f.emit(I::LocalSet(region));
+            push_args(f, &args, out);
+            f.emit(I::Call(stub));
+            f.emit(I::LocalSet(status));
+            Ok(())
+        })?;
+        f.emit(I::LocalGet(status));
+        f.emit(I::I32Const(RETURNED));
+        f.emit(I::I32Ne);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::LocalGet(status));
+        f.emit(I::LocalGet(region));
+        f.emit(I::RefFunc(rt::func::host_turn));
+        c.m.declare(rt::func::host_turn);
+        f.emit(I::Call(rt::func::wait_host));
+        f.emit(I::LocalGet(value));
+        f.emit(I::Return);
+        f.close();
+        f.close();
+        if let Some(t) = &func.result {
+            self.naming(c, f, &func.name, |c, f| {
+                self.load(c, f, t, region, 0)?;
+                f.emit(I::LocalSet(value));
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -1327,7 +1449,7 @@ impl<'d> Glue<'d> {
         start: u32,
     ) -> Result<(u32, u32), String> {
         let abi = self.abi();
-        let (params, results) = self.core_signature(func, false);
+        let (params, results) = self.lifted_signature(func);
         let vals = |cores: &[Core]| cores.iter().map(|c| core_val(*c)).collect::<Vec<_>>();
         let ty = c.m.plain_func_type(vals(&params), vals(&results));
         let index = c.m.add_func(ty);
@@ -1353,6 +1475,9 @@ impl<'d> Glue<'d> {
                 f.emit(I::LocalSet(*arg));
                 at += size;
             }
+            f.emit(I::LocalGet(0));
+            f.emit(I::I32Const(abi.params_layout(&func.params).0 as i32));
+            f.emit(I::Call(rt::func::free));
         } else {
             let slots: Vec<u32> = params
                 .iter()
@@ -1373,9 +1498,6 @@ impl<'d> Glue<'d> {
                 at += n;
             }
         }
-        // What the arguments took, now copied.
-        f.emit(I::I32Const(0));
-        f.emit(I::Call(rt::func::heap_release));
         f.emit(I::Call(start));
         // The call, reporting what it fails with.
         let ret = self.ret(func);
@@ -1452,12 +1574,12 @@ impl<'d> Glue<'d> {
                 .into(),
             ));
             if in_memory {
-                let (size, align) = abi.layout(t);
-                f.emit(I::I32Const(size as i32));
-                f.emit(I::I32Const(align as i32));
-                f.emit(I::Call(rt::func::alloc));
+                let region = open_region(&mut f);
+                let ptr = self.room(&mut f, abi.layout(t));
+                f.emit(I::LocalGet(ptr));
                 f.emit(I::LocalSet(out));
-                self.store(c, &mut f, t, value, out, 0)?;
+                self.store(c, &mut f, t, value, ptr, 0)?;
+                return_region(&mut f, region);
             } else {
                 let slot = f.local(ValType::I64);
                 self.lower_flat(c, &mut f, t, value, &[slot])?;
@@ -1477,12 +1599,43 @@ impl<'d> Glue<'d> {
 
         // Post-return: what the result took is the caller's no more.
         let mut f = FnGen::new(Rc::new([]), vals(&results), Ty::Nil, false);
-        f.emit(I::I32Const(0));
-        f.emit(I::Call(rt::func::heap_release));
+        f.emit(I::Call(rt::func::post_return));
         let body = f.finish(c)?;
         c.m.define_func(post, body);
         Ok((index, post))
     }
+}
+
+/// The state of an async call that is done, as its status says (with no
+/// handle).
+const RETURNED: i32 = 2;
+
+/// Push what an import is called with: the slots of its arguments, and
+/// where its result goes, if in memory.
+fn push_args(f: &mut FnGen, args: &[(u32, Core)], out: Option<u32>) {
+    for (slot, core) in args {
+        f.emit(I::LocalGet(*slot));
+        from_slot(f, *core);
+    }
+    if let Some(ptr) = out {
+        f.emit(I::LocalGet(ptr));
+    }
+}
+
+/// Open the region of an export's result: a local for
+/// [`return_region`] to end it with.
+fn open_region(f: &mut FnGen) -> u32 {
+    let before = f.local(ValType::I32);
+    f.emit(I::Call(rt::func::region));
+    f.emit(I::LocalSet(before));
+    before
+}
+
+/// End the region of an export's result, for its post-return to free.
+fn return_region(f: &mut FnGen, before: u32) {
+    f.emit(I::LocalGet(before));
+    f.emit(I::Call(rt::func::region_end));
+    f.emit(I::GlobalSet(rt::global::returned));
 }
 
 /// With a message on the stack, print `prefix` and it on the console and
@@ -1590,14 +1743,11 @@ impl Glue<'_> {
             heap_type: HeapType::Concrete(rt::ty::bytes),
         }));
         let text = f.local(reference(rt::ty::bytes));
-        let out = f.local(ValType::I32);
         f.emit(I::Call(try_start));
         f.emit(I::LocalSet(message));
         // The result's room: its case, then the error's string.
-        f.emit(I::I32Const(12));
-        f.emit(I::I32Const(4));
-        f.emit(I::Call(rt::func::alloc));
-        f.emit(I::LocalSet(out));
+        let region = open_region(&mut f);
+        let out = self.room(&mut f, (12, 4));
         f.emit(I::LocalGet(message));
         f.emit(I::RefIsNull);
         f.open(I::If(BlockType::Empty));
@@ -1613,14 +1763,14 @@ impl Glue<'_> {
         f.emit(I::LocalSet(text));
         self.store(c, &mut f, &AbiType::String, text, out, 4)?;
         f.close();
+        return_region(&mut f, region);
         f.emit(I::LocalGet(out));
         let body = f.finish(c)?;
         c.m.define_func(index, body);
 
         // Post-return: what the result took is the caller's no more.
         let mut f = FnGen::new(Rc::new([]), vec![ValType::I32], Ty::Nil, false);
-        f.emit(I::I32Const(0));
-        f.emit(I::Call(rt::func::heap_release));
+        f.emit(I::Call(rt::func::post_return));
         let body = f.finish(c)?;
         c.m.define_func(post, body);
         Ok((index, post))

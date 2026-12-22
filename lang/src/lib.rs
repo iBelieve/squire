@@ -26,7 +26,8 @@
 //! what it is passed (`await f(x)` in `map`), which suspend only when
 //! that does. `yield_now()` suspends; `at_once(fs)` runs a list of
 //! closures as tasks, each until it is done or suspends, in turn, and
-//! gives their results in order; a world's async import suspends too. The
+//! gives their results in order; a world's async import suspends too, and
+//! the component's other tasks run until it is done. The
 //! interpreter evaluates with Rust futures, and the compiler makes only
 //! the functions that can suspend resumable ([`compile`]'s `suspend`). A
 //! world's async export may suspend; its sync exports and its top-level
@@ -59,6 +60,7 @@ pub mod dupes;
 pub mod effects;
 pub mod export;
 pub mod interp;
+pub mod layout;
 pub mod lexer;
 pub mod module;
 pub mod package;
