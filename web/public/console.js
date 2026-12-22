@@ -1,6 +1,6 @@
 // What the REPL does with a typed line, apart from the page: gathers lines
 // of unfinished code, and starts over when the language component fails.
-// The same rules as the shell's `squire` command (system/shell/src/repl.rs).
+// The same rules as the shell's `squire` command (system/shell/repl.sq).
 
 /** The prompt. */
 export const PROMPT = "sq> ";

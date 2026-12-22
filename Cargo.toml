@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "kernel",
+    "crates/compose",
     "crates/engine",
     "crates/link",
     "crates/runtime",
@@ -14,9 +15,9 @@ members = [
     "components/netstack",
     "components/egress",
     "system/init",
-    "system/shell",
     "system/store",
     "lang",
+    "lang/packages/rust/crate",
     "web/printer",
     "system/tests/rogue-driver",
     "tools/mkimage",
@@ -44,6 +45,7 @@ wasm-encoder = { version = "0.264.0", default-features = false, features = ["std
 wasmparser = "0.264.0"
 wasmprinter = { version = "0.264.0", default-features = false }
 wat = "1.264.0"
+squire-compose = { path = "crates/compose" }
 squire-engine = { path = "crates/engine" }
 squire-link = { path = "crates/link" }
 squire-runtime = { path = "crates/runtime" }
@@ -56,9 +58,9 @@ squire-store = { path = "crates/store" }
 # compiled. Every crate Squire names that the fork builds comes from it, so
 # that there is one copy of each. See SQUIRE.md on the fork's branch.
 [patch.crates-io]
-wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-4" }
-cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-4" }
-winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-4" }
+wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-5" }
+cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-5" }
+winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-5" }
 
 [profile.dev]
 panic = "abort"

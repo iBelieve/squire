@@ -1,0 +1,94 @@
+/// `text` as a terminal can show it safely: anything that is not printable
+/// ASCII is a `?`, and a tab a space.
+pub fn printable(text: Str) -> Str {
+    let out = StrBuilder()
+    for c in text {
+        out.push_char(match c {
+            '\t' => ' ',
+            _ => if c >= ' ' && c <= '~' { c } else { '?' },
+        })
+    }
+    out.to_str()
+}
+
+/// `data` as text: UTF-8, or if it is not, its ASCII, with a `?` for each
+/// other byte.
+pub fn decode(data: Bytes) -> Str {
+    match data.utf8() {
+        Some(text) => text,
+        None => {
+            let out = StrBuilder()
+            for b in data {
+                out.push_char(if b < 128 { char(int(b)) } else { '?' })
+            }
+            out.to_str()
+        }
+    }
+}
+
+/// `body` as lines of text for a terminal, each cut to `width` characters.
+pub fn text_lines(body: Bytes, width: Int) -> List<Str> {
+    let lines = decode(body).lines()
+    lines.iter().map(fn(line) { cut(line, width) }).to_list()
+}
+
+/// The first `width` characters of `text`, made `printable`: for text from
+/// someone else, which can be long.
+pub fn cut(text: Str, width: Int) -> Str {
+    printable(text.byte_slice(0, bytes_of(text, width)))
+}
+
+// How many bytes the first `n` characters of `text` take.
+fn bytes_of(text: Str, n: Int) -> Int {
+    text.chars().take(n).map(fn(c) { c.len_utf8() }).sum()
+}
+
+/// The words of `line`: what is between its spaces.
+pub fn words(line: Str) -> List<Str> {
+    line.split(" ").iter().filter(fn(word) { word != "" }).to_list()
+}
+
+/// `text`, with spaces after it if it is shorter than `width` characters.
+pub fn pad_end(text: Str, width: Int) -> Str {
+    "{text}{spaces(width - text.char_len())}"
+}
+
+/// `text`, with spaces before it if it is shorter than `width` characters.
+pub fn pad_start(text: Str, width: Int) -> Str {
+    "{spaces(width - text.char_len())}{text}"
+}
+
+fn spaces(n: Int) -> Str {
+    (0..max(n, 0)).iter().map(fn(_) { " " }).to_list().join("")
+}
+
+test "lines are cut, and safe for a terminal" {
+    let body = bytes("a\tb{char(27)}[31m\r\nline 2\n") + bytes([u8(255)]) + bytes("\nlast")
+    assert_eq(text_lines(body, 6), ["a b?[3", "line 2", "?", "last"])
+}
+
+test "text is decoded as UTF-8, or else as its ASCII" {
+    let e_acute = bytes([u8(0xc3), u8(0xa9)])
+    assert_eq(decode(bytes("caf") + e_acute), "caf{char(0xe9)}")
+    assert_eq(decode(bytes("a") + bytes([u8(0xc3)]) + bytes("b")), "a?b")
+}
+
+test "only printable ASCII is left as it is" {
+    assert_eq(printable("a ~\t{char(0)}{char(127)}{char(0xe9)}"), "a ~ ???")
+}
+
+test "cut counts characters, not bytes" {
+    assert_eq(cut("né{char(10)}xyz", 4), "n??x")
+    assert_eq(cut("ab", 4), "ab")
+    assert_eq(cut("ab", 0), "")
+}
+
+test "words are what is between spaces" {
+    assert_eq(words("  todo add  milk "), ["todo", "add", "milk"])
+    assert_eq(words(" "), [])
+}
+
+test "padding fills up to a width, and never cuts" {
+    assert_eq([pad_end("ab", 4), pad_end("abcde", 4)], ["ab  ", "abcde"])
+    assert_eq([pad_start("12", 4), pad_start("12345", 4)], ["  12", "12345"])
+}
