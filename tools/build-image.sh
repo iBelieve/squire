@@ -7,13 +7,17 @@
 # code, and pack everything into a tar
 # archive the kernel gets as its initrd.
 #
-#   tools/build-image.sh [--wire] [out.img [PATH=FILE...]]
+#   tools/build-image.sh [--wire] [--pi] [out.img [PATH=FILE...]]
 #
 # The image's services are wired here: tools/mkimage works out each link of
 # system/boot.graph, which init follows at boot, from system/init.sqd,
 # services/*/service.sqd and what the components import and export. That file
 # is checked in, so that a change shows every link it changes; the build
 # fails if it is out of date, and with --wire writes it again.
+#
+# With --pi, the image is for a Raspberry Pi 4 (tools/build-pi-files.sh). It
+# has no TypeScript apps, and so no JavaScript engine, which is more than
+# half of the image; and there is no disk to go with it.
 #
 # Extra PATH=FILE arguments put more files in the image (tools/qemu-test.sh
 # adds a test graph that way). The default image is target/squire/boot.img.
@@ -43,10 +47,18 @@ target_dir=$(cargo metadata --format-version 1 --no-deps |
     exit 1
 }
 wire=(wire --check)
-if [[ "${1:-}" == --wire ]]; then
-    wire=(wire)
+pi=
+while [[ "${1:-}" == --* ]]; do
+    case "$1" in
+    --wire) wire=(wire) ;;
+    --pi) pi=1 ;;
+    *)
+        echo "build-image.sh: no such option: $1" >&2
+        exit 1
+        ;;
+    esac
     shift
-fi
+done
 out="${1:-$target_dir/squire/boot.img}"
 shift || true
 mkdir -p "$(dirname "$out")"
@@ -135,22 +147,28 @@ for file in "${squire_files[@]}"; do
 done
 "$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.sqd" \
     "$root/services" "$root/system/boot.graph" "${files[@]}" >&2
-# StarlingMonkey's componentizer, built from source the first time (and
-# again when tools/js/install-starling.sh pins a newer commit), unless
-# STARLING_COMPONENTIZE names one.
-if [[ -z "${STARLING_COMPONENTIZE:-}" ]]; then
-    tools/js/install-starling.sh >&2
+precompile=()
+if [[ -z "$pi" ]]; then
+    # StarlingMonkey's componentizer, built from source the first time (and
+    # again when tools/js/install-starling.sh pins a newer commit), unless
+    # STARLING_COMPONENTIZE names one.
+    if [[ -z "${STARLING_COMPONENTIZE:-}" ]]; then
+        tools/js/install-starling.sh >&2
+    fi
+    if [[ ! -d tools/js/node_modules ]]; then
+        npm ci --prefix tools/js --ignore-scripts --no-audit --no-fund >&2
+    fi
+    for app in "${js_apps[@]}"; do
+        read -r path world main wit <<<"$app"
+        js_out="$target_dir/js/${path#apps/}"
+        # shellcheck disable=SC2086 # the WIT files are words of their own
+        node tools/js/build.mjs --world "$world" --out "$js_out" "$main" $wit >&2
+        files+=("$path=$js_out")
+    done
+    for path in "${shared[@]}"; do
+        precompile+=(--share "$path")
+    done
 fi
-if [[ ! -d tools/js/node_modules ]]; then
-    npm ci --prefix tools/js --ignore-scripts --no-audit --no-fund >&2
-fi
-for app in "${js_apps[@]}"; do
-    read -r path world main wit <<<"$app"
-    js_out="$target_dir/js/${path#apps/}"
-    # shellcheck disable=SC2086 # the WIT files are words of their own
-    node tools/js/build.mjs --world "$world" --out "$js_out" "$main" $wit >&2
-    files+=("$path=$js_out")
-done
 
 # Who may log in over SSH, and the server's own key (components/ssh).
 if [[ -n "${SQUIRE_SSH_KEYS:-}" ]]; then
@@ -181,24 +199,23 @@ fi
 # host, so that booting compiles nothing on the device. Apps and everything
 # else the device compiles, and keeps on disk for the next boot. Native
 # code takes room: these come to about 17 MiB of the image.
-precompile=(--precompile system/init.wasm)
+precompile+=(--precompile system/init.wasm)
 while read -r path; do
     precompile+=(--precompile "$path")
 done < <(sed -n 's/^component .* = //p' system/boot.graph)
-for path in "${shared[@]}"; do
-    precompile+=(--share "$path")
-done
 "$target_dir/release/squire-mkimage" build "${precompile[@]}" --squire "$root/wit" \
     "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" "$@" >&2
 
-disk=()
-for file in "${disk_files[@]}"; do
-    source="${file%%=*}"
-    if [[ "$source" == */* ]]; then
-        disk+=("${file#*=}=$root/$source")
-    else
-        disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
-    fi
-done
-"$target_dir/release/squire-mkimage" disk "$root/wit" "$root/system/store" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
+if [[ -z "$pi" ]]; then
+    disk=()
+    for file in "${disk_files[@]}"; do
+        source="${file%%=*}"
+        if [[ "$source" == */* ]]; then
+            disk+=("${file#*=}=$root/$source")
+        else
+            disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
+        fi
+    done
+    "$target_dir/release/squire-mkimage" disk "$root/wit" "$root/system/store" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
+fi
 echo "$out"

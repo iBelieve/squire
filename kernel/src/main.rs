@@ -57,10 +57,10 @@ mod timer;
 mod uart;
 mod wasm;
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 use core::arch::global_asm;
 use spin::Once;
-use squire_kernel::{bootimage::BootImage, cmdline, machine, machine::Machine};
+use squire_kernel::{bootimage, bootimage::BootImage, cmdline, machine, machine::Machine};
 use squire_runtime::PowerChange;
 use squire_sched::{Handle, Scheduler};
 
@@ -150,8 +150,17 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             // allocator keeps it reserved forever and nothing writes to it.
             let bytes =
                 unsafe { core::slice::from_raw_parts(initrd.start as *const u8, initrd.end - initrd.start) };
+            let start = timer::counter();
+            let archive = bootimage::unpack(bytes).unwrap_or_else(|e| panic!("{e}"));
+            if let Cow::Owned(archive) = &archive {
+                println!(
+                    "boot image: unpacked to {} KiB in {} ms",
+                    archive.len() >> 10,
+                    (timer::counter() - start) * 1000 / timer::counter_freq()
+                );
+            }
             let args: Vec<&str> = cmdline::program_args(machine.bootargs).collect();
-            match wasm::boot(BootImage::new(bytes), &args, scheduler.handle()) {
+            match wasm::boot(BootImage::new(&archive), &args, scheduler.handle()) {
                 Ok(boot) => Some(boot),
                 Err(e) => panic!("cannot load the boot image: {e:?}"),
             }

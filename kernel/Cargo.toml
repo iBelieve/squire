@@ -13,7 +13,9 @@ test = false
 bench = false
 
 [dependencies]
+crc32fast = { version = "1.5", default-features = false }
 linked_list_allocator = "0.10.5"
+miniz_oxide = { version = "0.9.1", default-features = false }
 spin = { version = "0.12", default-features = false, features = ["spin_mutex", "once"] }
 
 # Only the kernel binary runs WebAssembly. Keeping Wasmtime out of host builds
@@ -26,6 +28,9 @@ squire-virtio.workspace = true
 # custom-native-signals: Winch's code raises traps by faulting, and the
 # kernel hands the faults to Wasmtime (`wasmtime_init_traps`).
 wasmtime = { workspace = true, features = ["runtime", "component-model-async", "custom-native-signals"] }
+
+[dev-dependencies]
+flate2 = "1.1"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -45,6 +45,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
 
+## Raspberry Pi 4
+
+- Run the TypeScript apps. The boot image for the board leaves them out: they are more than half of its size, and the firmware gives up on a file that takes longer than 30 seconds to load over the network.
+
 ## The shell and SSH
 
 - Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
