@@ -26,12 +26,17 @@ interface card {
   link: func() -> option<string>;
 
   /// Send one Ethernet frame: destination and source address, type and
-  /// payload, without the checksum. 14 to 1514 bytes. An error if there is
-  /// no link, or if too many frames are not out yet.
-  send: func(frame: list<u8>) -> result<_, string>;
+  /// payload, without the checksum. 14 to 1514 bytes. Gives whether the card
+  /// took it: if there is no link yet, or no room, try again a little later.
+  send: func(frame: list<u8>) -> result<bool, string>;
 
-  /// Frames that arrived since the last call, oldest first, at most 16. If
-  /// none has, wait for one, for `timeout-ns` nanoseconds at most. Of the
-  /// frames that nobody takes for long, the oldest are dropped.
-  receive: func(timeout-ns: u64) -> list<list<u8>>;
+  /// Frames that arrived since the last call, oldest first, at most 16,
+  /// without waiting for any. Of the frames that nobody takes for long, the
+  /// oldest are dropped.
+  receive: func() -> list<list<u8>>;
+
+  /// Wait until `receive` has a frame, for `timeout-ns` nanoseconds at most.
+  /// An async function, so the driver's own other tasks run meanwhile. Traps
+  /// if another one for the same card is under way.
+  arrival: async func(timeout-ns: u64);
 }

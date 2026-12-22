@@ -204,17 +204,20 @@ impl NetworkCard for SharedPort {
         link.map(|link| link.to_string())
     }
 
-    fn send(&self, frame: &[u8]) -> Result<(), String> {
-        let sent = port().as_mut().expect(STARTED).card.send(frame);
-        sent.map_err(|e| match e {
-            SendError::BadSize(size) => alloc::format!(
+    fn send(&self, frame: &[u8]) -> Result<bool, String> {
+        match port().as_mut().expect(STARTED).card.send(frame) {
+            Ok(()) => Ok(true),
+            Err(SendError::NoLink | SendError::Busy) => Ok(false),
+            Err(SendError::BadSize(size)) => Err(alloc::format!(
                 "a frame is {} to {} bytes, not {size}",
                 squire_genet::MIN_FRAME,
                 squire_genet::MAX_FRAME
-            ),
-            SendError::NoLink => "no network cable is connected, or its link is not up yet".into(),
-            SendError::Busy => "the network card is not sending".into(),
-        })
+            )),
+        }
+    }
+
+    fn has_frames(&self) -> bool {
+        port().as_mut().expect(STARTED).card.has_frames()
     }
 
     fn receive(&self) -> Option<Vec<u8>> {

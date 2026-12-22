@@ -48,11 +48,9 @@ mkdir -p "$(dirname "$out")"
 # A service's are in services/NAME/, and its drivers in services/NAME/drivers/:
 # the folder decides what a component may use (tools/mkimage/src/wiring.rs).
 components=(
-    init=system/init.wasm
     netstack=services/network/netstack.wasm
     egress=services/network/egress.wasm
     rogue-driver=system/tests/rogue-driver.wasm
-    store=services/storage/store.wasm
     wasi-adapter=system/wasi.wasm
 )
 
@@ -107,6 +105,7 @@ files+=("services/language/lang.wasm=$lang")
 # world (or the one its use lines and exports make) and compiles it to
 # WebAssembly GC code.
 squire_files=(
+    system/init.wasm=system/init
     services/todo/todo.wasm=components/todo.sq
     services/network/http.wasm=components/http
     apps/hello.wasm=apps/hello.sq
@@ -120,6 +119,7 @@ squire_files=(
     services/network/drivers/virtio-net.wasm=drivers/virtio-net.sq
     services/network/drivers/pi-ethernet.wasm=drivers/pi-ethernet.sq
     services/storage/drivers/virtio-blk.wasm=drivers/virtio-blk.sq
+    services/storage/store.wasm=system/store
     services/shell/drivers/pl011.wasm=drivers/pl011.sq
     services/shell/drivers/usb-keyboard.wasm=drivers/usb-keyboard.sq
     services/shell/shell.wasm=system/shell
@@ -169,5 +169,5 @@ for file in "${disk_files[@]}"; do
         disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
     fi
 done
-"$target_dir/release/squire-mkimage" disk --squire "$root/wit" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
+"$target_dir/release/squire-mkimage" disk "$root/wit" "$root/system/store" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
 echo "$out"
