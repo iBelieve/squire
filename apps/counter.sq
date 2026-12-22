@@ -1,0 +1,67 @@
+// Counter, written in Squire: a window with a count, two buttons and a
+// text field (the graphics milestone's demo of UI trees).
+//
+// It never draws. It tells the compositor (components/compositor) what
+// its window holds, through `squire:ui/Windows` (system/ui.sq), and shows
+// it again when the person clicks a button or types their name.
+use squire:ui/Windows
+
+// Node ids.
+let ADD = 3
+let RESET = 4
+let NAME = 6
+
+fn node(id: Int, parent: Option<Int>, kind: Kind) -> Node {
+    Node { id: u32(id), parent: match parent { Some(p) => Some(u32(p)), None => None }, kind: kind }
+}
+
+// The window's tree.
+fn tree(count: Int, name: Str) -> List<Node> {
+    let greeting = if name.byte_len() == 0 { "Type your name above." } else { "Hello, {name}!" }
+    [
+        node(0, None, Column),
+        node(1, Some(0), Row),
+        node(ADD, Some(1), Button("Add one")),
+        node(RESET, Some(1), Button("Reset")),
+        node(2, Some(0), Text("Clicked {count} times")),
+        node(NAME, Some(0), TextField(name)),
+        node(7, Some(0), Text(greeting)),
+    ]
+}
+
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    let window = Windows.open("Counter")?
+    var count = 0
+    var name = ""
+    window.show(tree(count, name))?
+    print("ready")
+    while true {
+        let events = window.next_events(u64(1_000_000_000))?
+        if events.len() > 0 {
+            for event in events {
+                match event {
+                    Clicked(id) => {
+                        if int(id) == ADD {
+                            count += 1
+                            print("clicked {count} times")
+                        } else if int(id) == RESET {
+                            count = 0
+                            print("reset")
+                        }
+                    }
+                    Changed { id, text } => {
+                        if int(id) == NAME {
+                            name = text
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            window.show(tree(count, name))?
+            if name.byte_len() > 0 {
+                print("hello, {name}")
+            }
+        }
+    }
+    Ok(nil)
+}

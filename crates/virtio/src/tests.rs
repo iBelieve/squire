@@ -4,9 +4,11 @@
 
 extern crate std;
 
+use crate::gpu::{self, cmd};
 use crate::transport::{self, Mmio};
 use crate::{
-    Buffer, BufferError, Dma, PAGE_SIZE, Part, Region, Session, StartError, SubmitError, device_type,
+    AttachError, Backing, Buffer, BufferError, Dma, PAGE_SIZE, Part, Region, Session, StartError,
+    SubmitError, device_type,
 };
 use std::alloc::Layout;
 use std::ptr::NonNull;
@@ -115,19 +117,31 @@ struct State {
     serve: bool,
     /// What it fills the next byte it writes with.
     next_byte: u8,
+    /// The bytes it read from each chain, in order.
+    requests: Vec<Vec<u8>>,
+    /// The configuration writes it got: offset and value.
+    config_writes: Vec<(usize, u32)>,
 }
 
 /// A virtio-mmio entropy device: fills each device-writable buffer it is
-/// given with bytes counting up.
+/// given with bytes counting up. Or a GPU, which answers every request
+/// with OK_NODATA, and reads the memory an attach request points at.
 struct FakeRng {
     state: Mutex<State>,
     dma: &'static TestDma,
     offered: u64,
     /// Accepts FEATURES_OK.
     accept: bool,
+    device_type: u32,
 }
 
 impl FakeRng {
+    const fn gpu(dma: &'static TestDma, offered: u64) -> Self {
+        let mut device = FakeRng::new(dma, offered);
+        device.device_type = device_type::GPU;
+        device
+    }
+
     const fn new(dma: &'static TestDma, offered: u64) -> Self {
         FakeRng {
             state: Mutex::new(State {
@@ -148,11 +162,41 @@ impl FakeRng {
                 interrupt: 0,
                 serve: true,
                 next_byte: 0,
+                requests: Vec::new(),
+                config_writes: Vec::new(),
             }),
             dma,
             offered,
             accept: true,
+            device_type: device_type::ENTROPY,
         }
+    }
+
+    /// The bytes it read from its last chain.
+    fn last_request(&self) -> Vec<u8> {
+        self.state
+            .lock()
+            .unwrap()
+            .requests
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Read the memory an attach request points at, as the device would
+    /// when the driver transfers pixels: it must all be DMA memory.
+    fn read_backing(&self, request: &[u8]) -> Vec<u8> {
+        let n = u32::from_le_bytes(request[28..32].try_into().unwrap()) as usize;
+        let mut bytes = Vec::new();
+        for i in 0..n {
+            let at = 32 + 16 * i;
+            let addr = u64::from_le_bytes(request[at..at + 8].try_into().unwrap());
+            let len = u32::from_le_bytes(request[at + 8..at + 12].try_into().unwrap()) as usize;
+            let p = self.dma.resolve(addr, len);
+            // SAFETY: resolved above.
+            bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(p.as_ptr(), len) });
+        }
+        bytes
     }
 
     fn set_serving(&self, serve: bool) {
@@ -190,6 +234,7 @@ impl FakeRng {
         while next_avail != avail_idx {
             let head: u16 = self.read(q.driver + 4 + 2 * u64::from(next_avail % num));
             let mut written = 0u32;
+            let mut request = Vec::new();
             let mut desc = head;
             loop {
                 let at = q.desc + 16 * u64::from(desc);
@@ -200,19 +245,40 @@ impl FakeRng {
                 assert_eq!(flags & 4, 0, "indirect descriptors are never used");
                 // Checks the whole buffer is DMA memory, too.
                 let bytes = self.dma.resolve(addr, len as usize);
-                if flags & 2 != 0 {
+                if flags & 2 != 0 && self.device_type == device_type::GPU {
+                    if written == 0 {
+                        let reply = cmd::OK_NODATA.to_le_bytes();
+                        for (i, b) in reply.iter().enumerate().take(len as usize) {
+                            // SAFETY: resolved above.
+                            unsafe { bytes.add(i).write(*b) };
+                        }
+                    }
+                    written += len;
+                } else if flags & 2 != 0 {
                     for i in 0..len as usize {
                         // SAFETY: resolved above.
                         unsafe { bytes.add(i).write(s.next_byte) };
                         s.next_byte = s.next_byte.wrapping_add(1);
                     }
                     written += len;
+                } else {
+                    // SAFETY: resolved above.
+                    request.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(bytes.as_ptr(), len as usize)
+                    });
                 }
                 if flags & 1 == 0 {
                     break;
                 }
                 desc = next;
             }
+            if self.device_type == device_type::GPU
+                && request.get(..4) == Some(&cmd::RESOURCE_ATTACH_BACKING.to_le_bytes()[..])
+            {
+                // The device keeps the pages; it can read them now.
+                self.read_backing(&request);
+            }
+            s.requests.push(request);
             let slot = q.device + 4 + 8 * u64::from(used_idx % num);
             self.write(slot, u32::from(head));
             self.write(slot + 4, written);
@@ -233,7 +299,7 @@ impl Mmio for FakeRng {
         match offset {
             transport::MAGIC_VALUE => transport::MAGIC,
             transport::VERSION => 2,
-            transport::DEVICE_ID => device_type::ENTROPY,
+            transport::DEVICE_ID => self.device_type,
             transport::DEVICE_FEATURES => (self.offered >> (32 * s.device_features_sel)) as u32,
             transport::QUEUE_NUM_MAX => {
                 if (s.queue_sel as usize) < s.queues.len() {
@@ -287,6 +353,7 @@ impl Mmio for FakeRng {
                 }
             }
             transport::INTERRUPT_ACK => s.interrupt &= !value,
+            _ if offset >= transport::CONFIG => s.config_writes.push((offset - transport::CONFIG, value)),
             transport::STATUS => {
                 if value == 0 {
                     s.queues = Default::default();
@@ -310,6 +377,14 @@ impl Mmio for FakeRng {
     fn read8(&self, offset: usize) -> u8 {
         self.read32(offset) as u8
     }
+
+    fn write16(&self, offset: usize, value: u16) {
+        self.write32(offset, u32::from(value))
+    }
+
+    fn write8(&self, offset: usize, value: u8) {
+        self.write32(offset, u32::from(value))
+    }
 }
 
 /// A test's own allocator and device, which live for the test binary.
@@ -318,6 +393,16 @@ macro_rules! rig {
         static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
         static DMA: TestDma = TestDma::new(&EVENTS);
         static DEVICE: FakeRng = FakeRng::new(&DMA, $offered);
+        (&DMA, &DEVICE, &EVENTS)
+    }};
+}
+
+/// The same, with a GPU.
+macro_rules! gpu_rig {
+    ($offered:expr) => {{
+        static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+        static DMA: TestDma = TestDma::new(&EVENTS);
+        static DEVICE: FakeRng = FakeRng::gpu(&DMA, $offered);
         (&DMA, &DEVICE, &EVENTS)
     }};
 }
@@ -581,6 +666,14 @@ impl Mmio for SmallWindow {
         assert!(offset < self.window(), "read past the window");
         self.0.read8(offset)
     }
+    fn write16(&self, offset: usize, value: u16) {
+        assert!(offset + 2 <= self.window(), "write past the window");
+        self.0.write16(offset, value)
+    }
+    fn write8(&self, offset: usize, value: u8) {
+        assert!(offset < self.window(), "write past the window");
+        self.0.write8(offset, value)
+    }
     fn window(&self) -> usize {
         0x180
     }
@@ -599,7 +692,223 @@ fn config_reads_stay_in_a_small_window() {
 fn only_devices_without_addresses_in_requests_go_to_drivers() {
     assert!(crate::driver_may_have(device_type::ENTROPY));
     assert!(crate::driver_may_have(device_type::BLOCK));
-    assert!(!crate::driver_may_have(device_type::GPU));
+    assert!(
+        crate::driver_may_have(device_type::GPU),
+        "the kernel attaches its memory"
+    );
     assert!(!crate::driver_may_have(device_type::BALLOON));
     assert!(!crate::driver_may_have(0));
+}
+
+#[test]
+fn config_writes_are_checked() {
+    let (_, device, _) = rig!(transport::VERSION_1);
+    let small = SmallWindow(device);
+    assert_eq!(transport::write_config(&small, 0, 1, 1), Some(()));
+    assert_eq!(transport::write_config(&small, 2, 2, 0xabcd), Some(()));
+    assert_eq!(transport::write_config(&small, 4, 4, 7), Some(()));
+    assert_eq!(transport::write_config(&small, 0, 1, 0x100), None, "does not fit");
+    assert_eq!(transport::write_config(&small, 1, 2, 0), None, "not aligned");
+    assert_eq!(
+        transport::write_config(&small, 0x80, 1, 0),
+        None,
+        "past the window"
+    );
+    let writes = device.state.lock().unwrap().config_writes.clone();
+    assert_eq!(writes, [(0, 1), (2, 0xabcd), (4, 7)]);
+}
+
+/// A GPU request of type `command`, padded to `len` bytes, for the device
+/// to read.
+fn request(dma: &'static TestDma, command: u32, len: u32) -> Part {
+    let mut buffer = Buffer::new(dma, len).unwrap();
+    buffer.write(0, &command.to_le_bytes()).unwrap();
+    Part {
+        buffer,
+        len,
+        device_writes: false,
+    }
+}
+
+#[test]
+fn a_gpu_driver_makes_only_2d_requests_without_addresses() {
+    let (dma, device, _) = gpu_rig!(transport::VERSION_1 | 0b11111);
+    assert_eq!(
+        Session::start(device, dma, 1 << 0, &[8, 2]).err(),
+        Some(StartError::Withheld(0)),
+        "3D is not for drivers"
+    );
+    assert_eq!(
+        Session::start(device, dma, 1 << 3, &[8, 2]).err(),
+        Some(StartError::Withheld(3)),
+        "nor blob resources"
+    );
+    let mut session = Session::start(device, dma, gpu::FEATURES, &[8, 2]).unwrap();
+    let reply = || writable(dma, 64);
+
+    let token = session
+        .submit(0, vec![request(dma, cmd::GET_DISPLAY_INFO, 24), reply()])
+        .unwrap();
+    assert_eq!(session.pop_used(0).unwrap().unwrap().token, token);
+    session
+        .submit(1, vec![request(dma, cmd::MOVE_CURSOR, 56)])
+        .unwrap();
+
+    let refused = |session: &mut Session, queue: usize, chain: Vec<Part>| {
+        session.submit(queue, chain).err().map(|e| e.0)
+    };
+    for command in [
+        cmd::RESOURCE_ATTACH_BACKING,
+        0x0108,
+        0x010c,
+        0x010d,
+        0x0201,
+        0x0207,
+    ] {
+        assert_eq!(
+            refused(&mut session, 0, vec![request(dma, command, 64), reply()]),
+            Some(SubmitError::Forbidden { queue: 0, command }),
+            "request {command:#x}"
+        );
+    }
+    assert_eq!(
+        refused(&mut session, 1, vec![request(dma, cmd::SET_SCANOUT, 64)]),
+        Some(SubmitError::Forbidden {
+            queue: 1,
+            command: cmd::SET_SCANOUT
+        }),
+        "control requests go on the control queue"
+    );
+    assert_eq!(
+        refused(&mut session, 0, vec![reply()]),
+        Some(SubmitError::NoRequest),
+        "a chain starts with a request"
+    );
+    assert_eq!(
+        refused(
+            &mut session,
+            0,
+            vec![request(dma, cmd::GET_DISPLAY_INFO, 8), reply()]
+        ),
+        Some(SubmitError::NoRequest),
+        "shorter than a header"
+    );
+    assert_eq!(session.queue(0).unwrap().in_flight(), 0);
+}
+
+#[test]
+fn the_kernel_attaches_backings_and_keeps_them_until_the_reset() {
+    let (dma, device, events) = gpu_rig!(transport::VERSION_1);
+    let mut session = Session::start(device, dma, 0, &[8, 2]).unwrap();
+
+    // 100 000 bytes: a buffer of 64 KiB and one of the rest.
+    let mut backing = Backing::new(dma, 100_000).unwrap();
+    assert_eq!(backing.footprint(), 16 * PAGE_SIZE + 9 * PAGE_SIZE);
+    backing.write(65_530, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    // A 2x3 rectangle of an image 1000 bytes wide, at byte 2000.
+    backing.write_rows(2000, 1000, 2, &[9, 9, 8, 8, 7, 7]).unwrap();
+    assert_eq!(
+        backing.write(99_999, &[0, 0]),
+        Err(BufferError::OutOfBounds {
+            offset: 99_999,
+            len: 2,
+            size: 100_000
+        })
+    );
+    assert!(
+        backing.write_rows(98_000, 1000, 2, &[0; 6]).is_err(),
+        "the third row is past the end"
+    );
+    assert!(
+        backing.write_rows(0, 2, 3, &[0; 6]).is_err(),
+        "rows wider than the stride"
+    );
+    assert!(!backing.attached());
+
+    session.attach_backing(dma, 7, &mut backing).unwrap();
+    assert!(backing.attached());
+    assert_eq!(session.attach_reply(), Ok(Some(cmd::OK_NODATA)));
+    assert_eq!(session.attach_reply(), Ok(None));
+
+    let request = device.last_request();
+    assert_eq!(request[..4], cmd::RESOURCE_ATTACH_BACKING.to_le_bytes());
+    assert_eq!(request[24..28], 7u32.to_le_bytes(), "the resource");
+    assert_eq!(request[28..32], 2u32.to_le_bytes(), "two entries");
+    let pixels = device.read_backing(&request);
+    assert_eq!(pixels.len(), 100_000);
+    assert_eq!(pixels[65_530..65_538], [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!([pixels[2000], pixels[3001], pixels[4000]], [9, 8, 7]);
+
+    // Let go of while the device still has it: kept until the reset.
+    let first_chunk = u64::from_le_bytes(request[32..40].try_into().unwrap());
+    session.retire(backing);
+    device.read_backing(&request);
+    drop(session);
+    let events = events.lock().unwrap();
+    let reset = events.iter().rposition(|e| *e == Event::Reset).unwrap();
+    let freed = events
+        .iter()
+        .rposition(|e| *e == Event::Free(first_chunk))
+        .unwrap();
+    assert!(reset < freed, "freed before the device was reset: {events:?}");
+}
+
+#[test]
+fn the_kernel_attaches_only_on_an_idle_control_queue() {
+    let (dma, device, _) = gpu_rig!(transport::VERSION_1);
+    let mut session = Session::start(device, dma, 0, &[8, 2]).unwrap();
+    let mut backing = Backing::new(dma, 4096).unwrap();
+
+    device.set_serving(false);
+    session
+        .submit(
+            0,
+            vec![request(dma, cmd::GET_DISPLAY_INFO, 24), writable(dma, 64)],
+        )
+        .unwrap();
+    assert_eq!(
+        session.attach_backing(dma, 1, &mut backing),
+        Err(AttachError::Busy)
+    );
+    device.set_serving(true);
+    device.write32(transport::QUEUE_NOTIFY, 0);
+    session.pop_used(0).unwrap().unwrap();
+
+    device.set_serving(false);
+    session.attach_backing(dma, 1, &mut backing).unwrap();
+    assert_eq!(session.attach_reply(), Ok(None), "not done yet");
+    assert_eq!(
+        session.pop_used(0).unwrap().map(|u| u.token),
+        None,
+        "the reply is the kernel's"
+    );
+    let refused = session
+        .submit(
+            0,
+            vec![request(dma, cmd::GET_DISPLAY_INFO, 24), writable(dma, 64)],
+        )
+        .err()
+        .map(|e| e.0);
+    assert_eq!(refused, Some(SubmitError::Busy));
+    device.set_serving(true);
+    device.write32(transport::QUEUE_NOTIFY, 0);
+    assert_eq!(session.attach_reply(), Ok(Some(cmd::OK_NODATA)));
+
+    // A backing never attached goes as soon as it is let go of.
+    let unattached = Backing::new(dma, 4096).unwrap();
+    let live = dma.live();
+    session.retire(unattached);
+    assert_eq!(dma.live(), live - 1);
+}
+
+#[test]
+fn only_a_gpu_attaches_backings() {
+    let (dma, device, _) = rig!(transport::VERSION_1);
+    let mut session = Session::start(device, dma, 0, &[8]).unwrap();
+    let mut backing = Backing::new(dma, 4096).unwrap();
+    assert_eq!(
+        session.attach_backing(dma, 1, &mut backing),
+        Err(AttachError::NotGpu)
+    );
+    assert!(!backing.attached());
 }

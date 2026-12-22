@@ -1,0 +1,88 @@
+package squire:ui@0.1.0
+
+/// Windows on the screen, which the compositor draws from trees of nodes
+/// the app describes (the graphics milestone).
+///
+/// An app never sees the screen or another app's pixels. It says what a
+/// window holds: columns and rows of text, buttons, text fields, and
+/// canvases it paints itself. The compositor lays the tree out, draws it,
+/// edits text fields itself, and sends back what the person did.
+///
+/// The compositor serves every app, one call at a time, so no call holds
+/// it for long: `next_events` waits a slice of time (50 ms) at most and
+/// returns what came in it, which may be nothing. The compositor reads the
+/// keyboard and the pointer while an app waits, for every window.
+interface Windows {
+    /// A canvas's size, in pixels.
+    record CanvasSize { width: U32, height: U32 }
+
+    /// What a node is.
+    enum Kind {
+        /// Its children, top to bottom.
+        Column,
+        /// Its children, left to right.
+        Row,
+        /// A line of text.
+        Text(Str),
+        /// A button with this label. Clicking it sends `Clicked`.
+        Button(Str),
+        /// A one-line field the person types in, holding this text. The
+        /// compositor edits it as they type and sends `Changed`. Showing
+        /// the tree again with the field's text as the app last showed it,
+        /// or as a `Changed` event had it, keeps what they typed since (an
+        /// app that echoes what it was told loses no keys typed
+        /// meanwhile); other text replaces it. Tab moves to the window's
+        /// next field.
+        TextField(Str),
+        /// A rectangle of pixels the app paints with `paint`. It is white
+        /// until then. The pointer over it sends `CanvasPointer` events.
+        Canvas(CanvasSize),
+    }
+
+    /// One node of a tree. A tree is a list of nodes: the root first, and
+    /// every other node after its parent. Nodes that are not a column or a
+    /// row have no children.
+    record Node {
+        /// The app's name for the node, which events about it carry. No
+        /// two nodes of a tree have the same one.
+        id: U32,
+        /// Its parent's place in the list, none for the root.
+        parent: Option<U32>,
+        kind: Kind,
+    }
+
+    /// Something the person did in a window.
+    enum Event {
+        /// They clicked the button with this id.
+        Clicked(U32),
+        /// They changed the text field `id`'s text to `text`.
+        Changed { id: U32, text: Str },
+        /// The pointer over canvas `id`, or anywhere while a button
+        /// pressed over the canvas is held: where, in the canvas's pixels
+        /// from its top left corner (outside it while a button pressed
+        /// over it is held), and which buttons are down: 1 the left, 2 the
+        /// right, 4 the middle.
+        CanvasPointer { id: U32, x: S32, y: S32, buttons: U32 },
+    }
+
+    /// A window. Dropping it closes it.
+    resource Window
+
+    /// Show this tree in the window, in place of what it showed. An error
+    /// if the list is not a tree as `Node` says, or is too big to show.
+    fn Window.show(self, nodes: List<Node>) -> Result<Nil, Str>
+
+    /// Paint the canvas with this id: rows from the top, each from the
+    /// left, 4 bytes a pixel: red, green, blue, and one that is ignored.
+    /// An error if it is not a canvas in the tree shown or `pixels` is not
+    /// its size.
+    fn Window.paint(self, id: U32, pixels: Bytes) -> Result<Nil, Str>
+
+    /// What the person did in this window since the last call, after
+    /// waiting up to `timeout_ns` nanoseconds (at most 50 ms) for
+    /// something.
+    fn Window.next_events(self, timeout_ns: U64) -> Result<List<Event>, Str>
+
+    /// Open a window with this title, empty until it shows a tree.
+    fn open(title: Str) -> Result<Window, Str>
+}

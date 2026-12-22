@@ -1,0 +1,176 @@
+// Sketch, written in Squire: draw with the pointer (the graphics
+// milestone's demo of a canvas).
+//
+// Its window holds a canvas, which it paints itself, and a row of buttons
+// under it, through `squire:ui/Windows` (system/ui.sq). Dragging over the
+// canvas with the left button down draws a line in ink; the buttons pick
+// black, red or blue ink, or clear the page.
+use squire:ui/Windows
+
+// The page's size.
+let WIDTH = 480
+let HEIGHT = 320
+
+// Node ids: the canvas, the inks' buttons, then clearing.
+let CANVAS = 1
+let CLEAR = 5
+
+record Ink { id: Int, label: Str, name: Str, red: U8, green: U8, blue: U8 }
+
+let INKS = [
+    Ink { id: 2, label: "Black", name: "black", red: u8(0x20), green: u8(0x20), blue: u8(0x20) },
+    Ink { id: 3, label: "Red", name: "red", red: u8(0xd0), green: u8(0x30), blue: u8(0x30) },
+    Ink { id: 4, label: "Blue", name: "blue", red: u8(0x30), green: u8(0x50), blue: u8(0xd0) },
+]
+
+// The paper's colour, a pixel of it.
+let PAPER = bytes([u8(0xf5), u8(0xf0), u8(0xe6), u8(0)])
+
+// The brush: a square this many pixels across.
+let BRUSH = 6
+
+record Spot { x: Int, y: Int }
+
+// The window's tree.
+fn tree() -> List<Node> {
+    var nodes = [
+        Node { id: u32(0), parent: None, kind: Column },
+        Node { id: u32(CANVAS), parent: Some(u32(0)), kind: Canvas(CanvasSize { width: u32(WIDTH), height: u32(HEIGHT) }) },
+        Node { id: u32(6), parent: Some(u32(0)), kind: Row },
+    ]
+    for ink in INKS {
+        nodes.push(Node { id: u32(ink.id), parent: Some(u32(2)), kind: Button(ink.label) })
+    }
+    nodes.push(Node { id: u32(CLEAR), parent: Some(u32(2)), kind: Button("Clear") })
+    nodes
+}
+
+// The page, and the stroke being drawn on it.
+class Sketch {
+    // 4 bytes a pixel, as the canvas takes them.
+    var page: Bytes,
+    var ink: Ink,
+    // Where the stroke in progress is, and how many points it has.
+    var last: Option<Spot>,
+    var points: Int,
+    // Whether the page changed since it was last painted.
+    var changed: Bool,
+}
+
+// A page all paper: one pixel, doubled until there are enough.
+fn blank() -> Bytes {
+    var page = bytes(PAPER)
+    while page.len() < WIDTH * HEIGHT * 4 {
+        page = page + page
+    }
+    page.slice(0, WIDTH * HEIGHT * 4)
+}
+
+// Ink a brush's square at `at`.
+fn Sketch.stamp(self, at: Spot) {
+    for y in max(at.y - BRUSH / 2, 0)..min(at.y + BRUSH / 2, HEIGHT) {
+        for x in max(at.x - BRUSH / 2, 0)..min(at.x + BRUSH / 2, WIDTH) {
+            let i = (y * WIDTH + x) * 4
+            self.page[i] = self.ink.red
+            self.page[i + 1] = self.ink.green
+            self.page[i + 2] = self.ink.blue
+        }
+    }
+    self.changed = true
+}
+
+fn sign(n: Int) -> Int {
+    if n > 0 { 1 } else if n < 0 { -1 } else { 0 }
+}
+
+// Ink a line from `from` to `to` (Bresenham's).
+fn Sketch.line(self, from: Spot, to: Spot) {
+    var x = from.x
+    var y = from.y
+    let dx = (to.x - x).abs()
+    let dy = -(to.y - y).abs()
+    let sx = sign(to.x - x)
+    let sy = sign(to.y - y)
+    var err = dx + dy
+    while true {
+        self.stamp(Spot { x: x, y: y })
+        if x == to.x && y == to.y {
+            return
+        }
+        let e2 = 2 * err
+        if e2 >= dy {
+            err += dy
+            x += sx
+        }
+        if e2 <= dx {
+            err += dx
+            y += sy
+        }
+    }
+}
+
+fn Sketch.pointer(self, at: Spot, down: Bool) {
+    match self.last {
+        None => {
+            if down {
+                self.last = Some(at)
+                self.points = 1
+                self.stamp(at)
+            }
+        }
+        Some(last) => {
+            if last != at {
+                self.line(last, at)
+                self.points += 1
+            }
+            if down {
+                self.last = Some(at)
+            } else {
+                self.last = None
+                print("stroke of {self.points} points, to ({at.x}, {at.y})")
+            }
+        }
+    }
+}
+
+fn Sketch.handle(self, event: Event) {
+    match event {
+        CanvasPointer { id, x, y, buttons } => {
+            if int(id) == CANVAS {
+                self.pointer(Spot { x: int(x), y: int(y) }, buttons & u32(1) != u32(0))
+            }
+        }
+        Clicked(id) => {
+            if int(id) == CLEAR {
+                self.page = blank()
+                self.changed = true
+                print("cleared the page")
+            }
+            for ink in INKS {
+                if ink.id == int(id) {
+                    self.ink = ink
+                    print("ink {ink.name}")
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    let window = Windows.open("Sketch")?
+    window.show(tree())?
+    let sketch = Sketch { page: blank(), ink: INKS[0], last: None, points: 0, changed: false }
+    window.paint(u32(CANVAS), sketch.page)?
+    print("ready: a {WIDTH}x{HEIGHT} page")
+    while true {
+        for event in window.next_events(u64(1_000_000_000))? {
+            sketch.handle(event)
+        }
+        if sketch.changed {
+            sketch.changed = false
+            window.paint(u32(CANVAS), sketch.page)?
+        }
+    }
+    Ok(nil)
+}

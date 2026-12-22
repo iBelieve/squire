@@ -259,14 +259,31 @@ impl Tlb for CpuTlb {
         };
     }
 
-    fn in_use(&mut self, range: Range<usize>) -> bool {
-        // The code runs from the kernel image and touches only the tables
-        // (in the image too) and its stack, which may be a fiber's stack
-        // on the heap.
-        let sp: usize;
-        // SAFETY: reads the stack pointer only.
-        unsafe { asm!("mov {}, sp", out(reg) sp, options(nomem, nostack)) };
-        range.contains(&sp)
+    unsafe fn replace(&mut self, entry: *mut u64, desc: u64, va: usize) {
+        // One block of assembly, so that nothing touches the stack (which
+        // may be a fiber's, in the memory unmapped meanwhile) between the
+        // break and the make. It runs from the kernel image, with IRQs
+        // masked (see `protect`).
+        // SAFETY: the caller promises `entry` is a live descriptor outside
+        // the memory it maps; the barriers are those of `invalidate`.
+        unsafe {
+            asm!(
+                "str xzr, [{entry}]",
+                "dsb ishst",
+                "tlbi vaae1is, {page}",
+                "dsb ish",
+                "isb",
+                "str {desc}, [{entry}]",
+                "dsb ishst",
+                "tlbi vaae1is, {page}",
+                "dsb ish",
+                "isb",
+                entry = in(reg) entry,
+                desc = in(reg) desc,
+                page = in(reg) (va >> 12) as u64,
+                options(nostack),
+            )
+        };
     }
 
     fn table_written(&mut self, _pa: usize) {

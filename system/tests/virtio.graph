@@ -36,3 +36,20 @@ component virtio-rng = services/random/drivers/virtio-rng.wasm
 instance rng-net = virtio-rng restart
     console <- kernel
     device <- kernel virtio-net-2
+
+# A GPU's driver that misbehaves on purpose (system/tests/rogue-gpu), on a
+# second GPU (tools/qemu-test.sh gives QEMU two, and QEMU puts the one it
+# was given last first: the test's own is virtio-gpu, which the compositor
+# draws on, and this one is tools/qemu-run.sh's). It is refused 3D and blob
+# resources, and backings past its budget; the kernel attaches a backing
+# for it, and the device refuses one for a resource that does not exist;
+# and the kernel traps it when it makes the attach request itself, with an
+# address of its own.
+component rogue-gpu = system/tests/rogue-gpu.wasm
+instance rogue-gpu = rogue-gpu restart
+    console <- kernel
+    device <- kernel virtio-gpu-2
+run rogue-gpu features
+run rogue-gpu budget
+run rogue-gpu backing
+run rogue-gpu attach

@@ -16,10 +16,12 @@ members = [
     "components/egress",
     "system/init",
     "system/store",
+    "components/paint",
     "lang",
     "lang/packages/rust/crate",
     "web/printer",
     "system/tests/rogue-driver",
+    "system/tests/rogue-gpu",
     "tools/mkimage",
     "tools/squire",
 ]
@@ -52,6 +54,10 @@ squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
 squire-virtio = { path = "crates/virtio" }
 squire-store = { path = "crates/store" }
+# Paint's renderer and text layout (Linebender). No system fonts: paint
+# brings its own.
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
+parley = { version = "0.14.0", default-features = false, features = ["std"] }
 
 # Wasmtime from Squire's fork: a release plus Squire's patches, such as
 # `Config::winch_callable`, so that the kernel can load code that Winch

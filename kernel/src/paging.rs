@@ -164,10 +164,16 @@ pub trait Tlb {
     /// linked into the tree: make the writes visible to the table walker.
     fn table_written(&mut self, pa: usize);
 
-    /// Whether the caller needs memory in `range` (besides the tables): its
-    /// stack, say. A block is split only if not, since it is briefly
-    /// unmapped.
-    fn in_use(&mut self, range: core::ops::Range<usize>) -> bool;
+    /// Break, then make: clear the descriptor at `entry`, which translates
+    /// `va`, invalidate it, then write `desc` there and invalidate again.
+    /// Between the two writes nothing may touch memory but `entry`: the
+    /// memory the old descriptor mapped, which may hold the caller's stack,
+    /// is unmapped meanwhile.
+    ///
+    /// # Safety
+    ///
+    /// `entry` must point into a live table, outside the memory it maps.
+    unsafe fn replace(&mut self, entry: *mut u64, desc: u64, va: usize);
 }
 
 /// Where new translation tables come from, and how to reach them.
@@ -354,13 +360,14 @@ impl<A: TableAllocator> AddressSpace<A> {
     ) -> Result<usize, MapError> {
         let child_level = level + 1;
         let child_size = entry_size(child_level);
-        // The block is unmapped while its parent table is written: neither
-        // that table, nor the new one, nor anything else the caller needs
-        // meanwhile may be in it. (Tables are reached by their physical
-        // address, which is their address in an identity map.)
+        // The block is unmapped while its parent table is written, so
+        // neither that table nor the new one may be in it. (Tables are
+        // reached by their physical address, which is their address in an
+        // identity map.) Anything else, such as the caller's stack, may be:
+        // `Tlb::replace` touches nothing else meanwhile.
         let block_range = va..va + entry_size(level);
         let parent = (entry as usize) & !(PAGE_SIZE - 1);
-        if block_range.contains(&parent) || tlb.in_use(block_range.clone()) {
+        if block_range.contains(&parent) {
             return Err(MapError::SplitInUse(va));
         }
         let next = self.alloc.alloc_table().ok_or(MapError::OutOfMemory)?;
@@ -378,12 +385,8 @@ impl<A: TableAllocator> AddressSpace<A> {
             unsafe { (*children).0[i] = (base + i * child_size) as u64 | attrs | page_bit };
         }
         tlb.table_written(next);
-        // SAFETY: as above. Break, then make.
-        unsafe { *entry = 0 };
-        tlb.invalidate(va);
-        // SAFETY: as above.
-        unsafe { *entry = next as u64 | VALID | TABLE_OR_PAGE };
-        tlb.invalidate(va);
+        // SAFETY: as above; the parent table is outside the block.
+        unsafe { tlb.replace(entry, next as u64 | VALID | TABLE_OR_PAGE, va) };
         Ok(next)
     }
 
@@ -542,8 +545,6 @@ mod tests {
     struct Recorder {
         invalidated: Vec<usize>,
         tables: usize,
-        /// An address the caller says it needs (its stack, say).
-        busy: Option<usize>,
     }
 
     impl Tlb for Recorder {
@@ -551,8 +552,13 @@ mod tests {
             self.invalidated.push(va);
         }
 
-        fn in_use(&mut self, range: core::ops::Range<usize>) -> bool {
-            self.busy.is_some_and(|va| range.contains(&va))
+        unsafe fn replace(&mut self, entry: *mut u64, desc: u64, va: usize) {
+            // SAFETY: the caller's.
+            unsafe { *entry = 0 };
+            self.invalidate(va);
+            // SAFETY: as above.
+            unsafe { *entry = desc };
+            self.invalidate(va);
         }
 
         fn table_written(&mut self, _pa: usize) {
@@ -641,27 +647,6 @@ mod tests {
             s.translate(GIB + 512 * MIB),
             Some((0x8000_0000 + 512 * MIB, Permissions::DATA))
         );
-    }
-
-    #[test]
-    fn blocks_in_use_are_not_split() {
-        let mut s = space();
-        let base = GIB + 4 * MIB;
-        s.map(base, base, 4 * MIB, Permissions::DATA).unwrap();
-        // The caller's stack is in the block.
-        let mut tlb = Recorder {
-            busy: Some(base + MIB),
-            ..Recorder::default()
-        };
-        assert_eq!(
-            s.protect(base, PAGE_SIZE, Permissions::CODE, &mut tlb),
-            Err(MapError::SplitInUse(base))
-        );
-        assert!(tlb.invalidated.is_empty());
-        assert_eq!(s.translate(base), Some((base, Permissions::DATA)));
-        // The other block is fine.
-        s.protect(base + 2 * MIB, PAGE_SIZE, Permissions::CODE, &mut tlb)
-            .unwrap();
     }
 
     #[test]

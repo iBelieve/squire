@@ -713,6 +713,8 @@ mod tests {
         fn read8(&self, _: usize) -> u8 {
             0
         }
+        fn write16(&self, _: usize, _: u16) {}
+        fn write8(&self, _: usize, _: u8) {}
         fn window(&self) -> usize {
             0x200
         }

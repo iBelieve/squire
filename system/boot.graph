@@ -74,3 +74,33 @@ instance shell = shell
     todos <- todo
     zones <- store
 spawn shell
+
+component virtio-gpu = services/graphics/drivers/virtio-gpu.wasm
+instance virtio-gpu = virtio-gpu restart
+    console <- kernel
+    device <- kernel virtio-gpu
+
+component virtio-input = services/graphics/drivers/virtio-input.wasm
+instance virtio-input = virtio-input restart
+    console <- kernel
+    first <- kernel virtio-input
+    second <- kernel virtio-input-2
+
+component compositor = services/graphics/compositor.wasm
+instance compositor = compositor restart
+    console <- kernel
+    display <- virtio-gpu
+    keyboard <- virtio-input
+    pointer <- virtio-input
+
+component sketch = services/sketch/sketch.wasm
+instance sketch = sketch
+    console <- kernel
+    windows <- compositor
+spawn sketch
+
+component counter = services/counter/counter.wasm
+instance counter = counter
+    console <- kernel
+    windows <- compositor
+spawn counter

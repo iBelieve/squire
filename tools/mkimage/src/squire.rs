@@ -316,6 +316,10 @@ mod tests {
             "drivers/virtio-rng.sq",
             "drivers/virtio-net.sq",
             "drivers/virtio-blk.sq",
+            "drivers/virtio-gpu.sq",
+            "drivers/virtio-input.sq",
+            "apps/sketch.sq",
+            "apps/counter.sq",
         ] {
             let source = load(&repo().join(file)).unwrap();
             let (_, _, desc, names) =
@@ -324,6 +328,9 @@ mod tests {
             assert_eq!(names.exports.len(), desc.exports.len());
             compile(&repo().join(file), &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e:#}"));
         }
+        // And the compositor, a package: a folder of files.
+        let folder = "components/compositor";
+        compile(&repo().join(folder), &repo().join("wit")).unwrap_or_else(|e| panic!("{folder}: {e:#}"));
     }
 
     /// A package whose manifest names a Rust crate, joined with it, runs

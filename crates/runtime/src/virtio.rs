@@ -22,14 +22,16 @@
 
 use crate::Guest;
 use crate::capabilities::named_imports::squire::virtio::device;
-use crate::capabilities::squire::virtio::{dma, virtqueue};
+use crate::capabilities::squire::virtio::{dma, gpu, virtqueue};
 use crate::devices::{Device, Kind, Slot};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::task::Poll;
-use squire_virtio::{Buffer, Dma, Mmio, PAGE_SIZE, Part, Session, transport};
+use squire_virtio::{
+    AttachError, Backing, Buffer, Dma, Mmio, PAGE_SIZE, Part, Session, device_type, transport,
+};
 use wasmtime::component::Resource;
 use wasmtime::{Result, bail, format_err};
 
@@ -40,6 +42,14 @@ pub const DMA_BUDGET: usize = 1 << 20;
 /// The most buffers one driver can hold at once (each takes at least a
 /// page, so the budget allows 256 anyway).
 pub const MAX_BUFFERS: usize = DMA_BUDGET / PAGE_SIZE;
+
+/// The most memory one GPU driver's backings can take: 32 MiB, two
+/// screens of 1920 by 1080. Backings it dropped after attaching them
+/// count until it is gone: the device may still read them.
+pub const BACKING_BUDGET: usize = 32 << 20;
+
+/// The most backings one driver can hold at once.
+pub const MAX_BACKINGS: usize = 16;
 
 /// What `virtqueue.queue` handles stand for: a queue of one of the
 /// driver's devices. A handle's representation is the device's [`Slot`]
@@ -114,7 +124,8 @@ impl Guest {
 impl device::Host for Guest {
     fn features(&mut self, slot: Slot) -> Result<u64> {
         let (_, io, _) = self.virtio(slot)?;
-        Ok(transport::device_features(io) & transport::DEVICE_FEATURES_MASK)
+        let device_type = io.read32(transport::DEVICE_ID);
+        Ok(transport::device_features(io) & squire_virtio::driver_features(device_type))
     }
 
     fn start(
@@ -153,6 +164,136 @@ impl device::Host for Guest {
                 device.name
             )
         })
+    }
+
+    fn write_config(&mut self, slot: Slot, offset: u32, width: u8, value: u32) -> Result<()> {
+        let (device, io, _) = self.virtio(slot)?;
+        transport::write_config(io, offset, width, value).ok_or_else(|| {
+            format_err!(
+                "{}'s driver wrote {value:#x} to {width} bytes at {offset:#x}, which is not a field of its configuration",
+                device.name
+            )
+        })
+    }
+}
+
+impl Guest {
+    /// The GPU the guest drives, its slot and its memory: the first of
+    /// its devices that is one. (`squire:virtio/gpu` names no device, so
+    /// a driver with backings drives one GPU.)
+    fn gpu(&self) -> Result<(Slot, &'static Device, &'static dyn Dma)> {
+        for (i, claim) in self.devices.iter().enumerate() {
+            if let Kind::Virtio { io, dma } = claim.device.kind
+                && io.read32(transport::DEVICE_ID) == device_type::GPU
+            {
+                return Ok((Slot(i as u32), claim.device, dma));
+            }
+        }
+        bail!("{} has no GPU", self.name)
+    }
+}
+
+impl gpu::Host for Guest {
+    fn allocate_backing(&mut self, size: u32) -> Result<Result<Resource<Backing>, String>> {
+        let (_, _, dma) = self.gpu()?;
+        let pages = (size as usize).div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        if self.backing_used + pages > BACKING_BUDGET || self.backings.is_full() {
+            return Ok(Err(format!(
+                "a GPU's driver has at most {} backings of {} MiB in all",
+                MAX_BACKINGS,
+                BACKING_BUDGET >> 20
+            )));
+        }
+        let backing = match Backing::new(dma, size) {
+            Ok(backing) => backing,
+            Err(e) => return Ok(Err(e.to_string())),
+        };
+        self.backing_used += backing.footprint();
+        self.backings.insert(backing)
+    }
+
+    /// Make the request with the backing's addresses, and wait for its
+    /// reply as `queue.wait` waits.
+    async fn attach_backing(
+        &mut self,
+        resource_id: u32,
+        backing: Resource<Backing>,
+    ) -> Result<Result<(), String>> {
+        let (slot, device, dma) = self.gpu()?;
+        let name = self.name.clone();
+        let session = self
+            .devices
+            .get_mut(slot.0 as usize)
+            .and_then(|claim| claim.session.as_mut())
+            .ok_or_else(|| format_err!("{name} has not started its device"))?;
+        let backing = self.backings.get_mut(&backing)?;
+        match session.attach_backing(dma, resource_id, backing) {
+            Ok(()) => {}
+            Err(e @ (AttachError::Busy | AttachError::NoMemory)) => return Ok(Err(e.to_string())),
+            Err(AttachError::NotGpu) => bail!("{name} started its GPU without a control queue"),
+        }
+        loop {
+            let session = self.session(slot)?;
+            session.acknowledge_interrupt();
+            match session.attach_reply() {
+                Ok(Some(squire_virtio::gpu::cmd::OK_NODATA)) => return Ok(Ok(())),
+                Ok(Some(reply)) => {
+                    return Ok(Err(format!(
+                        "the GPU refused to attach memory to resource {resource_id} (reply {reply:#06x})"
+                    )));
+                }
+                Ok(None) => {}
+                Err(e) => bail!("{e}"),
+            }
+            let wait = self.scheduler.wait(device.irq);
+            device.interrupt.unmask();
+            wait.await;
+        }
+    }
+}
+
+impl gpu::HostBacking for Guest {
+    fn size(&mut self, backing: Resource<Backing>) -> Result<u32> {
+        Ok(self.backings.get(&backing)?.size())
+    }
+
+    fn write(&mut self, backing: Resource<Backing>, offset: u32, bytes: Vec<u8>) -> Result<()> {
+        let backing = self.backings.get_mut(&backing)?;
+        backing.write(offset, &bytes).map_err(|e| format_err!("{e}"))
+    }
+
+    fn write_rows(
+        &mut self,
+        backing: Resource<Backing>,
+        offset: u32,
+        stride: u32,
+        row_len: u32,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        let backing = self.backings.get_mut(&backing)?;
+        backing
+            .write_rows(offset, stride, row_len, &bytes)
+            .map_err(|e| format_err!("{e}"))
+    }
+
+    /// A backing that was attached stays with the device until it is reset
+    /// (and stays counted); the rest go now.
+    fn drop(&mut self, backing: Resource<Backing>) -> Result<()> {
+        let backing = self.backings.remove(&backing)?;
+        if !backing.attached() {
+            self.backing_used -= backing.footprint();
+            return Ok(());
+        }
+        let session = self
+            .gpu()
+            .ok()
+            .and_then(|(slot, _, _)| self.devices[slot.0 as usize].session.as_mut());
+        match session {
+            Some(session) => session.retire(backing),
+            // Attached means started: the device was reset already.
+            None => drop(backing),
+        }
+        Ok(())
     }
 }
 
