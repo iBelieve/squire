@@ -78,7 +78,7 @@ use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
 use crate::ast::{Block, Constant, Expr, FnDef, Node, StmtKind};
 use crate::check::{Checker, Kind, same_param};
 use crate::diag::{Diagnostic, Kind as DiagKind};
-use crate::interp::{Flow, HostFn, Interp, PrintFn, is_place};
+use crate::interp::{Flow, Host, Interp, PrintFn, is_place};
 use crate::lexer::Pos;
 use crate::package::{Faked, Read, Source, Wrong};
 use crate::parser::parse;
@@ -1935,7 +1935,7 @@ impl Module {
 
     /// Run the file's top-level code (and the prelude's), with `host` to
     /// call imports and `print` for what it prints.
-    pub fn start(&mut self, host: Rc<HostFn>, print: Rc<PrintFn>) -> Result<(), String> {
+    pub fn start(&mut self, host: Rc<dyn Host>, print: Rc<PrintFn>) -> Result<(), String> {
         self.interp.host = Some(host);
         self.interp.print_to = Some(print);
         for program in std::mem::take(&mut self.programs) {
@@ -2116,9 +2116,9 @@ fn all() -> List<Item> { list(items) }
         let desc = todo_world(TODO);
         let mut module = Module::check(&desc).unwrap();
         let printed = Rc::new(RefCell::new(Vec::<String>::new()));
-        let host: Rc<HostFn> = {
+        let host: Rc<dyn Host> = {
             let printed = printed.clone();
-            Rc::new(move |import, args| {
+            Rc::new(move |import: u32, args: Vec<Value>| {
                 assert_eq!(import, 0);
                 printed
                     .borrow_mut()
@@ -2186,7 +2186,7 @@ fn all() -> List<Item> { swap(); list(items) }",
         );
         let mut module = Module::check(&todo_world(&source)).unwrap();
         let printed = Rc::new(RefCell::new(Vec::<String>::new()));
-        let host: Rc<HostFn> = Rc::new(|_, _| Ok(Value::Nil));
+        let host: Rc<dyn Host> = Rc::new(|_: u32, _: Vec<Value>| Ok(Value::Nil));
         let print: Rc<dyn Fn(&str)> = {
             let printed = printed.clone();
             Rc::new(move |line| printed.borrow_mut().push(line.to_string()))

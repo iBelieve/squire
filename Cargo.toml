@@ -10,7 +10,6 @@ members = [
     "crates/virtio",
     "crates/store",
     "components/compiler",
-    "apps/beat",
     "components/wasi-adapter",
     "components/netstack",
     "components/egress",

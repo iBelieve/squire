@@ -25,9 +25,33 @@ unsafe extern "C" {
     static __heap_base: u8;
 }
 
-/// The bump allocator's next free byte, for `cabi_realloc`: 0 until first
-/// used.
-static mut NEXT: usize = 0;
+/// Where the heap ends so far: 0 until first used. Everything after it is
+/// unused ([`sq_scratch`]'s).
+static mut TOP: usize = 0;
+
+/// A free block of the heap, in the list of them, which is in the order of
+/// their addresses. No two touch, and the last does not end at `TOP`.
+struct Free {
+    next: *mut Free,
+    size: usize,
+}
+
+static mut FREE: *mut Free = core::ptr::null_mut();
+
+/// What comes before each block [`sq_alloc`] hands out: the blocks of a
+/// region are a list, the last one made first.
+struct Block {
+    next: *mut Block,
+    /// Its size, with this header.
+    size: usize,
+}
+
+/// The open region ([`sq_region`]).
+static mut REGION: *mut Block = core::ptr::null_mut();
+
+/// Every block's size is a multiple of this, and so is its address: the
+/// canonical ABI aligns nothing to more.
+const ALIGN: usize = 8;
 
 fn heap_base() -> usize {
     // Only its address is taken.
@@ -45,54 +69,183 @@ fn reserve(end: usize) {
     }
 }
 
+/// Where the heap ends so far.
+fn top() -> usize {
+    // SAFETY: one thread, here and wherever else these functions read or
+    // write a static.
+    unsafe { TOP }.max(heap_base().next_multiple_of(ALIGN))
+}
+
 /// A buffer of `len` bytes that the runtime may use until its next call:
-/// past what `cabi_realloc` handed out.
+/// past the end of the heap.
 #[unsafe(no_mangle)]
 pub extern "C" fn sq_scratch(len: usize) -> *mut u8 {
-    // SAFETY: one thread; NEXT is only read and written here and in
-    // cabi_realloc.
-    let start = unsafe { NEXT }.max(heap_base()).next_multiple_of(8);
+    let start = top();
     reserve(start + len);
     start as *mut u8
 }
 
-/// The canonical ABI's allocator: a bump allocator. A program gets its
-/// arguments once; a file's glue releases what each call took
-/// ([`sq_heap_release`]).
+/// A block of `size` bytes (a multiple of [`ALIGN`], not 0): the end of
+/// the first free one with room, or else a new one at the heap's end.
+fn take(size: usize) -> *mut u8 {
+    // SAFETY: the list holds only free blocks, which are the heap's.
+    unsafe {
+        let mut link = &raw mut FREE;
+        while !(*link).is_null() {
+            let block = *link;
+            if (*block).size == size {
+                *link = (*block).next;
+                return block.cast();
+            }
+            if (*block).size > size {
+                (*block).size -= size;
+                return block.cast::<u8>().add((*block).size);
+            }
+            link = &raw mut (*block).next;
+        }
+        let start = top();
+        reserve(start + size);
+        TOP = start + size;
+        start as *mut u8
+    }
+}
+
+/// Free the `size` bytes at `ptr`, which [`take`] gave: join them with the
+/// free blocks they touch, and with what is past the heap's end.
+///
+/// # Safety
+///
+/// Nothing uses them any more.
+unsafe fn give(ptr: *mut u8, size: usize) {
+    // SAFETY: as in `take`, and the block is free now.
+    unsafe {
+        let mut before: *mut Free = core::ptr::null_mut();
+        let mut before_link = &raw mut FREE;
+        let mut link = &raw mut FREE;
+        while !(*link).is_null() && (*link).cast::<u8>() < ptr {
+            before = *link;
+            before_link = link;
+            link = &raw mut (*before).next;
+        }
+        let mut block: *mut Free = ptr.cast();
+        block.write(Free { next: *link, size });
+        let after = *link;
+        if !after.is_null() && ptr.add(size) == after.cast() {
+            (*block).size += (*after).size;
+            (*block).next = (*after).next;
+        }
+        if !before.is_null() && before.cast::<u8>().add((*before).size) == ptr {
+            (*before).size += (*block).size;
+            (*before).next = (*block).next;
+            block = before;
+            link = before_link;
+        } else {
+            *link = block;
+        }
+        if block as usize + (*block).size == TOP {
+            *link = core::ptr::null_mut();
+            TOP = block as usize;
+        }
+    }
+}
+
+/// The canonical ABI's allocator, which the host calls for what it hands
+/// over: a program's arguments, an export's, an import's result. The glue
+/// frees each buffer once it has copied it into a GC value ([`sq_free`]).
+/// While a component waits for several calls, their results arrive in any
+/// order, so nothing can be freed by where the heap ended before a call.
 ///
 /// # Safety
 ///
 /// The component model calls it as its ABI says.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cabi_realloc(old: *mut u8, old_len: usize, align: usize, len: usize) -> *mut u8 {
-    // SAFETY: one thread.
-    let start = unsafe { NEXT }.max(heap_base()).next_multiple_of(align.max(1));
-    reserve(start + len);
-    // SAFETY: one thread.
-    unsafe { NEXT = start + len };
-    if !old.is_null() && old_len > 0 {
+    let new = match len {
+        0 => align as *mut u8,
+        len => take(len.next_multiple_of(ALIGN)),
+    };
+    if old_len > 0 {
         // SAFETY: the old block and the new one are both in memory, and
-        // the new one starts after the old one ends.
-        unsafe { core::ptr::copy_nonoverlapping(old, start as *mut u8, old_len.min(len)) };
+        // apart, as the old one is not free yet; then it is.
+        unsafe {
+            core::ptr::copy_nonoverlapping(old, new, old_len.min(len));
+            sq_free(old, old_len);
+        }
     }
-    start as *mut u8
+    new
 }
 
-/// Where the next allocation goes: a mark to release back to.
+/// Free the `len` bytes at `ptr`, which `cabi_realloc` gave.
+///
+/// # Safety
+///
+/// Nothing uses them any more.
 #[unsafe(no_mangle)]
-pub extern "C" fn sq_heap_mark() -> usize {
-    // SAFETY: one thread.
-    unsafe { NEXT }
+pub unsafe extern "C" fn sq_free(ptr: *mut u8, len: usize) {
+    if len > 0 {
+        // SAFETY: as the caller promises.
+        unsafe { give(ptr, len.next_multiple_of(ALIGN)) };
+    }
 }
 
-/// Free everything allocated since `mark` (from [`sq_heap_mark`]): a
-/// file's glue releases what a call of an import or export took once it
-/// has copied it into GC values (nothing a program keeps lives in linear
-/// memory).
+/// Open a region: what [`sq_alloc`] hands out from now on is in it, until
+/// [`sq_region_end`], given what this returns (the region open before).
+///
+/// What the glue lowers for one call (an import's arguments, an export's
+/// result) is a region, freed as one when the call is over.
 #[unsafe(no_mangle)]
-pub extern "C" fn sq_heap_release(mark: usize) {
+pub extern "C" fn sq_region() -> *mut Block {
     // SAFETY: one thread.
-    unsafe { NEXT = mark };
+    unsafe { core::mem::replace(&mut *&raw mut REGION, core::ptr::null_mut()) }
+}
+
+/// `len` bytes in the open region.
+#[unsafe(no_mangle)]
+pub extern "C" fn sq_alloc(len: usize) -> *mut u8 {
+    let size = (len + size_of::<Block>()).next_multiple_of(ALIGN);
+    let block: *mut Block = take(size).cast();
+    // SAFETY: the block is new, and has room for its header.
+    unsafe {
+        block.write(Block { next: REGION, size });
+        REGION = block;
+        block.add(1).cast()
+    }
+}
+
+/// End the open region, and open `before` (from [`sq_region`]) again: the
+/// region, to free with [`sq_region_free`], as the address of the last
+/// buffer in it (0 if there is none).
+#[unsafe(no_mangle)]
+pub extern "C" fn sq_region_end(before: *mut Block) -> *mut u8 {
+    // SAFETY: one thread, and each block has a header.
+    unsafe {
+        let region = core::mem::replace(&mut *&raw mut REGION, before);
+        match region.is_null() {
+            true => core::ptr::null_mut(),
+            false => region.add(1).cast(),
+        }
+    }
+}
+
+/// Free every buffer of the region `last` (from [`sq_region_end`]).
+///
+/// # Safety
+///
+/// Nothing uses them any more.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sq_region_free(last: *mut u8) {
+    if last.is_null() {
+        return;
+    }
+    // SAFETY: the region's blocks, which the caller is done with.
+    unsafe {
+        let mut block = last.cast::<Block>().sub(1);
+        while !block.is_null() {
+            let Block { next, size } = block.read();
+            give(block.cast(), size);
+            block = next;
+        }
+    }
 }
 
 /// An output buffer of `cap` bytes at `out`.

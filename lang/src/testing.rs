@@ -71,12 +71,13 @@
 use crate::ast::{At, Block, Expr, Stmt, StmtKind};
 use crate::check::Checker;
 use crate::compile::{TestImport, let_names};
-use crate::interp::{self, Frame, HostFn, Interp};
+use crate::interp::{self, Frame, Host, Interp};
 use crate::module::{Descriptor, IMPORTS_LINE, type_name};
 use crate::package::{Source, Wrong, own_name};
 use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::Ty;
+use crate::value::Value;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -239,9 +240,9 @@ impl Suite {
         let mut interp = Interp::default();
         let missing = Rc::new(Cell::new(false));
         let errors: Vec<String> = self.imports.iter().map(|i| i.error.clone()).collect();
-        let host: Rc<HostFn> = {
+        let host: Rc<dyn Host> = {
             let missing = missing.clone();
-            Rc::new(move |import, _| {
+            Rc::new(move |import: u32, _: Vec<Value>| {
                 missing.set(true);
                 Err(errors[import as usize].clone())
             })
