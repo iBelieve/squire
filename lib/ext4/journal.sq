@@ -199,6 +199,7 @@ pub fn Journal.commit<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
     }
     write_superblock(blocks, bytes(after), false)?
     blocks.flush()?
+    blocks.settle()
     self.broken = false
     Ok(nil)
 }

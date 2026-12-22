@@ -306,6 +306,7 @@ mod tests {
             "components/todo.sq",
             "system/tests/todo-client.sq",
             "system/shell",
+            "system/store",
             "apps/hello.sq",
             "apps/beat.sq",
             "apps/spinner.sq",

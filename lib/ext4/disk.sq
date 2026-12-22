@@ -27,7 +27,7 @@ pub let SECTOR = 512
 let MAX_REQUEST = 65536
 
 /// How many blocks a Blocks keeps.
-let KEPT = 64
+let KEPT = 512
 
 /// A disk in blocks. It keeps the last few blocks of the file system's own
 /// structures it read: finding files reads the same ones again and again.
@@ -64,15 +64,21 @@ pub fn Blocks<D>.block(self, number: Int) -> Result<Bytes, Str> {
         return Ok(bytes(self.changed[number]))
     }
     if !self.kept.contains_key(number) {
-        if self.kept.len() >= KEPT {
-            match self.kept.keys().find(fn(_) { true }) {
-                Some(first) => { let _ = self.kept.remove(first) }
-                None => {}
-            }
-        }
-        self.kept.insert(number, self.read(start: number, count: 1)?)
+        self.keep(number, self.read(start: number, count: 1)?)
     }
     Ok(bytes(self.kept[number]))
+}
+
+/// Keep `data` as what the disk has in block `number`, in place of the block
+/// kept the longest if there are too many.
+fn Blocks<D>.keep(self, number: Int, own data: Bytes) -> Nil {
+    if self.kept.len() >= KEPT && !self.kept.contains_key(number) {
+        match self.kept.keys().find(fn(_) { true }) {
+            Some(first) => { let _ = self.kept.remove(first) }
+            None => {}
+        }
+    }
+    self.kept.insert(number, data)
 }
 
 /// A copy of the block with the superblock, which `block` refuses: it can be
@@ -114,6 +120,17 @@ pub fn Blocks<D>.put(self, number: Int, own data: Bytes) -> Nil {
 /// Take back the change to block `number`: nothing uses it any more.
 pub fn Blocks<D>.forget(self, number: Int) -> Nil {
     let _ = self.changed.remove(number)
+}
+
+/// The changes are on the disk now. The superblock is not kept: it says
+/// something else there (journal.sq).
+pub fn Blocks<D>.settle(self) -> Nil {
+    for number in self.changed.keys().to_list() {
+        var data = self.changed.remove(number).unwrap_or(bytes(0))
+        if number != START / self.size {
+            self.keep(number, data)
+        }
+    }
 }
 
 /// Take back all changes.
