@@ -2631,6 +2631,8 @@ interface P {
     fn Conn.close(self) // for good
     fn open() -> Conn // a new one
     fn give(own p: Pair)
+    async fn Conn.wait(self) -> Bool
+    async fn later(n: U32)
 }
 provide Q {
     enum Event { Conn, Other(U32) }
@@ -2643,6 +2645,8 @@ provide Q {
         "    send: func(n: u32) -> u32;\n    close: func();\n",
         "  open: func() -> conn;\n",
         "  give: func(p: pair);\n",
+        "    wait: async func() -> bool;\n",
+        "  later: async func(n: u32);\n",
     ] {
         assert!(wit.contains(line), "{wit}");
     }
@@ -2817,6 +2821,10 @@ fn a_package_file_is_checked() {
         (
             "interface Archive {\n    fn keep(n: U32) -> Bool\n}\nprovide P {\n    fn f(n: U32) -> Str { \"{Archive.keep(n)}\" }\n}\n",
             "line 6: Archive.keep is a contract only (interface Archive): nothing here serves it",
+        ),
+        (
+            "provide P {\n    async fn f() -> Int { 1 }\n}\n",
+            "line 3: whether a function here can wait follows from its code: write fn, without async",
         ),
         (
             "provide test:abi/Waiter {\n    fn wait(n: U32 = 1) -> U32 { n }\n}\n",
