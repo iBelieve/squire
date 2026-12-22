@@ -328,7 +328,7 @@ impl Size {
                     self.expr(&arm.body)
                 })
             }
-            Expr::While(..) | Expr::For(..) | Expr::Fn(_) | Expr::Interp(_) => None,
+            Expr::While(..) | Expr::WhileLet(..) | Expr::For(..) | Expr::Fn(_) | Expr::Interp(_) => None,
         }
     }
 

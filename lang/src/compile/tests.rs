@@ -2593,13 +2593,32 @@ fn small_functions_are_compiled_in_place() {
     let has = |name: &str| {
         names
             .iter()
-            .any(|n| n.ends_with(&format!(" {name}")) || n == name)
+            .any(|n| n.starts_with("func ") && n.ends_with(&format!(" {name}")))
     };
     // Only what has a loop, calls itself or is a value is a function.
     assert!(has("Reader.word") && has("down") && has("value"), "{names:?}");
     for name in ["Reader.peek", "U8.is_ascii_alphanumeric", "U8.is_ascii_digit"] {
         assert!(!has(name), "{name} is a function: {names:?}");
     }
+}
+
+#[test]
+fn a_function_with_big_defaults_is_not_small() {
+    let numbers = vec!["1"; 100].join(", ");
+    let source = format!(
+        "record Big {{ a: Int, xs: List<Int> = [{numbers}] }}\n\
+         record Little {{ a: Int, b: Int = 2 }}\n\
+         fn big(a: Int) -> Big {{ Big {{ a }} }}\n\
+         fn little(a: Int) -> Little {{ Little {{ a }} }}\n\
+         print(big(1).a, little(1).b)\n"
+    );
+    let names = names(&super::module(&source).unwrap());
+    let has = |name: &str| {
+        names
+            .iter()
+            .any(|n| n.starts_with("func ") && n.ends_with(&format!(" {name}")))
+    };
+    assert!(has("big") && !has("little"), "{names:?}");
 }
 
 #[test]
