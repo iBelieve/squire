@@ -68,6 +68,12 @@ interface Files {
     /// Move the file `old_path` to `new_path`, both inside it.
     fn Folder.rename(self, old_path: Str, new_path: Str) -> Result<Nil, Str>
 
+    /// Save the newest version of the file `path` as the newest of the file
+    /// `copy_path`, which is made if it is not there, and return the
+    /// version's number. Both are inside it. The contents take no more
+    /// room, however large they are.
+    fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str>
+
     resource File
 
     /// Its name, for people: "note.txt".

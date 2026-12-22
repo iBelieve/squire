@@ -10,7 +10,7 @@
 
 mod common;
 
-use common::{DISK_MIB, Judges, bytes, judges, store_wasm, sum};
+use common::{DISK_MIB, Judges, bytes, judges, store_wasm, sum, write_sparse};
 use squire_store::{Disk, Program, SECTOR_SIZE, Store, Zone};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -179,6 +179,8 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     // The same contents again: the blob is there already.
     save!(User, "Documents/copy.txt", b"first draft");
     step!(rename(User, "Documents/copy.txt", "moved.txt"));
+    step!(copy(User, "big.bin", "Documents/big.bin"));
+    step!(copy(User, "moved.txt", "Documents/note.txt"));
     step!(create_folder(User, "Photos"));
     for i in 0..8 {
         let photo = bytes(3000 + i * 1000, i as u8);
@@ -216,7 +218,7 @@ fn what_the_store_writes_passes_e2fsck_and_reads_back() {
     let note = "Documents/note.txt";
     assert_eq!(store.read(Zone::User, note, None).unwrap(), b"first draft");
     let versions = store.versions(Zone::User, note).unwrap();
-    assert_eq!(versions.len(), 3);
+    assert_eq!(versions.len(), 4);
     assert_eq!(versions[2].hash, versions[0].hash);
     assert_eq!(store.labels(Zone::User, note).unwrap(), ["private"]);
     assert_eq!(
@@ -399,13 +401,22 @@ fn every_crash_recovers_to_a_whole_change() {
 /// failure left a commit half done) and the file system stays whole.
 #[test]
 fn a_failed_write_heals_once_the_disk_works() {
-    let Some(judges) = judges("failures") else { return };
+    heals("failures", &bytes(100_000, 3));
+}
+
+/// The same for one saved in parts, of which nothing is left over.
+#[test]
+fn a_failed_write_of_parts_heals_once_the_disk_works() {
+    heals("failures-in-parts", &bytes(600_000, 3));
+}
+
+fn heals(test: &str, after: &[u8]) {
+    let Some(judges) = judges(test) else { return };
     let base = Arc::new(Mutex::new(judges.mkfs()));
     let note = "note.txt";
     open(&base, &Arc::default())
         .write(Zone::User, note, b"before")
         .unwrap();
-    let after = bytes(100_000, 3);
     // How many failures left a commit for the store to finish.
     let mut finished = 0;
     for n in 0.. {
@@ -413,7 +424,7 @@ fn a_failed_write_heals_once_the_disk_works() {
         let fail_after = Arc::new(Mutex::new(None));
         let mut store = open_failing(&data, &Arc::default(), &fail_after);
         *fail_after.lock().unwrap() = Some(n);
-        let first = store.write(Zone::User, note, &after);
+        let first = store.write(Zone::User, note, after);
         if first.is_ok() {
             assert!(n > 3, "the change needs more than {n} writes");
             assert!(finished > 0, "no failure left a commit to finish");
@@ -434,6 +445,10 @@ fn a_failed_write_heals_once_the_disk_works() {
             &format!("healed after failing after {n} writes"),
         );
         drop(store);
+        let disk = judges.dir.join("disk.img");
+        write_sparse(&disk, &data.lock().unwrap());
+        let left = judges.debugfs(&disk, "ls -p /squire/tmp");
+        assert!(!left.contains("draft"), "failing after {n} writes left {left}");
         let mut store = open(&data, &Arc::default());
         assert_eq!(store.read(Zone::User, note, None).unwrap(), b"more");
         store.write(Zone::User, note, b"again").unwrap();
@@ -556,6 +571,14 @@ fn a_stream_that_fails_leaves_nothing() {
             .write_stream(Zone::User, "note", &bytes(size, 1), end)
             .unwrap_err();
         assert_eq!(e, "the sender left");
+    }
+    // Nor does one to a file that is removed meanwhile, which stays so.
+    for size in [10, 1 << 20] {
+        let e = store
+            .write_while_removed(Zone::User, "gone", &bytes(size, 1))
+            .unwrap_err();
+        assert!(e.contains("removed or moved"), "{e}");
+        assert_eq!(store.entries(Zone::User, "").unwrap().len(), 1);
     }
     // One that does not fit fails too, and leaves room for one that does.
     let e = store.write(Zone::User, "note", &bytes(60 << 20, 1)).unwrap_err();

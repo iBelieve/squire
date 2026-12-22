@@ -376,7 +376,7 @@ shell_typist() {
     wait_for_line "labels: private" || return 0
     printf 'revert note.txt x\r'
     wait_for_line "revert: not a version number: x" || return 0
-    # The large file, which only streams can carry: the copy has its hash.
+    # The large file, and a copy of it, which has its hash.
     printf 'cp numbers.txt copy.txt\r'
     wait_for_line "saved copy.txt version 1" || return 0
     printf 'versions copy.txt\r'

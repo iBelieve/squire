@@ -39,7 +39,7 @@ pub fn cat(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     }
     let lines = text_lines(data[0..min(data.len(), MAX_CAT)], MAX_CAT)
     if data.len() > MAX_CAT {
-        return Ok(lines + ["(these are the first {MAX_CAT} bytes)"])
+        return Ok(lines + ["(the first {MAX_CAT} bytes; the rest was not read, so none were checked against the hash)"])
     }
     Ok(lines)
 }
@@ -49,11 +49,8 @@ pub fn cp(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     if args.len() != 2 {
         return Err("takes a file and the path of the copy")
     }
-    let from = place.open_file(args[0], false)?
-    let data = (await from.read())?
-    let to = place.open_file(args[1], true)?
-    let version = (await to.write(data))?
-    Ok(["saved {name_of(to, args[1])} version {version}"])
+    let version = place.copy(from: args[0], to: args[1])?
+    Ok(["saved {last_name(args[1])} version {version}"])
 }
 
 pub fn write(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
@@ -134,7 +131,7 @@ test "commands on files say how they are used" {
     let place = Place()
     assert_eq(ls(place, ["a", "b"]), Err("takes at most one path"))
     assert_eq(await cat(place, []), Err("takes a file"))
-    assert_eq(await cp(place, ["a"]), Err("takes a file and the path of the copy"))
+    assert_eq(cp(place, ["a"]), Err("takes a file and the path of the copy"))
     assert_eq(write(place, []), Err("takes a file and its text"))
     assert_eq(mv(place, ["a"]), Err("takes a file and its new path"))
     assert_eq(revert(place, ["a"]), Err("takes a file and a version number"))

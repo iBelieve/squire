@@ -62,6 +62,11 @@ interface files {
     remove: func(path: string) -> result<_, string>;
     /// Move the file `old_path` to `new_path`, both inside it.
     rename: func(old-path: string, new-path: string) -> result<_, string>;
+    /// Save the newest version of the file `path` as the newest of the file
+    /// `copy_path`, which is made if it is not there, and return the
+    /// version's number. Both are inside it. The contents take no more
+    /// room, however large they are.
+    copy: func(path: string, copy-path: string) -> result<u32, string>;
   }
 
   resource file {

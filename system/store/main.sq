@@ -23,7 +23,7 @@
 // its parent, so what someone was handed is all they can reach.
 use @/cache/{get_part, put_done, put_part}
 use @/disk/Device
-use @/files/{Found, create_file, create_folder, entries, labels, look, read, read_all, remove, rename, revert, versions, write, write_all}
+use @/files/{Found, copy, create_file, create_folder, entries, labels, look, read, read_all, remove, rename, revert, versions, write, write_all}
 use @/place/{Place, Zone}
 use @/store/Store
 
@@ -96,6 +96,10 @@ provide squire:storage/Files {
 
     fn Folder.rename(self, old_path: Str, new_path: Str) -> Result<Nil, Str> {
         rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?)
+    }
+
+    fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
+        Ok(u32(copy(store()?, from: self.place.join(path)?, to: self.place.join(copy_path)?)?))
     }
 
     resource File { place: Place }
