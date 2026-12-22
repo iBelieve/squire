@@ -23,7 +23,7 @@ pub enum Outcome {
 
 pub struct Session {
     checker: Checker,
-    interp: Interp,
+    pub(crate) interp: Interp,
     /// The globals and types the prelude defined.
     prelude: BTreeSet<Rc<str>>,
     /// The last syntax or type error shown, for `:explain`.
@@ -90,11 +90,19 @@ const HELP: &[&str] = &[
     "  fn evens(n: Int) -> Iter<Int> { for i in 0..n { if i % 2 == 0 { yield i } } }",
     "                                  a function making an Iter yields its items",
     "  for await row in rows() { ... }    a loop over an Iter whose code can suspend",
+    "  var m = Map(); m[key] = 1; m[key] += 1; m.get(key); m.remove(key)    a Map, in the order keys went in",
+    "                                  (m.len() m.contains_key(k) m.keys() m.values() m.copy();",
+    "                                  Map.from(pairs); for (key, value) in m.iter() { ... })",
+    "  var s = Set(); s.insert(x); s.contains(x); a.union(b)    a Set (remove iter intersection",
+    "                                  difference is_subset; Set.from(xs.iter()))",
     "  trait Show { fn show(self) -> Str }    methods a type can have (a body is a default)",
     "  impl Show for Point { fn show(self) -> Str { ... } }    gives Point the trait",
     "  impl<T: Show> Show for List<T> { ... }    for every List whose items have Show",
     "  fn show_all<T: Show>(xs: List<T>) -> Str { ... }    T must have Show: x.show()",
-    "  types: Nil Bool Int U8..S32 Float Char Str Bytes Range List<T> Iter<T> Option<T> Result<T, E> fn(T) -> U",
+    "  fn f<T: Hash>(x: T)             built-in traits, which a type has if all it holds does:",
+    "                                  Eq (a == b), Hash (keys of a Map, items of a Set), Ord (a < b, sort)",
+    "  types: Nil Bool Int U8..S32 Float Char Str Bytes Range List<T> Map<K, V> Set<T> Iter<T>",
+    "         Option<T> Result<T, E> fn(T) -> U",
     "Redefine a function and every caller uses the new one; a global may change",
     "its type only while nothing else uses it.",
     "Built in:",
