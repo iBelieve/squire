@@ -416,3 +416,43 @@ error: u8: 300 does not fit in a U8 (0 to 255)
 ---
 [1, 2]
 error: s8: 200 does not fit in an S8 (-128 to 127)
+---
+error: s8: 18446744073709551615 does not fit in an S8 (-128 to 127)
+---
+error: s16: 18446744073709551615 does not fit in an S16 (-32768 to 32767)
+---
+error: s32: 18446744073709551615 does not fit in an S32 (-2147483648 to 2147483647)
+---
+error: int: 18446744073709551615 does not fit in an Int (-9223372036854775808 to 9223372036854775807)
+---
+error: u8: 18446744073709551615 does not fit in a U8 (0 to 255)
+---
+error: s8: 128 does not fit in an S8 (-128 to 127)
+---
+error: u64: -1 does not fit in a U64 (0 to 18446744073709551615)
+---
+error: u64: -1 does not fit in a U64 (0 to 18446744073709551615)
+---
+error: u32: -1 does not fit in a U32 (0 to 4294967295)
+---
+error: u8: 256 does not fit in a U8 (0 to 255)
+---
+error: s8: 128 does not fit in an S8 (-128 to 127)
+---
+error: s16: 32768 does not fit in an S16 (-32768 to 32767)
+---
+error: s32: 2147483648 does not fit in an S32 (-2147483648 to 2147483647)
+---
+error: s32: 2147483648 does not fit in an S32 (-2147483648 to 2147483647)
+---
+error: u16: 65536 does not fit in a U16 (0 to 65535)
+---
+error: u8: 300 does not fit in a U8 (0 to 255)
+---
+error: u32: -1 does not fit in a U32 (0 to 4294967295)
+---
+error: s8: 200 does not fit in an S8 (-128 to 127)
+---
+127
+---
+18446744073709551615
