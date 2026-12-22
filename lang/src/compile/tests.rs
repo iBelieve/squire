@@ -703,6 +703,43 @@ print(s.byte_len(), s.byte_slice(start: 290, end: 300))
     );
 }
 
+/// Every text in a program is made by one function, from one data segment
+/// that holds each distinct text once.
+#[test]
+fn texts_share_one_function_and_one_segment() {
+    use wasmparser::{Operator, Parser, Payload};
+    let program = "print(\"first text\", \"second text\")\nprint(\"first text\", \"\", \"ü\")";
+    agree(program);
+    let wasm = super::module(program).expect("it compiles");
+    let mut segments = Vec::new();
+    let mut made_from = Vec::new();
+    for payload in Parser::new(0).parse_all(&wasm) {
+        match payload.expect("the module parses") {
+            Payload::DataSection(datas) => segments.extend(
+                datas
+                    .into_iter()
+                    .map(|d| d.expect("a data segment").data.to_vec()),
+            ),
+            Payload::CodeSectionEntry(body) => {
+                for op in body.get_operators_reader().expect("a body") {
+                    if let Operator::ArrayNewData { array_data_index, .. } = op.expect("an instruction") {
+                        made_from.push(array_data_index);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // `print` puts a space between its arguments: a text of its own.
+    let mine = super::rt::count::datas;
+    assert_eq!(segments.len() as u32, mine + 1);
+    assert_eq!(
+        String::from_utf8_lossy(&segments[mine as usize]),
+        "first textsecond text ü"
+    );
+    assert_eq!(made_from.iter().filter(|&&data| data >= mine).count(), 1);
+}
+
 /// A program carries only the runtime it uses (`link::prune`): printing
 /// a string needs no float printer or parser. (What every program has is
 /// mostly the allocator the host hands its arguments over with, and names.)
@@ -2751,7 +2788,7 @@ print(norm(origin, fn(n) { \"{n}\" }))";
     assert!(
         names
             .iter()
-            .any(|n| n.starts_with("data ") && n.ends_with(" text.1"))
+            .any(|n| n.starts_with("data ") && n.ends_with(" texts"))
     );
     // The runtime's, from rt.wat, start with `rt.`.
     func("rt.concat");
