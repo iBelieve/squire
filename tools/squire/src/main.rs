@@ -28,7 +28,7 @@
 //! file (which calls need `await`, say) run once it has no other errors, so
 //! fixing these can show more. So does the check for duplicate code
 //! (`duplicate-code`): a run of statements, 5 code lines or more, that
-//! repeats another.
+//! repeats another, or does but for one statement.
 //!
 //! `health` shows how close each file is to the limits the language
 //! fixes: its longest repeat, and each repeat of 3 code lines or more,
@@ -267,8 +267,10 @@ fn health(options: &Options) -> ExitCode {
                     if path != file {
                         text = format!("{path}:{text}");
                     }
-                    if !c.differs.is_empty() {
-                        text.push_str(&format!(" ({})", c.differs.join(", ")));
+                    let changed = c.changed.map(|change| placed(change, &source).to_string());
+                    let differs: Vec<String> = changed.into_iter().chain(c.differs.clone()).collect();
+                    if !differs.is_empty() {
+                        text.push_str(&format!(" ({})", differs.join(", ")));
                     }
                     text
                 })
@@ -277,6 +279,16 @@ fn health(options: &Options) -> ExitCode {
         }
     }
     status
+}
+
+/// `change`, with its lines as those of the file they are in: the same
+/// ones as the copies'.
+fn placed(change: dupes::Change, source: &Source) -> dupes::Change {
+    let place = |(line, end)| (source.place_line(line).1, source.place_line(end).1);
+    dupes::Change {
+        from: change.from.map(place),
+        to: change.to.map(place),
+    }
 }
 
 /// `repeat`, in `source`: each copy with the file it is in.
@@ -288,13 +300,30 @@ fn repeat_json(repeat: &dupes::Repeat, source: &Source) -> String {
             let differs: Vec<String> = c.differs.iter().map(|d| diag::json_str(d)).collect();
             let ((path, line), (_, end)) = (source.place_line(c.line), source.place_line(c.end));
             format!(
-                "{{\"file\":{},\"line\":{line},\"end\":{end},\"differs\":[{}]}}",
+                "{{\"file\":{},\"line\":{line},\"end\":{end},\"differs\":[{}]{}}}",
                 diag::json_str(path),
-                differs.join(",")
+                differs.join(","),
+                c.changed
+                    .map_or_else(String::new, |c| change_json(placed(c, source)))
             )
         })
         .collect();
     format!("{{\"lines\":{},\"copies\":[{}]}}", repeat.lines, copies.join(","))
+}
+
+/// The statement that differs, as fields of its copy: its lines in the
+/// original and in the copy, `null` in the one that lacks it.
+fn change_json(change: dupes::Change) -> String {
+    let lines = |lines: Option<(u32, u32)>| {
+        lines.map_or("null".into(), |(line, end)| {
+            format!("{{\"line\":{line},\"end\":{end}}}")
+        })
+    };
+    format!(
+        ",\"changed\":{{\"from\":{},\"to\":{}}}",
+        lines(change.from),
+        lines(change.to)
+    )
 }
 
 /// A file's own code, parsed and checked; or its errors.
@@ -507,6 +536,21 @@ mod tests {
             let source = Source::load(&file).unwrap();
             assert_eq!(check_source(&source, &wit()), Ok(vec![]), "{}", file.display());
         }
+    }
+
+    #[test]
+    fn health_says_which_statement_of_a_near_copy_differs() {
+        let source = "fn f() {\n    print(1)\n    print(\"a\")\n    print(true)\n    print(\"-\")\n    print(\"-\")\n    print(2)\n    print(\"a\")\n    print(nil)\n    print(true)\n}\nf()\n";
+        let source = Source::from(source);
+        let Ok(Ok(checked)) = checked_source(&source, &wit()) else {
+            panic!("it checks")
+        };
+        let repeats = dupes::repeats(&checked.source, &checked.program, 3);
+        assert_eq!(repeats.len(), 1, "{repeats:?}");
+        assert_eq!(
+            repeat_json(&repeats[0], &source),
+            r#"{"lines":3,"copies":[{"file":"","line":2,"end":4,"differs":[]},{"file":"","line":7,"end":10,"differs":["1 vs 2"],"changed":{"from":null,"to":{"line":9,"end":9}}}]}"#
+        );
     }
 
     #[test]

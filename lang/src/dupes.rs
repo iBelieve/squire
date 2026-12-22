@@ -18,6 +18,11 @@
 //! the message lists what differs. There is no setting and no way to
 //! allow one: Squire has no old code to grandfather.
 //!
+//! Two runs that are the same but for one statement are copies too: one
+//! has it changed, or has one that the other lacks. It can be anywhere in
+//! them, such as in the body of a loop. Only the lines that are the same
+//! count, and the statement has to be shorter than they are.
+//!
 //! `squire health` lists the shorter repeats too, so a file's distance
 //! to the limit shows before it is reached.
 
@@ -26,7 +31,9 @@ use crate::ast::{
 };
 use crate::diag::{Diagnostic, Kind};
 use crate::lexer::{Pos, Tok, lex};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
@@ -36,7 +43,8 @@ pub const LIMIT: u32 = 5;
 /// A piece of code found more than once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repeat {
-    /// The code lines in its shortest copy.
+    /// The code lines in its shortest copy, without a statement that
+    /// differs.
     pub lines: u32,
     /// Its copies: the original, then the others in line order. The
     /// original is the first copy, or the first that is part of a longer
@@ -54,9 +62,37 @@ pub struct Site {
     /// and literals a function shared by both would take as parameters
     /// (not the names defined in it, which it can rename).
     pub differs: Vec<String>,
+    /// The one statement that is not the same as in the original, if the
+    /// rest is.
+    pub changed: Option<Change>,
     /// Whether it is new: not inside a copy of a longer repeat (and not
     /// the original). Only new copies are errors.
     pub new: bool,
+}
+
+/// The one statement in which two runs differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    /// Its first and last line in the original, if it is there.
+    pub from: Option<(u32, u32)>,
+    /// And in the copy.
+    pub to: Option<(u32, u32)>,
+}
+
+impl fmt::Display for Change {
+    /// What the copy has: `line 9 changed from line 3`.
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let lines = |(line, end)| match line == end {
+            true => format!("line {line}"),
+            false => format!("lines {line}-{end}"),
+        };
+        match (self.from, self.to) {
+            (Some(from), Some(to)) => write!(f, "{} changed from {}", lines(to), lines(from)),
+            (Some(from), None) => write!(f, "{} left out", lines(from)),
+            (None, Some(to)) => write!(f, "{} added", lines(to)),
+            (None, None) => Ok(()),
+        }
+    }
 }
 
 /// The repeats in `program` (parsed from `source`, and checked) of
@@ -76,15 +112,15 @@ pub fn repeats(source: &str, program: &Block, min_lines: u32) -> Vec<Repeat> {
         segments.push(&block.stmts);
     }
 
-    // Each statement's items, and its hash alone: a statement found
-    // once cannot be part of a copy, so runs stop at one.
-    let items: Vec<Vec<Vec<Item>>> = segments
+    // Each statement, and its hash alone: a statement found once cannot
+    // be part of an exact copy, so those runs stop at one.
+    let code: Vec<Vec<Code>> = segments
         .iter()
-        .map(|stmts| stmts.iter().map(|s| names.items(s)).collect())
+        .map(|stmts| stmts.iter().map(|s| names.code(s)).collect())
         .collect();
-    let alone: Vec<Vec<u64>> = items
+    let alone: Vec<Vec<u64>> = code
         .iter()
-        .map(|stmts| stmts.iter().map(|s| hash(s)).collect())
+        .map(|stmts| stmts.iter().map(|s| hash(s, true)).collect())
         .collect();
     let mut found: HashMap<u64, u32> = HashMap::new();
     for &h in alone.iter().flatten() {
@@ -94,16 +130,15 @@ pub fn repeats(source: &str, program: &Block, min_lines: u32) -> Vec<Repeat> {
     // Every run long enough, by its hash.
     let mut runs: Vec<Run> = Vec::new();
     let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (segment, stmts) in segments.iter().enumerate() {
-        let items = &items[segment];
+    for (segment, stmts) in code.iter().enumerate() {
         for first in 0..stmts.len() {
             let mut hasher = Hashing::default();
             for last in first..stmts.len() {
                 if found[&alone[segment][last]] < 2 {
                     break;
                 }
-                hasher.add(&items[last]);
-                let (line, end) = (stmts[first].pos.line, stmts[last].end);
+                hasher.add(&stmts[last], true);
+                let (line, end) = (stmts[first].line, stmts[last].end);
                 let lines = code_lines.count(line, end);
                 if lines >= min_lines {
                     by_hash
@@ -123,59 +158,144 @@ pub fn repeats(source: &str, program: &Block, min_lines: u32) -> Vec<Repeat> {
         }
     }
 
-    // The groups of copies that do not overlap, longest first.
-    let mut groups: Vec<Vec<&Run>> = by_hash
+    // The groups of copies that do not overlap.
+    let mut groups: Vec<Group> = by_hash
         .into_values()
         .filter(|found| found.len() > 1)
         .filter_map(|found| {
-            let mut found: Vec<&Run> = found.iter().map(|&i| &runs[i]).collect();
+            let mut found: Vec<Run> = found.iter().map(|&i| runs[i]).collect();
             found.sort_by_key(|r| (r.line, r.end));
-            let mut kept: Vec<&Run> = Vec::new();
+            let mut kept: Vec<Run> = Vec::new();
             for run in found {
                 if kept.last().is_none_or(|k| k.end < run.line) {
                     kept.push(run);
                 }
             }
-            (kept.len() > 1).then_some(kept)
+            (kept.len() > 1).then_some(Group {
+                runs: kept,
+                near: false,
+            })
         })
         .collect();
-    let lines = |group: &[&Run]| group.iter().map(|r| r.lines).min().unwrap_or(0);
-    groups.sort_by_key(|g| (std::cmp::Reverse(lines(g)), g[0].line));
+    groups.extend(near_copies(&code, &code_lines, min_lines));
+    // The longest first, but exact copies that are errors before the
+    // near ones, which are harder to fix.
+    groups.sort_by_key(|g| {
+        let lines = g.lines();
+        (
+            g.near || lines < LIMIT,
+            Reverse(lines),
+            g.near,
+            g.runs[0].line,
+            g.runs[1].line,
+        )
+    });
 
-    // A copy inside a copy of a longer repeat is part of that one.
+    // A copy inside a copy of a longer repeat is part of that one. So is
+    // a near copy where both sides overlap one: the ends of the two
+    // differ only in which statement they leave out.
     let mut taken: Vec<(u32, u32)> = Vec::new();
     let mut out = Vec::new();
-    for group in groups {
+    for Group { mut runs, near } in groups {
+        let lines = runs.iter().map(|r| r.lines).min().unwrap_or(0);
         let inside = |run: &Run| taken.iter().any(|&(a, b)| a <= run.line && run.end <= b);
-        if group.iter().all(|run| inside(run)) {
+        let overlaps = |run: &Run| taken.iter().any(|&(a, b)| a <= run.end && run.line <= b);
+        if runs
+            .iter()
+            .all(|run| if near { overlaps(run) } else { inside(run) })
+        {
             continue;
         }
         // The original is the first copy that is part of a longer
         // repeat, if one is (the others copy it), else the first.
-        let mut group = group;
-        let first = group.iter().position(|run| inside(run)).unwrap_or(0);
-        let original = group.remove(first);
-        group.insert(0, original);
-        let original_items = run_items(&names, &segments, original);
-        let copies = group
+        let first = runs.iter().position(inside).unwrap_or(0);
+        let original = runs.remove(first);
+        runs.insert(0, original);
+        let copies = runs
             .iter()
             .enumerate()
-            .map(|(i, run)| Site {
-                line: run.line,
-                end: run.end,
-                differs: if i == 0 {
-                    Vec::new()
-                } else {
-                    differences(&original_items, &run_items(&names, &segments, run))
-                },
-                new: i > 0 && !inside(run),
+            .map(|(i, run)| {
+                let both = (i > 0)
+                    .then(|| Pairing::default().align(original.of(&code), run.of(&code), true))
+                    .flatten()
+                    .map(|(both, ..)| both);
+                Site {
+                    line: run.line,
+                    end: run.end,
+                    differs: both.as_ref().map_or_else(Vec::new, |b| differences(&b.items)),
+                    changed: both.and_then(|b| b.change),
+                    new: i > 0 && !inside(run),
+                }
             })
             .collect();
-        taken.extend(group.iter().map(|r| (r.line, r.end)));
-        out.push(Repeat {
-            lines: lines(&group),
-            copies,
-        });
+        taken.extend(runs.iter().map(|r| (r.line, r.end)));
+        out.push(Repeat { lines, copies });
+    }
+    out.sort_by_key(|r| Reverse(r.lines));
+    out
+}
+
+/// The pairs of runs that are the same but for one statement, with
+/// `min_lines` code lines or more that are the same.
+fn near_copies(code: &[Vec<Code>], code_lines: &CodeLines, min_lines: u32) -> Vec<Group> {
+    // Both runs start with the same statement, or with one that differs
+    // only inside its blocks.
+    let mut starts: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
+    let heads: Vec<Vec<u64>> = code
+        .iter()
+        .map(|stmts| stmts.iter().map(|s| hash(s, false)).collect())
+        .collect();
+    for (segment, heads) in heads.iter().enumerate() {
+        for (i, &head) in heads.iter().enumerate() {
+            starts.entry(head).or_default().push((segment, i));
+        }
+    }
+    let mut out = Vec::new();
+    // The starts inside a longer pair of runs, which has them.
+    let mut covered: HashSet<[(usize, usize); 2]> = HashSet::new();
+    for (segment, heads) in heads.iter().enumerate() {
+        for (i, head) in heads.iter().enumerate() {
+            let a = &code[segment][i..];
+            for &(other, j) in &starts[head] {
+                let b = &code[other][j..];
+                if b[0].line <= a[0].line || covered.contains(&[(segment, i), (other, j)]) {
+                    continue;
+                }
+                // The first run ends before the second starts.
+                let a = &a[..a.iter().take_while(|s| s.end < b[0].line).count()];
+                let mut both = Pairing::default();
+                let same = both.same_start(a, b);
+                covered.extend((1..same).map(|n| [(segment, i + n), (other, j + n)]));
+                let Some((both, more_a, more_b)) = both.align(&a[same..], &b[same..], false) else {
+                    continue;
+                };
+                let Some(change) = both.change else { continue };
+                let run = |segment: usize, first: usize, count: usize, changed: Option<(u32, u32)>| {
+                    let last = first + count - 1;
+                    let (line, end) = (code[segment][first].line, code[segment][last].end);
+                    let changed = changed.map_or(0, |(line, end)| code_lines.count(line, end));
+                    let lines = code_lines.count(line, end).saturating_sub(changed);
+                    let run = Run {
+                        segment,
+                        first,
+                        last,
+                        line,
+                        end,
+                        lines,
+                    };
+                    (run, changed)
+                };
+                let (a, changed_a) = run(segment, i, same + more_a, change.from);
+                let (b, changed_b) = run(other, j, same + more_b, change.to);
+                let group = Group {
+                    runs: vec![a, b],
+                    near: true,
+                };
+                if group.lines() >= min_lines && changed_a.max(changed_b) < group.lines() {
+                    out.push(group);
+                }
+            }
+        }
     }
     out
 }
@@ -202,29 +322,44 @@ pub fn diagnostics(source: &str, program: &Block) -> Vec<Diagnostic> {
 
 /// What the error for `copy` of `original` says.
 fn message(lines: u32, original: &Site, copy: &Site) -> String {
-    let what = format!(
-        "lines {}-{} repeat lines {}-{} ({lines} code lines; a repeat may have at most {})",
-        copy.line,
-        copy.end,
-        original.line,
-        original.end,
-        LIMIT - 1
-    );
-    if copy.differs.is_empty() {
-        format!("{what}: move them into a function and call it from both places")
-    } else {
+    let places = |how: &str, same: &str| {
         format!(
-            "{what}, differing only in {}: move them into a function that takes these as parameters",
-            copy.differs.join(", ")
+            "lines {}-{} {how} lines {}-{} ({lines} {same}code lines; a repeat may have at most {})",
+            copy.line,
+            copy.end,
+            original.line,
+            original.end,
+            LIMIT - 1
         )
+    };
+    let differs = copy.differs.join(", ");
+    match copy.changed {
+        Some(change) => {
+            let differs = match differs.as_str() {
+                "" => String::new(),
+                _ => format!(", and {differs}"),
+            };
+            format!(
+                "{}, differing in one statement ({change}){differs}: move what is the same into a function that takes what differs as parameters",
+                places("nearly repeat", "equal ")
+            )
+        }
+        None if differs.is_empty() => format!(
+            "{}: move them into a function and call it from both places",
+            places("repeat", "")
+        ),
+        None => format!(
+            "{}, differing only in {differs}: move them into a function that takes these as parameters",
+            places("repeat", "")
+        ),
     }
 }
 
-/// The hash of a statement's items alone, each local name by where it
-/// first appears in it.
-fn hash(stmt: &[Item]) -> u64 {
+/// The hash of a statement alone, each local name by where it first
+/// appears in it; with what is in its blocks, or without.
+fn hash(stmt: &Code, blocks: bool) -> u64 {
     let mut hasher = Hashing::default();
-    hasher.add(stmt);
+    hasher.add(stmt, blocks);
     hasher.hasher.finish()
 }
 
@@ -236,18 +371,33 @@ struct Hashing<'a> {
 }
 
 impl<'a> Hashing<'a> {
-    /// Add a statement's items.
-    fn add(&mut self, stmt: &'a [Item]) {
-        for item in stmt {
-            match &item.norm {
-                Norm::Label(label) => {
+    /// Add a statement, with what is in its blocks or without.
+    fn add(&mut self, stmt: &'a Code, blocks: bool) {
+        for part in &stmt.parts {
+            match part {
+                Part::Item(Item {
+                    norm: Norm::Label(label),
+                    ..
+                }) => {
                     0u8.hash(&mut self.hasher);
                     label.hash(&mut self.hasher);
                 }
-                Norm::Local(name) => {
+                Part::Item(Item {
+                    norm: Norm::Local(name),
+                    ..
+                }) => {
                     let next = self.renamed.len() as u32;
                     1u8.hash(&mut self.hasher);
                     self.renamed.entry(name).or_insert(next).hash(&mut self.hasher);
+                }
+                Part::Block(stmts) => {
+                    3u8.hash(&mut self.hasher);
+                    if blocks {
+                        stmts.len().hash(&mut self.hasher);
+                        for stmt in stmts {
+                            self.add(stmt, blocks);
+                        }
+                    }
                 }
             }
         }
@@ -255,32 +405,169 @@ impl<'a> Hashing<'a> {
     }
 }
 
+/// Runs that are copies of each other, in line order.
+struct Group {
+    runs: Vec<Run>,
+    /// Whether they differ in a statement (then there are two).
+    near: bool,
+}
+
+impl Group {
+    /// The code lines in the shortest.
+    fn lines(&self) -> u32 {
+        self.runs.iter().map(|r| r.lines).min().unwrap_or(0)
+    }
+}
+
 /// A run of statements: `first..=last` of a segment.
+#[derive(Clone, Copy)]
 struct Run {
     segment: usize,
     first: usize,
     last: usize,
     line: u32,
     end: u32,
+    /// Its code lines, without a statement that differs.
     lines: u32,
 }
 
-fn run_items(names: &Names, segments: &[&[Stmt]], run: &Run) -> Vec<Item> {
-    segments[run.segment][run.first..=run.last]
-        .iter()
-        .flat_map(|s| names.items(s))
-        .collect()
+impl Run {
+    /// Its statements, of all the `code`.
+    fn of<'a>(&self, code: &'a [Vec<Code>]) -> &'a [Code] {
+        &code[self.segment][self.first..=self.last]
+    }
+}
+
+/// Two runs, compared so far: what is the same in both, and the one
+/// statement that is not.
+#[derive(Clone, Default)]
+struct Pairing<'a> {
+    items: Vec<(&'a Item, &'a Item)>,
+    /// Each local name of the first run and what the second calls it.
+    names: Vec<(&'a str, &'a str)>,
+    change: Option<Change>,
+}
+
+impl<'a> Pairing<'a> {
+    /// Whether two items are the same, given the names so far.
+    fn item(&mut self, a: &'a Item, b: &'a Item) -> bool {
+        let same = match (&a.norm, &b.norm) {
+            (Norm::Label(a), Norm::Label(b)) => a == b,
+            (Norm::Local(a), Norm::Local(b)) => {
+                let (a, b): (&str, &str) = (a, b);
+                match self.names.iter().find(|n| n.0 == a || n.1 == b) {
+                    Some(&known) => known == (a, b),
+                    None => {
+                        self.names.push((a, b));
+                        true
+                    }
+                }
+            }
+            _ => false,
+        };
+        if same {
+            self.items.push((a, b));
+        }
+        same
+    }
+
+    /// Whether two statements are the same. If not, nothing is added.
+    fn same(&mut self, a: &'a Code, b: &'a Code) -> bool {
+        let (items, names) = (self.items.len(), self.names.len());
+        let same = a.parts.len() == b.parts.len()
+            && a.parts.iter().zip(&b.parts).all(|parts| match parts {
+                (Part::Item(a), Part::Item(b)) => self.item(a, b),
+                (Part::Block(a), Part::Block(b)) => a.len() == b.len() && self.same_start(a, b) == a.len(),
+                _ => false,
+            });
+        if !same {
+            self.items.truncate(items);
+            self.names.truncate(names);
+        }
+        same
+    }
+
+    /// How many statements two runs start with that are the same.
+    fn same_start(&mut self, a: &'a [Code], b: &'a [Code]) -> usize {
+        a.iter().zip(b).take_while(|(a, b)| self.same(a, b)).count()
+    }
+
+    /// Compare two statements that differ only inside their blocks, by
+    /// one statement there.
+    fn inside(mut self, a: &'a Code, b: &'a Code) -> Option<Self> {
+        if a.parts.len() != b.parts.len() {
+            return None;
+        }
+        for parts in a.parts.iter().zip(&b.parts) {
+            match parts {
+                (Part::Item(a), Part::Item(b)) => {
+                    if !self.item(a, b) {
+                        return None;
+                    }
+                }
+                (Part::Block(a), Part::Block(b)) => self = self.align(a, b, true)?.0,
+                _ => return None,
+            }
+        }
+        Some(self)
+    }
+
+    /// Compare two runs, skipping one statement that differs unless one
+    /// was skipped before: the best way to do so, and how many statements
+    /// of each run it takes. That is as far as they are the same, or if
+    /// `whole`, all of both or nothing.
+    fn align(mut self, a: &'a [Code], b: &'a [Code], whole: bool) -> Option<(Self, usize, usize)> {
+        let same = self.same_start(a, b);
+        let (rest_a, rest_b) = (&a[same..], &b[same..]);
+        if rest_a.is_empty() && rest_b.is_empty() || self.change.is_some() {
+            let all = rest_a.is_empty() && rest_b.is_empty();
+            return (all || !whole).then_some((self, same, same));
+        }
+        let (next_a, next_b) = (rest_a.first(), rest_b.first());
+        let mut ways = Vec::new();
+        if let (Some(a), Some(b)) = (next_a, next_b)
+            && let Some(both) = self.clone().inside(a, b)
+        {
+            ways.push(both.align(&rest_a[1..], &rest_b[1..], whole).map(|w| (w, 1, 1)));
+        }
+        // A run neither starts nor ends with the statement that differs:
+        // it is the shorter run without it.
+        if !self.items.is_empty() {
+            let lines = |stmt: &Code| (stmt.line, stmt.end);
+            for (from, to) in [(next_a, next_b), (None, next_b), (next_a, None)] {
+                let (skip_a, skip_b) = (from.is_some().into(), to.is_some().into());
+                if skip_a + skip_b == 0 {
+                    continue;
+                }
+                let mut both = self.clone();
+                both.change = Some(Change {
+                    from: from.map(lines),
+                    to: to.map(lines),
+                });
+                let way = both.align(&rest_a[skip_a..], &rest_b[skip_b..], whole);
+                ways.push(way.filter(|w| whole || w.1 > 0).map(|w| (w, skip_a, skip_b)));
+            }
+        }
+        // The first of the best.
+        ways.into_iter()
+            .flatten()
+            .rev()
+            .max_by_key(|((both, ..), ..)| both.items.len())
+            .map(|((both, more_a, more_b), skip_a, skip_b)| {
+                (both, same + skip_a + more_a, same + skip_b + more_b)
+            })
+    }
 }
 
 /// The names and literals that differ between two runs that look the
 /// same, as `a vs b`, each once, the first few: what a function both
 /// call would take as parameters. A name the run defines is left out:
 /// the function names it as it likes.
-fn differences(a: &[Item], b: &[Item]) -> Vec<String> {
+fn differences(items: &[(&Item, &Item)]) -> Vec<String> {
     const MOST: usize = 4;
     let mut defined: HashMap<&str, bool> = HashMap::new();
     let mut out: Vec<String> = Vec::new();
-    for (x, y) in a.iter().zip(b) {
+    for (x, y) in items {
         let renamed = match &x.norm {
             Norm::Local(name) => *defined.entry(name).or_insert(x.binds),
             Norm::Label(_) => false,
@@ -371,7 +658,20 @@ fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a
     }
 }
 
-/// An item of a statement, for comparing.
+/// A statement, for comparing.
+struct Code {
+    line: u32,
+    end: u32,
+    parts: Vec<Part>,
+}
+
+enum Part {
+    Item(Item),
+    /// A block in it, such as a loop's body.
+    Block(Vec<Code>),
+}
+
+/// An item of a statement.
 struct Item {
     norm: Norm,
     /// Whether it is a name being defined (by `let`, a parameter, a loop
@@ -449,25 +749,33 @@ impl Names {
         Names { locals }
     }
 
-    /// The items of `stmt`.
-    fn items(&self, stmt: &Stmt) -> Vec<Item> {
+    /// `stmt`, for comparing.
+    fn code(&self, stmt: &Stmt) -> Code {
         let mut out = Items {
             names: self,
             out: Vec::new(),
         };
         out.stmt(&stmt.kind);
-        out.out
+        Code {
+            line: stmt.pos.line,
+            end: stmt.end,
+            parts: out.out,
+        }
     }
 }
 
 struct Items<'a> {
     names: &'a Names,
-    out: Vec<Item>,
+    out: Vec<Part>,
 }
 
 impl Items<'_> {
+    fn push(&mut self, item: Item) {
+        self.out.push(Part::Item(item));
+    }
+
     fn label(&mut self, label: impl Into<String>) {
-        self.out.push(Item {
+        self.push(Item {
             norm: Norm::Label(label.into()),
             binds: false,
             raw: None,
@@ -476,7 +784,7 @@ impl Items<'_> {
 
     /// A literal: its type, and its text to say what differs.
     fn literal(&mut self, ty: impl Into<String>, raw: String) {
-        self.out.push(Item {
+        self.push(Item {
             norm: Norm::Label(ty.into()),
             binds: false,
             raw: Some(raw.into()),
@@ -489,7 +797,7 @@ impl Items<'_> {
         } else {
             Norm::Label(format!("global {name}"))
         };
-        self.out.push(Item {
+        self.push(Item {
             norm,
             binds: false,
             raw: Some(name.clone()),
@@ -499,7 +807,7 @@ impl Items<'_> {
     /// A name being defined.
     fn bind(&mut self, name: &Rc<str>) {
         self.name(name);
-        if let Some(item) = self.out.last_mut() {
+        if let Some(Part::Item(item)) = self.out.last_mut() {
             item.binds = true;
         }
     }
@@ -512,10 +820,8 @@ impl Items<'_> {
     }
 
     fn block(&mut self, block: &Block) {
-        self.label(format!("block {}", block.stmts.len()));
-        for stmt in &block.stmts {
-            self.stmt(&stmt.kind);
-        }
+        let stmts = block.stmts.iter().map(|s| self.names.code(s)).collect();
+        self.out.push(Part::Block(stmts));
     }
 
     fn function(&mut self, def: &FnDef) {
@@ -1049,6 +1355,152 @@ print(a([1]) + b([2]) + c([3]))
             branch.replace("xs", "ys")
         );
         assert_eq!(errors(&source).len(), 1);
+    }
+
+    /// Two functions, with their bodies on lines 2-8 and 11-17.
+    const NEAR: &str = "\
+fn a(xs: List<Int>) -> Int {
+    var n = 0
+    print(xs.len())
+    let most = 10
+    for x in xs {
+        n += x * most
+    }
+    n
+}
+fn b(ys: List<Int>) -> Int {
+    var m = 0
+    print(ys.len())
+    let top = 10
+    for y in ys {
+        m += y * top
+    }
+    m
+}
+print(a([1]) + b([2]))
+";
+
+    /// `NEAR` with `old` in its second function as `new`, which has to be
+    /// one error: its message.
+    fn near(old: &str, new: &str) -> String {
+        assert_eq!(NEAR.matches(old).count(), 1, "{old}");
+        let found = errors(&NEAR.replace(old, new));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, 11);
+        found[0].1.clone()
+    }
+
+    #[test]
+    fn a_copy_with_one_statement_changed_is_found() {
+        // In a block of it. The names are still matched up.
+        assert_eq!(
+            near("m += y * top", "m -= y * top"),
+            "lines 11-17 nearly repeat lines 2-8 (6 equal code lines; a repeat may have at most 4), differing in one statement (line 15 changed from line 6), and xs vs ys: move what is the same into a function that takes what differs as parameters"
+        );
+        // Not in a block, and over several lines. It defines a name, which
+        // is used after it.
+        let message = near("let top = 10", "let top = int(\n        2.5\n    )");
+        assert!(message.contains("(6 equal code lines"), "{message}");
+        assert!(message.contains("(lines 13-15 changed from line 4)"), "{message}");
+    }
+
+    #[test]
+    fn a_copy_with_a_statement_more_or_less_is_found() {
+        let message = near(
+            "        m += y * top\n",
+            "        m += y * top\n        print(y)\n",
+        );
+        assert!(message.contains("(7 equal code lines"), "{message}");
+        assert!(message.contains("(line 16 added)"), "{message}");
+        let message = near("    let top = 10\n", "    let top = 10\n    print(m)\n");
+        assert!(message.contains("(line 14 added)"), "{message}");
+        let message = near(
+            "        m += y * top\n",
+            "        print(y)\n        m += y * top\n",
+        );
+        assert!(message.contains("(line 15 added)"), "{message}");
+        // The other way round.
+        let more = NEAR.replace(
+            "        n += x * most\n",
+            "        n += x * most\n        print(x)\n",
+        );
+        let found = errors(&more);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].1.contains("(line 7 left out)"), "{found:?}");
+    }
+
+    #[test]
+    fn copies_with_two_statements_changed_are_not_found() {
+        let source = NEAR
+            .replace("m += y", "m -= y")
+            .replace("let top = 10", "let top = ys.len()");
+        assert!(check_program(&source).is_empty(), "{:?}", check_program(&source));
+    }
+
+    #[test]
+    fn a_name_that_stands_for_another_one_is_a_change() {
+        // b multiplies by its sum where a does by the most: the same shape,
+        // but not the same variable.
+        let source = NEAR
+            .replace("let most = 10", "let most = n + 1")
+            .replace("let top = 10", "let top = m + 1")
+            .replace("m += y * top", "m += y * m + top");
+        let source = source.replace("n += x * most", "n += x * most + most");
+        let found = errors(&source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].1.contains("(line 15 changed from line 6)"), "{found:?}");
+    }
+
+    #[test]
+    fn only_equal_lines_count_in_a_near_copy() {
+        // 4 lines that are the same, and one that is not.
+        let source = "\
+fn a(x: Int) {
+    print(x)
+    print(x + 1)
+    print(x * 2)
+    print(\"a\")
+    print(x)
+}
+fn b(x: Int) {
+    print(x)
+    print(x + 1)
+    print(x - 2)
+    print(\"b\")
+    print(x)
+}
+a(1)
+b(2)
+";
+        assert!(check_program(source).is_empty(), "{:?}", check_program(source));
+        assert_eq!(repeats_in(source), [(4, vec![2, 9])]);
+        // One more, and it is an error.
+        let more = source.replace("    print(x)\n}", "    print(x)\n    print(true)\n}");
+        assert_eq!(errors(&more).len(), 1);
+        // But not if what differs is longer than what is the same.
+        let long = "    if x > 1 {\n        print(1)\n        print(2.5)\n        print('c')\n        print(nil)\n    }\n";
+        let source = more.replace("    print(x - 2)\n", long);
+        assert!(check_program(&source).is_empty(), "{:?}", check_program(&source));
+    }
+
+    #[test]
+    fn a_near_copy_around_an_exact_one_is_one_error() {
+        // Lines 4-10 and 15-21 are the same: the message about them is the
+        // simpler one, so what differs before them is not told.
+        let source = NEAR.replace(
+            "    var n = 0\n",
+            "    print(true)\n    print(1.5)\n    var n = 0\n",
+        );
+        let source = source.replace(
+            "    var m = 0\n",
+            "    print(true)\n    print('c')\n    var m = 0\n",
+        );
+        let found = errors(&source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].1.starts_with("lines 15-21 repeat lines 4-10"),
+            "{found:?}"
+        );
     }
 
     #[test]

@@ -357,13 +357,12 @@ fn Volume<D>.enter(self, folder: Inode, name: Str, number: Int, kind: Kind) -> R
         return Err("there is something named '{name}' already")
     }
     let wanted = bytes(name)
-    var next = 0
-    while let Some((i, block)) = self.folder_block(folder, next)? {
+    for found in self.folder_blocks(folder) {
+        let (i, block) = found?
         match add(block: bytes(block), name: wanted, number, kind)? {
             Some(new) => { return self.put_entries(folder, i, new) }
             None => {}
         }
-        next = i + 1
     }
     let size = self.superblock.block_size
     self.put_entries(folder, (folder.size + size - 1) / size, next_block(wanted, number, kind, size))
@@ -384,13 +383,12 @@ fn Volume<D>.put_entries(self, folder: Inode, i: Int, data: Bytes) -> Result<Nil
 /// Take the name `name` out of `folder`.
 fn Volume<D>.leave(self, folder: Inode, name: Str) -> Result<Nil, Str> {
     let wanted = bytes(name)
-    var next = 0
-    while let Some((i, block)) = self.folder_block(folder, next)? {
+    for found in self.folder_blocks(folder) {
+        let (i, block) = found?
         match remove(block: bytes(block), name: wanted)? {
             Some(new) => { return self.put_entries(folder, i, new) }
             None => {}
         }
-        next = i + 1
     }
     Err("there is nothing named '{name}'")
 }

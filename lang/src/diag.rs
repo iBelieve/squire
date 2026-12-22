@@ -394,6 +394,10 @@ static CODES: &[Code] = &[
                   literals changed (1 and 2 are both an Int), so the fix is a function that both places\n\
                   call, taking what differs as parameters; the message lists what differs. Blank lines and\n\
                   comments do not count. The limit is fixed: squire health shows the repeats below it.\n\n\
+                  Runs that are the same but for one statement, changed in one or missing from it, count too,\n\
+                  by the lines that are the same. The function then takes that part as a parameter as well (a\n\
+                  value, or a function to call there), or a Bool that says whether to do it. If the statement\n\
+                  should be the same in both, the fix is to correct the one that is wrong and share it all.\n\n\
                   fn total(xs: List<Int>) -> Int { var n = 0; for x in xs { n += x }; n }\n\
                   let a = total(prices)   // not the same loop written out twice\n\
                   let b = total(taxes)",
@@ -1058,6 +1062,10 @@ mod tests {
             ("print is built in: pick another name", "reserved-name"),
             (
                 "lines 9-14 repeat lines 2-7 (6 code lines; a repeat may have at most 4): move them into a function and call it from both places",
+                "duplicate-code",
+            ),
+            (
+                "lines 9-15 nearly repeat lines 2-8 (6 equal code lines; a repeat may have at most 4), differing in one statement (line 12 changed from line 5): move what is the same into a function that takes what differs as parameters",
                 "duplicate-code",
             ),
             (
