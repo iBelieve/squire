@@ -1,40 +1,12 @@
 package squire:net@0.1.0;
 
-/// Ethernet frames, as a network driver serves them (the network
-/// milestone).
-///
-/// Every function returns a `result` with a message as the error, so a
-/// caller linked to the driver through the kernel gets an error, not a
-/// trap, if the driver traps.
-interface link {
-  /// The network card's MAC address: 6 bytes.
-  mac: func() -> result<list<u8>, string>;
-
-  /// Send one Ethernet frame: destination and source address, type and
-  /// payload, without the checksum. 14 to 1514 bytes.
-  send: func(frame: list<u8>) -> result<_, string>;
-
-  /// The frames that arrived since the last call, oldest first. If none
-  /// has, wait up to `timeout-ns` nanoseconds (at most 100 ms) for one: an
-  /// empty list if none came.
-  receive: func(timeout-ns: u64) -> result<list<list<u8>>, string>;
-}
-
-/// A network driver: drives a virtio network card the kernel gives it,
-/// and serves its frames.
-world driver {
-  import squire:console/console@0.1.0;
-  @external-id("virtio:net")
-  import squire:virtio/device@0.1.0;
-  export link;
-}
-
 /// TCP and UDP over IPv4, as the network stack serves them.
 ///
 /// The stack serves all its callers, one call at a time. So no call holds
 /// it for long: a call that waits for the network waits a slice of time
 /// (50 ms) at most, and returns empty-handed if nothing came; the caller
-/// calls again until its own deadline. Errors are messages, as for `link`.
+/// calls again until its own deadline. Errors are messages, as for the
+/// network driver's `squire:ethernet/link` (system/ethernet.sq).
 interface sockets {
   /// An IPv4 address.
   type ipv4-address = tuple<u8, u8, u8, u8>;
@@ -101,7 +73,7 @@ world stack {
   import squire:console/console@0.1.0;
   import squire:clock/clock@0.1.0;
   import squire:random/entropy@0.1.0;
-  import link;
+  import squire:ethernet/link@0.1.0;
   export sockets;
 }
 

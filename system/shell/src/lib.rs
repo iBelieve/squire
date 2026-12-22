@@ -51,6 +51,7 @@ wit_bindgen::generate!({
         "../../wit/virtio.wit",
         "../../wit/gen/squire-serial.wit",
         "../../wit/gen/squire-random.wit",
+        "../../wit/gen/squire-ethernet.wit",
         "../../wit/net.wit",
         "../../wit/lang.wit",
         "../../wit/gen/squire-block.wit",

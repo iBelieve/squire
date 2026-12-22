@@ -38,8 +38,8 @@ wit_bindgen::generate!({
     path: [
         "../../wit/console.wit",
         "../../wit/clock.wit",
-        "../../wit/virtio.wit",
         "../../wit/gen/squire-random.wit",
+        "../../wit/gen/squire-ethernet.wit",
         "../../wit/net.wit",
     ],
     world: "squire:net/service",
