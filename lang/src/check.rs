@@ -30,8 +30,8 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, ImplDef, Pattern, Piece, Pos, Stmt,
-    StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr, UnOp,
+    At, BinOp, Block, Callee, Expr, Fields, FieldsPattern, FnDef, Holds, ImplDef, Pattern, Piece, Pos, Stmt,
+    StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr, UnOp, same_constants,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
@@ -39,7 +39,7 @@ use crate::effects::{self, Effects, Why};
 use crate::interp::is_place;
 use crate::package::own_name;
 use crate::types::{Bounds, Eff, Scheme, Ty, Width};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -162,6 +162,8 @@ pub struct TypeInfo {
     pub resource: bool,
     /// A class's `var` fields, which can be assigned.
     pub vars: Rc<[Rc<str>]>,
+    /// Its fields that can be left out, and what they are then.
+    pub defaults: Rc<Fields>,
     /// Its definition, for `:show`; none for built-in types.
     pub source: Option<Rc<str>>,
 }
@@ -228,6 +230,20 @@ enum User {
 /// How code that relies on an impl notes it in its uses.
 fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
     format!("impl {trait_name} for {key}").into()
+}
+
+/// The names of the records the constant `expr` makes.
+fn records_in(expr: &Expr, out: &mut Vec<Rc<str>>) {
+    match expr {
+        Expr::List(items, _) | Expr::Tuple(items) | Expr::Call(_, items, _) => {
+            items.iter().for_each(|e| records_in(e, out));
+        }
+        Expr::Record(name, fields, ..) => {
+            out.push(name.clone());
+            fields.iter().for_each(|(_, e)| records_in(e, out));
+        }
+        _ => {}
+    }
 }
 
 /// Names of built-in types, which cannot be defined again.
@@ -339,6 +355,7 @@ fn built_in_type(name: &str) -> Option<TypeInfo> {
         class: false,
         resource: false,
         vars: Rc::new([]),
+        defaults: Rc::default(),
         source: None,
     })
 }
@@ -1400,6 +1417,7 @@ impl Checker {
                 && old.class == new.class
                 && old.resource == new.resource
                 && old.vars == new.vars
+                && same_constants(&old.defaults, &new.defaults)
             {
                 continue;
             }
@@ -3515,6 +3533,7 @@ impl Checker {
                             .collect(),
                         _ => Rc::new([]),
                     },
+                    defaults: Rc::default(),
                     source: Some(def.source.clone()),
                 },
             );
@@ -3636,6 +3655,52 @@ impl Checker {
                     ));
                 }
             }
+        }
+        self.defaults(defs)
+    }
+
+    /// Check the defaults of the fields of `defs`, each after those of the
+    /// records its own are made of, and note them for [`Checker::record`].
+    fn defaults(&mut self, defs: Vec<(&Stmt, &Rc<TypeDef>)>) -> Checked<()> {
+        let mut todo: Vec<&Rc<TypeDef>> = defs.into_iter().map(|(_, def)| def).collect();
+        todo.retain(|def| !def.defaults.is_empty());
+        while !todo.is_empty() {
+            let ready = |def: &&Rc<TypeDef>| {
+                let mut made = Vec::new();
+                def.defaults
+                    .iter()
+                    .for_each(|(_, value)| records_in(value, &mut made));
+                !todo.iter().any(|other| made.contains(&other.name))
+            };
+            let Some(next) = todo.iter().position(ready) else {
+                self.pos = todo[0].defaults[0].1.pos;
+                return Err(format!(
+                    "a default of {} is made with that default again, without end: give the field a value there",
+                    todo[0].name
+                ));
+            };
+            let def = todo.remove(next);
+            let info = self.types[&def.name].clone();
+            let Body::Record(fields) = &info.body else {
+                unreachable!("only fields have defaults");
+            };
+            let saved = std::mem::replace(&mut self.generics, info.generics.clone());
+            let saved_bounds = std::mem::replace(&mut self.bounds, info.bounds.clone());
+            let mut defaults = Vec::new();
+            for (field, value) in &def.defaults {
+                self.pos = value.pos;
+                let Some(constant) = value.constant(&|name| self.case_type(name).is_some()) else {
+                    return Err(format!(
+                        "the default of {field} is not a constant: a literal, an enum's case, or a list, tuple or record of them"
+                    ));
+                };
+                let (_, ty) = fields.iter().find(|(f, _)| f == field).expect("its own field");
+                self.expect(value, ty, &format!("the default of {field}"))?;
+                defaults.push((field.clone(), At::new(value.pos, constant)));
+            }
+            self.generics = saved;
+            self.bounds = saved_bounds;
+            self.types.get_mut(&def.name).expect("defined").defaults = Rc::new(defaults);
         }
         Ok(())
     }
@@ -5588,7 +5653,9 @@ impl Checker {
                 }
                 Ty::Str
             }
-            Expr::Record(name, fields, base) => self.record(name, fields, base.as_deref())?,
+            Expr::Record(name, fields, base, defaults) => {
+                self.record(name, fields, base.as_deref(), defaults)?
+            }
             // Each part moved in as it comes, as a record's fields.
             Expr::Tuple(parts) => {
                 let mut tys = Vec::with_capacity(parts.len());
@@ -5726,12 +5793,14 @@ impl Checker {
         })
     }
 
-    /// `name { fields, ..base }`.
+    /// `name { fields, ..base }`. Without a base, `defaults` gets the
+    /// fields left out that have one.
     fn record(
         &mut self,
         name: &Rc<str>,
         fields: &[(Rc<str>, At<Expr>)],
         base: Option<&At<Expr>>,
+        defaults: &OnceCell<Fields>,
     ) -> Checked<Ty> {
         let Some(info) = self.type_info(name) else {
             return self.case_with_fields(name, fields, base);
@@ -5790,7 +5859,25 @@ impl Checker {
                 }
             }
             None => {
-                if let Some(missing) = left_out(&def, fields) {
+                // As if they were written here, so that a generic record's
+                // are of this one's type.
+                let defaulted = info
+                    .defaults
+                    .iter()
+                    .filter(|(f, _)| !fields.iter().any(|(g, _)| f == g));
+                let filled = defaults.get_or_init(|| {
+                    defaulted
+                        .map(|(f, value)| {
+                            let constant = value.constant(&|_| true).expect("checked where it is defined");
+                            (f.clone(), At::new(value.pos, constant))
+                        })
+                        .collect()
+                });
+                for (field, value) in filled {
+                    let (_, field_ty) = def.iter().find(|(f, _)| f == field).expect("its own field");
+                    self.expect(value, field_ty, &format!("the field {field}"))?;
+                }
+                if let Some(missing) = left_out(&def, fields.iter().chain(filled)) {
                     return Err(format!(
                         "{name} needs {missing} too (or ..other to copy the rest from another {name})"
                     ));
@@ -6882,10 +6969,14 @@ fn names_of<T>(fields: &[(Rc<str>, T)]) -> String {
 }
 
 /// Those of the fields `def` that are not in `given`, if any: `x, y`.
-fn left_out<T>(def: &[(Rc<str>, Ty)], given: &[(Rc<str>, T)]) -> Option<String> {
+fn left_out<'a, T: 'a>(
+    def: &[(Rc<str>, Ty)],
+    given: impl IntoIterator<Item = &'a (Rc<str>, T), IntoIter: Clone>,
+) -> Option<String> {
+    let given = given.into_iter();
     let missing: Vec<&str> = def
         .iter()
-        .filter(|(f, _)| !given.iter().any(|(g, _)| f == g))
+        .filter(|(f, _)| !given.clone().any(|(g, _)| f == g))
         .map(|(f, _)| &**f)
         .collect();
     (!missing.is_empty()).then(|| missing.join(", "))
