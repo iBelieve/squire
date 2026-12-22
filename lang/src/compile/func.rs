@@ -11,10 +11,11 @@
 use super::coverage::{self, kind, note};
 use super::helpers::{self, Owed};
 use super::ints;
+use super::layout;
 use super::module::FuncBody;
 use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
-use super::{CaseBody, Compiler, Lowered, concrete_in, reference, rt};
+use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
     At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, StmtKind, Target, UnOp,
 };
@@ -193,21 +194,25 @@ impl FnGen {
     pub fn define(mut self, c: &mut Compiler, index: u32) -> Result<(), String> {
         c.m.name_func(index, std::mem::take(&mut self.name));
         c.m.name_locals(index, std::mem::take(&mut self.local_names));
-        let body = self.finish()?;
+        let body = self.finish(c)?;
         c.m.define_func(index, body);
         Ok(())
     }
 
     /// The function's code, or an error if it needs more locals than
     /// WebAssembly engines accept.
-    pub fn finish(mut self) -> Result<FuncBody, String> {
-        if self.locals.len() > MAX_LOCALS {
+    pub fn finish(self, c: &Compiler) -> Result<FuncBody, String> {
+        let mut locals = self.param_types;
+        locals.extend(self.locals);
+        let code = layout::pack(self.code, c.m.layouts(), &mut locals);
+        let locals = locals.split_off(self.params as usize);
+        if locals.len() > MAX_LOCALS {
             return Err(format!(
                 "a function needs {} WebAssembly locals, more than the {MAX_LOCALS} engines accept: split it into smaller functions",
-                self.locals.len()
+                locals.len()
             ));
         }
-        Ok(FuncBody::new(self.locals.drain(..), &self.code))
+        Ok(FuncBody::new(locals, &code))
     }
 
     /// How many locals the function has.
@@ -2085,17 +2090,23 @@ impl FnGen {
             .position(|(n, _)| **n == *name)
             .ok_or_else(|| format!("{ty} has no case {name}"))?;
         match (&cases[tag].1, holds) {
-            (Some(body), Some(Expr::Nil)) => {
-                let value = c.constant_case(base, body.ty, tag as i32, true);
-                self.emit(I::GlobalGet(value));
-            }
             (Some(body), Some(value)) => {
+                let start = self.code.len();
                 self.emit(I::I32Const(tag as i32));
                 self.take(c, value)?;
-                self.emit(I::StructNew(body.ty));
+                // `Some(true)`, `Ok(nil)`, `Some(None)`.
+                if let [_, i] = &self.code[start..]
+                    && let Some(holds) = c.constant(i)
+                {
+                    self.code.truncate(start);
+                    let value = c.constant_case(base, body.ty, tag as i32, holds);
+                    self.emit(I::GlobalGet(value));
+                } else {
+                    self.emit(I::StructNew(body.ty));
+                }
             }
             (None, None) => {
-                let value = c.constant_case(base, base, tag as i32, false);
+                let value = c.constant_case(base, base, tag as i32, Constant::Nothing);
                 self.emit(I::GlobalGet(value));
             }
             _ => return Err(format!("{name} holds the wrong number of values")),
@@ -2394,7 +2405,7 @@ impl FnGen {
                 self.emit(I::StructNew(*rst));
             }
             _ => {
-                let none = c.constant_case(rbase, rbase, 1, false);
+                let none = c.constant_case(rbase, rbase, 1, Constant::Nothing);
                 self.emit(I::GlobalGet(none));
             }
         }
