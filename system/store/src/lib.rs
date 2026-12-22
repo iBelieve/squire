@@ -1,5 +1,4 @@
-//! The store: the one component that holds the disk (the storage
-//! milestone).
+//! The store: the one component that holds the disk.
 //!
 //! It is in the `squire:storage/store` world (`wit/storage.wit`): it gets
 //! the console and a block device, which init's graph links to the virtio

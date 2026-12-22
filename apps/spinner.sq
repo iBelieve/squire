@@ -1,10 +1,9 @@
 // Spinner, written in Squire: a console app that loops forever and never
-// waits for anything (the `squire:demo/spinner` world, wit/demo.wit). It
-// reads the clock to report its progress once a second. Two instances of
-// it both make progress only because the timer preempts them (milestone
-// 6): compiled Squire code is preempted like any other.
+// waits for anything. It reads the clock to report its progress once a
+// second. Two instances of it both make progress only because the timer
+// preempts them: compiled Squire code is preempted like any other.
 
-world squire:demo/spinner
+use squire:clock/Clock
 
 // How many rounds go by between looks at the clock.
 let rounds_per_look: U64 = 4096

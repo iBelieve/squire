@@ -1,4 +1,4 @@
-//! Egress: the one way out to the network (the network milestone).
+//! Egress: the one way out to the network.
 //!
 //! It imports the network stack's sockets, the clocks and entropy, and
 //! exports `squire:net/egress` (`system/net.sq`), which hands out TLS connections to hosts by name.

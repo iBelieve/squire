@@ -1,5 +1,4 @@
-//! The network stack: TCP/IP for Squire, as an ordinary component (the
-//! network milestone).
+//! The network stack: TCP/IP for Squire, as an ordinary component.
 //!
 //! It imports a
 //! network driver's `squire:ethernet/link` (Ethernet frames, which init's graph
