@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Log in to a running Squire over SSH with OpenSSH's client, and check what
 # a login can do: a command and how it ended, a program and its output, a
-# script, and a terminal with Ctrl-C and Ctrl-D. A key that Squire was not
-# given gets nowhere. tools/qemu-test.sh runs this.
+# script, files copied both ways, and a terminal with Ctrl-C and Ctrl-D. A
+# key that Squire was not given gets nowhere. tools/qemu-test.sh runs this.
 #
 #   tools/ssh-test.sh PORT KEY [HOST]
 #
@@ -31,7 +31,7 @@ fail() {
 # Nothing of the user's: no configuration, agent or known hosts. The first
 # login learns the server's key, and the rest expect the same one.
 options=(
-    -F none -p "$port" -o "UserKnownHostsFile=$work/known-hosts" -o StrictHostKeyChecking=accept-new
+    -F none -o "Port=$port" -o "UserKnownHostsFile=$work/known-hosts" -o StrictHostKeyChecking=accept-new
     -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o ConnectTimeout=20
 )
 
@@ -75,6 +75,60 @@ expect "stopping $name: it stops at the next timer tick it runs in" 0
 # A script, whose last line has no end.
 squire -T "$host" < <(printf 'write ssh.txt over SSH\ncat ssh.txt\nrm ssh.txt')
 expect $'saved ssh.txt version 1\nover SSH' 0
+
+# Files, both ways: a program that then runs, a folder, and one as big as
+# a file can be. Each copy is a new version.
+copy() {
+    scp -q "${options[@]}" -i "$key" "$@" >"$work/errors" 2>&1 || fail "scp $* failed"
+}
+copy "$host:apps/hello.wasm" "$work/copied.wasm"
+copy "$work/copied.wasm" "$host:apps/"
+squire "$host" run apps/copied.wasm scp </dev/null
+[[ "$output" == *"hello, scp!"* && "$status" == 0 ]] || fail "expected the copy to run, got \"$output\""
+mkdir -p "$work/tree/inside"
+head -c 1048576 /dev/urandom >"$work/tree/big"
+echo small >"$work/tree/inside/small"
+: >"$work/tree/empty"
+copy -r "$work/tree" "$host:ssh-tree"
+copy -r "$work/tree" "$host:"
+copy -r "$host:/user/ssh-tree" "$work/back"
+diff -r "$work/tree" "$work/back" || fail "the files changed on the way"
+copy "$work/tree/inside/small" "$host:ssh-tree/big"
+squire "$host" versions ssh-tree/big </dev/null
+[[ "$output" == *"v1 "*"1048576 bytes"*"v2 "*"6 bytes"* ]] || fail "expected two versions, got \"$output\""
+if scp -q "${options[@]}" -i "$key" "$work/tree/empty" "$host:missing/" 2>"$work/errors"; then
+    fail "a file was copied to a folder that is not there"
+fi
+squire "$host" ls </dev/null
+[[ "$output" != *missing* ]] || fail "a file took the name of a folder that is not there"
+head -c 1048577 /dev/zero >"$work/too-big"
+if scp -q "${options[@]}" -i "$key" "$work/too-big" "$host:ssh-tree/inside/small" 2>"$work/errors"; then
+    fail "a file that is too big was saved"
+fi
+squire "$host" cat ssh-tree/inside/small </dev/null
+expect small 0
+if scp -q "${options[@]}" -i "$key" "$work/tree/empty" "$host:/system-file" 2>"$work/errors"; then
+    fail "a file was saved outside the zones"
+fi
+
+# Take all of it away again, with sftp's own commands.
+sftp -q "${options[@]}" -i "$key" -b - "$host" >"$work/output" 2>"$work/errors" <<'END' || fail "sftp failed"
+rename ssh-tree/inside/small ssh-tree/moved
+ls -1 ssh-tree
+rm ssh-tree/big
+rm ssh-tree/empty
+rm ssh-tree/moved
+rmdir ssh-tree/inside
+rmdir ssh-tree
+rm tree/inside/small
+rmdir tree/inside
+rm tree/*
+rmdir tree
+rm apps/copied.wasm
+END
+listed=$(grep -v '^sftp>' "$work/output" | grep -v '^Removing')
+[[ "$listed" == $'ssh-tree/big\nssh-tree/empty\nssh-tree/inside\nssh-tree/moved' ]] ||
+    fail "expected sftp to list ssh-tree, got \"$listed\""
 
 # Another key does not get in, and neither does a password.
 ssh-keygen -q -t ed25519 -N '' -f "$work/other-key"

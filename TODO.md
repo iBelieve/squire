@@ -49,6 +49,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
 - Restart the SSH server if it traps. It stays stopped now.
-- Copy files over SSH, with `scp` and `sftp`.
+- Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
+- Keep the times and permissions of copied files (`scp -p`). The store has neither.
 - Compile a program that one login runs without holding up the shells of the others.
 - Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.
