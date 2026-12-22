@@ -402,7 +402,8 @@ impl<'d> Glue<'d> {
         if let Some(&index) = c.wit_helpers.get(&key) {
             return Ok(index);
         }
-        let list_ty = Ty::list(self.squire(item));
+        let item_ty = self.squire(item);
+        let list_ty = Ty::list(item_ty.clone());
         let Lowered::List { list, array } = c.lower(&list_ty) else {
             unreachable!("a list")
         };
@@ -415,32 +416,39 @@ impl<'d> Glue<'d> {
         let items = f.local(reference(array));
         let i = f.local(ValType::I32);
         let at = f.local(ValType::I32);
-        f.emit(I::LocalGet(1));
-        f.emit(I::ArrayNewDefault(array));
-        f.emit(I::LocalSet(items));
-        let done = f.open(I::Block(BlockType::Empty));
-        let next = f.open(I::Loop(BlockType::Empty));
-        f.emit(I::LocalGet(i));
-        f.emit(I::LocalGet(1));
-        f.emit(I::I32GeU);
-        f.br_if(done);
-        f.emit(I::LocalGet(0));
-        f.emit(I::LocalGet(i));
-        f.emit(I::I32Const(size as i32));
-        f.emit(I::I32Mul);
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(at));
-        f.emit(I::LocalGet(items));
-        f.emit(I::LocalGet(i));
-        self.load(c, &mut f, item, at, 0)?;
-        f.emit(I::ArraySet(array));
-        f.emit(I::LocalGet(i));
-        f.emit(I::I32Const(1));
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(i));
-        f.br(next);
-        f.close();
-        f.close();
+        if let Some((from_mem, _)) = held_alike(item).filter(|_| *item != AbiType::Char) {
+            f.emit(I::LocalGet(0));
+            f.emit(I::LocalGet(1));
+            f.emit(I::Call(from_mem));
+            f.emit(I::LocalSet(items));
+        } else {
+            f.emit(I::LocalGet(1));
+            f.emit(I::ArrayNewDefault(array));
+            f.emit(I::LocalSet(items));
+            let done = f.open(I::Block(BlockType::Empty));
+            let next = f.open(I::Loop(BlockType::Empty));
+            f.emit(I::LocalGet(i));
+            f.emit(I::LocalGet(1));
+            f.emit(I::I32GeU);
+            f.br_if(done);
+            f.emit(I::LocalGet(0));
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(size as i32));
+            f.emit(I::I32Mul);
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(at));
+            f.emit(I::LocalGet(items));
+            f.emit(I::LocalGet(i));
+            self.load(c, &mut f, item, at, 0)?;
+            f.array_set(array, &item_ty);
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(1));
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(i));
+            f.br(next);
+            f.close();
+            f.close();
+        }
         f.emit(I::LocalGet(1));
         f.emit(I::LocalGet(items));
         f.emit(I::I32Const(0));
@@ -733,7 +741,8 @@ impl<'d> Glue<'d> {
         if let Some(&index) = c.wit_helpers.get(&key) {
             return Ok(index);
         }
-        let list_ty = Ty::list(self.squire(item));
+        let item_ty = self.squire(item);
+        let list_ty = Ty::list(item_ty.clone());
         let Lowered::List { list, array } = c.lower(&list_ty) else {
             unreachable!("a list")
         };
@@ -778,30 +787,37 @@ impl<'d> Glue<'d> {
             field_index: 1,
         });
         f.emit(I::LocalSet(items));
-        let done = f.open(I::Block(BlockType::Empty));
-        let next = f.open(I::Loop(BlockType::Empty));
-        f.emit(I::LocalGet(i));
-        f.emit(I::LocalGet(len));
-        f.emit(I::I32GeU);
-        f.br_if(done);
-        f.emit(I::LocalGet(ptr));
-        f.emit(I::LocalGet(i));
-        f.emit(I::I32Const(size as i32));
-        f.emit(I::I32Mul);
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(at));
-        f.emit(I::LocalGet(items));
-        f.emit(I::LocalGet(i));
-        f.emit(I::ArrayGet(array));
-        f.emit(I::LocalSet(value));
-        self.store(c, &mut f, item, value, at, 0)?;
-        f.emit(I::LocalGet(i));
-        f.emit(I::I32Const(1));
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(i));
-        f.br(next);
-        f.close();
-        f.close();
+        if let Some((_, to_mem)) = held_alike(item) {
+            f.emit(I::LocalGet(items));
+            f.emit(I::LocalGet(len));
+            f.emit(I::LocalGet(ptr));
+            f.emit(I::Call(to_mem));
+        } else {
+            let done = f.open(I::Block(BlockType::Empty));
+            let next = f.open(I::Loop(BlockType::Empty));
+            f.emit(I::LocalGet(i));
+            f.emit(I::LocalGet(len));
+            f.emit(I::I32GeU);
+            f.br_if(done);
+            f.emit(I::LocalGet(ptr));
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(size as i32));
+            f.emit(I::I32Mul);
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(at));
+            f.emit(I::LocalGet(items));
+            f.emit(I::LocalGet(i));
+            f.array_get(array, &item_ty);
+            f.emit(I::LocalSet(value));
+            self.store(c, &mut f, item, value, at, 0)?;
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(1));
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(i));
+            f.br(next);
+            f.close();
+            f.close();
+        }
         f.emit(I::LocalGet(ptr));
         c.m.define_func(index, f.finish()?);
         Ok(index)
@@ -1653,4 +1669,18 @@ fn int_from_bits(f: &mut FnGen, ty: &AbiType) {
         }
         _ => {}
     }
+}
+
+/// For `item`s that a list's array holds as linear memory does: the
+/// functions copying many at once from there and to there.
+fn held_alike(item: &AbiType) -> Option<(u32, u32)> {
+    use rt::func::*;
+    Some(match item {
+        AbiType::U8 | AbiType::S8 => (from_mem, start_to_mem),
+        AbiType::U16 | AbiType::S16 => (from_mem_16, to_mem_16),
+        AbiType::U32 | AbiType::S32 | AbiType::Char => (from_mem_32, to_mem_32),
+        AbiType::U64 | AbiType::S64 => (from_mem_int, to_mem_int),
+        AbiType::F64 => (from_mem_float, to_mem_float),
+        _ => return None,
+    })
 }
