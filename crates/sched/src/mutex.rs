@@ -177,8 +177,11 @@ impl<'a, T> Future for Lock<'a, T> {
             return Poll::Ready(MutexGuard { mutex });
         }
         let poll = match self.ticket {
-            None if !state.locked => {
+            // (With a ticket: it was handed the lock, let it go, and nobody
+            // took it, so nobody would wake it.)
+            _ if !state.locked => {
                 state.locked = true;
+                self.ticket = None;
                 Poll::Ready(MutexGuard { mutex })
             }
             None => {

@@ -49,8 +49,8 @@ fn show_stream(request: Request) -> Result<Nil, Str> {
         size += part.len()
         let text = rest + part
         let end = if text.len() > MAX_REST { text.len() } else { lines_end(text) }
-        show(text.slice(0, end))
-        rest = text.slice(end, text.len())
+        show(text[0..end])
+        rest = text[end..text.len()]
     }
     show(rest)
     print("({size} bytes in {parts} parts)")
@@ -116,8 +116,8 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
             }
             "--header" => {
                 let colon = needed(value.byte_find(":"), "{value} is no header: {usage}")?
-                let rest = value.byte_slice(colon + 1, value.byte_len())
-                headers.push(Header { name: value.byte_slice(0, colon), value: rest.trim() })
+                let rest = value.byte_slice(start: colon + 1, end: value.byte_len())
+                headers.push(Header { name: value.byte_slice(start: 0, end: colon), value: rest.trim() })
             }
             _ => { return Err(usage) }
         }

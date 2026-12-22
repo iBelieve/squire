@@ -178,7 +178,7 @@ fn begin(request: Sent, end: U64) -> Result<Incoming, Str> {
     match pool.take(url) {
         Some(connection) => {
             let incoming = Incoming(request.method, url, Line { connection: connection, place: places.take()? })
-            match incoming.start(head, request.body, end) {
+            match incoming.start(head, body: request.body, end) {
                 Ok(_) => { return Ok(incoming) }
                 // The server may have closed the connection just as the
                 // request went out. It is sent again if no answer came, and
@@ -195,7 +195,7 @@ fn begin(request: Sent, end: U64) -> Result<Incoming, Str> {
     let place = places.take()?
     let line = Line { connection: Egress.connect(url.host, url.port)?, place: place }
     let incoming = Incoming(request.method, url, line)
-    incoming.start(head, request.body, end)?
+    incoming.start(head, body: request.body, end)?
     Ok(incoming)
 }
 
@@ -330,11 +330,11 @@ fn reversed(own kept: List<Kept>) -> List<Kept> {
 fn write(connection: Connection, head: Bytes, body: Bytes, end: U64) -> Result<Nil, Str> {
     // The start of the body goes with the head: most requests are one write.
     var at = min(PIECE, body.len())
-    connection.write(head + body.slice(0, at))?
+    connection.write(head + body[0..at])?
     while at < body.len() {
         in_time(end)?
         let next = min(at + PIECE, body.len())
-        connection.write(body.slice(at, next))?
+        connection.write(body[at..next])?
         at = next
     }
     Ok(nil)
@@ -396,7 +396,7 @@ fake Egress {
     fn Connection.read(self) -> Result<Option<Bytes>, Str> {
         if answers.len() == 0 || self.closed { return Ok(None) }
         let first = answers[0]
-        answers = answers.slice(1, answers.len())
+        answers = answers[1..answers.len()]
         Ok(Some(bytes(first)))
     }
 

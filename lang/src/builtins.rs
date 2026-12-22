@@ -5,7 +5,7 @@
 //! rule takes, and run the same both ways (`compile::tests`).
 
 use crate::auto_traits::Auto;
-use crate::check::Checker;
+use crate::check::{Checker, Slot, Slots};
 use crate::compile::builtins as compiled;
 use crate::interp::{Interp, range_len};
 use crate::types::{Ty, Width};
@@ -56,6 +56,21 @@ impl Builtin {
 
 pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
+}
+
+/// The arguments of the built-in `name` that a call has to name, like any
+/// function's that are side by side and of one type: `xs.slice(start: 1,
+/// end: 3)`. The other built-ins' have no names.
+pub fn slots(name: &str) -> Slots {
+    if !matches!(name, "slice" | "byte_slice" | "substring") {
+        return None;
+    }
+    let slot = |name: &str, twin: &str| Slot {
+        name: name.into(),
+        twin: Some(twin.into()),
+        default: None,
+    };
+    Some([slot("start", "end"), slot("end", "start")].into())
 }
 
 /// How many arguments the built-in function `name` takes where it is
@@ -251,7 +266,7 @@ pub const BUILTINS: &[Builtin] = &[
         walks: false,
         method: true,
         compile: compiled::byte_slice,
-        doc: "s.byte_slice(start, end) -> Str   bytes start to end (not included) of the string s",
+        doc: "s.byte_slice(start: a, end: b) -> Str   bytes a to b (not included) of the string s",
         check: str_slice,
         run: |interp, args| {
             let (Value::Str(s), Value::Int(start), Value::Int(end)) = (&args[0], &args[1], &args[2]) else {
@@ -269,7 +284,7 @@ pub const BUILTINS: &[Builtin] = &[
         walks: true,
         method: true,
         compile: compiled::substring,
-        doc: "s.substring(start, end) -> Str   characters start to end (not included) of the string s",
+        doc: "s.substring(start: a, end: b) -> Str   characters a to b (not included) of the string s",
         check: str_slice,
         run: |_, args| {
             let (Value::Str(s), Value::Int(start), Value::Int(end)) = (&args[0], &args[1], &args[2]) else {
@@ -624,7 +639,7 @@ pub const BUILTINS: &[Builtin] = &[
         walks: false,
         method: true,
         compile: compiled::slice,
-        doc: "xs.slice(start, end)   items start to end (not included) of a list or Bytes",
+        doc: "xs.slice(start: a, end: b)   items a to b (not included) of a list or Bytes, also written xs[a..b]",
         check: |c, args| {
             arity(args, 3)?;
             c.want(&args[1], &Ty::Int, "the start")?;
@@ -1072,9 +1087,36 @@ pub const BUILTINS: &[Builtin] = &[
         check: write_check,
         run: |_, args| write(&args, false),
     },
+    Builtin {
+        name: "set_bytes",
+        // It charges for what it copies.
+        walks: false,
+        method: true,
+        compile: compiled::set_bytes,
+        doc: "b.set_bytes(at, from)   write the Bytes from over those of b from byte at on",
+        check: |c, args| {
+            arity(args, 3)?;
+            c.want(&args[0], &Ty::Bytes, "the Bytes")?;
+            c.want(&args[1], &Ty::Int, "where to write")?;
+            c.want(&args[2], &Ty::Bytes, "the Bytes to write")?;
+            Ok(Ty::Nil)
+        },
+        run: |interp, args| {
+            let (Value::Bytes(bytes), Value::Bytes(from)) = (&args[0], &args[2]) else {
+                return Err("bad arguments".into());
+            };
+            interp.charge_builtin(from.borrow().len())?;
+            // A copy first: they can be the same Bytes.
+            let from = from.borrow().clone();
+            let mut bytes = bytes.borrow_mut();
+            let at = place(&bytes, &args[1], from.len())?;
+            bytes[at].copy_from_slice(&from);
+            Ok(Value::Nil)
+        },
+    },
 ];
 /// Why `s.len()` and `s.slice(...)` take no string: it has two units.
-const STR_UNITS: &str = "a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(a, b) or s.substring(a, b)";
+const STR_UNITS: &str = "a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)";
 
 /// `i` as an index into something `len` long, if it is one.
 fn in_range(i: i64, len: usize) -> Result<usize, String> {

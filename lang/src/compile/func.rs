@@ -11,10 +11,11 @@
 use super::coverage::{self, kind, note};
 use super::helpers::{self, Owed};
 use super::ints;
+use super::layout;
 use super::module::FuncBody;
 use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
-use super::{CaseBody, Compiler, Lowered, concrete_in, reference, rt};
+use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
     At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, StmtKind, Target, UnOp,
 };
@@ -193,21 +194,25 @@ impl FnGen {
     pub fn define(mut self, c: &mut Compiler, index: u32) -> Result<(), String> {
         c.m.name_func(index, std::mem::take(&mut self.name));
         c.m.name_locals(index, std::mem::take(&mut self.local_names));
-        let body = self.finish()?;
+        let body = self.finish(c)?;
         c.m.define_func(index, body);
         Ok(())
     }
 
     /// The function's code, or an error if it needs more locals than
     /// WebAssembly engines accept.
-    pub fn finish(mut self) -> Result<FuncBody, String> {
-        if self.locals.len() > MAX_LOCALS {
+    pub fn finish(self, c: &Compiler) -> Result<FuncBody, String> {
+        let mut locals = self.param_types;
+        locals.extend(self.locals);
+        let code = layout::pack(self.code, c.m.layouts(), &mut locals);
+        let locals = locals.split_off(self.params as usize);
+        if locals.len() > MAX_LOCALS {
             return Err(format!(
                 "a function needs {} WebAssembly locals, more than the {MAX_LOCALS} engines accept: split it into smaller functions",
-                self.locals.len()
+                locals.len()
             ));
         }
-        Ok(FuncBody::new(self.locals.drain(..), &self.code))
+        Ok(FuncBody::new(locals, &code))
     }
 
     /// How many locals the function has.
@@ -1632,28 +1637,32 @@ impl FnGen {
                 self.expr(c, end)?;
                 self.emit(I::StructNew(rt::ty::range));
             }
-            Expr::Call(callee, args, new) => match &*new.borrow() {
-                // `Counter(args)`: `Counter.new(args)`.
-                Some(f) => self.call_global(c, e, f, None, args)?,
-                None => self.call(c, e, callee, args)?,
-            },
+            Expr::Call(callee, args, new) => {
+                coverage::args(args);
+                match &*new.borrow() {
+                    // `Counter(args)`: `Counter.new(args)`.
+                    Some(f) => self.call_global(c, e, f, None, &args.all())?,
+                    None => self.call(c, e, callee, &args.all())?,
+                }
+            }
             Expr::Method(receiver, name, args, chosen) => {
                 let chosen = chosen.borrow().clone();
+                coverage::args(args);
                 note(|| coverage::callee(&chosen).into());
                 match chosen {
-                    Callee::Method(method) => self.call_global(c, e, &method, Some(receiver), args)?,
-                    Callee::Static(f) => self.call_global(c, e, &f, None, args)?,
+                    Callee::Method(method) => self.call_global(c, e, &method, Some(receiver), &args.all())?,
+                    Callee::Static(f) => self.call_global(c, e, &f, None, &args.all())?,
                     // With the program's types known, a trait's method is
                     // the method of the receiver's type.
                     Callee::Trait(_) => {
                         let ty = self.ty(c, receiver);
                         let key = type_key(&ty).ok_or_else(|| format!("a {ty} has no methods"))?;
                         let method: Rc<str> = format!("{key}.{name}").into();
-                        self.call_global(c, e, &method, Some(receiver), args)?;
+                        self.call_global(c, e, &method, Some(receiver), &args.all())?;
                     }
                     Callee::Builtin => {
                         let mut all: Vec<&Expr> = vec![receiver];
-                        all.extend(args.iter().map(|a| &a.node));
+                        all.extend(args.given.iter().map(|a| &a.node));
                         self.builtin(c, e, name, &all)?;
                     }
                 }
@@ -2079,17 +2088,23 @@ impl FnGen {
             .position(|(n, _)| **n == *name)
             .ok_or_else(|| format!("{ty} has no case {name}"))?;
         match (&cases[tag].1, holds) {
-            (Some(body), Some(Expr::Nil)) => {
-                let value = c.constant_case(base, body.ty, tag as i32, true);
-                self.emit(I::GlobalGet(value));
-            }
             (Some(body), Some(value)) => {
+                let start = self.code.len();
                 self.emit(I::I32Const(tag as i32));
                 self.take(c, value)?;
-                self.emit(I::StructNew(body.ty));
+                // `Some(true)`, `Ok(nil)`, `Some(None)`.
+                if let [_, i] = &self.code[start..]
+                    && let Some(holds) = c.constant(i)
+                {
+                    self.code.truncate(start);
+                    let value = c.constant_case(base, body.ty, tag as i32, holds);
+                    self.emit(I::GlobalGet(value));
+                } else {
+                    self.emit(I::StructNew(body.ty));
+                }
             }
             (None, None) => {
-                let value = c.constant_case(base, base, tag as i32, false);
+                let value = c.constant_case(base, base, tag as i32, Constant::Nothing);
                 self.emit(I::GlobalGet(value));
             }
             _ => return Err(format!("{name} holds the wrong number of values")),
@@ -2105,7 +2120,7 @@ impl FnGen {
         e: &Expr,
         name: &Rc<str>,
         receiver: Option<&Expr>,
-        args: &[At<Expr>],
+        args: &[&At<Expr>],
     ) -> Gen {
         let callee_ty = self.concrete(
             c.rec
@@ -2137,7 +2152,7 @@ impl FnGen {
 
     /// `take(place)` or `replace(place, new)`: put the new value (None for
     /// take) in the place, leaving what it held on the stack.
-    fn change_place(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[At<Expr>]) -> Gen {
+    fn change_place(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[&At<Expr>]) -> Gen {
         let ty = self.ty(c, e);
         let val = c.val(&ty);
         // The place's object first, then the new value, as for an
@@ -2206,7 +2221,7 @@ impl FnGen {
         Ok(())
     }
 
-    fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[At<Expr>]) -> Gen {
+    fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[&At<Expr>]) -> Gen {
         if let Expr::Var(name) = callee
             && let Some(Binding::Closure(f)) = self.lookup(name)
         {
@@ -2283,7 +2298,7 @@ impl FnGen {
 
     /// `__host(i, args...)`, in the preamble of a world's file (the call
     /// `e`): call import `i` (see `wit`).
-    fn host(&mut self, c: &mut Compiler, e: &Expr, args: &[At<Expr>]) -> Gen {
+    fn host(&mut self, c: &mut Compiler, e: &Expr, args: &[&At<Expr>]) -> Gen {
         let [
             At {
                 node: Expr::Int(i, _),
@@ -2388,7 +2403,7 @@ impl FnGen {
                 self.emit(I::StructNew(*rst));
             }
             _ => {
-                let none = c.constant_case(rbase, rbase, 1, false);
+                let none = c.constant_case(rbase, rbase, 1, Constant::Nothing);
                 self.emit(I::GlobalGet(none));
             }
         }

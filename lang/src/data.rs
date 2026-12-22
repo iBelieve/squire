@@ -658,7 +658,7 @@ impl Reader<'_> {
             Expr::Var(none) if &**none == "None" => Value::Option(None),
             Expr::Var(case) => Value::Case(crate::package::own_name(case).into()),
             Expr::Call(some, args, _)
-                if let (Expr::Var(some), [arg], Some(held)) = (&some.node, args.as_slice(), held)
+                if let (Expr::Var(some), [arg], Some(held)) = (&some.node, args.given.as_slice(), held)
                     && &**some == "Some" =>
             {
                 Value::Option(Some(Box::new(self.default(arg, held, pos)?)))
@@ -694,7 +694,7 @@ fn int_type(name: &str) -> Option<Width> {
     Width::ALL.into_iter().find(|w| w.name() == name)
 }
 
-#[cfg(any(test, feature = "wit"))]
+#[cfg(not(target_arch = "wasm32"))]
 mod load {
     use super::*;
     use crate::package::{Manifest, Source, sources};

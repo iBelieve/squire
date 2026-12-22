@@ -156,7 +156,7 @@ fn frame_in(own used: Used) -> List<Bytes> {
     let size = int(used.written) - HEADER
     let buffer = buffer_of(used)
     let frames = if size >= MIN_FRAME && size <= MAX_FRAME {
-        [buffer.read(u32(HEADER), u32(size))]
+        [buffer.read(offset: u32(HEADER), len: u32(size))]
     } else {
         []
     }

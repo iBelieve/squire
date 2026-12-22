@@ -53,15 +53,15 @@ fn first(xs: List<File>) -> Str {
     "none"
 }
 {
-    let xs = files("x", "y")
+    let xs = files(a: "x", b: "y")
     for f in xs { print(f.name) }
     print(first(xs))
     print("kept")
 }
-for f in files("t", "u") { print(f.name) }
-for f in files("b1", "b2") { print(f.name); break }
+for f in files(a: "t", b: "u") { print(f.name) }
+for f in files(a: "b1", b: "b2") { print(f.name); break }
 fn early() -> Int {
-    for f in files("r1", "r2") { return 1 }
+    for f in files(a: "r1", b: "r2") { return 1 }
     0
 }
 print(early())

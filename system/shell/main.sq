@@ -178,7 +178,7 @@ fn Shell.command(self, words: List<Str>) -> List<Str> {
         return []
     }
     let verb = words[0]
-    match self.lines(verb, words.slice(1, words.len())) {
+    match self.lines(verb, words[1..words.len()]) {
         Ok(lines) => lines,
         Err(e) => {
             // A compile error can take more than one line.

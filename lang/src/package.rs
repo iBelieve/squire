@@ -1655,6 +1655,9 @@ impl Names<'_, '_> {
                     if let Some(ty) = &mut param.ty {
                         n.ty(ty);
                     }
+                    if let Some(default) = &mut param.default {
+                        n.expr(default);
+                    }
                     n.define(&param.name);
                 }
                 if let Some(ret) = &mut def.ret {
@@ -1751,7 +1754,7 @@ impl Names<'_, '_> {
             }
             Expr::Call(f, args, _) => {
                 self.expr(f);
-                self.exprs(args);
+                self.exprs(&mut args.given);
             }
             Expr::Method(base, _, args, _) => {
                 match &mut base.node {
@@ -1761,7 +1764,7 @@ impl Names<'_, '_> {
                     }
                     _ => self.expr(base),
                 }
-                self.exprs(args);
+                self.exprs(&mut args.given);
             }
             Expr::Block(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {
@@ -1843,7 +1846,7 @@ fn fresh<T>(node: &mut Rc<T>) -> &mut T {
 }
 
 /// Reading packages from disk, for the host tools and the tests.
-#[cfg(any(test, feature = "wit"))]
+#[cfg(not(target_arch = "wasm32"))]
 mod load {
     use super::*;
     use std::fs;
@@ -2134,7 +2137,7 @@ mod load {
     }
 }
 
-#[cfg(any(test, feature = "wit"))]
+#[cfg(not(target_arch = "wasm32"))]
 pub use load::sources;
 
 #[cfg(test)]

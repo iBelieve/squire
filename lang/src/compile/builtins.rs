@@ -10,7 +10,7 @@
 use super::func::FnGen;
 use super::helpers;
 use super::ints;
-use super::{Compiler, Lowered, reference, rt};
+use super::{Compiler, Constant, Lowered, reference, rt};
 use crate::ast::BinOp;
 use crate::types::{Ty, Width};
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
@@ -242,6 +242,13 @@ pub fn push_str(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
 
 pub fn push_bytes(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
     f.emit(I::Call(rt::func::bytes_push_bytes));
+    f.emit(I::I32Const(0));
+    Ok(())
+}
+
+pub fn set_bytes(f: &mut FnGen, c: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.text(c, "set_bytes");
+    f.emit(I::Call(rt::func::bytes_set_bytes));
     f.emit(I::I32Const(0));
     Ok(())
 }
@@ -483,7 +490,7 @@ pub fn utf8(f: &mut FnGen, c: &mut Compiler, _: &[Ty], result: &Ty) -> Gen {
     f.emit(I::LocalTee(s));
     f.emit(I::RefIsNull);
     f.open(I::If(BlockType::Result(reference(base))));
-    let none = c.constant_case(base, base, 1, false);
+    let none = c.constant_case(base, base, 1, Constant::Nothing);
     f.emit(I::GlobalGet(none));
     f.emit(I::Else);
     f.emit(I::I32Const(0));
