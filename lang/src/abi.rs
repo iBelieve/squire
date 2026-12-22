@@ -600,25 +600,6 @@ impl<'a> Abi<'a> {
         })
     }
 
-    /// Load parameters stored in memory at `ptr`, laid out as a record.
-    pub fn load_params(
-        &self,
-        mem: &mut dyn Memory,
-        params: &[AbiType],
-        ptr: u32,
-        owned: bool,
-    ) -> Result<Vec<Value>, String> {
-        let mut values = Vec::with_capacity(params.len());
-        let mut offset = 0;
-        for t in params {
-            let (s, a) = self.layout(t);
-            offset = align_to(offset, a);
-            values.push(self.load(mem, t, ptr + offset, owned)?);
-            offset += s;
-        }
-        Ok(values)
-    }
-
     // Lowering: Squire values to core values and memory.
 
     /// Lower `value`, of type `ty`, to flat values; what it allocates goes
@@ -764,25 +745,6 @@ impl<'a> Abi<'a> {
                 }
             }
         }
-    }
-
-    /// Store parameters in memory at `ptr`, laid out as a record.
-    pub fn store_params(
-        &self,
-        mem: &mut dyn Memory,
-        params: &[AbiType],
-        values: &[Value],
-        ptr: u32,
-        allocs: &mut Allocs,
-    ) -> Result<(), String> {
-        let mut offset = 0;
-        for (t, v) in params.iter().zip(values) {
-            let (s, a) = self.layout(t);
-            offset = align_to(offset, a);
-            self.store(mem, t, v, ptr + offset, allocs)?;
-            offset += s;
-        }
-        Ok(())
     }
 }
 

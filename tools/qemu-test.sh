@@ -108,10 +108,7 @@ fi
 # Cranelift took 36 more), and CI runners can be 2.5 times slower: a
 # release run on CI stopped the spinner from the disk 112 seconds after
 # init, and a debug one reached `revert` only after 117 seconds once the
-# two Squire components (each with its own interpreter, then) were compiled,
-# optimized and saved too. Compiling 22 components on the device takes
-# about 35 seconds with Winch (several minutes with the compiler on
-# Pulley), and CI runners can be 2.5 times slower than that; a debug
+# two Squire components were compiled, optimized and saved too. A debug
 # kernel took 12 minutes to finish init on CI. The two TypeScript apps add
 # about 30 seconds of compiling (their shared engine comes precompiled). The compiled code that init
 # keeps on disk is saved in the background behind the typing: with 120

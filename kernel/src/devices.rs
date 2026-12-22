@@ -33,18 +33,16 @@ const UART_IRQ: u32 = 33;
 const DR: u32 = 0x00;
 const FR: u32 = 0x18;
 const IMSC: u32 = 0x38;
-const RIS: u32 = 0x3c;
-const MIS: u32 = 0x40;
 const ICR: u32 = 0x44;
 /// Receive, receive timeout, and the four receive error interrupts.
 const RX_INTERRUPTS: u32 = 1 << 4 | 1 << 6 | 0b1111 << 7;
 
 /// What the UART's driver may touch: read a byte and send one, read the
-/// flags and interrupt status, and mask and clear the receive interrupts.
+/// flags, and mask and clear the receive interrupts.
 /// Not the line setup (baud rate, format, enabling the UART), which the
 /// kernel's console depends on, and not the transmit interrupt, which it
 /// does not use.
-static PL011_REGISTERS: [Register; 6] = [
+static PL011_REGISTERS: [Register; 4] = [
     Register {
         offset: DR,
         read: true,
@@ -59,16 +57,6 @@ static PL011_REGISTERS: [Register; 6] = [
         offset: IMSC,
         read: true,
         write: RX_INTERRUPTS,
-    },
-    Register {
-        offset: RIS,
-        read: true,
-        write: 0,
-    },
-    Register {
-        offset: MIS,
-        read: true,
-        write: 0,
     },
     Register {
         offset: ICR,

@@ -5,7 +5,7 @@
 //!
 //! - RAM becomes normal, cacheable memory. With the MMU off every access is
 //!   treated as device memory, which is slow on real hardware and faults on
-//!   unaligned accesses, which Wasmtime and its Pulley interpreter make.
+//!   unaligned accesses, which Wasmtime makes.
 //! - W^X for the kernel: code is read-only, everything else non-executable.
 //! - Unmapped guard pages below the kernel stack and the exception stack.
 //!
@@ -14,9 +14,8 @@
 //!   while executable ([`make_executable`]), and only data again once
 //!   Wasmtime is done with it ([`make_data`]).
 //!
-//! Guard pages around WebAssembly linear memories come later, with native
-//! code for every component: Pulley and the compiler check every memory
-//! access explicitly.
+//! Guard pages around WebAssembly linear memories come later: native code
+//! checks every memory access explicitly for now.
 
 use crate::arch::read_sysreg;
 use crate::dtb::Machine;
