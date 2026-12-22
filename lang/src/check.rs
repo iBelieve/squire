@@ -4407,8 +4407,10 @@ impl Checker {
         if !self.diverges {
             self.not_moved_again(outside, &before)?;
         }
-        // What follows runs from where the loop ended.
-        self.moved = at_breaks;
+        // What follows runs from where the loop ended. After one that does
+        // not end, only code that did not run it (what comes after a closure
+        // holding it, say): what was moved before it still is.
+        self.moved = if ends { at_breaks } else { before };
         self.diverges = !ends;
         Ok(())
     }
@@ -5537,9 +5539,14 @@ impl Checker {
             Expr::And(left, right) | Expr::Or(left, right) => {
                 let op = if matches!(expr, Expr::And(..)) { "&&" } else { "||" };
                 self.expect(left, &Ty::Bool, &format!("the left of {op}"))?;
-                // The right may not run.
-                let diverges = self.diverges;
+                // The right may not run: if it leaves, what follows ran only
+                // the left.
+                let (diverges, moved) = (self.diverges, self.moved.clone());
+                self.diverges = false;
                 self.expect(right, &Ty::Bool, &format!("the right of {op}"))?;
+                if self.diverges {
+                    self.moved = moved;
+                }
                 self.diverges = diverges;
                 Ty::Bool
             }

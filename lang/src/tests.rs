@@ -2250,6 +2250,32 @@ fn static_functions() {
 }
 
 #[test]
+fn what_never_ends_does_not_undo_a_move() {
+    for (code, want) in [
+        (
+            "fn f(own r: R, b: Bool) -> Str { eat(r); let _ = b && while true { return \"\" }; r.n }",
+            "type error: r was moved on line 1, so it cannot be used after that",
+        ),
+        (
+            "fn f(own r: R) -> Str { eat(r); let g = fn() { while true { print(1) } }; g(); r.n }",
+            "type error: r was moved on line 1, so it cannot be used after that",
+        ),
+        (
+            "fn f(own r: R) -> Str { eat(r); fn g() { while true { print(1) } }; g(); r.n }",
+            "type error: r was moved on line 1, so it cannot be used after that",
+        ),
+        // What the right moves as it leaves is not moved after it.
+        (
+            "fn f(own r: R, b: Bool) -> Str { let _ = b && { eat(r); return \"\" }; r.n }",
+            "f : fn(R, Bool) -> Str",
+        ),
+    ] {
+        let lines = ["resource R { n: Str }", "fn eat(own r: R) {}", code];
+        assert_eq!(eval(&lines), [want], "{code}");
+    }
+}
+
+#[test]
 fn while_let_loops_while_the_pattern_fits() {
     let next = "fn next(n: Int) -> Option<Int> { if n < 3 { Some(n) } else { None } }";
     let run = |code: &str| eval(&[next, code]);
