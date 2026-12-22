@@ -16,8 +16,9 @@ interface link {
   /// payload, without the checksum. 14 to 1514 bytes.
   send: func(frame: list<u8>) -> result<_, string>;
 
-  /// The frames that arrived since the last call, oldest first. If none
-  /// has, wait up to `timeout_ns` nanoseconds (at most 100 ms) for one: an
-  /// empty list if none came.
+  /// Frames that arrived since the last call, oldest first; if there are
+  /// many, the next call returns the rest. If none has, wait up to
+  /// `timeout_ns` nanoseconds (at most 100 ms) for one: an empty list if
+  /// none came.
   receive: func(timeout-ns: u64) -> result<list<list<u8>>, string>;
 }

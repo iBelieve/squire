@@ -136,10 +136,12 @@ fn buffer_of(own used: Used) -> Buffer {
     buffers.pop()
 }
 
-// Every frame that has arrived, oldest first, without waiting.
+// The frames that have arrived, oldest first, without waiting: at most a
+// queue of them, since the card can fill a buffer again as soon as it gets
+// it back, and a flood of frames would keep a call here for good.
 fn arrived() -> List<Bytes> {
     var frames = []
-    while true {
+    for _ in 0..QUEUE_SIZE {
         match receiving.poll() {
             Some(used) => { frames = frames + frame_in(used) }
             None => { return frames }

@@ -14,8 +14,9 @@ interface Link {
     /// payload, without the checksum. 14 to 1514 bytes.
     fn send(frame: Bytes) -> Result<Nil, Str>
 
-    /// The frames that arrived since the last call, oldest first. If none
-    /// has, wait up to `timeout_ns` nanoseconds (at most 100 ms) for one: an
-    /// empty list if none came.
+    /// Frames that arrived since the last call, oldest first; if there are
+    /// many, the next call returns the rest. If none has, wait up to
+    /// `timeout_ns` nanoseconds (at most 100 ms) for one: an empty list if
+    /// none came.
     fn receive(timeout_ns: U64) -> Result<List<Bytes>, Str>
 }
