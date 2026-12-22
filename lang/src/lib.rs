@@ -31,7 +31,11 @@
 //! interpreter evaluates with Rust futures, and the compiler makes only
 //! the functions that can suspend resumable ([`compile`]'s `suspend`). A
 //! world's async export may suspend; its sync exports and its top-level
-//! code may not.
+//! code may not. While a call of an async export waits, the component
+//! takes other calls, each with tasks of its own: another call may run,
+//! and change the program's globals, at any `await` and nowhere else. (A
+//! list a loop walks cannot change, whichever call the loop is in: one that
+//! awaits is best over a copy, `list(items)`.)
 //!
 //! A Squire file that names a WIT world, that starts with `use` lines
 //! naming the interfaces it imports, or that is a package file defining its

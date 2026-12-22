@@ -29,6 +29,9 @@ use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 type Gen = Result<(), String>;
 
 mod iter;
+mod small;
+
+pub(super) use small::Small;
 
 /// How code reaches a name.
 #[derive(Clone)]
@@ -52,6 +55,8 @@ pub(super) enum Binding {
     /// A function literal passed to code compiled into its caller: its
     /// value is in a local, and a call of it is its code (see [`iter`]).
     Closure(Rc<iter::ClosureArg>),
+    /// Always this number.
+    Constant(I<'static>),
 }
 
 /// The most locals a function may have: what engines accept
@@ -142,6 +147,8 @@ pub struct FnGen {
     handed_on: Option<Rc<iter::IterCall>>,
     /// How many functions' code is being compiled into this one.
     inlined: u32,
+    /// The small functions whose code is being compiled in place.
+    inlining: small::Inlining,
 }
 
 impl FnGen {
@@ -173,7 +180,13 @@ impl FnGen {
             expansions: Vec::new(),
             handed_on: None,
             inlined: 0,
+            inlining: Default::default(),
         }
+    }
+
+    /// Note that this is the code of the top-level function `name`.
+    pub(super) fn is_code_of(&mut self, name: &Rc<str>) {
+        self.inlining = small::Inlining::of(name.clone());
     }
 
     /// Finish the function (see [`finish`](Self::finish)) as function
@@ -234,6 +247,15 @@ impl FnGen {
         }
     }
 
+    /// Take back the constant the code so far ends with, if it does: an
+    /// integer, a character or a Bool.
+    fn take_number(&mut self) -> Option<I<'static>> {
+        if let Some(I::I32Const(_)) = self.code.last() {
+            return self.code.pop();
+        }
+        self.take_constant().map(I::I64Const)
+    }
+
     /// How many instructions so far.
     pub(super) fn code_len(&self) -> usize {
         self.code.len()
@@ -251,6 +273,16 @@ impl FnGen {
     }
 
     pub(super) fn local(&mut self, val: ValType) -> u32 {
+        if self.inlining.active() {
+            let local = self.free_local(val);
+            self.use_local(local);
+            return local;
+        }
+        self.new_local(val)
+    }
+
+    /// A local nothing used before.
+    fn new_local(&mut self, val: ValType) -> u32 {
         self.locals.push(val);
         self.params + self.locals.len() as u32 - 1
     }
@@ -268,7 +300,7 @@ impl FnGen {
             }
         };
         while self.scratch[at].1.len() <= n {
-            let l = self.local(val);
+            let l = self.new_local(val);
             self.scratch[at].1.push(l);
         }
         self.scratch[at].1[n]
@@ -320,8 +352,10 @@ impl FnGen {
     }
 
     fn bind(&mut self, name: &Rc<str>, binding: Binding) {
-        // Internal names (" box f") start with a space.
-        if let Binding::Local(local) | Binding::Boxed(local, _) = binding
+        // Internal names (" box f") start with a space. Locals of code
+        // compiled in place are used again, so have no one name.
+        if !self.inlining.active()
+            && let Binding::Local(local) | Binding::Boxed(local, _) = binding
             && !name.starts_with(' ')
         {
             self.local_names.entry(local).or_insert_with(|| name.to_string());
@@ -372,6 +406,7 @@ impl FnGen {
             // compiled away.
             Binding::Iter(_) => self.emit(I::I32Const(0)),
             Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
+            Binding::Constant(ref i) => self.emit(i.clone()),
             Binding::Local(local) => self.emit(I::LocalGet(local)),
             Binding::Boxed(local, boxed) => {
                 self.emit(I::LocalGet(local));
@@ -404,6 +439,18 @@ impl FnGen {
                 });
             }
         }
+    }
+
+    /// Take the value (of type `val`) on the stack off it, to
+    /// [`get`](Self::get) again: a number as it is, anything else in a
+    /// local.
+    fn keep(&mut self, val: ValType) -> Binding {
+        if let Some(number) = self.take_number() {
+            return Binding::Constant(number);
+        }
+        let local = self.local(val);
+        self.emit(I::LocalSet(local));
+        Binding::Local(local)
     }
 
     /// Store the value in local `value` to `binding`.
@@ -440,6 +487,7 @@ impl FnGen {
                 });
             }
             Binding::Captured { .. } => unreachable!("a captured variable that can change is boxed"),
+            Binding::Constant(_) => unreachable!("a constant never changes"),
         }
     }
 
@@ -501,7 +549,7 @@ impl FnGen {
                 // As the interpreter's `run_top`: the fields it replaced
                 // drop, then what it made.
                 if c.resources {
-                    f.settle(c, Owed::Deferred, None);
+                    f.settle(c, None);
                 }
                 if let Some((local, ty)) = made {
                     f.emit(I::LocalGet(local));
@@ -521,7 +569,8 @@ impl FnGen {
     pub fn drop_globals(&mut self, c: &mut Compiler) -> Gen {
         let first = self.local(reference(rt::ty::bytes));
         let settle = helpers::settle(c, Owed::Retired);
-        self.emit(I::I32Const(0));
+        let len = helpers::owed_len(c, Owed::Retired);
+        self.emit(I::GlobalGet(len));
         self.emit(I::Call(settle));
         self.emit(I::LocalSet(first));
         let mut held: Vec<(Rc<str>, u32, Ty)> = c
@@ -654,14 +703,14 @@ impl FnGen {
         self.emit(I::LocalGet(mark));
         self.emit(I::I32Ne);
         self.open(I::If(BlockType::Empty));
-        self.settle(c, Owed::Deferred, Some(mark));
+        self.settle(c, Some(mark));
         self.close();
     }
 
-    /// Drop what the list `which` owes past the mark in the local `mark`
-    /// (or 0), throwing the first failure.
-    pub(super) fn settle(&mut self, c: &mut Compiler, which: Owed, mark: Option<u32>) {
-        let settle = helpers::settle(c, which);
+    /// Drop the fields replaced past the mark in the local `mark` (or 0),
+    /// throwing the first failure.
+    fn settle(&mut self, c: &mut Compiler, mark: Option<u32>) {
+        let settle = helpers::settle(c, Owed::Deferred);
         match mark {
             Some(mark) => self.emit(I::LocalGet(mark)),
             None => self.emit(I::I32Const(0)),
@@ -705,6 +754,7 @@ impl FnGen {
                 Binding::Local(local) => self.local_type(*local),
                 Binding::Closure(f) => self.local_type(f.value),
                 Binding::Iter(_) => ValType::I32,
+                Binding::Constant(_) => unreachable!("code compiled in place makes no function"),
                 Binding::Captured { env, field, .. } => self.field_type(c, *env, *field),
                 Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => reference(*boxed),
             });
@@ -739,6 +789,7 @@ impl FnGen {
                             field,
                         }
                     }
+                    Binding::Constant(_) => unreachable!("code compiled in place makes no function"),
                     Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => Binding::CapturedBox {
                         local: env_local,
                         env,
@@ -761,6 +812,7 @@ impl FnGen {
             match *binding {
                 Binding::Local(local) => self.emit(I::LocalGet(local)),
                 Binding::Iter(_) => self.emit(I::I32Const(0)),
+                Binding::Constant(_) => unreachable!("code compiled in place makes no function"),
                 Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
                 Binding::Boxed(local, _) => self.emit(I::LocalGet(local)),
                 Binding::Captured { local, env, field }
@@ -1271,18 +1323,17 @@ impl FnGen {
                 let o = self.local(reference(st));
                 self.emit(I::LocalSet(o));
                 self.take(c, value)?;
-                let v = self.local(val);
-                self.emit(I::LocalSet(v));
+                let mut v = self.keep(val);
                 if let Some(op) = op {
                     self.emit(I::LocalGet(o));
                     self.emit(I::StructGet {
                         struct_type_index: st,
                         field_index: index,
                     });
-                    self.emit(I::LocalGet(v));
+                    self.get(&v);
                     let value_ty = self.ty(c, value);
                     self.binary_op(c, *op, &field_ty, &value_ty)?;
-                    self.emit(I::LocalSet(v));
+                    v = self.keep(val);
                 }
                 // What the field held drops when the call doing this
                 // ends: until then, it may still be lending it.
@@ -1298,7 +1349,7 @@ impl FnGen {
                     self.emit(I::Call(owe));
                 }
                 self.emit(I::LocalGet(o));
-                self.emit(I::LocalGet(v));
+                self.get(&v);
                 self.emit(I::StructSet {
                     struct_type_index: st,
                     field_index: index,
@@ -1314,7 +1365,16 @@ impl FnGen {
                 };
                 let val = c.val(&ty);
                 self.take(c, value)?;
-                let tmp = self.local(c.val(&value_ty));
+                if let Some(op) = op {
+                    let by = self.keep(c.val(&value_ty));
+                    match self.lookup(name) {
+                        Some(binding) => self.get(&binding),
+                        None => self.get_global(c, name, &format!("{name} has no value yet")),
+                    }
+                    self.get(&by);
+                    self.binary_op(c, *op, &ty, &value_ty)?;
+                }
+                let tmp = self.local(val);
                 self.emit(I::LocalSet(tmp));
                 // What the variable held drops: a local's now, a global's
                 // when the program is done.
@@ -1338,20 +1398,6 @@ impl FnGen {
                     self.emit(I::I32Const(0));
                     return Ok(());
                 }
-                let tmp = match op {
-                    Some(op) => {
-                        match self.lookup(name) {
-                            Some(binding) => self.get(&binding),
-                            None => self.get_global(c, name, &format!("{name} has no value yet")),
-                        }
-                        self.emit(I::LocalGet(tmp));
-                        self.binary_op(c, *op, &ty, &value_ty)?;
-                        let result = self.local(val);
-                        self.emit(I::LocalSet(result));
-                        result
-                    }
-                    None => tmp,
-                };
                 match self.lookup(name) {
                     Some(binding) => self.set(&binding, tmp),
                     None => {
@@ -1561,7 +1607,11 @@ impl FnGen {
                 let known = match &right.node {
                     // As the i64 it is held as (a U64's bits).
                     Expr::Int(n, _) => Some(*n as i64),
-                    Expr::Var(name) if self.lookup(name).is_none() => c.consts.get(name).copied(),
+                    Expr::Var(name) => match self.lookup(name) {
+                        Some(Binding::Constant(I::I64Const(n))) => Some(n),
+                        Some(_) => None,
+                        None => c.consts.get(name).copied(),
+                    },
                     _ => None,
                 };
                 self.binary_known(c, *op, &lty, &rty, known)?;
@@ -2058,8 +2108,8 @@ impl FnGen {
         Ok(())
     }
 
-    /// A call `e` of the top-level function `name` (a method or a static
-    /// function), with `receiver` as self if it is a method.
+    /// A call `e` of the top-level function `name` (perhaps a method or a
+    /// static function), with `receiver` as self if it is a method.
     fn call_global(
         &mut self,
         c: &mut Compiler,
@@ -2083,9 +2133,12 @@ impl FnGen {
         let type_args = c.type_args(name, &callee_ty);
         let effs = c.effect_args(name, &callee_ty);
         self.check_suspends(c, e, name, &type_args, &effs)?;
-        let func = c.instance(name, type_args, effs)?;
         let mut all: Vec<&Expr> = receiver.into_iter().collect();
         all.extend(args.iter().map(|a| &a.node));
+        if let Some(small) = self.small(c, name, &type_args, &effs) {
+            return self.call_small(c, name, &small, (type_args, effs), &all);
+        }
+        let func = c.instance(name, type_args, effs)?;
         let own = owns(&c.fns[name]);
         let temps = self.args(c, &all, &own)?;
         self.emit(I::Call(func));
@@ -2175,26 +2228,8 @@ impl FnGen {
             let is_local = self.lookup(name).is_some();
             let is_global_var = c.globals.contains_key(name);
             if !is_local && !is_global_var {
-                if c.fns.get(name).is_some_and(|def| iter::inlined(def)) {
-                    return self.inline_call(c, e, name, None, args);
-                }
                 if c.fns.contains_key(name) {
-                    let callee_ty = self.concrete(
-                        c.rec
-                            .callees
-                            .get(&(e as *const Expr))
-                            .ok_or("a call without a type")?,
-                    );
-                    let type_args = c.type_args(name, &callee_ty);
-                    let effs = c.effect_args(name, &callee_ty);
-                    self.check_suspends(c, e, name, &type_args, &effs)?;
-                    let func = c.instance(name, type_args, effs)?;
-                    let own = owns(&c.fns[name]);
-                    let all: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
-                    let temps = self.args(c, &all, &own)?;
-                    self.emit(I::Call(func));
-                    self.site(c, e)?;
-                    return self.drop_all(c, &temps, true);
+                    return self.call_global(c, e, name, None, args);
                 }
                 if c.checker.case_type(name).is_some() || built_in_case(name).is_some() {
                     let ty = self.ty(c, e);

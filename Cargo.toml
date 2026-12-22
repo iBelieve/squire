@@ -72,12 +72,6 @@ panic = "abort"
 [profile.dev.package."*"]
 opt-level = 2
 
-# Debug kernels still run WebAssembly at a usable speed: every component is
-# interpreted by Pulley (and the on-device compiler too, with
-# `compiler=pulley`).
-[profile.dev.package.pulley-interpreter]
-opt-level = 3
-
 [profile.release]
 panic = "abort"
 debug = true

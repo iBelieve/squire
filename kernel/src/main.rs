@@ -27,13 +27,6 @@
 //! The power button (QEMU's `system_powerdown`) powers the machine off once
 //! the work in the background is done: once what the kernel optimized is
 //! on disk, so that the next boot finds it there.
-//! - `compiler=pulley`: run the compiler component as Pulley bytecode
-//!   instead of native code, to compare compile times (milestone 7).
-//! - `code=tiered|optimized|pulley`: what components are compiled to.
-//!   Tiered, the default: native code from Winch, which compiles fast, and
-//!   from Cranelift in the background once they start, swapped in for what
-//!   starts later. Optimized: Cranelift only. Pulley: bytecode, interpreted,
-//!   as before components ran native code.
 //!
 //! Words after a lone `--` are arguments for init: the composition graphs to
 //! follow, if not the default `system/boot.graph`.
@@ -154,9 +147,7 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             let bytes =
                 unsafe { core::slice::from_raw_parts(initrd.start as *const u8, initrd.end - initrd.start) };
             let args: Vec<&str> = cmdline::program_args(machine.bootargs).collect();
-            let compiler = cmdline::get(machine.bootargs, "compiler");
-            let code = cmdline::get(machine.bootargs, "code");
-            match wasm::boot(BootImage::new(bytes), compiler, code, &args, scheduler.handle()) {
+            match wasm::boot(BootImage::new(bytes), &args, scheduler.handle()) {
                 Ok(boot) => Some(boot),
                 Err(e) => panic!("cannot load the boot image: {e:?}"),
             }

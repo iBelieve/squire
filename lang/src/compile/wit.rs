@@ -14,7 +14,10 @@
 //!   lifts, named as `wit-component` expects (`squire:todo/todos@0.1.0#add`):
 //!   it copies its arguments into GC values, runs the file's top-level
 //!   code the first time, calls the Squire function, and copies its
-//!   result out. Its post-return function frees what the result took.
+//!   result out. Its post-return function frees what the result took. An
+//!   async export whose function can suspend is one of the component
+//!   model's async functions instead: while its tasks wait, the component
+//!   takes other calls, each with tasks of its own ([`Glue::export_tasks`]).
 //!
 //! - A resource the world imports is a struct holding its handle; one it
 //!   exports goes in a table (a growing array, and a list of free slots)
@@ -85,6 +88,10 @@ fn from_slot(f: &mut FnGen, core: Core) {
     }
 }
 
+fn core_vals(cores: &[Core]) -> Vec<ValType> {
+    cores.iter().map(|core| core_val(*core)).collect()
+}
+
 fn mem(offset: u32, align: u32) -> MemArg {
     MemArg {
         offset: offset.into(),
@@ -123,8 +130,9 @@ fn align_to(n: u32, align: u32) -> u32 {
 pub(super) enum Target {
     /// The function, directly.
     Call(u32),
-    /// The function, as tasks: it can suspend.
-    Tasks(super::AsTask),
+    /// The function, as tasks: it can suspend. And the stand-in for its
+    /// `[task-return]` import, which takes the result.
+    Tasks(super::AsTask, u32),
 }
 
 /// Generating glue: the world, and its types in Squire's and the ABI's
@@ -216,14 +224,10 @@ impl<'d> Glue<'d> {
         (params, results)
     }
 
-    /// The core signature of an export: a result in memory is where it
-    /// returns.
-    fn lifted_signature(&self, func: &Func) -> (Vec<Core>, Vec<Core>) {
-        let abi = self.abi();
-        (
-            abi.flat_params(&func.params).0,
-            abi.flat_results(func.result.as_ref()).0,
-        )
+    /// The core parameters of an async export's `[task-return]` import: its
+    /// result, or where it is in memory.
+    pub fn returned_signature(&self, func: &Func) -> Vec<Core> {
+        self.abi().flat_params(func.result.as_slice()).0
     }
 
     // Lifting: flat values and memory to GC values.
@@ -1422,8 +1426,6 @@ impl<'d> Glue<'d> {
         f.open(I::If(BlockType::Empty));
         f.emit(I::LocalGet(status));
         f.emit(I::LocalGet(region));
-        f.emit(I::RefFunc(rt::func::host_turn));
-        c.m.declare(rt::func::host_turn);
         f.emit(I::Call(rt::func::wait_host));
         f.emit(I::LocalGet(value));
         f.emit(I::Return);
@@ -1439,33 +1441,37 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
-    /// The export `func`, calling the Squire function `target` (after
-    /// `start`), and its post-return function: their indices.
-    pub fn export(
+    /// Export `func` as `name`, calling the Squire function `target` (after
+    /// `start`): as the component model's async functions are if it can
+    /// suspend, or else as one that runs from start to finish.
+    pub fn export(&self, c: &mut Compiler, func: &Func, name: &str, target: Target, start: u32) -> Gen {
+        match target {
+            Target::Call(target) => self.export_call(c, func, name, target, start),
+            Target::Tasks(task, returned) => self.export_tasks(c, func, name, &task, returned, start),
+        }
+    }
+
+    /// The function that lifts the export `func`'s arguments, and then runs
+    /// the file's top-level code (`start`), so far; its index; and the
+    /// locals holding the arguments.
+    fn export_start(
         &self,
         c: &mut Compiler,
         func: &Func,
-        target: Target,
+        results: &[Core],
         start: u32,
-    ) -> Result<(u32, u32), String> {
+    ) -> Result<(u32, FnGen, Vec<u32>), String> {
         let abi = self.abi();
-        let (params, results) = self.lifted_signature(func);
-        let vals = |cores: &[Core]| cores.iter().map(|c| core_val(*c)).collect::<Vec<_>>();
-        let ty = c.m.plain_func_type(vals(&params), vals(&results));
+        let (params, in_memory) = abi.flat_params(&func.params);
+        let ty = c.m.plain_func_type(core_vals(&params), core_vals(results));
         let index = c.m.add_func(ty);
         c.m.name_func(index, format!("export.{}", func.name));
-        let post_ty = c.m.plain_func_type(vals(&results), vec![]);
-        let post = c.m.add_func(post_ty);
-        c.m.name_func(post, format!("export.{}.post", func.name));
-
-        let mut f = FnGen::new(Rc::new([]), vals(&params), Ty::Nil, false);
-        // The arguments, lifted.
+        let mut f = FnGen::new(Rc::new([]), core_vals(&params), Ty::Nil, false);
         let args: Vec<u32> = func
             .params
             .iter()
             .map(|t| f.local(c.val(&self.squire(t))))
             .collect();
-        let (_, in_memory) = abi.flat_params(&func.params);
         if in_memory {
             let mut at = 0;
             for (t, arg) in func.params.iter().zip(&args) {
@@ -1499,111 +1505,258 @@ impl<'d> Glue<'d> {
             }
         }
         f.emit(I::Call(start));
-        // The call, reporting what it fails with.
-        let ret = self.ret(func);
-        let ret_val = c.val(&ret);
-        let bytes = reference(rt::ty::bytes);
-        let value = f.local(ret_val);
-        let ok = f.open(I::Block(BlockType::Empty));
-        f.open(I::Block(BlockType::Result(bytes)));
-        f.open(I::TryTable(
-            BlockType::Empty,
-            vec![Catch::One {
-                tag: rt::tag::fail,
-                label: 0,
-            }]
-            .into(),
-        ));
-        match &target {
-            Target::Call(target) => {
-                for arg in &args {
-                    f.emit(I::LocalGet(*arg));
-                }
-                f.emit(I::Call(*target));
+        Ok((index, f, args))
+    }
+
+    /// The export `func`, for a function that cannot suspend, and its
+    /// post-return.
+    fn export_call(&self, c: &mut Compiler, func: &Func, name: &str, target: u32, start: u32) -> Gen {
+        let abi = self.abi();
+        let (results, in_memory) = abi.flat_results(func.result.as_ref());
+        let (index, mut f, args) = self.export_start(c, func, &results, start)?;
+        let value = f.local(c.val(&self.ret(func)));
+        reported(c, &mut f, &format!("{}: error: ", func.name), |c, f| {
+            for arg in &args {
+                f.emit(I::LocalGet(*arg));
             }
-            Target::Tasks(task) => {
-                for (arg, global) in args.iter().zip(&task.args) {
-                    f.emit(I::LocalGet(*arg));
-                    f.emit(I::GlobalSet(*global));
-                }
-                f.emit(I::RefFunc(task.run));
-                f.emit(I::Call(rt::func::run_program));
-                f.emit(I::GlobalGet(task.result));
+            f.emit(I::Call(target));
+            f.emit(I::LocalSet(value));
+            // Imported resources lent to it: their handles drop, the last
+            // first, as in the interpreter.
+            for i in self.lent(func).into_iter().rev() {
+                let drop = super::helpers::drop(c, &self.squire(&func.params[i]))?;
+                f.emit(I::LocalGet(args[i]));
+                f.emit(I::Call(drop));
             }
-        }
-        f.emit(I::LocalSet(value));
-        // Imported resources lent to it: their handles drop, the last
-        // first, as in the interpreter.
-        let lent = crate::module::lent_imported(self.desc, func);
-        for (t, arg) in func
-            .params
-            .iter()
-            .zip(&args)
-            .zip(&lent)
-            .rev()
-            .filter(|(_, lent)| **lent)
-            .map(|(a, _)| a)
-        {
-            let drop = super::helpers::drop(c, &self.squire(t))?;
-            f.emit(I::LocalGet(*arg));
-            f.emit(I::Call(drop));
-        }
-        // Globals the call gave new values drop what they held, as in
-        // the interpreter.
-        if let Some(settle) = settle_retired(c) {
-            f.emit(I::Call(settle));
-        }
-        f.close();
-        f.br(ok);
-        f.close();
-        report(c, &mut f, &format!("{}: error: ", func.name));
-        f.close();
+            // Globals the call gave new values drop what they held, as in
+            // the interpreter.
+            if let Some(settle) = settle_retired(c) {
+                f.emit(I::Call(settle));
+            }
+            Ok(())
+        })?;
         // The result, lowered: a value that does not fit its WIT type
         // fails, as in the interpreter.
         if let Some(t) = &func.result {
-            let (_, in_memory) = abi.flat_results(Some(t));
             let out = f.local(core_val(results[0]));
-            let ok = f.open(I::Block(BlockType::Empty));
-            f.open(I::Block(BlockType::Result(bytes)));
-            f.open(I::TryTable(
-                BlockType::Empty,
-                vec![Catch::One {
-                    tag: rt::tag::fail,
-                    label: 0,
-                }]
-                .into(),
-            ));
-            if in_memory {
-                let region = open_region(&mut f);
-                let ptr = self.room(&mut f, abi.layout(t));
-                f.emit(I::LocalGet(ptr));
-                f.emit(I::LocalSet(out));
-                self.store(c, &mut f, t, value, ptr, 0)?;
-                return_region(&mut f, region);
-            } else {
-                let slot = f.local(ValType::I64);
-                self.lower_flat(c, &mut f, t, value, &[slot])?;
-                f.emit(I::LocalGet(slot));
-                from_slot(&mut f, results[0]);
-                f.emit(I::LocalSet(out));
-            }
-            f.close();
-            f.br(ok);
-            f.close();
-            report(c, &mut f, &format!("{}: its result: ", func.name));
-            f.close();
+            reported(c, &mut f, &format!("{}: its result: ", func.name), |c, f| {
+                if in_memory {
+                    let region = open_region(f);
+                    let ptr = self.room(f, abi.layout(t));
+                    f.emit(I::LocalGet(ptr));
+                    f.emit(I::LocalSet(out));
+                    self.store(c, f, t, value, ptr, 0)?;
+                    return_region(f, region);
+                } else {
+                    let slot = f.local(ValType::I64);
+                    self.lower_flat(c, f, t, value, &[slot])?;
+                    f.emit(I::LocalGet(slot));
+                    from_slot(f, results[0]);
+                    f.emit(I::LocalSet(out));
+                }
+                Ok(())
+            })?;
             f.emit(I::LocalGet(out));
         }
         let body = f.finish(c)?;
         c.m.define_func(index, body);
+        c.m.export_func(name, index);
 
         // Post-return: what the result took is the caller's no more.
-        let mut f = FnGen::new(Rc::new([]), vals(&results), Ty::Nil, false);
+        let post_ty = c.m.plain_func_type(core_vals(&results), vec![]);
+        let post = c.m.add_func(post_ty);
+        c.m.name_func(post, format!("export.{}.post", func.name));
+        let mut f = FnGen::new(Rc::new([]), core_vals(&results), Ty::Nil, false);
         f.emit(I::Call(rt::func::post_return));
         let body = f.finish(c)?;
         c.m.define_func(post, body);
-        Ok((index, post))
+        c.m.export_func(&format!("cabi_post_{name}"), post);
+        Ok(())
     }
+
+    /// The export `func`, for a function that can suspend. The component
+    /// model starts a call with one function, and calls another back each
+    /// time what the call waits for happened: both run the call's tasks as
+    /// far as they go, and return what it waits for next (`rt.wat`'s
+    /// `go_on`). Other calls run meanwhile. The result goes to an import,
+    /// `returned`.
+    fn export_tasks(
+        &self,
+        c: &mut Compiler,
+        func: &Func,
+        name: &str,
+        task: &super::AsTask,
+        returned: u32,
+        start: u32,
+    ) -> Gen {
+        let code = [ValType::I32];
+        let ended = self.end_tasks(c, func, task, returned)?;
+        let failed = format!("{}: error: ", func.name);
+
+        let (index, mut f, args) = self.export_start(c, func, &[Core::I32], start)?;
+        let next = f.local(ValType::I32);
+        reported(c, &mut f, &failed, |_, f| {
+            for (arg, global) in args.iter().zip(&task.args) {
+                f.emit(I::LocalGet(*arg));
+                f.emit(I::GlobalSet(*global));
+            }
+            f.emit(I::RefFunc(task.run));
+            let lent = self.lent(func);
+            for i in &lent {
+                f.emit(I::LocalGet(args[*i]));
+            }
+            f.emit(I::ArrayNewFixed {
+                array_type_index: rt::ty::frames,
+                array_size: lent.len() as u32,
+            });
+            f.emit(I::Call(rt::func::open_call));
+            f.emit(I::LocalSet(next));
+            Ok(())
+        })?;
+        f.emit(I::LocalGet(next));
+        f.emit(I::Call(ended));
+        let body = f.finish(c)?;
+        c.m.define_func(index, body);
+        c.m.export_func(&format!("[async-lift]{name}"), index);
+
+        // An event, and what it is about.
+        let event = vec![ValType::I32; 3];
+        let ty = c.m.plain_func_type(event.clone(), code.into());
+        let index = c.m.add_func(ty);
+        c.m.name_func(index, format!("export.{}.callback", func.name));
+        let mut f = FnGen::new(Rc::new([]), event, Ty::Nil, false);
+        let next = f.local(ValType::I32);
+        reported(c, &mut f, &failed, |_, f| {
+            for param in 0..3 {
+                f.emit(I::LocalGet(param));
+            }
+            f.emit(I::Call(rt::func::resume));
+            f.emit(I::LocalSet(next));
+            Ok(())
+        })?;
+        f.emit(I::LocalGet(next));
+        f.emit(I::Call(ended));
+        let body = f.finish(c)?;
+        c.m.define_func(index, body);
+        c.m.export_func(&format!("[callback][async-lift]{name}"), index);
+        Ok(())
+    }
+
+    /// The function that ends a call of the export `func`, given what
+    /// `go_on` returned: if the call is done, its result goes to
+    /// `returned`. It returns what it is given.
+    fn end_tasks(
+        &self,
+        c: &mut Compiler,
+        func: &Func,
+        task: &super::AsTask,
+        returned: u32,
+    ) -> Result<u32, String> {
+        let abi = self.abi();
+        let ty = c.m.func_type(vec![ValType::I32], vec![ValType::I32]);
+        let index = c.m.add_func(ty);
+        c.m.name_func(index, format!("export.{}.end", func.name));
+        let mut f = FnGen::new(Rc::new([]), vec![ValType::I32], Ty::Nil, false);
+        f.emit(I::LocalGet(0));
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::LocalGet(0));
+        f.emit(I::Return);
+        f.close();
+        let value = f.local(c.val(&self.ret(func)));
+        f.emit(I::GlobalGet(task.result));
+        f.emit(I::LocalSet(value));
+        reported(c, &mut f, &format!("{}: error: ", func.name), |c, f| {
+            // As in `export_call`: what was lent to it, then what globals
+            // held.
+            for (place, i) in self.lent(func).into_iter().enumerate().rev() {
+                let t = self.squire(&func.params[i]);
+                let drop = super::helpers::drop(c, &t)?;
+                let ValType::Ref(resource) = c.val(&t) else {
+                    unreachable!("a resource is a struct");
+                };
+                f.emit(I::GlobalGet(rt::global::call));
+                f.emit(I::StructGet {
+                    struct_type_index: rt::ty::call,
+                    field_index: CALL_ARGS,
+                });
+                f.emit(I::I32Const(place as i32));
+                f.emit(I::ArrayGet(rt::ty::frames));
+                f.emit(I::RefCastNullable(resource.heap_type));
+                if !resource.nullable {
+                    f.emit(I::RefAsNonNull);
+                }
+                f.emit(I::Call(drop));
+            }
+            f.emit(I::Call(rt::func::close_call));
+            if let Some(settle) = settle_retired(c) {
+                f.emit(I::Call(settle));
+            }
+            Ok(())
+        })?;
+        let region = open_region(&mut f);
+        if let Some(t) = &func.result {
+            let (flat, in_memory) = abi.flat_params(std::slice::from_ref(t));
+            let slots: Vec<u32> = flat.iter().map(|_| f.local(ValType::I64)).collect();
+            reported(c, &mut f, &format!("{}: its result: ", func.name), |c, f| {
+                if in_memory {
+                    let ptr = self.room(f, abi.layout(t));
+                    self.store(c, f, t, value, ptr, 0)?;
+                    f.emit(I::LocalGet(ptr));
+                    f.emit(I::I64ExtendI32U);
+                    f.emit(I::LocalSet(slots[0]));
+                    return Ok(());
+                }
+                self.lower_flat(c, f, t, value, &slots)
+            })?;
+            let slots: Vec<(u32, Core)> = slots.into_iter().zip(flat).collect();
+            push_args(&mut f, &slots, None);
+        }
+        // It copies the result, whose memory is free after.
+        f.emit(I::Call(returned));
+        f.emit(I::LocalGet(region));
+        f.emit(I::Call(rt::func::region_end));
+        f.emit(I::Call(rt::func::region_free));
+        f.emit(I::I32Const(0));
+        let body = f.finish(c)?;
+        c.m.define_func(index, body);
+        Ok(index)
+    }
+
+    /// The parameters of the export `func` that are imported resources lent
+    /// to it.
+    fn lent(&self, func: &Func) -> Vec<usize> {
+        let lent = crate::module::lent_imported(self.desc, func);
+        (0..lent.len()).filter(|&i| lent[i]).collect()
+    }
+}
+
+/// Where `rt.wat`'s `$call` keeps an export's arguments.
+const CALL_ARGS: u32 = 7;
+
+/// Run `code`; if it fails, [`report`] that, after `prefix`.
+fn reported(
+    c: &mut Compiler,
+    f: &mut FnGen,
+    prefix: &str,
+    code: impl FnOnce(&mut Compiler, &mut FnGen) -> Gen,
+) -> Gen {
+    let ok = f.open(I::Block(BlockType::Empty));
+    f.open(I::Block(BlockType::Result(reference(rt::ty::bytes))));
+    f.open(I::TryTable(
+        BlockType::Empty,
+        vec![Catch::One {
+            tag: rt::tag::fail,
+            label: 0,
+        }]
+        .into(),
+    ));
+    code(c, f)?;
+    f.close();
+    f.br(ok);
+    f.close();
+    report(c, f, prefix);
+    f.close();
+    Ok(())
 }
 
 /// The state of an async call that is done, as its status says (with no
@@ -1780,8 +1933,10 @@ impl Glue<'_> {
 /// If the file has resources, the function dropping what globals held
 /// before they were given new values (`helpers::Owed::Retired`), throwing
 /// the first failure: as the interpreter's module does after its
-/// top-level code and after each export call. A world's file never ends,
-/// so what its globals hold now never drops.
+/// top-level code and after each export call. What calls of async exports
+/// that wait may still be lending stays, until they ended (`$unlent` in
+/// `rt.wat`). A world's file never ends, so what its globals hold now never
+/// drops.
 fn settle_retired(c: &mut Compiler) -> Option<u32> {
     if !c.resources {
         return None;
@@ -1796,7 +1951,7 @@ fn settle_retired(c: &mut Compiler) -> Option<u32> {
     c.wit_helpers.insert(key, index);
     let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, false);
     let first = f.local(reference(rt::ty::bytes));
-    f.emit(I::I32Const(0));
+    f.emit(I::Call(rt::func::unlent));
     f.emit(I::Call(settle));
     f.emit(I::LocalSet(first));
     f.throw_first(first);
