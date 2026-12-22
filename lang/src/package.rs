@@ -1748,7 +1748,7 @@ impl Names<'_, '_> {
     fn expr(&mut self, expr: &mut At<Expr>) {
         self.pos = expr.pos;
         match &mut expr.node {
-            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(_) | Expr::Str(_) => {}
+            Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(..) | Expr::Str(_) => {}
             Expr::Var(name) => self.value(name),
             Expr::List(items, _) | Expr::Tuple(items) => self.exprs(items),
             Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => self.expr(e),
@@ -1842,7 +1842,7 @@ impl Names<'_, '_> {
                 fields.iter_mut().for_each(|(_, p)| self.pattern(p));
             }
             Pattern::Bind(name) => self.define(name),
-            Pattern::Tuple(parts) => parts.iter_mut().for_each(|p| self.pattern(p)),
+            Pattern::Tuple(parts) | Pattern::Or(parts) => parts.iter_mut().for_each(|p| self.pattern(p)),
             Pattern::Any | Pattern::Int(_) | Pattern::Char(_) | Pattern::Str(_) | Pattern::Bool(_) => {}
         }
     }
