@@ -26,6 +26,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Read a database that has a journal next to it. It is refused, even when what is in the journal no longer counts.
 - Query more than one table: joins, subqueries, `WITH`, `UNION`, and `GROUP BY` with `HAVING`.
 - Use indexes, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table.
+- Go through a table faster. 100,000 rows take about 55 ms to count and 115 ms to filter and add up, roughly 25 times what SQLite takes.
 - Views, virtual tables, and tables with generated columns.
 - The functions for dates, JSON and windows, and `printf` and `random`.
 - Text in UTF-16. Such databases are refused.
