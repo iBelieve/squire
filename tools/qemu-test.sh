@@ -1115,6 +1115,7 @@ wasm: init failed: 12 steps failed"
 bare_machine() {
     local want
     log="$log.bare"
+    disk="" # it has none
     SQUIRE_WITHOUT="net disk" boot "test-exit-after=$seconds -- system/boot.graph" bare_typist
     serial=$(tr -d '\r' <"$log")
     for want in \
