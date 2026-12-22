@@ -44,6 +44,14 @@ fn take_all(x: All) -> All {
     print("the same: {back == x}")
     let other = All { maybe: None, outcome: Ok("fine"), deep: Some(Some(u8(9))), unit: Err(nil), ..back }
     print("another {Host.echo_all(other)}")
+    // The compiled glue copies eight bytes at a time, then the rest.
+    let letters = "abcdefghijklmnopqrs"
+    var longer = bytes(0)
+    for n in 0..20 {
+        let raw = Host.echo_all(All { raw: longer, ..x }).raw
+        print("{n} bytes: {raw} {Host.echo_names([letters.byte_slice(0, n)])}")
+        longer = longer + bytes([u8(200 + n)])
+    }
     back
 }
 

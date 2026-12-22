@@ -11,8 +11,6 @@ members = [
     "components/compiler",
     "apps/beat",
     "components/wasi-adapter",
-    "drivers/virtio-blk",
-    "drivers/virtio-net",
     "components/netstack",
     "components/egress",
     "crates/http",
