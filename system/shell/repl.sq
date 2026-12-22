@@ -5,7 +5,7 @@
 // (an open brace) are gathered until it is, or until an empty line. If the
 // language component traps, its sessions are gone: the kernel restarts it
 // and the shell opens a new session.
-use squire:lang/Repl
+use optional squire:lang/Repl
 
 /// A REPL session, and what has been typed of unfinished code.
 pub resource Conversation {

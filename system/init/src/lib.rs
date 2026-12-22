@@ -22,12 +22,14 @@
 //! through a store (the storage milestone); see `graph`.
 //!
 //! A machine need not have every device the graph names. A driver without
-//! its device is left out, which is no failure, and what uses the driver
-//! starts all the same: its calls to the driver return errors, so a machine
-//! with no network card boots to a shell whose `fetch` says why it cannot.
-//! An instance that fails to start leaves its place empty in the same way,
-//! but its step failed. Steps that run or use an instance that was left out
-//! are left out too.
+//! its device is left out, which is no failure, and so is what needs it. A
+//! component that can do without another says that the import is optional: it
+//! starts all the same, and its calls return errors. The network stack does
+//! so for its driver, so a machine with no network card has everything
+//! above the stack, and its shell's `fetch` says why it cannot.
+//! An instance that fails to start is as one that trapped: its step failed,
+//! but what uses it starts, and gets errors. Steps that run or use an
+//! instance that was left out are left out too.
 //!
 //! A step that fails is reported and the others still run (one that names a
 //! component that did not load, or an instance whose links were wrong,
@@ -251,6 +253,7 @@ fn start(
         let provider = match link.provider {
             Provider::Kernel => kernel::Provider::Kernel,
             Provider::Device(device) => kernel::Provider::Device(device.to_string()),
+            Provider::Nothing => kernel::Provider::Nothing,
             Provider::Instance(instance) => {
                 kernel::Provider::Instance(&find(instances, instance, "instance")?.instance)
             }

@@ -120,6 +120,20 @@ world tester {
   export api;
 }
 
+/// One that a file can do without: each function can say that nothing is
+/// there.
+interface spare {
+  ask: func() -> result<u32, string>;
+}
+
+/// Another, with another interface's types.
+interface absent {
+  use types.{color};
+
+  paint: func(c: color) -> result<_, string>;
+  clear: func() -> result;
+}
+
 interface swapper {
   swap: func();
 }

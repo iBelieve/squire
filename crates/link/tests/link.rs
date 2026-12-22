@@ -719,6 +719,33 @@ fn calls_to_an_empty_place_fail() -> Result<()> {
     })
 }
 
+/// An import that nothing provides is linked, and says so.
+#[test]
+fn calls_to_nothing_fail() -> Result<()> {
+    run(|scheduler| async move {
+        let engine = engine();
+        let caller = Component::new(&engine, full_caller())?;
+        let mut linker = Linker::new(&engine);
+        let mut links = Links::new(scheduler.clone(), Cleanups::default());
+        for (interface, _) in caller.component_type().imports(&engine) {
+            links.link_nothing(&mut linker, &caller, interface, "nothing provides it")?;
+        }
+        let mut store = store(&engine, Caller { links });
+        let instance = linker.instantiate_async(&mut store, &caller).await?;
+        let (failed,): (u32,) = call(&mut store, &instance, "try-boom", ()).await?;
+        assert_eq!(failed, 1);
+        let (message,): (String,) = call(&mut store, &instance, "last-error", ()).await?;
+        assert_eq!(message, "nothing provides it");
+        let (failed,): (u32,) = call(&mut store, &instance, "maybe-boom", ()).await?;
+        assert_eq!(failed, 1);
+        let error = call::<_, (u32,)>(&mut store, &instance, "add", ())
+            .await
+            .unwrap_err();
+        assert_eq!(error.root_cause().to_string(), "nothing provides it");
+        Ok(())
+    })
+}
+
 #[test]
 fn a_running_provider_is_not_stopped() -> Result<()> {
     run(|_| async move {

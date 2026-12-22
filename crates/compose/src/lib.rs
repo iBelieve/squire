@@ -153,6 +153,13 @@ mod tests {
         );
         let err = compose(wasm(SOCKET), vec![wasm(&same)]).unwrap_err();
         assert!(err.contains("one for nothing in particular"), "{err}");
+
+        // What only one part can do without, the result cannot.
+        let optional = plug(r#"(external-id "optional")"#);
+        let composed = compose(wasm(&on("optional")), vec![wasm(&optional)]).unwrap();
+        assert_eq!(log_id(&composed).as_deref(), Some("optional"));
+        let composed = compose(wasm(SOCKET), vec![wasm(&optional)]).unwrap();
+        assert_eq!(log_id(&composed), None);
     }
 
     #[test]

@@ -1,7 +1,8 @@
-// The commands that ask other services: `random`, `fetch` and `todo`.
-use squire:net/Http
-use squire:random/Entropy
-use squire:todo/Todos
+// The commands that ask other services: `random`, `fetch` and `todo`. The
+// shell can do without each of them: its command says what is missing.
+use optional squire:net/Http
+use optional squire:random/Entropy
+use optional squire:todo/Todos
 use @/args/number
 use terminal/text_lines
 

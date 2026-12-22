@@ -49,6 +49,9 @@ interface kernel {
     /// same name. It is shared: every instance linked to it calls the same
     /// one, each through a kernel link of its own.
     %instance(borrow<instance>),
+    /// Nothing: calls return errors. Only for an import that is optional,
+    /// which the component says with `@external-id("optional")`.
+    nothing,
   }
 
   /// One import of a new instance, and who provides it.
@@ -75,11 +78,9 @@ interface kernel {
   /// What became of an instance that `instance.start` was asked for.
   variant started {
     running,
-    /// It has nothing to run for on this machine as it is, for this reason:
-    /// the machine lacks its device; or a provider it is linked to is not
-    /// there, and either it said it cannot start or one of the functions it
-    /// imports from that provider (other than a resource's methods) could
-    /// not report the error.
+    /// It cannot run on this machine as it is, for this reason: the machine
+    /// lacks its device, or it needs a provider that is absent itself (by
+    /// an import that is not optional).
     absent(string),
     /// It should be running, and is not, for this reason: its
     /// `squire:lifecycle/lifecycle` `start` failed, or it trapped.

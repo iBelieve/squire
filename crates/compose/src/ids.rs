@@ -9,6 +9,10 @@ use wasm_encoder::reencode::{ReencodeComponent, RoundtripReencoder};
 use wasm_encoder::{Component, ComponentExternName, ComponentImportSection, RawSection};
 use wasmparser::{BinaryReaderError, Chunk, Parser, Payload};
 
+/// The ID of an import that a component can do without
+/// (`squire_runtime::OPTIONAL`).
+const OPTIONAL: &str = "optional";
+
 /// The external ID of each of a component's imports, by the import's name.
 pub type Ids = HashMap<String, Option<String>>;
 
@@ -28,7 +32,8 @@ pub fn of(component: &[u8]) -> Result<Ids, String> {
 
 /// `composed` with the ID that each of its imports has in `parts`, the
 /// components it is made of. Where parts share an import, they have to
-/// agree on what it is for.
+/// agree on what it is for. If only some can do without it, the whole needs
+/// it.
 pub fn keep(composed: &[u8], parts: &[Ids]) -> Result<Vec<u8>, String> {
     let mut out = Component::new();
     for payload in top_level(composed).map_err(|e| e.to_string())? {
@@ -37,15 +42,17 @@ pub fn keep(composed: &[u8], parts: &[Ids]) -> Result<Vec<u8>, String> {
             for import in imports {
                 let import = import.map_err(|e| e.to_string())?;
                 let name = import.name.name;
-                let mut ids = parts.iter().filter_map(|ids| ids.get(name));
-                let id = ids.next().cloned().flatten();
-                if let Some(other) = ids.find(|other| **other != id) {
+                let ids = parts.iter().filter_map(|ids| ids.get(name));
+                let optional = ids.clone().all(|id| id.as_deref() == Some(OPTIONAL));
+                let mut ids = ids.map(|id| id.clone().filter(|id| optional || id != OPTIONAL));
+                let id = ids.next().flatten();
+                if let Some(other) = ids.find(|other| *other != id) {
                     let what =
                         |id: &Option<String>| id.clone().unwrap_or_else(|| "nothing in particular".into());
                     return Err(format!(
                         "two of the components import {name}, one for {} and one for {}",
                         what(&id),
-                        what(other)
+                        what(&other)
                     ));
                 }
                 let mut name = ComponentExternName::from(import.name);

@@ -6,7 +6,8 @@
 use crate::abi::{AbiType, TypeDef, note_case_fields};
 use crate::ast::{Block, Holds, StmtKind, TypeBody};
 use crate::module::{
-    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, Use, field_name, type_name, value_name,
+    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, OPTIONAL, Use, field_name,
+    type_name, value_name,
 };
 use crate::package::{Calls, Source, Wrong};
 use std::collections::{HashMap, HashSet};
@@ -86,6 +87,17 @@ fn world_of(
                     return Err(format!(
                         "world {name}: its import {} has to say what it is for, such as `@external-id(\"{example}\")`",
                         resolve.name_world_key(key)
+                    ));
+                }
+            }
+            for (key, item) in &resolve.worlds[named].imports {
+                if let WorldItem::Interface { id, .. } = item
+                    && is_optional(item)
+                    && let Some(function) = cannot_fail(&resolve, *id)
+                {
+                    return Err(format!(
+                        "world {name}: its import {} cannot be optional: {function} returns no result with a string as its error, or none, so it cannot say that nothing is there",
+                        resolve.name_world_key(key),
                     ));
                 }
             }
@@ -226,16 +238,24 @@ fn package(resolve: &Resolve, name: &str, version: Option<&str>) -> Result<Packa
 /// The lifecycle's WIT, for a WIT folder without it.
 const LIFECYCLE_WIT: &str = include_str!("../../wit/lifecycle.wit");
 
+/// [`LINK`]'s WIT, likewise.
+const LINK_WIT: &str = include_str!("../../wit/link.wit");
+
 /// The full name of the interface whose `start` runs a file's top-level
 /// code ([`crate::module::LIFECYCLE`]), which every file's component
-/// exports: `squire:lifecycle/lifecycle@0.1.0`. A WIT folder need not have
-/// it: `resolve` gets Squire's own then.
+/// exports: `squire:lifecycle/lifecycle@0.1.0`.
 fn lifecycle(resolve: &mut Resolve) -> Result<String, String> {
-    let (package_name, iface) = crate::module::LIFECYCLE.split_once('/').expect("a path");
+    built_in(resolve, crate::module::LIFECYCLE, LIFECYCLE_WIT)
+}
+
+/// The full name of the interface `path`, which the compiler itself uses. A
+/// WIT folder need not have it: `resolve` gets Squire's own then, `wit`.
+fn built_in(resolve: &mut Resolve, path: &str, wit: &str) -> Result<String, String> {
+    let (package_name, iface) = path.split_once('/').expect("a path");
     let id = match package(resolve, package_name, None) {
         Ok(id) => id,
         Err(_) => resolve
-            .push_str("wit/lifecycle.wit", LIFECYCLE_WIT)
+            .push_str(format!("{package_name}.wit"), wit)
             .map_err(|e| format!("{e:#}"))?,
     };
     let name = &resolve.packages[id].name;
@@ -243,15 +263,67 @@ fn lifecycle(resolve: &mut Resolve) -> Result<String, String> {
         return Err(format!("{} has no interface {iface}", name));
     }
     Ok(match &name.version {
-        Some(v) => format!("{}@{v}", crate::module::LIFECYCLE),
-        None => crate::module::LIFECYCLE.to_string(),
+        Some(v) => format!("{path}@{v}"),
+        None => path.to_string(),
     })
+}
+
+/// Whether the import `item` says that its component can do without it.
+fn is_optional(item: &WorldItem) -> bool {
+    matches!(item, WorldItem::Interface { external_id: Some(id), .. } if id == OPTIONAL)
+}
+
+/// The first function of `iface` that could not tell its caller that nothing
+/// provides it: it does not return a `result` whose error is a `string` or
+/// nothing. A resource's methods do not count: with no provider, nobody has
+/// a resource. (The kernel checks the same, `squire_link::cannot_fail`.)
+fn cannot_fail(resolve: &Resolve, iface: InterfaceId) -> Option<&str> {
+    let can = |f: &wit_parser::Function| {
+        let mut ty = f.result.as_ref();
+        while let Some(Type::Id(id)) = ty {
+            match &resolve.types[*id].kind {
+                TypeDefKind::Type(alias) => ty = Some(alias),
+                TypeDefKind::Result(result) => {
+                    let mut err = result.err.as_ref();
+                    while let Some(Type::Id(id)) = err
+                        && let TypeDefKind::Type(alias) = &resolve.types[*id].kind
+                    {
+                        err = Some(alias);
+                    }
+                    return matches!(err, None | Some(Type::String));
+                }
+                _ => return false,
+            }
+        }
+        false
+    };
+    let mut functions = resolve.interfaces[iface].functions.values();
+    functions
+        .find(|f| !matches!(f.kind, FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)) && !can(f))
+        .map(|f| f.item_name())
+}
+
+/// The interfaces that `roots` take types from, and those that these do, and
+/// so on, with `roots`.
+fn with_deps(resolve: &Resolve, roots: impl Iterator<Item = InterfaceId>) -> HashSet<InterfaceId> {
+    let mut found = HashSet::new();
+    let mut todo: Vec<InterfaceId> = roots.collect();
+    while let Some(id) = todo.pop() {
+        if found.insert(id) {
+            todo.extend(resolve.interface_direct_deps(id));
+        }
+    }
+    found
 }
 
 /// The world `named`, which a file names, and the export that runs its
 /// top-level code: a world of its own that includes it.
 fn with_lifecycle(resolve: &mut Resolve, named: wit_parser::WorldId) -> Result<wit_parser::WorldId, String> {
     let lifecycle = lifecycle(resolve)?;
+    let link = match resolve.worlds[named].imports.values().any(is_optional) {
+        true => format!("  import {};\n", built_in(resolve, LINK, LINK_WIT)?),
+        false => String::new(),
+    };
     let world = &resolve.worlds[named];
     let package = world.package.ok_or("a world with no package")?;
     let name = &resolve.packages[package].name;
@@ -260,7 +332,7 @@ fn with_lifecycle(resolve: &mut Resolve, named: wit_parser::WorldId) -> Result<w
         None => format!("{}:{}/{}", name.namespace, name.name, world.name),
     };
     let text = format!(
-        "package squire-build:named;\n\nworld file {{\n  include {path};\n  export {lifecycle};\n}}\n"
+        "package squire-build:named;\n\nworld file {{\n  include {path};\n{link}  export {lifecycle};\n}}\n"
     );
     let package = resolve
         .push_str("the file's world.wit", &text)
@@ -292,7 +364,7 @@ enum Base {
 
 /// Make the world of a file with `use` lines in `resolve`: `base` and
 /// each interface the lines name, with what a line says it is for as its
-/// `@external-id`.
+/// `@external-id`, [`OPTIONAL`] for a `use optional` line.
 ///
 /// A line's `as Tasks` is only the file's name for the interface, which it
 /// imports as itself, unless the import needs a name of its own to be told
@@ -330,6 +402,9 @@ fn file_world(
         }
     }
     text.push_str(&format!("  export {};\n", lifecycle(resolve)?));
+    if uses.iter().any(|one| one.optional) {
+        text.push_str(&format!("  import {};\n", built_in(resolve, LINK, LINK_WIT)?));
+    }
     // Each interface the lines name, and what a line says of it.
     let mut found = Vec::new();
     for one in uses {
@@ -367,6 +442,15 @@ fn file_world(
                 one.path(name)
             )));
         }
+        if one.optional
+            && let Some(function) = cannot_fail(resolve, iface)
+        {
+            return Err(at(format!(
+                "{} cannot be optional: its {} does not return a Result whose error is a Str or nothing, so it could not say that nothing is there",
+                one.path(name),
+                value_name(function)?
+            )));
+        }
         let path = path(resolve, id, name);
         let key = match alias {
             Some(alias) if times > 1 || one.external_id.is_some() => {
@@ -388,7 +472,11 @@ fn file_world(
                 WorldKey::Interface(iface)
             }
         };
-        external_ids.push((key, &one.external_id));
+        let external_id = match one.optional {
+            true => Some(OPTIONAL.to_string()),
+            false => one.external_id.clone(),
+        };
+        external_ids.push((key, external_id));
         // Two interfaces under one name would be one Squire type.
         let ty = alias.cloned().unwrap_or_else(|| type_name(name));
         if let Some(line) = types.insert(ty.clone(), one.line) {
@@ -411,7 +499,31 @@ fn file_world(
         else {
             unreachable!("the world imports what the lines name");
         };
-        external_id.clone_from(id);
+        *external_id = id;
+    }
+    // An interface that WIT added, as one of an optional interface's types
+    // is from it, is optional too, unless something the file needs has
+    // types from it as well.
+    let lines = |optional| {
+        found
+            .iter()
+            .filter(move |f| f.0.optional == optional)
+            .map(|f| f.4)
+    };
+    let exports = resolve.worlds[world].exports.values();
+    let exports = exports.filter_map(|item| match item {
+        WorldItem::Interface { id, .. } => Some(*id),
+        _ => None,
+    });
+    let needed = with_deps(resolve, lines(false).chain(exports));
+    let optional = with_deps(resolve, lines(true));
+    for item in resolve.worlds[world].imports.values_mut() {
+        if let WorldItem::Interface { id, external_id, .. } = item
+            && optional.contains(id)
+            && !needed.contains(id)
+        {
+            *external_id = Some(OPTIONAL.to_string());
+        }
     }
     // Nor may a line name an interface as the world does another one: the
     // console an app has.
@@ -891,6 +1003,8 @@ pub fn describe_as(
         ..Descriptor::default()
     };
     let mut names = CoreNames::default();
+    let mut imported = world.imports.keys().map(|key| resolve.name_world_key(key));
+    let link = imported.find(|name| name.split('@').next() == Some(LINK));
     for (imports, items) in [(true, &world.imports), (false, &world.exports)] {
         for (key, item) in items {
             let (interface, funcs, iface_id): (Option<String>, Vec<&wit_parser::Function>, _) = match item {
@@ -927,7 +1041,29 @@ pub fn describe_as(
                 names.lifecycle = Some(format!("{module}#start"));
                 continue;
             }
+            // What `is_available` asks: not the file's to call.
+            if imports && module.split('@').next() == Some(LINK) {
+                continue;
+            }
             let interface = interface.as_deref().map(value_name).transpose()?;
+            if imports
+                && is_optional(item)
+                && let Some(name) = &interface
+                && funcs.iter().any(|f| f.kind.resource().is_none())
+                && !funcs.iter().any(|f| f.name == "is-available")
+                && let Some(link) = &link
+            {
+                desc.optional.push((name.clone(), module.clone()));
+                desc.imports.push(Func {
+                    interface: Some(name.clone()),
+                    name: "is_available".into(),
+                    params: vec![AbiType::String],
+                    result: Some(AbiType::Bool),
+                    kind: FuncKind::Available,
+                    is_async: false,
+                });
+                names.imports.push((link.clone(), "is-available".into()));
+            }
             // Each resource the interface defines: a Squire type, and for
             // an imported one, its drop; for an exported one, its
             // intrinsics and destructor.

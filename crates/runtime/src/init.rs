@@ -15,8 +15,10 @@
 //!
 //! A link can lead to an instance that is not there, though: the machine
 //! lacks the device it drives, or it failed to start. Its place is empty
-//! ([`squire_link::Callee::empty`]), and calls to it return errors, so what
-//! uses it starts without it.
+//! ([`squire_link::Callee::empty`]), and calls to it return errors. What
+//! needs one that the machine cannot have is left out too, unless its import
+//! says that it is optional. Such an import can also be linked to nothing.
+//! What failed to start is as one that trapped: its users start.
 //!
 //! Init is a task on the kernel's scheduler, and so is each instance it
 //! spawns (milestone 6): `spawn` runs an instance's `run` export in a task
@@ -265,8 +267,9 @@ impl kernel::HostInstance for Init {
                             provider.name
                         )));
                     }
-                    Provided::Instance(provider.callee.clone())
+                    provider.provided()
                 }
+                Provider::Nothing => Provided::Nothing,
             };
             providers.push((link.name, provider));
         }

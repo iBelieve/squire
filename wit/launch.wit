@@ -18,6 +18,8 @@ interface launcher {
     name: string,
     /// Its interface's full name.
     %interface: string,
+    /// Whether the component can do without it.
+    optional: bool,
   }
 
   /// A compiled component.
@@ -34,7 +36,8 @@ interface launcher {
   resource instance {
     /// Start an instance of `component` called `name`, with each of
     /// `links` (its imports, by name) linked to what provides that
-    /// interface to the caller. Every import needs a link. If it traps, it stays stopped.
+    /// interface to the caller. Every import needs a link, unless it is
+    /// optional: calls of one without a link return errors. If it traps, it stays stopped.
     start: static func(name: string, component: borrow<component>, links: list<string>) -> result<instance, string>;
 
     /// Its name.

@@ -46,7 +46,9 @@
 //! A link is to a callee's place, which can be empty from the start
 //! ([`Callee::empty`]): the machine lacks the device it drives, say. Calls
 //! then fail as they do after a trap, so a caller that uses functions with
-//! such results can run without it ([`cannot_fail`] finds the others).
+//! such results can run without it ([`cannot_fail`] finds the others). An
+//! import that no callee provides at all is linked to nothing
+//! ([`Links::link_nothing`]), which fails the same way.
 //!
 //! The caller imports an interface; [`Links::link`] defines each function in
 //! it, in the caller's [`Linker`], as a call to the function of the same
@@ -490,9 +492,9 @@ impl ErrorResult {
 
 /// The first function of `component`'s import `name` that cannot tell its
 /// caller that a call failed, if there is one: it does not return a `result`
-/// whose error is a `string` or nothing. Linked to a callee with nothing in
-/// it ([`Callee::empty`]), calling it traps. A resource's methods do not
-/// count: no one has a resource of a callee with nothing in it.
+/// whose error is a `string` or nothing. Linked to nothing, or to a callee
+/// with nothing in it ([`Callee::empty`]), calling it traps. A resource's
+/// methods do not count: no one has a resource of what is not there.
 pub fn cannot_fail(component: &Component, name: &str) -> Option<String> {
     let engine = component.engine();
     let component = component.component_type();
@@ -530,6 +532,9 @@ pub struct Links<U: Send + 'static> {
     /// The next host resource type number to stand in for a callee's
     /// resource type in the caller.
     next_type: u32,
+    /// The caller's resource types that nothing provides, each with the
+    /// number of the host resource type standing in for it.
+    nothing: Vec<(ResourceType, u32)>,
     /// What its calls of async functions take. (There is one other at most.)
     counts: Arc<serve::Counts>,
     /// Where dropping the caller's leftover resources runs (see `Drop`).
@@ -627,6 +632,7 @@ impl<U: Send + 'static> Links<U> {
         Links {
             providers: Vec::new(),
             next_type: 0,
+            nothing: Vec::new(),
             counts: Arc::default(),
             scheduler,
             cleanups,
@@ -786,6 +792,60 @@ impl<U: Send + 'static> Links<U> {
                     }
                 }
                 _ => bail!("{name} in {interface}: only functions and resources can be linked"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Define every function and resource of `component`'s import `name` in
+    /// `linker`, for an import that nothing provides: each call fails with
+    /// `why`, as one to a callee that is stopped does.
+    pub fn link_nothing<T: Send + 'static>(
+        &mut self,
+        linker: &mut Linker<T>,
+        component: &Component,
+        name: &str,
+        why: &str,
+    ) -> Result<()> {
+        let engine = linker.engine().clone();
+        let component = component.component_type();
+        let Some(ComponentItem::ComponentInstance(import)) =
+            component.get_import(&engine, name).map(|import| import.ty)
+        else {
+            bail!("the component does not import an interface {name}");
+        };
+        let mut linker = linker.instance(name)?;
+        for (name, item) in import.exports(&engine) {
+            match item.ty {
+                ComponentItem::Type(_) => {}
+                ComponentItem::Resource(ty) => {
+                    // Another interface can `use` it: the same type.
+                    let stand_in = match self.nothing.iter().find(|(t, _)| *t == ty) {
+                        Some(&(_, stand_in)) => stand_in,
+                        None => {
+                            let stand_in = self.next_type;
+                            self.next_type += 1;
+                            self.nothing.push((ty, stand_in));
+                            stand_in
+                        }
+                    };
+                    linker.resource(name, ResourceType::host_dynamic(stand_in), |_, _| {
+                        bail!("dropped an unknown handle")
+                    })?;
+                }
+                ComponentItem::ComponentFunc(ty) => {
+                    let error = ErrorResult::of(&ty);
+                    let why = String::from(why);
+                    if ty.async_() {
+                        linker.func_new_concurrent(name, move |_, _, _, results| {
+                            let failed = fail(error, results, why.clone());
+                            Box::pin(async move { failed })
+                        })?;
+                    } else {
+                        linker.func_new(name, move |_, _, _, results| fail(error, results, why.clone()))?;
+                    }
+                }
+                _ => bail!("{name}: only functions and resources can be linked"),
             }
         }
         Ok(())

@@ -6,7 +6,9 @@
 //! links to the virtio-net driver), the clock, and entropy (smoltcp picks
 //! TCP sequence numbers from it, and the stack its local ports); it exports
 //! `squire:net/sockets` (`system/net.sq`): TCP connections and UDP sockets over IPv4. It gets
-//! its address from DHCP the first time it is used.
+//! its address from DHCP the first time it is used. The driver and entropy
+//! are optional: on a machine without their devices, the stack is there, and
+//! its calls return errors that say what is missing.
 //!
 //! The TCP/IP itself is [smoltcp](https://github.com/smoltcp-rs/smoltcp),
 //! driven by [`stack::Stack`]. There is no task in the background: the
@@ -21,17 +23,19 @@
 mod stack;
 
 wit_bindgen::generate!({
-    inline: "
+    inline: r#"
         package squire:netstack;
 
         world netstack {
           import squire:console/console@0.1.0;
           import squire:clock/clock@0.1.0;
+          @external-id("optional")
           import squire:random/entropy@0.1.0;
+          @external-id("optional")
           import squire:ethernet/link@0.1.0;
           export squire:net/sockets@0.1.0;
         }
-    ",
+    "#,
     path: [
         "../../wit/console.wit",
         "../../wit/clock.wit",

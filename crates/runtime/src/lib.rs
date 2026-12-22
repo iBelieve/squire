@@ -209,6 +209,14 @@ pub const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
 /// The launcher interface, which the kernel provides.
 pub const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
 
+/// What a component can ask about its own links (`wit/link.wit`): the kernel
+/// gives it to each one that imports it.
+pub const LINK: &str = "squire:link/optional@0.1.0";
+
+/// The external ID of an import that its component can do without. It starts
+/// where nothing provides the import, whose calls return errors then.
+pub const OPTIONAL: &str = "optional";
+
 /// The device interface, which the kernel provides with a device.
 pub const DEVICE: &str = "squire:hw/device@0.1.0";
 
@@ -402,6 +410,8 @@ struct Guest {
     /// Set when someone stops it: the next timer tick while it runs traps
     /// it.
     stop: Arc<core::sync::atomic::AtomicBool>,
+    /// Who provides each of its optional imports.
+    optional: Vec<(String, instances::Provided)>,
     /// Its launcher, if it is linked to one.
     launcher: Option<launch::Launcher>,
 }
@@ -423,6 +433,7 @@ impl Guest {
             scheduler: scheduler.clone(),
             timers: Arc::default(),
             stop: Arc::default(),
+            optional: Vec::new(),
             launcher: None,
         }
     }
@@ -507,6 +518,18 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
         }
         _ => bail!("the kernel does not provide {interface}"),
     }
+}
+
+/// Link [`LINK`] in `linker`.
+fn link_optional(linker: &mut Linker<Guest>) -> Result<()> {
+    linker.instance(LINK)?.func_wrap(
+        "is-available",
+        |store: wasmtime::StoreContextMut<'_, Guest>, (name,): (String,)| {
+            let optional = &store.data().optional;
+            let import = optional.iter().find(|(import, _)| *import == name);
+            Ok((import.is_none_or(|(_, provider)| provider.is_available()),))
+        },
+    )
 }
 
 /// Link the import `name` to `device`, which is in `slot` of the guest's, in

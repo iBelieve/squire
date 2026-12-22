@@ -451,6 +451,14 @@ impl Source {
                     .filter(same)
                     .find(|u| u.interfaces[0].1 == *alias && u.external_id == one.external_id)
                 {
+                    if other.optional != one.optional {
+                        return Err(format!(
+                            "type error: line {}: line {} says otherwise about whether {} is optional: a package can do without it, or not",
+                            one.line,
+                            other.line,
+                            one.path(name)
+                        ));
+                    }
                     if other.version != one.version {
                         return Err(format!(
                             "type error: line {}: line {} uses another version of {}: a package uses one",

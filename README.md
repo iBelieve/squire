@@ -198,7 +198,17 @@ start shell {
 
 `tools/mkimage` works out every other link from what the components import and export ([`tools/mkimage/src/wiring.rs`](tools/mkimage/src/wiring.rs)) and writes the full graph to [`system/boot.graph`](system/boot.graph), which init follows. That file is checked in, so a review shows each link that changes, and an image build fails if it is out of date (`tools/build-image.sh --wire` writes it again). A build also fails if nothing provides an import, if two services do, if a component uses another service's insides or something restricted it was not given, and if anything outside a `drivers/` folder asks for a device.
 
-**A machine need not have every device.** A driver without its device is left out, and whatever uses it starts all the same: a link leads to a place, and a call to an empty one returns an error that says what is missing, like a call to a service that crashed. So a machine with no network card boots to the shell, where `fetch` says `virtio-net is not there: the machine has no virtio-net`. That works because the services' functions return `result`s. An instance that imports a function which cannot report an error is left out itself while its provider is not there (a resource's methods do not count, as nobody can have a resource of a provider that is not there). A service that fails to start leaves an empty place too, but counts as a failed step, unless one of its own links is empty. Nothing fills an empty place later yet: that comes with matching drivers to devices. To try it: `SQUIRE_WITHOUT="net disk" cargo run --release` in `kernel/`.
+**A machine need not have every device.** A driver without its device is left out, and so is what needs it. A component that can do without an interface says so:
+
+```
+use squire:net/Http
+use optional squire:random/Entropy
+```
+
+- **`use`** means the component needs it. A build fails if nothing in the image provides it, and the component is left out where the provider lacks its device.
+- **`use optional`** means it starts either way. While nothing is there, each call returns an error that says what is missing, so every function of the interface has to return a `Result` with a `Str` or nothing as its error. (A resource's methods need not, as nobody can have a resource of what is not there.) `Entropy.is_available()` asks first, to offer only what works. A link that nothing provides is `entropy <- nothing` in the graph.
+
+WIT says it with `@external-id("optional")` on the import. The network stack and the store do so for their drivers, so everything above them can count on them: on a machine with no network card, the shell's `fetch` says `virtio-net is not there: the machine has no virtio-net`. A service that is there but fails to start is as one that crashed: that step failed, and what uses it starts, and gets errors. Nothing fills an empty place later yet: that comes with matching drivers to devices. To try it: `SQUIRE_WITHOUT="net disk" cargo run --release` in `kernel/`.
 
 The network (its interfaces are in [`system/net.sq`](system/net.sq) and [`system/ethernet.sq`](system/ethernet.sq)): four untrusted components, and only egress reaches anything outside.
 

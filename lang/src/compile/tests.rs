@@ -1230,6 +1230,9 @@ fn through(
     abi.load(&mut mem, ty, ptr, false)
 }
 
+/// The optional import that is there.
+const HERE: &str = "test:abi/spare@0.1.0";
+
 /// What a host import does with its arguments: the same for both.
 fn host_result(name: &str, args: &[i128], first_is_true: bool) -> Option<i128> {
     match name {
@@ -1415,6 +1418,9 @@ fn world_interpreted(source: &Source, steps: &[Step]) -> Vec<String> {
             }
             let ints: Vec<i128> = args.iter().filter_map(|a| a.int().map(|(_, n)| n)).collect();
             let yes = matches!(args.last(), Some(Value::Bool(true)));
+            if func.kind == crate::module::FuncKind::Available {
+                return Ok(Value::Bool(args[0].display() == HERE));
+            }
             Ok(match host_result(&func.name, &ints, yes) {
                 Some(n) => Value::of_int(crate::types::Width::U32, n).expect("a u32"),
                 None => args.into_iter().next().unwrap_or(Value::Nil),
@@ -1554,6 +1560,24 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
             .unwrap();
         }
     }
+    // Optional ones, which nothing here calls.
+    for (import, names) in [
+        (HERE, &["ask"][..]),
+        ("test:abi/absent@0.1.0", &["paint", "clear"]),
+    ] {
+        let mut optional = linker.instance(import).unwrap();
+        for name in names {
+            let call = |_: wasmtime::StoreContextMut<'_, Printed>, _, _: &[Val], _: &mut [Val]| {
+                Err(wasmtime::Error::msg("not there"))
+            };
+            optional.func_new(name, call).unwrap();
+        }
+    }
+    linker
+        .instance("squire:link/optional@0.1.0")
+        .unwrap()
+        .func_wrap("is-available", |_, (name,): (String,)| Ok((name == HERE,)))
+        .unwrap();
     let wakers = Wakers::default();
     let mut waiter = linker.instance("test:abi/waiter@0.1.0").unwrap();
     // What each gives back, and the parameter saying when.
@@ -1838,6 +1862,71 @@ fn a_file_s_use_lines_make_its_world() {
             .iter()
             .any(|f| f.interface.as_deref() == Some("Later"))
     );
+}
+
+/// A file can do without what it uses with `use optional`: it asks whether
+/// it is there, and its component says so of the import, and of one that
+/// only the import's types come from.
+#[test]
+fn a_file_can_do_without_an_optional_interface() {
+    use Arg::*;
+    let source = "\
+use optional test:abi/Spare
+use optional test:abi/Absent as Other
+
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    print(\"{Spare.is_available()} {Other.is_available()}\")
+    if Other.is_available() { let _ = Other.paint(Red)? }
+    if false { let _ = Spare.ask()? }
+    Ok(nil)
+}
+";
+    let printed = worlds_agree(source, &[("run", vec![Strs(vec!["optional"])])]);
+    assert_eq!(printed, ["true false"]);
+
+    let (resolve, packages) = world_wit();
+    let ids = |source: &str| {
+        let wasm = crate::wit::component_in(source, resolve.clone(), &packages).unwrap();
+        let engine = engine();
+        let component = wasmtime::component::Component::new(&engine, wasm).unwrap();
+        let ty = component.component_type();
+        let mut ids: Vec<(String, Option<String>)> = ty
+            .imports(&engine)
+            .map(|(name, item)| (name.to_string(), item.external_id.map(Into::into)))
+            .filter(|(name, _)| name.starts_with("test:"))
+            .collect();
+        ids.sort();
+        ids
+    };
+    let optional = |name: &str, yes: bool| (name.to_string(), yes.then(|| "optional".to_string()));
+    let (absent, spare, types) = (
+        "test:abi/absent@0.1.0",
+        "test:abi/spare@0.1.0",
+        "test:abi/types@0.1.0",
+    );
+    assert_eq!(
+        ids(source),
+        [
+            optional(absent, true),
+            optional(spare, true),
+            optional(types, true)
+        ]
+    );
+    // The file needs what another interface has its types from.
+    let source = source.replace(
+        "use optional test:abi/Spare\n",
+        "use optional test:abi/Spare\nuse test:abi/Host\n",
+    );
+    let source = source.replace("    Ok(nil)", "    let _ = Host.echo_color(Red)\n    Ok(nil)");
+    assert!(
+        ids(&source).contains(&optional(types, false)),
+        "{:?}",
+        ids(&source)
+    );
+    // Nothing says whether an interface is there that has to be.
+    let source = "use test:abi/Spare\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    let _ = Spare.is_available()\n    Ok(nil)\n}\n";
+    let (_, _, desc, _) = crate::wit::world_in(source, resolve.clone(), &packages).unwrap();
+    assert!(crate::module::Module::check(&desc).is_err());
 }
 
 /// An interface used under two names is two imports, each with what its
@@ -2339,6 +2428,22 @@ fn use_lines_are_checked() {
         (
             "use test:abi/Waiter\nfn f() -> U32 { await Waiter.wait(u32(1)) }\n",
             "line 4: Host is an interface the file does not use: add `use test:abi/Host` or `use test:res/Host` at the top of the file",
+        ),
+        (
+            "use optional test:abi/Host\n",
+            "line 1: test:abi/Host cannot be optional: its echo_all does not return a Result whose error is a Str or nothing",
+        ),
+        (
+            "use optional test:abi/Gadget for \"test:gadget\"\n",
+            "a device is not optional",
+        ),
+        (
+            "use test:abi/Host for \"optional\"\n",
+            "write `use optional` for one the file can do without",
+        ),
+        (
+            "use optional http/get\n",
+            "only an interface of another component can be optional",
         ),
         (
             "use test:abi/Host as host\n",
@@ -3814,6 +3919,16 @@ fn tests_are_left_out_of_builds() {
         crate::wit::component_in(Source::from(source), resolve, &packages).unwrap()
     };
     assert_eq!(built(world), built(&format!("{world}{tests}")));
+    // A fake says whether its interface is there.
+    let optional = "use optional test:abi/Spare\nfn run(_args: List<Str>) -> Result<Nil, Str> { print(\"{Spare.is_available()} {Spare.ask()?}\"); Ok(nil) }\n";
+    let fakes = "fake Spare {\n    var here = true\n    fn ask() -> Result<U32, Str> { Ok(u32(1)) }\n    fn is_available() -> Bool { here }\n}\ntest \"c\" { assert(Spare.is_available(), \"there\"); here = false; assert(!Spare.is_available(), \"gone\") }\n";
+    assert_eq!(built(optional), built(&format!("{optional}{fakes}")));
+    let (resolve, packages) = world_wit();
+    let (_, _, desc, _) = crate::wit::world_in(format!("{optional}{fakes}"), resolve, &packages).unwrap();
+    let suite = crate::testing::Suite::of_world(desc).unwrap();
+    suite.compile().unwrap();
+    let ran = suite.interpret(0);
+    assert!(ran.failure.is_none(), "{:?}", ran.failure.map(|f| f.message));
     // Nor is a fake in a build.
     let uses = "use squire:console/Console\nfn run(_args: List<Str>) -> Result<Nil, Str> { Console.print(\"a\"); Ok(nil) }\n";
     let fakes = "fake Console {\n    var lines: List<Str> = []\n    fn print(line: Str) { lines.push(line) }\n}\ntest \"b\" { run([])?; assert_eq(lines, [\"a\"]) }\n";

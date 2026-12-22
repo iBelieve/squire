@@ -34,18 +34,19 @@ mod grants;
 mod tls;
 
 wit_bindgen::generate!({
-    inline: "
+    inline: r#"
         package squire:egress;
 
         world egress {
           include squire:console/app@0.1.0;
           import squire:clock/clock@0.1.0;
           import squire:clock/wall-clock@0.1.0;
+          @external-id("optional")
           import squire:random/entropy@0.1.0;
           import squire:net/sockets@0.1.0;
           export squire:net/egress@0.1.0;
         }
-    ",
+    "#,
     path: [
         "../../wit/console.wit",
         "../../wit/clock.wit",

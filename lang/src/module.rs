@@ -20,6 +20,13 @@
 //! reach: a `use` line it never calls is an error, and so is a call of
 //! an interface it does not use.
 //!
+//! `use optional` is for an interface the file can do without. The
+//! component starts where nothing provides it, and its calls return errors,
+//! so each of the interface's functions has to return a `Result` whose error
+//! is a `Str` or nothing. `Entropy.is_available()` asks whether it is there,
+//! to offer only what works. Without `optional`, the component needs a
+//! provider to start.
+//!
 //! ```text
 //! use squire:todo/Todos
 //!
@@ -115,6 +122,9 @@ pub struct Descriptor {
     /// In a package file, the types of [`Descriptor::types`] the file defines:
     /// those in its `interface` and `provide` blocks.
     pub defined: Vec<String>,
+    /// The full name of each optional import, by its Squire name
+    /// (`entropy`).
+    pub optional: Vec<(String, String)>,
 }
 
 /// A function the world imports or exports.
@@ -153,13 +163,16 @@ pub enum FuncKind {
     Static(u32),
     /// An imported resource's `drop`: the handle's `[resource-drop]`.
     Drop(u32),
+    /// `Entropy.is_available()`, of an interface the file can do without:
+    /// a call of [`LINK`] with the import's name, its one parameter in WIT.
+    Available,
 }
 
 impl FuncKind {
     /// The resource it belongs to.
     pub fn resource(self) -> Option<u32> {
         match self {
-            FuncKind::Free => None,
+            FuncKind::Free | FuncKind::Available => None,
             FuncKind::Constructor(t) | FuncKind::Method(t) | FuncKind::Static(t) | FuncKind::Drop(t) => {
                 Some(t)
             }
@@ -297,7 +310,8 @@ pub(crate) fn parse_package(text: &str, line: usize) -> Result<Package, String> 
 
 /// One `use` line: `use squire:todo/Todos`, `use squire:todo/Todos@0.1`,
 /// `use squire:todo/Todos as Tasks`, `use squire:clock/{Timer, WallClock}`,
-/// `use squire:virtio/Device for "virtio:rng"`.
+/// `use squire:virtio/Device for "virtio:rng"`,
+/// `use optional squire:random/Entropy`.
 /// The package is named as WIT names it, and each interface as Squire
 /// code calls it.
 #[derive(Debug, Clone, PartialEq)]
@@ -315,9 +329,21 @@ pub struct Use {
     /// that hands out a device, it is the device's ID, which the kernel
     /// checks before the file's code runs.
     pub external_id: Option<String>,
+    /// Whether the file can do without them (`use optional`): it runs where
+    /// nothing provides them, and its calls of them return errors.
+    pub optional: bool,
     /// Its line, from 1.
     pub line: usize,
 }
+
+/// The `@external-id` of an import that a component can do without: WIT has
+/// no other way to say it. (An ID is a string for whoever links the
+/// import.)
+pub const OPTIONAL: &str = "optional";
+
+/// The interface that says whether an optional import is there, which an
+/// interface's `is_available` asks.
+pub const LINK: &str = "squire:link/optional";
 
 impl Use {
     /// The interface of WIT name `name` as the line wrote it, for
@@ -431,6 +457,11 @@ pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) 
                 "`for` says what one interface is for, not a list: give that interface a use line of its own",
             ));
         }
+        if id == OPTIONAL {
+            return Err(bad(
+                "that is not what an interface is for: write `use optional` for one the file can do without",
+            ));
+        }
         external_id = Some(id.to_string());
         rest = "";
     }
@@ -456,16 +487,30 @@ pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) 
         version,
         interfaces,
         external_id,
+        optional: false,
         line,
     })
 }
 
 /// One `use` line's text after `use `.
 fn parse_use(text: &str, line: usize) -> Result<Use, String> {
-    parse_path(text, line, &|why| {
+    let bad = |why: &str| {
         format!(
-            "syntax error: line {line}: {why}: a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks`, `use squire:clock/{{Timer, WallClock}}` or `use squire:virtio/Device for \"virtio:rng\"`"
+            "syntax error: line {line}: {why}: a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks`, `use squire:clock/{{Timer, WallClock}}`, `use squire:virtio/Device for \"virtio:rng\"` or `use optional squire:random/Entropy`"
         )
+    };
+    let Some(path) = text.trim_start().strip_prefix("optional ") else {
+        return parse_path(text, line, &bad);
+    };
+    let one = parse_path(path, line, &bad)?;
+    if one.external_id.is_some() {
+        return Err(bad(
+            "a device is not optional: a driver without its device is left out, and what uses the driver can have that be optional",
+        ));
+    }
+    Ok(Use {
+        optional: true,
+        ..one
     })
 }
 
@@ -508,6 +553,9 @@ fn parse_module_use(text: &str, public: bool, line: usize) -> Result<ModuleUse, 
             "syntax error: line {line}: {why}: a use line names items of a module by its path, where @ is the package's folder, like `use @/url/Url` or `use @/commands/ls/run as ls`, or of a library, like `use http/{{Url, get}}`"
         ))
     };
+    if text.starts_with("optional ") {
+        return bad("only an interface of another component can be optional".into());
+    }
     let (path, items) = match text.split_once('{') {
         Some((path, list)) => {
             let Some((items, rest)) = list.split_once('}') else {
@@ -725,7 +773,7 @@ impl Descriptor {
         match func.kind {
             FuncKind::Constructor(_) | FuncKind::Static(_) => true,
             FuncKind::Free => self.package_file && func.interface.is_some(),
-            FuncKind::Method(_) | FuncKind::Drop(_) => false,
+            FuncKind::Method(_) | FuncKind::Drop(_) | FuncKind::Available => false,
         }
     }
 
@@ -899,6 +947,9 @@ impl Descriptor {
 
     /// The Squire type of a function.
     pub fn fn_type(&self, func: &Func) -> Ty {
+        if func.kind == FuncKind::Available {
+            return Ty::func(Vec::new(), Ty::Bool);
+        }
         let params = func.params.iter().map(|t| self.squire_type(t)).collect();
         let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
         Ty::func(params, ret)
@@ -908,7 +959,9 @@ impl Descriptor {
     /// `Counter.add`, or `Clock.now`, a function of an interface.
     pub fn import_name(&self, func: &Func) -> String {
         match (&func.interface, func.kind) {
-            (Some(interface), FuncKind::Free) => format!("{}.{}", type_name(interface), func.name),
+            (Some(interface), FuncKind::Free | FuncKind::Available) => {
+                format!("{}.{}", type_name(interface), func.name)
+            }
             _ => func.squire_name(self),
         }
     }
@@ -1009,6 +1062,17 @@ impl Descriptor {
                 _ = writeln!(out, "record {ty} {{}}");
             }
             if self.is_faked(func, fakes) {
+                continue;
+            }
+            if let (Some(interface), FuncKind::Available) = (&func.interface, func.kind) {
+                let import = self.optional.iter().find(|(name, _)| name == interface);
+                let (_, import) = import.ok_or("an optional import without a name")?;
+                _ = writeln!(
+                    out,
+                    "fn {}.{}() -> Bool {{ {HOST}({index}, 0, {import:?}) }}",
+                    type_name(interface),
+                    func.name
+                );
                 continue;
             }
             let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
