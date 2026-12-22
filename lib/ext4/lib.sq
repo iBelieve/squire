@@ -1,5 +1,5 @@
 // The ext4 file system, written in Squire from the description of its disk
-// layout (https://docs.kernel.org/filesystems/ext4/). It only reads so far.
+// layout (https://docs.kernel.org/filesystems/ext4/).
 //
 // A library cannot reach a disk, so the program hands it one, as a type of
 // its own with a `Disk` impl:
@@ -10,11 +10,20 @@
 //         None => ..,
 //     }
 //
+// To change what is on the disk, open it to write. Changes are only in
+// memory until `commit`, and a crash leaves all of a commit's or none:
+//
+//     let volume = Volume.open_to_write(MyDisk { .. })?
+//     volume.set_time(now)
+//     let file = volume.create(volume.root()?, "note.txt")?
+//     let _ = volume.write(file, 0, bytes("hello"))?
+//     volume.commit()?
+//
 // It reads disks with the features `mke2fs -t ext4` gives them, and those
 // Squire's own disks have (crates/store/src/layout.rs), and refuses others
 // (superblock.sq). Checksums, which Squire's disks do not have, are not
-// checked. What is on a disk is not trusted: a damaged one gives errors,
-// and never stops the program.
+// checked, and disks that have them cannot be written to. What is on a disk
+// is not trusted: a damaged one gives errors, and never stops the program.
 pub use @/disk/Disk
 pub use @/volume/{Volume, MAX_READ}
 pub use @/inode/{Inode, Kind}
