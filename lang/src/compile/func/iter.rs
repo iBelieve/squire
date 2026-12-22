@@ -732,7 +732,7 @@ fn converts_to(f: &FnDef, captured: &[(Rc<str>, Binding)]) -> Option<Width> {
     let Expr::Call(callee, args, _) = &**e else {
         return None;
     };
-    let (Expr::Var(name), [arg]) = (&callee.node, &**args) else {
+    let (Expr::Var(name), [arg]) = (&callee.node, &*args.given) else {
         return None;
     };
     let is_param = matches!(&arg.node, Expr::Var(x) if *x == param.name);
