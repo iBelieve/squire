@@ -1,14 +1,13 @@
 // Init: the root component, written in Squire.
 //
 // The kernel starts init at boot, and nothing else. Init reads the
-// composition graph (`system/boot.graph`, unless its arguments name other
-// files in the boot image, which it follows one after the other), then
-// follows it step by step: compile components, compose them, start
-// instances with each import linked to the kernel or to another instance,
-// and run them. It does all of that through `squire:init/kernel`
-// (wit/init.wit), an interface no other component gets.
+// composition graph (`system/boot.sqd`, unless its arguments name other
+// files in the boot image, which it follows one after the other), and does
+// what it says: start instances with each import linked to the kernel or to
+// another instance, and then run them. It does all of that through
+// `squire:init/kernel` (wit/init.wit), an interface no other component gets.
 //
-// `system/boot.graph` is generated: squire-mkimage works out its links from
+// `system/boot.sqd` is generated: squire-mkimage works out its links from
 // `system/init.sqd` and what each service provides and uses.
 //
 // So the graph is both the boot configuration and the security policy:
@@ -16,9 +15,7 @@
 // out its link to the console and it cannot log; in fact it cannot start,
 // because a component only runs with every import linked.
 //
-// An instance can be restarted when it traps, a driver linked to a device,
-// and the kernel told to keep compiled code on disk through a store; see
-// graph.sq.
+// graph.sq says what a graph can hold.
 //
 // A machine need not have every device the graph names. A driver without
 // its device is left out, which is no failure, and so is what needs it. A
@@ -26,25 +23,24 @@
 // starts all the same, and asks whether it is there. The network stack does
 // so for its driver, so a machine with no network card has everything above
 // the stack, and its shell's `fetch` says why it cannot. An instance that
-// fails to start is as one that trapped: its step failed, but what uses it
+// fails to start is as one that trapped: that is a failure, but what uses it
 // starts. Its calls fail, unless the import is optional: then it is not
-// there. Steps that run or use an instance that was left out are left out
-// too.
+// there. An instance that was left out does not run.
 //
-// A step that fails is reported and the others still run (one that names a
-// component that did not load, or an instance whose links were wrong,
-// fails too). A graph that does not parse runs no steps at all. Once a
-// graph's last step has run, init lets go of its instances: those that were
+// A step that fails is reported and the others still run (one that uses an
+// instance whose links were wrong fails too). A graph that init cannot read
+// starts nothing at all. Once a
+// graph's last run is over, init lets go of its instances: those that were
 // spawned keep running in tasks of their own, and the rest stop.
 use squire:init/Kernel
-use @/graph/{Action, Graph, Wire}
+use @/graph/{Graph, Run, Setup, Wire}
 
 // The graph to follow unless init's arguments name others.
-let DEFAULT_GRAPH = "system/boot.graph"
+let DEFAULT_GRAPH = "system/boot.sqd"
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     let paths = if args.len() > 1 { args.slice(start: 1, end: args.len()) } else { [DEFAULT_GRAPH] }
-    let components = Components { all: [], files: Map() }
+    let components = Components { all: [], made: Map() }
     var failed = 0
     for path in paths {
         failed += follow_file(path, components)
@@ -56,12 +52,13 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     }
 }
 
-// Read, parse and follow the graph in the boot image file `path`: how many
-// steps failed. A graph that cannot be read or parsed counts as one.
+// Read and follow the graph in the boot image file `path`: how many
+// steps failed. A graph that cannot be read counts as one.
 fn follow_file(path: Str, components: Components) -> Int {
     match read_graph(path) {
         Ok(graph) => {
-            print("following {path} ({graph.steps.len()} steps)")
+            let count = graph.instance.len()
+            print("following {path} ({count} instance{if count == 1 { "" } else { "s" }})")
             follow(graph, components)
         }
         Err(e) => {
@@ -72,60 +69,83 @@ fn follow_file(path: Str, components: Components) -> Int {
 }
 
 fn read_graph(path: Str) -> Result<Graph, Str> {
-    Graph.parse(Kernel.read(path)?)
+    Graph.from_sqd(Kernel.read(path)?)
 }
 
-// Run the steps of `graph` in order: how many failed.
+// Do what `graph` says, in order: how many steps failed.
 fn follow(graph: Graph, components: Components) -> Int {
-    let system = System { graph: graph, named: Map(), places: [] }
+    let system = System { places: [] }
     var failed = 0
-    for step in graph.steps {
-        match system.take(step.action, components) {
-            Ok(_) => {}
-            Err(e) => {
-                print("line {step.line}: {e}")
-                failed += 1
-            }
+    for setup in graph.instance {
+        failed += count(system.start(setup, components))
+        if setup.keep_compiled {
+            failed += count(system.keep_compiled(setup.name))
         }
+    }
+    for call in graph.run {
+        failed += count(system.run(call))
     }
     failed
 }
 
-// The components init has. Each file is loaded (and compiled) once,
-// however many graphs name it.
-resource Components {
-    var all: List<Component>,
-    // The files loaded so far, by path: indexes into `all`.
-    var files: Map<Str, Int>,
-}
-
-// The component in the boot image file `path`, loaded: the kernel compiles
-// it when it is first needed.
-fn Components.load(self, path: Str) -> Result<Int, Str> {
-    match self.files.get(path) {
-        Some(index) => Ok(index),
-        None => {
-            let component = match Component.load(path) {
-                Ok(loaded) => loaded,
-                Err(e) => return Err("cannot load {path}: {e}"),
-            }
-            let index = self.add(component)
-            self.files.insert(path, index)
-            Ok(index)
+// Report a step that failed: 1 if it did.
+fn count(step: Result<Nil, Str>) -> Int {
+    match step {
+        Ok(_) => 0,
+        Err(e) => {
+            print(e)
+            1
         }
     }
 }
 
-fn Components.add(self, own component: Component) -> Int {
-    self.all.push(component)
-    self.all.len() - 1
+// The components init has. Each is loaded or fused (and compiled) once,
+// however many instances and graphs use it.
+resource Components {
+    var all: List<Component>,
+    // Where each is in `all`, by its file and those of its plugs.
+    var made: Map<Str, Int>,
 }
 
-// What a graph has made so far.
+// The component in the boot image file `path`, with those in the files
+// `plugs` fused into it: where it is in `all`.
+//
+// The kernel compiles a component when it is first started. One that is only
+// fused into others never is (a JavaScript app's engine takes minutes).
+fn Components.get(self, path: Str, plugs: List<Str>) -> Result<Int, Str> {
+    let key = ([path] + plugs).join("+")
+    match self.made.get(key) {
+        Some(index) => Ok(index),
+        None => {
+            let component = if plugs.len() == 0 { load(path)? } else { self.fuse(path, plugs)? }
+            self.all.push(component)
+            self.made.insert(key, self.all.len() - 1)
+            Ok(self.all.len() - 1)
+        }
+    }
+}
+
+fn load(path: Str) -> Result<Component, Str> {
+    match Component.load(path) {
+        Ok(component) => Ok(component),
+        Err(e) => Err("cannot load {path}: {e}"),
+    }
+}
+
+fn Components.fuse(self, path: Str, plugs: List<Str>) -> Result<Component, Str> {
+    let socket = self.get(path, [])?
+    var parts = []
+    for plug in plugs {
+        parts.push(self.all[self.get(plug, [])?].share()?)
+    }
+    match Component.compose(self.all[socket], parts) {
+        Ok(fused) => Ok(fused),
+        Err(e) => Err("cannot compose: {e}"),
+    }
+}
+
+// What a graph has started so far.
 resource System {
-    graph: Graph,
-    // The graph's names for components: indexes into `Components.all`.
-    var named: Map<Str, Int>,
     var places: List<Place>,
 }
 
@@ -137,94 +157,29 @@ resource Place {
     absent: Bool,
 }
 
-// Do one step.
-fn System.take(self, action: Action, components: Components) -> Result<Nil, Str> {
-    match action {
-        .Load { name, path } => self.define(name, components.load(path)?, components),
-        .Compose { name, socket, plugs } => {
-            let fused = self.compose(socket, plugs, components)?
-            self.define(name, components.add(fused), components)
-        }
-        .Start { name, component, links, restart } => {
-            let index = self.component(component)?
-            self.start(name, components.all[index], links, restart)
-        }
-        .Run { instance, args } => {
-            let at = self.place(instance)?
-            if !self.places[at].absent {
-                self.places[at].instance.run([instance] + args).map_err(fn(e) { "{instance} failed: {e}" })?
-                print("{instance} finished")
-            }
-            Ok(nil)
-        }
-        .Spawn { instance, args } => self.spawn(instance, args),
-        .SpawnWith { instance, path } => match Kernel.read(path) {
-            Ok(text) => self.spawn(instance, [text]),
-            Err(e) => {
-                print("{instance} does not run: {e}")
-                Ok(nil)
-            }
-        },
-        .KeepCompiled(instance) => {
-            let at = self.place(instance)?
-            if !self.places[at].absent {
-                Kernel.keep_compiled(self.places[at].instance).map_err(fn(e) { "cannot keep compiled code in {instance}: {e}" })?
-            }
-            Ok(nil)
-        }
-    }
-}
-
-fn System.spawn(self, instance: Str, args: List<Str>) -> Result<Nil, Str> {
-    let at = self.place(instance)?
-    if !self.places[at].absent {
-        self.places[at].instance.spawn([instance] + args).map_err(fn(e) { "cannot spawn {instance}: {e}" })?
-        print("spawned {instance}")
-    }
-    Ok(nil)
-}
-
-// Call the component at `index` in `components` `name`.
-//
-// The kernel compiles a component when it is first needed. One this graph
-// starts is compiled now, in the graph's order; one it only composes into
-// others never is (a JavaScript app's engine takes minutes).
-fn System.define(self, name: Str, index: Int, components: Components) -> Result<Nil, Str> {
-    self.named.insert(name, index)
-    if self.graph.starts(name) {
-        let _ = components.all[index].imports().map_err(fn(e) { "cannot compile {name}: {e}" })?
-    }
-    Ok(nil)
-}
-
-fn System.compose(self, socket: Str, plugs: List<Str>, components: Components) -> Result<Component, Str> {
-    var parts = []
-    for plug in plugs {
-        parts.push(components.all[self.component(plug)?].share()?)
-    }
-    match Component.compose(components.all[self.component(socket)?], parts) {
-        Ok(fused) => Ok(fused),
-        Err(e) => Err("cannot compose: {e}"),
-    }
-}
-
-// Start the instance `name` of `component`, linked as `links` say, and
-// restarted when it traps if `restart`.
-fn System.start(self, name: Str, component: Component, links: List<Wire>, restart: Bool) -> Result<Nil, Str> {
+// Start the instance that `setup` describes.
+fn System.start(self, setup: Setup, components: Components) -> Result<Nil, Str> {
+    let name = setup.name
     let why = "cannot start {name}"
-    let imports = component.imports().map_err(fn(e) { "{why}: {e}" })?
+    let index = components.get(setup.component, setup.plug).map_err(fn(e) { "{why}: {e}" })?
+    let imports = components.all[index].imports().map_err(fn(e) { "{why}: {e}" })?
     var linked = []
-    for link in links {
+    for link in setup.link {
         let import_name = link.find_import(imports).map_err(fn(e) { "{why}: {e}" })?
-        linked.push(Link { name: import_name, provider: self.provider(link)? })
+        let provider = match self.provider(link) {
+            Ok(provider) => provider,
+            Err(e) => return Err("{why}: {e}"),
+        }
+        linked.push(Link { name: import_name, provider })
     }
-    let (instance, started) = match Instance.start(name, component, linked, if restart { .Restart } else { .Stop }) {
+    let on_trap = if setup.restart { OnTrap.Restart } else { OnTrap.Stop }
+    let (instance, started) = match Instance.start(name, components.all[index], linked, on_trap) {
         Ok(made) => made,
         Err(e) => return Err("{why}: {e}"),
     }
     let (absent, result) = match started {
         .Running => {
-            print(started_line(name, links, restart))
+            print(started_line(setup))
             (false, Ok(nil))
         }
         .Absent(reason) => {
@@ -233,31 +188,57 @@ fn System.start(self, name: Str, component: Component, links: List<Wire>, restar
         }
         .Failed(reason) => (false, Err("{why}: {reason}")),
     }
-    self.places.push(Place { name: name, instance: instance, absent: absent })
+    self.places.push(Place { name, instance, absent })
     result
+}
+
+fn System.keep_compiled(self, name: Str) -> Result<Nil, Str> {
+    let at = self.place(name)?
+    if self.places[at].absent {
+        return Ok(nil)
+    }
+    Kernel.keep_compiled(self.places[at].instance).map_err(fn(e) { "cannot keep compiled code in {name}: {e}" })
+}
+
+fn System.run(self, call: Run) -> Result<Nil, Str> {
+    let name = call.name
+    let at = self.place(name)?
+    if self.places[at].absent {
+        return Ok(nil)
+    }
+    let config = match call.config {
+        None => [],
+        Some(path) => match Kernel.read(path) {
+            Ok(text) => [text],
+            Err(e) => {
+                print("{name} does not run: {e}")
+                return Ok(nil)
+            }
+        },
+    }
+    let args = [name] + call.arg + config
+    if call.background {
+        self.places[at].instance.spawn(args).map_err(fn(e) { "cannot spawn {name}: {e}" })?
+        print("spawned {name}")
+    } else {
+        self.places[at].instance.run(args).map_err(fn(e) { "{name} failed: {e}" })?
+        print("{name} finished")
+    }
+    Ok(nil)
 }
 
 // Who provides what `link` links, for the kernel.
 fn System.provider(self, link: Wire) -> Result<Provider, Str> {
-    match link.source {
-        .FromKernel => Ok(.BuiltIn),
-        .FromDevice(device) => Ok(.Device(device)),
-        .FromNothing => Ok(.Nothing),
-        .FromInstance(name) => Ok(.ExportOf(self.places[self.place(name)?].instance.share()?)),
+    match link.from {
+        .Kernel => Ok(.BuiltIn),
+        .Device(device) => Ok(.Device(device)),
+        .Nothing => Ok(.Nothing),
+        .Instance(name) => Ok(.ExportOf(self.places[self.place(name)?].instance.share()?)),
     }
 }
 
-// Where the component called `name` is in `Components.all`. Missing only
-// if the step that made it failed.
-fn System.component(self, name: Str) -> Result<Int, Str> {
-    match self.named.get(name) {
-        Some(index) => Ok(index),
-        None => Err("the component {name} did not start"),
-    }
-}
-
-// Where the instance called `name` is in `places`. Missing only if the
-// step that started it failed.
+// Where the instance called `name` is in `places`: if it is not, the graph
+// has none above, or it could not be made.
 fn System.place(self, name: Str) -> Result<Int, Str> {
     for i in 0..self.places.len() {
         if self.places[i].name == name {
@@ -267,12 +248,12 @@ fn System.place(self, name: Str) -> Result<Int, Str> {
     Err("the instance {name} did not start")
 }
 
-fn started_line(name: Str, links: List<Wire>, restart: Bool) -> Str {
-    let restarts = if restart { " (restarts if it traps)" } else { "" }
-    if links.len() == 0 {
-        return "started {name}{restarts}, with no links"
+fn started_line(setup: Setup) -> Str {
+    let restarts = if setup.restart { " (restarts if it traps)" } else { "" }
+    if setup.link.len() == 0 {
+        return "started {setup.name}{restarts}, with no links"
     }
-    "started {name}{restarts}: {links.iter().map(fn(link) { link.text() }).to_list().join(", ")}"
+    "started {setup.name}{restarts}: {setup.link.iter().map(fn(link) { link.text() }).to_list().join(", ")}"
 }
 
 // A kernel whose boot image holds the files in `files`. It keeps what init
@@ -342,10 +323,10 @@ fake Kernel {
             }
         }
         asked.push(if on_trap == .Restart { "{line}, restart" } else { line })
-        let started = match name {
-            "gone" => Started.Absent("no device"),
-            "bad" => Started.Failed("it trapped"),
-            _ => Started.Running,
+        let started: Started = match name {
+            "gone" => .Absent("no device"),
+            "bad" => .Failed("it trapped"),
+            _ => .Running,
         }
         Ok((Kernel.instance(name), started))
     }
@@ -372,98 +353,103 @@ fake Kernel {
 }
 
 test "init does what the graph says, in order" {
+    files.insert("keys", "a key\nanother")
     Kernel.follow([
-        "component a = a.wasm",
-        "component b = b.wasm",
-        "component both = compose a b",
-        "instance x = a restart",
-        "    console <- kernel",
-        "    device <- kernel uart",
-        "instance y = both",
-        "    device <- x",
-        "    console <- nothing",
-        "keep-compiled x",
-        "run x 1 2",
-        "spawn y",
+        "instance x {{",
+        "    component: \"a.wasm\"",
+        "    restart: true",
+        "    keep_compiled: true",
+        "    link console {{ from: .Kernel }}",
+        "    link device {{ from: .Device(\"uart\") }}",
+        "}}",
+        "run x {{ arg \"1\", arg \"2\" }}",
+        "instance y {{",
+        "    component: \"a.wasm\"",
+        "    plug \"b.wasm\"",
+        "    link device {{ from: .Instance(\"x\") }}",
+        "    link console {{ from: .Nothing }}",
+        "}}",
+        "run y {{ background: true, config: \"keys\" }}",
+        // The image has no such file, so it does not run.
+        "run y {{ config: \"none\" }}",
     ])?
     assert_eq(asked, [
         "load a.wasm",
         "imports a.wasm",
-        // b is only composed into others, so it is not compiled.
+        "start x = a.wasm, squire:console/console@0.1.0 <- kernel, test:a/device <- device uart, restart",
+        "keep-compiled x",
+        // b is only fused into another, so it is not compiled.
         "load b.wasm",
         "compose a.wasm+b.wasm",
         "imports a.wasm+b.wasm",
-        "imports a.wasm",
-        "start x = a.wasm, squire:console/console@0.1.0 <- kernel, test:a/device <- device uart, restart",
-        "imports a.wasm+b.wasm",
         "start y = a.wasm+b.wasm, test:a/device <- x, squire:console/console@0.1.0 <- nothing",
-        "keep-compiled x",
         "run x 1 2",
-        "spawn y",
+        "spawn y a key\nanother",
     ])
     assert_eq(handles, 0)
 }
 
 test "what the machine has nothing for is left out, which is no failure" {
     Kernel.follow([
-        "component a = a.wasm",
-        "instance gone = a",
-        "instance user = a",
-        "    device <- gone",
+        "instance gone {{ component: \"a.wasm\", keep_compiled: true }}",
+        "instance user {{",
+        "    component: \"a.wasm\"",
+        "    link device {{ from: .Instance(\"gone\") }}",
+        "}}",
         "run gone",
-        "spawn gone",
-        "keep-compiled gone",
+        "run gone {{ background: true }}",
         "run user",
     ])?
-    assert_eq(asked.slice(start: asked.len() - 2, end: asked.len()), ["start user = a.wasm, test:a/device <- gone", "run user"])
-}
-
-test "a file can be an instance's argument, and without it the instance does not run" {
-    files.insert("keys", "a key\nanother")
-    Kernel.follow(["component a = a.wasm", "instance x = a", "spawn-with x nothing", "spawn-with x keys"])?
-    let spawned = asked.iter().filter(fn(line) { line.starts_with("spawn") }).to_list()
-    assert_eq(spawned, ["spawn x a key\nanother"])
+    assert_eq(asked, [
+        "load a.wasm",
+        "imports a.wasm",
+        "start gone = a.wasm",
+        "imports a.wasm",
+        "start user = a.wasm, test:a/device <- gone",
+        "run user",
+    ])
 }
 
 test "steps that fail are counted, and the others still run" {
     let end = Kernel.follow([
-        "component missing = missing",
-        "component a = a.wasm",
-        "component broken = broken",
-        "instance none = missing",
-        "instance bad = a",
-        "instance user = a",
-        "    device <- bad",
-        "instance lost = a",
-        "    clock <- kernel",
+        "instance none {{ component: \"missing\" }}",
+        "instance broken {{ component: \"broken\" }}",
+        "instance bad {{ component: \"a.wasm\" }}",
+        "instance user {{",
+        "    component: \"a.wasm\"",
+        "    link device {{ from: .Instance(\"bad\") }}",
+        "}}",
+        "instance lost {{ component: \"a.wasm\", link clock {{ from: .Kernel }} }}",
+        "instance early {{ component: \"a.wasm\", link device {{ from: .Instance(\"late\") }} }}",
+        "instance late {{ component: \"a.wasm\" }}",
         "run lost",
-        "instance b = broken",
-        "run user fail",
+        "run user {{ arg fail }}",
         "run user",
     ])
-    // Lines 1, 3, 4, 5, 8, 10, 11 and 12.
-    assert_eq(end, Err("8 steps failed"))
+    // None, broken, bad, lost, early, and the first two runs.
+    assert_eq(end, Err("7 steps failed"))
     assert_eq(asked[asked.len() - 1], "run user")
     assert_eq(handles, 0)
 }
 
-test "each file is loaded once, however many graphs name it" {
-    files.insert("one", "component a = a.wasm")
-    files.insert("two", "component b = a.wasm")
+test "each component is made once, however many graphs use it" {
+    files.insert("one", "instance x {{ component: \"a\", plug \"b\" }}\ninstance y {{ component: \"a\", plug \"b\" }}")
+    files.insert("two", "instance z {{ component: \"b\", plug \"a\" }}")
     run(["init", "one", "two"])?
-    assert_eq(asked, ["load a.wasm"])
+    let made = asked.iter().filter(fn(line) { line.starts_with("load") || line.starts_with("compose") }).to_list()
+    assert_eq(made, ["load a", "load b", "compose a+b", "compose b+a"])
 }
 
-test "a graph that is not there, or does not parse, is one failure" {
-    files.insert("wrong", "component a = a.wasm\nstart a")
+test "a graph that is not there, or that init cannot read, is one failure" {
+    files.insert("wrong", "instance a {{ component: \"a.wasm\" }}\nstart a")
     assert_eq(run(["init", "none"]), Err("1 step failed"))
     assert_eq(run(["init", "wrong", "none"]), Err("2 steps failed"))
     assert_eq(asked, [])
 }
 
 test "an instance's line says how it is linked" {
-    let links = [Wire { import_name: "clock", source: .FromKernel }, Wire { import_name: "pong", source: .FromInstance("p") }]
-    assert_eq(started_line("ping", links, false), "started ping: clock <- kernel, pong <- p")
-    assert_eq(started_line("ping", links, true), "started ping (restarts if it traps): clock <- kernel, pong <- p")
-    assert_eq(started_line("ping", [], true), "started ping (restarts if it traps), with no links")
+    let link = [Wire { name: "clock", from: .Kernel }, Wire { name: "pong", from: .Instance("p") }]
+    let setup = Setup { name: "ping", component: "ping.wasm", link }
+    assert_eq(started_line(setup), "started ping: clock <- kernel, pong <- p")
+    assert_eq(started_line(Setup { link: [], restart: true, ..setup }), "started ping (restarts if it traps), with no links")
 }

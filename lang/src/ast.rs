@@ -1109,7 +1109,7 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
     }
 }
 
-fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
+pub fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>)) {
     visit(Node::Expr(expr));
     let go = |e: &'a Expr, visit: &mut _| walk_expr(e, into_fns, visit);
     match expr {

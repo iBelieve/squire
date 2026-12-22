@@ -1,5 +1,5 @@
 // Calls a service (`alarm.sq`) while other calls of it wait: tools/qemu-test.sh
-// runs it from system/tests/squire.graph, and checks that each call returns
+// runs it from system/tests/squire.sqd, and checks that each call returns
 // when it is due, not when those before it did; and that a trap ends them
 // all, and not this component.
 use squire:alarm/Alarm

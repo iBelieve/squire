@@ -2,8 +2,8 @@
 // world (wit/console.wit).
 //
 // It greets whoever its arguments name, through the console's `print`
-// import. Its arguments come from the composition graph (`run hello
-// Squire` in system/demos.graph) or the shell's `run`. squire-mkimage
+// import. Its arguments come from the composition graph (its `run` in
+// system/demos.sqd) or the shell's `run`. squire-mkimage
 // compiles this file to a WebAssembly GC component, and the kernel
 // compiles that to native code on the device.
 world squire:console/app

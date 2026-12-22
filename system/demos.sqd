@@ -1,0 +1,62 @@
+schema squire:init-service/graph/Graph
+
+// Demos, as a composition graph. Init follows system/boot.sqd unless its
+// arguments name other graphs. See system/init/graph.sq for what one holds.
+
+// hello greets its arguments on the console.
+instance hello {
+    component: "apps/hello.wasm"
+    link console { from: .Kernel }
+}
+
+// ping calls pong, once over kernel links (pong is an instance of its own,
+// which other instances could share) ...
+instance pong {
+    component: "apps/pong.wasm"
+}
+
+instance ping {
+    component: "apps/ping.wasm"
+    link console { from: .Kernel }
+    link clock { from: .Kernel }
+    link pong { from: .Instance("pong") }
+}
+
+// ... and once composed with pong into one component (fused links: no kernel
+// code between them). ping times its calls both ways.
+instance "ping-fused" {
+    component: "apps/ping.wasm"
+    plug "apps/pong.wasm"
+    link console { from: .Kernel }
+    link clock { from: .Kernel }
+}
+
+// Two spinners loop forever and never wait for anything, each in a task of
+// its own. The timer preempts them every tick, so both make progress, and so
+// does everything else: init, beat, the kernel's own task.
+instance "spinner-1" {
+    component: "apps/spinner.wasm"
+    link console { from: .Kernel }
+    link clock { from: .Kernel }
+}
+
+instance "spinner-2" {
+    component: "apps/spinner.wasm"
+    link console { from: .Kernel }
+    link clock { from: .Kernel }
+}
+
+// beat waits on the timer (an async function), two loops at once inside
+// it, while the spinners run. Init waits for it to finish.
+instance beat {
+    component: "apps/beat.wasm"
+    link console { from: .Kernel }
+    link timer { from: .Kernel }
+}
+
+run hello { arg Squire }
+run ping
+run "ping-fused"
+run "spinner-1" { background: true }
+run "spinner-2" { background: true }
+run beat

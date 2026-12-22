@@ -1,0 +1,557 @@
+// What reads a data file (.sqd) as a record: `Settings.from_sqd(text)`.
+//
+// A program that calls from_sqd gets this file, and a function for each type
+// the record holds, which lang/src/sqd.rs makes. lang/src/data.rs says what a
+// data file is, and reads them for the tools: the two take the same files.
+
+// A value as written, before its type says what it means.
+record SqdValue {
+    // The field it is for.
+    field: Str,
+    line: Int,
+    node: SqdNode,
+}
+
+enum SqdNode {
+    Bool(Bool),
+    // Its size, and whether it has a minus sign.
+    Int { size: U64, negative: Bool },
+    Float(Float),
+    Char(Char),
+    Str(Str),
+    // A name without quotes.
+    Name(Str),
+    // An enum's case, `.Fast`, and what it holds: `braced` if it is fields.
+    Case { name: Str, held: Option<SqdValue>, braced: Bool },
+    List(List<SqdValue>),
+    Braces(List<SqdEntry>),
+    // What an item's line, `field value { ... }`, gives its list.
+    Item { value: Option<SqdValue>, more: Option<List<SqdEntry>> },
+}
+
+// A line that sets a field.
+record SqdEntry {
+    field: Str,
+    line: Int,
+    // Whether it is a setting (`field: value`), not an item.
+    setting: Bool,
+    value: SqdValue,
+}
+
+// How deep a file's lists and braces may nest.
+let SQD_MAX_NESTING = 64
+
+class SqdScanner {
+    text: Str,
+    end: Int,
+    var at: Int,
+    var line: Int,
+    var nesting: Int,
+}
+
+// The data file `text`, as `read` reads the record it holds. `schema` is what
+// a file's first line can call that record.
+fn read_sqd<T>(text: Str, read: fn(SqdValue) -> Result<T, Str>, schema: Str) -> Result<T, Str> {
+    let scanner = SqdScanner { text, end: text.byte_len(), at: 0, line: 1, nesting: 0 }
+    scanner.schema_line(schema)?
+    let entries = scanner.entries(false)?
+    await read(SqdValue { field: "", line: 1, node: .Braces(entries) })
+}
+
+fn SqdScanner.error(self, message: Str) -> Str {
+    "line {self.line}: {message}"
+}
+
+// The next byte, or 0 at the end.
+fn SqdScanner.peek(self) -> U8 {
+    if self.at < self.end { self.text.byte_at(self.at) } else { 0 }
+}
+
+fn SqdScanner.take(self, b: U8) -> Bool {
+    let found = self.at < self.end && self.peek() == b
+    if found { self.at += 1 }
+    found
+}
+
+// Go to the next byte that means something: past spaces and comments, and
+// line ends too if `lines`.
+fn SqdScanner.skip(self, lines: Bool) {
+    while self.at < self.end {
+        match self.peek() {
+            ' ' | '\t' | '\r' => { self.at += 1 }
+            '\n' if lines => {
+                self.at += 1
+                self.line += 1
+            }
+            '/' if self.text.holds_at_byte(self.at, "//") => {
+                while self.at < self.end && self.peek() != '\n' { self.at += 1 }
+            }
+            _ => return,
+        }
+    }
+}
+
+// Fail if the file starts with a line that names another record than
+// `schema`: `schema acme:backup/Settings`.
+fn SqdScanner.schema_line(self, schema: Str) -> Result<Nil, Str> {
+    self.skip(lines: true)
+    let start = self.at
+    if !self.text.holds_at_byte(start, "schema ") {
+        return Ok(nil)
+    }
+    while self.at < self.end && self.peek() != '\n' && !self.text.holds_at_byte(self.at, "//") {
+        self.at += 1
+    }
+    let name = self.text.byte_slice(start: start + 7, end: self.at).trim()
+    // `schema "x:y"` is a field of the file's.
+    if !name.contains(":") || !char(bytes(name)[0]).is_ascii_alphabetic() {
+        self.at = start
+        return Ok(nil)
+    }
+    if schema != "" && name != schema {
+        return Err(self.error("this file says it is a {name}, and is read as a {schema}"))
+    }
+    Ok(nil)
+}
+
+// What is next, for an error.
+fn SqdScanner.found(self) -> Str {
+    if self.at >= self.end { return "the end of the file" }
+    match self.text.char_at_byte(self.at) {
+        '\n' => "the end of the line",
+        c => "'{c}'",
+    }
+}
+
+fn SqdScanner.expected(self, wanted: Str) -> Str {
+    self.error("expected {wanted}, found {self.found()}")
+}
+
+fn SqdScanner.nest(self) -> Result<Nil, Str> {
+    self.nesting += 1
+    if self.nesting > SQD_MAX_NESTING { Err(self.error("this is nested too deeply")) } else { Ok(nil) }
+}
+
+// The name here, or "" if there is none.
+fn SqdScanner.name(self) -> Str {
+    let start = self.at
+    if !self.peek().is_ascii_digit() {
+        while self.peek().is_ascii_alphanumeric() || self.peek() == '_' { self.at += 1 }
+    }
+    self.text.byte_slice(start, end: self.at)
+}
+
+// Lines up to the end of the file, or if `braced` up to a closing brace,
+// which this takes.
+fn SqdScanner.entries(self, braced: Bool) -> Result<List<SqdEntry>, Str> {
+    self.nest()?
+    var entries = []
+    while true {
+        self.skip(lines: true)
+        if braced && self.take('}') { break }
+        if self.at >= self.end {
+            if braced { return Err(self.expected("a closing brace")) }
+            break
+        }
+        entries.push(self.entry()?)
+        self.skip(lines: false)
+        let ended = self.at >= self.end || self.peek() == '\n' || (braced && self.peek() == '}')
+        if !self.take(',') && !ended {
+            return Err(self.expected("the end of the line"))
+        }
+    }
+    self.nesting -= 1
+    Ok(entries)
+}
+
+fn SqdScanner.entry(self) -> Result<SqdEntry, Str> {
+    let line = self.line
+    let field = self.name()
+    if field == "" { return Err(self.expected("a field's name")) }
+    self.skip(lines: false)
+    if self.take(':') {
+        self.skip(lines: false)
+        return Ok(SqdEntry { field, line, setting: true, value: self.value(field)? })
+    }
+    let ends = self.at >= self.end || ['\n', ',', '}', '{'].contains(char(self.peek()))
+    let value = if ends { None } else { Some(self.value(field)?) }
+    self.skip(lines: false)
+    let more = if self.take('{') { Some(self.entries(true)?) } else { None }
+    Ok(SqdEntry { field, line, setting: false, value: SqdValue { field, line, node: .Item { value, more } } })
+}
+
+fn SqdScanner.value(self, field: Str) -> Result<SqdValue, Str> {
+    let line = self.line
+    let node: SqdNode = match self.peek() {
+        '"' => .Str(self.string()?),
+        '\'' => .Char(self.character()?),
+        '[' => .List(self.list(field)?),
+        '.' => self.case(field)?,
+        '{' => {
+            self.at += 1
+            .Braces(self.entries(true)?)
+        }
+        b if b == '-' || b.is_ascii_digit() => self.number()?,
+        _ => match self.name() {
+            "" => return Err(self.expected("a value")),
+            "true" => .Bool(true),
+            "false" => .Bool(false),
+            name => .Name(name),
+        },
+    }
+    Ok(SqdValue { field, line, node })
+}
+
+fn SqdScanner.list(self, field: Str) -> Result<List<SqdValue>, Str> {
+    self.at += 1
+    self.nest()?
+    var items = []
+    while true {
+        self.skip(lines: true)
+        if self.take(']') { break }
+        items.push(self.value(field)?)
+        self.skip(lines: true)
+        if !self.take(',') && self.peek() != ']' {
+            return Err(self.expected("a comma or ]"))
+        }
+    }
+    self.nesting -= 1
+    Ok(items)
+}
+
+// `.Fast`, `.Device("uart")` or `.Size { width: 3 }`.
+fn SqdScanner.case(self, field: Str) -> Result<SqdNode, Str> {
+    self.at += 1
+    let name = self.name()
+    if name == "" { return Err(self.expected("a case's name")) }
+    if self.take('(') {
+        self.nest()?
+        self.skip(lines: true)
+        let held = self.value(field)?
+        self.skip(lines: true)
+        if !self.take(')') { return Err(self.expected(")")) }
+        self.nesting -= 1
+        return Ok(.Case { name, held: Some(held), braced: false })
+    }
+    let after = self.at
+    self.skip(lines: false)
+    let line = self.line
+    if self.take('{') {
+        let fields = self.entries(true)?
+        return Ok(.Case { name, held: Some(SqdValue { field, line, node: .Braces(fields) }), braced: true })
+    }
+    self.at = after
+    Ok(.Case { name, held: None, braced: false })
+}
+
+fn sqd_digit(b: U8) -> Int {
+    if b.is_ascii_digit() { int(b) - 48 } else { int(b | 0x20) - 87 }
+}
+
+fn SqdScanner.number(self) -> Result<SqdNode, Str> {
+    let negative = self.take('-')
+    let start = self.at
+    let (prefix, radix) = if self.text.holds_at_byte(start, "0x") {
+        (2, 16)
+    } else if self.text.holds_at_byte(start, "0b") {
+        (2, 2)
+    } else if self.text.holds_at_byte(start, "0o") {
+        (2, 8)
+    } else {
+        (0, 10)
+    }
+    self.at += prefix
+    var size = u64(0)
+    var any = false
+    while self.peek().is_ascii_alphanumeric() || self.peek() == '_' {
+        let b = self.peek()
+        self.at += 1
+        if b == '_' { continue }
+        let digit = sqd_digit(b)
+        if digit >= radix { return Err(self.error("bad number {self.text.byte_slice(start, end: self.at)}")) }
+        if size > (0xffff_ffff_ffff_ffff - u64(digit)) / u64(radix) {
+            return Err(self.error("this number is too big"))
+        }
+        size = size * u64(radix) + u64(digit)
+        any = true
+    }
+    if !any { return Err(self.expected("a number")) }
+    if radix != 10 || self.peek() != '.' { return Ok(.Int { size, negative }) }
+    self.at += 1
+    if !self.peek().is_ascii_digit() { return Err(self.expected("a digit")) }
+    while self.peek().is_ascii_digit() || self.peek() == '_' { self.at += 1 }
+    let x = float(self.text.byte_slice(start, end: self.at).replace(from: "_", to: ""))
+    Ok(.Float(if negative { -x } else { x }))
+}
+
+fn SqdScanner.string(self) -> Result<Str, Str> {
+    self.at += 1
+    let text = StrBuilder()
+    while true {
+        if self.at >= self.end || self.peek() == '\n' {
+            return Err(self.error("this string has no closing quote"))
+        }
+        if self.take('"') { return Ok(text.to_str()) }
+        let brace = self.peek()
+        let c = self.letter()?
+        // A string in Squire can hold code, in braces: a brace itself is two.
+        if (brace == '{' || brace == '}') && !self.take(brace) {
+            return Err(self.error("a data file holds no code, not in its strings either: write {{{{ for a brace"))
+        }
+        text.push_char(c)
+    }
+}
+
+fn SqdScanner.character(self) -> Result<Char, Str> {
+    self.at += 1
+    if self.at >= self.end || self.peek() == '\n' || self.peek() == '\'' {
+        return Err(self.error("a character is one character between quotes"))
+    }
+    let c = self.letter()?
+    if self.take('\'') { Ok(c) } else { Err(self.error("a character is one character between quotes")) }
+}
+
+// The next character of a string or a character, which an escape can stand
+// for.
+fn SqdScanner.letter(self) -> Result<Char, Str> {
+    let c = self.text.char_at_byte(self.at)
+    self.at += c.len_utf8()
+    if c != '\\' { return Ok(c) }
+    let escape = self.peek()
+    self.at += 1
+    match escape {
+        'n' => Ok('\n'),
+        'r' => Ok('\r'),
+        't' => Ok('\t'),
+        '0' => Ok('\0'),
+        '"' | '\'' | '\\' => Ok(char(escape)),
+        'u' => self.numbered(),
+        _ => Err(self.error("unknown escape")),
+    }
+}
+
+// The rest of `\u{200d}` after its `u`.
+fn SqdScanner.numbered(self) -> Result<Char, Str> {
+    var n = 0
+    var digits = 0
+    let opened = self.take('{')
+    while opened && char(self.peek()).is_ascii_hexdigit() && n <= 0x10ffff {
+        n = n * 16 + sqd_digit(self.peek())
+        digits += 1
+        self.at += 1
+    }
+    match n {
+        0..0xd800 | 0xe000..0x110000 if digits > 0 && self.take('}') => Ok(char(n)),
+        _ => Err(self.error("unknown escape")),
+    }
+}
+
+fn SqdValue.error(self, message: Str) -> Str {
+    "line {self.line}: {message}"
+}
+
+fn SqdValue.wrong(self, wanted: Str) -> Str {
+    let found = match self.node {
+        .Bool(b) => "{b}",
+        .Int { size, negative } => if negative { "-{size}" } else { "{size}" },
+        .Float(x) => "{x}",
+        .Char(_) => "a character",
+        .Str(_) => "a string",
+        .Name(name) => name,
+        .Case { .. } => self.case_written(),
+        .List(_) => "a list",
+        .Braces(_) | .Item { .. } => "braces",
+    }
+    self.error("{self.field} should be {wanted}, not {found}")
+}
+
+// The one value that is here, if not a record's.
+fn SqdValue.plain(self) -> Result<SqdValue, Str> {
+    match self.node {
+        .Item { more: Some(_), .. } => Err(self.error("each {self.field} is one value, with nothing in braces")),
+        .Item { value: Some(value), .. } => Ok(value),
+        .Item { .. } => Err(self.error("this needs a value: `{self.field} ...`")),
+        _ => Ok(self),
+    }
+}
+
+fn sqd_bool(value: SqdValue) -> Result<Bool, Str> {
+    match value.plain()?.node {
+        .Bool(b) => Ok(b),
+        _ => Err(value.plain()?.wrong("true or false")),
+    }
+}
+
+fn sqd_float(value: SqdValue) -> Result<Float, Str> {
+    match value.plain()?.node {
+        .Float(x) => Ok(x),
+        _ => Err(value.plain()?.wrong("a Float, like 1.5")),
+    }
+}
+
+fn sqd_char(value: SqdValue) -> Result<Char, Str> {
+    match value.plain()?.node {
+        .Char(c) => Ok(c),
+        _ => Err(value.plain()?.wrong("a character, like 'a'")),
+    }
+}
+
+// A name after a field, `host example`, needs no quotes.
+fn sqd_str(value: SqdValue) -> Result<Str, Str> {
+    match value.node {
+        .Item { value: Some(SqdValue { node: .Name(name), .. }), more: None } => Ok(name),
+        _ => match value.plain()?.node {
+            .Str(text) => Ok(text),
+            _ => Err(value.plain()?.wrong("a string, in quotes")),
+        },
+    }
+}
+
+// An integer that a `ty` can hold: one from -`low` to `high`, as its size and
+// whether it is negative.
+fn SqdValue.whole(self, low: U64, high: U64, ty: Str) -> Result<(U64, Bool), Str> {
+    let value = self.plain()?
+    match value.node {
+        .Int { size, negative } if size <= if negative { low } else { high } => Ok((size, negative && size > 0)),
+        .Int { size, negative } => Err(value.error("{if negative { "-" } else { "" }}{size} does not fit in {ty}")),
+        _ => Err(value.wrong("{ty}, like 12")),
+    }
+}
+
+fn SqdValue.small(self, low: U64, high: U64, ty: Str) -> Result<Int, Str> {
+    let (size, negative) = self.whole(low: low, high: high, ty)?
+    Ok(if negative { -int(size) } else { int(size) })
+}
+
+fn sqd_int(value: SqdValue) -> Result<Int, Str> {
+    let (size, negative) = value.whole(low: 0x8000_0000_0000_0000, high: 0x7fff_ffff_ffff_ffff, "an Int")?
+    // The least Int has no opposite.
+    Ok(if negative { -int(size - 1) - 1 } else { int(size) })
+}
+
+fn sqd_u64(value: SqdValue) -> Result<U64, Str> {
+    let (size, _) = value.whole(low: 0, high: 0xffff_ffff_ffff_ffff, "a U64")?
+    Ok(size)
+}
+
+fn sqd_u32(value: SqdValue) -> Result<U32, Str> { Ok(u32(value.small(low: 0, high: 0xffff_ffff, "a U32")?)) }
+fn sqd_u16(value: SqdValue) -> Result<U16, Str> { Ok(u16(value.small(low: 0, high: 0xffff, "a U16")?)) }
+fn sqd_s32(value: SqdValue) -> Result<S32, Str> { Ok(s32(value.small(low: 0x8000_0000, high: 0x7fff_ffff, "an S32")?)) }
+fn sqd_s16(value: SqdValue) -> Result<S16, Str> { Ok(s16(value.small(low: 0x8000, high: 0x7fff, "an S16")?)) }
+fn sqd_s8(value: SqdValue) -> Result<S8, Str> { Ok(s8(value.small(low: 0x80, high: 0x7f, "an S8")?)) }
+
+// As in a program, an ASCII character is a byte.
+fn sqd_u8(value: SqdValue) -> Result<U8, Str> {
+    match value.plain()?.node {
+        .Char(c) if c.is_ascii() => Ok(u8(int(c))),
+        _ => Ok(u8(value.small(low: 0, high: 0xff, "a U8")?)),
+    }
+}
+
+// An Option's value is written without Some.
+fn sqd_option<T>(value: SqdValue, read: fn(SqdValue) -> Result<T, Str>) -> Result<Option<T>, Str> {
+    match value.plain()?.node {
+        .Name("None") => Ok(None),
+        _ => Ok(Some(await read(value)?)),
+    }
+}
+
+// A list written as one value, in brackets.
+fn sqd_list<T>(value: SqdValue, read: fn(SqdValue) -> Result<T, Str>) -> Result<List<T>, Str> {
+    match value.plain()?.node {
+        .List(items) => {
+            var out = []
+            for item in items { out.push(await read(item)?) }
+            Ok(out)
+        }
+        _ => Err(value.plain()?.wrong("a list, in brackets")),
+    }
+}
+
+// How a case is written: `.Fast`, `.Device(...)` or `.Size { ... }`.
+fn SqdValue.case_written(self) -> Str {
+    match self.node {
+        .Case { name, held: None, .. } => ".{name}",
+        .Case { name, braced, .. } => if braced { ".{name} {{ ... }}" } else { ".{name}(...)" },
+        _ => "",
+    }
+}
+
+// The case this is, one of `cases`, each as `case_written` shows it.
+fn SqdValue.one_of(self, cases: List<Str>) -> Result<Str, Str> {
+    let value = self.plain()?
+    let written = value.case_written()
+    if cases.contains(written) { Ok(written) } else { Err(value.wrong("one of {cases.join(", ")}")) }
+}
+
+// What the case that is here holds.
+fn SqdValue.held(self) -> Result<SqdValue, Str> {
+    match self.plain()?.node {
+        .Case { held: Some(held), .. } => Ok(held),
+        _ => Ok(self),
+    }
+}
+
+// The fields a value sets, of the type `of`, which has `fields`.
+record SqdFields { of: Str, line: Int, entries: List<SqdEntry> }
+
+fn SqdValue.fields(self, of: Str, fields: List<Str>) -> Result<SqdFields, Str> {
+    let entries = match self.node {
+        .Braces(entries) => entries,
+        .Item { value, more } => {
+            // What follows an item's word is its name.
+            let name = match value {
+                Some(name) if !fields.contains("name") => return Err(name.error(
+                    "a {of} has no field called name, so nothing can follow `{self.field}`"
+                )),
+                Some(name) => [SqdEntry {
+                    field: "name",
+                    line: name.line,
+                    setting: true,
+                    value: SqdValue { field: "name", line: name.line, node: .Item { value, more: None } },
+                }],
+                None => [],
+            }
+            name + more.unwrap_or([])
+        }
+        _ => return Err(self.wrong("a {of}, in braces")),
+    }
+    for entry in entries {
+        if !fields.contains(entry.field) {
+            return Err("line {entry.line}: a {of} has no field {entry.field}: it has {fields.join(", ")}")
+        }
+    }
+    Ok(SqdFields { of, line: self.line, entries })
+}
+
+fn SqdFields.has(self, field: Str) -> Bool {
+    self.entries.iter().any(fn(entry) { entry.field == field })
+}
+
+fn SqdFields.missing(self, field: Str) -> Str {
+    "line {self.line}: this {self.of} needs the field {field}"
+}
+
+// The value of a field that is not a list.
+fn SqdFields.one<T>(self, field: Str, read: fn(SqdValue) -> Result<T, Str>) -> Result<T, Str> {
+    let set = self.entries.iter().filter(fn(entry) { entry.field == field }).to_list()
+    if set.len() == 0 { return Err(self.missing(field)) }
+    if !set[0].setting { return Err("line {set[0].line}: {field} is one value: write `{field}: ...`") }
+    if set.len() > 1 { return Err("line {set[1].line}: {field} is set twice") }
+    await read(set[0].value)
+}
+
+// The items of a field that is a list, one for each of its lines.
+fn SqdFields.items<T>(self, field: Str, read: fn(SqdValue) -> Result<T, Str>) -> Result<List<T>, Str> {
+    if !self.has(field) { return Err(self.missing(field)) }
+    var out = []
+    for entry in self.entries {
+        if entry.field == field {
+            if entry.setting {
+                return Err("line {entry.line}: {field} is a list, with a line for each of its items: `{field} ...`, without the colon")
+            }
+            out.push(await read(entry.value)?)
+        }
+    }
+    Ok(out)
+}

@@ -1,0 +1,21 @@
+schema squire:init-service/graph/Graph
+
+// A component that uses the WebAssembly GC proposal (system/tests/gc.wat).
+// Winch cannot compile it, so the kernel has Cranelift compile it from the
+// start. Its first run checks structs, arrays, casts, typed function
+// references, i31ref and exceptions, with the collector running in between;
+// its second keeps allocating until its GC heap is as big as the store's
+// memory limit allows: it traps, and the kernel carries on.
+// tools/qemu-test.sh follows this graph last and checks every line.
+instance gc {
+    component: "system/tests/gc.wasm"
+    link console { from: .Kernel }
+}
+
+instance "gc-hog" {
+    component: "system/tests/gc.wasm"
+    link console { from: .Kernel }
+}
+
+run gc
+run "gc-hog" { arg exhaust }

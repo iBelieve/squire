@@ -1,0 +1,56 @@
+schema squire:init-service/graph/Graph
+
+// TypeScript on Squire: apps/ts-hello, written in TypeScript and
+// componentized with StarlingMonkey (SpiderMonkey) by tools/js/build.mjs.
+// StarlingMonkey imports some of WASI 0.3 (clocks, random, the environment,
+// exit), so the app is composed with the WASI adapter (system/wasi.wasm),
+// which serves them from what the app's links give it: the clock, the timer,
+// the wall clock, and entropy from a driver of its own, on a fourth entropy
+// device. The app itself imports only the console, the timer and pong.
+//
+// The app is only ever composed, so the kernel never compiles it by
+// itself: it compiles the composition. SpiderMonkey is not in it: the app
+// imports it as a shared module (squire_runtime::shared), which the boot
+// image has precompiled, so what the device compiles is the app's own
+// part (its bindings and the WASI adapter) and what it loads is its
+// snapshot (about 8 MiB). tools/qemu-test.sh follows this graph right after
+// system/boot.sqd, before the demos' spinners share the CPU.
+instance "rng-4" {
+    component: "services/random/drivers/virtio-rng.wasm"
+    restart: true
+    link console { from: .Kernel }
+    link device { from: .Device("virtio-rng-4") }
+}
+
+instance "ts-pong" {
+    component: "apps/pong.wasm"
+}
+
+instance "ts-hello" {
+    component: "apps/ts-hello.wasm"
+    plug "system/wasi.wasm"
+    link console { from: .Kernel }
+    link clock { from: .Kernel }
+    link timer { from: .Kernel }
+    link "wall-clock" { from: .Kernel }
+    link entropy { from: .Instance("rng-4") }
+    link pong { from: .Instance("ts-pong") }
+}
+
+// A second TypeScript app, with a world of its own (only the console). It
+// shares SpiderMonkey with ts-hello: tools/mkimage took the engine out of
+// both (`--share`), the boot image has it once, precompiled, and each app
+// carries only its snapshot. So neither app compiles the engine on the
+// device: each compiles its own small part, and links the engine's code.
+instance "ts-greet" {
+    component: "apps/ts-greet.wasm"
+    plug "system/wasi.wasm"
+    link console { from: .Kernel }
+    link clock { from: .Kernel }
+    link timer { from: .Kernel }
+    link "wall-clock" { from: .Kernel }
+    link entropy { from: .Instance("rng-4") }
+}
+
+run "ts-hello" { arg TypeScript }
+run "ts-greet" { arg TypeScript }

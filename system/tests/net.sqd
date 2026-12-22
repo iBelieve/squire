@@ -1,0 +1,110 @@
+schema squire:init-service/graph/Graph
+
+// The network, end to end, without the internet: tools/qemu-test.sh gives
+// QEMU a second network card, whose user networking puts the host at
+// 10.0.2.2, and runs a DNS server and an HTTPS server there
+// (tools/net-test-server.py), with a certificate from a root it makes for
+// the test. It fills in the @...@ words below: the servers' ports, a body
+// of 40,000 letters, and the root, which this egress trusts besides the
+// built-in ones.
+//
+// A stack of its own on that card (with entropy from a third entropy
+// device), an egress instance for the test with HTTP on top, and fetch,
+// which gets HTTP and nothing else of the network.
+instance "rng-3" {
+    component: "services/random/drivers/virtio-rng.wasm"
+    restart: true
+    link console { from: .Kernel }
+    link device { from: .Device("virtio-rng-3") }
+}
+
+instance "nic-2" {
+    component: "services/network/drivers/virtio-net.wasm"
+    restart: true
+    link console { from: .Kernel }
+    link device { from: .Device("virtio-net-2") }
+}
+
+instance "net-2" {
+    component: "services/network/netstack.wasm"
+    restart: true
+    link console { from: .Kernel }
+    link clock { from: .Kernel }
+    link entropy { from: .Instance("rng-3") }
+    link link { from: .Instance("nic-2") }
+}
+
+instance "test-egress" {
+    component: "services/network/egress.wasm"
+    link console { from: .Kernel }
+    link clock { from: .Kernel }
+    link "wall-clock" { from: .Kernel }
+    link entropy { from: .Instance("rng-3") }
+    link sockets { from: .Instance("net-2") }
+}
+
+instance "test-http" {
+    component: "services/network/http.wasm"
+    restart: true
+    link clock { from: .Kernel }
+    link egress { from: .Instance("test-egress") }
+}
+
+instance fetch {
+    component: "apps/fetch.wasm"
+    link console { from: .Kernel }
+    link http { from: .Instance("test-http") }
+}
+
+run "test-egress" {
+    arg allow
+    arg "squire.test"
+    arg "wrong-name.test"
+    arg dns
+    arg "10.0.2.2:@DNS_PORT@"
+    arg trust
+    arg "@TEST_ROOT@"
+}
+
+// A granted host: looked up, connected to, its certificate checked, and
+// the page fetched over TLS.
+run fetch { arg "https://squire.test:@HTTPS_PORT@/hello" }
+
+// A body and headers of its own, on the connection that HTTP kept from the
+// request before: the server answers with what it got.
+run fetch {
+    arg "--post"
+    arg hello
+    arg "--header"
+    arg "Content-Type:text/plain"
+    arg "--header"
+    arg "X-Test:squire"
+    arg "https://squire.test:@HTTPS_PORT@/echo"
+}
+
+// A longer body, which goes in pieces, on the same connection.
+run fetch {
+    arg "--post"
+    arg "@LONG_BODY@"
+    arg "--header"
+    arg "Content-Type:text/plain"
+    arg "--header"
+    arg "X-Test:long"
+    arg "https://squire.test:@HTTPS_PORT@/echo"
+}
+
+// A response that comes in parts, printed as they come.
+run fetch { arg "--stream", arg "https://squire.test:@HTTPS_PORT@/slow" }
+
+// Two at once: the second is there first, because the first takes a while.
+run fetch {
+    arg "https://squire.test:@HTTPS_PORT@/slow"
+    arg "https://squire.test:@HTTPS_PORT@/hello"
+}
+
+// A granted name whose server has another's certificate: refused.
+run fetch { arg "https://wrong-name.test:@HTTPS_PORT@/hello" }
+
+// A name that was never granted: refused before it is looked up, so the
+// DNS server never hears of it (tools/qemu-test.sh checks).
+run fetch { arg "https://elsewhere.test:@HTTPS_PORT@/hello" }

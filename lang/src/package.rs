@@ -652,9 +652,19 @@ impl Source {
             };
             blocks[0].stmts.sort_by_key(|s| !in_fake(s));
         }
+        let mut block = blocks.remove(0);
+        let package = self.packages.first().map(|p| p.manifest.package.name.as_str());
+        crate::sqd::add(&mut block, package).map_err(|errors| {
+            let placed = |(pos, message)| {
+                let mut d = Diagnostic::new(crate::diag::Kind::Type, pos, message);
+                d.col = crate::export::unshift(&shifts, d.line, d.col);
+                d
+            };
+            Wrong::Modules(errors.into_iter().map(placed).collect())
+        })?;
         Ok(Read {
             header,
-            block: blocks.remove(0),
+            block,
             text,
             shifts,
             exports,

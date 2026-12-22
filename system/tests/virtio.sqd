@@ -1,0 +1,49 @@
+schema squire:init-service/graph/Graph
+
+// A virtio driver that misbehaves on purpose (system/tests/rogue-driver),
+// on a second entropy device: tools/qemu-test.sh gives QEMU two. Each run
+// tries one thing (see the component); the kernel refuses each, traps the
+// driver where it must, and resets the device before freeing a buffer the
+// device still had. After three traps and restarts, the driver still reads
+// entropy the proper way. tools/qemu-test.sh follows this graph last and
+// checks every line.
+instance rogue {
+    component: "system/tests/rogue-driver.wasm"
+    restart: true
+    link console { from: .Kernel }
+    link device { from: .Device("virtio-rng-2") }
+}
+
+// A device has one driver at a time: the shell's entropy driver has the
+// first one.
+instance "rogue-2" {
+    component: "system/tests/rogue-driver.wasm"
+    link console { from: .Kernel }
+    link device { from: .Device("virtio-rng") }
+}
+
+// And a virtio driver cannot drive the UART, which is not a virtio device.
+instance "rogue-3" {
+    component: "system/tests/rogue-driver.wasm"
+    link console { from: .Kernel }
+    link device { from: .Device("uart") }
+}
+
+// Nor does a driver get another kind of virtio device than it is for: the
+// entropy driver's import says virtio:rng, so the kernel refuses to link it
+// to a network card (the second, which net.sqd uses next), before any of
+// the driver's code runs.
+instance "rng-net" {
+    component: "services/random/drivers/virtio-rng.wasm"
+    restart: true
+    link console { from: .Kernel }
+    link device { from: .Device("virtio-net-2") }
+}
+
+run rogue { arg features }
+run rogue { arg read }
+run rogue { arg budget }
+run rogue { arg oversize }
+run rogue { arg "stale-handle" }
+run rogue { arg "in-flight" }
+run rogue { arg read }

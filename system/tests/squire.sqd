@@ -1,0 +1,34 @@
+schema squire:init-service/graph/Graph
+
+// Components written in Squire, compiled by squire-mkimage. A client app adds to
+// and reads the to-do service of system/boot.sqd, through an instance of its
+// own (init loads services/todo/todo.wasm once, so it is not compiled again).
+// tools/qemu-test.sh checks what it prints.
+instance "todo-list" {
+    component: "services/todo/todo.wasm"
+    link console { from: .Kernel }
+}
+
+instance "todo-client" {
+    component: "system/tests/todo-client.wasm"
+    link console { from: .Kernel }
+    link entropy { from: .Nothing }
+    link todos { from: .Instance("todo-list") }
+}
+
+// A service whose calls overlap, and a client that makes several at once.
+// The service traps while two wait, and is not restarted.
+instance alarm {
+    component: "system/tests/alarm.wasm"
+    link console { from: .Kernel }
+    link timer { from: .Kernel }
+}
+
+instance "alarm-client" {
+    component: "system/tests/alarm-client.wasm"
+    link console { from: .Kernel }
+    link alarm { from: .Instance("alarm") }
+}
+
+run "todo-client" { arg milk, arg eggs }
+run "alarm-client"
