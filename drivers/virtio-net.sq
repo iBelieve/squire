@@ -115,9 +115,8 @@ fn mac_text() -> Str {
 // A buffer to send a frame in: one the card is done with, or a new one, or
 // if it has all there may be, the next it is done with.
 fn free_buffer() -> Result<Buffer, Str> {
-    match transmitting.poll() {
-        Some(used) => return Ok(buffer_of(used))
-        None => {}
+    if let Some(used) = transmitting.poll() {
+        return Ok(buffer_of(used))
     }
     if allocated < QUEUE_SIZE {
         let buffer = Dma.allocate(BUFFER)?
@@ -142,10 +141,8 @@ fn buffer_of(own used: Used) -> Buffer {
 fn arrived() -> List<Bytes> {
     var frames = []
     for _ in 0..QUEUE_SIZE {
-        match receiving.poll() {
-            Some(used) => { frames = frames + frame_in(used) }
-            None => return frames
-        }
+        let Some(used) = receiving.poll() else { return frames }
+        frames = frames + frame_in(used)
     }
     frames
 }

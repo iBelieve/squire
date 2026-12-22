@@ -2467,6 +2467,93 @@ fn static_functions() {
 }
 
 #[test]
+fn if_let_and_let_else_try_a_pattern() {
+    for (code, want) in [
+        (
+            "fn f(x: Option<Int>) -> Int { if let Some(n) = x { n } else { 0 } }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) { if let Some(n) = x { print(n) } }",
+            "f : fn(Option<Int>)",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { return 0 }; n }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { todo() }; n }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { while true { print(1) } }; n }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x\nelse { return 0 }\nn }",
+            "f : fn(Option<Int>) -> Int",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { if let Some(n) = x { n } else { \"none\" } }",
+            "type error: the branches of this if give different types, Int and Str: end both with the same type",
+        ),
+        (
+            "fn f(x: Option<Int>) { if let Some(n) = x { n } }",
+            "type error: the Int this gives is not used: use it, or drop it on purpose with let _ = ...",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { if let y = x { 1 } else { 0 } }",
+            "type error: this pattern fits every Option<Int>, so there is no else to go to: use a plain let",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let y = x else { return 0 }; 1 }",
+            "type error: this pattern fits every Option<Int>, so there is no else to go to: use a plain let",
+        ),
+        (
+            "fn f(x: (Int, Int)) -> Int { let (a, b) = x else { return 0 }; a + b }",
+            "type error: this pattern fits every (Int, Int), so there is no else to go to: use a plain let",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { print(1) }; n }",
+            "type error: the else of this let goes on, with no value for its names: end it with return, break or continue",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x else { return n }; n }",
+            "type error: n is not defined",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { let Some(n) = x; n }",
+            "syntax error: let and for take a tuple or a record apart into names and _, like (a, _) or Point { x, y }: match on it to look at its parts",
+        ),
+        (
+            "let Some(n) = Some(1) else { print(1) }",
+            "syntax error: let ... else goes in a function or a loop, which its else leaves: at the top level, match on the value",
+        ),
+        (
+            "fn f(x: Option<Int>) -> Int { var Some(n) = x else { return 0 }; n }",
+            "syntax error: var takes nothing apart: let (a, b) = ... or let Point { x, y } = ..., then var c = a",
+        ),
+    ] {
+        assert_eq!(eval(&[code]), [want], "{code}");
+    }
+    // A resource it names is the block's, and what its else moves is not
+    // moved after it.
+    for (code, want) in [
+        (
+            "fn f(own a: File, x: Option<Int>) -> Str { let Some(_) = x else { end(a); return \"\" }; a.name }",
+            "f : fn(File, Option<Int>) -> Str",
+        ),
+        (
+            "fn f(own a: Option<File>) -> Str { let Some(f) = a else { return \"\" }; end(f); f.name }",
+            "type error: f was moved on line 1, so it cannot be used after that",
+        ),
+    ] {
+        let lines = ["resource File { name: Str }", "fn end(own f: File) {}", code];
+        assert_eq!(eval(&lines), [want], "{code}");
+    }
+}
+
+#[test]
 fn an_arm_takes_several_patterns() {
     let shape = "enum Shape { Dot, Circle(Int), Square(Int), Named(Str) }";
     let run = |code: &str| {

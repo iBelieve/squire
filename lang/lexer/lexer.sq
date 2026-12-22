@@ -447,19 +447,17 @@ fn Lexer.string(self) -> Result<Tok, SyntaxError> {
 /// `start`.
 fn Lexer.code(self, start: Int) -> Result<Piece, SyntaxError> {
     let from = self.i
-    match code_end(self.source, from) {
-        None => Err(self.error("this string's {{ has no closing }} on its line")),
-        Some(end) => {
-            let raw = self.source.byte_slice(start: from, end)
-            let text = raw.trim()
-            if text == "" {
-                return Err(self.error("{{}} in a string needs code in it: write {{{{ for a {{"))
-            }
-            let skipped = self.source.byte_slice(start, end: from).char_len() + raw.byte_len() - raw.trim_start().byte_len()
-            self.i = end + 1
-            Ok(Code { text, line: u32(self.line), col: u32(self.col + skipped) })
-        }
+    let Some(end) = code_end(self.source, from) else {
+        return Err(self.error("this string's {{ has no closing }} on its line"))
     }
+    let raw = self.source.byte_slice(start: from, end)
+    let text = raw.trim()
+    if text == "" {
+        return Err(self.error("{{}} in a string needs code in it: write {{{{ for a {{"))
+    }
+    let skipped = self.source.byte_slice(start, end: from).char_len() + raw.byte_len() - raw.trim_start().byte_len()
+    self.i = end + 1
+    Ok(Code { text, line: u32(self.line), col: u32(self.col + skipped) })
 }
 
 /// Where the code that starts at `start` ends: its closing brace.

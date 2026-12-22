@@ -17,7 +17,7 @@ use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, StmtKind, Target, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, StmtKind, Target, UnOp,
 };
 use crate::check::{built_in_case, map_types, type_key};
 use crate::interp::is_place;
@@ -1232,9 +1232,9 @@ impl FnGen {
                     let ty = self.ty(c, value);
                     self.new_box(c, name, &ty, Some(key(&stmt.kind)));
                 }
-                StmtKind::Unpack(pattern, value) => {
+                StmtKind::Unpack(pattern, value) | StmtKind::LetElse(At { node: pattern, .. }, value, _) => {
                     let ty = self.ty(c, value);
-                    for (name, site, ty) in parts_of(c, pattern, &ty) {
+                    for (name, site, ty) in parts_of(c, pattern, &ty)? {
                         if c.boxed.contains(&site) {
                             self.new_box(c, name, &ty, Some(site));
                         }
@@ -1325,6 +1325,10 @@ impl FnGen {
                 self.emit(I::LocalSet(s));
                 let unbound = self.match_pattern(c, pattern, s, &ty, lends, true, None)?;
                 self.drop_unbound(c, &unbound)?;
+                self.emit(I::I32Const(0));
+            }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                self.let_else(c, pattern, value, otherwise)?;
                 self.emit(I::I32Const(0));
             }
             StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => {
@@ -1964,7 +1968,7 @@ impl FnGen {
                     self.emit(I::Call(drop));
                 }
             }
-            Expr::Match(subject, arms) => {
+            Expr::Match(subject, arms, form) => {
                 let subject_ty = self.ty(c, subject);
                 let sval = c.val(&subject_ty);
                 let ty = self.ty(c, e);
@@ -1988,6 +1992,12 @@ impl FnGen {
                     let body = self.take(c, &arm.body);
                     self.scopes.pop();
                     body?;
+                    // Without an else, nothing takes the value.
+                    if *form == Form::IfLet {
+                        let ty = self.ty(c, &arm.body);
+                        self.discard(c, &ty)?;
+                        self.emit(I::I32Const(0));
+                    }
                     self.close_frame(c)?;
                     self.br(done);
                     self.close();
@@ -2011,6 +2021,35 @@ impl FnGen {
             false => self.take(c, subject)?,
         }
         Ok(lends)
+    }
+
+    /// `let pattern = value else { ... }`: the names are the block's, and
+    /// so are the resources they hold, but not in the `else`.
+    fn let_else(&mut self, c: &mut Compiler, pattern: &Pattern, value: &Expr, otherwise: &Block) -> Gen {
+        let ty = self.ty(c, value);
+        let lends = self.subject(c, value)?;
+        let s = self.local(c.val(&ty));
+        self.emit(I::LocalSet(s));
+        let fits = self.open(I::Block(BlockType::Empty));
+        let misfit = self.open(I::Block(BlockType::Empty));
+        self.resuming_in(misfit);
+        self.scopes.push(Vec::new());
+        self.frames.push(Vec::new());
+        let unbound = self.match_pattern(c, pattern, s, &ty, lends, true, Some(misfit));
+        let named = self.scopes.pop().expect("pushed");
+        let owned = self.frames.pop().expect("pushed");
+        self.drop_unbound(c, &unbound?)?;
+        self.br(fits);
+        self.close();
+        if !lends && c.checker.affine(&ty) {
+            self.resumable(c, false, None, |f, c| f.drop_all(c, &[(s, ty)], true))?;
+        }
+        self.block(c, otherwise)?;
+        self.emit(I::Unreachable);
+        self.close();
+        self.scopes.last_mut().expect("the block's").extend(named);
+        self.frames.last_mut().expect("the block's").extend(owned);
+        Ok(())
     }
 
     /// One round of a `while let`, in a scope and a frame of its own: match
@@ -3210,21 +3249,43 @@ fn bind_sites(pattern: &Pattern, out: &mut Vec<usize>) {
     }
 }
 
-/// The names the pattern of a `let` binds, each with its site and the type
-/// of the part it names, in a value of type `ty`.
-fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Vec<(&'p Rc<str>, usize, Ty)> {
+/// A name a `let`'s pattern binds, its site, and the type of what it names.
+type Part<'p> = (&'p Rc<str>, usize, Ty);
+
+/// The names the pattern of a `let` binds, in a value of type `ty`.
+fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Result<Vec<Part<'p>>, String> {
     match pattern {
-        Pattern::Bind(name) => return vec![(name, key(pattern), ty.clone())],
-        Pattern::Any => return Vec::new(),
-        _ => {}
+        Pattern::Bind(name) => return Ok(vec![(name, key(pattern), ty.clone())]),
+        Pattern::Or(either) => return parts_of(c, &either[0], ty),
+        Pattern::Tuple(_) | Pattern::Fields(_) | Pattern::Case(_, Some(_)) => {}
+        Pattern::Any
+        | Pattern::Case(_, None)
+        | Pattern::Int(_)
+        | Pattern::Char(_)
+        | Pattern::Str(_)
+        | Pattern::Bool(_) => return Ok(Vec::new()),
     }
-    match c.lower(ty) {
-        Lowered::Record { fields, .. } => inner_patterns(pattern, &fields)
-            .zip(&fields)
-            .flat_map(|(p, (_, ty))| parts_of(c, p, ty))
-            .collect(),
-        _ => Vec::new(),
+    let fields = match (c.lower(ty), pattern) {
+        (Lowered::Record { fields, .. }, _) => fields,
+        (Lowered::Enum { cases, .. }, Pattern::Fields(p)) => case_fields(ty, cases, &p.name)?.2,
+        (Lowered::Enum { cases, .. }, Pattern::Case(name, Some(inner))) => {
+            let held = cases
+                .iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, body)| body.as_ref());
+            let held = held
+                .ok_or_else(|| format!("{ty} has no case {name} holding a value"))?
+                .one()?
+                .clone();
+            return parts_of(c, inner, &held);
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let mut parts = Vec::new();
+    for (p, (_, ty)) in inner_patterns(pattern, &fields).zip(&fields) {
+        parts.extend(parts_of(c, p, ty)?);
     }
+    Ok(parts)
 }
 
 /// The pattern within a `let`'s `pattern` for each of `fields`, those of the

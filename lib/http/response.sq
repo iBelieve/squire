@@ -292,13 +292,10 @@ fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str> {
     if line == "" {
         return self.end_headers()
     }
-    match line.byte_find(":") {
-        Some(colon) => {
-            let name = lower(printable(line.byte_slice(start: 0, end: colon).trim()))
-            let value = printable(line.byte_slice(start: colon + 1, end: line.byte_len()).trim())
-            self.headers.push((name, value))
-        }
-        None => {}
+    if let Some(colon) = line.byte_find(":") {
+        let name = lower(printable(line.byte_slice(start: 0, end: colon).trim()))
+        let value = printable(line.byte_slice(start: colon + 1, end: line.byte_len()).trim())
+        self.headers.push((name, value))
     }
     Ok(nil)
 }
