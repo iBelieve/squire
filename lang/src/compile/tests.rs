@@ -1171,6 +1171,7 @@ enum Arg {
     Enum(&'static str),
     /// A WIT `variant`'s case.
     Case(&'static str, Option<Box<Arg>>),
+    Tuple(Vec<Arg>),
     /// What an earlier call returned.
     Prev(usize),
     /// One of the calls of a [`TOGETHER`] step.
@@ -1213,6 +1214,7 @@ impl Arg {
             Arg::Char(c) => Value::Char(*c),
             Arg::Str(s) => Value::str(s),
             Arg::Strs(xs) => Value::list(xs.iter().map(|s| Value::str(s)).collect()),
+            Arg::Tuple(parts) => Value::tuple(parts.iter().map(|a| a.value(results)).collect()),
             Arg::Opt(None) => Value::Case("None".into(), None),
             Arg::Opt(Some(a)) => Value::Case("Some".into(), Some(Held::new(a.value(results)))),
             Arg::Enum(name) => Value::Case(crate::module::type_name(name).into(), None),
@@ -1238,6 +1240,7 @@ impl Arg {
             Arg::Char(c) => Val::Char(*c),
             Arg::Str(s) => Val::String(s.to_string()),
             Arg::Strs(xs) => Val::List(xs.iter().map(|s| Val::String(s.to_string())).collect()),
+            Arg::Tuple(parts) => Val::Tuple(parts.iter().map(|a| a.val(results)).collect()),
             Arg::Opt(a) => Val::Option(a.as_ref().map(|a| Box::new(a.val(results)))),
             Arg::Enum(name) => Val::Enum(name.to_string()),
             Arg::Case(name, held) => {
@@ -1617,6 +1620,8 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
             "echo-s8",
             "echo-names",
             "echo-numbers",
+            "echo-pair",
+            "echo-pairs",
             "maybe",
             "nothing",
         ] {
@@ -1964,6 +1969,7 @@ fn a_world_passes_every_wit_type_both_ways() {
             "take-many",
             vec![U8(1), F32(0.0), Opt(None), Prev(25), Char('x'), Bool(true)],
         ),
+        ("take-pair", vec![Tuple(vec![U8(9), Str("nine")])]),
     ];
     let printed = worlds_agree(abi_source(), &steps);
     assert_eq!(printed[0], "started");
@@ -2397,6 +2403,12 @@ interface points {
 
   names: func(xs: list<string>) -> list<string>;
 
+  /// The sum of what `xs` have, and `hue`.
+  ///
+  /// @default xs = [(\"a\", 2)]
+  /// @default hue = (Cool, true)
+  counted: func(xs: list<tuple<string, u32>>, hue: tuple<hue, bool>) -> tuple<u32, tuple<hue, bool>>;
+
   later: async func(n: u32) -> u32;
 
   form-of: func(i: u8) -> form;
@@ -2472,6 +2484,7 @@ interface archive {
             "made 1",
             "made 2",
             "Point { x: 1, y: 0, label: Some(\"moved\"), use: Warm } Point { x: 1, y: 0, label: None, use: Warm } 1",
+            "(2, (Cool, true)) (0, (Cool, true))",
         ]
     );
 }
@@ -2589,6 +2602,12 @@ fn notes_in_wit_are_read() {
             "f: its documentation names a parameter z, which it does not have",
         ),
         (
+            "/// One part.",
+            "x: tuple<u32>",
+            two,
+            "a Squire tuple has two parts or more",
+        ),
+        (
             "/// @symmetric x, y",
             "x: u32, y: string",
             two,
@@ -2612,6 +2631,8 @@ interface P {
     fn Conn.close(self) // for good
     fn open() -> Conn // a new one
     fn give(own p: Pair)
+    async fn Conn.wait(self) -> Bool
+    async fn later(n: U32)
 }
 provide Q {
     enum Event { Conn, Other(U32) }
@@ -2624,6 +2645,8 @@ provide Q {
         "    send: func(n: u32) -> u32;\n    close: func();\n",
         "  open: func() -> conn;\n",
         "  give: func(p: pair);\n",
+        "    wait: async func() -> bool;\n",
+        "  later: async func(n: u32);\n",
     ] {
         assert!(wit.contains(line), "{wit}");
     }
@@ -2798,6 +2821,10 @@ fn a_package_file_is_checked() {
         (
             "interface Archive {\n    fn keep(n: U32) -> Bool\n}\nprovide P {\n    fn f(n: U32) -> Str { \"{Archive.keep(n)}\" }\n}\n",
             "line 6: Archive.keep is a contract only (interface Archive): nothing here serves it",
+        ),
+        (
+            "provide P {\n    async fn f() -> Int { 1 }\n}\n",
+            "line 3: whether a function here can wait follows from its code: write fn, without async",
         ),
         (
             "provide test:abi/Waiter {\n    fn wait(n: U32 = 1) -> U32 { n }\n}\n",
@@ -3428,6 +3455,12 @@ fn res_interpreted(source: &str, steps: &[RStep]) -> Vec<String> {
                     }
                     u32_value(sum)
                 }
+                (_, "flip") => {
+                    let Value::Tuple(t) = &args[0] else {
+                        panic!("a tuple")
+                    };
+                    Value::tuple(vec![t.parts[1].clone(), t.parts[0].clone()])
+                }
                 (_, name) => panic!("no import {name}"),
             };
             // Through the boundary, as the import's result.
@@ -3715,6 +3748,14 @@ fn res_compiled(source: &str, steps: &[RStep]) -> Vec<String> {
         Ok(())
     })
     .unwrap();
+    host.func_new("flip", |_, _, params, results| {
+        let Val::Tuple(t) = &params[0] else {
+            panic!("a tuple")
+        };
+        results[0] = Val::Tuple(vec![t[1].clone(), t[0].clone()]);
+        Ok(())
+    })
+    .unwrap();
     let mut store = wasmtime::Store::new(&engine, Host::default());
     let instance = linker
         .instantiate(&mut store, &component)
@@ -3980,21 +4021,26 @@ fn a_world_passes_resources_both_ways() {
         "maybe: 3",
         "host: tally 7 dropped",
         "none",
+        // In a tuple, there and back.
+        "host: tally 8 at 20",
+        "host: tally 8 + 1 = 21",
+        "t: 21",
         "run ends",
+        "host: tally 8 dropped",
         "host: tally 6 dropped",
         "host: tally 1 dropped",
         // A tally lent stays the host's; one given is kept, until kept
         // again or forgotten.
-        "host: tally 8 at 40",
-        "host: tally 8 + 0 = 40",
+        "host: tally 9 at 40",
+        "host: tally 9 + 0 = 40",
         "peek gave 40",
-        "host: tally 8 + 100 = 140",
+        "host: tally 9 + 100 = 140",
         "keep gave 140",
-        "host: tally 9 at 9",
-        "host: tally 9 + 100 = 109",
-        "host: tally 8 dropped",
-        "keep gave 109",
+        "host: tally 10 at 9",
+        "host: tally 10 + 100 = 109",
         "host: tally 9 dropped",
+        "keep gave 109",
+        "host: tally 10 dropped",
         // The file's counters: a class, shared with the host.
         "[method]counter.add gave 8",
         "total gave 8",
@@ -4010,11 +4056,11 @@ fn a_world_passes_resources_both_ways() {
         "closing b.txt",
         "close gave \"b.txt\"",
         // A tally the file made, given to the host.
-        "host: tally 10 at 1",
+        "host: tally 11 at 1",
         // Lent for as long as the call takes.
-        "host: tally 10 + 0 = 1",
+        "host: tally 11 + 0 = 1",
         "peek-later gave 1",
-        "host: tally 10 dropped",
+        "host: tally 11 dropped",
     ];
     assert_eq!(printed, expected);
 }

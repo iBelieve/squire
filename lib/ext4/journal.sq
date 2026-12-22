@@ -80,6 +80,9 @@ pub class Journal {
     var log: Bytes,
     /// The next transaction's number.
     var sequence: U32,
+    /// Whether the first block on the disk is as it was found, not as `log`
+    /// and `sequence` have it.
+    var stale: Bool,
     /// Whether a commit failed: until the journal is opened again, and
     /// replayed, nobody knows what is on the disk.
     var broken: Bool,
@@ -105,6 +108,7 @@ pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<Int>) -> Result
         uuid: raw[0x30..0x40],
         log: bytes(raw),
         sequence: log.sequence,
+        stale: true,
         broken: false,
     }
     journal.replay(blocks)?
@@ -140,6 +144,14 @@ fn Journal.write_log<D: Disk>(self, blocks: Blocks<D>, start: Int) -> Result<Nil
     blocks.queue(self.places[0] * blocks.size, self.log)
 }
 
+/// Say on the disk that there are no transactions, and which number is next.
+fn Journal.write_empty<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
+    self.write_log(blocks, 0)?
+    blocks.flush()?
+    self.stale = false
+    Ok(nil)
+}
+
 /// Say on the disk whether the journal has changes to replay: `raw` is the
 /// superblock as it is, or will be.
 fn write_superblock<D: Disk>(blocks: Blocks<D>, own raw: Bytes, replay: Bool) -> Result<Nil, Str> {
@@ -161,6 +173,10 @@ pub fn Journal.commit<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
         return Err("the disk is too large for the journal")
     }
     self.broken = true
+    if self.stale {
+        // Before any block has the new number.
+        self.write_empty(blocks)?
+    }
     let size = blocks.size
     let superblock = read_bytes(blocks.disk, start: START, count: SIZE)?
 
@@ -199,6 +215,7 @@ pub fn Journal.commit<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
     }
     write_superblock(blocks, bytes(after), false)?
     blocks.flush()?
+    blocks.settle()
     self.broken = false
     Ok(nil)
 }
@@ -244,7 +261,9 @@ fn Journal.write_blocks<D: Disk>(self, blocks: Blocks<D>, numbers: List<Int>) ->
     Ok(at)
 }
 
-/// Finish the transactions that a crash left in the journal, and empty it.
+/// Finish the transactions that a crash left in the journal, and empty it. If
+/// there are none, this writes nothing, so that a disk that cannot be written
+/// can still be read.
 fn Journal.replay<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
     let log = Log.from_bytes(self.log, 0)?
     let features = if log.kind == LOG_2 { Features.from_bytes(self.log, 0)? } else { NO_FEATURES }
@@ -282,8 +301,9 @@ fn Journal.replay<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
     // A commit that failed may have left blocks with the next number. None
     // may ever have it again, however often that happens.
     self.sequence = self.sequence.wrapping_add(1)
-    self.write_log(blocks, 0)?
-    blocks.flush()?
+    if log.start != 0 {
+        self.write_empty(blocks)?
+    }
     let superblock = read_bytes(blocks.disk, start: START, count: SIZE)?
     if recovering(bytes(superblock), 0, false) != superblock {
         write_superblock(blocks, bytes(superblock), false)?

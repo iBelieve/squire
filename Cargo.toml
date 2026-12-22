@@ -16,8 +16,6 @@ members = [
     "components/wasi-adapter",
     "components/netstack",
     "components/egress",
-    "system/init",
-    "system/store",
     "lang",
     "lang/packages/rust/crate",
     "web/printer",
@@ -88,11 +86,6 @@ inherits = "release"
 debug = false
 strip = true
 
-# The store's tests replay hundreds of crashes, hashing every file each
-# time: quick enough only optimized.
+# The store's tests replay hundreds of crashes: quick enough only optimized.
 [profile.dev.package.squire-store]
-opt-level = 2
-[profile.dev.package.ext4plus]
-opt-level = 2
-[profile.dev.package.sha2]
 opt-level = 2

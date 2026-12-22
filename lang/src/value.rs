@@ -58,6 +58,8 @@ pub enum Value {
 /// The call an `Iter` is: the function whose result is the `Iter`, and
 /// its arguments until a loop takes them to run it.
 pub struct IterCall {
+    /// The type parameters (as bits) of `f` that stand for resources.
+    pub resources: u64,
     pub f: Value,
     pub args: RefCell<Option<Vec<Value>>>,
 }
@@ -141,6 +143,9 @@ pub struct Object {
     /// Whether it is a resource's: one owner, and a `drop` that runs when
     /// the owner is done with it.
     pub resource: bool,
+    /// For a generic resource, its type parameters (as bits) that stand
+    /// for resources, for its `drop`.
+    pub resources: u64,
 }
 
 impl Object {

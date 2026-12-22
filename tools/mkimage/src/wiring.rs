@@ -467,6 +467,7 @@ fn device_name(id: &str) -> Option<String> {
         "dt:arm,pl011" => Some("uart".into()),
         "dt:brcm,bcm2711-rng200" => Some("rng".into()),
         "dt:brcm,bcm2711-genet-v5" => Some("ethernet".into()),
+        "dt:brcm,bcm2711-emmc2" => Some("sd-card".into()),
         "usb:xhci" => Some("usb".into()),
         _ => id.strip_prefix("virtio:").map(|kind| format!("virtio-{kind}")),
     }

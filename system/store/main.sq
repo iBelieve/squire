@@ -1,0 +1,175 @@
+// The store: the one component that holds the disk. It serves folders, files
+// and the compile cache (system/storage.sq).
+//
+// The disk is ext4 (lib/ext4), so that independent judges can check every
+// disk Squire writes: `e2fsck`, and Linux mounting it. Every change goes
+// through its journal, file contents included, so a crash leaves each change
+// all there or not at all.
+//
+// All that the store keeps is in the folder `/squire`:
+//
+// - `blobs/ab/abcd...`: blobs, which never change, each a file named by the
+//   SHA-256 of its contents (blobs.sq). Equal contents are there once.
+// - `zones/system`, `zones/user` and `zones/apps/NAME`: the zones, ordinary
+//   folders of folders and files. A file there is a list of versions, each
+//   the hash and size of a blob (versions.sq). Saving a file adds a blob and
+//   a line, so old versions stay.
+// - The labels of a file are in an extended attribute of it.
+// - `compile-cache`: compiled components, plain files (cache.sq).
+// - `tmp`: compile cache entries that are not all there yet. Opening the disk
+//   removes them.
+//
+// A Folder or File handle is a place in a zone (place.sq). It never leads to
+// its parent, so what someone was handed is all they can reach.
+use @/cache/{get_part, put_done, put_part}
+use @/disk/Device
+use @/files/{Found, create_file, create_folder, entries, labels, look, read, remove, rename, revert, versions, write}
+use @/place/{Place, Zone}
+use @/store/Store
+
+/// The store, opened when it is first used.
+var opened: Option<Store<Device>> = None
+
+fn store() -> Result<Store<Device>, Str> {
+    match opened {
+        Some(store) => Ok(store),
+        None => {
+            let disk = Device {}
+            let sectors = disk.sectors()?
+            let store = match Store.open(disk) {
+                Ok(store) => store,
+                Err(why) => { return Err("cannot open the disk: {why}") }
+            }
+            print("opened the disk ({sectors / 2048} MiB)")
+            opened = Some(store)
+            Ok(store)
+        }
+    }
+}
+
+provide squire:storage/Files {
+    resource Folder { place: Place }
+
+    fn Folder.name(self) -> Result<Str, Str> {
+        Ok(self.place.name)
+    }
+
+    fn Folder.entries(self) -> Result<List<Entry>, Str> {
+        Ok(entries(store()?, self.place)?.iter().map(fn(entry) {
+            Entry { name: entry.0, file: info(entry.1) }
+        }).to_list())
+    }
+
+    fn Folder.open_folder(self, path: Str) -> Result<Folder, Str> {
+        let place = self.place.join(path)?
+        match look(store()?, place)? {
+            Some(IsFolder) => Ok(Folder { place }),
+            Some(IsFile { .. }) => Err("{path} is a file"),
+            None => Err("there is no folder {path}"),
+        }
+    }
+
+    fn Folder.create_folder(self, path: Str) -> Result<Folder, Str> {
+        let place = self.place.join(path)?
+        create_folder(store()?, place)?
+        Ok(Folder { place })
+    }
+
+    fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
+        let place = self.place.join(path)?
+        match look(store()?, place)? {
+            Some(IsFile { .. }) => {}
+            Some(IsFolder) => { return Err("{path} is a folder") }
+            None => {
+                if !create {
+                    return Err("there is no file {path}")
+                }
+                create_file(store()?, place)?
+            }
+        }
+        Ok(File { place })
+    }
+
+    fn Folder.remove(self, path: Str) -> Result<Nil, Str> {
+        remove(store()?, self.place.join(path)?)
+    }
+
+    fn Folder.rename(self, old_path: Str, new_path: Str) -> Result<Nil, Str> {
+        rename(store()?, from: self.place.join(old_path)?, to: self.place.join(new_path)?)
+    }
+
+    resource File { place: Place }
+
+    fn File.name(self) -> Result<Str, Str> {
+        Ok(self.place.name)
+    }
+
+    fn File.read(self) -> Result<Bytes, Str> {
+        read(store()?, self.place, None)
+    }
+
+    fn File.write(self, data: Bytes) -> Result<U32, Str> {
+        Ok(u32(write(store()?, self.place, data)?))
+    }
+
+    fn File.versions(self) -> Result<List<Version>, Str> {
+        Ok(versions(store()?, self.place)?.iter().enumerate().map(fn(v) {
+            Version { number: u32(v.0 + 1), size: u64(v.1.size), hash: v.1.hash }
+        }).to_list())
+    }
+
+    fn File.read_version(self, number: U32) -> Result<Bytes, Str> {
+        read(store()?, self.place, Some(int(number)))
+    }
+
+    fn File.revert(self, number: U32) -> Result<U32, Str> {
+        Ok(u32(revert(store()?, self.place, int(number))?))
+    }
+
+    fn File.labels(self) -> Result<List<Str>, Str> {
+        labels(store()?, self.place)
+    }
+}
+
+fn info(found: Found) -> Option<FileInfo> {
+    match found {
+        IsFolder => None,
+        IsFile { size, versions } => Some(FileInfo { size: u64(size), versions: u32(versions) }),
+    }
+}
+
+provide squire:storage/Zones {
+    fn system() -> Result<Folder, Str> {
+        zone(System)
+    }
+
+    fn user() -> Result<Folder, Str> {
+        zone(User)
+    }
+
+    fn app(name: Str) -> Result<Folder, Str> {
+        zone(App(name))
+    }
+}
+
+fn zone(zone: Zone) -> Result<Folder, Str> {
+    let place = Place.of(zone)?
+    if look(store()?, place)? == None {
+        create_folder(store()?, place)?
+    }
+    Ok(Folder { place })
+}
+
+provide squire:storage/CompileCache {
+    fn get_part(key: Str, offset: U64) -> Result<Option<Bytes>, Str> {
+        get_part(store()?, key, int(offset))
+    }
+
+    fn put_part(key: Str, offset: U64, part: Bytes) -> Result<Nil, Str> {
+        put_part(store()?, key, int(offset), part)
+    }
+
+    fn put_done(key: Str, size: U64) -> Result<Nil, Str> {
+        put_done(store()?, key, int(size))
+    }
+}
