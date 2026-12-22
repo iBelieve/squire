@@ -141,3 +141,26 @@ fn repeat(s: Str, n: Int) -> Str {
     b.to_str()
 }
 
+
+test "the number of calls is a positive number" {
+    assert_eq(number_of_calls("250"), Ok(250))
+    for wrong in ["0", "-3", "many", ""] {
+        assert_eq(number_of_calls(wrong), Err("not a number of calls: {wrong}"))
+    }
+}
+
+test "local calls add up to their checksum" {
+    for n in [0, 1, 10, 1001] {
+        assert_eq(calls(Local, n), checksum(Local, n))
+    }
+}
+
+test "labels name the size of an echo" {
+    assert_eq(label(Echo(16)), "echo, 16 B string")
+    assert_eq(label(Echo(4096)), "echo, 4 KiB string")
+}
+
+test "repeat" {
+    assert_eq(repeat("ab", 3), "ababab")
+    assert_eq(repeat("ab", 0), "")
+}

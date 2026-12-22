@@ -115,6 +115,8 @@ pub enum Shown {
     DefinedAll(Vec<(Rc<str>, String)>),
     /// Something else to say: `record Point`.
     Note(String),
+    /// A test, by its name: it runs at once.
+    Test(Rc<str>),
 }
 
 /// What a record, class or enum holds, in [`Ty`]s: [`Ty::Param`] for its
@@ -604,6 +606,9 @@ pub struct Checker {
     /// Whether `?` on a `Result<_, Str>` works in the top-level code: a
     /// module's, whose `Err` fails its start with the message.
     pub top_fails: bool,
+    /// Whether the code being checked is a test's: `?` works there too, an
+    /// `Err` failing the test.
+    in_test: bool,
     /// While checking for every error (`check_program_all`): the errors
     /// found so far, each with its line. A top-level statement with an
     /// error is skipped, and checking goes on with the next.
@@ -1159,6 +1164,11 @@ impl Checker {
                 users = Some(self.impl_bodies(def)?);
                 (Shown::Note(format!("impl {}", def.title())), None)
             }
+            // It keeps nothing, so what it uses may change after it.
+            StmtKind::Test(name, body) => {
+                self.test(body)?;
+                (Shown::Test(name.clone()), None)
+            }
             kind => {
                 self.stmt(kind)?;
                 users = None;
@@ -1203,6 +1213,22 @@ impl Checker {
             }
         }
         Ok(show)
+    }
+
+    /// Check a test's body. Like top-level code, but it can suspend even
+    /// where a module's top-level code cannot, and its `?` on an `Err`
+    /// fails it.
+    fn test(&mut self, body: &At<Expr>) -> Checked<()> {
+        let own = self.effects.fresh();
+        let top = std::mem::replace(&mut self.top_own, own);
+        self.in_test = true;
+        let ty = self.expr(body);
+        self.in_test = false;
+        self.top_own = top;
+        let Expr::Block(block) = &body.node else {
+            return ty.map(|_| ());
+        };
+        self.block_value_unused(block, &ty?)
     }
 
     /// Note `error` in the top-level statement `stmt` and go on as if it
@@ -4863,7 +4889,8 @@ impl Checker {
                 Ok(Ty::Nil)
             }
             // Defined before the program's statements; checked by `top`.
-            StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Ty::Nil),
+            // (A test is only at the top level.)
+            StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Test(..) => Ok(Ty::Nil),
             StmtKind::Fn(def) => {
                 let name = def.name.as_ref().expect("named");
                 let top = self.scopes.is_empty();
@@ -5750,7 +5777,7 @@ impl Checker {
                 let ty = self.expr(inner)?;
                 self.consume(inner, &ty)?;
                 let Some(ret) = self.fns.last().map(|f| f.ret.clone()) else {
-                    if !self.top_fails {
+                    if !self.top_fails && !self.in_test {
                         return Err("? returns early, so it works only inside a function".into());
                     }
                     // A module's top-level code: an Err fails its start.
@@ -5759,10 +5786,16 @@ impl Checker {
                             Ok(args[0].clone())
                         }
                         Ty::Var(_) => Err("cannot tell the type of this, for its ?: add a type".into()),
-                        ty => Err(format!(
-                            "? in the top-level code works on a Result whose Err is a Str, which fails the start with its message, not a {}",
-                            self.display(&ty)
-                        )),
+                        ty => {
+                            let (place, fails) = match self.in_test {
+                                true => ("a test", "test"),
+                                false => ("the top-level code", "start"),
+                            };
+                            Err(format!(
+                                "? in {place} works on a Result whose Err is a Str, which fails the {fails} with its message, not a {}",
+                                self.display(&ty)
+                            ))
+                        }
                     };
                 };
                 match self.concrete(&ty) {

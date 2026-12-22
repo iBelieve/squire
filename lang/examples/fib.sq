@@ -18,3 +18,11 @@ fn fibs(count: Int) -> List<Int> {
 
 print("fib(25) = {fib(25)}")
 print("the first 12: {fibs(12)}")
+
+// `squire test fib.sq` (on the host) runs this.
+test "both ways agree" {
+    let fast = fibs(15)
+    for n in 0..15 {
+        assert_eq(fast[n], fib(n))
+    }
+}
