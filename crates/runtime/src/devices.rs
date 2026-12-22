@@ -370,14 +370,12 @@ impl irq::Host for Guest {}
 
 impl irq::HostLine for Guest {
     /// Unmask the line and wait for the platform's interrupt handler to
-    /// raise its signal. If the driver is gone meanwhile, the claim masks
+    /// raise its signal, or for the time to pass. If the driver is gone meanwhile, the claim masks
     /// the line again.
-    async fn wait(&mut self, line: Resource<Line>) -> Result<()> {
+    async fn wait_up_to(&mut self, line: Resource<Line>, timeout_ns: u64) -> Result<bool> {
         let device = self.device(Slot(line.rep()))?;
-        let wait = self.scheduler.wait(device.irq);
-        device.interrupt.unmask();
-        wait.await;
-        Ok(())
+        let deadline = self.scheduler.now_ns().saturating_add(timeout_ns);
+        Ok(device.interrupted_by(&self.scheduler, deadline).await)
     }
 
     fn drop(&mut self, _: Resource<Line>) -> Result<()> {

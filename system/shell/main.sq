@@ -1,16 +1,17 @@
-// The shell: what typing at Squire's serial console reaches (milestone 8,
-// and the storage milestone).
+// The shell: what typing at Squire's console reaches, the serial port or a
+// USB keyboard (milestone 8, and the storage milestone).
 //
 // A console app: besides the console, its `use` lines, and those of its
 // other files, name what it reaches, which the build links it to
-// (system/boot.graph). It reads what is typed through a serial port, the
-// PL011 driver's, echoes it, edits the line (lib/terminal), and runs the
-// line as a command when Enter is pressed.
+// (system/boot.graph). It reads what is typed (typing.sq), echoes it
+// through the serial port, whose output the kernel shows on the screen too,
+// edits the line (lib/terminal), and runs the line as a command when Enter
+// is pressed.
 //
-// When the driver traps (Ctrl-\ makes it), the read in progress fails with
-// an error rather than a trap: the shell says so on the console and carries
-// on, and its next calls reach the driver the kernel restarted. If the port
-// keeps failing, the shell gives up.
+// When the serial driver traps (Ctrl-\ makes it), the read in progress fails
+// with an error rather than a trap: the shell says so on the console and
+// carries on, and its next calls reach the driver the kernel restarted. If
+// the port keeps failing, the shell gives up.
 //
 // The commands are in files of their own: storage (files.sq, with the
 // shell's place in it in place.sq), components (components.sq), the
@@ -23,6 +24,7 @@ use @/files/{cat, ls, mkdir, mv, revert, rm, versions, write as write_file}
 use @/place/Place
 use @/repl/{Conversation, Entered}
 use @/services/{fetch, random, todo_list}
+use @/typing/Typing
 use terminal/{Edit, Editor, words}
 
 // The most it gathers before it writes, in bytes.
@@ -76,6 +78,7 @@ resource Shell {
 }
 
 fn run(_args: List<Str>) -> Result<Nil, Str> {
+    let typing = Typing()
     write("Squire shell. Type help for the commands.\r\n")
     let shell = Shell { place: Place(), spawned: Spawned(), repl: None }
     match shell.place.go_to_zone(["user"]) {
@@ -86,7 +89,7 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
     var editor = Editor()
     var failures = 0
     while failures < MAX_FAILURES {
-        match Port.read() {
+        match typing.read() {
             Ok(typed) => {
                 failures = 0
                 shell.take(editor, typed)

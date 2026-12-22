@@ -54,11 +54,12 @@ registers.write32(IMSC, RXIM | RTIM)
 print("PL011 driver ready")
 
 provide squire:serial/Port {
-    /// Wait for bytes, and return them.
-    fn read() -> Result<Bytes, Str> {
+    /// The bytes typed since the last call, or if there are none, those
+    /// that come within `timeout_ns`.
+    fn read(timeout_ns: U64) -> Result<Bytes, Str> {
         var typed = received()
-        while typed.len() == 0 {
-            interrupt.wait()
+        // An interrupt can come with nothing but a byte that had an error.
+        while typed.len() == 0 && interrupt.wait_up_to(timeout_ns) {
             typed = received()
         }
         Ok(typed)

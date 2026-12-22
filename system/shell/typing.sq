@@ -1,0 +1,115 @@
+// What is typed: at the other end of the serial port, or on a USB keyboard,
+// if the machine has a USB controller.
+use squire:input/Keyboard
+use squire:serial/Port
+use terminal/Keys
+
+// How long it waits for the serial port between looks at the keyboard: one
+// call waits for one of them, and nobody notices this delay as they type.
+// The serial port is the one to wait for, as its driver has to be there to
+// take a byte before too many others come. A keyboard waits.
+let LOOK_EVERY_NS = u64(10_000_000)
+
+// How long it waits without a keyboard: an hour, for no reason.
+let WAIT_NS = u64(3_600_000_000_000)
+
+// How many reads of the keyboard in a row may fail before it is given up.
+let MAX_FAILURES = 3
+
+pub class Typing {
+    // None without a keyboard's driver.
+    var keys: Option<Keys>,
+    var failures: Int,
+}
+
+/// Finds out whether there can be a keyboard: its driver is there only with
+/// a USB controller. A keyboard can still be plugged in later.
+pub fn Typing.new() -> Typing {
+    let keys = match Keyboard.read(u64(0)) {
+        Ok(_) => Some(Keys()),
+        Err(_) => None,
+    }
+    Typing { keys: keys, failures: 0 }
+}
+
+/// Wait for what is typed next, as a terminal sends it: nothing, now and
+/// then. An error is the serial port's.
+pub fn Typing.read(self) -> Result<Bytes, Str> {
+    match self.keys {
+        Some(keys) => {
+            let typed = Port.read(LOOK_EVERY_NS)?
+            Ok(typed + bytes(self.pressed(keys)))
+        }
+        None => Port.read(WAIT_NS),
+    }
+}
+
+// What the keys that were pressed since the last time send.
+fn Typing.pressed(self, keys: Keys) -> Str {
+    match Keyboard.read(u64(0)) {
+        Ok(events) => {
+            self.failures = 0
+            events.iter().map(fn(e) { keys.key(int(e.code), int(e.value)) }).to_list().join("")
+        }
+        Err(e) => {
+            print("lost the keyboard, trying again: {e}")
+            self.failures += 1
+            self.keys = if self.failures < MAX_FAILURES { Some(Keys()) } else { None }
+            ""
+        }
+    }
+}
+
+fake Port {
+    var serial = ""
+    var waited: List<U64> = []
+
+    fn read(timeout_ns: U64) -> Result<Bytes, Str> {
+        waited.push(timeout_ns)
+        Ok(bytes(replace(serial, "")))
+    }
+
+    fn write(_bytes: Bytes) -> Result<Nil, Str> { Ok(nil) }
+}
+
+fake Keyboard {
+    var pressed: List<Int> = []
+    var fails = false
+
+    fn read(_timeout_ns: U64) -> Result<List<KeyEvent>, Str> {
+        if fails {
+            return Err("no keyboard")
+        }
+        Ok(replace(pressed, []).iter().map(fn(code) { KeyEvent { code: u16(code), value: u8(1) } }).to_list())
+    }
+}
+
+test "it reads both the serial port and the keyboard" {
+    let typing = Typing()
+    serial = "ls"
+    assert_eq(typing.read()?, bytes("ls"))
+    pressed = [42, 30, 28]
+    assert_eq(typing.read()?, bytes("A\r"))
+    assert_eq(typing.read()?, bytes(""))
+    assert_eq(waited, [LOOK_EVERY_NS, LOOK_EVERY_NS, LOOK_EVERY_NS])
+}
+
+test "without a keyboard it waits for the serial port alone" {
+    fails = true
+    let typing = Typing()
+    serial = "ls"
+    assert_eq(typing.read()?, bytes("ls"))
+    assert_eq(waited, [WAIT_NS])
+}
+
+test "a keyboard's driver that fails can come back, or not" {
+    let typing = Typing()
+    fails = true
+    assert_eq(typing.read()?, bytes(""))
+    fails = false
+    pressed = [30]
+    assert_eq(typing.read()?, bytes("a"))
+    fails = true
+    for _ in 0..MAX_FAILURES + 1 { assert_eq(typing.read()?, bytes("")) }
+    assert_eq(waited[waited.len() - 1], WAIT_NS)
+}

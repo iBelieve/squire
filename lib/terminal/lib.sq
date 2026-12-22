@@ -1,5 +1,7 @@
 // What a program at the other end of a terminal needs. A library cannot
 // reach a terminal, so this one works on bytes and text: the program hands
 // each byte it receives to an `Editor`, and sends what that says to show.
+// `Keys` makes the bytes from a keyboard's keys.
 pub use @/editor/{Edit, Editor}
+pub use @/keys/Keys
 pub use @/text/{cut, decode, pad_end, pad_start, printable, text_lines, words}
