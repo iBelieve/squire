@@ -914,6 +914,7 @@ static CODES: &[Code] = &[
         explain: "A value's type is not the one this place needs. The message says which type was expected\n\
                   and which was found; convert with str(x), int(x), float(x) and the like.",
         patterns: &[
+            "cannot index a",
             "cannot match",
             "cannot order",
             "cannot loop over",

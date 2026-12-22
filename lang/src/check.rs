@@ -7374,7 +7374,7 @@ impl Checker {
         owns: &[bool],
         slots: &Slots,
     ) -> Checked<Ty> {
-        let ty = match self.resolve(ty) {
+        let ty = match self.concrete(ty) {
             Ty::Var(v) => {
                 let params: Vec<Ty> = args.iter().map(|_| self.fresh()).collect();
                 let ret = self.fresh();
