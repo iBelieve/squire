@@ -2347,7 +2347,7 @@ fn a_character_literal_is_a_byte_where_one_is_wanted() {
     );
     assert_eq!(
         eval(&["let n: Int = 'x'"]),
-        ["type error: x should be Int, not Char"]
+        ["type error: n should be Int, not Char"]
     );
     assert_eq!(eval(&["'x' + 1"]), ["type error: cannot use + on Char and Int"]);
 }
