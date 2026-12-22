@@ -154,18 +154,16 @@ fn whole(request: Sent) -> Result<Response, Str> {
     let head = incoming.head()
     var body = bytes(0)
     var truncated = false
-    while !truncated {
-        match incoming.next(end)? {
-            Some(part) => {
-                let kept = min(part.len(), MAX_BODY - body.len())
-                // Added in place: a server picks how many parts the body
-                // comes in, so a part must not cost a copy of all before it.
-                for i in 0..kept {
-                    body.push(part[i])
-                }
-                truncated = kept < part.len()
-            }
-            None => { break }
+    while let Some(part) = incoming.next(end)? {
+        let kept = min(part.len(), MAX_BODY - body.len())
+        // Added in place: a server picks how many parts the body comes in,
+        // so a part must not cost a copy of all before it.
+        for i in 0..kept {
+            body.push(part[i])
+        }
+        if kept < part.len() {
+            truncated = true
+            break
         }
     }
     Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: body, truncated: truncated })

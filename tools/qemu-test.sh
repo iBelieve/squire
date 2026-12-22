@@ -1,87 +1,66 @@
 #!/usr/bin/env bash
 # End-to-end test: build the kernel and the boot image, boot them in QEMU,
-# type into it and check the serial output. The compiler component, running
-# as native code, compiles init on the device, and init follows four
-# composition graphs. First system/boot.graph: the PL011 driver component,
-# linked to the UART, and the shell reading through it (milestone 8). Then
-# system/tests/ts.graph: a TypeScript app (apps/ts-hello), componentized
-# with StarlingMonkey and composed with the WASI adapter, holds a resource
-# of the pong service with `using` and awaits the timer (the TypeScript
-# milestone, step 1), and a second one (apps/ts-greet) prints from its
-# snapshot; both run on one copy of SpiderMonkey, a shared module that the
-# boot image has precompiled. Then system/demos.graph: hello
-# greets the argument the graph gives it through its console link; ping
-# (written in Squire, as pong is) calls a shared pong instance over kernel links, then a copy of itself
-# composed with pong on the device (fused links), timing its calls both
-# ways; two spinners loop forever in tasks of their own, never waiting, and
-# beat waits on the timer twice at once inside one component, while init
-# waits for it. Then system/tests/no-console.graph, the same hello without
-# its console link: init cannot start it, so it cannot log. Then
-# system/tests/cache.graph composes ping with pong again, which the kernel
-# finds in its compile cache rather than compiling it twice (milestone 7).
-# Last, system/tests/virtio.graph runs a virtio driver that misbehaves on
-# purpose, on a second entropy device: the kernel refuses everything it
-# tries, and resets the device before freeing a buffer the device had (the
-# virtio foundation), and refuses to link the entropy driver to a network
-# card. Then system/tests/net.graph, the network end to end
-# without the internet: on a second network card, a stack, an egress
-# and an HTTP instance of their own fetch a page over TLS from a DNS and an HTTPS
-# server this script runs on the host (tools/net-test-server.py), with a
-# certificate from a root made for the test; a host with the wrong
-# certificate and one that was never granted are refused, the latter before
-# it is even looked up (the network milestone). Then system/tests/gc.graph
-# runs a component that uses the WebAssembly GC proposal
-# (system/tests/gc.wat): its objects outlive garbage collections, and a
-# second instance that keeps everything alive traps when its GC heap
-# reaches its store's memory limit. Then system/tests/squire.graph: a
-# console app written in Squire uses the to-do service, also written in
-# Squire, each a component that squire-mkimage compiled to WebAssembly GC
-# code (modules as components). Then system/tests/crash.graph runs a
-# component that traps on purpose in Winch's code, three ways
-# (system/tests/crash.wat): Winch's code raises traps by faulting, so the
-# kernel hands each fault to Wasmtime, which reports the trap the
-# instruction raised. Init and the services boot.graph starts come
-# precompiled in the boot image (Cranelift's code, compiled on the host);
-# everything else is compiled to native code with Winch first, and
-# components that start are compiled again with Cranelift in the
-# background. Winch cannot compile GC code, so the GC component and the
-# components written in Squire (hello, the spinner, ping, pong, fetch
-# and the Squire test client) get Cranelift's code from the start.
+# type into it and check the serial output. It boots three machines at the
+# same time, each with a disk of its own. On each, init follows
+# system/boot.graph (the drivers, the store, the network and the shell),
+# and then:
 #
-# With init done, the spinners keep running: both must keep making
-# progress, which only the timer preempting them allows (milestone 6). Meanwhile the test types into the serial console:
-# commands for the shell, one of which reads entropy through the virtio-rng
-# driver, one fetches from a host the shell was not granted, three use
-# the to-do service written in Squire (system/boot.graph), and a session
-# with the Squire language's REPL component (a function over several
-# lines, a type error, endless recursion stopped, a record and a match,
-# a binary packet decoded into a record, a trait, a class whose object
-# changes),
-# then Ctrl-\, which makes the serial driver trap. The kernel restarts
-# the driver, the shell carries on, and the next command works
-# (milestone 8). The background compiler shares the CPU with the spinners,
-# and optimizes what was compiled with Winch meanwhile.
-# Once the typing is through, the test presses the machine's power button
-# (QMP's system_powerdown), and the kernel powers off as soon as the work
-# in the background is done: what it optimized is on disk. It also powers
-# off on panic, and by itself after `test-exit-after` seconds, which is
-# only a limit now: a run that waited out a fixed time instead spent most
-# of it, on CI, waiting for nothing.
+# - shell: system/tests/ts.graph, two TypeScript apps, each composed with
+#   the WASI adapter, that run on one copy of SpiderMonkey, a shared module
+#   the boot image has precompiled. Then the test types into the serial
+#   console: commands for the shell (one reads entropy through the
+#   virtio-rng driver, one fetches from a host the shell was not granted,
+#   three use the to-do service), a session with the Squire language's
+#   REPL, and Ctrl-\, which makes the serial driver trap: the kernel
+#   restarts it, and the shell carries on. It saves files and reverts one,
+#   runs hello.wasm from the disk, spawns spinner.wasm and stops it, and
+#   compiles fib.sq with `squire build` and runs it. Then the same disk
+#   boots again: the file saved in the first boot is there, and what the
+#   device compiled comes from the compile cache on the disk.
+# - demos: system/demos.graph. hello greets the argument the graph gives it;
+#   ping calls a shared pong instance over kernel links, then a copy of
+#   itself composed with pong on the device (fused links), timing its calls
+#   both ways; two spinners loop forever in tasks of their own, never
+#   waiting, and beat waits on the timer twice at once inside one component.
+#   Then no-console.graph, the same hello without its console link, which
+#   init cannot start, and cache.graph, which composes ping with pong again:
+#   the kernel finds it in its compile cache. With init done, both spinners
+#   must keep making progress, which only the timer preempting them allows,
+#   and the shell must answer meanwhile. This machine is apart because the
+#   spinners slow down everything else on it.
+# - tests: virtio.graph runs a virtio driver that misbehaves on purpose, on
+#   a second entropy device: the kernel refuses everything it tries, and
+#   resets the device before freeing a buffer the device had; it also
+#   refuses to link the entropy driver to a network card. net.graph is the
+#   network end to end without the internet: on a second network card, a
+#   stack, an egress and an HTTP instance of their own fetch a page over TLS
+#   from a DNS and an HTTPS server this script runs on the host
+#   (tools/net-test-server.py), with a certificate from a root made for the
+#   test; a host with the wrong certificate and one that was never granted
+#   are refused, the latter before it is even looked up. gc.graph runs a
+#   component that uses the WebAssembly GC proposal (system/tests/gc.wat):
+#   its objects outlive garbage collections, and a second instance that
+#   keeps everything alive traps when its GC heap reaches its store's memory
+#   limit. In squire.graph, a console app uses the to-do service, both
+#   written in Squire. crash.graph runs a component that traps on purpose in
+#   Winch's code, three ways (system/tests/crash.wat): Winch's code raises
+#   traps by faulting, so the kernel hands each fault to Wasmtime, which
+#   reports the trap the instruction raised.
 #
-# The machine has a disk too, a fresh copy of the one tools/build-image.sh
-# makes: the virtio-blk driver and the store start first in boot.graph,
-# and the kernel keeps what it compiles after them in the store. The test
-# types storage commands: it lists and reads the disk, saves a file twice
-# and reverts it, then runs hello.wasm from the disk, and spawns
-# spinner.wasm from it and stops it (the storage milestone). Then it
-# compiles fib.sq, a Squire program on the disk, with `squire build`, and
-# runs the component it made (the language's compiler). After QEMU
-# powers off, e2fsck checks the disk (and, with SQUIRE_TEST_MOUNT=1 and
-# sudo, Linux mounts it and checks the saved file's blob). Then the test
-# boots the same disk again with only boot.graph: everything it starts
-# comes from the boot image, the file saved in the first boot is there,
-# and hello.wasm, run from the disk again, comes from the compile cache on
-# the disk rather than the compiler.
+# Init and the services boot.graph starts come precompiled in the boot image
+# (Cranelift's code, compiled on the host); everything else is compiled on
+# the device, with Winch first, and components that start are compiled again
+# with Cranelift in the background. Winch cannot compile GC code, so the GC
+# component and the components written in Squire get Cranelift's code from
+# the start.
+#
+# When a machine is through, the test presses its power button (QMP's
+# system_powerdown), and the kernel powers off as soon as the work in the
+# background is done: what it optimized is on disk. It also powers off on
+# panic, and by itself after `test-exit-after` seconds, which is only a
+# limit. After QEMU powers off, e2fsck checks the disk (and, with
+# SQUIRE_TEST_MOUNT=1 and sudo, Linux mounts the shell machine's and checks
+# the saved file's blob).
 #
 #   tools/qemu-test.sh [--debug]
 #
@@ -91,8 +70,9 @@
 #                        (default: 360; 600 with --debug)
 #   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 600;
 #                        1800 with --debug)
-#   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file);
-#                        the second boot's goes next to it (.second)
+#   SQUIRE_TEST_LOG      where to keep the shell machine's serial log
+#                        (default: a temp file); the others' go next to it
+#                        (.demos, .tests, and .second for the second boot)
 #   SQUIRE_TEST_MOUNT=1  also mount the disk with Linux (needs sudo)
 set -euo pipefail
 
@@ -101,25 +81,8 @@ profile=release
 if [[ "${1:-}" == "--debug" ]]; then
     profile=debug
 fi
-# The typing takes 60 to 180 seconds after init (the shell shares the
-# CPU with the spinners and the background compiler, and every disk
-# request waits its turn behind the compile cache's saves; one run reached
-# squire build after 113 seconds, and compiling fib.sq's component with
-# Cranelift took 36 more), and CI runners can be 2.5 times slower: a
-# release run on CI stopped the spinner from the disk 112 seconds after
-# init, and a debug one reached `revert` only after 117 seconds once the
-# two Squire components (each with its own interpreter, then) were compiled,
-# optimized and saved too. Compiling 22 components on the device takes
-# about 35 seconds with Winch (several minutes with the compiler on
-# Pulley), and CI runners can be 2.5 times slower than that; a debug
-# kernel took 12 minutes to finish init on CI. The two TypeScript apps add
-# about 30 seconds of compiling (their shared engine comes precompiled). The compiled code that init
-# keeps on disk is saved in the background behind the typing: with 120
-# seconds the kernel powered off before the shell's was saved, and the
-# second boot found it missing. A debug run on CI typed `run fib.wasm` 300
-# seconds after init, with the compiled fib.sq still to compile. Now that
-# the test presses the power button when the typing is through, these are
-# only limits, for a run whose typing gets stuck.
+# Only limits, for a run that gets stuck: the test presses the power button
+# when a machine is through.
 if [[ "$profile" == debug ]]; then
     seconds="${SQUIRE_TEST_SECONDS:-600}"
     timeout_s="${SQUIRE_TEST_TIMEOUT:-1800}"
@@ -203,13 +166,17 @@ long_body=$(printf 'x%.0s' {1..40000})
 sed -e "s/@LONG_BODY@/$long_body/g" -e "s/@HTTPS_PORT@/$https_port/g" -e "s/@DNS_PORT@/$dns_port/g" -e "s|@TEST_ROOT@|$test_root|g" \
     "$root/system/tests/net.graph" >"$net/net.graph"
 
-test_graphs=(system/tests/ts.graph system/tests/no-console.graph system/tests/cache.graph system/tests/virtio.graph system/tests/net.graph system/tests/gc.graph system/tests/squire.graph system/tests/crash.graph)
-# The driver and the shell first, then the TypeScript apps: compiling them
-# is quicker before the demos' spinners share the CPU.
-graphs="system/boot.graph system/tests/ts.graph system/demos.graph ${test_graphs[*]:1}"
+# The machines, booted at the same time, and what init follows on each. The
+# demos have one to themselves: their spinners never stop, and slow down
+# everything that shares a CPU with them.
+shell_graphs="system/boot.graph system/tests/ts.graph"
+demos_graphs="system/boot.graph system/demos.graph system/tests/no-console.graph system/tests/cache.graph"
+tests_graphs="system/boot.graph system/tests/virtio.graph system/tests/net.graph system/tests/gc.graph system/tests/squire.graph system/tests/crash.graph"
 image_files=()
-for graph in "${test_graphs[@]}"; do
+for graph in $shell_graphs $demos_graphs $tests_graphs; do
     case "$graph" in
+    # In every image.
+    system/boot.graph | system/demos.graph) ;;
     system/tests/net.graph) image_files+=("$graph=$net/net.graph") ;;
     *) image_files+=("$graph=$root/$graph") ;;
     esac
@@ -217,9 +184,6 @@ done
 image_files+=("system/tests/gc.wasm=$root/system/tests/gc.wat" "system/tests/crash.wasm=$root/system/tests/crash.wat")
 image_files+=("system/tests/todo-client.wasm=$root/system/tests/todo-client.sq")
 boot_image=$("$root/tools/build-image.sh" "$target_dir/squire/test.img" "${image_files[@]}")
-# A fresh disk for every test.
-disk="$target_dir/squire/test-disk.img"
-cp "${boot_image%.img}-fresh-disk.img" "$disk"
 
 # Run a command, killing it after $1 seconds. Returns 124 on timeout, like
 # GNU timeout (which stock macOS lacks).
@@ -299,8 +263,8 @@ PY
 # Type at the serial console: the shell's commands, and Ctrl-\ to crash
 # the driver. Each step waits for the one before to show. Writes
 # $typing/done when it is through, and presses the power button.
-typist() {
-    wait_for_line "wasm: init failed: 14 steps failed" || return 0
+shell_typist() {
+    wait_for_line "wasm: init finished" || return 0
     printf 'help\r'
     wait_for_line "  echo TEXT         print TEXT" || return 0
     printf 'ech\x7fho hello,  squire\r'
@@ -441,6 +405,29 @@ typist() {
     press_power_button
 }
 
+# On the demos' machine, the shell answers while the spinners keep the CPU
+# busy, and they get to print a few more lines each.
+demos_typist() {
+    local lines
+    wait_for_match "^wasm: init failed: " || return 0
+    lines=$(grep -c "^\[spinner-2\] " "$log" || true)
+    printf 'echo typed under load\r'
+    wait_for_line "typed under load" || return 0
+    until [[ $(grep -c "^\[spinner-2\] " "$log" || true) -ge $((lines + 5)) ]]; do
+        [[ -e "$typing/qemu-done" ]] && return 0
+        sleep 0.1
+    done
+    touch "$typing/done"
+    press_power_button
+}
+
+# On the tests' machine there is nothing to type.
+tests_typist() {
+    wait_for_match "^wasm: init failed: " || return 0
+    touch "$typing/done"
+    press_power_button
+}
+
 # The second boot's typing: the file saved in the first boot is there, and
 # hello.wasm runs from the disk again.
 second_typist() {
@@ -522,19 +509,22 @@ check_disk() {
     rm -f "$log.e2fsck" "$copy"
 }
 
-boot "test-exit-after=$seconds -- $graphs" typist \
-    -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device \
-    -netdev "user,id=testnet" -device "virtio-net-device,netdev=testnet"
-check_disk
+# Init and what system/boot.graph starts, which tools/build-image.sh has
+# precompiled.
+precompiled=(init)
+while read -r name; do
+    precompiled+=("$name")
+done < <(sed -n 's/^component \(.*\) = .*/\1/p' "$root/system/boot.graph")
 
-# Lines (or the start of them) that must appear, in this order.
-expected=(
+# What every machine prints first, in this order: the kernel starts, and init
+# follows system/boot.graph.
+expected_boot=(
     "hello from squire"
     "mmu: on"
     "heap: ok"
     "timer: 100 Hz"
     "wasm: loaded the compiler component"
-    "wasm: loaded 12 components precompiled in the boot image ("
+    "wasm: loaded ${#precompiled[@]} components precompiled in the boot image ("
     "wasm: init ("
     "wasm: starting init"
     "[init] following system/boot.graph"
@@ -573,6 +563,10 @@ expected=(
     "wasm: shell ("
     "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- shell-http, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
     "[init] spawned shell"
+)
+
+# Then, on the shell's machine: the TypeScript apps, and what is typed.
+expected_shell=(
     # TypeScript (system/tests/ts.graph): each app composed with the WASI
     # adapter, and only that composition compiled, without SpiderMonkey,
     # which both import from the boot image, precompiled.
@@ -594,6 +588,74 @@ expected=(
     "[init] started ts-greet: console <- kernel, clock <- kernel, timer <- kernel, wall-clock <- kernel, entropy <- rng-4"
     "[ts-greet] hello, TypeScript; bonjour, TypeScript; こんにちは, TypeScript (3 languages, from the snapshot)"
     "[init] ts-greet finished"
+    "wasm: init finished"
+    # help
+    "commands:"
+    "  echo TEXT         print TEXT"
+    # echo, typed with a typo and a backspace
+    "hello, squire"
+    # a line erased with Ctrl-U, then an unknown command
+    "unknown command: unknown (try help)"
+    # fetch from a host the shell's egress was not granted
+    "fetch: not-granted.test is not granted"
+    # the to-do service, written in Squire
+    "[todo] added item 1"
+    "[ ] 1 write a service in Squire"
+    "[x] 1 write a service in Squire"
+    "todo: there is no item 7"
+    # the Squire language's REPL
+    "Squire language. :help for help, :quit to go back to the shell."
+    "fib : fn(Int) -> Int"
+    "[89, 144, 233] : List<Int>"
+    "type error: argument 1 of fib should be Int, not Str"
+    "deep : fn(Int) -> Int"
+    "error: nested too deeply: is there endless recursion? (in deep line 1"
+    "record P"
+    "ps : List<P>"
+    '["a@x", "Al: none"] : List<Str>'
+    "record Udp"
+    "udp : fn(Bytes) -> Udp"
+    "Udp { src: 12345, dst: 53, len: 8 } : Udp"
+    "error: U8 overflow in +"
+    "trait Hi"
+    "impl Hi for P"
+    "his : fn<T: Hi>(List<T>) -> Str"
+    '"hi Ada, hi Al" : Str'
+    "back in the shell"
+    # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
+    "[pl011] read: error: assert: Ctrl-\\ typed"
+    "wasm: pl011 trapped: "
+    "[pl011] PL011 driver ready"
+    "wasm: restarted pl011 (1 of at most 5 restarts a minute), running "
+    "[shell] lost the serial port, trying again: pl011 trapped: "
+    "still here"
+    # storage
+    "This is Squire's disk: an ext4 file system with Squire's store on it."
+    "saved note.txt version 1"
+    "saved note.txt version 2"
+    "note.txt version 3 is version 1 again"
+    "labels: private"
+    "v1            5 bytes  a7937b64b8caa58f"
+    "v2            6 bytes  16367aacb67a4a01"
+    "v3            5 bytes  a7937b64b8caa58f"
+    # hello.wasm from the disk
+    "wasm: compiled hello ("
+    "[hello] hello, disk!"
+    "hello finished"
+    "started spinner in "
+    "spinner runs in the background: stop spinner stops it"
+    "wasm: stopped spinner"
+    # fib.sq, compiled by squire build and run: Winch cannot compile GC
+    # code, so Cranelift does
+    "built fib.wasm version 1 ("
+    "wasm: Winch cannot compile fib"
+    "[fib] fib(25) = 75025"
+    "[fib] the first 12: [0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89]"
+    "fib finished"
+)
+
+# On the demos' machine.
+expected_demos=(
     "[init] following system/demos.graph"
     "wasm: compiled hello ("
     "[init] started hello: console <- kernel"
@@ -639,6 +701,11 @@ expected=(
     "wasm: composing ping+pong on the device (fused links)"
     "wasm: ping+pong ("
     "[init] started ping-cached: console <- kernel, clock <- kernel"
+    "typed under load"
+)
+
+# On the tests' machine.
+expected_tests=(
     # A virtio driver that misbehaves on purpose, on the second entropy
     # device: every attempt is refused, and the device is reset before a
     # buffer it had is freed.
@@ -739,221 +806,255 @@ expected=(
     "wasm: memory trapped: wasm trap: out of bounds memory access"
     "[divide] trapping with a division by zero"
     "wasm: divide trapped: wasm trap: integer divide by zero"
-    "wasm: init failed: 14 steps failed"
-    "wasm: compiled 13 components, found 1 in the compile cache, 0 on disk and 12 precompiled in the boot image"
-    # help
-    "commands:"
-    "  echo TEXT         print TEXT"
-    # echo, typed with a typo and a backspace
-    "hello, squire"
-    # a line erased with Ctrl-U, then an unknown command
-    "unknown command: unknown (try help)"
-    # fetch from a host the shell's egress was not granted
-    "fetch: not-granted.test is not granted"
-    # the to-do service, written in Squire
-    "[todo] added item 1"
-    "[ ] 1 write a service in Squire"
-    "[x] 1 write a service in Squire"
-    "todo: there is no item 7"
-    # the Squire language's REPL
-    "Squire language. :help for help, :quit to go back to the shell."
-    "fib : fn(Int) -> Int"
-    "[89, 144, 233] : List<Int>"
-    "type error: argument 1 of fib should be Int, not Str"
-    "deep : fn(Int) -> Int"
-    "error: nested too deeply: is there endless recursion? (in deep line 1"
-    "record P"
-    "ps : List<P>"
-    '["a@x", "Al: none"] : List<Str>'
-    "record Udp"
-    "udp : fn(Bytes) -> Udp"
-    "Udp { src: 12345, dst: 53, len: 8 } : Udp"
-    "error: U8 overflow in +"
-    "trait Hi"
-    "impl Hi for P"
-    "his : fn<T: Hi>(List<T>) -> Str"
-    '"hi Ada, hi Al" : Str'
-    "back in the shell"
-    # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
-    "[pl011] read: error: assert: Ctrl-\\ typed"
-    "wasm: pl011 trapped: "
-    "[pl011] PL011 driver ready"
-    "wasm: restarted pl011 (1 of at most 5 restarts a minute), running "
-    "[shell] lost the serial port, trying again: pl011 trapped: "
-    "still here"
-    # storage
-    "This is Squire's disk: an ext4 file system with Squire's store on it."
-    "saved note.txt version 1"
-    "saved note.txt version 2"
-    "note.txt version 3 is version 1 again"
-    "labels: private"
-    "v1            5 bytes  a7937b64b8caa58f"
-    "v2            6 bytes  16367aacb67a4a01"
-    "v3            5 bytes  a7937b64b8caa58f"
-    # hello.wasm from the disk (the same bytes as the demo's, so the
-    # compile cache has it)
-    "wasm: hello ("
-    "[hello] hello, disk!"
-    "hello finished"
-    "started spinner in "
-    "spinner runs in the background: stop spinner stops it"
-    "wasm: stopped spinner"
-    # fib.sq, compiled by squire build and run: Winch cannot compile GC
-    # code, so Cranelift does
-    "built fib.wasm version 1 ("
-    "wasm: Winch cannot compile fib"
-    "[fib] fib(25) = 75025"
-    "[fib] the first 12: [0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89]"
-    "fib finished"
 )
-expected+=("power button: powering off once the work in the background is done" "ran " "test run complete")
-line=0
-for pattern in "${expected[@]}"; do
-    found=$(tr -d '\r' <"$log" | tail -n "+$((line + 1))" | grep -n -m1 -F -- "$pattern" | cut -d: -f1 || true)
-    [[ -n "$found" ]] || fail "expected \"$pattern\" in the output (in order)"
-    line=$((line + found))
-done
 
-serial=$(tr -d '\r' <"$log")
-# Every call was timed over both kinds of link.
-for app in ping ping-fused; do
-    for row in "local call (baseline)" "pong.nop" "counter.add" "new counter + drop" "echo, 16 B string" "echo, 4 KiB string"; do
-        grep -qE "^\[$app\]   ${row//[().+]/.} +[0-9]+\$" <<<"$serial" ||
-            fail "expected a timing for \"$row\" from $app"
+# The lines (or the start of them) in $@ must appear in $log, in this order.
+expect_in_order() {
+    local line=0 pattern found
+    for pattern in "$@"; do
+        found=$(tr -d '\r' <"$log" | tail -n "+$((line + 1))" | grep -n -m1 -F -- "$pattern" | cut -d: -f1 || true)
+        [[ -n "$found" ]] || fail "expected \"$pattern\" in the output (in order)"
+        line=$((line + found))
     done
-done
-for beat in "tick 3" "tock 2"; do
-    has_line "[beat] $beat" || fail "expected beat's $beat"
-done
-# Without its console link, hello printed nothing: its greeting appears
-# once, from demos.graph. Init compiled it once for both graphs.
-[[ $(grep -cF "[hello] hello, Squire!" <<<"$serial") -eq 1 ]] ||
-    fail "hello greeted without a console link"
-[[ $(grep -cF "wasm: compiled hello (" <<<"$serial") -eq 1 ]] ||
-    fail "hello was compiled more than once"
-# The compiler ran as native code, and ping+pong, composed twice, was
-# compiled once: the second time came from the compile cache.
-grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 code\)" <<<"$serial" ||
-    fail "expected the native compiler"
-# Init and boot.graph's services but the serial driver came precompiled
-# in the boot image, and the device compiled none of them.
-precompiled_names="init virtio-blk store pl011 virtio-rng lang todo virtio-net netstack egress http shell"
-for name in $precompiled_names; do
-    grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image \(optimized \(Cranelift\) code\), found in [0-9]+ us\$" <<<"$serial" ||
-        fail "expected $name precompiled in the boot image"
-    ! grep -qE "^wasm: compiled $name \(" <<<"$serial" || fail "$name was compiled on the device"
-done
-# Everything else was compiled with Winch first but the GC components,
-# which Winch cannot compile (gc, the compiled fib.sq, hello, spinner,
-# ping, pong, ping+pong, fetch and the Squire test client, todo-client), the TypeScript apps, which share an
-# engine precompiled with Cranelift, and some of it again with Cranelift in
-# the background.
-compiled=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to " <<<"$serial" || true)
-baseline=$(grep -cE "^wasm: compiled [^ ]+ \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" || true)
-((compiled == 14 && baseline == 3)) || fail "expected 3 of 14 components compiled to baseline code, got $baseline of $compiled"
-for name in ping pong ping+pong; do
-    grep -qE "^wasm: compiled ${name//+/\\+} \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
-        fail "expected $name (Squire, GC code) compiled with Cranelift"
-done
-grep -qE "^wasm: compiled crash \([0-9]+ bytes\) to baseline \(Winch\) code on the device in " <<<"$serial" ||
-    fail "expected the crash test component compiled with Winch"
-grep -qE "^wasm: compiled gc \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
-    fail "expected the GC component compiled with Cranelift"
-grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
-    fail "expected Winch to refuse the GC component for its GC"
-for squire_app in hello spinner fetch; do
-    grep -qE "^wasm: compiled $squire_app \([0-9]+ bytes\) to optimized \(Cranelift\) code on the device in " <<<"$serial" ||
-        fail "expected $squire_app, written in Squire, compiled with Cranelift"
-done
-grep -qE "^wasm: optimized [^ ]+ in the background in [0-9]+ ms" <<<"$serial" ||
-    fail "expected a component optimized in the background"
-# The TypeScript apps were only composed, so only the compositions were
-# compiled, and without SpiderMonkey: the boot image has it once, as a
-# shared module, precompiled, and the device never compiled it. Each app
-# compiled to Cranelift's code (the engine's tier), less than 12 MB with
-# its snapshot (it was 22 MB, engine and all), and linked the engine. The
-# hello app's wait took at least the 50 ms it asked for.
-grep -qE "^wasm: loaded 1 shared modules precompiled in the boot image \([0-9]+ KiB of optimized \(Cranelift\) code\)" <<<"$serial" ||
-    fail "expected the shared JavaScript engine precompiled in the boot image"
-! grep -qF "wasm: compiled the shared module" <<<"$serial" ||
-    fail "the device compiled the shared JavaScript engine"
-for app in ts-hello ts-greet; do
-    ! grep -qF "wasm: compiled $app (" <<<"$serial" ||
-        fail "the TypeScript app $app was compiled by itself, not only composed"
-    size=$(sed -nE "s/^wasm: compiled $app\+wasi \(([0-9]+) bytes\) to optimized \(Cranelift\) code on the device in [0-9]+ ms \([0-9]+ preemptions\), sharing 1 modules\$/\1/p" <<<"$serial")
-    [[ -n "$size" ]] || fail "expected $app+wasi compiled to optimized code, sharing the engine"
-    ((size < 12000000)) || fail "expected $app+wasi without its engine, not $size bytes"
-done
-waited=$(sed -nE 's/^\[ts-hello\] hello, TypeScript, from TypeScript: waited ([0-9]+) ms.*/\1/p' <<<"$serial")
-[[ -n "$waited" && "$waited" -ge 50 ]] || fail "expected the TypeScript app to wait at least 50 ms, not ${waited:-?}"
-[[ $(grep -cF "wasm: compiled ping+pong (" <<<"$serial") -eq 1 ]] ||
-    fail "ping+pong was compiled more than once"
-grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{12}\)" <<<"$serial" ||
-    fail "expected ping+pong from the compile cache"
-# The milestone 6 check: with init done, both spinners kept counting, each
-# printing a line about once a second, though neither ever waits. Their
-# counts only go up.
-after_init=$(sed -n '/^wasm: init failed: 14 steps failed$/,$p' <<<"$serial")
-# The shell printed 40 random bytes, 32 to a line. Other tasks (the
-# spinners, the background compiler) may log between the two lines.
-sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
-    fail "expected 40 random bytes from the shell's random command"
-# The store opened the disk (with nothing to compile, init may start
-# everything before it says so).
-has_line "[store] opened the disk (256 MiB)" || fail "expected the store to open the disk"
-# The driver started (and once more after its restart), and the shell
-# greeted.
-has_line "[pl011] PL011 driver ready" 2 || fail "expected the driver to start twice"
-has_line "Squire shell. Type help for the commands." || fail "expected the shell's greeting"
-# The shell's lines came out whole: the kernel's lines do not cut into
-# them.
-for shell_line in "hello, squire" "still here" "unknown command: unknown (try help)" "[89, 144, 233] : List<Int>"; do
-    has_line "$shell_line" || fail "expected the shell's line \"$shell_line\" whole"
-done
-# The driver trapped once and was restarted once.
-[[ $(grep -c "^wasm: restarted pl011 " <<<"$serial") -eq 1 ]] || fail "expected one restart of the driver"
-# The rogue driver's buffer was in flight when it trapped on purpose (the
-# kernel counts what the driver has not taken back), and the kernel reset
-# the device before the trap was even reported.
-grep -B1 -F "wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed" <<<"$serial" |
-    grep -qxF "wasm: reset virtio-rng-2 as its driver went (requests in flight: 1)" ||
-    fail "expected the rogue driver's buffer in flight when it trapped"
-# The network test's servers saw what they should have: DNS questions for
-# the granted names only (egress never looked up the name it was not
-# granted), and fetch's request.
-dns_asked=$(sort -u "$net/dns.log" 2>/dev/null | tr '\n' ' ')
-[[ "$dns_asked" == "squire.test wrong-name.test " ]] ||
-    fail "expected DNS questions for squire.test and wrong-name.test only, got: $dns_asked"
-for request_line in "GET /hello HTTP/1.1" "Host: squire.test:$https_port" "User-Agent: Squire"; do
-    grep -qxF "$request_line" "$net/http.log" 2>/dev/null || fail "expected \"$request_line\" in the HTTPS server's log"
-done
-# All of fetch's requests went over one connection.
-connections=$(grep -cxF connected "$net/http.log" 2>/dev/null || true)
-[[ "$connections" == 1 ]] || fail "expected one connection to the HTTPS server, got ${connections:-none}"
-# How long the kernel ran after init: until the test pressed the power
-# button and the work in the background was done. The kernel counted
-# preemptions while it ran.
-ran=$(sed -nE 's/^ran ([0-9]+)s after init \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)$/\1/p' <<<"$serial")
-[[ -n "$ran" ]] || fail "expected how long the kernel ran after init, with preemptions, in its last line"
-((ran < seconds)) || fail "the kernel ran all ${seconds}s after init: the power button did not power it off"
-for spinner in spinner-1 spinner-2; do
-    rounds=$(sed -n "s/^\[$spinner\] [0-9]* s: \([0-9]*\) rounds\$/\1/p" <<<"$after_init")
-    lines=$(grep -c . <<<"$rounds" || true)
-    ((lines >= ran - 1)) ||
-        fail "$spinner made progress $lines times in the ${ran}s after init, expected at least $((ran - 1))"
-    sort -n -c <<<"$rounds" 2>/dev/null || fail "$spinner's count went down"
-done
-# Nothing failed but what the test graph makes fail. (That Winch cannot
-# compile the GC components was checked above.)
-failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" |
-    grep -vF -e "wasm: Winch cannot compile gc (" -e "wasm: Winch cannot compile fib" \
-        -e "wasm: Winch cannot compile todo-client (" -e "wasm: Winch cannot compile hello (" \
-        -e "wasm: Winch cannot compile spinner (" -e "wasm: Winch cannot compile ping (" \
-        -e "wasm: Winch cannot compile pong (" -e "wasm: Winch cannot compile ping+pong (" \
-        -e "wasm: Winch cannot compile fetch (" || true)
-expected_failures="[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0
+}
+
+# Init and the components of system/boot.graph came precompiled in the boot
+# image, and the device compiled none of them.
+check_precompiled() {
+    local name
+    for name in "${precompiled[@]}"; do
+        grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image \(optimized \(Cranelift\) code\), found in [0-9]+ us\$" <<<"$serial" ||
+            fail "expected $name precompiled in the boot image"
+        ! grep -qE "^wasm: compiled $name \(" <<<"$serial" || fail "$name was compiled on the device"
+    done
+}
+
+# Nothing failed but what the test graphs make fail: $1. (Which components
+# Winch cannot compile shows in what check_compiled checks.)
+check_failures() {
+    local failures
+    failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$serial" |
+        grep -v "^wasm: Winch cannot compile " || true)
+    [[ "$failures" == "$1" ]] || fail "unexpected failures:
+$failures"
+}
+
+# The device compiled each of the components in $1 once, to Winch's code
+# (baseline), and each of those in $2 once, to Cranelift's (optimized), and
+# no others.
+check_compiled() {
+    local compiled want name
+    compiled=$(sed -nE "s/^wasm: compiled ([^ ]+) \([0-9]+ bytes\) to (baseline \(Winch\)|optimized \(Cranelift\)) code on the device in .*/\1 \2/p" <<<"$serial" | sort)
+    want=$(
+        {
+            for name in $1; do echo "$name baseline (Winch)"; done
+            for name in $2; do echo "$name optimized (Cranelift)"; done
+        } | sort
+    )
+    [[ "$compiled" == "$want" ]] || fail "expected the device to compile:
+$want
+but it compiled:
+$compiled"
+}
+
+# Boot the machine $1 with a fresh disk, following the graphs $2, and check
+# what every machine must show, then the lines in the rest of the arguments.
+# Sets $serial, and $ran: how many seconds the kernel ran after init.
+first_boot() {
+    local machine=$1 graphs=$2
+    shift 2
+    [[ "$machine" == shell ]] || log="$log.$machine"
+    disk="$target_dir/squire/test-disk-$machine.img"
+    cp "${boot_image%.img}-fresh-disk.img" "$disk"
+    boot "test-exit-after=$seconds -- $graphs" "${machine}_typist" \
+        -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device \
+        -netdev "user,id=testnet" -device "virtio-net-device,netdev=testnet"
+    check_disk
+    expect_in_order "${expected_boot[@]}" "$@" \
+        "power button: powering off once the work in the background is done" "ran " "test run complete"
+    serial=$(tr -d '\r' <"$log")
+    grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 code\)" <<<"$serial" ||
+        fail "expected the native compiler"
+    check_precompiled
+    # The store opened the disk (with nothing to compile, init may start
+    # everything before it says so), and the shell greeted.
+    has_line "[store] opened the disk (256 MiB)" || fail "expected the store to open the disk"
+    has_line "Squire shell. Type help for the commands." || fail "expected the shell's greeting"
+    # How long the kernel ran after init: until the test pressed the power
+    # button and the work in the background was done.
+    ran=$(sed -nE 's/^ran ([0-9]+)s after init \([0-9]+ timer interrupts, [0-9]+ preemptions\)$/\1/p' <<<"$serial")
+    [[ -n "$ran" ]] || fail "expected how long the kernel ran after init in its last line"
+    ((ran < seconds)) || fail "the kernel ran all ${seconds}s after init: the power button did not power it off"
+}
+
+shell_machine() {
+    local app size waited shell_line mnt copy newest blob ts_lines rest want name
+    first_boot shell "$shell_graphs" "${expected_shell[@]}"
+    check_compiled "" "pong ts-hello+wasi ts-greet+wasi hello spinner fib"
+    check_failures "wasm: pl011 trapped: wasm trap: wasm \`unreachable\` instruction executed"
+    # The TypeScript apps were only composed, so only the compositions were
+    # compiled, and without SpiderMonkey: the boot image has it once, as a
+    # shared module, precompiled, and the device never compiled it. Each app
+    # compiled to Cranelift's code (the engine's tier), less than 12 MB with
+    # its snapshot (it was 22 MB, engine and all), and linked the engine. The
+    # hello app's wait took at least the 50 ms it asked for.
+    grep -qE "^wasm: loaded 1 shared modules precompiled in the boot image \([0-9]+ KiB of optimized \(Cranelift\) code\)" <<<"$serial" ||
+        fail "expected the shared JavaScript engine precompiled in the boot image"
+    ! grep -qF "wasm: compiled the shared module" <<<"$serial" ||
+        fail "the device compiled the shared JavaScript engine"
+    for app in ts-hello ts-greet; do
+        ! grep -qF "wasm: compiled $app (" <<<"$serial" ||
+            fail "the TypeScript app $app was compiled by itself, not only composed"
+        size=$(sed -nE "s/^wasm: compiled $app\+wasi \(([0-9]+) bytes\) to optimized \(Cranelift\) code on the device in [0-9]+ ms \([0-9]+ preemptions\), sharing 1 modules\$/\1/p" <<<"$serial")
+        [[ -n "$size" ]] || fail "expected $app+wasi compiled to optimized code, sharing the engine"
+        ((size < 12000000)) || fail "expected $app+wasi without its engine, not $size bytes"
+    done
+    waited=$(sed -nE 's/^\[ts-hello\] hello, TypeScript, from TypeScript: waited ([0-9]+) ms.*/\1/p' <<<"$serial")
+    [[ -n "$waited" && "$waited" -ge 50 ]] || fail "expected the TypeScript app to wait at least 50 ms, not ${waited:-?}"
+    # The shell printed 40 random bytes, 32 to a line. Other tasks may
+    # log between the two lines.
+    sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
+        fail "expected 40 random bytes from the shell's random command"
+    # The store opened the disk (with nothing to compile, init may start
+    # everything before it says so).
+    has_line "[store] opened the disk (256 MiB)" || fail "expected the store to open the disk"
+    # The driver started (and once more after its restart), and the shell
+    # greeted.
+    has_line "[pl011] PL011 driver ready" 2 || fail "expected the driver to start twice"
+    has_line "Squire shell. Type help for the commands." || fail "expected the shell's greeting"
+    # The shell's lines came out whole: the kernel's lines do not cut into
+    # them.
+    for shell_line in "hello, squire" "still here" "unknown command: unknown (try help)" "[89, 144, 233] : List<Int>"; do
+        has_line "$shell_line" || fail "expected the shell's line \"$shell_line\" whole"
+    done
+    # The driver trapped once and was restarted once.
+    [[ $(grep -c "^wasm: restarted pl011 " <<<"$serial") -eq 1 ]] || fail "expected one restart of the driver"
+    # The shell stopped the spinner it spawned (its line and the kernel's may
+    # come in either order).
+    has_line "stopping spinner: it stops at the next timer tick it runs in" || fail "expected the shell to stop spinner"
+    [[ $(grep -c "^\[spinner\] " <<<"$serial") -ge 1 ]] || fail "expected the spinner from the disk to run"
+    if [[ "${SQUIRE_TEST_MOUNT:-0}" == 1 ]]; then
+        # Linux reads the disk too: note.txt's pointer file names its newest
+        # version's blob, whose SHA-256 is its name.
+        # On a copy, mounted read-write: if the power went off in the middle
+        # of a change, Linux replays the journal Squire wrote.
+        mnt=$(mktemp -d -t squire-mnt.XXXXXX)
+        copy="$log.mount.img"
+        cp --sparse=always "$disk" "$copy"
+        sudo mount -o loop "$copy" "$mnt"
+        newest=$(sudo tail -n 1 "$mnt/squire/zones/user/note.txt" | cut -d' ' -f1)
+        blob="$mnt/squire/blobs/${newest:0:2}/$newest"
+        [[ "$(sudo cat "$blob")" == first ]] || fail "expected note.txt's newest blob to say \"first\" under Linux"
+        [[ "$(sudo sha256sum "$blob" | cut -d' ' -f1)" == "$newest" ]] || fail "note.txt's blob is not named by its SHA-256 under Linux"
+        sudo umount "$mnt"
+        rmdir "$mnt"
+        rm -f "$copy"
+        echo "Linux mounted the disk and read the saved file's blob"
+    fi
+
+    # Second boot, the same disk, with the TypeScript apps too: everything
+    # boot.graph starts comes from the boot image again, so the device compiles
+    # nothing to boot; pong and the two apps (which link the engine from the
+    # boot image), and hello.wasm, which the first boot compiled and kept on
+    # disk, come from the disk. When the first boot powered off before it saved
+    # Cranelift's code, the second optimizes hello again in the background and
+    # saves it through the store, and the shell waits its turn at the store: on
+    # a slow CI runner, that can take more than 5 seconds. The typing presses
+    # the power button too.
+    log="$log.second"
+    # The same entropy devices: ts.graph's driver takes the fourth.
+    boot "test-exit-after=$seconds -- system/boot.graph system/tests/ts.graph" second_typist \
+        -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device
+    check_disk
+    expect_in_order \
+        "wasm: virtio-blk (" \
+        "wasm: store (" \
+        "wasm: keeping compiled components on disk, through store" \
+        "wasm: pl011 (" \
+        "wasm: lang (" \
+        "wasm: virtio-rng (" \
+        "wasm: shell (" \
+        "first" \
+        "wasm: hello (" \
+        "[hello] hello, again!" \
+        "hello finished" \
+        "power button: powering off once the work in the background is done" \
+        "test run complete"
+    serial=$(tr -d '\r' <"$log")
+    check_precompiled
+    # The shell runs hello.wasm while init loads the TypeScript apps, so hello
+    # may be counted or not.
+    grep -qE "^wasm: compiled 0 components, found 0 in the compile cache, [34] on disk and ${#precompiled[@]} precompiled in the boot image\$" <<<"$serial" ||
+        fail "expected the second boot to compile nothing"
+    for name in pong hello; do
+        grep -qE "^wasm: $name \([0-9]+ bytes\) was on disk \((baseline \(Winch\)|optimized \(Cranelift\)) code, [0-9a-f]{12}\), loaded in [0-9]+ ms\$" <<<"$serial" ||
+            fail "expected $name from the disk in the second boot"
+    done
+    # The TypeScript apps too, each with the engine from the boot image, in
+    # init's order (the shell's lines come in between).
+    ts_lines=(
+        "wasm: ts-hello+wasi ("
+        "[ts-hello] the counter was dropped at the end of its block (using)"
+        "wasm: ts-greet+wasi ("
+        "[ts-greet] hello, TypeScript; bonjour, TypeScript; こんにちは, TypeScript (3 languages, from the snapshot)"
+        "wasm: init finished"
+    )
+    rest=$serial
+    for want in "${ts_lines[@]}"; do
+        [[ "$rest" == *"$want"* ]] || fail "expected \"$want\" in the second boot's output (in init's order)"
+        rest=${rest#*"$want"}
+    done
+    for app in ts-hello ts-greet; do
+        grep -qE "^wasm: $app\+wasi \([0-9]+ bytes\) was on disk \(optimized \(Cranelift\) code, [0-9a-f]{12}, sharing 1 modules\), loaded in [0-9]+ ms\$" <<<"$serial" ||
+            fail "expected $app+wasi from the disk in the second boot"
+    done
+    check_failures ""
+}
+
+demos_machine() {
+    local app row beat spinner rounds lines after_init
+    first_boot demos "$demos_graphs" "${expected_demos[@]}"
+    check_compiled "" "beat hello pong ping ping+pong spinner"
+    check_failures "[init] line 6: cannot start hello: nothing is linked to its import squire:console/console@0.1.0
 [init] line 7: the instance hello did not start
-wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
+wasm: init failed: 2 steps failed"
+    # Every call was timed over both kinds of link.
+    for app in ping ping-fused; do
+        for row in "local call (baseline)" "pong.nop" "counter.add" "new counter + drop" "echo, 16 B string" "echo, 4 KiB string"; do
+            grep -qE "^\[$app\]   ${row//[().+]/.} +[0-9]+\$" <<<"$serial" ||
+                fail "expected a timing for \"$row\" from $app"
+        done
+    done
+    for beat in "tick 3" "tock 2"; do
+        has_line "[beat] $beat" || fail "expected beat's $beat"
+    done
+    # Without its console link, hello printed nothing: its greeting appears
+    # once, from demos.graph.
+    [[ $(grep -cF "[hello] hello, Squire!" <<<"$serial") -eq 1 ]] ||
+        fail "hello greeted without a console link"
+    # ping+pong, composed twice, came from the compile cache the second time.
+    grep -qE "^wasm: ping\+pong \([0-9]+ bytes\) is in the compile cache \([0-9a-f]{12}\)" <<<"$serial" ||
+        fail "expected ping+pong from the compile cache"
+    # The milestone 6 check: with init done, both spinners kept counting, each
+    # printing a line about once a second, though neither ever waits. Their
+    # counts only go up.
+    grep -qE "^ran [0-9]+s after init \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
+        fail "expected the kernel to count preemptions after init"
+    after_init=$(sed -n '/^wasm: init failed: /,$p' <<<"$serial")
+    for spinner in spinner-1 spinner-2; do
+        rounds=$(sed -n "s/^\[$spinner\] [0-9]* s: \([0-9]*\) rounds\$/\1/p" <<<"$after_init")
+        lines=$(grep -c . <<<"$rounds" || true)
+        ((lines >= ran - 1)) ||
+            fail "$spinner made progress $lines times in the ${ran}s after init, expected at least $((ran - 1))"
+        sort -n -c <<<"$rounds" 2>/dev/null || fail "$spinner's count went down"
+    done
+}
+
+tests_machine() {
+    local dns_asked request_line connections
+    first_boot tests "$tests_graphs" "${expected_tests[@]}"
+    check_compiled "rogue-driver crash" "fetch gc todo-client"
+    check_failures "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 [init] line 15: rogue failed: trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 wasm: rogue trapped: unknown handle index 2
 [init] line 16: rogue failed: trapped: unknown handle index 2
@@ -972,105 +1073,51 @@ wasm: memory trapped: wasm trap: out of bounds memory access
 [init] line 18: memory failed: trapped: wasm trap: out of bounds memory access
 wasm: divide trapped: wasm trap: integer divide by zero
 [init] line 19: divide failed: trapped: wasm trap: integer divide by zero
-wasm: init failed: 14 steps failed
-wasm: pl011 trapped: wasm trap: wasm \`unreachable\` instruction executed"
-[[ "$failures" == "$expected_failures" ]] || fail "unexpected failures:
-$failures"
+wasm: init failed: 12 steps failed"
+    grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
+        fail "expected Winch to refuse the GC component for its GC"
+    grep -qE "^wasm: optimized [^ ]+ in the background in [0-9]+ ms" <<<"$serial" ||
+        fail "expected a component optimized in the background"
+    # The rogue driver's buffer was in flight when it trapped on purpose (the
+    # kernel counts what the driver has not taken back), and the kernel reset
+    # the device before the trap was even reported.
+    grep -B1 -F "wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed" <<<"$serial" |
+        grep -qxF "wasm: reset virtio-rng-2 as its driver went (requests in flight: 1)" ||
+        fail "expected the rogue driver's buffer in flight when it trapped"
+    # The network test's servers saw what they should have: DNS questions for
+    # the granted names only (egress never looked up the name it was not
+    # granted), and fetch's request.
+    dns_asked=$(sort -u "$net/dns.log" 2>/dev/null | tr '\n' ' ')
+    [[ "$dns_asked" == "squire.test wrong-name.test " ]] ||
+        fail "expected DNS questions for squire.test and wrong-name.test only, got: $dns_asked"
+    for request_line in "GET /hello HTTP/1.1" "Host: squire.test:$https_port" "User-Agent: Squire"; do
+        grep -qxF "$request_line" "$net/http.log" 2>/dev/null || fail "expected \"$request_line\" in the HTTPS server's log"
+    done
+    # All of fetch's requests went over one connection.
+    connections=$(grep -cxF connected "$net/http.log" 2>/dev/null || true)
+    [[ "$connections" == 1 ]] || fail "expected one connection to the HTTPS server, got ${connections:-none}"
+}
 
-# The shell stopped the spinner it spawned (its line and the kernel's may
-# come in either order).
-has_line "stopping spinner: it stops at the next timer tick it runs in" || fail "expected the shell to stop spinner"
-[[ $(grep -c "^\[spinner\] " <<<"$serial") -ge 1 ]] || fail "expected the spinner from the disk to run"
-mounted=""
-if [[ "${SQUIRE_TEST_MOUNT:-0}" == 1 ]]; then
-    # Linux reads the disk too: note.txt's pointer file names its newest
-    # version's blob, whose SHA-256 is its name.
-    # On a copy, mounted read-write: if the power went off in the middle
-    # of a change, Linux replays the journal Squire wrote.
-    mnt=$(mktemp -d -t squire-mnt.XXXXXX)
-    copy="$log.mount.img"
-    cp --sparse=always "$disk" "$copy"
-    sudo mount -o loop "$copy" "$mnt"
-    newest=$(sudo tail -n 1 "$mnt/squire/zones/user/note.txt" | cut -d' ' -f1)
-    blob="$mnt/squire/blobs/${newest:0:2}/$newest"
-    [[ "$(sudo cat "$blob")" == first ]] || fail "expected note.txt's newest blob to say \"first\" under Linux"
-    [[ "$(sudo sha256sum "$blob" | cut -d' ' -f1)" == "$newest" ]] || fail "note.txt's blob is not named by its SHA-256 under Linux"
-    sudo umount "$mnt"
-    rmdir "$mnt"
-    rm -f "$copy"
-    mounted="; Linux mounted it and read the saved file's blob"
-fi
+# Boot the machines at the same time, and show what each did when it is done.
+results="$(mktemp -d -t squire-machines.XXXXXX)"
+machines=(shell demos tests)
+pids=()
+for machine in "${machines[@]}"; do
+    ("${machine}_machine") >"$results/$machine" 2>&1 &
+    pids+=("$!")
+done
+failed=()
+for i in "${!machines[@]}"; do
+    wait "${pids[i]}" || failed+=("${machines[i]}")
+    echo "== the ${machines[i]} machine"
+    cat "$results/${machines[i]}"
+done
+rm -rf "$results"
+((${#failed[@]} == 0)) || fail "on these machines (see above): ${failed[*]}"
 
-# Second boot, the same disk, with the TypeScript apps too: everything
-# boot.graph starts comes from the boot image again, so the device compiles
-# nothing to boot; pong and the two apps (which link the engine from the
-# boot image), and hello.wasm, which the first boot compiled and kept on
-# disk, come from the disk. When the first boot powered off before it saved
-# Cranelift's code, the second optimizes hello again in the background and
-# saves it through the store, and the shell waits its turn at the store: on
-# a slow CI runner, that can take more than 5 seconds. The typing presses
-# the power button too; 60 seconds is the limit.
-first_log=$log
-log="$log.second"
-# The same entropy devices: ts.graph's driver takes the fourth.
-boot "test-exit-after=60 -- system/boot.graph system/tests/ts.graph" second_typist \
-    -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device
-check_disk
-expected=(
-    "wasm: virtio-blk ("
-    "wasm: store ("
-    "wasm: keeping compiled components on disk, through store"
-    "wasm: pl011 ("
-    "wasm: lang ("
-    "wasm: virtio-rng ("
-    "wasm: shell ("
-    "first"
-    "wasm: hello ("
-    "[hello] hello, again!"
-    "hello finished"
-    "power button: powering off once the work in the background is done"
-    "test run complete"
-)
-line=0
-for pattern in "${expected[@]}"; do
-    found=$(tr -d '\r' <"$log" | tail -n "+$((line + 1))" | grep -n -m1 -F -- "$pattern" | cut -d: -f1 || true)
-    [[ -n "$found" ]] || fail "expected \"$pattern\" in the second boot's output (in order)"
-    line=$((line + found))
-done
-second=$(tr -d '\r' <"$log")
-for name in $precompiled_names; do
-    grep -qE "^wasm: $name \([0-9]+ bytes\) is precompiled in the boot image " <<<"$second" ||
-        fail "expected $name precompiled in the boot image in the second boot"
-done
-# The shell runs hello.wasm while init loads the TypeScript apps, so hello
-# may be counted or not.
-grep -qE "^wasm: compiled 0 components, found 0 in the compile cache, [34] on disk and 12 precompiled in the boot image\$" <<<"$second" ||
-    fail "expected the second boot to compile nothing"
-for name in pong hello; do
-    grep -qE "^wasm: $name \([0-9]+ bytes\) was on disk \((baseline \(Winch\)|optimized \(Cranelift\)) code, [0-9a-f]{12}\), loaded in [0-9]+ ms\$" <<<"$second" ||
-        fail "expected $name from the disk in the second boot"
-done
-# The TypeScript apps too, each with the engine from the boot image, in
-# init's order (the shell's lines come in between).
-ts_lines=(
-    "wasm: ts-hello+wasi ("
-    "[ts-hello] the counter was dropped at the end of its block (using)"
-    "wasm: ts-greet+wasi ("
-    "[ts-greet] hello, TypeScript; bonjour, TypeScript; こんにちは, TypeScript (3 languages, from the snapshot)"
-    "wasm: init finished"
-)
-rest=$second
-for want in "${ts_lines[@]}"; do
-    [[ "$rest" == *"$want"* ]] || fail "expected \"$want\" in the second boot's output (in init's order)"
-    rest=${rest#*"$want"}
-done
-for app in ts-hello ts-greet; do
-    grep -qE "^wasm: $app\+wasi \([0-9]+ bytes\) was on disk \(optimized \(Cranelift\) code, [0-9a-f]{12}, sharing 1 modules\), loaded in [0-9]+ ms\$" <<<"$second" ||
-        fail "expected $app+wasi from the disk in the second boot"
-done
-failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$second" || true)
-[[ -z "$failures" ]] || fail "unexpected failures in the second boot:
-$failures"
-log=$first_log
-
-echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, written in Squire, linked ping to pong both ways and timed the calls, ran beat's two timers at once, ran two TypeScript apps on one SpiderMonkey engine precompiled in the boot image, one holding pong's counter with \`using\` and awaiting the timer, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; a driver was refused a device it is not for; typing reached the shell, written in Squire, through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners, written in Squire, both made progress for the ${ran}s after init until the test pressed the power button, and the kernel powered off once its work in the background was done. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm and the TypeScript apps came from the compile cache on the disk"
+cat <<'PASS'
+PASS: on three machines at once, the kernel booted, with init and the services precompiled in the boot image.
+- shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing and found the saved file.
+- demos: ping called pong over both kinds of link, and two endless spinners made progress while the shell answered.
+- tests: a rogue driver was refused, a page came over TLS, GC programs ran, and traps in Winch's code reached Wasmtime.
+PASS

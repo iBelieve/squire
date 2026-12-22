@@ -45,22 +45,13 @@ fn show_stream(request: Request) -> Result<Nil, Str> {
     var size = 0
     // The start of a line whose end is still to come.
     var rest = bytes(0)
-    while true {
-        match response.read() {
-            Ok(Some(part)) => {
-                parts += 1
-                size += part.len()
-                let text = rest + part
-                let end = if text.len() > MAX_REST { text.len() } else { lines_end(text) }
-                show(text.slice(0, end))
-                rest = text.slice(end, text.len())
-            }
-            Ok(None) => { break }
-            Err(e) => {
-                show(rest)
-                return Err(e)
-            }
-        }
+    while let Some(part) = response.read()? {
+        parts += 1
+        size += part.len()
+        let text = rest + part
+        let end = if text.len() > MAX_REST { text.len() } else { lines_end(text) }
+        show(text.slice(0, end))
+        rest = text.slice(end, text.len())
     }
     show(rest)
     print("({size} bytes in {parts} parts)")
