@@ -3018,15 +3018,15 @@ fn tuples_hold_several_values() {
         ("let (a, a) = (1, 2)", "syntax error: a is named twice"),
         (
             "let (_, (_, _)) = (1, (2, 3))",
-            "syntax error: this takes a tuple apart into no names: use the value as it is (drop(x) ends a resource)",
+            "syntax error: this takes a value apart into no names: use it as it is (drop(x) ends a resource)",
         ),
         (
             "let (a, 1) = (1, 2)",
-            "syntax error: let and for take a tuple apart into names and _, like (a, _); match on it to look at its parts",
+            "syntax error: let and for take a tuple or a record apart into names and _, like (a, _) or Point { x, y }: match on it to look at its parts",
         ),
         (
             "var (a, b) = (1, 2)",
-            "syntax error: var cannot take a tuple apart: let (a, b) = ..., then var x = a",
+            "syntax error: var takes nothing apart: let (a, b) = ... or let Point { x, y } = ..., then var c = a",
         ),
     ] {
         assert_eq!(one(input), error, "{input}");
@@ -3226,6 +3226,65 @@ fn a_long_chain_of_cases_with_fields_drops() {
         ]),
         ["99999 : Int"]
     );
+}
+
+#[test]
+fn let_and_for_take_records_apart() {
+    const DEFS: &str = "record Point { x: Int, y: Int }\nrecord Line { from: Point, to: Point }\nclass Dial { at: Int }\nenum Shape { Rect { w: Int, h: Int }, Dot }\nlet p = Point { x: 1, y: 2 }";
+    let after = |input: &str| {
+        let inputs: Vec<&str> = DEFS.lines().chain([input]).collect();
+        eval(&inputs)
+    };
+    assert_eq!(after("let Point { x, y: up } = p"), ["x : Int", "up : Int"]);
+    assert_eq!(
+        after("let (n, Line { from: Point { y, .. }, to }) = (1, Line { from: p, to: p })"),
+        ["n : Int", "y : Int", "to : Point"]
+    );
+    for (input, error) in [
+        (
+            "let Point { x } = p",
+            "type error: this pattern leaves out y of Point: match every field, or end it with .. to ignore the rest",
+        ),
+        (
+            "let Point { x, z } = p",
+            "type error: Point has no field z (its fields: x, y)",
+        ),
+        (
+            "let Point { x, y } = (1, 2)",
+            "type error: a pattern of a Point cannot match a (Int, Int)",
+        ),
+        (
+            "let Dial { at } = Dial { at: 1 }",
+            "type error: a pattern looks into records and cases, and Dial is a class: name it, and use its fields, like x.at",
+        ),
+        (
+            "let Rect { w, h } = Dot",
+            "type error: Rect is a case, and let and for take apart only what always fits, a record or a tuple: match on the Shape",
+        ),
+        (
+            "for (i, Rect { w, .. }) in [Dot].iter().enumerate() { print(i, w) }",
+            "type error: Rect is a case, and let and for take apart only what always fits, a record or a tuple: match on the Shape",
+        ),
+        (
+            "let Some(n) = Some(1)",
+            "syntax error: let and for take a tuple or a record apart into names and _, like (a, _) or Point { x, y }: match on it to look at its parts",
+        ),
+        (
+            "let Point { x: 1, y } = p",
+            "syntax error: let and for take a tuple or a record apart into names and _, like (a, _) or Point { x, y }: match on it to look at its parts",
+        ),
+        ("let Point { x: a, y: a } = p", "syntax error: a is named twice"),
+        (
+            "let Point { .. } = p",
+            "syntax error: this takes a value apart into no names: use it as it is (drop(x) ends a resource)",
+        ),
+        (
+            "var Point { x, y } = p",
+            "syntax error: var takes nothing apart: let (a, b) = ... or let Point { x, y } = ..., then var c = a",
+        ),
+    ] {
+        assert_eq!(after(input), [error], "{input}");
+    }
 }
 
 #[test]

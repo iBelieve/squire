@@ -34,7 +34,7 @@ publish = false
 [workspace.dependencies]
 # Keep every Wasmtime user on the same version: code compiled by one Wasmtime
 # only loads in the exact same version.
-wasmtime = { version = "=51.0.1", default-features = false }
+wasmtime = { version = "=52.0.0", default-features = false }
 wit-bindgen = { version = "0.64.1", default-features = false }
 wit-component = "0.264.0"
 wit-parser = "0.264.0"
@@ -56,9 +56,9 @@ squire-store = { path = "crates/store" }
 # compiled. Every crate Squire names that the fork builds comes from it, so
 # that there is one copy of each. See SQUIRE.md on the fork's branch.
 [patch.crates-io]
-wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-51.0.1-2" }
-cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-51.0.1-2" }
-winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-51.0.1-2" }
+wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-2" }
+cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-2" }
+winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.0-2" }
 
 [profile.dev]
 panic = "abort"

@@ -742,16 +742,8 @@ fn programs_are_components_in_the_app_world() {
     let run = instance
         .get_typed_func::<(Vec<String>,), (Result<(), String>,)>(&mut store, "run")
         .unwrap();
-    // Its WIT says async: called like the kernel calls it. Nothing in it
-    // waits, so one poll finishes it.
-    let (result,) = {
-        let mut call = std::pin::pin!(run.call_async(&mut store, (vec!["prog".into()],)));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        let std::task::Poll::Ready(done) = call.as_mut().poll(&mut cx) else {
-            panic!("run waited");
-        };
-        done.expect("run returns")
-    };
+    // Its WIT says async: called like the kernel calls it.
+    let (result,) = ready(run.call_async(&mut store, (vec!["prog".into()],))).expect("run returns");
     assert_eq!(result, Err("assert: stop".to_string()));
     assert_eq!(store.data(), &["hi 42"]);
 }
@@ -3300,6 +3292,8 @@ fn a_package_s_modules_and_libraries_are_one_component() {
             "circle 5 square+circle 1",
             "fn shapes_of(all) square",
             "Oblong { width: 4, height: 2 } oblong! 8: Oblong { width: 4, height: 2 } false 4 3",
+            "0 3",
+            "1 3",
             "Map { Point { x: 1, y: 2 }: 2, Point { x: 0, y: 0 }: 1 } 1",
         ]
     };
