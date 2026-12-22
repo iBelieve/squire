@@ -782,9 +782,11 @@ expected_tests=(
     "[fetch] first"
     "[fetch] second"
     "[fetch] (13 bytes in 2 parts)"
+    "[fetch] https://squire.test:$https_port/hello: 200 OK (57 bytes)"
+    "[fetch] https://squire.test:$https_port/slow: 200 OK (13 bytes)"
     # A certificate for another name, and a name never granted.
-    "[init] line 58: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
-    "[init] line 62: fetch failed: elsewhere.test is not granted"
+    "[init] line 61: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
+    "[init] line 65: fetch failed: elsewhere.test is not granted"
     # A component that uses the GC proposal: Winch cannot compile it, so
     # Cranelift does. Its objects outlive collections and moves, and a
     # second instance that keeps everything alive traps when its GC heap
@@ -1108,8 +1110,8 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
 [init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
 [init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
-[init] line 58: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
-[init] line 62: fetch failed: elsewhere.test is not granted
+[init] line 61: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
+[init] line 65: fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
 [init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
 wasm: alarm trapped: wasm trap: wasm \`unreachable\` instruction executed
@@ -1139,9 +1141,10 @@ wasm: init failed: 12 steps failed"
     for request_line in "GET /hello HTTP/1.1" "Host: squire.test:$https_port" "User-Agent: Squire"; do
         grep -qxF "$request_line" "$net/http.log" 2>/dev/null || fail "expected \"$request_line\" in the HTTPS server's log"
     done
-    # All of fetch's requests went over one connection.
+    # All of fetch's requests went over one connection, but for the one made
+    # at the same time as another.
     connections=$(grep -cxF connected "$net/http.log" 2>/dev/null || true)
-    [[ "$connections" == 1 ]] || fail "expected one connection to the HTTPS server, got ${connections:-none}"
+    [[ "$connections" == 2 ]] || fail "expected 2 connections to the HTTPS server, got ${connections:-none}"
 }
 
 # No network card and no disk: init leaves out the two drivers, and starts
