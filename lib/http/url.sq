@@ -1,3 +1,5 @@
+use @/text/printable
+
 /// An `https` URL, taken apart.
 pub record Url {
     /// In lower case.
@@ -30,17 +32,28 @@ pub fn Url.parse(url: Str) -> Result<Url, Str> {
         Some(n) => n,
         None => { return Err("{url}: a bad port") }
     }
-    if parts[0].byte_len() == 0 {
+    if parts[0] == "" {
         return Err("{url}: no host")
     }
-    if path.chars().any(fn(c) { c <= ' ' || int(c) == 127 }) {
-        return Err("{url}: spaces or control characters in the path")
-    }
-    Ok(Url {
+    let parsed = Url {
         host: lower(parts[0]),
         port: port,
         path: if path.starts_with("/") { path } else { "/{path}" },
-    })
+    }
+    parsed.check()?
+    Ok(parsed)
+}
+
+/// An error if the host or the path is not one that a request can hold as
+/// it is: either could end its line, and say more than the URL does.
+pub fn Url.check(self) -> Result<Nil, Str> {
+    if self.host == "" || !self.host.chars().all(fn(c) { c.is_ascii_alphanumeric() || c == '-' || c == '.' }) {
+        return Err("not a host name: {printable(self.host)}")
+    }
+    if !self.path.starts_with("/") || !self.path.chars().all(fn(c) { c > ' ' && c <= '~' }) {
+        return Err("a path with spaces or characters that are not ASCII: {printable(self.path)}")
+    }
+    Ok(nil)
 }
 
 /// Where the path of `rest`, a URL after its scheme, starts: at a `/`, or

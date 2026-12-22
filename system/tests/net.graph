@@ -2,8 +2,9 @@
 # QEMU a second network card, whose user networking puts the host at
 # 10.0.2.2, and runs a DNS server and an HTTPS server there
 # (tools/net-test-server.py), with a certificate from a root it makes for
-# the test. It fills in the @...@ words below: the servers' ports and the
-# root, which this egress trusts besides the built-in ones.
+# the test. It fills in the @...@ words below: the servers' ports, a body
+# of 40,000 letters, and the root, which this egress trusts besides the
+# built-in ones.
 #
 # A stack of its own on that card (with entropy from a third entropy
 # device), an egress instance for the test with HTTP on top, and fetch,
@@ -52,3 +53,6 @@ run fetch https://elsewhere.test:@HTTPS_PORT@/hello
 
 # A body and headers of its own: the server answers with what it got.
 run fetch --post hello --header Content-Type:text/plain --header X-Test:squire https://squire.test:@HTTPS_PORT@/echo
+
+# A longer body, which goes in pieces.
+run fetch --post @LONG_BODY@ --header Content-Type:text/plain --header X-Test:long https://squire.test:@HTTPS_PORT@/echo

@@ -27,6 +27,9 @@ fn urls() {
         "https://h:65536/",
         "https://h:1:2/",
         "https://h/a b",
+        "https://h/é",
+        "https://h\r\nfoo/",
+        "https://hé/",
     ] {
         print(Url.parse(url))
     }
@@ -35,8 +38,8 @@ fn urls() {
 fn requests() -> Result<Nil, Str> {
     let url = Url.parse("https://squire.test:8443/hello")?
     let send = fn(method: Str, headers: List<(Str, Str)>, body: Str) {
-        match (Request { method: method, url: url, headers: list(headers), body: bytes(body) }).write() {
-            Ok(data) => print(data.utf8()),
+        match (Request { method: method, url: url, headers: list(headers), body: bytes(body) }).head() {
+            Ok(head) => print(head.utf8()),
             Err(e) => print("error:", e),
         }
     }
@@ -55,6 +58,13 @@ fn requests() -> Result<Nil, Str> {
     send("GET", [("X: a\r\nY", "x")], "")
     send("GET", [("X", "a\r\nY: b")], "")
     send("GET", [("X", "é")], "")
+    for bad in [
+        Url { host: "h\r\nX: y", port: 443, path: "/" },
+        Url { host: "h", port: 443, path: "/ HTTP/1.1\r\n" },
+        Url { host: "h", port: 443, path: "" },
+    ] {
+        print((Request { method: "GET", url: bad, headers: [], body: bytes(0) }).head())
+    }
     for name in ["Host", "HOST", "Content-Length", "Transfer-Encoding", "Connection"] {
         send("POST", [(name, "x")], "")
     }

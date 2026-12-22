@@ -8,14 +8,18 @@
 // a server that breaks it breaks no more than this one app's HTTP.
 use squire:clock/Clock
 use squire:net/Egress
-use http/{Request as Sent, ResponseReader, Url}
+use http/{Request as Sent, Response as Answer, ResponseReader, Url}
 
 // The most bytes of a body it keeps (system/net.sq says so too).
 let MAX_BODY = 256 * 1024
 
-// The longest a whole response may take, in seconds. Egress limits each
-// read, but a server that sends a byte now and then would never end.
+// The longest a request and its response may take, in seconds. Egress
+// limits each write and read, but a server that takes or sends a byte now
+// and then would never end.
 let MAX_SECONDS = 60
+
+// How much of a request it writes at a time, looking at the clock between.
+let PIECE = 16 * 1024
 
 provide squire:net/Http {
     fn send(request: Request) -> Result<Response, Str> {
@@ -48,19 +52,20 @@ fn method_name(method: Method) -> Str {
 /// Send `request` on a connection of its own, and read the response.
 fn exchange(request: Sent) -> Result<Response, Str> {
     // First, so that a bad request goes nowhere.
-    let data = request.write()?
+    let head = request.head()?
     let host = request.url.host
     let end = Clock.now() + u64(MAX_SECONDS) * u64(1_000_000_000)
     let connection = Egress.connect(host, request.url.port)?
-    connection.write(data)?
-    let reader = ResponseReader(request.method, MAX_BODY)
-    while !reader.is_done() {
-        reader.add(connection.read()?)?
-        if !reader.is_done() && Clock.now() > end {
-            return Err("{host} took more than {MAX_SECONDS} seconds to answer")
+    let sent = write(connection, head, request.body, end)
+    // A server may refuse a request before it has all of it, and stop
+    // reading: its answer says more than the write that failed.
+    let response = match read(connection, request.method, end) {
+        Ok(response) => response,
+        Err(e) => {
+            sent?
+            return Err(e)
         }
     }
-    let response = reader.response()
     Ok(Response {
         status: u16(response.status),
         reason: response.reason,
@@ -68,4 +73,33 @@ fn exchange(request: Sent) -> Result<Response, Str> {
         body: response.body,
         truncated: response.truncated,
     })
+}
+
+/// Write a request's `head` and `body`, by the time `end`.
+fn write(connection: Connection, head: Bytes, body: Bytes, end: U64) -> Result<Nil, Str> {
+    // The start of the body goes with the head: most requests are one write.
+    var at = min(PIECE, body.len())
+    connection.write(head + body.slice(0, at))?
+    while at < body.len() {
+        in_time(end)?
+        let next = min(at + PIECE, body.len())
+        connection.write(body.slice(at, next))?
+        at = next
+    }
+    Ok(nil)
+}
+
+/// Read the response to a `method` request, by the time `end`.
+fn read(connection: Connection, method: Str, end: U64) -> Result<Answer, Str> {
+    let reader = ResponseReader(method, MAX_BODY)
+    reader.add(connection.read()?)?
+    while !reader.is_done() {
+        in_time(end)?
+        reader.add(connection.read()?)?
+    }
+    Ok(reader.response())
+}
+
+fn in_time(end: U64) -> Result<Nil, Str> {
+    if Clock.now() > end { Err("the server took more than {MAX_SECONDS} seconds") } else { Ok(nil) }
 }

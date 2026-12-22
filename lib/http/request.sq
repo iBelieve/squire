@@ -18,10 +18,10 @@ let OWN_HEADERS = [
     "host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer", "expect",
 ]
 
-/// Its bytes. The connection closes after the response. An error if the
-/// method or a header is not one that HTTP can send, or the body is one the
-/// method does not have.
-pub fn Request.write(self) -> Result<Bytes, Str> {
+/// The bytes that go before its body. The connection closes after the
+/// response. An error if the method, the URL or a header is not one that
+/// HTTP can send, or the body is one the method does not have.
+pub fn Request.head(self) -> Result<Bytes, Str> {
     if !is_token(self.method) {
         return Err("a bad method: {printable(self.method)}")
     }
@@ -29,6 +29,7 @@ pub fn Request.write(self) -> Result<Bytes, Str> {
         return Err("a {self.method} request has no body")
     }
     let url = self.url
+    url.check()?
     let out = StrBuilder()
     out.push("{self.method} {url.path} HTTP/1.1\r\n")
     out.push(if url.port == u16(443) { "Host: {url.host}\r\n" } else { "Host: {url.host}:{url.port}\r\n" })
@@ -56,7 +57,7 @@ pub fn Request.write(self) -> Result<Bytes, Str> {
         out.push("Content-Length: {self.body.len()}\r\n")
     }
     out.push("Connection: close\r\n\r\n")
-    Ok(bytes(out.to_str()) + self.body)
+    Ok(bytes(out.to_str()))
 }
 
 fn Request.has(self, name: Str) -> Bool {
