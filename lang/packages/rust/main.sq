@@ -1,0 +1,9 @@
+use test:upper/Upper
+
+provide Words {
+    fn shout(words: List<Str>) -> Result<Str, Str> {
+        var out = ""
+        for word in words { out = out + Upper.upper(word)? + "!" }
+        Ok(out)
+    }
+}

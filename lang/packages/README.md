@@ -12,3 +12,5 @@ they use, and check that both print the same.
 - `geometry`: a library (`lib.sq`), which passes on what a module of its
   own defines, and uses the other one.
 - `text`: a library with a module in a folder.
+- `rust`: a service with a Rust crate of its own, which mkimage joins with
+  it (`tools/mkimage/src/squire.rs`, whose tests run it).

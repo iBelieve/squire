@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 squire-engine.workspace = true
 squire-runtime.workspace = true
+# A Squire package and its Rust crates, as one component (src/squire.rs).
+squire-compose.workspace = true
 # `disk` writes the store with the store's own code.
 squire-store.workspace = true
 # Keys the precompiled compiler kept between builds.
