@@ -63,6 +63,11 @@ fn peek(t: Tally) -> U32 {
     t.add(u32(0))
 }
 
+fn peek_later(t: Tally) -> U32 {
+    await yield_now()
+    t.add(u32(0))
+}
+
 fn keep(own t: Tally) -> U32 {
     let total = t.add(u32(100))
     kept = Some(t)
