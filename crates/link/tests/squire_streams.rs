@@ -11,6 +11,12 @@ use wasmtime::{Engine, Result, Store};
 
 const SOURCE: &str = r#"package test:source@0.1.0
 
+class Stats { var made: Int, var ended: Int }
+let stats = Stats { made: 0, ended: 0 }
+
+resource Guard {}
+fn Guard.drop(self) { stats.ended += 1 }
+
 provide Source {
     /// `parts` parts of `size` bytes, which break off at `at`.
     fn read(parts: U32, size: U32, at: U32) -> Stream<Bytes, Str> {
@@ -21,6 +27,18 @@ provide Source {
             yield bytes(int(size))
         }
     }
+
+    /// Three parts, counted as they are made.
+    fn counted() -> Stream<Bytes, Str> {
+        let guard = Guard {}
+        for _ in 0..3 {
+            stats.made += 1
+            yield bytes("part")
+        }
+    }
+
+    /// How many parts `counted` made, and how many of its streams ended.
+    fn stats_now() -> Str { "{stats.made} made, {stats.ended} ended" }
 
     /// How many bytes `s` has.
     fn count(own s: Stream<Bytes, Str>) -> Result<U32, Str> {
@@ -81,6 +99,14 @@ provide Reader {
         u32(0)
     }
 
+    /// What the source made as this reads one part, and once it left.
+    fn ahead() -> Str {
+        let before = await one_part()
+        // The source hears of it once it has a turn.
+        for _ in 0..100 { await yield_now() }
+        "{before}; {Source.stats_now()}"
+    }
+
     /// Gives the source a stream of its own to count.
     fn give(parts: U32, at: U32) -> Str {
         str(await Source.count(tens(parts, at)))
@@ -90,6 +116,14 @@ provide Reader {
     fn pass(parts: U32, at: U32) -> Str {
         str(await Source.count(await Source.read(parts, size: u32(10), at)))
     }
+}
+
+fn one_part() -> Str {
+    for await _ in await Source.counted() {
+        for _ in 0..100 { await yield_now() }
+        return Source.stats_now()
+    }
+    "none came"
 }
 
 fn tens(parts: U32, at: U32) -> Stream<Bytes, Str> {
@@ -247,6 +281,10 @@ fn squire_components_stream_over_links() {
         assert_eq!(first, 10);
         let sum: Sum = reader.call("sum", (1u32, 1u32, NEVER)).await?;
         assert_eq!(sum, Ok(1));
+        // Nothing is made before the reader wants it, and one that leaves
+        // ends the writer at once.
+        let ahead: String = reader.call("ahead", ()).await?;
+        assert_eq!(ahead, "1 made, 0 ended; 1 made, 1 ended");
         for (parts, at, given, passed) in [
             (12u32, NEVER, "Ok(120)", "Ok(120)"),
             (12, 4, r#"Err("no more")"#, r#"Err("broke at 4")"#),

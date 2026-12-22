@@ -1027,6 +1027,8 @@ impl Descriptor {
     /// comes in is a Stream like any other, which a function writes: it
     /// reads the component model's stream. One that goes out is read by a
     /// function that writes it there, which runs as a task of its own.
+    /// Before each item, that writes no bytes, which waits until the reader
+    /// wants more or left: so the item's own writer waits for that too.
     fn stream_code(&self, out: &mut String) {
         for k in 0..self.streams.len() {
             let error = self.stream_error(k as u32);
@@ -1064,6 +1066,9 @@ fn {stream_out}(own from: Stream<Bytes, {error}>, stream: U32, end: U32) -> Nil 
     __stream_drop_end{k}(end)
 }}
 fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil, {error}> {{
+    if int(await __stream_write{k}(stream, bytes(0))) % 16 != 0 {{
+        return Ok(nil)
+    }}
     for await item in from {{
         let part = item?
         var start = 0
@@ -1074,6 +1079,9 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
             if code % 16 != 0 {{
                 return Ok(nil)
             }}
+        }}
+        if int(await __stream_write{k}(stream, bytes(0))) % 16 != 0 {{
+            return Ok(nil)
         }}
     }}
     Ok(nil)
