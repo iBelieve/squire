@@ -576,7 +576,7 @@ expected_boot=(
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
     "wasm: shell ("
-    "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- shell-http, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
+    "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- shell-http, keyboard <- usb-keyboard, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
     "[init] spawned shell"
 )
 
@@ -1125,6 +1125,7 @@ bare_machine() {
         "[init] left out virtio-blk: the machine has no virtio-blk" \
         "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel" \
         "[init] left out virtio-net: the machine has no virtio-net" \
+        "[init] left out usb-keyboard: the machine has no usb" \
         "[init] shell-egress finished" \
         "[init] spawned shell" \
         "wasm: init finished"; do

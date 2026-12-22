@@ -193,6 +193,11 @@ impl Device {
     }
 }
 
+/// Whether `interface` is one that a device provides ([`Device::interface`]).
+pub(crate) fn is_a_device(interface: &str) -> bool {
+    [crate::DEVICE, crate::VIRTIO_DEVICE, crate::USB_HOST].contains(&interface)
+}
+
 /// The interfaces of the resources that `interface`, a device's (see
 /// [`Device::interface`]), hands out. A driver imports them too, and its
 /// link to the device covers them. Other interfaces have none.
