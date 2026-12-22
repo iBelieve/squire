@@ -2087,7 +2087,16 @@ fn without(value: &Value, path: &[&str]) -> Value {
             fields: record
                 .fields
                 .iter()
-                .map(|(f, v)| (f.clone(), if **f == **field { without(v, rest) } else { v.clone() }))
+                .map(|(f, v)| {
+                    (
+                        f.clone(),
+                        if **f == **field {
+                            without(v, rest)
+                        } else {
+                            v.clone()
+                        },
+                    )
+                })
                 .collect(),
             owns: record.owns,
         })),
@@ -2096,7 +2105,13 @@ fn without(value: &Value, path: &[&str]) -> Value {
                 .parts
                 .iter()
                 .enumerate()
-                .map(|(i, v)| if i.to_string() == **field { without(v, rest) } else { v.clone() })
+                .map(|(i, v)| {
+                    if i.to_string() == **field {
+                        without(v, rest)
+                    } else {
+                        v.clone()
+                    }
+                })
                 .collect(),
             owns: tuple.owns,
         })),

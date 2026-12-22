@@ -1,0 +1,183 @@
+// The virtio block driver, written in Squire: it moves sectors between a
+// virtio block device and whoever is linked to it, and nothing else. It
+// knows nothing of what is in the sectors: the store component does.
+//
+// Like the entropy driver (drivers/virtio-rng.sq), it is an ordinary
+// untrusted component: it gets the console and a virtio block device
+// (`device <- kernel virtio-blk`; its `use` line says the device is
+// `virtio:blk`, and the kernel links nothing else), and never sees a
+// register or an address. It serves `squire:block/block-device`
+// (system/block.sq) through its `provide` block.
+//
+// A request is a chain of up to three buffers on the device's one queue: a
+// header the device reads (what to do, and where), the data (the device
+// writes it for a read, reads it for a write), and a status byte the device
+// writes. The driver sends one request at a time.
+//
+// It sets the device up as it starts. If it cannot, it fails to start, and
+// is not restarted.
+package squire:virtio-blk@0.1.0
+use squire:virtio/Device for "virtio:blk"
+use squire:virtio/Dma
+
+// Feature bits (virtio 1.2, 5.2.3).
+let READ_ONLY = u64(1) << 5
+let FLUSH = u64(1) << 9
+
+// The size of its one queue: a request takes three descriptors.
+let QUEUE_SIZE = u16(8)
+
+let SECTOR = 512
+
+// The most sectors one call reads or writes: 64 KiB, the most a DMA buffer
+// holds.
+let MAX_SECTORS = 128
+
+// The header's size: the type (4 bytes), 4 reserved, the sector (8).
+let HEADER = 16
+
+// What a request asks for.
+enum Request {
+    // Read this many bytes.
+    Read(Int),
+    Write(Bytes),
+    Flush,
+}
+
+resource Disk {
+    queue: Queue,
+    sectors: U64,
+    read_only: Bool,
+    // Whether the device has a cache to flush. One without writes through.
+    can_flush: Bool,
+    // Its buffers, for the header, the status and the data. Empty while the
+    // queue has them.
+    var buffers: List<Buffer>,
+}
+
+let disk = open()?
+
+provide squire:block/BlockDevice {
+    fn sectors() -> Result<U64, Str> {
+        Ok(disk.sectors)
+    }
+
+    fn read_only() -> Result<Bool, Str> {
+        Ok(disk.read_only)
+    }
+
+    fn read(sector: U64, count: U32) -> Result<Bytes, Str> {
+        disk.check(sector, int(count))?
+        disk.request(sector, Read(int(count) * SECTOR))
+    }
+
+    fn write(sector: U64, data: Bytes) -> Result<Nil, Str> {
+        if data.len() % SECTOR != 0 {
+            return Err("writes are whole sectors")
+        }
+        disk.check(sector, data.len() / SECTOR)?
+        if disk.read_only {
+            return Err("the disk is read-only")
+        }
+        let _ = disk.request(sector, Write(data))?
+        Ok(nil)
+    }
+
+    fn flush() -> Result<Nil, Str> {
+        if disk.can_flush {
+            let _ = disk.request(u64(0), Flush)?
+        }
+        Ok(nil)
+    }
+}
+
+// Start the device: one queue, and the features the driver uses.
+fn open() -> Result<Disk, Str> {
+    let features = Device.features() & (READ_ONLY | FLUSH)
+    var queues = Device.start(features, [QUEUE_SIZE])?
+    let disk = Disk {
+        // The one queue asked for (if there were none, pop fails: a trap).
+        queue: queues.pop(),
+        sectors: capacity(),
+        read_only: features & READ_ONLY != u64(0),
+        can_flush: features & FLUSH != u64(0),
+        buffers: [Dma.allocate(u32(HEADER))?, Dma.allocate(u32(1))?, Dma.allocate(u32(MAX_SECTORS * SECTOR))?],
+    }
+    let access = if disk.read_only { ", read-only" } else { "" }
+    let cache = if disk.can_flush { "" } else { ", no flush (writes are durable at once)" }
+    print("virtio-blk driver ready: {disk.sectors / u64(2048)} MiB{access}{cache}")
+    Ok(disk)
+}
+
+// The disk's size in sectors, from its configuration (a 64-bit field read
+// in halves, again if it changed in between).
+fn capacity() -> U64 {
+    let generation = Device.config_generation()
+    let low = u64(Device.read_config(u32(0), u8(4)))
+    let high = u64(Device.read_config(u32(4), u8(4)))
+    if Device.config_generation() == generation { high << 32 | low } else { capacity() }
+}
+
+// Fail unless the disk has the `count` sectors from `sector`, and one
+// request can take them.
+fn Disk.check(self, sector: U64, count: Int) -> Result<Nil, Str> {
+    if count < 1 || count > MAX_SECTORS {
+        return Err("1 to {MAX_SECTORS} sectors at a time, not {count}")
+    }
+    if sector > self.sectors || u64(count) > self.sectors - sector {
+        return Err("{count} sectors from sector {sector} go past the end of the disk ({self.sectors} sectors)")
+    }
+    Ok(nil)
+}
+
+// Send one request, and wait for the device to be done with it: what it
+// read, or no bytes for the other kinds.
+fn Disk.request(self, sector: U64, request: Request) -> Result<Bytes, Str> {
+    // The type the device knows it by, and the size of its data.
+    let (kind, size) = match request {
+        Read(n) => (0, n),
+        Write(new) => (1, new.len()),
+        Flush => (4, 0),
+    }
+    var buffers = replace(self.buffers, [])
+    let data = buffers.pop()
+    let status = buffers.pop()
+    let header = buffers.pop()
+
+    var head = bytes(HEADER)
+    head.set_le(0, u32(kind))
+    head.set_le(8, sector)
+    header.write(u32(0), head)
+    status.write(u32(0), bytes([u8(0xff)]))
+    match request {
+        Write(new) => data.write(u32(0), new),
+        _ => {}
+    }
+
+    var chain = [Part { buffer: header, len: u32(HEADER), device_writes: false }]
+    // A flush has no data, so its chain leaves that buffer out.
+    var unused: List<Buffer> = []
+    if size > 0 {
+        let device_writes = match request { Read(_) => true, _ => false }
+        chain.push(Part { buffer: data, len: u32(size), device_writes: device_writes })
+    } else {
+        unused.push(data)
+    }
+    chain.push(Part { buffer: status, len: u32(1), device_writes: true })
+    let _ = self.queue.submit(chain)
+
+    // The buffers come back in the chain's order.
+    let used = self.queue.wait()
+    var back = used.buffers
+    let status_back = back.pop()
+    let data_back = if size > 0 { back.pop() } else { unused.pop() }
+    let code = int(status_back.read(u32(0), u32(1))[0])
+    let result = match (code, request) {
+        (0, Read(n)) => Ok(data_back.read(u32(0), u32(n))),
+        (0, _) => Ok(bytes(0)),
+        (2, _) => Err("the disk does not support that"),
+        _ => Err("the disk failed (status {code})"),
+    }
+    self.buffers = [back.pop(), status_back, data_back]
+    result
+}

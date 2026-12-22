@@ -45,7 +45,6 @@ components=(
     lang=system/lang.wasm
     shell=system/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
-    virtio-blk=drivers/virtio-blk.wasm
     store=system/store.wasm
     wasi-adapter=system/wasi.wasm
 )
@@ -121,6 +120,7 @@ squire_files=(
     apps/ping.wasm=apps/ping.sq
     services/pong.wasm=components/pong.sq
     drivers/virtio-rng.wasm=drivers/virtio-rng.sq
+    drivers/virtio-blk.wasm=drivers/virtio-blk.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")

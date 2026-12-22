@@ -478,7 +478,10 @@ static CODES: &[Code] = &[
         name: "resource-moved",
         title: "a resource used after it moved",
         explain: "A resource has one owner. let, a return, a field or an own parameter moves it, and the old\n\
-                  name cannot be used after that. Lend it (a plain parameter) to keep it.",
+                  name cannot be used after that. Lend it (a plain parameter) to keep it. A resource also\n\
+                  moves out of a field of a record you own, which moves the record: read its other fields\n\
+                  first.\n\n\
+                  let n = used.written; let back = used.buffers",
         patterns: &[
             "was moved on line",
             "is moved inside a loop",
