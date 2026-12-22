@@ -521,7 +521,7 @@ impl FnGen {
         Ok(())
     }
 
-    /// Take apart the tuple in the local `s` (of type `ty`) for a top-level
+    /// Take apart the tuple or record in the local `s` (of type `ty`) for a top-level
     /// `let`: the parts `pattern` names, in locals, go in `named`, and
     /// those holding resources that it does not name in `unbound`.
     fn unpack_top<'p>(
@@ -538,22 +538,17 @@ impl FnGen {
             Pattern::Bind(name) => named.push((name, s, ty.clone())),
             Pattern::Any if c.checker.affine(ty) => unbound.push((s, ty.clone())),
             Pattern::Any => {}
-            Pattern::Tuple(parts) => {
+            pattern => {
                 let Lowered::Record { ty: st, fields } = c.lower(ty) else {
-                    return Err(format!("a {ty} is not a tuple"));
+                    return Err(format!("a {ty} does not come apart"));
                 };
-                for (i, (part, (_, part_ty))) in parts.iter().zip(fields).enumerate() {
-                    let local = self.local(c.val(&part_ty));
-                    self.emit(I::LocalGet(s));
-                    self.emit(I::StructGet {
-                        struct_type_index: st,
-                        field_index: i as u32,
-                    });
+                for (i, (part, (_, part_ty))) in inner_patterns(pattern, &fields).zip(&fields).enumerate() {
+                    let local = self.local(c.val(part_ty));
+                    self.get_field(s, st, i);
                     self.emit(I::LocalSet(local));
-                    self.unpack_top(c, part, local, &part_ty, named, unbound)?;
+                    self.unpack_top(c, part, local, part_ty, named, unbound)?;
                 }
             }
-            _ => return Err("a let takes a tuple apart only into names and _".into()),
         }
         Ok(())
     }
@@ -1136,7 +1131,7 @@ impl FnGen {
                 }
                 StmtKind::Unpack(pattern, value) => {
                     let ty = self.ty(c, value);
-                    for (name, site, ty) in parts_of(pattern, &ty) {
+                    for (name, site, ty) in parts_of(c, pattern, &ty) {
                         if c.boxed.contains(&site) {
                             self.new_box(c, name, &ty, Some(site));
                         }
@@ -2865,16 +2860,35 @@ fn case_fields(
     Err(format!("{ty} has no case {name} with named fields"))
 }
 
-/// The names a `let`'s tuple pattern binds, each with its site and the
-/// type of the part it names, in a tuple of type `ty`.
-fn parts_of<'p>(pattern: &'p Pattern, ty: &Ty) -> Vec<(&'p Rc<str>, usize, Ty)> {
-    match (pattern, ty) {
-        (Pattern::Bind(name), ty) => vec![(name, key(pattern), ty.clone())],
-        (Pattern::Tuple(parts), Ty::Tuple(tys)) => parts
-            .iter()
-            .zip(tys.iter())
-            .flat_map(|(p, t)| parts_of(p, t))
+/// The names the pattern of a `let` binds, each with its site and the type
+/// of the part it names, in a value of type `ty`.
+fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Vec<(&'p Rc<str>, usize, Ty)> {
+    match pattern {
+        Pattern::Bind(name) => return vec![(name, key(pattern), ty.clone())],
+        Pattern::Any => return Vec::new(),
+        _ => {}
+    }
+    match c.lower(ty) {
+        Lowered::Record { fields, .. } => inner_patterns(pattern, &fields)
+            .zip(&fields)
+            .flat_map(|(p, (_, ty))| parts_of(c, p, ty))
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The pattern within a `let`'s `pattern` for each of `fields`, those of the
+/// tuple or record it takes apart.
+fn inner_patterns<'p>(
+    pattern: &'p Pattern,
+    fields: &[(Rc<str>, Ty)],
+) -> Box<dyn Iterator<Item = &'p Pattern> + 'p> {
+    match pattern {
+        Pattern::Tuple(parts) => Box::new(parts.iter()),
+        Pattern::Fields(pattern) => {
+            let fields: Vec<Rc<str>> = fields.iter().map(|(f, _)| f.clone()).collect();
+            Box::new(fields.into_iter().map(|f| pattern.field(&f)))
+        }
+        _ => Box::new(std::iter::empty()),
     }
 }

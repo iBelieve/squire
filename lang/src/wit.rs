@@ -548,19 +548,55 @@ fn package_file_in(
         let (mut desc, names) = describe_as(&resolve, world, source.clone(), &aliases, true)?;
         desc.defined = exports.type_names();
         cases_keep_their_fields(&program, &desc)?;
-        // A provide block for another package's interface has its functions, no
-        // more.
+        // A provide block for another package's interface has its functions
+        // and resources, no more.
         for block in exports.interfaces.iter().filter(|b| served.contains_key(&b.name)) {
-            for (f, line) in &block.fns {
-                let known = desc.exports.iter().any(|func| {
+            let funcs = || {
+                desc.exports.iter().filter(|func| {
                     func.interface.as_deref().map(type_name).as_deref() == Some(block.name.as_str())
-                        && func.name == *f
-                });
-                if !known {
+                })
+            };
+            let unknown = |line: u32, what: String| {
+                Err(format!(
+                    "line {line}: {} has no {what}: a provide block for it defines what its contract has",
+                    block.name
+                ))
+            };
+            for (f, line) in &block.fns {
+                if !funcs().any(|func| func.kind == FuncKind::Free && func.name == *f) {
+                    return unknown(*line, format!("function {f}"));
+                }
+            }
+            let module = format!("[export]{}", served[&block.name]);
+            let resources: Vec<&str> = names
+                .resources
+                .iter()
+                .filter(|r| r.module == module)
+                .map(|r| desc.types[r.index as usize].name())
+                .collect();
+            for resource in &resources {
+                if !exports.types_of(&block.name).any(|(ty, _)| ty == *resource) {
                     return Err(format!(
-                        "line {line}: {} has no function {f}: a provide block for it defines what its contract has",
-                        block.name
+                        "line {}: {} hands out a {resource}, so its provide block has to say what one is: class {resource} {{ ... }}, or resource {resource} {{ ... }}",
+                        block.line, block.name
                     ));
+                }
+            }
+            for (ty, line) in exports.types_of(&block.name) {
+                if !resources.contains(&ty) {
+                    return unknown(line, format!("resource {ty}"));
+                }
+            }
+            for (ty, f, line) in &block.methods {
+                let full = format!("{ty}.{f}");
+                // A resource's own drop is not the contract's.
+                let its_drop = f == "drop"
+                    && program.stmts.iter().any(|s| {
+                        matches!(&s.kind, StmtKind::Type(def)
+                            if *def.name == **ty && matches!(def.body, TypeBody::Resource(_)))
+                    });
+                if !its_drop && !funcs().any(|func| func.squire_name(&desc) == full) {
+                    return unknown(*line, format!("function {full}"));
                 }
             }
         }

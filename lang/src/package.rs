@@ -1389,11 +1389,16 @@ impl Names<'_, '_> {
         }
     }
 
-    /// The globals a top-level `let (a, b) = ...` defines.
+    /// The globals a top-level `let (a, b) = ...` defines, and the records it
+    /// names.
     fn unpacked(&mut self, pattern: &mut Pattern) {
         match pattern {
             Pattern::Bind(name) => self.global(name),
             Pattern::Tuple(parts) => parts.iter_mut().for_each(|p| self.unpacked(p)),
+            Pattern::Fields(FieldsPattern { name, fields, .. }) => {
+                self.braced(name);
+                fields.iter_mut().for_each(|(_, p)| self.unpacked(p));
+            }
             _ => {}
         }
     }
@@ -1530,7 +1535,7 @@ impl Names<'_, '_> {
             }
             StmtKind::Unpack(pattern, value) => {
                 self.expr(value);
-                pattern.names().into_iter().for_each(|name| self.define(name));
+                self.pattern(pattern);
             }
             StmtKind::Fn(def) => self.function(fresh(def), Named::Locally),
             StmtKind::Assign(target, _, value) => {
@@ -2410,6 +2415,16 @@ mod tests {
                 "{found:#?}"
             );
         }
+        // A let or a for that takes a record apart uses its name, in a
+        // module's top level too.
+        let main = format!(
+            "use @/a/{{sum, x}}\nuse @/b/On as Lit\nlet Lit {{ x: here }} = Lit.new()\nfor Lit {{ x: at }} in [Lit.new()] {{ print(at, here, sum(), x) }}\n{RUN}"
+        );
+        let a = "use @/b/On\nlet On { x: one } = On.new()\npub let x = one + 1\npub fn sum() -> Int {\n    let On { x: y } = On.new()\n    x + y + one\n}\n";
+        assert_eq!(
+            errors(&[("p/main.sq", &main), ("p/a.sq", a), ("p/b.sq", on)]),
+            Vec::<String>::new()
+        );
         // A module's own type and case cannot share one either.
         let found = one(
             "use @/a/f\nprint(f())",

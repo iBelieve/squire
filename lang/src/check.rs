@@ -111,7 +111,7 @@ pub enum Shown {
     Value(String),
     /// A global was defined with this type.
     Defined(Rc<str>, String),
-    /// Globals were defined with these types, by taking a tuple apart.
+    /// Globals were defined with these types, by taking a value apart.
     DefinedAll(Vec<(Rc<str>, String)>),
     /// Something else to say: `record Point`.
     Note(String),
@@ -4851,6 +4851,7 @@ impl Checker {
                 if !lends {
                     self.consume(value, &ty)?;
                 }
+                self.always_fits(pattern)?;
                 self.pattern(pattern, &ty)?;
                 if lends && let Some(scope) = self.scopes.last_mut() {
                     for name in pattern.names() {
@@ -6063,6 +6064,25 @@ impl Checker {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Fail if the pattern of a `let` or a `for` names a case: a value may be
+    /// another.
+    fn always_fits(&self, pattern: &Pattern) -> Checked<()> {
+        match pattern {
+            Pattern::Tuple(parts) => parts.iter().try_for_each(|p| self.always_fits(p)),
+            Pattern::Fields(FieldsPattern { name, fields, .. }) => {
+                if self.type_info(name).is_none()
+                    && let Some(owner) = self.case_type(name)
+                {
+                    return Err(format!(
+                        "{name} is a case, and let and for take apart only what always fits, a record or a tuple: match on the {owner}"
+                    ));
+                }
+                fields.iter().try_for_each(|(_, p)| self.always_fits(p))
+            }
+            _ => Ok(()),
         }
     }
 

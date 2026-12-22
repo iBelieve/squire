@@ -219,3 +219,87 @@ seen.insert(At { name: "a", row: 2 }, 20)
 seen.insert(Root, 30)
 print(seen.get(At { name: "a", row: 1 }), seen.get(At { row: 1, name: "b" }), seen.get(Root))
 print(At { row: 1, name: "a" }.hash(), At { row: 1, name: "a" }.hash() == At { row: 2, name: "a" }.hash(), Id(3).hash())
+---
+// let and for take a record apart as they do a tuple, and one inside the
+// other. At the top level the names are the program's.
+record Point { x: Int, y: Int }
+record Line { from: Point, to: Point, name: Str }
+record Pair<A, B> { first: A, second: B }
+let line = Line { to: Point { x: 3, y: 4 }, from: Point { x: 1, y: 2 }, name: "l" }
+let Line { from: start, to: Point { x, y: up }, .. } = line
+print(start, x, up)
+let (n, Pair { second, first: (_, inner) }) = (7, Pair { first: (1, "in"), second: [x] })
+print(n, second, inner)
+fn shown() -> Str { "{x} {inner}" }
+print(shown())
+fn length(line: Line) -> Int {
+    let Line { from: Point { x, y }, to, name: _ } = line
+    (to.x - x) * (to.x - x) + (to.y - y) * (to.y - y)
+}
+print(length(line))
+for Point { x, y } in [start, Point { x: 5, y: 6 }] {
+    print(x * y)
+}
+for (i, Line { name, from: Point { x, .. }, .. }) in [line, line].iter().enumerate() {
+    if i == 1 { continue }
+    print(i, name, x)
+}
+for Pair { first, .. } in [1, 2].iter().map(fn(n) { Pair { first: n * 10, second: "" } }) {
+    print(first)
+}
+// A closure keeps the names it uses.
+fn adders(ps: List<Point>) -> List<fn(Int) -> Int> {
+    var out = []
+    for Point { x, .. } in ps {
+        out.push(fn(n) { n + x })
+    }
+    let Point { x, y } = ps[0]
+    out.push(fn(n) { (n + x) * y })
+    out
+}
+for add in adders([start, Point { x: 40, y: 0 }]) { print(add(1)) }
+---
+// A let that takes a record's resources drops what it does not name at
+// once; what it names ends with the block. Each time, the last first.
+resource File { name: Str }
+fn File.drop(self) { print("closed {self.name}") }
+fn file(name: Str) -> File { File { name: name } }
+record Copy { from: File, to: File, log: File, size: Int }
+fn copy(own c: Copy) {
+    let Copy { to, size, .. } = c
+    print("{size} to {to.name}")
+}
+fn make(n: Str) -> Copy { Copy { from: file(n + ".from"), to: file(n + ".to"), log: file(n + ".log"), size: 3 } }
+copy(make("a"))
+fn both() {
+    let Copy { log, from, to: _, size: _ } = make("b")
+    print(from.name, log.name)
+}
+both()
+// One lent lends its fields.
+fn look(c: Copy) -> Int {
+    let Copy { from, size, .. } = c
+    print("looks at {from.name}")
+    size
+}
+{
+    let c = make("c")
+    print(look(c))
+    print("end of the block")
+}
+fn all(cs: List<Copy>) {
+    for Copy { to, .. } in cs { print("sees {to.name}") }
+}
+all([make("d")])
+let Copy { from: kept, .. } = make("e")
+print("kept {kept.name}")
+---
+// The names last over a wait.
+record Point { x: Int, y: Int }
+fn later(n: Int) -> Int { await yield_now(); n }
+fn sum(p: Point) -> Int {
+    let Point { x, y } = Point { x: await later(p.x), y: p.y }
+    let more = await later(10)
+    x + y + more
+}
+print(await sum(Point { x: 1, y: 2 }))
