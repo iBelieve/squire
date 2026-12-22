@@ -44,3 +44,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
+
+## Raspberry Pi
+
+- Ethernet: receive multicast. The controller drops it now, which IPv6 and finding machines by name (mDNS) need.
+- The log over the network: say who may read it and restart the machine. With `log-to-network` and `restart-from-network`, anyone on the same network can.
+- Keep the end of the log over a restart. After a crash or a hang it is lost, unless `tools/pi-log.py` was running.
