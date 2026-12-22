@@ -20,15 +20,6 @@ interface link {
   receive: func(timeout-ns: u64) -> result<list<list<u8>>, string>;
 }
 
-/// A network driver: drives a virtio network card the kernel gives it,
-/// and serves its frames.
-world driver {
-  import squire:console/console@0.1.0;
-  @external-id("virtio:net")
-  import squire:virtio/device@0.1.0;
-  export link;
-}
-
 /// TCP and UDP over IPv4, as the network stack serves them.
 ///
 /// The stack serves all its callers, one call at a time. So no call holds

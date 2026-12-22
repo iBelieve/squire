@@ -13,7 +13,6 @@ members = [
     "components/wasi-adapter",
     "drivers/pl011",
     "drivers/virtio-blk",
-    "drivers/virtio-net",
     "components/netstack",
     "components/egress",
     "crates/http",

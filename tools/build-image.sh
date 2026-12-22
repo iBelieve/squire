@@ -38,7 +38,6 @@ components=(
     init=system/init.wasm
     beat=apps/beat.wasm
     pl011=drivers/pl011.wasm
-    virtio-net=drivers/virtio-net.wasm
     netstack=services/netstack.wasm
     egress=services/egress.wasm
     fetch=apps/fetch.wasm
@@ -121,6 +120,7 @@ squire_files=(
     apps/ping.wasm=apps/ping.sq
     services/pong.wasm=components/pong.sq
     drivers/virtio-rng.wasm=drivers/virtio-rng.sq
+    drivers/virtio-net.wasm=drivers/virtio-net.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
