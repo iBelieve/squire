@@ -155,6 +155,42 @@ end
 closing b
 closing a
 ---
+took 1.a, 7
+closing 1.a
+closing 1.b
+closing 2.b
+closing 2.a
+2.a
+shut 3.a
+closing 3.a
+after shut
+closing 3.c
+closing 3.b
+closing 4.2
+popped
+closing 4.1
+closing 4.0
+none
+closing 5.a
+shut 6.a
+closing 6.a
+closing 6.b
+replaced 7
+closing 7.b
+closing 7.a
+shut loop 0.a
+closing loop 0.a
+closing loop 0.b
+shut loop 1.a
+closing loop 1.a
+closing loop 1.b
+closing 8.1
+closing 8.0
+8.1
+closing 9.b
+9.b
+closing 9.a
+---
 0 break 1
 closing break 1
 after
@@ -165,3 +201,8 @@ after
 closing break 9
 closing return 2
 2
+---
+none
+closing rest
+none
+true

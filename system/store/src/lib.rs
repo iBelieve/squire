@@ -16,7 +16,7 @@ wit_bindgen::generate!({
     path: [
         "../../wit/console.wit",
         "../../wit/virtio.wit",
-        "../../wit/block.wit",
+        "../../wit/gen/squire-block.wit",
         "../../wit/storage.wit",
     ],
     world: "squire:storage/store",

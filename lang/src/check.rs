@@ -373,9 +373,32 @@ struct Local {
     uses_lent: Option<Rc<str>>,
 }
 
-/// What was moved: each variable, by its scope's depth and name, with
-/// the line that moved it.
-type Moved = HashMap<(usize, Rc<str>), Pos>;
+/// What was moved: each variable, by its scope's depth and name.
+type Moved = HashMap<(usize, Rc<str>), Move>;
+
+/// A move of a variable (or of a field of it).
+#[derive(Clone)]
+struct Move {
+    pos: Pos,
+    /// What moved, if its type was not all known yet (like `None`'s): it is
+    /// a move only if that turns out to be a resource.
+    unsure: Option<Ty>,
+}
+
+impl Move {
+    fn at(pos: Pos) -> Move {
+        Move { pos, unsure: None }
+    }
+}
+
+/// Add `more` to what was moved: a sure move stays one.
+fn add_moves(moved: &mut Moved, more: impl IntoIterator<Item = ((usize, Rc<str>), Move)>) {
+    for (key, new) in more {
+        if new.unsure.is_none() || !moved.contains_key(&key) {
+            moved.insert(key, new);
+        }
+    }
+}
 
 /// What a loop being checked moves.
 struct LoopMoves {
@@ -629,6 +652,10 @@ pub struct Checker {
     /// Lent variables moved while their type was still unknown, with the
     /// line: once the statement is checked, none may be a resource.
     lent_moves: Vec<(Ty, Rc<str>, Pos, Option<Lender>)>,
+    /// Uses of what may have moved ([`Move::unsure`]), with the error each
+    /// is if that type turns out to be a resource, once the statement is
+    /// checked.
+    unsure_uses: Vec<(Ty, Pos, String)>,
     /// The places lent to the match arms being checked, as a variable and
     /// its fields: `self.file`.
     lent_places: Vec<(Path, &'static str)>,
@@ -877,6 +904,7 @@ impl Checker {
         self.class_args.clear();
         self.copies.clear();
         self.lent_moves.clear();
+        self.unsure_uses.clear();
         self.lent_fns.clear();
         self.last_fn_lent = None;
         self.loops_moved.clear();
@@ -1176,6 +1204,7 @@ impl Checker {
         self.moved.clear();
         self.diverges = false;
         self.lent_moves.clear();
+        self.unsure_uses.clear();
         self.lent_fns.clear();
         self.last_fn_lent = None;
         self.loops_moved.clear();
@@ -2412,8 +2441,17 @@ impl Checker {
     }
 
     fn var(&mut self, name: &str) -> Checked<Ty> {
+        if let Some((depth, _)) = self.local_at(name)
+            && let Some(Move {
+                pos,
+                unsure: Some(ty),
+            }) = self.moved.get(&(depth, Rc::from(name))).cloned()
+        {
+            self.unsure_uses.push((ty, self.pos, moved_error(name, pos)));
+        }
         if let Some((depth, local)) = self.local_at(name) {
-            if let Some(&Pos { line, .. }) = self.moved.get(&(depth, Rc::from(name))) {
+            if let Some(Move { pos, unsure: None }) = self.moved.get(&(depth, Rc::from(name))) {
+                let line = pos.line;
                 if matches!(self.resolve(&local.ty), Ty::Iter(..)) {
                     return Err(format!(
                         "{name} is an Iter, and line {line} used it: an Iter is used once, so make another"
@@ -2426,7 +2464,7 @@ impl Checker {
                         "{name} was moved on line {line}, so it cannot be used after that: to keep using it, move a copy there: {}",
                         copy.copy(name)
                     ),
-                    None => format!("{name} was moved on line {line}, so it cannot be used after that"),
+                    None => moved_error(name, *pos),
                 });
             }
             if self.fns.last().is_some_and(|f| depth < f.base) && self.affine(&local.ty) {
@@ -2441,7 +2479,7 @@ impl Checker {
                         "a function cannot capture the Iter {name}: use it where it is made"
                     ));
                 }
-                self.moved.insert((depth, Rc::from(name)), self.pos);
+                self.moved.insert((depth, Rc::from(name)), Move::at(self.pos));
             }
             // A function using a variable from around it: its list
             // cannot move out of it any more.
@@ -3890,6 +3928,7 @@ impl Checker {
                 "this function uses {lent}, a list lent to the function around it, so it cannot be kept or given a second name: copy the list first (let copy = list({lent})) and use the copy in it"
             ));
         }
+        self.maybe_moved(expr, ty);
         if !self.affine(ty)
             && let Some(kind) = self.list_like(expr, ty)
         {
@@ -3923,14 +3962,73 @@ impl Checker {
                     return Err(lent_error(name));
                 }
                 self.not_lent_place(Some((name.clone(), Vec::new())), "moved")?;
-                self.moved.insert((depth, name.clone()), self.pos);
+                self.moved.insert((depth, name.clone()), Move::at(self.pos));
                 Ok(())
+            }
+            // Out of a record (or tuple) the code owns: that is done with
+            // too, and what else it holds drops when its scope ends.
+            Expr::Field(base, _) if let Some(base_ty) = self.owned_record(base) => {
+                self.consume(base, &base_ty)
             }
             Expr::Field(_, field) => Err(format!(
                 "a resource cannot be moved out of its field (.{field}): lend it, like x.{field}.f()"
             )),
             Expr::Index(..) => Err("a resource cannot be moved out of a list".into()),
             _ => Ok(()),
+        }
+    }
+
+    /// `expr`, of type `ty`, is moved. If that type is not all known yet
+    /// and may turn out to be a resource, the variable it is in may be done
+    /// with: note that, to check its later uses once the type is known.
+    fn maybe_moved(&mut self, expr: &Expr, ty: &Ty) {
+        if self.affine(ty) {
+            return;
+        }
+        let ty = self.resolve_deep(ty);
+        if !ty.has_vars() {
+            return;
+        }
+        if let Expr::Field(base, _) = expr
+            && self.owned_record(base).is_none()
+        {
+            return;
+        }
+        if let Expr::Var(_) | Expr::Field(..) = expr
+            && let Some((root, _)) = place_path(expr)
+            && let Some((depth, local)) = self.local_at(&root)
+            && !local.lent
+        {
+            let unsure = Move {
+                pos: self.pos,
+                unsure: Some(ty),
+            };
+            self.moved.entry((depth, root)).or_insert(unsure);
+        }
+    }
+
+    /// The type of the place `expr`, if it is a record or a tuple that the
+    /// code being checked owns: a local variable not lent to it, or a field
+    /// of one that is records all the way.
+    fn owned_record(&mut self, expr: &Expr) -> Option<Ty> {
+        let ty = match expr {
+            Expr::Var(name) => match self.local_at(name) {
+                Some((_, local)) if !local.lent => local.ty.clone(),
+                _ => return None,
+            },
+            Expr::Field(base, field) => {
+                let base = self.owned_record(base)?;
+                self.field_of(&base, field).ok()?
+            }
+            _ => return None,
+        };
+        match self.concrete(&ty) {
+            Ty::Tuple(_) => Some(ty),
+            Ty::Named(name, _) => self
+                .type_info(&name)
+                .is_some_and(|info| !info.class)
+                .then_some(ty),
+            _ => None,
         }
     }
 
@@ -4062,6 +4160,12 @@ impl Checker {
                 return Err(lent_list_error(&name, &name, lender, kind, &name));
             }
         }
+        for (ty, pos, error) in std::mem::take(&mut self.unsure_uses) {
+            if self.affine(&ty) {
+                self.pos = pos;
+                return Err(error);
+            }
+        }
         for (ty, name, line) in std::mem::take(&mut self.copies) {
             if self.affine(&ty) {
                 self.pos = line;
@@ -4106,7 +4210,7 @@ impl Checker {
         mut branch: impl FnMut(&mut Self, usize) -> Checked<T>,
     ) -> Checked<Vec<T>> {
         let before = self.moved.clone();
-        let mut after: Option<HashMap<(usize, Rc<str>), Pos>> = None;
+        let mut after: Option<Moved> = None;
         let mut all_diverge = count > 0;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
@@ -4120,7 +4224,7 @@ impl Checker {
             let moved = std::mem::take(&mut self.moved);
             match &mut after {
                 None => after = Some(moved),
-                Some(after) => after.extend(moved),
+                Some(after) => add_moves(after, moved),
             }
         }
         self.moved = after.unwrap_or(before);
@@ -4155,7 +4259,7 @@ impl Checker {
         // more, as just checked).
         self.moved = at_breaks;
         if !endless {
-            self.moved.extend(before);
+            add_moves(&mut self.moved, before);
         }
         self.diverges = false;
         Ok(())
@@ -4165,13 +4269,26 @@ impl Checker {
     /// was moved since `before`, the loop's start: the next time round
     /// would move it again.
     fn not_moved_again(&mut self, outside: usize, before: &Moved) -> Checked<()> {
-        let again = self
+        let again: Vec<(Rc<str>, Move)> = self
             .moved
             .iter()
-            .find(|(key, _)| key.0 < outside && !before.contains_key(*key))
-            .map(|((_, name), line)| (name.clone(), *line));
-        if let Some((name, line)) = again {
-            self.pos = line;
+            .filter(|(key, new)| {
+                key.0 < outside
+                    && before
+                        .get(*key)
+                        .is_none_or(|old| old.unsure.is_some() && new.unsure.is_none())
+            })
+            .map(|((_, name), new)| (name.clone(), new.clone()))
+            .collect();
+        for (name, Move { pos, unsure }) in again {
+            let error = format!(
+                "{name} is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
+            );
+            if let Some(ty) = unsure {
+                self.unsure_uses.push((ty, pos, error));
+                continue;
+            }
+            self.pos = pos;
             if self
                 .local_at(&name)
                 .is_some_and(|(_, local)| matches!(self.resolve(&local.ty), Ty::Iter(..)))
@@ -4180,9 +4297,7 @@ impl Checker {
                     "{name} is an Iter, used once, so a loop cannot use it: make it inside the loop"
                 ));
             }
-            return Err(format!(
-                "{name} is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
-            ));
+            return Err(error);
         }
         Ok(())
     }
@@ -4578,7 +4693,7 @@ impl Checker {
                         kind.copy(root)
                     ));
                 }
-                self.moved.insert((depth, root.clone()), self.pos);
+                self.moved.insert((depth, root.clone()), Move::at(self.pos));
                 return Ok(());
             }
         }
@@ -4889,8 +5004,10 @@ impl Checker {
                     }
                 } else if let Some(this) = self.loops_moved.last_mut() {
                     let outside = this.outside;
-                    this.at_breaks
-                        .extend(moved.into_iter().filter(|((depth, _), _)| *depth < outside));
+                    add_moves(
+                        &mut this.at_breaks,
+                        moved.into_iter().filter(|((depth, _), _)| *depth < outside),
+                    );
                 }
                 self.diverges = true;
                 Ok(self.fresh())
@@ -6496,9 +6613,16 @@ impl Checker {
             return Ok(());
         };
         match self.local_at(&root) {
-            Some((depth, _)) if self.moved.contains_key(&(depth, root.clone())) => Err(format!(
-                "{root} is moved into a place inside itself: a resource cannot hold itself"
-            )),
+            Some((depth, _))
+                if self
+                    .moved
+                    .get(&(depth, root.clone()))
+                    .is_some_and(|m| m.unsure.is_none()) =>
+            {
+                Err(format!(
+                    "{root} is moved into a place inside itself: a resource cannot hold itself"
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -6641,6 +6765,14 @@ fn root_var(expr: &Expr) -> Option<&Rc<str>> {
         Expr::Field(base, _) => root_var(base),
         _ => None,
     }
+}
+
+/// `name` is used after the move at `pos`.
+fn moved_error(name: &str, pos: Pos) -> String {
+    format!(
+        "{name} was moved on line {}, so it cannot be used after that",
+        pos.line
+    )
 }
 
 fn lent_error(name: &str) -> String {

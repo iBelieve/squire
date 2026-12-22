@@ -1,0 +1,170 @@
+// The virtio network driver, written in Squire: an ordinary untrusted
+// component, like the entropy driver (the network milestone).
+//
+// All it gets from the kernel is the console to log on and a virtio
+// network card, which init's graph links to it (`device <- kernel
+// virtio-net`; its `use` line says the import is for `virtio:net`, and the
+// kernel links nothing else). As with every virtio driver, the kernel owns
+// the card's queues and the memory it reads and writes: the driver hands it
+// buffers by handle, and never sees an address. With that it serves
+// `squire:ethernet/link` (system/ethernet.sq): Ethernet frames in and out,
+// for the network stack (components/netstack).
+//
+// The card has a receive queue, which the driver keeps full of empty
+// buffers for the card to fill, and a transmit queue, which takes a buffer
+// per frame. Every frame, both ways, starts with a virtio-net header. The
+// driver asks for no offloads, so the header it sends is all zeros.
+//
+// It sets the card up as it starts: its top-level code runs before anyone
+// can call it (wit/lifecycle.wit), and a `?` that gets an error there fails
+// the start.
+package squire:virtio-net@0.1.0
+use squire:virtio/Device for "virtio:net"
+use squire:virtio/Dma
+
+// Feature bit: the card has a MAC address in its configuration.
+let F_MAC = u64(1) << 5
+
+// Each queue's size, and how many buffers the driver gives each.
+let QUEUE_SIZE = 16
+
+// The virtio-net header in front of every frame (virtio 1.2, 5.1.6): 12
+// bytes, since virtio 1.0 always has `num_buffers`.
+let HEADER = 12
+
+// The largest frame: 1500 bytes of payload and a 14-byte Ethernet header.
+let MAX_FRAME = 1514
+
+// The smallest: an Ethernet header.
+let MIN_FRAME = 14
+
+// A buffer holds a header and the largest frame.
+let BUFFER = u32(HEADER + MAX_FRAME)
+
+// The longest `receive` waits, whatever it is asked, and the longest
+// `send` waits for a buffer.
+let MAX_WAIT_NS = u64(100_000_000)
+
+// The card's queues: queue 0 receives, queue 1 transmits.
+var queues = start()?
+let transmitting = queues.pop()
+let receiving = queues.pop()
+
+let mac_address = read_mac()
+
+// Transmit buffers allocated so far, at most `QUEUE_SIZE`: the card has
+// them, or is done with them and they wait in its queue for `free_buffer`.
+var allocated = 0
+
+for _ in 0..QUEUE_SIZE {
+    give_for_receiving(Dma.allocate(BUFFER)?)
+}
+print("virtio-net driver ready: MAC {mac_text()}, queues of {QUEUE_SIZE}")
+
+provide squire:ethernet/Link {
+    fn mac() -> Result<Bytes, Str> {
+        Ok(mac_address)
+    }
+
+    fn send(frame: Bytes) -> Result<Nil, Str> {
+        let size = frame.len()
+        if size < MIN_FRAME || size > MAX_FRAME {
+            return Err("a frame is {MIN_FRAME} to {MAX_FRAME} bytes, not {size}")
+        }
+        let buffer = free_buffer()?
+        // The kernel made the buffer all zeros and nothing writes its
+        // first bytes, so the header is there already.
+        buffer.write(u32(HEADER), frame)
+        let _ = transmitting.submit([Part { buffer: buffer, len: u32(HEADER + size), device_writes: false }])
+        Ok(nil)
+    }
+
+    fn receive(timeout_ns: U64) -> Result<List<Bytes>, Str> {
+        let frames = arrived()
+        if frames.len() > 0 {
+            return Ok(frames)
+        }
+        match receiving.wait_up_to(min(timeout_ns, MAX_WAIT_NS)) {
+            Some(used) => Ok(frame_in(used) + arrived()),
+            None => Ok([]),
+        }
+    }
+}
+
+// Start the card, with a receive and a transmit queue.
+fn start() -> Result<List<Queue>, Str> {
+    if Device.features() & F_MAC == u64(0) {
+        return Err("the network card has no MAC address")
+    }
+    Device.start(F_MAC, [u16(QUEUE_SIZE), u16(QUEUE_SIZE)])
+}
+
+// The card's MAC address: the first 6 bytes of its configuration.
+fn read_mac() -> Bytes {
+    var address = bytes(0)
+    for i in 0..6 {
+        address.push(u8(Device.read_config(u32(i), u8(1))))
+    }
+    address
+}
+
+fn mac_text() -> Str {
+    list(mac_address).iter().map(fn(b) { b.hex() }).to_list().join(":")
+}
+
+// A buffer to send a frame in: one the card is done with, or a new one, or
+// if it has all there may be, the next it is done with.
+fn free_buffer() -> Result<Buffer, Str> {
+    match transmitting.poll() {
+        Some(used) => { return Ok(buffer_of(used)) }
+        None => {}
+    }
+    if allocated < QUEUE_SIZE {
+        let buffer = Dma.allocate(BUFFER)?
+        allocated += 1
+        return Ok(buffer)
+    }
+    match transmitting.wait_up_to(MAX_WAIT_NS) {
+        Some(used) => Ok(buffer_of(used)),
+        None => Err("the network card is not sending"),
+    }
+}
+
+// The buffer of a chain: the driver submits them one buffer long.
+fn buffer_of(own used: Used) -> Buffer {
+    var buffers = used.buffers
+    buffers.pop()
+}
+
+// The frames that have arrived, oldest first, without waiting: at most a
+// queue of them, since the card can fill a buffer again as soon as it gets
+// it back, and a flood of frames would keep a call here for good.
+fn arrived() -> List<Bytes> {
+    var frames = []
+    for _ in 0..QUEUE_SIZE {
+        match receiving.poll() {
+            Some(used) => { frames = frames + frame_in(used) }
+            None => { return frames }
+        }
+    }
+    frames
+}
+
+// The frame in a receive buffer the card filled, if it holds one, and the
+// buffer back on the queue.
+fn frame_in(own used: Used) -> List<Bytes> {
+    let size = int(used.written) - HEADER
+    let buffer = buffer_of(used)
+    let frames = if size >= MIN_FRAME && size <= MAX_FRAME {
+        [buffer.read(u32(HEADER), u32(size))]
+    } else {
+        []
+    }
+    give_for_receiving(buffer)
+    frames
+}
+
+// Hand `buffer` to the card to receive a frame into.
+fn give_for_receiving(own buffer: Buffer) {
+    let _ = receiving.submit([Part { buffer: buffer, len: BUFFER, device_writes: true }])
+}
