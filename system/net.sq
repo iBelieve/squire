@@ -73,6 +73,44 @@ interface Sockets {
     fn udp_bind() -> Result<UdpSocket, Str>
 }
 
+/// TCP connections from outside, as the network stack serves them. Its calls
+/// wait as those of `Sockets` do. Whoever has it can take connections, but
+/// not make any.
+interface Listen {
+    /// A port that takes connections. Dropping it resets those not accepted
+    /// yet.
+    resource Listener
+
+    /// A connection that came in, after waiting for one.
+    async fn Listener.accept(self) -> Result<Option<Accepted>, Str>
+
+    /// Take connections on `port`, which nothing else listens on.
+    fn tcp_listen(port: U16) -> Result<Listener, Str>
+
+    /// A TCP connection from outside. Dropping it closes it. It ends when
+    /// the peer has not been heard from for 30 seconds; one that is only
+    /// quiet is asked every 10 whether it is there.
+    resource Accepted
+
+    /// Who it is from: `192.0.2.1:50000`.
+    fn Accepted.peer(self) -> Result<Str, Str>
+
+    /// Queue `bytes` to send, without waiting, and return how many fit.
+    fn Accepted.send(self, bytes: Bytes) -> Result<U32, Str>
+
+    /// Whether `send` has room for some bytes, or fails, after waiting for
+    /// it.
+    async fn Accepted.has_room(self) -> Result<Bool, Str>
+
+    /// Up to `max` bytes that arrived, after waiting for some (empty if
+    /// none came). None once the peer has closed its side and every byte it
+    /// sent has been read.
+    async fn Accepted.receive(self, max: U32) -> Result<Option<Bytes>, Str>
+
+    /// Close the sending side, once everything queued is sent.
+    fn Accepted.close(self) -> Result<Nil, Str>
+}
+
 /// The one way out: TLS connections to the hosts a component was granted,
 /// by name (the network milestone).
 ///

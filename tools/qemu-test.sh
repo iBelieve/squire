@@ -46,7 +46,8 @@
 #   several calls at once, until the service traps. crash.graph runs a component that traps on purpose in
 #   Winch's code, three ways (system/tests/crash.wat): Winch's code raises
 #   traps by faulting, so the kernel hands each fault to Wasmtime, which
-#   reports the trap the instruction raised.
+#   reports the trap the instruction raised. Meanwhile OpenSSH's client logs
+#   in to the machine (tools/ssh-test.sh), with a key made for the test.
 #
 # Init and the services boot.graph starts come precompiled in the boot image
 # (Cranelift's code, compiled on the host); everything else is compiled on
@@ -166,6 +167,10 @@ test_root=$(openssl x509 -in "$net/root.pem" -outform DER | base64 | tr -d '\n')
 long_body=$(printf 'x%.0s' {1..40000})
 sed -e "s/@LONG_BODY@/$long_body/g" -e "s/@HTTPS_PORT@/$https_port/g" -e "s/@DNS_PORT@/$dns_port/g" -e "s|@TEST_ROOT@|$test_root|g" \
     "$root/system/tests/net.graph" >"$net/net.graph"
+
+# The key that may log in over SSH, and the server's own.
+ssh-keygen -q -t ed25519 -N '' -C test-key -f "$net/ssh-key" || fail "ssh-keygen could not make the test key"
+export SQUIRE_SSH_KEYS="$net/ssh-key.pub" SQUIRE_SSH_HOST_KEY="$net/ssh-host-key"
 
 # The machines, booted at the same time, and what init follows on each. The
 # demos have one to themselves: their spinners never stop, and slow down
@@ -423,9 +428,10 @@ demos_typist() {
     press_power_button
 }
 
-# On the tests' machine there is nothing to type.
+# On the tests' machine there is nothing to type, but SSH to log in to.
 tests_typist() {
     wait_for_match "^wasm: init failed: " || return 0
+    "$root/tools/ssh-test.sh" "$SQUIRE_SSH_PORT" "$net/ssh-key" >"$net/ssh.log" 2>&1 || true
     touch "$typing/done"
     press_power_button
 }
@@ -554,16 +560,26 @@ expected_boot=(
     "wasm: netstack ("
     "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, link <- virtio-net"
     "wasm: egress ("
-    "[init] started shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
-    "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
+    "[init] started terminal-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
+    "[terminal-shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: http ("
-    "[init] started shell-http (restarts if it traps): clock <- kernel, egress <- shell-egress"
+    "[init] started terminal-shell-http (restarts if it traps): clock <- kernel, egress <- terminal-shell-egress"
     # The to-do service, written in Squire.
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
     "wasm: shell ("
-    "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- shell-http, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
-    "[init] spawned shell"
+    "[init] started terminal-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- terminal-shell-http, launcher <- kernel, repl <- lang, todos <- todo, zones <- store"
+    "wasm: terminal ("
+    "[init] started terminal: console <- kernel, port <- pl011, shells <- terminal-shell"
+    "[init] spawned terminal"
+    # Logins over SSH get shells of another instance, with an egress of its
+    # own.
+    "[init] started ssh-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
+    "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress"
+    "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- ssh-shell-http, launcher <- kernel, repl <- lang, todos <- todo, zones <- store"
+    "wasm: ssh ("
+    "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, listen <- netstack, shells <- ssh-shell, timer <- kernel"
+    "[init] spawned ssh"
 )
 
 # Then, on the shell's machine: the TypeScript apps, and what is typed.
@@ -628,7 +644,7 @@ expected_shell=(
     "wasm: pl011 trapped: "
     "[pl011] PL011 driver ready"
     "wasm: restarted pl011 (1 of at most 5 restarts a minute), running "
-    "[shell] lost the serial port, trying again: pl011 trapped: "
+    "[terminal] lost the serial port, trying again: pl011 trapped: "
     "still here"
     # storage
     "This is Squire's disk: an ext4 file system with Squire's store on it."
@@ -1076,8 +1092,10 @@ wasm: init failed: 2 steps failed"
 
 tests_machine() {
     local dns_asked request_line connections
+    SQUIRE_SSH_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    export SQUIRE_SSH_PORT
     first_boot tests "$tests_graphs" "${expected_tests[@]}"
-    check_compiled "rogue-driver crash" "fetch gc todo-client alarm alarm-client"
+    check_compiled "rogue-driver crash hello spinner" "fetch gc todo-client alarm alarm-client"
     check_failures "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 [init] line 15: rogue failed: trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 wasm: rogue trapped: unknown handle index 2
@@ -1099,6 +1117,11 @@ wasm: memory trapped: wasm trap: out of bounds memory access
 wasm: divide trapped: wasm trap: integer divide by zero
 [init] line 19: divide failed: trapped: wasm trap: integer divide by zero
 wasm: init failed: 12 steps failed"
+    grep "^PASS: " "$net/ssh.log" || fail "the login over SSH: $(<"$net/ssh.log")"
+    grep -qE "^\[ssh\] serving port 22 for 1 key: the host key is SHA256:" <<<"$serial" || fail "expected SSH to be served"
+    grep -qE "^\[ssh\] test-key logged in from 10\.0\.2\.2:[0-9]+\$" <<<"$serial" || fail "expected the login on the console"
+    # What a login runs shows there, and not on the console.
+    ! grep -q "^\[\(hello\|spinner\)" <<<"$serial" || fail "a program run over SSH printed on the console"
     grep -qiE "^wasm: Winch cannot compile gc \(.*\bgc\b" <<<"$serial" ||
         fail "expected Winch to refuse the GC component for its GC"
     grep -qE "^wasm: optimized [^ ]+ in the background in [0-9]+ ms" <<<"$serial" ||
@@ -1145,5 +1168,5 @@ cat <<'PASS'
 PASS: on three machines at once, the kernel booted, with init and the services precompiled in the boot image.
 - shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing and found the saved file.
 - demos: ping called pong over both kinds of link, and two endless spinners made progress while the shell answered.
-- tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, and traps in Winch's code reached Wasmtime.
+- tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, OpenSSH logged in and ran programs, and traps in Winch's code reached Wasmtime.
 PASS

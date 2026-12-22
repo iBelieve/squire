@@ -16,8 +16,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::future::{Future, poll_fn};
+use core::pin::pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use wasmtime::component::Resource;
+use core::task::Poll;
+use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime::{Result, format_err};
 
 use capabilities::squire::launch::launcher::{self, ComponentImport, InstanceInfo};
@@ -163,6 +166,7 @@ impl launcher::HostInstance for Guest {
         name: String,
         component: Resource<Component>,
         links: Vec<String>,
+        captured: bool,
     ) -> Result<Result<Resource<Instance>, String>> {
         let holder = self.name.clone();
         let launcher = self.launcher()?;
@@ -185,7 +189,7 @@ impl launcher::HostInstance for Guest {
         }
         match launcher
             .context
-            .start(name, loaded, providers, false, launcher.number)
+            .start(name, loaded, providers, false, captured, launcher.number)
             .await?
         {
             Ok(running) => launcher.instances.insert(Instance(running)),
@@ -197,26 +201,14 @@ impl launcher::HostInstance for Guest {
         Ok(self.launcher()?.instances.get(&instance)?.0.name.clone())
     }
 
-    async fn run(&mut self, instance: Resource<Instance>, args: Vec<String>) -> Result<Result<(), String>> {
-        let launcher = self.launcher()?;
-        let running = &launcher.instances.get(&instance)?.0;
-        Ok(launcher.context.run(running, args).await)
-    }
-
     async fn spawn(&mut self, instance: Resource<Instance>, args: Vec<String>) -> Result<Result<(), String>> {
         let launcher = self.launcher()?;
         let running = &launcher.instances.get(&instance)?.0;
         Ok(launcher.context.spawn(running, args).await)
     }
 
-    async fn done(&mut self, instance: Resource<Instance>) -> Result<bool> {
-        Ok(self
-            .launcher()?
-            .instances
-            .get(&instance)?
-            .0
-            .done
-            .load(Ordering::Relaxed))
+    async fn done(&mut self, instance: Resource<Instance>) -> Result<Option<Result<(), String>>> {
+        Ok(self.launcher()?.instances.get(&instance)?.0.output.ended())
     }
 
     async fn stop(&mut self, instance: Resource<Instance>) -> Result<()> {
@@ -228,6 +220,32 @@ impl launcher::HostInstance for Guest {
     async fn drop(&mut self, instance: Resource<Instance>) -> Result<()> {
         self.launcher()?.instances.remove(&instance)?;
         Ok(())
+    }
+}
+
+impl<T> launcher::HostInstanceWithStore<T> for HasSelf<Guest> {
+    /// The launcher's holder runs meanwhile, so this holds none of its
+    /// state while it waits.
+    async fn output(
+        accessor: &Accessor<T, Self>,
+        instance: Resource<Instance>,
+        timeout_ns: u64,
+    ) -> Result<Vec<String>> {
+        let (output, sleep) = accessor.with(|mut access| -> Result<_> {
+            let guest = access.get();
+            let sleep = guest.scheduler.sleep(timeout_ns);
+            Ok((
+                guest.launcher()?.instances.get(&instance)?.0.output.clone(),
+                sleep,
+            ))
+        })?;
+        let mut sleep = pin!(sleep);
+        poll_fn(|cx| match output.poll_ready(cx) {
+            Poll::Ready(()) => Poll::Ready(()),
+            Poll::Pending => sleep.as_mut().poll(cx),
+        })
+        .await;
+        Ok(output.take())
     }
 }
 

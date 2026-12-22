@@ -17,7 +17,7 @@ instance store = store restart
     console <- kernel
 keep-compiled store
 
-component pl011 = services/shell/drivers/pl011.wasm
+component pl011 = services/terminal/drivers/pl011.wasm
 instance pl011 = pl011 restart
     console <- kernel
     device <- kernel uart
@@ -43,34 +43,73 @@ instance netstack = netstack restart
     link <- virtio-net
 
 component egress = services/network/egress.wasm
-instance shell-egress = egress
+instance terminal-shell-egress = egress
     clock <- kernel
     console <- kernel
     entropy <- virtio-rng
     sockets <- netstack
     wall-clock <- kernel
-run shell-egress allow example.com *.example.com wikipedia.org *.wikipedia.org
+run terminal-shell-egress allow example.com *.example.com wikipedia.org *.wikipedia.org
 
 component http = services/network/http.wasm
-instance shell-http = http restart
+instance terminal-shell-http = http restart
     clock <- kernel
-    egress <- shell-egress
+    egress <- terminal-shell-egress
 
 component todo = services/todo/todo.wasm
 instance todo = todo restart
     console <- kernel
 
 component shell = services/shell/shell.wasm
-instance shell = shell
+instance terminal-shell = shell restart
     clock <- kernel
     compiler <- lang
     console <- kernel
     entropy <- virtio-rng
     files <- store
-    http <- shell-http
+    http <- terminal-shell-http
     launcher <- kernel
-    port <- pl011
     repl <- lang
     todos <- todo
     zones <- store
-spawn shell
+
+component terminal = services/terminal/terminal.wasm
+instance terminal = terminal
+    console <- kernel
+    port <- pl011
+    shells <- terminal-shell
+spawn terminal
+
+instance ssh-shell-egress = egress
+    clock <- kernel
+    console <- kernel
+    entropy <- virtio-rng
+    sockets <- netstack
+    wall-clock <- kernel
+run ssh-shell-egress allow example.com *.example.com wikipedia.org *.wikipedia.org
+
+instance ssh-shell-http = http restart
+    clock <- kernel
+    egress <- ssh-shell-egress
+
+instance ssh-shell = shell restart
+    clock <- kernel
+    compiler <- lang
+    console <- kernel
+    entropy <- virtio-rng
+    files <- store
+    http <- ssh-shell-http
+    launcher <- kernel
+    repl <- lang
+    todos <- todo
+    zones <- store
+
+component ssh = services/ssh/ssh.wasm
+instance ssh = ssh
+    clock <- kernel
+    console <- kernel
+    entropy <- virtio-rng
+    listen <- netstack
+    shells <- ssh-shell
+    timer <- kernel
+spawn-with ssh system/ssh.conf

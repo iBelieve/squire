@@ -8,6 +8,7 @@
 use crate::compiler::{Compiled, Compiler, Optimizer};
 use crate::devices::{Claim, Device, Slot};
 use crate::launch::Grant;
+use crate::output::Output;
 use crate::{
     Budget, Guest, MAX_RESTARTS, Platform, RESTART_WINDOW_NS, console, link_device_types, link_to_device,
     link_to_kernel,
@@ -172,6 +173,10 @@ pub struct Running {
     pub(crate) done: Arc<AtomicBool>,
     /// Set to make it trap at the next timer tick while it runs.
     pub(crate) stop: Arc<AtomicBool>,
+    /// How its spawned `run` ended, and what it printed, if that is
+    /// captured.
+    pub(crate) output: Arc<Output>,
+    captured: bool,
 }
 
 /// Who provides an import of an instance.
@@ -225,6 +230,7 @@ impl Context {
         loaded: &mut Loaded,
         links: Vec<(String, Provided)>,
         restart: bool,
+        captured: bool,
         owner: usize,
     ) -> wasmtime::Result<Result<Running, String>> {
         let compiled = match loaded.compiled(self).await? {
@@ -232,11 +238,12 @@ impl Context {
             Err(e) => return Ok(Err(e)),
         };
         Ok(self
-            .start_compiled(name, loaded, compiled, links, restart, owner)
+            .start_compiled(name, loaded, compiled, links, restart, captured, owner)
             .await)
     }
 
     /// [`Context::start`], once `loaded` is compiled to `compiled`.
+    #[allow(clippy::too_many_arguments)]
     async fn start_compiled(
         self: &Arc<Self>,
         name: String,
@@ -244,6 +251,7 @@ impl Context {
         compiled: Compiled,
         links: Vec<(String, Provided)>,
         restart: bool,
+        captured: bool,
         owner: usize,
     ) -> Result<Running, String> {
         // Let instances that are gone go first, with their memory.
@@ -253,12 +261,14 @@ impl Context {
         }
         self.check_name(&name)?;
         let stop = Arc::new(AtomicBool::new(false));
+        let output = Arc::new(Output::default());
         let recipe = Recipe {
             context: self.clone(),
             name: name.clone(),
             compiled: compiled.clone(),
             links,
             stop: stop.clone(),
+            output: captured.then(|| output.clone()),
         };
         let callee = start(recipe, restart).await?;
         // In use: worth optimizing, if it is not yet.
@@ -287,6 +297,8 @@ impl Context {
             spawned,
             done,
             stop,
+            output,
+            captured,
         })
     }
 
@@ -330,15 +342,21 @@ impl Context {
         let callee = running.callee.clone();
         let stop = running.stop.clone();
         let done = running.done.clone();
+        let output = running.output.clone();
+        let captured = running.captured;
         let platform = self.platform;
         self.scheduler.spawn(async move {
             let name: String = app.live.name().into();
-            match app.run(args).await {
+            let end = app.run(args).await;
+            match &end {
+                // Whoever has its output says how it ended.
+                _ if captured => {}
                 Ok(()) => crate::log!(platform, "wasm: {name} finished"),
                 // Its supervisor said it stopped.
                 Err(_) if stop.load(Ordering::Relaxed) => {}
-                Err(e) => platform.report(&format!("wasm: {name} failed: "), &e),
+                Err(e) => platform.report(&format!("wasm: {name} failed: "), e),
             }
+            output.end(end);
             // Alive (and counted) until its `run` is done: then only the
             // handle its starter holds keeps it, until dropped.
             done.store(true, Ordering::Relaxed);
@@ -408,6 +426,8 @@ struct Recipe {
     links: Vec<(String, Provided)>,
     /// Set when someone stops it: it is not restarted then.
     stop: Arc<AtomicBool>,
+    /// Where what it prints goes, if not to the console.
+    output: Option<Arc<Output>>,
 }
 
 /// Fail unless `links` link each of `imports`, those of the instance `name`,
@@ -502,6 +522,7 @@ async fn instantiate(
         &context.budget,
     );
     guest.stop = recipe.stop.clone();
+    guest.output = recipe.output.clone();
     let mut linker = Linker::new(&engine);
     let mut kernel_links = Links::new(context.scheduler.clone(), context.cleanups.clone());
     let imports = linkable_imports(&component);

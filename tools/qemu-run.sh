@@ -25,6 +25,9 @@
 #   SQUIRE_IMAGE    boot image to use instead of building one
 #   SQUIRE_DISK     disk image to use instead of disk.img next to the boot
 #                   image (made from the fresh disk if it does not exist)
+#   SQUIRE_SSH_PORT port on this machine's loopback that reaches Squire's SSH,
+#                   if the boot image has keys for it (SQUIRE_SSH_KEYS, see
+#                   tools/build-image.sh): ssh -p PORT localhost
 #   SQUIRE_GDB=1    wait for a debugger on localhost:1234 before booting
 #   SQUIRE_SERIAL   send the serial console here (a file) instead of the terminal
 #   QEMU            QEMU binary to use (default: qemu-system-aarch64)
@@ -59,6 +62,11 @@ if [[ ! -e "$disk" ]]; then
     echo "made $disk, a copy of $fresh" >&2
 fi
 
+netdev="user,id=net0"
+if [[ -n "${SQUIRE_SSH_PORT:-}" ]]; then
+    netdev+=",hostfwd=tcp:127.0.0.1:$SQUIRE_SSH_PORT-:22"
+fi
+
 args=(
     -machine "virt,gic-version=2"
     -cpu cortex-a72
@@ -66,7 +74,7 @@ args=(
     -global virtio-mmio.force-legacy=false
     -device virtio-rng-device
     -nic none
-    -netdev "user,id=net0"
+    -netdev "$netdev"
     -device "virtio-net-device,netdev=net0"
     -drive "file=$disk,if=none,format=raw,id=disk"
     -device "virtio-blk-device,drive=disk"

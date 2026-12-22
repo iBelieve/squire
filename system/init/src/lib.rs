@@ -163,6 +163,13 @@ fn follow(graph: &Graph<'_>, components: &mut Components) -> usize {
                 }),
             StepKind::Run { instance, args } => run(instance, args, &instances),
             StepKind::Spawn { instance, args } => spawn(instance, args, &instances),
+            StepKind::SpawnWith { instance, path } => match kernel::read(path) {
+                Ok(text) => spawn(instance, &[&text], &instances),
+                Err(e) => {
+                    print(&format!("{instance} does not run: {e}"));
+                    Ok(())
+                }
+            },
             StepKind::KeepCompiled { instance } => find(&instances, instance, "instance").and_then(|cache| {
                 kernel::keep_compiled(cache)
                     .map_err(|e| format!("cannot keep compiled code in {instance}: {e}"))

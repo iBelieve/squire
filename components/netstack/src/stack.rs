@@ -54,6 +54,14 @@ const TCP_TX_BUFFER: usize = 16 * 1024;
 /// anything before it is given up.
 const TCP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How often to ask the peer of an accepted connection whether it is still
+/// there. Its answer keeps a connection that is not used from timing out,
+/// so only a peer that is gone does.
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
+
+/// How many connections a listener takes in before its caller accepts them.
+const BACKLOG: usize = 2;
+
 /// If nothing polled the stack for this long, frames may be waiting that
 /// change what is due.
 const STALE_NS: u64 = 1_000_000_000;
@@ -79,6 +87,14 @@ pub struct Settings {
     pub address: Ipv4Cidr,
     pub gateway: Option<Ipv4Address>,
     pub dns_servers: Vec<Ipv4Address>,
+}
+
+/// A port that takes connections: the sockets that wait for one each, or
+/// have one that nobody accepted yet.
+#[derive(Debug)]
+pub struct Listener {
+    port: u16,
+    sockets: [SocketHandle; BACKLOG],
 }
 
 /// Frames between the link and smoltcp, during one poll.
@@ -446,6 +462,80 @@ impl<L: Link> Stack<L> {
         Ok(handle)
     }
 
+    /// Take connections on `port`.
+    pub fn tcp_listen(&mut self, port: u16) -> Result<Listener, String> {
+        if port == 0 || EPHEMERAL.contains(&port) {
+            return Err(format!("port {port} is not one to listen on"));
+        }
+        let taken = self.sockets.iter().any(|(_, socket)| match socket {
+            Socket::Tcp(socket) => socket.listen_endpoint().port == port,
+            _ => false,
+        });
+        if taken {
+            return Err(format!("something listens on port {port} already"));
+        }
+        let mut sockets = [SocketHandle::default(); BACKLOG];
+        for at in 0..BACKLOG {
+            match self.add(listening(port)) {
+                Ok(handle) => sockets[at] = handle,
+                Err(e) => {
+                    for &handle in &sockets[..at] {
+                        self.sockets.remove(handle);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(Listener { port, sockets })
+    }
+
+    /// Whether `tcp_accept` has a connection.
+    pub fn tcp_called(&mut self, listener: &Listener) -> bool {
+        listener.sockets.iter().any(|&handle| self.accepted(handle))
+    }
+
+    /// Whether a listener's socket has a connection.
+    fn accepted(&mut self, handle: SocketHandle) -> bool {
+        !matches!(
+            self.tcp(handle).state(),
+            tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed
+        )
+    }
+
+    /// A connection that came in, if one has.
+    pub fn tcp_accept(&mut self, listener: &mut Listener) -> Result<Option<SocketHandle>, String> {
+        for at in 0..BACKLOG {
+            let handle = listener.sockets[at];
+            if self.tcp(handle).state() == tcp::State::Closed {
+                // Its peer gave up before it was accepted.
+                *self.tcp(handle) = listening(listener.port);
+            } else if self.accepted(handle) {
+                // If there is no room for another socket to listen in its
+                // place, the connection waits until there is.
+                listener.sockets[at] = self.add(listening(listener.port))?;
+                return Ok(Some(handle));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Who the connection is from.
+    pub fn tcp_peer(&mut self, handle: SocketHandle) -> Option<(Ipv4Address, u16)> {
+        let IpEndpoint { addr, port } = self.tcp(handle).remote_endpoint()?;
+        let IpAddress::Ipv4(address) = addr;
+        Some((address, port))
+    }
+
+    /// Take no more connections, and reset those that were not accepted.
+    pub fn tcp_unlisten(&mut self, listener: &Listener) {
+        for &handle in &listener.sockets {
+            self.tcp(handle).abort();
+            self.closing.push((handle, 0));
+        }
+        // A link that fails now fails the next call too.
+        let _ = self.poll();
+    }
+
     fn tcp(&mut self, handle: SocketHandle) -> &mut tcp::Socket<'static> {
         self.sockets.get_mut::<tcp::Socket>(handle)
     }
@@ -590,6 +680,18 @@ impl<L: Link> Stack<L> {
         self.udp(handle).close();
         self.sockets.remove(handle);
     }
+}
+
+/// A socket that waits for a connection on `port`.
+fn listening(port: u16) -> tcp::Socket<'static> {
+    let mut socket = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; TCP_RX_BUFFER]),
+        tcp::SocketBuffer::new(vec![0; TCP_TX_BUFFER]),
+    );
+    socket.set_timeout(Some(TCP_TIMEOUT));
+    socket.set_keep_alive(Some(KEEP_ALIVE));
+    socket.listen(port).expect("a new socket, and a port that is not 0");
+    socket
 }
 
 /// Whether a connection in `state` is over, as far as its socket goes.

@@ -12,6 +12,7 @@
 //!     IMPORT <- INSTANCE                     or to an instance started above
 //! run INSTANCE [ARG...]                      call the instance's run export
 //! spawn INSTANCE [ARG...]                    the same in a task of its own
+//! spawn-with INSTANCE PATH                   with the text of the file PATH as its argument
 //! keep-compiled INSTANCE                     keep compiled code on disk through it
 //! ```
 //!
@@ -33,6 +34,10 @@
 //! step; `spawn` does not wait, and the instance keeps running, alongside
 //! the rest of the graph and after it, for as long as it likes (milestone
 //! 6).
+//!
+//! `spawn-with` is for what only some images configure, like the keys that
+//! may log in over SSH: if the boot image has no file at PATH, the instance
+//! does not run, and that is not a failure.
 //!
 //! `keep-compiled` has the kernel keep the components it compiles from
 //! then on in the instance's compile cache export (a store's), and look
@@ -84,6 +89,11 @@ pub enum StepKind<'a> {
     Spawn {
         instance: &'a str,
         args: Vec<&'a str>,
+    },
+    SpawnWith {
+        instance: &'a str,
+        /// The file in the boot image that its argument is in.
+        path: &'a str,
     },
     KeepCompiled {
         instance: &'a str,
@@ -241,6 +251,12 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                     _ => StepKind::Spawn { instance, args },
                 }
             }
+            ["spawn-with", instance, path] => {
+                if !instances.contains(instance) {
+                    return Err(error(format!("no instance {instance} is started above")));
+                }
+                StepKind::SpawnWith { instance, path }
+            }
             ["keep-compiled", instance] => {
                 if !instances.contains(instance) {
                     return Err(error(format!("no instance {instance} is started above")));
@@ -249,7 +265,7 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
             }
             _ => {
                 return Err(error(
-                    "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE or keep-compiled INSTANCE"
+                    "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE, spawn-with INSTANCE PATH or keep-compiled INSTANCE"
                         .into(),
                 ));
             }
@@ -333,6 +349,24 @@ mod tests {
         assert!(
             error("component s = s.wasm\ninstance s = s\nkeep-compiled s extra\n")
                 .starts_with("line 3: expected")
+        );
+    }
+
+    #[test]
+    fn spawn_with_names_an_instance_and_a_file() {
+        let graph =
+            parse("component ssh = ssh.wasm\ninstance ssh = ssh\nspawn-with ssh system/keys\n").unwrap();
+        let expected = StepKind::SpawnWith {
+            instance: "ssh",
+            path: "system/keys",
+        };
+        assert_eq!(graph.steps[2].kind, expected);
+        assert_eq!(
+            error("spawn-with ssh system/keys\n"),
+            "line 1: no instance ssh is started above"
+        );
+        assert!(
+            error("component s = s.wasm\ninstance s = s\nspawn-with s\n").starts_with("line 3: expected")
         );
     }
 
@@ -501,7 +535,7 @@ mod tests {
 
     #[test]
     fn malformed_steps_are_errors() {
-        let expected = "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE or keep-compiled INSTANCE";
+        let expected = "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE, spawn-with INSTANCE PATH or keep-compiled INSTANCE";
         assert_eq!(error("start x"), format!("line 1: {expected}"));
         assert_eq!(error("spawn"), format!("line 1: {expected}"));
         assert_eq!(error("component a a.wasm"), format!("line 1: {expected}"));

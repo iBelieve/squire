@@ -54,6 +54,7 @@ pub mod devices;
 mod init;
 mod instances;
 mod launch;
+mod output;
 pub mod precompiled;
 pub mod shared;
 mod table;
@@ -107,6 +108,7 @@ mod capabilities {
             "squire:hw/irq.[method]line.wait": async | trappable,
             "squire:virtio/virtqueue.[method]queue.wait": async | trappable,
             "squire:virtio/virtqueue.[method]queue.wait-up-to": trappable,
+            "squire:launch/launcher.[method]instance.output": trappable,
             "squire:launch/launcher": async | trappable,
             default: trappable,
         },
@@ -371,6 +373,8 @@ struct Guest {
     stop: Arc<core::sync::atomic::AtomicBool>,
     /// Its launcher, if it is linked to one.
     launcher: Option<launch::Launcher>,
+    /// Where the lines it prints go, if not to the console.
+    output: Option<Arc<output::Output>>,
 }
 
 /// The most `wait-for` calls one instance can have in progress at once.
@@ -391,6 +395,7 @@ impl Guest {
             timers: Arc::default(),
             stop: Arc::default(),
             launcher: None,
+            output: None,
         }
     }
 
@@ -413,7 +418,10 @@ impl Guest {
 
 impl console::squire::console::console::Host for Guest {
     fn print(&mut self, line: String) {
-        self.platform.guest_line(&self.name, &line);
+        match &self.output {
+            Some(output) => output.print(line),
+            None => self.platform.guest_line(&self.name, &line),
+        }
     }
 }
 

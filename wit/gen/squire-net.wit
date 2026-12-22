@@ -74,6 +74,40 @@ interface sockets {
   udp-bind: func() -> result<udp-socket, string>;
 }
 
+/// TCP connections from outside, as the network stack serves them. Its calls
+/// wait as those of `Sockets` do. Whoever has it can take connections, but
+/// not make any.
+interface listen {
+  /// A port that takes connections. Dropping it resets those not accepted
+  /// yet.
+  resource listener {
+    /// A connection that came in, after waiting for one.
+    accept: async func() -> result<option<accepted>, string>;
+  }
+
+  /// A TCP connection from outside. Dropping it closes it. It ends when
+  /// the peer has not been heard from for 30 seconds; one that is only
+  /// quiet is asked every 10 whether it is there.
+  resource accepted {
+    /// Who it is from: `192.0.2.1:50000`.
+    peer: func() -> result<string, string>;
+    /// Queue `bytes` to send, without waiting, and return how many fit.
+    send: func(bytes: list<u8>) -> result<u32, string>;
+    /// Whether `send` has room for some bytes, or fails, after waiting for
+    /// it.
+    has-room: async func() -> result<bool, string>;
+    /// Up to `max` bytes that arrived, after waiting for some (empty if
+    /// none came). None once the peer has closed its side and every byte it
+    /// sent has been read.
+    receive: async func(max: u32) -> result<option<list<u8>>, string>;
+    /// Close the sending side, once everything queued is sent.
+    close: func() -> result<_, string>;
+  }
+
+  /// Take connections on `port`, which nothing else listens on.
+  tcp-listen: func(port: u16) -> result<listener, string>;
+}
+
 /// The one way out: TLS connections to the hosts a component was granted,
 /// by name (the network milestone).
 ///
