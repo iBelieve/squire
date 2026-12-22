@@ -1732,7 +1732,8 @@ interface points {
     x: s32,
     y: s32,
     label: option<string>,
-    hue: hue,
+    /// What it is for: a field can be named like a keyword.
+    %use: hue,
   }
 
   /// A new point.
@@ -1760,8 +1761,23 @@ interface shapes {
 interface archive {
   use points.{point};
 
+  /// A shelf of points: whoever serves it says what it holds.
+  resource shelf {
+    constructor(name: string);
+    /// Put `p` on it.
+    put: func(p: point) -> result<_, string>;
+    /// Move what is on `other` here, and give both back as one.
+    merge: func(other: borrow<shelf>, last: shelf) -> shelf;
+    clear: func();
+    all: static func() -> list<shelf>;
+  }
+
   /// Keep `p`; whether there was room.
   keep: func(p: point, why: option<string>) -> bool;
+
+  find: func(name: string) -> result<shelf, string>;
+
+  burn: func(shelves: list<shelf>);
 }
 ";
     let wit = file.wit.unwrap();
@@ -1790,6 +1806,36 @@ interface archive {
         ],
     );
     assert_eq!(printed, ["made 1", "made 2"]);
+}
+
+/// Contracts written in ways that are unusual, but right.
+#[test]
+fn contracts_can_be_written_these_ways() {
+    let (resolve, _) = world_wit();
+    let source = "package test:pkg@0.1.0
+interface P {
+    resource Conn // a connection
+    record Pair { conn: Conn, n: U32 }
+    fn Conn.send(self: Conn, n: U32) -> U32 // how many went
+    fn Conn.close(self) // for good
+    fn open() -> Conn // a new one
+    fn give(own p: Pair)
+}
+provide Q {
+    enum Event { Conn, Other(U32) }
+    fn next() -> Event { Conn }
+}
+";
+    let file = crate::wit::package_file(source, "p.sq", resolve).unwrap();
+    let wit = file.wit.unwrap();
+    for line in [
+        "    send: func(n: u32) -> u32;\n    close: func();\n",
+        "  open: func() -> conn;\n",
+        "  give: func(p: pair);\n",
+    ] {
+        assert!(wit.contains(line), "{wit}");
+    }
+    crate::module::Module::check(&file.desc).unwrap();
 }
 
 /// What a package file's exports can get wrong.
@@ -1844,7 +1890,51 @@ fn a_package_file_is_checked() {
         ),
         (
             "interface P {\n    class C { var x: Int }\n}\n",
-            "only a provide block defines and serves a class or resource",
+            "line 3: an interface hands out a C as a handle, so write resource C",
+        ),
+        (
+            "interface P {\n    resource R { x: Int }\n}\n",
+            "line 3: an interface is a contract, so its resource is only a name, resource R,",
+        ),
+        (
+            "interface P {\n    resource R\n    fn R.f(self) -> Int { 1 }\n}\n",
+            "line 4: an interface is a contract, so R.f has no body here",
+        ),
+        (
+            "interface P {\n    resource R\n    fn R.drop(self)\n}\n",
+            "line 4: R.drop is not the contract's",
+        ),
+        (
+            "interface P {\n    resource R\n    fn R.f(own self)\n}\n",
+            "line 4: R.f: self is own, but a WIT method only borrows it",
+        ),
+        (
+            "interface P {\n    resource R\n    fn R.new() -> Result<R, Str>\n}\n",
+            "R(...) makes a R, so R.new returns one",
+        ),
+        (
+            "interface P {\n    record R { x: Int }\n    fn R.f(self) -> Int\n}\n",
+            "line 4: R.f: a function of a type in interface P is one of its own resources (a WIT resource)",
+        ),
+        (
+            "interface P {\n    resource R\n}\nprovide Q {\n    fn f(r: R) {}\n}\n",
+            "line 6: R is a resource of a contract only (interface P): nothing here serves it",
+        ),
+        (
+            "interface P {\n    resource R\n    record Pair { r: R, n: U32 }\n    fn g(p: Pair)\n}\n",
+            "line 5: P.g: p holds resources, which a call cannot lend inside another value: mark it own",
+        ),
+        (
+            "interface P {\n    resource R\n    record Pair { r: R, n: U32 }\n}\nprovide Q {\n    fn f(own p: Pair) -> U32 { p.n }\n}\n",
+            "line 6: Q: Pair holds R, and R is a resource of a contract only (interface P)",
+        ),
+        (
+            "interface P {\n    resource R\n}\nprovide Q {\n    enum E { R, S }\n    fn f(r: R) -> E { S }\n}\n",
+            "line 5: Q: R is a resource of a contract only (interface P)",
+        ),
+        (
+            "provide test:abi/Swapper {\n    resource R { x: Int }\n    fn swap() {}\n}\n",
+            "a provide block cannot serve the resources of another package's interface yet",
         ),
         (
             "provide P {\n    record R { x: Int }\n    fn R.f(self) -> Int { 1 }\n    fn g() {}\n}\n",
@@ -1864,7 +1954,7 @@ fn a_package_file_is_checked() {
         ),
         (
             "provide P {\n    resource R { x: Int }\n    fn R.new() -> R { R { x: 1 } }\n    fn close_all(rs: List<R>) {}\n}\n",
-            "line 5: P.close_all: rs holds resources, which a call cannot lend inside a list or option: mark it own",
+            "line 5: P.close_all: rs holds resources, which a call cannot lend inside another value: mark it own",
         ),
         (
             "provide Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { Dot }\n}\n",

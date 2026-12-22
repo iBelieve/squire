@@ -6,7 +6,7 @@
 use crate::abi::{AbiType, TypeDef, note_case_fields};
 use crate::ast::{Block, Holds, StmtKind, TypeBody};
 use crate::module::{
-    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, Use, type_name, value_name,
+    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, Use, field_name, type_name, value_name,
 };
 use crate::package::{Calls, Source, Wrong};
 use std::collections::{HashMap, HashSet};
@@ -34,6 +34,24 @@ pub fn own_package(source: &Source) -> Result<Option<String>, String> {
         Header::Package(package, _) => Some(package.name),
         _ => None,
     })
+}
+
+/// The packages whose interfaces a package file uses or serves
+/// (`squire:clock`): those whose WIT its own is made with.
+pub fn needs(source: &Source) -> Result<HashSet<String>, String> {
+    let read = source.read(&HashSet::new()).map_err(Wrong::message)?;
+    let blocks = read.exports.iter().flat_map(|e| &e.interfaces);
+    let served = blocks.filter_map(|block| match &block.kind {
+        crate::export::Kind::Serves(one) => Some(one),
+        _ => None,
+    });
+    Ok(read
+        .header
+        .uses()
+        .iter()
+        .chain(served)
+        .map(|one| one.package.clone())
+        .collect())
 }
 
 /// The world of a Squire file, from the WIT `resolve` holds (`packages`
@@ -1087,7 +1105,7 @@ impl Types<'_> {
                         fields: r
                             .fields
                             .iter()
-                            .map(|f| Ok((value_name(&f.name)?, self.abi(&f.ty)?)))
+                            .map(|f| Ok((field_name(&f.name), self.abi(&f.ty)?)))
                             .collect::<Result<_, String>>()?,
                     },
                     TypeDefKind::Variant(v) => TypeDef::Enum {
