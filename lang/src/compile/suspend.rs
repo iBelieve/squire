@@ -177,9 +177,10 @@ impl FnGen {
 
     pub(super) fn stmt_has_sites(&mut self, c: &mut Compiler, kind: &StmtKind) -> bool {
         match kind {
-            StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) | StmtKind::Expr(value) => {
-                self.has_sites(c, value)
-            }
+            StmtKind::Let(_, _, value, _)
+            | StmtKind::Unpack(_, value)
+            | StmtKind::Expr(value)
+            | StmtKind::Test(_, value) => self.has_sites(c, value),
             StmtKind::Assign(target, _, value) => {
                 self.has_sites(c, value)
                     | match target {

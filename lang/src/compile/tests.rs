@@ -3441,3 +3441,19 @@ fn a_package_can_be_a_service() {
     assert!(wit.contains("  make: func(x: s32, y: s32) -> point;"), "{wit}");
     assert!(!wit.contains("geometry"), "{wit}");
 }
+
+#[test]
+fn tests_are_left_out_of_builds() {
+    let program = "fn double(x: Int) -> Int { x * 2 }\nprint(double(2))\n";
+    let tests = "test \"a\" { assert_eq(double(1), 2) }\n";
+    let built = |source: &str| super::build(source, false).unwrap();
+    assert_eq!(built(program), built(&format!("{program}{tests}")));
+    let world = "world squire:console/app\nfn run(_args: List<Str>) -> Result<Nil, Str> { Ok(nil) }\n";
+    // Printing in one asks for no console, either.
+    let tests = "test \"a\" { print(1); assert_eq(run([]), Ok(nil)) }\n";
+    let built = |source: &str| {
+        let (resolve, packages) = world_wit();
+        crate::wit::component_in(Source::from(source), resolve, &packages).unwrap()
+    };
+    assert_eq!(built(world), built(&format!("{world}{tests}")));
+}
