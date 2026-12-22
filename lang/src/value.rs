@@ -521,13 +521,7 @@ impl Value {
                 out.push(')');
             }
             Value::Iter(_) => out.push_str("Iter"),
-            Value::Fn(f) => {
-                let params: Vec<_> = f.def.params.iter().map(|p| &*p.name).collect();
-                match &f.def.name {
-                    Some(name) => _ = write!(out, "fn {}({})", own_name(name), params.join(", ")),
-                    None => _ = write!(out, "fn({})", params.join(", ")),
-                }
-            }
+            Value::Fn(f) => out.push_str(&f.def.shown()),
         }
     }
 }

@@ -5231,7 +5231,9 @@ impl Checker {
     /// Check `expr` against the type it should have. A function literal
     /// gets its parameter types from it: `xs.iter().map(fn(x) { x * 2 })`.
     fn expect(&mut self, expr: &At<Expr>, expected: &Ty, what: &str) -> Checked<()> {
-        if let Expr::Fn(def) = &expr.node {
+        if let Expr::Fn(def) = &expr.node
+            && (def.builtin.is_none() || matches!(self.resolve(expected), Ty::Fn(..)))
+        {
             let outer = std::mem::replace(&mut self.pos, expr.pos);
             let ty = self.signature(def)?;
             self.want(&ty, expected, what)?;
@@ -5629,6 +5631,10 @@ impl Checker {
                 Ty::Nil
             }
             Expr::Fn(def) => {
+                // Only where a function is wanted is a built-in's name one.
+                if let Some(name) = &def.builtin {
+                    return self.var(name);
+                }
                 let ty = self.signature(def)?;
                 if iter_in(&self.resolve_deep(&ty)) {
                     return Err("a closure cannot take or make an Iter yet: use a named function".into());

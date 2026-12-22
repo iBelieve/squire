@@ -95,9 +95,9 @@ fn the_prelude_works() {
         "[\"b!\", \"a!\"] : List<Str>"
     );
     assert_eq!(one("[1, 2].contains(2)"), "true : Bool");
-    assert!(
-        one("[3, 1, 2].sort().iter().map(str).to_list().join(\",\")")
-            .starts_with("type error: str is built in")
+    assert_eq!(
+        one("[3, 1, 2].sort().iter().map(str).to_list().join(\",\")"),
+        "\"1,2,3\" : Str"
     );
     assert_eq!(
         one("[3, 1, 2].sort().iter().map(fn(x) { str(x) }).to_list().join(\",\")"),
@@ -197,6 +197,23 @@ fn type_errors_stop_a_program_before_it_runs() {
     assert_eq!(
         one("let f = print"),
         "type error: print is built in: call it, or pass fn(x) { print(x) } instead"
+    );
+    // A built-in function's name is a function only where one is wanted.
+    assert_eq!(
+        one("print(u32)"),
+        "type error: u32 is built in: call it, or pass fn(x) { u32(x) } instead"
+    );
+    assert_eq!(
+        one("[true].iter().map(assert).count()"),
+        "type error: assert is built in: call it, or pass fn(x) { assert(x) } instead"
+    );
+    assert_eq!(
+        one(r#"["a"].iter().map(u32).to_list()"#),
+        "type error: u32: the argument or a Char should be an integer, not Str"
+    );
+    assert_eq!(
+        one("[1].iter().map(max).to_list()"),
+        "type error: argument 1 of Iter.map should be fn(Int) -> _, not fn(_, _) -> _"
     );
     assert_eq!(
         one("fn f(x: Int) -> Int { x }; f(1, 2)"),
