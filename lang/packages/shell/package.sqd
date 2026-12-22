@@ -1,0 +1,6 @@
+// The tests of lib/terminal, and of the parts of the shell that only
+// compute (system/shell/pure).
+package: "test:shell@0.1.0"
+
+library pure { path: "../../../system/shell/pure" }
+library terminal { path: "../../../lib/terminal" }

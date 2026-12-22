@@ -1,13 +1,12 @@
 // What lib/http makes of URLs and responses, whole, cut anywhere, and
 // broken: the test in lang/src/compile/tests.rs has what this prints.
-use http/{Response, ResponseReader, Url, text_lines}
+use http/{Response, ResponseReader, Url}
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     match args.get(1).unwrap_or("") {
         "urls" => urls(),
         "responses" => responses(),
-        "broken" => broken(),
-        _ => print(text_lines(bytes("a\tb{char(27)}[31m\r\nline 2\n") + bytes([u8(255)]) + bytes("\nlast"), 6)),
+        _ => broken(),
     }
     Ok(nil)
 }

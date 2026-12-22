@@ -3522,5 +3522,53 @@ error: a chunk too big: fffffffffffffffe
 error: the connection closed in the middle of the body
 error: the response's headers are too long"
     );
-    assert_eq!(run("text"), r#"["a b?[3", "line 2", "?", "last"]"#);
+}
+
+/// `lib/terminal` and `system/shell/pure`, by the app in
+/// `lang/packages/shell`.
+#[test]
+fn the_shell_s_libraries_edit_lines_and_name_components() {
+    let run = |what: &'static str| {
+        worlds_agree(package("shell"), &[("run", vec![Arg::Strs(vec!["shell", what])])]).join("\n")
+    };
+    assert_eq!(
+        run("typing"),
+        r#"[Echo("h"), Echo("i"), Enter("hi")]
+[Echo("x"), Enter("x")]
+[Enter(""), Enter("")]
+[Echo("a"), Echo("b"), Echo("\u{8} \u{8}"), Echo("\u{8} \u{8}"), Echo("c"), Enter("c")]
+[Echo("a"), Echo("b"), Echo("\u{8} \u{8}\u{8} \u{8}"), Enter("")]
+[Echo("a"), Cancel, Echo("c"), Enter("c")]
+256
+256"#
+    );
+    assert_eq!(
+        run("escapes"),
+        r#"[Echo("a"), Enter("a")]
+[Echo("b"), Enter("b")]"#
+    );
+    assert_eq!(
+        run("text"),
+        r#"["a b?[3", "line 2", "?", "last"]
+["todo", "add", "milk"] []
+["ab  ", "abcde", "  12", "12345"]"#
+    );
+    assert_eq!(
+        run("names"),
+        r#"hello hello-3
+my_app_ component
+48
+fib.wasm dir/notes.wasm notes notes
+zones 1:02:05
+[Some(7), Some(4294967295), None, None, None, None]
+Ok("a") Err("usage") Err("usage")"#
+    );
+    assert_eq!(
+        run("links"),
+        r#"Ok(["squire:console/console@0.1.0"])
+Ok(["dice"])
+Err("it wants zones, and the shell gives only the console, the clock and entropy")
+Ok([])
+Err("it wants zones, port, and the shell gives only the console, the clock and entropy")"#
+    );
 }

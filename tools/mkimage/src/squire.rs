@@ -198,6 +198,7 @@ mod tests {
         for file in [
             "components/todo.sq",
             "system/tests/todo-client.sq",
+            "system/shell",
             "apps/hello.sq",
             "apps/spinner.sq",
             "apps/ping.sq",

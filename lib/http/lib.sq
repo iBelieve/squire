@@ -12,4 +12,3 @@
 //     let response = reader.response()
 pub use @/url/Url
 pub use @/response/{Response, ResponseReader}
-pub use @/text/text_lines

@@ -35,3 +35,22 @@ pub fn text_lines(body: Bytes, width: Int) -> List<Str> {
 fn first(text: Str, n: Int) -> Str {
     text.substring(0, min(n, text.char_len()))
 }
+
+/// The words of `line`: what is between its spaces.
+pub fn words(line: Str) -> List<Str> {
+    line.split(" ").iter().filter(fn(word) { word != "" }).to_list()
+}
+
+/// `text`, with spaces after it if it is shorter than `width` characters.
+pub fn pad_end(text: Str, width: Int) -> Str {
+    "{text}{spaces(width - text.char_len())}"
+}
+
+/// `text`, with spaces before it if it is shorter than `width` characters.
+pub fn pad_start(text: Str, width: Int) -> Str {
+    "{spaces(width - text.char_len())}{text}"
+}
+
+fn spaces(n: Int) -> Str {
+    (0..max(n, 0)).iter().map(fn(_) { " " }).to_list().join("")
+}

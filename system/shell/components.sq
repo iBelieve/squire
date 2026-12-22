@@ -1,0 +1,147 @@
+// The commands that make, start and stop components: `run`, `spawn`,
+// `stop`, `ps` and `squire build`.
+//
+// What the shell starts gets only some of the shell's own capabilities: the
+// console, the clock and entropy, if it imports them (`links_for`). Nothing
+// else: no storage, no serial port, no launcher.
+use squire:clock/Clock
+use squire:lang/Compiler
+use squire:launch/Launcher
+use @/files/name_of
+use @/place/Place
+use pure/{Import, instance_name, links_for, one, short, wasm_name}
+use terminal/pad_end
+
+/// What the shell spawned, to stop. A handle is all that keeps an instance
+/// whose `run` is over (and its memory).
+pub resource Spawned { var instances: List<Instance> }
+
+pub fn Spawned.new() -> Spawned {
+    Spawned { instances: [] }
+}
+
+// Take the instance `name` out, if it is there and still runs, and drop the
+// handles of those whose `run` is over.
+fn Spawned.take_out(self, name: Str) -> Option<Instance> {
+    var found = None
+    var rest = []
+    var all = replace(self.instances, [])
+    while all.len() > 0 {
+        let instance = all.pop()
+        if !instance.done() {
+            if instance.name() == name {
+                found = Some(instance)
+            } else {
+                rest.push(instance)
+            }
+        }
+    }
+    self.instances = rest
+    found
+}
+
+// Drop the handles of instances whose `run` is over.
+fn Spawned.forget_done(self) {
+    // No instance has an empty name.
+    drop(self.take_out(""))
+}
+
+/// Start the component in a file, and wait for its `run`.
+pub fn run(place: Place, spawned: Spawned, args: List<Str>) -> Result<List<Str>, Str> {
+    spawned.forget_done()
+    let (instance, name, line) = start(place, args)?
+    let end = match instance.run(argv(name, args)) {
+        Ok(_) => "{name} finished",
+        Err(e) => "{name} failed: {e}",
+    }
+    Ok([line, end])
+}
+
+/// Start the component in a file, and leave its `run` in the background.
+pub fn spawn(place: Place, spawned: Spawned, args: List<Str>) -> Result<List<Str>, Str> {
+    spawned.forget_done()
+    let (instance, name, line) = start(place, args)?
+    instance.spawn(argv(name, args))?
+    spawned.instances.push(instance)
+    Ok([line, "{name} runs in the background: stop {name} stops it"])
+}
+
+// Compile the component in the file `args` names, and start it: the
+// instance, its name, and the line to print.
+fn start(place: Place, args: List<Str>) -> Result<(Instance, Str, Str), Str> {
+    if args.len() == 0 {
+        return Err("give it a component's file")
+    }
+    let file = place.open_file(args[0], false)?
+    let wasm = file.read()?
+    let before = Clock.now()
+    let file_name = name_of(file, args[0])
+    let component = Component.compile(file_name, wasm)?
+    let imports = component.imports().iter().map(fn(i) { Import { name: i.name, interface: i.interface } }).to_list()
+    let links = links_for(imports)?
+    let name = instance_name(file_name, Launcher.instances().iter().map(fn(i) { i.name }).to_list())
+    let instance = Instance.start(name, component, links)?
+    let given = if links.len() == 0 { "no links" } else { links.iter().map(fn(l) { short(l) }).to_list().join(", ") }
+    Ok((instance, name, "started {name} in {ms_since(before)} ms ({given})"))
+}
+
+// The arguments of the instance `name`'s `run`: its name, then what follows
+// the file in `args`.
+fn argv(name: Str, args: List<Str>) -> List<Str> {
+    [name] + args.slice(1, args.len())
+}
+
+pub fn stop(spawned: Spawned, args: List<Str>) -> Result<List<Str>, Str> {
+    let name = one(args, "takes an instance's name")?
+    match spawned.take_out(name) {
+        Some(instance) => {
+            instance.stop()
+            Ok(["stopping {name}: it stops at the next timer tick it runs in"])
+        }
+        None => Err("you spawned no {name} that still runs"),
+    }
+}
+
+pub fn ps(spawned: Spawned) -> List<Str> {
+    spawned.forget_done()
+    [ps_line("NAME", "COMPONENT", "")] + Launcher.instances().iter().map(fn(i) {
+        var notes = []
+        if i.spawned {
+            notes.push("running")
+        }
+        if i.mine {
+            notes.push("started here")
+        }
+        ps_line(i.name, i.component, notes.join(", "))
+    }).to_list()
+}
+
+fn ps_line(name: Str, component: Str, notes: Str) -> Str {
+    "{pad_end(name, 24)} {pad_end(component, 16)} {notes}"
+}
+
+/// `squire build`: compile the Squire program in a file to a component, and
+/// save that as another. `args` starts with `build`.
+pub fn build(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    if args[0] != "build" || args.len() < 2 || args.len() > 3 {
+        return Err("takes nothing (for the REPL), or build FILE.sq [OUT.wasm]")
+    }
+    let source = args[1]
+    let out = args.get(2).unwrap_or(wasm_name(source))
+    match place.open_file(source, false)?.read()?.utf8() {
+        Some(text) => {
+            let before = Clock.now()
+            let wasm = Compiler.build(text)?
+            let ms = ms_since(before)
+            let file = place.open_file(out, true)?
+            let version = file.write(wasm)?
+            let kib = (wasm.len() + 1023) / 1024
+            Ok(["built {name_of(file, out)} version {version} ({kib} KiB) in {ms} ms: run {out} runs it"])
+        }
+        None => Err("{source} is not UTF-8 text"),
+    }
+}
+
+fn ms_since(before: U64) -> U64 {
+    (Clock.now() - before) / u64(1_000_000)
+}

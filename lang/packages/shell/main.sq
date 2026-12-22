@@ -1,0 +1,92 @@
+// What lib/terminal's line editor makes of typed bytes, and how the shell
+// names and links what it starts: the test in lang/src/compile/tests.rs has
+// what this prints.
+use pure/{Import, hours, instance_name, last_name, links_for, number, one, short, wasm_name}
+use terminal/{Edit, Editor, pad_end, pad_start, text_lines, words}
+
+let CONSOLE = "squire:console/console@0.1.0"
+let ZONES = "squire:storage/zones@0.1.0"
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    match args.get(1).unwrap_or("") {
+        "typing" => typing(),
+        "escapes" => escapes(),
+        "text" => text(),
+        "names" => names(),
+        _ => links(),
+    }
+    Ok(nil)
+}
+
+// What `typed` does, but for the bytes that do nothing.
+fn feed(editor: Editor, typed: Bytes) -> List<Edit> {
+    var edits = []
+    for byte in typed {
+        let edit = editor.feed(byte)
+        if edit != Nothing {
+            edits.push(edit)
+        }
+    }
+    edits
+}
+
+fn typing() {
+    let editor = Editor()
+    print(feed(editor, bytes("hi\r")))
+    // CR LF is one Enter; a lone LF is one too.
+    print(feed(editor, bytes("\nx\n")))
+    print(feed(editor, bytes("\r\r")))
+    // Backspace, as DEL and as BS, and Ctrl-U.
+    print(feed(editor, bytes([u8('a'), u8('b'), 0x7f, 0x08, 0x08, u8('c'), u8('\r')])))
+    print(feed(editor, bytes([u8('a'), u8('b'), 0x15, 0x15, u8('\r')])))
+    // Ctrl-C.
+    print(feed(editor, bytes([u8('a'), 0x03, u8('c'), u8('\r')])))
+    // A line has a limit.
+    let long = feed(editor, bytes((0..300).iter().map(fn(_) { "x" }).to_list().join("")))
+    print(long.len())
+    for edit in feed(editor, bytes("\r")) {
+        match edit {
+            Enter(line) => print(line.byte_len()),
+            _ => print("no line"),
+        }
+    }
+}
+
+// Escape sequences and control bytes do nothing.
+fn escapes() {
+    let editor = Editor()
+    let esc = char(27)
+    // Up arrow, F1, Alt-x, a bell, a tab and a character that is not ASCII.
+    print(feed(editor, bytes("{esc}[A{esc}OP{esc}xa{char(7)}\té\r")))
+    // A long sequence with parameters.
+    print(feed(editor, bytes("{esc}[1;5Cb\r")))
+}
+
+fn text() {
+    print(text_lines(bytes("a\tb{char(27)}[31m\r\nline 2\n") + bytes([u8(255)]) + bytes("\nlast"), 6))
+    print(words("  todo add  milk "), words(" "))
+    print([pad_end("ab", 4), pad_end("abcde", 4), pad_start("12", 4), pad_start("12345", 4)])
+}
+
+fn names() {
+    let taken = ["hello", "hello-2"]
+    print(instance_name("hello.wasm", []), instance_name("hello.wasm", taken))
+    print(instance_name("my app!.wasm", []), instance_name(".wasm", []))
+    print(instance_name((0..60).iter().map(fn(_) { "é" }).to_list().join(""), []).byte_len())
+    print(wasm_name("fib.sq"), wasm_name("dir/notes"), last_name("dir/notes"), last_name("notes"))
+    print(short(ZONES), hours(u64(3_725_000_000_000)))
+    print([number("7"), number("4294967295"), number("4294967296"), number("-1"), number("x"), number("")])
+    print(one(["a"], "usage"), one([], "usage"), one(["a", "b"], "usage"))
+}
+
+// A component gets only what the shell gives.
+fn links() {
+    print(links_for([Import { name: CONSOLE, interface: CONSOLE }]))
+    // Whatever the component calls it: the interface decides.
+    print(links_for([Import { name: "dice", interface: "squire:random/entropy@0.1.0" }]))
+    print(links_for([Import { name: "console", interface: ZONES }]))
+    print(links_for([]))
+    let port = "squire:serial/port@0.1.0"
+    let greedy = [CONSOLE, ZONES, port].iter().map(fn(i) { Import { name: i, interface: i } })
+    print(links_for(greedy.to_list()))
+}
