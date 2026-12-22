@@ -1318,8 +1318,10 @@ impl<'d> Glue<'d> {
         let vals = |cores: &[Core]| cores.iter().map(|c| core_val(*c)).collect::<Vec<_>>();
         let ty = c.m.plain_func_type(vals(&params), vals(&results));
         let index = c.m.add_func(ty);
+        c.m.name_func(index, format!("export.{}", func.name));
         let post_ty = c.m.plain_func_type(vals(&results), vec![]);
         let post = c.m.add_func(post_ty);
+        c.m.name_func(post, format!("export.{}.post", func.name));
 
         let mut f = FnGen::new(Rc::new([]), vals(&params), Ty::Nil, false);
         // The arguments, lifted.
@@ -1524,12 +1526,14 @@ fn try_start(c: &mut Compiler, main: u32) -> u32 {
         },
         wasm_encoder::ConstExpr::i32_const(0),
     );
+    c.m.name_global(started, "started");
     let message = ValType::Ref(RefType {
         nullable: true,
         heap_type: HeapType::Concrete(rt::ty::bytes),
     });
     let ty = c.m.func_type(vec![], vec![message]);
     let index = c.m.add_func(ty);
+    c.m.name_func(index, "start");
     let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, false);
     f.emit(I::GlobalGet(started));
     f.open(I::If(BlockType::Empty));

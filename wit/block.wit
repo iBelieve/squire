@@ -28,6 +28,8 @@ interface block-device {
 /// A block driver: drives a virtio block device the kernel gives it, and
 /// serves its sectors.
 world driver {
-  include squire:virtio/driver@0.1.0;
+  import squire:console/console@0.1.0;
+  @external-id("virtio:blk")
+  import squire:virtio/device@0.1.0;
   export block-device;
 }

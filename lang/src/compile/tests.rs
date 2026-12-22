@@ -28,6 +28,8 @@ fn engine() -> Engine {
     config.wasm_gc(true);
     config.wasm_function_references(true);
     config.wasm_exceptions(true);
+    // `use` lines with `for`, or with an interface used twice.
+    config.wasm_component_model_implements(true);
     Engine::new(&config).expect("an engine")
 }
 
@@ -706,11 +708,12 @@ print(s.byte_len(), s.byte_slice(290, 300))
 }
 
 /// A program carries only the runtime it uses (`link::prune`): printing
-/// a string needs no float printer or parser.
+/// a string needs no float printer or parser. (What every program has is
+/// mostly the allocator the host hands its arguments over with, and names.)
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 4096, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 4608, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
@@ -1487,37 +1490,40 @@ fn world_compiled(source: &str, steps: &[Step]) -> Vec<String> {
             })
             .unwrap();
     }
-    let mut host = linker.instance("test:abi/host@0.1.0").unwrap();
-    for name in [
-        "echo-all",
-        "echo-shape",
-        "many",
-        "echo-color",
-        "echo-char",
-        "echo-f32",
-        "echo-s8",
-        "echo-names",
-        "maybe",
-        "nothing",
-    ] {
-        host.func_new(name, move |_, _, params, results| {
-            let ints: Vec<i128> = params
-                .iter()
-                .filter_map(|p| match p {
-                    Val::U8(n) => Some((*n).into()),
-                    _ => None,
-                })
-                .collect();
-            let yes = matches!(params.last(), Some(Val::Bool(true)));
-            if let Some(out) = results.first_mut() {
-                *out = match host_result(name, &ints, yes) {
-                    Some(n) => Val::U32(n as u32),
-                    None => params[0].clone(),
-                };
-            }
-            Ok(())
-        })
-        .unwrap();
+    // The names twice.sq imports it by too.
+    for import in ["test:abi/host@0.1.0", "left-side", "right"] {
+        let mut host = linker.instance(import).unwrap();
+        for name in [
+            "echo-all",
+            "echo-shape",
+            "many",
+            "echo-color",
+            "echo-char",
+            "echo-f32",
+            "echo-s8",
+            "echo-names",
+            "maybe",
+            "nothing",
+        ] {
+            host.func_new(name, move |_, _, params, results| {
+                let ints: Vec<i128> = params
+                    .iter()
+                    .filter_map(|p| match p {
+                        Val::U8(n) => Some((*n).into()),
+                        _ => None,
+                    })
+                    .collect();
+                let yes = matches!(params.last(), Some(Val::Bool(true)));
+                if let Some(out) = results.first_mut() {
+                    *out = match host_result(name, &ints, yes) {
+                        Some(n) => Val::U32(n as u32),
+                        None => params[0].clone(),
+                    };
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
     }
     let wakers = Wakers::default();
     let mut waiter = linker.instance("test:abi/waiter@0.1.0").unwrap();
@@ -1774,6 +1780,85 @@ fn a_file_s_use_lines_make_its_world() {
             .iter()
             .any(|f| f.interface.as_deref() == Some("Later"))
     );
+}
+
+/// An interface used under two names is two imports, each with what its
+/// line says it is for, and the file's calls reach the one they name.
+#[test]
+fn an_interface_can_be_imported_twice() {
+    use Arg::*;
+    let source = std::fs::read_to_string(world_dir().join("twice.sq")).unwrap();
+    let printed = worlds_agree(&source, &[("run", vec![Strs(vec!["twice", "ada"])])]);
+    assert_eq!(printed, ["left: ada", "right: ada", "char: q", "left again: ada"]);
+
+    let (resolve, packages) = world_wit();
+    let (_, _, desc, names) = crate::wit::world_in(&source, resolve.clone(), &packages).unwrap();
+    for (func, (module, _)) in desc.imports.iter().zip(&names.imports) {
+        let want = match func.interface.as_deref() {
+            Some("left_side") => "left-side",
+            Some("right") => "right",
+            Some("host") => "test:abi/host@0.1.0",
+            _ => continue,
+        };
+        assert_eq!(module, want);
+    }
+    let wasm = crate::wit::component_in(&source, resolve, &packages).unwrap();
+    let engine = engine();
+    let component = wasmtime::component::Component::new(&engine, wasm).unwrap();
+    let ty = component.component_type();
+    let import = |name: &str| {
+        let import = ty
+            .get_import(&engine, name)
+            .unwrap_or_else(|| panic!("no {name}"));
+        (
+            import.implements.map(str::to_string),
+            import.external_id.map(str::to_string),
+        )
+    };
+    let s = |x: &str| Some(x.to_string());
+    let host = "test:abi/host@0.1.0";
+    assert_eq!(import("left-side"), (s(host), s("test:left")));
+    // No `for`, but the interface is imported more than once.
+    assert_eq!(import("right"), (s(host), None));
+    assert_eq!(import(host), (None, s("test:plain one")));
+}
+
+/// The device interfaces say that an import needs an ID, and with one it is
+/// fine.
+#[test]
+fn a_device_import_needs_an_id() {
+    let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
+    let (resolve, packages) = crate::wit::load_wits(&[&wit]).unwrap();
+    for (path, call) in [
+        ("squire:virtio/Device", "Device.features()"),
+        ("squire:hw/Device", "Device.mmio()"),
+    ] {
+        let world = |id: &str| {
+            let source = format!(
+                "use {path}{id}\nfn run(_args: List<Str>) -> Result<Nil, Str> {{\n    let _ = {call}\n    Ok(nil)\n}}\n"
+            );
+            crate::wit::world_in(&source, resolve.clone(), &packages).map(drop)
+        };
+        let err = world("").unwrap_err();
+        assert!(
+            err.starts_with(&format!("line 1: {path} has to say what it is for")),
+            "{err}"
+        );
+        world(" for \"test:any\"").unwrap();
+    }
+    // `Device` takes types from `Dma`, so its line brings that in as well;
+    // it is still for what its own line says.
+    let source = "use squire:virtio/Device for \"virtio:rng\"\nuse squire:virtio/Dma for \"mem\"\nlet _ = Device.features()\nlet _ = Dma.allocate(1)\n";
+    let (resolve, world, ..) = crate::wit::world_in(source, resolve, &packages).unwrap();
+    let ids: Vec<String> = resolve.worlds[world]
+        .imports
+        .iter()
+        .filter_map(|(key, item)| resolve.external_id_value(key, item))
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(&"mem".into()), "{ids:?}");
+    let (resolve, packages) = world_wit();
+    crate::wit::world_in("world test:abi/with-id\n", resolve, &packages).unwrap();
 }
 
 /// A package file defines its exports in Squire: the WIT is generated from
@@ -2048,7 +2133,43 @@ fn use_lines_are_checked() {
         ),
         (
             "use test:abi/Host\nuse test:abi/Host\n",
-            "line 2: test:abi/Host is used on line 1 already",
+            "line 2: test:abi/Host is used on line 1 already: to import it twice, give each a name with `as`",
+        ),
+        (
+            "use test:abi/Host as A\nuse test:abi/Host as A\n",
+            "line 2: line 1 names an interface A already: give this one another name with `as`",
+        ),
+        (
+            "use test:abi/Host as Waiter for \"a\"\nuse test:abi/Waiter\n",
+            "line 2: line 1 names an interface Waiter already: give this one another name with `as`",
+        ),
+        (
+            "use test:abi/Host as Console\n",
+            "line 1: the file has an interface Console already, squire:console/console@0.1.0: give this one another name with `as`",
+        ),
+        (
+            "use test:res/Host as A\nuse test:res/Host as B\n",
+            "line 1: test:res/Host is imported twice, and it defines resources",
+        ),
+        (
+            "use test:abi/{Host, Waiter} for \"x\"\n",
+            "`for` says what one interface is for, not a list",
+        ),
+        (
+            "use test:abi/Host\nuse test:abi/Gadget\n",
+            "line 2: test:abi/Gadget has to say what it is for: add `for` and an ID to a use line of its own, such as `use test:abi/Gadget for \"test:gadget\"`",
+        ),
+        (
+            "use test:abi/{Host, Gadget}\n",
+            "line 1: test:abi/Gadget has to say what it is for",
+        ),
+        (
+            "use test:abi/Gadget as Toy\n",
+            "line 1: test:abi/Gadget has to say what it is for",
+        ),
+        (
+            "world test:abi/no-id\n",
+            "world test:abi/no-id: its import test:abi/gadget@0.1.0 has to say what it is for, such as `@external-id(\"test:gadget\")`",
         ),
         (
             "use test:abi/Waiter\nfn f() -> U32 { await Waiter.wait(u32(1)) }\n",
@@ -2189,7 +2310,7 @@ fn a_world_s_top_level_code_runs_as_it_starts() {
     crate::wit::component(&source, &world_dir()).unwrap();
     // Every file's component exports it: a named world's, an app's and
     // a package file's.
-    for file in ["uses.sq", "package.sq", "respkg.sq"] {
+    for file in ["uses.sq", "twice.sq", "package.sq", "respkg.sq"] {
         let other = std::fs::read_to_string(world_dir().join(file)).unwrap();
         for source in [&source, &other] {
             let (resolve, packages) = world_wit();
@@ -2243,6 +2364,133 @@ fn a_world_s_resources_drop_as_in_the_repl() {
             "closing third",
         ]
     );
+}
+
+/// Every name in the module's name section, as "kind index name", with
+/// locals and fields as "kind owner.index name".
+fn names(wasm: &[u8]) -> Vec<String> {
+    use wasmparser::{KnownCustom, Name, Parser, Payload};
+    let mut out = Vec::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        let Payload::CustomSection(c) = payload.expect("the module parses") else {
+            continue;
+        };
+        let KnownCustom::Name(reader) = c.as_known() else {
+            continue;
+        };
+        for name in reader {
+            let direct = |kind: &str, map: wasmparser::NameMap<'_>, out: &mut Vec<String>| {
+                for naming in map {
+                    let naming = naming.expect("a name");
+                    out.push(format!("{kind} {} {}", naming.index, naming.name));
+                }
+            };
+            let indirect = |kind: &str, map: wasmparser::IndirectNameMap<'_>, out: &mut Vec<String>| {
+                for owner in map {
+                    let owner = owner.expect("names");
+                    for naming in owner.names {
+                        let naming = naming.expect("a name");
+                        out.push(format!("{kind} {}.{} {}", owner.index, naming.index, naming.name));
+                    }
+                }
+            };
+            match name.expect("a name subsection") {
+                Name::Function(map) => direct("func", map, &mut out),
+                Name::Type(map) => direct("type", map, &mut out),
+                Name::Global(map) => direct("global", map, &mut out),
+                Name::Data(map) => direct("data", map, &mut out),
+                Name::Tag(map) => direct("tag", map, &mut out),
+                Name::Local(map) => indirect("local", map, &mut out),
+                Name::Field(map) => indirect("field", map, &mut out),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_module_names_what_it_defines() {
+    let source = "record Point { x: Int, y: Int }
+fn norm<T>(p: Point, f: fn(Int) -> T) -> T {
+    let sum = p.x + p.y
+    await f(sum)
+}
+let origin = Point { x: 0, y: 0 }
+print(norm(origin, fn(n) { \"{n}\" }))";
+    let wasm = super::module(source).expect("it compiles");
+    let names = names(&wasm);
+    let func = |name: &str| {
+        names
+            .iter()
+            .find_map(|n| n.strip_prefix("func ")?.strip_suffix(&format!(" {name}")))
+            .unwrap_or_else(|| panic!("no function named {name} in {names:#?}"))
+            .to_string()
+    };
+    let has = |line: String| assert!(names.contains(&line), "no {line} in {names:#?}");
+    // The program's own: a generic function's copy, its parameters and
+    // locals, the closure, main, run, globals, types and their fields.
+    let norm = func("norm<Str>");
+    has(format!("local {norm}.0 p"));
+    has(format!("local {norm}.1 f"));
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with(&format!("local {norm}.")) && n.ends_with(" sum")),
+        "no local sum in norm: {names:#?}"
+    );
+    func("main.1.fn#1");
+    func("main");
+    func("run");
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("global ") && n.ends_with(" origin"))
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("global ") && n.ends_with(" origin.set"))
+    );
+    let point = names
+        .iter()
+        .find_map(|n| n.strip_prefix("type ")?.strip_suffix(" Point"))
+        .expect("the type Point is named");
+    has(format!("field {point}.0 x"));
+    has(format!("field {point}.1 y"));
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("type ") && n.ends_with(" fn(Int) -> Str"))
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("data ") && n.ends_with(" text.1"))
+    );
+    // The runtime's, from rt.wat, start with `rt.`.
+    func("rt.concat");
+    has("tag 0 rt.fail".into());
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("field ") && n.ends_with(" len"))
+    );
+    // Every function the program adds has a name of its own, not the
+    // `func.N` stand-in.
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("func ") && n.contains(" func.")),
+        "a function went unnamed: {names:#?}"
+    );
+    // No index is named twice.
+    let mut seen = std::collections::HashSet::new();
+    for name in &names {
+        let (kind_index, _) = name.rsplit_once(' ').expect("kind index name");
+        let key = name.splitn(3, ' ').take(2).collect::<Vec<_>>().join(" ");
+        assert!(seen.insert(key), "{kind_index} is named twice in {names:#?}");
+    }
 }
 
 // Resources across the boundary (`lang/worlds/res.sq`): the host's

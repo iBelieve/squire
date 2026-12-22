@@ -543,8 +543,10 @@ impl<U: Send + 'static> Links<U> {
         self.providers[id.0].handles.len()
     }
 
-    /// Define every function and resource that `component` imports from
-    /// `interface` (a name like `squire:ping/pong@0.1.0`) in `linker`, as
+    /// Define every function and resource of `component`'s import `name` in
+    /// `linker`: an interface by its own name (`squire:ping/pong@0.1.0`), or
+    /// under a name the component gave it (`left`, which `implements` the
+    /// interface). They are
     /// calls to what the callee `provider` exports under the same names. `get` finds
     /// these links in the data of the store the caller is instantiated in;
     /// they must be in it by then.
@@ -552,15 +554,17 @@ impl<U: Send + 'static> Links<U> {
         &mut self,
         linker: &mut Linker<T>,
         component: &Component,
-        interface: &str,
+        name: &str,
         provider: ProviderId,
         get: fn(&mut T) -> &mut Links<U>,
     ) -> Result<()> {
         let engine = linker.engine().clone();
         let component_ty = component.component_type();
-        let Some(import) = component_ty.get_import(&engine, interface) else {
-            bail!("the component does not import {interface}");
+        let Some(import) = component_ty.get_import(&engine, name) else {
+            bail!("the component does not import {name}");
         };
+        // The provider exports the interface by its own name.
+        let interface = import.implements.unwrap_or(name);
         let ComponentItem::ComponentInstance(import) = import.ty else {
             bail!("{interface} is not an interface");
         };
@@ -584,7 +588,7 @@ impl<U: Send + 'static> Links<U> {
             let b = resource_types.iter().find(|(ty, _)| ty == b).map(|&(_, n)| n);
             a.is_some() && a == b
         };
-        let mut linker = linker.instance(interface)?;
+        let mut linker = linker.instance(name)?;
         for (name, item) in import.exports(&engine) {
             // Named types (records, enums and so on) need no definition.
             if let ComponentItem::Type(_) = item.ty {

@@ -19,6 +19,8 @@ arguments back, and check that both print the same.
   while one waits, the others run.
 - `uses.sq`: an app that names no world, only `use` lines: its world is
   `squire:console/app` (from `wit/console.wit`) plus what they name.
+- `twice.sq`: an app that imports one interface three times, under two
+  names and as itself, and says what two of the imports are for.
 - `package.sq`: a package file that defines its contracts in Squire
   (`package`, `interface Forms`, `provide Points`, and `provide
   test:abi/Swapper` serving another package's): the test checks the WIT
