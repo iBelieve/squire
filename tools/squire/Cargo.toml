@@ -1,7 +1,7 @@
 [package]
 name = "squire-cli"
 version = "0.1.0"
-description = "The Squire language on the host: check files and explain error codes"
+description = "The Squire language on the host: check files, run their tests and explain error codes"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -13,3 +13,5 @@ path = "src/main.rs"
 [dependencies]
 # World files are checked against their WIT worlds.
 lang = { path = "../../lang", default-features = false, features = ["wit"] }
+# `squire test` runs each test compiled too.
+wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std"] }

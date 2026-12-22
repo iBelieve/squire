@@ -499,10 +499,11 @@ impl Source {
             .collect())
     }
 
-    /// Whether the program's code calls `print`, which needs the console.
+    /// Whether the program's code (not its tests') calls `print`, which
+    /// needs the console.
     pub fn prints(&self) -> Result<bool, String> {
         Ok(self.headers()?.iter().any(|header| {
-            crate::export::code_tokens(&header.code).is_some_and(|tokens| {
+            crate::export::program_tokens(&header.code).is_some_and(|tokens| {
                 tokens.windows(2).any(|w| {
                     matches!(&w[0].tok, Tok::Ident(name) if &**name == "print") && w[1].tok == Tok::LParen
                 })
@@ -599,12 +600,15 @@ impl Source {
     /// package only: what the check for duplicate code reads. (A library's
     /// are checked with the library.)
     pub fn own_code(&self, mut block: Block) -> Block {
-        block.stmts.retain(|s| {
-            self.line(s.pos.line)
-                .is_some_and(|(file, _)| self.files[file].package == 0)
-        });
+        block.stmts.retain(|s| self.is_own(s.pos.line));
         block.stmts.sort_by_key(|s| s.pos.line);
         block
+    }
+
+    /// Whether a line is in the program's own package, not a library's.
+    pub fn is_own(&self, line: u32) -> bool {
+        self.line(line)
+            .is_some_and(|(file, _)| self.files[file].package == 0)
     }
 
     /// Where a line is, as the person knows it: a file and a line of it.
@@ -1410,6 +1414,7 @@ impl Names<'_, '_> {
             StmtKind::Type(def) => self.type_def(fresh(def)),
             StmtKind::Trait(def) => self.trait_def(fresh(def)),
             StmtKind::Impl(def) => self.impl_def(fresh(def)),
+            StmtKind::Test(_, body) => self.expr(body),
             kind if root => self.stmt(kind),
             _ => self.error(
                 "a module's top level only defines things: nothing in it runs by itself, so put this in a function that main.sq calls".into(),
@@ -1582,7 +1587,7 @@ impl Names<'_, '_> {
             }
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
             // Errors inside a block, which the checker reports.
-            StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => {}
+            StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Test(..) => {}
         }
     }
 

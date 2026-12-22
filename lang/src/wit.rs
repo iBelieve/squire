@@ -113,6 +113,13 @@ fn world_of(
     }
 }
 
+/// The tests in a component's file `source`, checked against the WIT files
+/// in `wit_dir`.
+pub fn suite(source: &Source, wit_dir: &Path) -> Result<crate::testing::Suite, String> {
+    let desc = descriptor(source, wit_dir)?.map_err(|e| source.locate(e))?;
+    crate::testing::Suite::of_world(desc)
+}
+
 /// Every error in a component's file `source` (one with a `world`, `use`
 /// or `package` line), with the WIT files in `wit_dir`, for `squire
 /// check`: every type error in its code, or else the one error there is
@@ -652,8 +659,10 @@ fn unused_in(file: &Calls, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
     let Some(tokens) = crate::export::code_tokens(&file.code) else {
         return Ok(());
     };
+    // What only a test calls, the component does not need.
+    let program = crate::export::program_tokens(&file.code).unwrap_or_default();
     let called = |ty: &str| {
-        tokens
+        program
             .windows(2)
             .any(|w| matches!(&w[0].tok, Tok::Ident(name) if **name == *ty) && w[1].tok == Tok::Dot)
     };
