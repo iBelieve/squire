@@ -112,6 +112,7 @@
   (data $d_not_code_point " is not a character's code point")
   (data $d_char "char: ")
   (data $d_push_str "push_str")
+  (data $d_push_bytes "push_bytes")
   (data $d_byte "byte ")
   (data $d_byte_at "byte_at")
   (data $d_byte_slice "byte_slice")
@@ -1082,15 +1083,25 @@
     (array.set $bytes (struct.get $buf $items (local.get $b)) (local.get $len) (i32.wrap_i64 (local.get $x)))
     (struct.set $buf $len (local.get $b) (i32.add (local.get $len) (i32.const 1))))
 
-  ;; `b.push_str(s)`: the bytes of `s` added to `b`, growing it to at
-  ;; least twice its length when it is full.
+  ;; `b.push_str(s)`.
   (func $bytes_push_str (param $b (ref null $buf)) (param $s (ref null $bytes))
-    (local $len i32) (local $n i32) (local $need i32) (local $grown (ref null $bytes))
+    (if (call $bytes_append (local.get $b) (local.get $s) (array.len (local.get $s)))
+      (then (call $fail_too_long_in (array.new_data $bytes $d_push_str (i32.const 0) (i32.const 8))))))
+
+  ;; `b.push_bytes(more)`. `more` can be `b`.
+  (func $bytes_push_bytes (param $b (ref null $buf)) (param $more (ref null $buf))
+    (if (call $bytes_append (local.get $b)
+          (struct.get $buf $items (local.get $more)) (struct.get $buf $len (local.get $more)))
+      (then (call $fail_too_long_in (array.new_data $bytes $d_push_bytes (i32.const 0) (i32.const 10))))))
+
+  ;; Add the first `n` bytes of `s` to `b`, growing it to at least twice
+  ;; its length when it is full: 1 if it would be too long.
+  (func $bytes_append (param $b (ref null $buf)) (param $s (ref null $bytes)) (param $n i32) (result i32)
+    (local $len i32) (local $need i32) (local $grown (ref null $bytes))
     (local.set $len (struct.get $buf $len (local.get $b)))
-    (local.set $n (array.len (local.get $s)))
     (local.set $need (i32.add (local.get $len) (local.get $n)))
     (if (i32.gt_u (local.get $need) (i32.const 1048576))
-      (then (call $fail_too_long_in (array.new_data $bytes $d_push_str (i32.const 0) (i32.const 8)))))
+      (then (return (i32.const 1))))
     (if (i32.gt_u (local.get $need) (array.len (struct.get $buf $items (local.get $b))))
       (then
         (local.set $grown (array.new_default $bytes
@@ -1103,7 +1114,8 @@
         (struct.set $buf $items (local.get $b) (local.get $grown))))
     (array.copy $bytes $bytes (struct.get $buf $items (local.get $b)) (local.get $len)
       (local.get $s) (i32.const 0) (local.get $n))
-    (struct.set $buf $len (local.get $b) (local.get $need)))
+    (struct.set $buf $len (local.get $b) (local.get $need))
+    (i32.const 0))
 
   ;; `b.pop()`.
   (func $bytes_pop (param $b (ref null $buf)) (result i64)
