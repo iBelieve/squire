@@ -1,0 +1,691 @@
+// The USB driver, written in Squire: finds the keyboards plugged into a USB
+// host controller, and serves their keys. An ordinary untrusted component.
+//
+// It gets the console, the clock and the controller (its `use` line:
+// `squire:usb/Host` in wit/usb.wit), which init's graph links to `usb` (`host
+// <- kernel usb`). The kernel drives the controller and moves the data. What
+// is plugged in is the driver's to find out: it resets each port that has
+// something in it, reads the device's descriptors, and follows hubs to what
+// is plugged into them. (On a Raspberry Pi 4, everything is behind one hub on
+// the board.) Of all devices it uses keyboards that speak the boot protocol,
+// as all do that a PC's firmware can use. Mice and the like are left alone.
+//
+// It serves `squire:input/Keyboard` (system/input.sq) through its `provide`
+// block. All its work happens while someone waits there for keys: only then
+// does it look at what was plugged in or pulled out.
+//
+// Numbers and names are those of the USB 2.0 specification (chapters 9 and
+// 11) and of the HID class (1.11, appendix B).
+package squire:usb-keyboard@0.1.0
+use squire:usb/Host for "usb:xhci"
+use squire:clock/Clock
+
+// What a request is about: the device itself, or something its class
+// defines, about the device, an interface or a hub's port.
+let STANDARD = 0x00
+let CLASS_DEVICE = 0x20
+let CLASS_INTERFACE = 0x21
+let CLASS_PORT = 0x23
+
+// Requests: standard ones, which hubs have for their ports too, and a
+// keyboard's.
+let GET_STATUS = 0
+let CLEAR_FEATURE = 1
+let SET_FEATURE = 3
+let GET_DESCRIPTOR = 6
+let SET_IDLE = 0x0a
+let SET_PROTOCOL = 0x0b
+
+// Kinds of descriptors.
+let DEVICE = 1
+let CONFIGURATION = 2
+let INTERFACE = 4
+let ENDPOINT = 5
+let HUB = 0x29
+
+// Classes, and the subclass and protocol of a keyboard with the boot
+// protocol.
+let CLASS_HID = 3
+let CLASS_HUB = 9
+let BOOT = 1
+let KEYBOARD = 1
+
+// A hub's port: what can be set, and the bits of its status.
+let PORT_RESET = 4
+let PORT_POWER = 8
+let IS_CONNECTED = 1 << 0
+let IS_ENABLED = 1 << 1
+let IS_RESETTING = 1 << 4
+let IS_LOW_SPEED = 1 << 9
+let IS_HIGH_SPEED = 1 << 10
+// Its changes since they were cleared: bit n is cleared as feature 16 + n.
+let CHANGES = 5
+let FIRST_CHANGE = 16
+
+let MS = 1_000_000
+// How long a plug takes to settle, and a port's reset at most.
+let SETTLE_NS = 100 * MS
+let RESET_STEP_NS = 10 * MS
+let RESET_STEPS = 80
+
+// How long a key is held before it repeats, and how often it does then.
+let REPEAT_AFTER_NS = 400 * MS
+let REPEAT_EVERY_NS = 33 * MS
+
+// The Linux codes of the keys that HID numbers from 0 (table 12 of the HID
+// usage tables, 10): 0 for none.
+let KEY_CODES = [
+    0, 0, 0, 0, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45,
+    21, 44, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 28, 1, 14, 15, 57, 12, 13, 26, 27, 43, 43, 39, 40, 41, 51, 52, 53,
+    58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, 99, 70, 119, 110, 102, 104, 111, 107, 109, 106, 105, 108,
+    103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71, 72, 73, 82, 83, 86, 127
+]
+// Those of the modifiers, by their bit in a report: Ctrl, Shift, Alt and
+// Super on the left, then on the right.
+let MODIFIER_CODES = [29, 42, 56, 125, 97, 54, 100, 126]
+
+// A report's size: the modifiers, a byte of nothing, and six keys.
+let REPORT = 8
+
+// Where something is plugged in: a port of the controller, or of a hub.
+record Place { hub: Option<U8>, port: Int }
+
+// What is plugged in, as far as the driver uses it.
+class Plugged {
+    device: U8,
+    place: Place,
+    is_hub: Bool,
+    // A keyboard's keys that are down, by their Linux codes.
+    var down: List<Int>,
+}
+
+// The key that repeats while it is held, and when it does next.
+record Repeat { code: Int, at: Int }
+
+// An endpoint that a device sends reports on, and the number of the
+// interface it is of.
+record Reports { number: Int, endpoint: Endpoint }
+
+// What the driver wants to know of a device's configuration.
+record Setup { value: Int, hub: Option<Reports>, keyboard: Option<Reports> }
+
+var plugged: List<Plugged> = []
+var keys: List<KeyEvent> = []
+var repeating: Option<Repeat> = None
+// What happened while the driver waited for something else.
+var events: List<Event> = []
+
+let ports = Host.start()?
+print("USB driver ready: a controller with {ports} ports")
+
+provide squire:input/Keyboard {
+    fn read(timeout_ns: U64) -> Result<List<KeyEvent>, Str> {
+        let deadline = now() + int(min(timeout_ns, u64(3600_000 * MS)))
+        // What happened already, however short the time.
+        take_events(0)
+        while keys.len() == 0 {
+            let left = deadline - now()
+            if left <= 0 {
+                break
+            }
+            match repeating {
+                Some(next) => take_events(max(min(left, next.at - now()), 0)),
+                None => take_events(left),
+            }
+        }
+        Ok(replace(keys, []))
+    }
+}
+
+fn now() -> Int {
+    int(Clock.now())
+}
+
+// Handle what happens within `timeout_ns`, up to the first event and those
+// that came with it.
+fn take_events(timeout_ns: Int) {
+    var wait = if events.len() > 0 { 0 } else { timeout_ns }
+    catch_up()
+    while let Some(event) = next_event(wait) {
+        happened(event)
+        catch_up()
+        wait = 0
+    }
+    repeat_key()
+}
+
+// The next event within `timeout_ns`. If the controller stopped, this traps:
+// the kernel restarts the driver, which starts the controller again.
+fn next_event(timeout_ns: Int) -> Option<Event> {
+    match Host.next_event(u64(timeout_ns)) {
+        Ok(event) => event,
+        Err(e) => {
+            assert(false, e)
+            None
+        }
+    }
+}
+
+// Handle what happened while the driver waited for something else, which can
+// make it wait again.
+fn catch_up() {
+    while events.len() > 0 {
+        for event in replace(events, []) {
+            happened(event)
+        }
+    }
+}
+
+fn happened(event: Event) {
+    match event {
+        PortChanged(port) => root_port_changed(port),
+        Reported(report) => reported(report),
+        // It was pulled out, most likely, which its port says too.
+        Failed(failure) => print("device {failure.device} sends no more: {failure.error}"),
+    }
+}
+
+// Wait `ns` nanoseconds. What happens meanwhile is for later.
+fn pause(ns: Int) {
+    let end = now() + ns
+    var left = ns
+    while left > 0 {
+        match next_event(left) {
+            Some(event) => events.push(event),
+            None => {}
+        }
+        left = end - now()
+    }
+}
+
+// Something was plugged into the controller's port `port`, or pulled out.
+fn root_port_changed(port: U8) {
+    let place = Place { hub: None, port: int(port) }
+    unplug(place)
+    tell(place, plug_into_controller(place))
+}
+
+fn plug_into_controller(place: Place) -> Result<Nil, Str> {
+    let port = u8(place.port)
+    if !Host.connected(port)? {
+        return Ok(nil)
+    }
+    pause(SETTLE_NS)
+    let speed = Host.reset_port(port)?
+    plug(place, speed)
+}
+
+// Say so if what is plugged in at `place` cannot be used.
+fn tell(place: Place, result: Result<Nil, Str>) {
+    match result {
+        Ok(_) => {}
+        Err(e) => print("cannot use the device in {name(place)}: {e}"),
+    }
+}
+
+fn name(place: Place) -> Str {
+    match place.hub {
+        Some(hub) => "port {place.port} of hub {hub}",
+        None => "port {place.port}",
+    }
+}
+
+// Forget what was plugged in at `place`, and what was behind it.
+fn unplug(place: Place) {
+    let gone = plugged.iter().filter(fn(p) { p.place == place }).to_list()
+    for p in gone {
+        for port in plugged.iter().filter(fn(q) { q.place.hub == Some(p.device) }).map(fn(q) { q.place }).to_list() {
+            unplug(port)
+        }
+        p.press([])
+        plugged = plugged.iter().filter(fn(q) { q.device != p.device }).to_list()
+        print("{if p.is_hub { "hub" } else { "keyboard" }} {p.device} is gone")
+        match Host.detach(p.device) {
+            Ok(_) => {}
+            Err(e) => print("cannot detach device {p.device}: {e}"),
+        }
+    }
+}
+
+// Find out what the device at `place` is, which was just reset, and use it
+// if it is a hub or a keyboard.
+fn plug(place: Place, speed: Speed) -> Result<Nil, Str> {
+    let device = Host.attach(place.hub, u8(place.port), speed)?
+    let used = set_up(device, place, speed)
+    let keep = match used {
+        Ok(is_used) => is_used,
+        Err(_) => false,
+    }
+    if !keep {
+        Host.detach(device)?
+    }
+    let _ = used?
+    Ok(nil)
+}
+
+// Whether the device is one to keep.
+fn set_up(device: U8, place: Place, speed: Speed) -> Result<Bool, Str> {
+    let setup = setup_of(configuration(device)?)?
+    match setup.hub {
+        // A hub for USB 3 is two: keyboards are behind the other.
+        Some(reports) => {
+            if speed == Super {
+                return Ok(false)
+            }
+            set_up_hub(device, place, setup.value, reports.endpoint)?
+            return Ok(true)
+        }
+        None => {}
+    }
+    match setup.keyboard {
+        Some(reports) => {
+            set_up_keyboard(device, place, setup.value, reports)?
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+// The device's first configuration's descriptor, with those of all that is
+// in it.
+fn configuration(device: U8) -> Result<Bytes, Str> {
+    let head = descriptor(device, STANDARD, CONFIGURATION, 9)?
+    if head.len() < 9 {
+        return Err("its configuration is cut short")
+    }
+    descriptor(device, STANDARD, CONFIGURATION, min(int(head.u16_le(2)), 4096))
+}
+
+fn descriptor(device: U8, kind: Int, which: Int, size: Int) -> Result<Bytes, Str> {
+    Host.request_in(device, control(kind, GET_DESCRIPTOR, which << 8, 0), u16(size))
+}
+
+fn control(kind: Int, request: Int, value: Int, index: Int) -> Control {
+    Control { kind: u8(kind), request: u8(request), value: u16(value), index: u16(index) }
+}
+
+// Send the device a request with no data.
+fn ask(device: U8, kind: Int, request: Int, value: Int, index: Int) -> Result<Nil, Str> {
+    Host.request_out(device, control(kind, request, value, index), bytes(0))
+}
+
+// What there is in the configuration `all`: descriptors one after the
+// other, each with its size and its kind in front. An interface's
+// endpoints come after it.
+fn setup_of(all: Bytes) -> Result<Setup, Str> {
+    if all.len() < 9 {
+        return Err("its configuration is cut short")
+    }
+    var hub = None
+    var keyboard = None
+    var current = 0
+    var is_hub = false
+    var is_keyboard = false
+    var at = 0
+    while at + 2 <= all.len() {
+        let size = int(all[at])
+        let kind = int(all[at + 1])
+        if size < 2 || at + size > all.len() {
+            return Err("its configuration has a bad descriptor")
+        }
+        if kind == INTERFACE && size >= 9 {
+            current = int(all[at + 2])
+            let what = int(all[at + 5])
+            // Not one of an interface's other settings, which would have to
+            // be chosen.
+            let first = int(all[at + 3]) == 0
+            is_hub = first && what == CLASS_HUB
+            is_keyboard = first && what == CLASS_HID && int(all[at + 6]) == BOOT && int(all[at + 7]) == KEYBOARD
+        }
+        // An endpoint that sends, by interrupt.
+        if kind == ENDPOINT && size >= 7 && int(all[at + 2]) & 0x80 != 0 && int(all[at + 3]) & 0b11 == 0b11 {
+            let endpoint = Endpoint { number: all[at + 2] & 0xf, max_packet: all.u16_le(at + 4), interval: all[at + 6] }
+            let reports = Reports { number: current, endpoint: endpoint }
+            if is_hub && hub == None {
+                hub = Some(reports)
+            }
+            if is_keyboard && keyboard == None {
+                keyboard = Some(reports)
+            }
+        }
+        at += size
+    }
+    Ok(Setup { value: int(all[5]), hub: hub, keyboard: keyboard })
+}
+
+fn set_up_hub(device: U8, place: Place, value: Int, reports: Endpoint) -> Result<Nil, Str> {
+    let about = descriptor(device, CLASS_DEVICE, HUB, 9)?
+    if about.len() < 7 {
+        return Err("the hub's descriptor is cut short")
+    }
+    let count = about[2]
+    let think_time = u8(int(about.u16_le(3)) >> 5 & 0b11)
+    Host.configure(device, u8(value), [reports], Some(Hub { ports: count, think_time: think_time }))?
+    print("hub {device} in {name(place)}, with {count} ports")
+    plugged.push(Plugged { device: device, place: place, is_hub: true, down: [] })
+    // The hub reports what is plugged in once a port has power.
+    for port in 1..int(count) + 1 {
+        ask(device, CLASS_PORT, SET_FEATURE, PORT_POWER, port)?
+    }
+    Ok(nil)
+}
+
+fn set_up_keyboard(device: U8, place: Place, value: Int, reports: Reports) -> Result<Nil, Str> {
+    Host.configure(device, u8(value), [reports.endpoint], None)?
+    ask(device, CLASS_INTERFACE, SET_PROTOCOL, 0, reports.number)?
+    // Report only what changes. A keyboard may refuse: the driver looks for
+    // changes itself.
+    let _ = ask(device, CLASS_INTERFACE, SET_IDLE, 0, reports.number)
+    print("keyboard {device} in {name(place)}")
+    plugged.push(Plugged { device: device, place: place, is_hub: false, down: [] })
+    Ok(nil)
+}
+
+// A device sent a report: a hub, which of its ports changed, or a keyboard,
+// which keys are down.
+fn reported(report: Report) {
+    for p in plugged.iter().filter(fn(p) { p.device == report.device }).to_list() {
+        if p.is_hub {
+            // Bit 0 is the hub itself.
+            for port in 1..report.data.len() * 8 {
+                if int(report.data[port / 8]) >> port % 8 & 1 == 1 {
+                    let place = Place { hub: Some(p.device), port: port }
+                    tell(place, hub_port_changed(p.device, place))
+                }
+            }
+        } else {
+            match pressed(report.data) {
+                Some(down) => p.press(down),
+                None => {}
+            }
+        }
+    }
+}
+
+fn hub_port_changed(hub: U8, place: Place) -> Result<Nil, Str> {
+    let changes = port_status(hub, place.port)? >> 16
+    for bit in 0..CHANGES {
+        if changes >> bit & 1 == 1 {
+            ask(hub, CLASS_PORT, CLEAR_FEATURE, FIRST_CHANGE + bit, place.port)?
+        }
+    }
+    if changes & IS_CONNECTED == 0 {
+        return Ok(nil)
+    }
+    unplug(place)
+    pause(SETTLE_NS)
+    if port_status(hub, place.port)? & IS_CONNECTED == 0 {
+        return Ok(nil)
+    }
+    ask(hub, CLASS_PORT, SET_FEATURE, PORT_RESET, place.port)?
+    for _ in 0..RESET_STEPS {
+        pause(RESET_STEP_NS)
+        let status = port_status(hub, place.port)?
+        if status & IS_CONNECTED == 0 {
+            return Ok(nil)
+        }
+        if status & IS_RESETTING == 0 && status & IS_ENABLED != 0 {
+            // What the device gets to recover.
+            pause(RESET_STEP_NS)
+            let speed = if status & IS_LOW_SPEED != 0 {
+                Low
+            } else if status & IS_HIGH_SPEED != 0 {
+                High
+            } else {
+                Full
+            }
+            return plug(place, speed)
+        }
+    }
+    Err("it does not answer a reset")
+}
+
+// The status of a hub's port, and in the upper 16 bits what changed.
+fn port_status(hub: U8, port: Int) -> Result<Int, Str> {
+    let status = Host.request_in(hub, control(CLASS_PORT, GET_STATUS, 0, port), u16(4))?
+    if status.len() < 4 {
+        return Err("the hub's answer is cut short")
+    }
+    Ok(int(status.u32_le(0)))
+}
+
+// The Linux codes of the keys that are down in a keyboard's report. None if
+// it does not say: there are too many (their numbers are then 1 to 3), or it
+// is cut short.
+fn pressed(report: Bytes) -> Option<List<Int>> {
+    if report.len() < REPORT {
+        return None
+    }
+    var codes = []
+    for bit in 0..MODIFIER_CODES.len() {
+        if int(report[0]) >> bit & 1 == 1 {
+            codes.push(MODIFIER_CODES[bit])
+        }
+    }
+    for i in 2..REPORT {
+        let key = int(report[i])
+        if key >= 1 && key <= 3 {
+            return None
+        }
+        if key < KEY_CODES.len() && KEY_CODES[key] != 0 && !codes.contains(KEY_CODES[key]) {
+            codes.push(KEY_CODES[key])
+        }
+    }
+    Some(codes)
+}
+
+// The keyboard's keys that are down are now `down`.
+fn Plugged.press(self, down: List<Int>) {
+    for code in self.down {
+        if !down.contains(code) {
+            keys.push(KeyEvent { code: u16(code), value: u8(0) })
+            match repeating {
+                Some(repeat) => { if repeat.code == code { repeating = None } }
+                None => {}
+            }
+        }
+    }
+    for code in down {
+        if !self.down.contains(code) {
+            keys.push(KeyEvent { code: u16(code), value: u8(1) })
+            // The last key pressed repeats, but no modifier does.
+            if !MODIFIER_CODES.contains(code) {
+                repeating = Some(Repeat { code: code, at: now() + REPEAT_AFTER_NS })
+            }
+        }
+    }
+    self.down = list(down)
+}
+
+// Repeat the key that is held, if it is time.
+fn repeat_key() {
+    match repeating {
+        Some(next) => {
+            if now() >= next.at {
+                keys.push(KeyEvent { code: u16(next.code), value: u8(2) })
+                repeating = Some(Repeat { code: next.code, at: now() + REPEAT_EVERY_NS })
+            }
+        }
+        None => {}
+    }
+}
+
+// What is plugged in: a hub (device 1), and a keyboard in its port 3 (device
+// 2) that is also a mouse.
+fake Host {
+    var queue = [PortChanged(u8(1))]
+    var hub_status = 0
+    var speeds: List<Speed> = []
+    var attached = 0
+    var detached: List<U8> = []
+    // Which endpoints it was told to read, and the requests with no answer,
+    // but for those that switch on a port.
+    var read_from: List<Int> = []
+    var asked: List<(Int, Int, Int, Int)> = []
+
+    fn start() -> Result<U8, Str> { Ok(u8(2)) }
+
+    fn connected(port: U8) -> Result<Bool, Str> { Ok(port == 1) }
+
+    fn reset_port(_port: U8) -> Result<Speed, Str> { Ok(High) }
+
+    fn attach(_hub: Option<U8>, _port: U8, speed: Speed) -> Result<U8, Str> {
+        attached += 1
+        speeds.push(speed)
+        Ok(u8(attached))
+    }
+
+    fn detach(device: U8) -> Result<Nil, Str> {
+        detached.push(device)
+        Ok(nil)
+    }
+
+    fn request_in(device: U8, control: Control, len: U16) -> Result<Bytes, Str> {
+        let answer = if int(control.request) == GET_STATUS {
+            let status = if control.index == 3 { hub_status } else { 0 }
+            [status & 0xff, status >> 8 & 0xff, status >> 16 & 0xff, status >> 24]
+        } else if int(control.value) == HUB << 8 {
+            [9, HUB, 4, 0x20, 0, 50, 0, 0, 0]
+        } else if device == 1 {
+            [9, 2, 25, 0, 1, 1, 0, 0xe0, 0] + [9, 4, 0, 0, 1, 9, 0, 0, 0] + [7, 5, 0x81, 3, 1, 0, 12]
+        } else {
+            [9, 2, 68, 0, 2, 1, 0, 0xa0, 50] + [9, 4, 0, 0, 1, 3, 1, 2, 0] + [9, 0x21, 0x11, 1, 0, 1, 0x22, 52, 0] +
+                [7, 5, 0x81, 3, 8, 0, 10] + [9, 4, 1, 0, 1, 3, 1, 1, 0] + [9, 0x21, 0x11, 1, 0, 1, 0x22, 65, 0] +
+                [7, 5, 0x82, 3, 8, 0, 10]
+        }
+        Ok(bytes(answer.iter().map(u8).to_list()).slice(0, min(answer.len(), int(len))))
+    }
+
+    fn request_out(_device: U8, control: Control, _data: Bytes) -> Result<Nil, Str> {
+        let value = int(control.value)
+        if int(control.request) == CLEAR_FEATURE {
+            hub_status = hub_status - (hub_status & 1 << value)
+        } else if value == PORT_RESET && int(control.kind) == CLASS_PORT {
+            hub_status = hub_status | IS_ENABLED | 1 << 20
+        }
+        if value != PORT_POWER {
+            asked.push((int(control.kind), int(control.request), value, int(control.index)))
+        }
+        Ok(nil)
+    }
+
+    fn configure(_device: U8, _value: U8, endpoints: List<Endpoint>, _hub: Option<Hub>) -> Result<Nil, Str> {
+        for e in endpoints { read_from.push(int(e.number)) }
+        Ok(nil)
+    }
+
+    fn next_event(timeout_ns: U64) -> Result<Option<Event>, Str> {
+        if queue.len() == 0 {
+            time += int(timeout_ns)
+            return Ok(None)
+        }
+        let first = queue[0]
+        queue = queue.slice(1, queue.len())
+        Ok(Some(first))
+    }
+}
+
+fake Clock {
+    var time = 0
+
+    fn now() -> U64 { u64(time) }
+}
+
+// The status of the hub's port 3 once a low-speed keyboard was plugged in,
+// and once it was pulled out.
+let PLUGGED_IN = IS_LOW_SPEED | IS_CONNECTED | 1 << 16
+let PULLED_OUT = 1 << 16
+
+/// The hub reports that its port 3 changed.
+fn port_3_changed() -> Event {
+    Reported(Report { device: u8(1), endpoint: u8(1), data: bytes([u8(1 << 3)]) })
+}
+
+/// The keyboard's report: the modifiers, and the keys' numbers.
+fn with_keys(modifiers: Int, down: List<Int>) -> Event {
+    var data = bytes(REPORT)
+    data[0] = u8(modifiers)
+    for i in 0..down.len() { data[2 + i] = u8(down[i]) }
+    Reported(Report { device: u8(2), endpoint: u8(2), data: data })
+}
+
+/// What the driver says within `ms` milliseconds, each key as its code and
+/// value.
+fn read_keys(ms: Int) -> List<(Int, Int)> {
+    match Keyboard.read(u64(ms * MS)) {
+        Ok(events) => events.iter().map(fn(e) { (int(e.code), int(e.value)) }).to_list(),
+        Err(e) => {
+            assert(false, e)
+            []
+        }
+    }
+}
+
+test "a keyboard behind a hub is found, and its keys come" {
+    hub_status = PLUGGED_IN
+    queue.push(port_3_changed())
+    assert_eq(read_keys(0), [])
+    assert_eq(speeds, [High, Low])
+    // The hub's endpoint, and the keyboard's, not the mouse's.
+    assert_eq(read_from, [1, 2])
+    let reset = (CLASS_PORT, SET_FEATURE, PORT_RESET, 3)
+    let boot = [(CLASS_INTERFACE, SET_PROTOCOL, 0, 1), (CLASS_INTERFACE, SET_IDLE, 0, 1)]
+    assert_eq(asked, [(CLASS_PORT, CLEAR_FEATURE, 16, 3), reset] + boot)
+
+    // Shift and A, then B too, then B alone.
+    queue.push(with_keys(2, [4]))
+    queue.push(with_keys(2, [4, 5]))
+    queue.push(with_keys(0, [5]))
+    assert_eq(read_keys(0), [(42, 1), (30, 1), (48, 1), (42, 0), (30, 0)])
+    assert_eq(detached, [])
+}
+
+test "a key that is held repeats until it is let go of" {
+    hub_status = PLUGGED_IN
+    queue.push(port_3_changed())
+    queue.push(with_keys(0, [4]))
+    assert_eq(read_keys(0), [(30, 1)])
+    assert_eq(read_keys(399), [])
+    assert_eq(read_keys(1), [(30, 2)])
+    assert_eq(read_keys(1000), [(30, 2)])
+    queue.push(with_keys(0, []))
+    assert_eq(read_keys(1000), [(30, 0)])
+    assert_eq(read_keys(1000), [])
+}
+
+test "too many keys at once change nothing" {
+    hub_status = PLUGGED_IN
+    queue.push(port_3_changed())
+    queue.push(with_keys(0, [4]))
+    queue.push(with_keys(0, [1, 1, 1, 1, 1, 1]))
+    queue.push(with_keys(0, []))
+    assert_eq(read_keys(0), [(30, 1), (30, 0)])
+}
+
+test "a keyboard that is pulled out lets go of its keys" {
+    hub_status = PLUGGED_IN
+    queue.push(port_3_changed())
+    queue.push(with_keys(0, [4]))
+    assert_eq(read_keys(0), [(30, 1)])
+    hub_status = PULLED_OUT
+    queue.push(port_3_changed())
+    assert_eq(read_keys(0), [(30, 0)])
+    assert_eq(detached, [u8(2)])
+    // And so does all that is behind the hub, when that goes.
+    hub_status = PLUGGED_IN
+    queue.push(port_3_changed())
+    assert_eq(read_keys(0), [])
+    queue.push(PortChanged(u8(1)))
+    assert_eq(read_keys(0), [])
+    assert_eq(detached, [u8(2), u8(3), u8(1)])
+}
+
+test "descriptors that make no sense are errors" {
+    let head = [9, 2, 25, 0, 1, 1, 0, 0xe0, 0]
+    for rest in [[0, 4], [9, 4, 0], [1, 4]] {
+        match setup_of(bytes((head + rest).iter().map(u8).to_list())) {
+            Ok(_) => assert(false, "{rest}"),
+            Err(e) => assert_eq(e, "its configuration has a bad descriptor"),
+        }
+    }
+}
