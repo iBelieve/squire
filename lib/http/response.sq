@@ -7,7 +7,7 @@ pub record Response {
     /// Printable ASCII only, as the headers' values are, so a terminal can
     /// show the server's words safely.
     reason: Str,
-    /// Names in lower case.
+    /// Names in lower case, printable ASCII too.
     headers: List<(Str, Str)>,
     body: Bytes,
     /// Whether the body was longer than the reader keeps, and cut there.
@@ -186,7 +186,11 @@ fn ResponseReader.read_line(self, line: Str) -> Result<Nil, Str> {
 /// there were any.
 fn ResponseReader.keep(self, n: Int) -> Bool {
     let kept = min(n, self.max_body - self.body.len())
-    self.body = self.body + self.pending.slice(self.at, self.at + kept)
+    // Added in place: a server picks how many parts the body comes in, so
+    // a part must not cost a copy of all before it.
+    for i in self.at..self.at + kept {
+        self.body.push(self.pending[i])
+    }
     self.at += n
     if kept < n {
         self.truncated = true
@@ -251,7 +255,7 @@ fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str> {
     }
     match line.byte_find(":") {
         Some(colon) => {
-            let name = lower(line.byte_slice(0, colon).trim())
+            let name = lower(printable(line.byte_slice(0, colon).trim()))
             let value = printable(line.byte_slice(colon + 1, line.byte_len()).trim())
             self.headers.push((name, value))
         }
@@ -285,11 +289,15 @@ fn parse_hex(text: Str) -> Result<Int, Str> {
     if text == "" || !text.chars().all(fn(c) { c.is_ascii_hexdigit() }) {
         return Err("a bad chunk size: {printable(text)}")
     }
-    // Any larger does not fit an Int.
-    if text.byte_len() > 15 {
-        return Err("a chunk too big: {text}")
+    var size = 0
+    for c in text.chars() {
+        // One more digit might not fit an Int.
+        if size >= 1 << 56 {
+            return Err("a chunk too big: {text}")
+        }
+        size = size * 16 + digit(c.to_ascii_lowercase())
     }
-    Ok(text.chars().reduce(0, fn(n, c) { n * 16 + digit(c.to_ascii_lowercase()) }))
+    Ok(size)
 }
 
 fn digit(c: Char) -> Int {

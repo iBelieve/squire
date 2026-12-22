@@ -50,6 +50,7 @@ run shell-egress allow example.com *.example.com wikipedia.org *.wikipedia.org
 
 component http = services/network/http.wasm
 instance shell-http = http restart
+    clock <- kernel
     egress <- shell-egress
 
 component lang = services/language/lang.wasm

@@ -32,6 +32,7 @@ instance test-egress = egress
 run test-egress allow squire.test wrong-name.test dns 10.0.2.2:@DNS_PORT@ trust @TEST_ROOT@
 component http = services/network/http.wasm
 instance test-http = http restart
+    clock <- kernel
     egress <- test-egress
 component fetch = apps/fetch.wasm
 instance fetch = fetch

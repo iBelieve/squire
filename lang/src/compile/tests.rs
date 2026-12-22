@@ -3470,6 +3470,8 @@ Some("GET /hello HTTP/1.1\r\nHost: squire.test:8443\r\nUser-Agent: Squire\r\nAcc
 200 OK [("content-length", "5"), ("x-a", "b")] Some("hello") false
 200 OK [("transfer-encoding", "Chunked")] Some("hello world") false
 200 OK [("transfer-encoding", "Chunked")] Some("hello world") false
+200 OK [("transfer-encoding", "chunked")] Some("hello") false
+1999 true
 404 Not Found [] Some("nope!") false
 200  [] Some("") false
 200 OK [("content-length", "10")] Some("0123") true
@@ -3477,7 +3479,7 @@ Some("GET /hello HTTP/1.1\r\nHost: squire.test:8443\r\nUser-Agent: Squire\r\nAcc
 (it was done before more)
 200 OK [] Some("0123") true
 200 OK [("content-length", "5"), ("x-a", "b")] Some("hello") false
-200 ?]0;hi?? [("content-length", "0"), ("a", "?[1m")] Some("") false
+200 ?]0;hi?? [("content-length", "0"), ("a?", "?[1m")] Some("") false
 Some("b") None"#
     );
     assert_eq!(

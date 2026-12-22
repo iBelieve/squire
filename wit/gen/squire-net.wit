@@ -110,8 +110,8 @@ interface http {
     value: string,
   }
 
-  /// What a server answered. The reason and the headers' values are
-  /// printable ASCII, whatever the server sent.
+  /// What a server answered. The reason and the headers are printable
+  /// ASCII, whatever the server sent.
   record response {
     status: u16,
     reason: string,
@@ -124,6 +124,7 @@ interface http {
 
   /// GET the `https` address `url`. A response with an error's status is
   /// a response; an error is a bad address, a host that is not granted or
-  /// not reached, or an answer that is not HTTP or stops too soon.
+  /// not reached, or an answer that is not HTTP, stops too soon or takes
+  /// more than a minute.
   get: func(url: string) -> result<response, string>;
 }

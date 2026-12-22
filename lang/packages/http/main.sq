@@ -65,6 +65,13 @@ fn responses() {
     let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n6;x=y\r\n world\r\n0\r\n"
     show([chunked], 1000)
     show(chunked.chars().map(fn(c) { str(c) }).to_list(), 1000)
+    // Sizes with zeros in front, and a body in many parts.
+    show(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0000000000000000005\r\nhello\r\n00000000000000000000\r\n"], 1000)
+    let parts = (0..2000).iter().map(fn(_) { "1\r\nx\r\n" }).to_list().join("")
+    match read(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", parts], 1999) {
+        Ok(r) => print(r.body.len(), r.truncated),
+        Err(e) => print("error:", e),
+    }
     show(["HTTP/1.0 404 Not Found\r\n\r\nnope", "!"], 1000)
     show(["HTTP/1.1 200\r\n\r\n"], 1000)
     // Longer than it keeps.
@@ -73,7 +80,7 @@ fn responses() {
     show(["HTTP/1.1 200 OK\r\n\r\n01234", "more"], 4)
     show([sized], 5)
     // What a terminal should not see.
-    show(["HTTP/1.1 200 {char(27)}]0;hi{char(7)}é\r\nContent-Length: 0\r\nA: {char(27)}[1m\r\n\r\n"], 10)
+    show(["HTTP/1.1 200 {char(27)}]0;hi{char(7)}é\r\nContent-Length: 0\r\nA{char(27)}: {char(27)}[1m\r\n\r\n"], 10)
     match read([sized], 5) {
         Ok(r) => print(r.header("x-a"), r.header("x-b")),
         Err(e) => print(e),

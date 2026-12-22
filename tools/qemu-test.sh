@@ -542,7 +542,7 @@ expected=(
     "[init] started shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: http ("
-    "[init] started shell-http (restarts if it traps): egress <- shell-egress"
+    "[init] started shell-http (restarts if it traps): clock <- kernel, egress <- shell-egress"
     "wasm: lang ("
     "[init] started lang (restarts if it traps), with no links"
     # The to-do service, written in Squire.
@@ -653,7 +653,7 @@ expected=(
     "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2"
     "[init] started test-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2"
     "[test-egress] configured: 2 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
-    "[init] started test-http (restarts if it traps): egress <- test-egress"
+    "[init] started test-http (restarts if it traps): clock <- kernel, egress <- test-egress"
     "wasm: compiled fetch ("
     "[init] started fetch: console <- kernel, http <- test-http"
     "[net-2] address 10.0.2.15/24 from DHCP, gateway 10.0.2.2, DNS 10.0.2.3"
@@ -663,8 +663,8 @@ expected=(
     "[fetch] third line"
     "[init] fetch finished"
     # A certificate for another name, and a name never granted.
-    "[init] line 46: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
-    "[init] line 50: fetch failed: elsewhere.test is not granted"
+    "[init] line 47: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
+    "[init] line 51: fetch failed: elsewhere.test is not granted"
     # A component that uses the GC proposal: Winch cannot compile it, so
     # Cranelift does. Its objects outlive collections and moves, and a
     # second instance that keeps everything alive traps when its GC heap
@@ -929,8 +929,8 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
 [init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
 [init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
-[init] line 46: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
-[init] line 50: fetch failed: elsewhere.test is not granted
+[init] line 47: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
+[init] line 51: fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
 [init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
 wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
