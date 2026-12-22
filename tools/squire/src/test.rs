@@ -749,7 +749,10 @@ mod tests {
             std::fs::write(path, text).unwrap();
         };
         write("dice/package.sqd", "package: \"test:dice@0.1.0\"\n");
-        write("dice/lib.sq", "let sides = 6\npub fn highest() -> Int { sides }\n");
+        write(
+            "dice/lib.sq",
+            "let sides = 6\npub fn highest() -> Int { sides }\n",
+        );
         write(
             "p/package.sqd",
             "package: \"test:p@0.1.0\"\nlibrary dice { path: \"../dice\" }\n",
@@ -760,7 +763,10 @@ mod tests {
         );
         let shown = Source::load(&dir.join("p")).map(run);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(shown.unwrap(), [format!("ok    {}: t", dir.join("p/main.sq").display())]);
+        assert_eq!(
+            shown.unwrap(),
+            [format!("ok    {}: t", dir.join("p/main.sq").display())]
+        );
     }
 
     /// A `let` that needs one that is unset for want of an import is

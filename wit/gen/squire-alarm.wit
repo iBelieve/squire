@@ -11,6 +11,6 @@ interface alarm {
   /// How many calls of `ring_in` are waiting.
   asleep: func() -> result<u32, string>;
 
-  /// Fail, and so end every call that is waiting.
+  /// Fail if any call is waiting, and so end them all.
   smash: func() -> result<u32, string>;
 }
