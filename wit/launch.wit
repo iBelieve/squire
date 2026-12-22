@@ -37,23 +37,27 @@ interface launcher {
     /// `links` (its imports, by name) linked to what provides that
     /// interface to the caller. Every import needs a link, unless it is
     /// optional: one without a link is not there for the component. If it
-    /// traps, it stays stopped.
-    start: static func(name: string, component: borrow<component>, links: list<string>) -> result<instance, string>;
+    /// traps, it stays stopped. With `captured`, the lines it prints on the
+    /// kernel's console are for `output` instead.
+    start: static func(name: string, component: borrow<component>, links: list<string>, captured: bool) -> result<instance, string>;
 
     /// Its name.
     name: func() -> string;
-
-    /// Call its `run` export with `args`, and wait for it.
-    run: func(args: list<string>) -> result<_, string>;
 
     /// Call its `run` export with `args` in a task of its own, without
     /// waiting.
     spawn: func(args: list<string>) -> result<_, string>;
 
-    /// Whether its spawned `run` is over: it finished, failed or was
+    /// How its spawned `run` ended, once it has: it finished, failed or was
     /// stopped. Then it is no longer listed, and its handle is all that
     /// holds it: drop it.
-    done: func() -> bool;
+    done: func() -> option<result<_, string>>;
+
+    /// The lines it printed since the last call, if it is `captured`, after
+    /// waiting up to `timeout-ns` for some. None come once it is done and
+    /// all were taken. If it prints faster than they are taken, some are
+    /// left out, and a line says how many.
+    output: async func(timeout-ns: u64) -> list<string>;
 
     /// Stop it: a running `run` traps the next time the timer ticks while
     /// it runs. Dropping the handle of an instance that is not spawned
@@ -74,4 +78,8 @@ interface launcher {
 
   /// Every instance that is alive.
   instances: func() -> list<instance-info>;
+
+  /// Stop the instance `name`, as its handle's `stop` does, and return
+  /// whether there is one that this launcher started.
+  stop: func(name: string) -> bool;
 }
