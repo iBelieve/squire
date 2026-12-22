@@ -99,6 +99,12 @@ impl Tier {
     /// nothing from the kernel.
     pub fn config(self, target: Option<&str>) -> wasmtime::Result<Config> {
         let mut config = shared();
+        // Loads and stores of many of a GC array's bytes at once: what a
+        // compiled Squire program copies its `Bytes` and strings with
+        // (`lang/rt/rt.wat`). Only Cranelift compiles them, for native code
+        // and for Pulley, and only in Squire's Wasmtime fork. Winch refuses
+        // the option, as it refuses the arrays themselves.
+        config.wasm_multibyte_array_access(self != Tier::Baseline);
         match self {
             Tier::Pulley => {
                 config.target(PULLEY_TARGET)?;

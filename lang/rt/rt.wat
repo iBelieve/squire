@@ -151,10 +151,36 @@
 
   ;; Strings and linear memory.
 
+  ;; WebAssembly has no instruction that copies between an array and linear
+  ;; memory, so these two loop. They load and store the array's bytes 16 at a
+  ;; time (the multibyte-array-access proposal, which Squire's Wasmtime fork
+  ;; compiles). What is left over is one more load and store, of the last 16
+  ;; bytes or, in a short copy, of the first and the last 8: they may overlap
+  ;; bytes already copied. Only a copy of less than 8 goes byte by byte.
+
   ;; A string of the `len` bytes at `ptr`.
   (func $from_mem (param $ptr i32) (param $len i32) (result (ref null $bytes))
-    (local $s (ref null $bytes)) (local $i i32)
+    (local $s (ref null $bytes)) (local $i i32) (local $last i32)
     (local.set $s (array.new_default $bytes (local.get $len)))
+    (if (i32.ge_u (local.get $len) (i32.const 16))
+      (then
+        (local.set $last (i32.sub (local.get $len) (i32.const 16)))
+        (loop $next
+          (v128.store (type $bytes) align=1 (local.get $s) (local.get $i)
+            (v128.load align=1 (i32.add (local.get $ptr) (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 16)))
+          (br_if $next (i32.lt_u (local.get $i) (local.get $last))))
+        (v128.store (type $bytes) align=1 (local.get $s) (local.get $last)
+          (v128.load align=1 (i32.add (local.get $ptr) (local.get $last))))
+        (return (local.get $s))))
+    (if (i32.ge_u (local.get $len) (i32.const 8))
+      (then
+        (local.set $last (i32.sub (local.get $len) (i32.const 8)))
+        (i64.store (type $bytes) align=1 (local.get $s) (i32.const 0)
+          (i64.load align=1 (local.get $ptr)))
+        (i64.store (type $bytes) align=1 (local.get $s) (local.get $last)
+          (i64.load align=1 (i32.add (local.get $ptr) (local.get $last))))
+        (return (local.get $s))))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
@@ -166,8 +192,30 @@
 
   ;; Copy the bytes of `s` to `ptr`.
   (func $to_mem (param $s (ref null $bytes)) (param $ptr i32)
-    (local $i i32) (local $len i32)
-    (local.set $len (array.len (local.get $s)))
+    (call $start_to_mem (local.get $s) (array.len (local.get $s)) (local.get $ptr)))
+
+  ;; Copy the first `len` bytes of `s` to `ptr`.
+  (func $start_to_mem (param $s (ref null $bytes)) (param $len i32) (param $ptr i32)
+    (local $i i32) (local $last i32)
+    (if (i32.ge_u (local.get $len) (i32.const 16))
+      (then
+        (local.set $last (i32.sub (local.get $len) (i32.const 16)))
+        (loop $next
+          (v128.store align=1 (i32.add (local.get $ptr) (local.get $i))
+            (v128.load (type $bytes) align=1 (local.get $s) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 16)))
+          (br_if $next (i32.lt_u (local.get $i) (local.get $last))))
+        (v128.store align=1 (i32.add (local.get $ptr) (local.get $last))
+          (v128.load (type $bytes) align=1 (local.get $s) (local.get $last)))
+        (return)))
+    (if (i32.ge_u (local.get $len) (i32.const 8))
+      (then
+        (local.set $last (i32.sub (local.get $len) (i32.const 8)))
+        (i64.store align=1 (local.get $ptr)
+          (i64.load (type $bytes) align=1 (local.get $s) (i32.const 0)))
+        (i64.store align=1 (i32.add (local.get $ptr) (local.get $last))
+          (i64.load (type $bytes) align=1 (local.get $s) (local.get $last)))
+        (return)))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
@@ -241,17 +289,9 @@
 
   ;; A copy of `b` in memory, for its address (its length is its own).
   (func $bytes_to_mem (param $b (ref null $buf)) (result i32)
-    (local $ptr i32) (local $i i32) (local $len i32) (local $items (ref null $bytes))
-    (local.set $len (struct.get $buf $len (local.get $b)))
-    (local.set $items (struct.get $buf $items (local.get $b)))
-    (local.set $ptr (call $alloc (local.get $len) (i32.const 1)))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
-        (i32.store8 (i32.add (local.get $ptr) (local.get $i))
-          (array.get_u $bytes (local.get $items) (local.get $i)))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $next)))
+    (local $ptr i32)
+    (local.set $ptr (call $alloc (struct.get $buf $len (local.get $b)) (i32.const 1)))
+    (call $start_to_mem (struct.get $buf $items (local.get $b)) (struct.get $buf $len (local.get $b)) (local.get $ptr))
     (local.get $ptr))
 
   ;; A WIT `char` lifted: `c`, if it is a character; or fail, as the
