@@ -76,6 +76,8 @@ struct Network {
     listening: bool,
     /// Whether frames get through.
     up: bool,
+    /// Whether TCP frames to the server get lost.
+    loses_tcp: bool,
     /// How many more frames the link has room for.
     room: usize,
     /// Whether frames for nobody keep coming, one each millisecond.
@@ -106,6 +108,7 @@ impl Network {
             udp,
             listening: false,
             up: true,
+            loses_tcp: false,
             room: usize::MAX,
             noisy: false,
         }
@@ -151,6 +154,10 @@ impl Link for Network {
             return Ok(false);
         }
         self.room -= 1;
+        let is_tcp = frame[12..14] == [0x08, 0x00] && frame[23] == 6;
+        if is_tcp && self.loses_tcp {
+            return Ok(true);
+        }
         self.wire.to_server.push_back(frame.to_vec());
         Ok(true)
     }
@@ -626,6 +633,121 @@ fn frames_wait_for_room_on_the_link() {
     assert!(!stack.tcp_established(connection).unwrap());
     stack.link_mut().room = usize::MAX;
     assert!(stack.tcp_established(connection).unwrap());
+}
+
+/// Connect the simulated server to the stack, on port 22.
+fn call_in(stack: &mut Single) {
+    let network = stack.link_mut();
+    network
+        .sockets
+        .get_mut::<tcp::Socket>(network.tcp)
+        .connect(network.iface.context(), (IpAddress::Ipv4(CLIENT), 22), 50000)
+        .unwrap();
+}
+
+#[test]
+fn a_connection_from_outside_is_accepted() {
+    let mut stack = stack();
+    let port = RefCell::new(stack.stack().tcp_listen(22).unwrap());
+    assert!(stack.stack().tcp_listen(22).is_err());
+    assert_eq!(one(stack.0.tcp_accept(&port)).unwrap(), None);
+    call_in(&mut stack);
+    let connection = until(|| one(stack.0.tcp_accept(&port)));
+    assert_eq!(stack.stack().tcp_peer(connection), Some((SERVER, 50000)));
+    // The far end echoes.
+    stack.tcp_send(connection, b"hello").unwrap();
+    let echo = until(|| Ok(stack.tcp_receive(connection, 16)?.filter(|b| !b.is_empty())));
+    assert_eq!(echo, b"hello");
+    // It is quiet for minutes, but there.
+    let start = stack.link_mut().now_ns;
+    while stack.link_mut().now_ns < start + 100_000_000_000 {
+        assert_eq!(stack.tcp_receive(connection, 16).unwrap(), Some(Vec::new()));
+    }
+    // And the port takes the next one.
+    stack.tcp_drop(connection);
+    let network = stack.link_mut();
+    network.sockets.get_mut::<tcp::Socket>(network.tcp).abort();
+    one(stack.0.tcp_accept(&port)).unwrap();
+    call_in(&mut stack);
+    until(|| one(stack.0.tcp_accept(&port)));
+}
+
+#[test]
+fn a_port_that_is_dropped_refuses() {
+    let mut stack = stack();
+    let port = stack.stack().tcp_listen(22).unwrap();
+    stack.stack().tcp_unlisten(&port);
+    call_in(&mut stack);
+    let port = RefCell::new(stack.stack().tcp_listen(23).unwrap());
+    assert_eq!(one(stack.0.tcp_accept(&port)).unwrap(), None);
+    let network = stack.link_mut();
+    let state = network.sockets.get_mut::<tcp::Socket>(network.tcp).state();
+    assert_eq!(state, tcp::State::Closed);
+}
+
+/// Call in from `port`, with a new socket: the far end forgets the last one.
+fn call_again(stack: &mut Single, port: u16) {
+    let network = stack.link_mut();
+    let buffer = || tcp::SocketBuffer::new(vec![0; 4096]);
+    let mut socket = tcp::Socket::new(buffer(), buffer());
+    socket
+        .connect(network.iface.context(), (IpAddress::Ipv4(CLIENT), 22), port)
+        .unwrap();
+    *network.sockets.get_mut::<tcp::Socket>(network.tcp) = socket;
+}
+
+#[test]
+fn a_port_can_be_listened_on_again_while_its_connections_are_open() {
+    let mut stack = stack();
+    let port = RefCell::new(stack.stack().tcp_listen(22).unwrap());
+    call_in(&mut stack);
+    let connection = until(|| one(stack.0.tcp_accept(&port)));
+    stack.stack().tcp_unlisten(&port.borrow());
+    let port = RefCell::new(stack.stack().tcp_listen(22).unwrap());
+    stack.tcp_send(connection, b"hello").unwrap();
+    call_again(&mut stack, 50001);
+    until(|| one(stack.0.tcp_accept(&port)));
+}
+
+#[test]
+fn connections_from_outside_leave_sockets_for_others() {
+    let mut stack = stack();
+    let port = RefCell::new(stack.stack().tcp_listen(22).unwrap());
+    let accepted: Vec<_> = (0..16)
+        .map(|i| {
+            call_again(&mut stack, 50000 + i);
+            until(|| one(stack.0.tcp_accept(&port)))
+        })
+        .collect();
+    call_again(&mut stack, 51000);
+    assert_eq!(one(stack.0.tcp_accept(&port)).unwrap(), None);
+    stack.tcp_connect(SERVER, 7).unwrap();
+    // The next has to wait only until one of them is dropped, not until its
+    // peer, which is gone, agreed to close.
+    let start = stack.link_mut().now_ns;
+    stack.tcp_drop(accepted[0]);
+    until(|| one(stack.0.tcp_accept(&port)));
+    assert!(stack.link_mut().now_ns < start + 5_000_000_000);
+}
+
+#[test]
+fn half_open_connections_do_not_keep_others_out_for_long() {
+    let mut stack = stack();
+    let port = RefCell::new(stack.stack().tcp_listen(22).unwrap());
+    // Nobody answers what the stack answers.
+    stack.link_mut().loses_tcp = true;
+    for i in 0..4 {
+        call_again(&mut stack, 50000 + i);
+        assert_eq!(one(stack.0.tcp_accept(&port)).unwrap(), None);
+    }
+    stack.link_mut().loses_tcp = false;
+    let start = stack.link_mut().now_ns;
+    let found = until(|| {
+        call_again(&mut stack, 51000);
+        one(stack.0.tcp_accept(&port))
+    });
+    assert_eq!(stack.stack().tcp_peer(found), Some((SERVER, 51000)));
+    assert!(stack.link_mut().now_ns < start + 6_000_000_000);
 }
 
 #[test]

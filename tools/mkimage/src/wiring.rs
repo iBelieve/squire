@@ -19,6 +19,9 @@
 //! start shell {                           start the service at boot
 //!     give Launcher                       a restricted interface it gets
 //!     allow "example.com"                 a host its egress lets it reach
+//!     config: "system/shell.conf"         a file in the image whose text it
+//!                                         gets; without the file, it does
+//!                                         not run
 //! }
 //! ```
 //!
@@ -30,11 +33,14 @@
 //! is linked to the first of these that has it:
 //!
 //! 1. The kernel: the console and the clocks for anyone, a device only for
-//!    a driver (its import says which, by ID), and the launcher only for a
-//!    service it is given to.
+//!    a driver (its import says which, by ID), and the launcher and the
+//!    machine's power only for a service they are given to.
 //! 2. Another component of the same service, except for a driver.
 //! 3. The one service that provides it, if it is not restricted, or is
 //!    given.
+//!
+//! What a service is given, or allowed, is also for the instances of per-app
+//! components that work for it: they serve nobody else.
 //!
 //! An optional import (`use optional`) that no service in the image provides,
 //! or whose restricted interface is not given, is linked to `nothing`: the
@@ -51,7 +57,8 @@ use lang::data::{self, Schema, Value};
 use lang::diag::{DATA_FILE, Diagnostic, Kind};
 use lang::module::type_name;
 use squire_runtime::{
-    CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, LINK, TIMER, VIRTIO_DEVICE, VIRTIO_TYPES, WALL_CLOCK,
+    CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, LINK, POWER, TIMER, VIRTIO_DEVICE, VIRTIO_TYPES,
+    WALL_CLOCK,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -64,6 +71,9 @@ use wit_parser::{WorldItem, WorldKey};
 
 /// What the kernel provides to every component.
 const KERNEL: [&str; 4] = [CONSOLE, CLOCK, TIMER, WALL_CLOCK];
+
+/// What the kernel provides only to a service it is given to.
+const KERNEL_RESTRICTED: [&str; 2] = [LAUNCHER, POWER];
 
 /// The interface the kernel keeps compiled code through.
 const COMPILE_CACHE: &str = "squire:storage/compile-cache";
@@ -151,6 +161,8 @@ struct Start {
     service: String,
     give: Vec<String>,
     allow: Vec<String>,
+    /// The file in the image whose text is its argument.
+    config: Option<String>,
 }
 
 /// What the data file `text`, which is named like `name`, holds.
@@ -213,6 +225,17 @@ fn parse_init(text: &str) -> Result<Vec<Start>, Vec<Diagnostic>> {
             ));
         }
     }
+    for config in start.iter().map(|s| s.field("config")) {
+        let path = config.str();
+        if path.contains(|c: char| c.is_whitespace() || c == '#') {
+            errors.push(Diagnostic::coded(
+                Kind::Type,
+                &DATA_FILE,
+                config.pos,
+                format!("{path:?} is not the path of a file in the image"),
+            ));
+        }
+    }
     let starts = start
         .iter()
         .zip(names)
@@ -220,6 +243,9 @@ fn parse_init(text: &str) -> Result<Vec<Start>, Vec<Diagnostic>> {
             service,
             give: once(s.field("give").list().iter(), "given", &mut errors),
             allow: once(s.field("allow").list().iter(), "allowed", &mut errors),
+            config: Some(s.field("config").str())
+                .filter(|path| !path.is_empty())
+                .map(Into::into),
         })
         .collect();
     errors.is_empty().then_some(starts).ok_or(errors)
@@ -546,9 +572,12 @@ impl<'a> Linker<'a> {
             let cache = self.provided(place, &[])?;
             writeln!(self.graph, "keep-compiled {cache}")?;
         }
-        for place in self.started.clone() {
+        for (place, start) in self.started.clone().into_iter().zip(starts) {
             let name = self.instance(place, Vec::new())?;
-            writeln!(self.graph, "spawn {name}")?;
+            match &start.config {
+                Some(path) => writeln!(self.graph, "spawn-with {name} {path}")?,
+                None => writeln!(self.graph, "spawn {name}")?,
+            }
         }
         // Once everything is linked: another service may be what starts a
         // component that uses them.
@@ -699,22 +728,19 @@ impl<'a> Linker<'a> {
         Ok(name)
     }
 
-    /// The hosts that the egress `component` lets `client` reach. Only a
-    /// service the init file starts can be allowed any: another's egress
-    /// would refuse every host, so it is an error.
+    /// The hosts that the egress `component` lets `client` reach: those of
+    /// the service it works for in the end. Only one the init file starts can
+    /// be allowed any: another's egress would refuse every host, so it is an
+    /// error.
     fn allow(&mut self, component: &Component, client: &[usize]) -> Result<&'a [String]> {
         let name = match *client {
             [] => bail!(
                 "{} has to be provided per app: each client has its own hosts",
                 squire_name(EGRESS)
             ),
-            [.., service] => self.services[service].name.as_str(),
+            [service, ..] => self.services[service].name.as_str(),
         };
-        let start = self
-            .starts
-            .iter()
-            .find(|s| client.len() == 1 && s.service == name);
-        let Some(start) = start else {
+        let Some(start) = self.starts.iter().find(|s| s.service == name) else {
             bail!("{name} uses Egress, but the init file does not start it, so cannot allow it any hosts");
         };
         if !start.allow.is_empty() && !component.runs {
@@ -752,11 +778,11 @@ impl<'a> Linker<'a> {
             return Ok(Some("kernel".into()));
         }
         let nothing = || Ok(Some("nothing".into()));
-        if interface == LAUNCHER {
-            if import.optional && !self.is_given(place, interface) {
+        if KERNEL_RESTRICTED.contains(&interface) {
+            if import.optional && !self.is_given(user[0], interface) {
                 return nothing();
             }
-            self.check_given(place, interface)?;
+            self.check_given(place, user[0], interface)?;
             return Ok(Some("kernel".into()));
         }
 
@@ -786,10 +812,10 @@ impl<'a> Linker<'a> {
         let providers = self.providers(|i| i == interface);
         if let Some((provides, provider)) = self.only(&short, &providers)? {
             if provides.restricted {
-                if import.optional && !self.is_given(place, interface) {
+                if import.optional && !self.is_given(user[0], interface) {
                     return nothing();
                 }
-                self.check_given(place, interface)?;
+                self.check_given(place, user[0], interface)?;
             }
             return self.provided(provider, user).map(Some);
         }
@@ -838,22 +864,22 @@ impl<'a> Linker<'a> {
         Ok(format!("kernel {device}"))
     }
 
-    /// Whether the init file gives `interface` to the service of the
-    /// component at `place`.
-    fn is_given(&self, place: Place, interface: &str) -> bool {
-        let service = &self.services[place.service].name;
+    /// Whether the init file gives `interface` to the service that the
+    /// instance of the component at `place` works for.
+    fn is_given(&self, service: usize, interface: &str) -> bool {
+        let service = &self.services[service].name;
         let start = self.starts.iter().find(|s| s.service == *service);
         start.is_some_and(|s| s.give.iter().any(|g| is_named(interface, g)))
     }
 
     /// Fail unless the init file gives the restricted `interface` to the
-    /// service of the component at `place`.
-    fn check_given(&mut self, place: Place, interface: &str) -> Result<()> {
+    /// service that the instance of the component at `place` works for.
+    fn check_given(&mut self, place: Place, service: usize, interface: &str) -> Result<()> {
         let short = squire_name(interface);
         if self.component(place).driver {
             bail!("{short} is restricted, and a driver is given nothing restricted");
         }
-        let service = &self.services[place.service].name;
+        let service = &self.services[service].name;
         let Some(start) = self.starts.iter().find(|s| s.service == *service) else {
             bail!("{short} is restricted, and the init file does not start {service}, so gives it nothing");
         };
@@ -1087,29 +1113,95 @@ spawn chat
         );
     }
 
+    /// What a service is given and allowed goes for the per-app components
+    /// that work for it, however far down.
+    #[test]
+    fn what_works_for_a_service_gets_what_it_is_given() {
+        let shells = "squire:shells/shells@0.1.0";
+        let shell = service(
+            "shell",
+            "provide Shells { restricted: true, per_app: true }",
+            vec![component("shell/shell", &[ZONES, NET, LAUNCHER], &[shells])],
+        );
+        let services = [
+            storage(),
+            network(),
+            shell,
+            app("terminal", &[shells]),
+            app("ssh", &[shells]),
+        ];
+        let given = "give Launcher, give Zones, give Shells";
+        let init = format!(
+            "start terminal {{ {given}, allow \"a.example\" }}\nstart ssh {{ {given}, config: \"system/keys\" }}"
+        );
+        let linked = graph(&services, &init).unwrap();
+        assert!(
+            linked.ends_with(
+                "
+component egress = services/network/egress.wasm
+instance terminal-shell-egress = egress
+    console <- kernel
+run terminal-shell-egress allow a.example
+
+component shell = services/shell/shell.wasm
+instance terminal-shell = shell restart
+    egress <- terminal-shell-egress
+    launcher <- kernel
+    zones <- store
+
+component terminal = services/terminal/terminal.wasm
+instance terminal = terminal
+    shells <- terminal-shell
+spawn terminal
+
+instance ssh-shell-egress = egress restart
+    console <- kernel
+
+instance ssh-shell = shell restart
+    egress <- ssh-shell-egress
+    launcher <- kernel
+    zones <- store
+
+component ssh = services/ssh/ssh.wasm
+instance ssh = ssh
+    shells <- ssh-shell
+spawn-with ssh system/keys
+"
+            ),
+            "{linked}"
+        );
+        assert!(
+            error(&services, "start terminal { give Shells, give Zones }").ends_with(
+                "Launcher is restricted: it needs `give Launcher` under `start terminal` in the init file"
+            )
+        );
+    }
+
     /// A service cannot get hosts that are not its own, nor an egress that
     /// nothing could configure.
     #[test]
     fn only_started_services_are_allowed_hosts() {
         let http = "squire:http/http@0.1.0";
-        for provides in ["provide Http", "provide Http { per_app: true }"] {
-            let services = [
-                network(),
-                service("http", provides, vec![component("http/http", &[NET], &[http])]),
-                app("shell", &[http]),
-                app("shell-http", &[NET]),
-            ];
-            let message = error(
-                &services,
-                "start \"shell-http\" { allow \"secret.example\" }\nstart shell",
-            );
-            assert!(
-                message.ends_with(
-                    "http uses Egress, but the init file does not start it, so cannot allow it any hosts"
-                ),
-                "{message}"
-            );
-        }
+        let services = [
+            network(),
+            service(
+                "http",
+                "provide Http",
+                vec![component("http/http", &[NET], &[http])],
+            ),
+            app("shell", &[http]),
+            app("shell-http", &[NET]),
+        ];
+        let message = error(
+            &services,
+            "start \"shell-http\" { allow \"secret.example\" }\nstart shell",
+        );
+        assert!(
+            message.ends_with(
+                "http uses Egress, but the init file does not start it, so cannot allow it any hosts"
+            ),
+            "{message}"
+        );
         let shared = service(
             "network",
             "provide Egress",
@@ -1311,6 +1403,10 @@ spawn chat
             error(&[driver(LAUNCHER)], "start shell { give Launcher }")
                 .ends_with("Launcher is restricted, and a driver is given nothing restricted")
         );
+        assert!(
+            error(&[app("shell", &[POWER])], "start shell")
+                .ends_with("Power is restricted: it needs `give Power` under `start shell` in the init file")
+        );
     }
 
     /// A driver uses what services provide, not the insides of its own.
@@ -1433,6 +1529,14 @@ spawn chat
         );
     }
 
+    #[test]
+    fn a_config_is_one_path() {
+        for path in ["a b", "a\\nspawn x", "a#b"] {
+            let errors = parse_init(&format!("start ssh {{ config: \"{path}\" }}")).unwrap_err();
+            assert!(errors[0].message.contains("is not the path"), "{path}");
+        }
+    }
+
     /// Each is one word in the graph, so it can add nothing else to it.
     #[test]
     fn allowed_hosts_are_hosts() {
@@ -1493,7 +1597,8 @@ spawn chat
         capabilities.sort();
         let mut known = [
             &KERNEL[..],
-            &[LAUNCHER, DEVICE, VIRTIO_DEVICE],
+            &KERNEL_RESTRICTED,
+            &[DEVICE, VIRTIO_DEVICE],
             &DEVICE_TYPES,
             &VIRTIO_TYPES,
         ]
