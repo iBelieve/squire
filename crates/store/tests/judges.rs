@@ -198,6 +198,10 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     }
     step!(create_folder(User, "Empty"));
     step!(remove(User, "Empty"));
+    // A folder with files in it moves into another, and a file replaces one.
+    step!(create_folder(User, "Documents/Trips"));
+    step!(rename(User, "Photos", "Documents/Trips/2027"));
+    step!(rename(User, "moved.txt", "Documents/Trips/2027/photo-01.jpg"));
     save!(Zone::App("notes"), "settings", b"theme=dark");
     step!(cache_put(KEY_A, &bytes(2 << 20, 7)));
     step!(cache_put(KEY_A, &bytes(3 << 20, 8)));
@@ -271,11 +275,10 @@ fn places_never_lead_out_of_their_zone() {
     fails(store.read(User, "folder/x", Some(2)).map(drop), "no version 2");
     fails(store.revert(User, "folder/x", 0).map(drop), "no version 0");
     fails(store.entries(User, "folder/x").map(drop), "is a file");
-    fails(store.rename(User, "folder", "other"), "folders cannot move yet");
-    fails(store.rename(User, "nothing", "other"), "no such file");
-    store.write(User, "y", b"y").unwrap();
-    fails(store.rename(User, "y", "folder/x"), "already");
-    store.remove(User, "y").unwrap();
+    fails(store.rename(User, "nothing", "other"), "nothing");
+    fails(store.rename(User, "folder", "folder/x"), "into itself");
+    fails(store.rename(User, "folder", "folder/x/y"), "not a folder");
+    fails(store.rename(User, "folder/x", "folder"), "already");
     // Compile cache entries come in order, and whole.
     fails(store.cache_put_part("abc", 0, b"x"), "64 lowercase hex digits");
     fails(store.cache_put_part(KEY_A, 1, b"x"), "not started");
@@ -515,6 +518,46 @@ fn large_files_and_long_lists_read_back() {
     judges.check(&data.borrow(), false, "large files");
 }
 
+/// Folders move with all that is in them, and what moves replaces what was
+/// there, unless that would lose what is in a folder.
+#[test]
+fn folders_move_and_files_are_replaced() {
+    use Zone::User;
+    let Some(judges) = judges("moves") else { return };
+    let data = Rc::new(RefCell::new(judges.mkfs()));
+    let mut store = open(&data, &Rc::default());
+    for folder in ["a", "a/b", "a/b/c", "d", "empty"] {
+        store.create_folder(User, folder).unwrap();
+    }
+    store.write(User, "a/b/c/deep", b"one").unwrap();
+    store.write(User, "a/b/c/deep", b"two").unwrap();
+    store.rename(User, "a/b", "d/e").unwrap();
+    assert_eq!(store.read(User, "d/e/c/deep", Some(1)).unwrap(), b"one");
+    assert!(store.entries(User, "a").unwrap().is_empty());
+    // It can go on to a folder that was above it, but not into itself.
+    store.rename(User, "d/e/c", "a/c").unwrap();
+    store.rename(User, "a", "d/e/a").unwrap();
+    let e = store.rename(User, "d", "d/e/a/c/d").unwrap_err();
+    assert!(e.contains("into itself"), "{e}");
+
+    store.write(User, "new", b"new").unwrap();
+    store.rename(User, "new", "d/e/a/c/deep").unwrap();
+    assert_eq!(store.read(User, "d/e/a/c/deep", None).unwrap(), b"new");
+    assert_eq!(store.versions(User, "d/e/a/c/deep").unwrap().len(), 1);
+    store.rename(User, "d/e/a", "empty").unwrap();
+    assert_eq!(store.read(User, "empty/c/deep", None).unwrap(), b"new");
+    // Onto itself, nothing changes.
+    store.rename(User, "empty", "empty").unwrap();
+    store.write(User, "file", b"x").unwrap();
+    for (from, to) in [("d", "empty"), ("file", "d"), ("d", "file")] {
+        assert!(store.rename(User, from, to).is_err(), "{from} to {to}");
+    }
+    let before = snapshot(&mut store);
+    drop(store);
+    judges.check(&data.borrow(), false, "after moving folders");
+    assert_eq!(snapshot(&mut open(&data, &Rc::default())), before);
+}
+
 /// Files and folders have the time they changed, by the clock.
 #[test]
 fn files_have_dates() {
@@ -524,9 +567,7 @@ fn files_have_dates() {
     let mut store = open(&data, &Rc::default());
     let dates = |store: &mut Store| {
         let all = store.entries(User, "").unwrap();
-        all.into_iter()
-            .map(|e| (e.name, e.modified))
-            .collect::<Vec<_>>()
+        all.into_iter().map(|e| (e.name, e.modified)).collect::<Vec<_>>()
     };
     let is = |name: &str, date: Option<u64>| (name.to_string(), date);
     // The clock does not know the time yet.

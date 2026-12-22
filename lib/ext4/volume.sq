@@ -13,7 +13,7 @@ pub let MAX_READ = 1048576
 let MAX_ENTRIES = 1000000
 
 /// The root folder's inode.
-let ROOT = 2
+pub let ROOT = 2
 
 /// The file system on a disk.
 pub class Volume<D: Disk> {
@@ -144,7 +144,7 @@ fn Volume<D>.blocks_of(self, file: Inode) -> Int {
     (file.size + self.superblock.block_size - 1) / self.superblock.block_size
 }
 
-fn Volume<D>.run(self, file: Inode, block: Int) -> Result<Run, Str> {
+pub fn Volume<D>.run(self, file: Inode, block: Int) -> Result<Run, Str> {
     if !file.has_extents {
         return Err("inode {file.number} has no extents, as files of ext2 and ext3 do not: it cannot be read")
     }

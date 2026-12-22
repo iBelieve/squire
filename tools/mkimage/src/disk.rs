@@ -72,7 +72,11 @@ pub fn build(out: &Path, mib: u64, store: &[u8], files: &[(String, Vec<u8>)]) ->
     }
     let file = fs::OpenOptions::new().read(true).write(true).open(&tmp)?;
     let size = file.metadata()?.len();
-    let clock = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    let clock = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |t| t.as_secs())
+    };
     let mut store = Store::on(
         &Program::new(store)?,
         Box::new(FileDisk(file, size)),

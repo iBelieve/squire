@@ -170,12 +170,10 @@ pub fn remove<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
     store.change(fn() { store.volume.remove(folder(store, place.folder)?, place.entry) })
 }
 
-/// Move the file `from` to `to`.
+/// Move the file or folder `from` to `to`, in place of a file there, or an
+/// empty folder if `from` is a folder.
 pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Nil, Str> {
     store.change(fn() {
-        if store.inode(from.path())?.is_folder() {
-            return Err("folders cannot move yet")
-        }
         store.volume.rename(folder(store, from.folder)?, from.entry, folder(store, to.folder)?, to.entry)
     })
 }

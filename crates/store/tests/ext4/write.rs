@@ -35,6 +35,12 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').unwrap().0
 }
 
+/// Whether `path` is `folder`, or in it.
+fn is_in(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 impl Model {
     fn new() -> Model {
         let folders = ["", "/lost+found"].map(|path| (path.to_string(), Node::default()));
@@ -105,13 +111,19 @@ impl Model {
             }
             "rename" => {
                 let to = parts[2].to_string();
+                if let Some(old) = self.names.get(&to) {
+                    // Two names of the same file stay; another file goes.
+                    if to == path || old.is_some() && *old == self.names[&path] {
+                        return;
+                    }
+                    self.change(&format!("remove|{to}"));
+                }
                 let id = self.leave(&path);
                 self.enter(to.clone(), id);
                 if id.is_none() {
                     // All that is in the folder moves along.
-                    let inside = format!("{path}/");
                     let moved = |p: &String| format!("{to}{}", &p[path.len()..]);
-                    let of = |p: &String| *p == path || p.starts_with(&inside);
+                    let of = |p: &String| is_in(p, &path);
                     self.names = std::mem::take(&mut self.names)
                         .into_iter()
                         .map(|(p, id)| (if of(&p) { moved(&p) } else { p }, id))
@@ -249,6 +261,14 @@ impl Script {
         (!files.is_empty()).then(|| files[self.rng.below(files.len())].clone())
     }
 
+    fn empty_folder(&mut self) -> Option<String> {
+        let names = &self.model.names;
+        let empty = |p: &&String| *p != "/lost+found" && !names.keys().any(|n| parent(n) == *p);
+        let folders = self.model.folders.keys().filter(|p| !p.is_empty());
+        let empty: Vec<&String> = folders.filter(empty).collect();
+        (!empty.is_empty()).then(|| empty[self.rng.below(empty.len())].clone())
+    }
+
     /// A path in a folder that nothing has.
     fn new_path(&mut self) -> String {
         let folder = self.some_folder();
@@ -272,7 +292,7 @@ impl Script {
 
     /// A change that can be made, if there is something for it.
     fn some_change(&mut self) -> Option<String> {
-        Some(match self.rng.below(25) {
+        Some(match self.rng.below(28) {
             0..=4 => format!("file|{}", self.new_path()),
             5..=6 => format!("folder|{}", self.new_path()),
             7..=12 => {
@@ -300,14 +320,7 @@ impl Script {
             }
             16..=17 => format!("remove|{}", self.some_file()?),
             18 => {
-                let names = &self.model.names;
-                let empty = |p: &&String| *p != "/lost+found" && !names.keys().any(|n| parent(n) == *p);
-                let folders = self.model.folders.keys().filter(|p| !p.is_empty());
-                let empty: Vec<&String> = folders.filter(empty).collect();
-                if empty.is_empty() {
-                    return None;
-                }
-                format!("remove|{}", empty[self.rng.below(empty.len())])
+                format!("remove|{}", self.empty_folder()?)
             }
             19 => format!("link|{}|{}", self.some_file()?, self.new_path()),
             20 => format!("rename|{}|{}", self.some_file()?, self.new_path()),
@@ -329,6 +342,22 @@ impl Script {
                 format!("set|{path}|{name}|{}", letter.repeat(len))
             }
             23 => format!("magic|{}", self.some_file()?),
+            24 => {
+                // To another folder, with all that is in it.
+                let (folder, to) = (self.some_folder(), self.some_folder());
+                if folder.is_empty() || is_in(&to, &folder) {
+                    return None;
+                }
+                format!("rename|{folder}|{}", self.new_path_in(&to))
+            }
+            25 => format!("rename|{}|{}", self.some_file()?, self.some_file()?),
+            26 => {
+                let (folder, to) = (self.some_folder(), self.empty_folder()?);
+                if folder.is_empty() || is_in(&to, &folder) {
+                    return None;
+                }
+                format!("rename|{folder}|{to}")
+            }
             _ => {
                 let path = self.some_file()?;
                 let name = ["user.a", "user.colour"][self.rng.below(2)];
@@ -341,13 +370,32 @@ impl Script {
     fn bad_change(&mut self) -> Option<String> {
         let names: Vec<&String> = self.model.names.keys().collect();
         let taken = names[self.rng.below(names.len())].clone();
-        Some(match self.rng.below(8) {
+        Some(match self.rng.below(10) {
             0 => format!("file|{taken}"),
             1 => format!("folder|{taken}"),
             2 => format!("remove|{}", self.new_path()),
             3 => format!("remove|{}", parent(&self.some_file()?)),
             4 => format!("link|/lost+found|{}", self.new_path()),
-            5 => format!("rename|{}|{taken}", self.some_file()?),
+            // A file over a folder, and a folder over a file, over one that is
+            // not empty, and into itself.
+            5 => format!("rename|{}|/lost+found", self.some_file()?),
+            7 => format!("rename|/lost+found|{}", self.some_file()?),
+            8 => {
+                let file = self.some_file()?;
+                if parent(&file).is_empty() {
+                    return None;
+                }
+                format!("rename|/lost+found|{}", parent(&file))
+            }
+            9 => {
+                let folder = self.some_folder();
+                if folder.is_empty() {
+                    return None;
+                }
+                let inside: Vec<&String> = self.model.folders.keys().filter(|p| is_in(p, &folder)).collect();
+                let to = inside[self.rng.below(inside.len())].clone();
+                format!("rename|{folder}|{to}/inside")
+            }
             6 => format!("file|{}/..", self.some_folder()),
             _ => format!("set|{}|user.large|{}", self.some_file()?, "z".repeat(17_000)),
         })

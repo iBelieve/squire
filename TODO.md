@@ -5,8 +5,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## ext4 in Squire (`lib/ext4`)
 
 - Write to disks with metadata checksums. `mke2fs` turns them on by default, so most disks from Linux can only be read. When reading, check them.
-- Move a folder into another folder.
-- Rename over a name that exists, replacing it in one step.
 - Make symbolic links. They can only be read.
 - Keep a folder's hash index when the folder changes. It is dropped now, so finding a name in a large folder goes through all of them.
 - Handle names that are not UTF-8. One such name makes its folder unreadable.
@@ -18,6 +16,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Files larger than 1 MiB, the most that Bytes can hold. Reading and writing them as streams would do it.
 - Remove versions of files that nobody wants any more. Every version stays now, and so do the contents of removed files.
 - Make SHA-256 (`lib/sha256`) faster. It takes about 30 ms for 1 MiB, 8 times what Rust takes.
+- Let a Folder or File lead to the same folder or file after it moved. Now it is a path, so after a move it leads to whatever has that path, or nothing.
 
 ## Language
 

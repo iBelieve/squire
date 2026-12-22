@@ -272,7 +272,7 @@ impl Store {
         })
     }
 
-    /// Move the file `from` to `to`.
+    /// Move the file or folder `from` to `to`.
     pub fn rename(&mut self, zone: Zone, from: &str, to: &str) -> Result<(), String> {
         self.in_zone(zone, |s, root| {
             let folders = s.instance.squire_storage_files().folder();

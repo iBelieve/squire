@@ -61,7 +61,9 @@ interface files {
     open-file: func(path: string, create: bool) -> result<file, string>;
     /// Remove the file, or empty folder, `path`.
     remove: func(path: string) -> result<_, string>;
-    /// Move the file `old_path` to `new_path`, both inside it.
+    /// Move the file or folder `old_path` to `new_path`, both inside it. In
+    /// one step, a file replaces a file that is there, which goes with its
+    /// versions, and a folder replaces an empty one.
     rename: func(old-path: string, new-path: string) -> result<_, string>;
   }
 

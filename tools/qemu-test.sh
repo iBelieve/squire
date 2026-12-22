@@ -370,18 +370,24 @@ shell_typist() {
     wait_for_line "labels: private" || return 0
     printf 'revert note.txt x\r'
     wait_for_line "revert: not a version number: x" || return 0
-    # Folders: a file moved into one, and both removed.
+    # Folders: a file moved into one, which moves into another, where a second
+    # file replaces the first; and all of it removed.
     printf 'mkdir box\r'
     printf 'write draft.txt a draft\r'
     printf 'mv draft.txt box/moved.txt\r'
-    printf 'cd box\r'
+    printf 'mkdir crate\r'
+    printf 'mv box crate/box\r'
+    printf 'write other.txt another draft\r'
+    printf 'mv other.txt crate/box/moved.txt\r'
+    printf 'cd crate/box\r'
     printf 'ls\r'
-    wait_for_match "^20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}  moved\\.txt +7 bytes  v1\$" || return 0
+    wait_for_match "^20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}  moved\\.txt +13 bytes  v1\$" || return 0
     printf 'rm moved.txt\r'
     printf 'cd ..\r'
-    printf 'rm box\r'
-    printf 'cd box\r'
-    wait_for_match "^cd: .*box" || return 0
+    printf 'rm crate/box\r'
+    printf 'rm crate\r'
+    printf 'cd crate\r'
+    wait_for_match "^cd: .*crate" || return 0
     printf 'zone system\r'
     printf 'cd ..\r'
     wait_for_line "cd: this is the top of the zone" || return 0
