@@ -48,7 +48,6 @@ mkdir -p "$(dirname "$out")"
 # A service's are in services/NAME/, and its drivers in services/NAME/drivers/:
 # the folder decides what a component may use (tools/mkimage/src/wiring.rs).
 components=(
-    beat=apps/beat.wasm
     netstack=services/network/netstack.wasm
     egress=services/network/egress.wasm
     lang=services/language/lang.wasm
@@ -109,6 +108,7 @@ squire_files=(
     services/network/http.wasm=components/http
     apps/hello.wasm=apps/hello.sq
     apps/spinner.wasm=apps/spinner.sq
+    apps/beat.wasm=apps/beat.sq
     apps/ping.wasm=apps/ping.sq
     apps/fetch.wasm=apps/fetch
     apps/pong.wasm=components/pong.sq

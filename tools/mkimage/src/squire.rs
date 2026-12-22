@@ -307,6 +307,7 @@ mod tests {
             "system/tests/todo-client.sq",
             "system/shell",
             "apps/hello.sq",
+            "apps/beat.sq",
             "apps/spinner.sq",
             "system/init",
             "apps/ping.sq",
@@ -410,11 +411,11 @@ mod tests {
     fn rust_crates_import_nothing() {
         let dir = std::env::temp_dir().join(format!("squire-rust-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let beat = repo().canonicalize().unwrap().join("apps/beat");
-        std::os::unix::fs::symlink(&beat, dir.join("beat")).unwrap();
+        let rogue = repo().canonicalize().unwrap().join("system/tests/rogue-driver");
+        std::os::unix::fs::symlink(&rogue, dir.join("rogue-driver")).unwrap();
         fs::write(
             dir.join("package.sqd"),
-            "package: \"test:p@0.1.0\"\nrust \"beat\"\n",
+            "package: \"test:p@0.1.0\"\nrust \"rogue-driver\"\n",
         )
         .unwrap();
         fs::write(
@@ -424,7 +425,7 @@ mod tests {
         .unwrap();
         let err = compile(&dir, &repo().join("wit")).unwrap_err().to_string();
         fs::remove_dir_all(&dir).unwrap();
-        assert!(err.contains("beat imports squire:"), "{err}");
+        assert!(err.contains("rogue-driver imports squire:"), "{err}");
     }
 
     /// The WIT in wit/gen is what the package files make: tools/gen-wit.sh
@@ -477,25 +478,5 @@ mod tests {
         assert!(before.contains("test-b.wit is out of date"), "{before}");
         made.unwrap();
         after.unwrap();
-    }
-
-    /// Async functions are lifted and lowered without the async ABI: a
-    /// Squire module's calls simply wait.
-    #[test]
-    fn async_imports_and_exports_are_called_plainly() {
-        let source = "world squire:demo/beat\n\n\
-            fn run(args: List<Str>) -> Result<Nil, Str> {\n\
-                await Timer.wait_for(u64(args.len()))\n\
-                Ok(nil)\n\
-            }\n";
-        let (_, _, desc, names) = lang::wit::world(source, &repo().join("wit")).unwrap();
-        assert!(
-            names
-                .imports
-                .contains(&("squire:clock/timer@0.1.0".to_string(), "wait-for".to_string()))
-        );
-        assert_eq!(names.exports, ["run"]);
-        assert_eq!(desc.exports.len(), 1);
-        lang::wit::component(source, &repo().join("wit")).unwrap();
     }
 }
