@@ -1,5 +1,5 @@
 // The virtio network driver, written in Squire: an ordinary untrusted
-// component, like the entropy driver (the network milestone).
+// component, like the entropy driver.
 //
 // All it gets from the kernel is the console to log on and a virtio
 // network card, which init's graph links to it (`device <- kernel

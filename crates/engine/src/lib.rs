@@ -24,8 +24,8 @@
 //!   background and swaps it in (the compile cache's tiers). The compiler
 //!   component itself is this too.
 //!
-//! Native code has no guard pages yet (the native code milestone): it checks
-//! the bounds of every memory access.
+//! Native code has no guard pages yet: it checks the bounds of every memory
+//! access.
 //!
 //! Components may use the WebAssembly GC proposal: structs, arrays and
 //! `i31ref`, typed function references, and exceptions, which Wasmtime
@@ -141,7 +141,7 @@ fn shared() -> Config {
     // The timer interrupt bumps the engine's epoch, and compiled code checks
     // it at function entries and loop headers. When it has moved on, the
     // running guest yields to the kernel's scheduler: that is how guests that
-    // never call the kernel still share the CPU (milestone 6).
+    // never call the kernel still share the CPU.
     config.epoch_interruption(true);
 
     // Components may use the component model's async ABI (async functions,

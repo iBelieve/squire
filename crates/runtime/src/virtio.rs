@@ -1,5 +1,5 @@
-//! Virtio devices for driver components (the virtio foundation milestone):
-//! `squire:virtio` (`wit/virtio.wit`) on top of [`squire_virtio`].
+//! Virtio devices for driver components: `squire:virtio` (`wit/virtio.wit`)
+//! on top of [`squire_virtio`].
 //!
 //! A virtio driver gets no registers and no addresses. It allocates
 //! buffers, which it reads and writes by handle; it starts its device with
