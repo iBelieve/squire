@@ -9,6 +9,7 @@
 mod common;
 
 use common::{DISK_MIB, Judges, bytes, judges, sum};
+use squire_engine::Tier;
 use squire_store::layout::{MKE2FS_ARGS, Version, blob_path};
 use squire_store::{Disk, SECTOR_SIZE, Store, Zone};
 use std::cell::RefCell;
@@ -22,8 +23,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
+use wasmtime::Engine;
 use wasmtime::component::{Component, Linker, Val};
-use wasmtime::{Config, Engine};
 
 /// What the reader printed, a line each, and the error it ended with.
 type Run = (Vec<String>, Result<(), String>);
@@ -40,10 +41,8 @@ fn reader() -> &'static (Engine, Component) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let source = lang::package::Source::load(&root.join("tests/reader")).unwrap();
         let wasm = lang::wit::component(source, &root.join("../../wit")).unwrap();
-        let mut config = Config::new();
-        config.wasm_gc(true);
-        config.wasm_function_references(true);
-        config.wasm_exceptions(true);
+        // As on the device, plus fuel.
+        let mut config = Tier::Optimized.config(None).unwrap();
         config.consume_fuel(true);
         let engine = Engine::new(&config).unwrap();
         let component = Component::new(&engine, wasm).unwrap();
@@ -105,6 +104,8 @@ fn read_noting(disk: &Arc<Vec<u8>>, args: &[&str], what: &str, reads: &Reads) ->
 
     let mut store = wasmtime::Store::new(engine, Vec::new());
     store.set_fuel(FUEL).unwrap();
+    // Nothing moves the engine's epoch on.
+    store.set_epoch_deadline(1);
     let args = ["reader"].iter().chain(args);
     let args = Val::List(args.map(|a| Val::String(a.to_string())).collect());
     let mut out = [Val::Bool(false)];

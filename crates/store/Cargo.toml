@@ -17,6 +17,7 @@ sha2 = { version = "0.11.3", default-features = false }
 # crate and e2fsprogs write.
 [dev-dependencies]
 lang = { path = "../../lang", default-features = false, features = ["wit"] }
+squire-engine = { workspace = true, features = ["compiler"] }
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }
 
 [lints.rust]

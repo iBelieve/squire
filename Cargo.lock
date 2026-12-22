@@ -2009,6 +2009,7 @@ dependencies = [
  "ext4plus",
  "lang",
  "sha2 0.11.3",
+ "squire-engine",
  "wasmtime",
 ]
 
