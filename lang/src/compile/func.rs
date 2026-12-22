@@ -1706,6 +1706,32 @@ impl FnGen {
                 self.close();
                 self.emit(I::I32Const(0));
             }
+            Expr::WhileLet(pattern, value, body) => {
+                let ty = self.ty(c, value);
+                let s = self.local(c.val(&ty));
+                let done = self.open(I::Block(BlockType::Empty));
+                let top = self.open(I::Loop(BlockType::Empty));
+                let lends = self.subject(c, value)?;
+                self.emit(I::LocalSet(s));
+                let misfit = self.open(I::Block(BlockType::Empty));
+                self.loops.push((done, top, self.frames.len()));
+                self.scopes.push(Vec::new());
+                self.frames.push(Vec::new());
+                let result = self.while_let_body(c, pattern, s, &ty, lends, misfit, body);
+                self.scopes.pop();
+                self.loops.pop();
+                result?;
+                self.close_frame(c)?;
+                self.br(top);
+                self.close();
+                // What does not fit ends here, and so does the loop.
+                if !lends && c.checker.affine(&ty) {
+                    self.drop_all(c, &[(s, ty)], true)?;
+                }
+                self.close();
+                self.close();
+                self.emit(I::I32Const(0));
+            }
             Expr::For(name, iter, body) => self.for_loop(c, e, name, iter, body)?,
             Expr::Fn(def) => {
                 let ty = self.ty(c, e);
@@ -1858,26 +1884,22 @@ impl FnGen {
                 let sval = c.val(&subject_ty);
                 let ty = self.ty(c, e);
                 let val = c.val(&ty);
-                // A match on a field, a global or a lent variable only
-                // looks: what it names is lent to the arm. Otherwise it
-                // takes the value.
-                let lends = self.lends(subject);
-                match lends {
-                    true => self.expr(c, subject)?,
-                    false => self.take(c, subject)?,
-                }
+                let lends = self.subject(c, subject)?;
                 let s = self.local(sval);
                 self.emit(I::LocalSet(s));
                 let done = self.open(I::Block(BlockType::Result(val)));
-                for arm in arms {
+                let taken = self.local(ValType::I32);
+                for (i, arm) in arms.iter().enumerate() {
                     let next = self.open(I::Block(BlockType::Empty));
                     self.scopes.push(Vec::new());
                     self.frames.push(Vec::new());
-                    let unbound =
-                        self.match_pattern(c, &arm.pattern, s, &subject_ty, lends, false, Some(next))?;
-                    // Resources the pattern does not name end here; those
-                    // it names are the arm's.
-                    self.drop_all(c, &unbound, true)?;
+                    self.chosen(c, taken, i, next, |f, c| {
+                        let unbound =
+                            f.match_pattern(c, &arm.pattern, s, &subject_ty, lends, false, Some(next))?;
+                        // Resources the pattern does not name end here;
+                        // those it names are the arm's.
+                        f.drop_all(c, &unbound, true)
+                    })?;
                     let body = self.take(c, &arm.body);
                     self.scopes.pop();
                     body?;
@@ -1892,6 +1914,42 @@ impl FnGen {
             Expr::Try(inner) => self.try_op(c, inner)?,
         }
         Ok(())
+    }
+
+    /// The value a match or a `while let` matches, and whether it only
+    /// looks at it: what it names in a field, a global or a lent variable
+    /// is lent to its body. Otherwise it takes the value.
+    fn subject(&mut self, c: &mut Compiler, subject: &Expr) -> Result<bool, String> {
+        let lends = self.lends(subject);
+        match lends {
+            true => self.expr(c, subject)?,
+            false => self.take(c, subject)?,
+        }
+        Ok(lends)
+    }
+
+    /// One round of a `while let`, in a scope and a frame of its own: match
+    /// the value in the local `s`, going to `misfit` if it does not fit,
+    /// and run `body`.
+    #[allow(clippy::too_many_arguments)]
+    fn while_let_body(
+        &mut self,
+        c: &mut Compiler,
+        pattern: &Pattern,
+        s: u32,
+        ty: &Ty,
+        lends: bool,
+        misfit: u32,
+        body: &Block,
+    ) -> Gen {
+        // Resuming in the body, its names have their values already.
+        self.resumable(c, false, None, |f, c| {
+            let unbound = f.match_pattern(c, pattern, s, ty, lends, false, Some(misfit))?;
+            f.drop_all(c, &unbound, true)
+        })?;
+        self.block(c, body)?;
+        let ty = self.block_ty(c, body);
+        self.discard(c, &ty)
     }
 
     /// A string constant.
