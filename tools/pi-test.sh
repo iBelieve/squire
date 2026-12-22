@@ -14,7 +14,8 @@
 #   which is plugged into a hub, as everything is on the real board; the
 #   screen must show the same lines as the serial console, and so must
 #   tools/pi-log.py, over the network.
-# - The second hangs, and its watchdog must restart it.
+# - The second takes a fixed address from its command line. Then it hangs, and
+#   its watchdog must restart it.
 # - The third has an option that makes its kernel panic. tools/pi-log.py must
 #   show that, and be able to restart it.
 #
@@ -90,7 +91,8 @@ wait_for() {
     fail "not in the log after $timeout_s seconds: $2" "$1"
 }
 
-boot "$log.hang" "watchdog=3 test-hang-after=0" -initrd "$work/squire.img"
+boot "$log.hang" "watchdog=3 test-hang-after=6 address=192.168.2.250/24" -initrd "$work/squire.img" \
+    -device qemu-xhci,bus=pcie.1 -device usb-kbd -qmp "unix:$work/hang.sock,server=on,wait=off"
 
 connect "$work/first"
 first_network=$!
@@ -102,6 +104,11 @@ boot "$log" "$(cat "$work/cmdline.txt")" -initrd "$work/squire.img" "${network[@
     -device qemu-xhci,bus=pcie.1 -device usb-hub,port=1 -device usb-kbd,port=1.3 \
     -qmp "unix:$work/qmp.sock,server=on,wait=off"
 first=$!
+
+# The network stack starts when it is first used.
+wait_for "$log.hang" "squire> "
+"$root/tools/type-keys.py" "$work/hang.sock" 'fetch https://example.com/\n'
+wait_for "$log.hang" "\[netstack\] address 192\.168\.2\.250/24, as set, with no gateway"
 
 wait_for "$log" "squire> "
 "$root/tools/type-keys.py" "$work/qmp.sock" 'echo Typed onn\b a "USB" keyboard!\nrandom 4\nfetch https://example.com/\nuptime\n'

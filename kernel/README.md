@@ -73,6 +73,8 @@ SQUIRE_CMDLINE="log-to-network restart-from-network watchdog" ../tools/make-pi-c
 ../tools/pi-log.py --restart   # restarts the board first
 ```
 
+If the cable goes straight to that computer, there is no DHCP server to give Squire an address: add one, such as `address=192.168.2.250/24`, if the computer has another in the same network. The log needs none.
+
 `watchdog` has the board restart by itself 15 seconds after the kernel panics or hangs.
 
 ## Testing

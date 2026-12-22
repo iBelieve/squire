@@ -23,6 +23,9 @@
 //!   panic. Used by the end-to-end test in `tools/qemu-test.sh`, which
 //!   presses the power button sooner, once its typing is through. Before
 //!   powering off, the kernel prints what the timer did meanwhile.
+//! - `address=A.B.C.D/N`: the IP address of the network port and the length
+//!   of its network's prefix, for a network without DHCP, such as a cable to
+//!   one other computer. It has no router and no DNS servers.
 //! - `log-to-network`: broadcast the log on the local network, for
 //!   `tools/pi-log.py` (`network.rs`). Anyone on that network can read it.
 //! - `restart-from-network`: restart when `tools/pi-log.py --restart` says
@@ -32,7 +35,7 @@
 //! - `test-hang-after=N`: hang N seconds after init has finished, for
 //!   testing the watchdog.
 //!
-//! The first three need a Raspberry Pi 4.
+//! All but the last need a Raspberry Pi 4.
 //!
 //! The power button (QEMU's `system_powerdown`) powers the machine off once
 //! the work in the background is done: once what the kernel optimized is

@@ -22,6 +22,10 @@ provide squire:ethernet/Link {
         Ok(mac_address)
     }
 
+    fn address() -> Result<Option<Str>, Str> {
+        Ok(Card.address())
+    }
+
     fn send(frame: Bytes) -> Result<Nil, Str> {
         Card.send(frame)
     }

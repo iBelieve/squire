@@ -17,7 +17,7 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use spin::{Mutex, MutexGuard};
+use spin::{Mutex, MutexGuard, Once};
 use squire_genet::{Card, SendError};
 use squire_kernel::cmdline;
 use squire_kernel::machine::Ethernet;
@@ -41,6 +41,10 @@ struct Port {
     next_check_ns: u64,
 }
 
+/// The IP address and prefix length the port is to have, as the command line
+/// says it.
+static ADDRESS: Once<&'static str> = Once::new();
+
 static PORT: Mutex<Option<Port>> = Mutex::new(None);
 
 /// How often to look at the cable, with a link and without one.
@@ -52,10 +56,13 @@ const MAX_PACKETS: usize = 8;
 
 /// Read the options on the command line. From now on, what is printed goes
 /// in the log.
-pub fn set_options(cmdline: &str) {
+pub fn set_options(cmdline: &'static str) {
     let has = |option| cmdline::get(cmdline, option).is_some();
     SENDS_LOG.store(has("log-to-network"), Ordering::Relaxed);
     RESTARTS.store(has("restart-from-network"), Ordering::Relaxed);
+    if let Some(address) = cmdline::get(cmdline, "address") {
+        ADDRESS.call_once(|| address);
+    }
 }
 
 /// Add to the log what the console prints.
@@ -197,6 +204,10 @@ const STARTED: &str = "the port is started before a driver gets it";
 impl NetworkCard for SharedPort {
     fn mac(&self) -> [u8; 6] {
         port().as_ref().expect(STARTED).card.mac()
+    }
+
+    fn address(&self) -> Option<&str> {
+        ADDRESS.get().copied()
     }
 
     fn link(&self) -> Option<String> {

@@ -2,12 +2,12 @@
 //! a TCP echo server and a UDP echo server, on the other end of the link,
 //! and a simulated clock that runs only while the stack waits.
 
-use crate::stack::{Link, Settings, Stack};
+use crate::stack::{Link, Stack};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 use std::collections::VecDeque;
 
 const CLIENT: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
@@ -155,17 +155,27 @@ impl Link for Network {
 }
 
 fn stack() -> Stack<Network> {
-    let settings = Settings {
-        address: Ipv4Cidr::new(CLIENT, 24),
-        gateway: None,
-        dns_servers: Vec::new(),
-    };
-    Stack::with_settings(
-        Network::new(),
-        [2, 0, 0, 0, 0, 1],
-        0x1234_5678_9abc_def0,
-        settings,
-    )
+    with_address(&format!("{CLIENT}/24")).unwrap()
+}
+
+fn with_address(address: &str) -> Result<Stack<Network>, String> {
+    let seed = 0x1234_5678_9abc_def0;
+    Stack::with_address(Network::new(), [2, 0, 0, 0, 0, 1], seed, address)
+}
+
+#[test]
+fn a_fixed_address_has_a_prefix_length() {
+    let settings = with_address("192.168.2.250/24")
+        .unwrap()
+        .settings()
+        .unwrap()
+        .unwrap();
+    assert_eq!(settings.address.to_string(), "192.168.2.250/24");
+    assert_eq!((settings.gateway, settings.dns_servers), (None, Vec::new()));
+    for wrong in ["", "192.168.2.250", "192.168.2.250/33", "example.com/24"] {
+        let error = with_address(wrong).err().unwrap();
+        assert!(error.contains("is not like 192.168.2.250/24"), "{wrong}: {error}");
+    }
 }
 
 /// Call `f` until it returns something, as a caller does slice after
