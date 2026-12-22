@@ -686,12 +686,14 @@ static CODES: &[Code] = &[
         title: "a match that misses a case",
         explain: "A match covers every value: name each enum case (no _ for an enum's cases), so adding a\n\
                   case makes every match on it an error until it handles the new one. A pattern of a\n\
-                  record or a case names every field, or ends with .. to ignore the rest.",
+                  record or a case names every field, or ends with .. to ignore the rest. let and for\n\
+                  have no other arms, so they take apart only tuples and records.",
         patterns: &[
             "does not cover",
             "add an arm",
             "this pattern leaves out",
             "ignores nothing",
+            "only what always fits",
         ],
     },
     Code {
