@@ -419,3 +419,25 @@ fn by_return(stop: Int) -> Int {
 by_break(1)
 by_break(9)
 print(by_return(2))
+---
+// A move whose type is known only later: still one owner, and what is
+// left still drops.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn look(o: Option<File>) -> Str { match o { Some(f) => f.name, None => "none" } }
+{
+    let t = (None, File { name: "rest" })
+    let x = t.0
+    print(look(x))
+}
+{
+    let o = None
+    let x = o
+    print(look(x))
+}
+{
+    let o = None
+    let x = o
+    let plain: Option<Int> = o
+    print(x == plain)
+}
