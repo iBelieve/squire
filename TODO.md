@@ -25,7 +25,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
 - Give Option and Result the usual methods, such as `is_err` and `is_some`, and lists `sort_by`.
-- Let a resource and an enum's case have the same name in a service. An interface can have both, but no service can then provide it.
+- Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Order tuples and records with `<`, and sort by them.

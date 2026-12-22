@@ -194,6 +194,7 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Str(_) => "expr Str",
         Expr::List(..) => "expr list",
         Expr::Var(_) => "expr name",
+        Expr::Case(_) => "expr case",
         Expr::Unary(..) => "expr unary",
         Expr::Await(_) => "expr await",
         Expr::Binary(..) => "expr binary",
