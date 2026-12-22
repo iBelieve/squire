@@ -108,6 +108,7 @@ pub const FORMS: &[&str] = &[
     "expr interpolation",
     "expr record",
     "expr record with base",
+    "expr case with fields",
     "expr field",
     "expr tuple",
     "expr tuple part",
@@ -140,6 +141,8 @@ pub const FORMS: &[&str] = &[
     "pattern case",
     "pattern case holding",
     "pattern tuple",
+    "pattern record",
+    "pattern case with fields",
     "callee built-in",
     "callee method",
     "callee static",
@@ -175,8 +178,8 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::For(..) => "expr for",
         Expr::Fn(_) => "expr fn",
         Expr::Interp(_) => "expr interpolation",
-        Expr::Record(_, _, None) => "expr record",
-        Expr::Record(_, _, Some(_)) => "expr record with base",
+        Expr::Record(_, _, None, _) => "expr record",
+        Expr::Record(_, _, Some(_), _) => "expr record with base",
         Expr::Field(_, field) if field.starts_with(|c: char| c.is_ascii_digit()) => "expr tuple part",
         Expr::Field(..) => "expr field",
         Expr::Tuple(_) => "expr tuple",
@@ -222,6 +225,8 @@ pub fn pattern(p: &Pattern) -> &'static str {
         Pattern::Case(_, None) => "pattern case",
         Pattern::Case(_, Some(_)) => "pattern case holding",
         Pattern::Tuple(_) => "pattern tuple",
+        // The compiler notes a case with fields too, by the type matched.
+        Pattern::Fields(_) => "pattern record",
     }
 }
 

@@ -184,6 +184,8 @@ mod tests {
             "components/pong.sq",
             "drivers/pl011.sq",
             "drivers/virtio-rng.sq",
+            "drivers/virtio-net.sq",
+            "drivers/virtio-blk.sq",
         ] {
             let source = load(&repo().join(file)).unwrap();
             let (_, _, desc, names) =

@@ -7,8 +7,12 @@
 //! squire explain                              every code
 //! ```
 //!
-//! FILE can be a package's folder (one with a file named `package`: see
+//! FILE can be a package's folder (one with a `package.sqd`: see
 //! `lang::package`), or a file in one, which checks the whole package.
+//! `check` also takes data files (`.sqd`: see `lang::data`), and checks
+//! one against its schema, which its name says (`service.sqd`) or its
+//! first line (`schema acme:backup/Settings`, a record of a package in the
+//! same repository). Of one that says neither, it checks the syntax.
 //!
 //! `check` reads a program (top-level code) or a component: a file whose
 //! first lines name a world (`world squire:demo/spinner`), the interfaces
@@ -30,9 +34,10 @@
 //! with what differs between the copies. It exits with 1 if a file has
 //! errors or is over a limit.
 
+use lang::data::{self, Schema};
 use lang::diag::{self, Diagnostic};
 use lang::dupes;
-use lang::package::Source;
+use lang::package::{MANIFEST, Manifest, Source};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -96,15 +101,57 @@ fn read(file: &str, wit: &Path) -> Result<(Source, Checked), ExitCode> {
         eprintln!("{e}");
         ExitCode::from(2)
     };
+    if is_data(file) {
+        return Err(failed(format!("{file} is a data file, with no code in it")));
+    }
     let source = Source::load(Path::new(file)).map_err(failed)?;
     let checked = checked_source(&source, wit).map_err(|e| failed(format!("{file}: {e}")))?;
     Ok((source, checked))
+}
+
+/// Whether `file` is a data file.
+fn is_data(file: &str) -> bool {
+    Path::new(file).extension().is_some_and(|e| e == data::EXTENSION)
+}
+
+/// Every error in the data file `file`, which holds `text`, and whether
+/// it has a schema to check it against.
+fn check_data(file: &Path, text: &str) -> (Vec<Diagnostic>, bool) {
+    // A manifest's names have rules of their own.
+    if file.file_name().is_some_and(|name| name == MANIFEST) {
+        return (Manifest::parse(text).err().unwrap_or_default(), true);
+    }
+    match Schema::find(file, text) {
+        Ok(Some(schema)) => (data::read(text, &schema).err().unwrap_or_default(), true),
+        Ok(None) => (data::check_syntax(text).err().into_iter().collect(), false),
+        Err(error) => (vec![error], true),
+    }
 }
 
 fn check(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     let ci = diag::in_ci();
     for file in &options.files {
+        if is_data(file) {
+            let text = match std::fs::read_to_string(file) {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("reading {file}: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let (found, has_schema) = check_data(Path::new(file), &text);
+            for d in &found {
+                println!("{}", if options.json { d.json(file) } else { d.show(file) });
+                status = ExitCode::from(1);
+            }
+            if !has_schema && !options.json {
+                eprintln!(
+                    "{file}: only its syntax is checked: it has no line like `schema acme:backup/Settings`"
+                );
+            }
+            continue;
+        }
         let (source, checked) = match read(file, &options.wit) {
             Ok(read) => read,
             Err(code) => return code,
@@ -276,6 +323,62 @@ mod tests {
 
     fn wit() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit")
+    }
+
+    #[test]
+    fn data_files_are_checked_by_their_schemas() {
+        let dir = std::env::temp_dir().join(format!("squire-check-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        write("backup/package.sqd", "package: \"acme:backup@0.1.0\"");
+        write(
+            "backup/lib.sq",
+            "pub record Settings { hours: Int, on: Day = Monday }\npub enum Day { Monday, Friday }\nrecord Own { a: Int }\n",
+        );
+        let check = |path: &str, text: &str| {
+            let (found, has_schema) = check_data(&dir.join(path), text);
+            let found: Vec<String> = found
+                .iter()
+                .map(|d| format!("{}: {}", d.line, d.message))
+                .collect();
+            (found.join("\n"), has_schema)
+        };
+        let named = "schema acme:backup/Settings\nhours: 6\n";
+        assert_eq!(
+            check("etc/a.sqd", &format!("{named}on: Friday")),
+            (String::new(), true)
+        );
+        assert_eq!(
+            check("etc/a.sqd", &format!("{named}on: Sunday")).0,
+            "3: on should be one of Monday, Friday, not Sunday"
+        );
+        assert_eq!(check("etc/a.sqd", "hours: 6"), (String::new(), false));
+        assert_eq!(
+            check("etc/a.sqd", "hours 6 6").0,
+            "1: expected the end of the line, found 6"
+        );
+        assert!(
+            check("etc/a.sqd", "schema acme:backup/Own")
+                .0
+                .contains("has no `pub record Own`")
+        );
+        assert!(
+            check("etc/a.sqd", "schema acme:mail/Settings")
+                .0
+                .contains("there is no package acme:mail")
+        );
+        assert_eq!(check("etc/service.sqd", "provide Files"), (String::new(), true));
+        assert!(check("etc/service.sqd", named).0.contains("is read as a Service"));
+        assert!(
+            check("etc/package.sqd", "package: \"acme\"")
+                .0
+                .contains("has no version")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

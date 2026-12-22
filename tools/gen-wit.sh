@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Write the WIT of every Squire package in the repository to wit/gen: each
-# file that starts with a `package` line, and each folder with a `package`
-# file (see lang/src/package.rs), that defines contracts in
+# file that starts with a `package` line, and each folder with a
+# package.sqd (see lang/src/package.rs), that defines contracts in
 # `interface` and `provide Name` blocks (see lang/src/export.rs). Other
 # components, in any language, import those contracts through that WIT, so
 # it is checked in; the unit tests fail if it is out of date

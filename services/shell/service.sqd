@@ -1,0 +1,2 @@
+// It provides nothing: only the shell gets what is typed.
+description: "The shell, on the serial port"

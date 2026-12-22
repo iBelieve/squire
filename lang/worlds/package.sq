@@ -17,6 +17,12 @@ interface Forms {
         /// Its side.
         Tile(U32),
         Text(Str),
+        /// A tile with a border.
+        Framed {
+            /// The tile's side.
+            side: U32,
+            title: Option<Str>,
+        },
     }
 }
 
@@ -31,14 +37,15 @@ provide Points {
         x: S32,
         y: S32,
         label: Option<Str>,
-        hue: Hue,
+        /// What it is for: a field can be named like a keyword.
+        use: Hue,
     }
 
     /// A new point.
     fn make(x: S32, y: S32) -> Point {
         made += 1
         print("made {made}")
-        Point { x: x, y: y, label: None, hue: Warm }
+        Point { x: x, y: y, label: None, use: Warm }
     }
 
     fn shift(p: Point, by: S32) -> Point {
@@ -57,6 +64,7 @@ provide Points {
         match i {
             0 => Blank,
             1 => Tile(u32(3)),
+            2 => Framed { side: u32(4), title: Some("door") },
             _ => Text("star"),
         }
     }
@@ -71,6 +79,8 @@ provide Shapes {
     fn area(f: Form) -> U32 {
         match f {
             Tile(side) => side * side,
+            Framed { side, title: Some(_) } => side * side + u32(1),
+            Framed { side, title: None } => side * side,
             _ => u32(0),
         }
     }

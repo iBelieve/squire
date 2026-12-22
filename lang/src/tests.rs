@@ -256,6 +256,64 @@ fn redefinitions_keep_callers_checked() {
 }
 
 #[test]
+fn a_field_s_default_is_a_constant_of_its_type() {
+    for (input, error) in [
+        (
+            "record P { x: Int = f() }",
+            "the default of x is not a constant: a literal, an enum's case, or a list, tuple or record of them",
+        ),
+        (
+            "record P { x: Bool = !true }",
+            "the default of x is not a constant",
+        ),
+        (
+            "record P { x: Int = \"a\" }",
+            "the default of x should be Int, not Str",
+        ),
+        (
+            "record P { q: Q = Q {} }; record Q { p: List<P> = [P {}] }",
+            "is made with that default again, without end: give the field a value there",
+        ),
+    ] {
+        let found = one(input);
+        assert!(found.contains(error), "{input}: {found}");
+        let code = crate::diag::classify(crate::diag::Kind::Type, &found).name;
+        assert_eq!(code, "field-default", "{found}");
+    }
+    assert_eq!(
+        one("record P { x: Int = 1, y: Int }; P {}"),
+        "type error: P needs y too (or ..other to copy the rest from another P)"
+    );
+    assert!(one("enum E { A = 1 }").starts_with("syntax error"));
+}
+
+/// Code that leaves a field out was checked with its default.
+#[test]
+fn a_default_that_changes_takes_its_users_along() {
+    let (one, make) = ("record P { x: Int = 1 }", "fn f() -> P { P {} }");
+    for new in ["record P { x: Int = 2 }", "record P { x: Int }"] {
+        let lines = eval(&[one, make, new]);
+        assert!(
+            lines[0].contains("P would change, but f uses it: redefine it too"),
+            "{lines:?}"
+        );
+        assert_eq!(eval(&[one, make, new, "f()"]), ["P { x: 1 } : P"]);
+    }
+    assert_eq!(eval(&[one, make, "\n\nrecord P { x: Int = 1 }"]), ["record P"]);
+}
+
+#[test]
+fn only_a_field_is_named_like_a_keyword() {
+    assert_eq!(eval(&["record R { use: Int }; R { use: 1 }.use"])[1], "1 : Int");
+    for input in ["let use: Int = 1", "fn f(use: Int) -> Int { 1 }"] {
+        assert_eq!(
+            one(input),
+            "syntax error: use is a keyword, so only a field can have that name"
+        );
+    }
+}
+
+#[test]
 fn run_time_errors_say_where() {
     assert_eq!(
         one("[1, 2][5]"),
@@ -788,7 +846,7 @@ fn enums_and_match() {
     );
     assert_eq!(
         one("enum V { A(Int, Int) }"),
-        "syntax error: a case holds one value: give A a record, like A(AInfo)"
+        "syntax error: a case holds one value in ( ): name several, like A { a: Int, b: Str }"
     );
     assert_eq!(
         eval(&[shape, "Circle"]),
@@ -1851,7 +1909,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option.unwrap_or, Range.iter, Range.rev, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
+            "and the prelude's: Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.get, List.iter, List.rev, List.reverse, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option.unwrap_or, Range.iter, Range.rev, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace"
         ]
     );
 }
@@ -2976,6 +3034,201 @@ fn tuples_hold_several_values() {
 }
 
 #[test]
+fn cases_can_have_named_fields() {
+    let shape = "enum Shape { Empty, Circle(Float), Rect { width: Int, filled: Bool } }";
+    assert_eq!(
+        eval(&[shape, "Rect { filled: true, width: 2 }"]),
+        ["Rect { width: 2, filled: true } : Shape"]
+    );
+    for (input, error) in [
+        (
+            "Rect",
+            "Rect holds a value for each of its fields: make one with Rect { width: ..., filled: ... }",
+        ),
+        (
+            "Rect(1)",
+            "Rect holds a value for each of its fields: make one with Rect { width: ..., filled: ... }",
+        ),
+        ("Rect { width: 1 }", "Rect needs filled too"),
+        (
+            "Rect { width: 1, filled: true, x: 1 }",
+            "Rect has no field x (its fields: width, filled)",
+        ),
+        (
+            "Rect { width: 1, filled: 2 }",
+            "the field filled should be Bool, not Int",
+        ),
+        (
+            "let r = Rect { width: 1, filled: true }; Rect { width: 2, ..r }",
+            "Rect is a case, not a record: .. cannot copy the rest of it, as the value after .. may be another case",
+        ),
+        (
+            "Circle { r: 1.0 }",
+            "Circle holds a value with no name: write Circle(x)",
+        ),
+        ("Empty { }", "Empty holds no value: write just Empty"),
+        (
+            "Rect { width: 1, filled: true }.width",
+            "Shape is an enum: match on it to see what it holds",
+        ),
+        (
+            "record Rect { x: Int }",
+            "Rect is a case of Shape: pick another name",
+        ),
+        (
+            "record A { x: Int }; enum B { A { x: Int } }",
+            "A is a type, so a case with named fields cannot have its name: pick another name",
+        ),
+        (
+            "enum B { Int { x: Int } }",
+            "Int is a type, so a case with named fields cannot have its name: pick another name",
+        ),
+        (
+            "enum B { C { x: Iter<Int> } }",
+            "B cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()",
+        ),
+        (
+            "enum B<T> { C { x: Int } }",
+            "B never uses its type parameter T: give a field or case a T, or leave T out",
+        ),
+    ] {
+        assert_eq!(eval(&[shape, input]), [format!("type error: {error}")], "{input}");
+    }
+    assert_eq!(
+        one("enum B { C { x: Int, x: Str } }"),
+        "syntax error: C has two fields named x"
+    );
+    assert_eq!(
+        one("enum B { C { } }"),
+        "syntax error: C has no fields: write just C"
+    );
+    // Defined again, a name goes from a case to a record.
+    assert_eq!(
+        eval(&[
+            shape,
+            "enum Shape { Dot }",
+            "record Rect { side: Int }",
+            "match (Rect { side: 2 }) { Rect { side } => side }",
+        ]),
+        ["2 : Int"]
+    );
+}
+
+#[test]
+fn patterns_look_into_records_and_cases() {
+    let defs = "record Point { x: Int, y: Int }; class Log { n: Int }; resource File { n: Int }; enum Shape { Empty, Circle(Float), Rect { width: Int, filled: Bool } }; fn p() -> Point { Point { x: 1, y: 2 } }; fn s() -> Shape { Empty }";
+    for (input, error) in [
+        (
+            "match p() { Point { x } => x }",
+            "this pattern leaves out y of Point: match every field, or end it with .. to ignore the rest",
+        ),
+        (
+            "match p() { Point { x, y, .. } => x + y }",
+            "this pattern has every field of Point, so its .. ignores nothing: leave out the ..",
+        ),
+        (
+            "match p() { Point { z, .. } => z }",
+            "Point has no field z (its fields: x, y)",
+        ),
+        (
+            "match p() { Point { x, _y } => x }",
+            "Point has no field _y: to ignore y, write y: _",
+        ),
+        (
+            "match p() { Point { x: true, .. } => 1, _ => 2 }",
+            "the pattern true is a Bool, but this matches a Int",
+        ),
+        (
+            "match Map.new() { Map { .. } => 1 }",
+            "a pattern looks into records and cases, and Map is a class: name it, and use its methods, like x.len()",
+        ),
+        (
+            "match 1 { Point { .. } => 1, _ => 2 }",
+            "a pattern of a Point cannot match a Int",
+        ),
+        (
+            "match 1 { Rect { .. } => 1, _ => 2 }",
+            "a pattern of a Rect cannot match a Int",
+        ),
+        (
+            "match p() { Nope { .. } => 1 }",
+            "there is no case named Nope, and no record",
+        ),
+        (
+            "match s() { Shape { .. } => 1 }",
+            "Shape is an enum, not a record: match its cases",
+        ),
+        (
+            "match (Log { n: 1 }) { Log { n } => n }",
+            "a pattern looks into records and cases, and Log is a class: name it, and use its fields, like x.n",
+        ),
+        (
+            "match (File { n: 1 }) { File { n } => n }",
+            "a pattern looks into records and cases, and File is a resource: name it, and use its fields, like x.n",
+        ),
+        (
+            "match s() { Circle { .. } => 1, _ => 2 }",
+            "Circle holds a value with no name: match it with Circle(x)",
+        ),
+        (
+            "match s() { Empty { .. } => 1, _ => 2 }",
+            "Empty holds no value: write just Empty",
+        ),
+        (
+            "match s() { Rect(_) => 1, _ => 2 }",
+            "Rect holds a value for each of its fields: match it with Rect { width, filled }, or Rect { .. } to ignore them",
+        ),
+        (
+            "match s() { Rect => 1, _ => 2 }",
+            "Rect holds a value for each of its fields: match it with Rect { width, filled }, or Rect { .. } to ignore them",
+        ),
+        // What a match leaves out, as a pattern.
+        (
+            "match s() { Circle(_) => 1, Empty => 2 }",
+            "this match does not cover Rect { .. }: add an arm for it",
+        ),
+        (
+            "match s() { Circle(_) => 1, Empty => 2, Rect { filled: true, .. } => 3 }",
+            "this match does not cover Rect { filled: false, .. }: add an arm for it",
+        ),
+        (
+            "match p() { Point { x: 0, y } => y, Point { x, y: 0 } => x }",
+            "this match does not cover Point { .. }: add an arm for it",
+        ),
+        (
+            "match Some(p()) { Some(Point { x, .. }) => x }",
+            "this match does not cover None: add an arm for it",
+        ),
+    ] {
+        assert_eq!(eval(&[defs, input]), [format!("type error: {error}")], "{input}");
+    }
+    for (input, error) in [
+        ("match 1 { P { .., x } => 1 }", ".. comes last in a pattern"),
+        ("match 1 { P { x, x } => 1 }", "x is matched twice"),
+    ] {
+        assert_eq!(one(input), format!("syntax error: {error}"), "{input}");
+    }
+    assert_eq!(
+        eval(&[defs, "match p() { Point { y, x: 1 } => y, Point { .. } => 0 }"]),
+        ["2 : Int"]
+    );
+}
+
+#[test]
+fn a_long_chain_of_cases_with_fields_drops() {
+    let list = "enum Chain { End, Link { n: Int, next: Chain } }";
+    let make = "fn chain(n: Int) -> Chain { var c = End; for i in 0..n { c = Link { n: i, next: c } }; c }";
+    assert_eq!(
+        eval(&[
+            list,
+            make,
+            "match chain(100000) { Link { n, .. } => n, End => 0 }"
+        ]),
+        ["99999 : Int"]
+    );
+}
+
+#[test]
 fn a_match_on_tuples_covers_every_combination() {
     for (input, missing) in [
         (
@@ -3026,12 +3279,63 @@ fn a_match_on_tuples_covers_every_combination() {
     );
 }
 
+/// What moved before the checker knew it was a resource is checked once it
+/// does: its later uses are errors, and those of other values are not.
+#[test]
+fn moves_of_types_not_known_yet_are_checked() {
+    let check = |input: &str| {
+        with_file(&[
+            "fn look(o: Option<File>) -> Int { match o { Some(_) => 1, None => 0 } }",
+            "fn first(t: (Option<File>, Int)) -> Int { look(t.0) }",
+            "fn plain(o: Option<Int>) -> Int { match o { Some(n) => n, None => 0 } }",
+            "fn count(xs: List<File>) -> Int { var n = 0; for _ in xs { n += 1 }; n }",
+            input,
+        ])
+    };
+    let moved = |name: &str| {
+        [format!(
+            "type error: {name} was moved on line 1, so it cannot be used after that"
+        )]
+    };
+    assert_eq!(
+        check("{ let t = (None, 1); let x = t.0; first(t) + look(x) }"),
+        moved("t")
+    );
+    assert_eq!(
+        check("{ let o = None; let x = o; look(o) + look(x) }"),
+        moved("o")
+    );
+    assert_eq!(
+        check("{ let a = []; let b = a; count(a) + count(b) }"),
+        moved("a")
+    );
+    assert_eq!(
+        check("{ let o = None; for _ in 0..2 { let x = o; let _ = look(x) }; 1 }"),
+        [
+            "type error: o is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
+        ]
+    );
+    assert_eq!(
+        check("{ let o = None; let x = o; plain(o) + plain(x) }"),
+        ["0 : Int"]
+    );
+    assert_eq!(check("{ let t = (None, 1); let x = t.0; look(x) }"), ["0 : Int"]);
+    assert_eq!(
+        check("{ let o = None; let n = if true { let x = o; look(x) } else { look(o) }; n }"),
+        ["0 : Int"]
+    );
+}
+
 #[test]
 fn tuples_holding_resources_are_moved() {
     let check = |input: &str| with_file(&["fn file(n: Str) -> File { File { name: n } }", input]);
     assert_eq!(
         check("fn f(t: (File, Int)) -> File { t.0 }"),
         ["type error: a resource cannot be moved out of its field (.0): lend it, like x.0.f()"]
+    );
+    assert_eq!(
+        check("fn f(own t: (File, Int)) -> Int { let u = t.0; t.1 }"),
+        ["type error: t was moved on line 1, so it cannot be used after that"]
     );
     assert_eq!(
         check("fn f(own t: (File, Int)) -> Int { let u = t; t.1 }"),

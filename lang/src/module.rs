@@ -74,7 +74,7 @@
 //! plain one, lent, and an imported one's handle drops once the call
 //! returns.
 
-use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef};
+use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
 use crate::ast::{Block, StmtKind};
 use crate::check::{Checker, Kind};
 use crate::diag::{Diagnostic, Kind as DiagKind};
@@ -172,47 +172,27 @@ impl Func {
     }
 }
 
-/// Squire's words, which a WIT name cannot become.
-const KEYWORDS: &[&str] = &[
-    "let",
-    "var",
-    "fn",
-    "record",
-    "enum",
-    "match",
-    "if",
-    "else",
-    "while",
-    "for",
-    "in",
-    "return",
-    "break",
-    "continue",
-    "true",
-    "false",
-    "nil",
-    "self",
-    "class",
-    "resource",
-    "own",
-    "trait",
-    "impl",
-    "use",
-    "pub",
-    "provide",
-    "interface",
-];
+/// Whether `name` is one of Squire's words, which a WIT name cannot
+/// become.
+fn is_keyword(name: &str) -> bool {
+    name == "self" || crate::lexer::keyword(name).is_some()
+}
 
 /// A WIT name (`wall-clock`) as a Squire value or function name
 /// (`wall_clock`).
 pub fn value_name(wit: &str) -> Result<String, String> {
-    let name = wit.replace('-', "_");
-    if KEYWORDS.contains(&name.as_str()) {
+    let name = field_name(wit);
+    if is_keyword(&name) {
         return Err(format!(
             "{wit} is a Squire keyword, so it cannot name a function or value"
         ));
     }
     Ok(name)
+}
+
+/// A WIT name as a Squire field's, which can be any word.
+pub fn field_name(wit: &str) -> String {
+    wit.replace('-', "_")
 }
 
 /// A WIT name (`wall-clock`), or the value name made of one
@@ -276,19 +256,24 @@ impl std::fmt::Display for Package {
 }
 
 /// A `package` line's text after `package `.
-pub(crate) fn parse_package(text: &str, line: usize) -> Result<Package, String> {
-    let bad = |why: String| {
-        Err(format!(
+fn package_line(text: &str, line: usize) -> Result<Package, String> {
+    parse_package(text, line).map_err(|why| {
+        format!(
             "syntax error: line {line}: {why}: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`"
-        ))
-    };
+        )
+    })
+}
+
+/// A package's name and version, `squire:todo@0.1.0`, on line `line`; or
+/// why `text` is not that.
+pub(crate) fn parse_package(text: &str, line: usize) -> Result<Package, String> {
     let text = text.trim();
     let Some((name, version)) = text.split_once('@') else {
-        return bad(format!("`{text}` has no version"));
+        return Err(format!("`{text}` has no version"));
     };
     match name.split_once(':') {
         Some((ns, n)) if wit_word(ns) && wit_word(n) => {}
-        _ => return bad(format!("`{name}` is not a package name")),
+        _ => return Err(format!("`{name}` is not a package name")),
     }
     let parts: Vec<&str> = version.split('.').collect();
     if parts.len() != 3
@@ -296,7 +281,7 @@ pub(crate) fn parse_package(text: &str, line: usize) -> Result<Package, String> 
             .iter()
             .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
     {
-        return bad(format!("`{version}` is not a version of three numbers"));
+        return Err(format!("`{version}` is not a version of three numbers"));
     }
     Ok(Package {
         name: name.to_string(),
@@ -508,7 +493,7 @@ impl ModuleUse {
 fn item_name(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !KEYWORDS.contains(&s)
+        && !is_keyword(s)
 }
 
 /// The text after `use `, for a line that names items of a module.
@@ -633,7 +618,7 @@ pub fn file_header(source: &str, base: usize) -> Result<FileHeader, String> {
             }
             blank(&mut out);
         } else if let Some(text) = trimmed.strip_prefix("package ") {
-            let package = parse_package(text, index + 1)?;
+            let package = package_line(text, index + 1)?;
             header = match header {
                 Header::Program => Header::Package(package, Vec::new()),
                 Header::Uses(uses) => Header::Package(package, uses),
@@ -791,6 +776,43 @@ impl Descriptor {
         }
     }
 
+    /// Whether the type `index` is only the named fields of an enum's case
+    /// ([`case_fields`]), and nothing else uses it.
+    fn only_fields(&self, index: u32) -> bool {
+        fn names(ty: &AbiType, index: u32) -> bool {
+            match ty {
+                AbiType::List(t) | AbiType::Option(t) => names(t, index),
+                AbiType::Result(a, b) => [a, b].into_iter().flatten().any(|t| names(t, index)),
+                AbiType::Named(i) => *i == index,
+                _ => false,
+            }
+        }
+        let mut fields = false;
+        for def in &self.types {
+            match def {
+                TypeDef::Record { fields, .. } => {
+                    if fields.iter().any(|(_, t)| names(t, index)) {
+                        return false;
+                    }
+                }
+                TypeDef::Enum { cases, .. } => {
+                    for (i, (_, holds)) in cases.iter().enumerate() {
+                        if !holds.as_ref().is_some_and(|t| names(t, index)) {
+                            continue;
+                        }
+                        if case_fields(&self.types, def, i).is_none() {
+                            return false;
+                        }
+                        fields = true;
+                    }
+                }
+                TypeDef::Resource { .. } => {}
+            }
+        }
+        let mut funcs = self.imports.iter().chain(&self.exports);
+        fields && !funcs.any(|f| f.params.iter().chain(&f.result).any(|t| names(t, index)))
+    }
+
     /// The resources the world exports, by index in [`Self::types`].
     pub fn exported_resources(&self) -> impl Iterator<Item = (u32, &str)> {
         self.types.iter().enumerate().filter_map(|(i, def)| match def {
@@ -889,7 +911,12 @@ impl Descriptor {
                 false => Err(format!("the world uses the name {name} for two things")),
             }
         };
-        for def in &self.types {
+        for (i, def) in self.types.iter().enumerate() {
+            // Some case's named fields, and nothing else: no type of its
+            // own.
+            if self.only_fields(i as u32) {
+                continue;
+            }
             taken(def.name())?;
             // A package file defines its exports' types itself.
             if self.defined.iter().any(|d| d == def.name()) {
@@ -904,10 +931,18 @@ impl Descriptor {
                     }
                     out.push_str(" }\n");
                 }
-                TypeDef::Enum { name, cases } => {
+                TypeDef::Enum { name, cases, .. } => {
                     _ = write!(out, "enum {name} {{");
                     for (i, (case, ty)) in cases.iter().enumerate() {
                         let sep = if i == 0 { " " } else { ", " };
+                        if let Some(fields) = case_fields(&self.types, def, i) {
+                            let fields: Vec<String> = fields
+                                .iter()
+                                .map(|(field, ty)| format!("{field}: {}", self.squire_type(ty)))
+                                .collect();
+                            _ = write!(out, "{sep}{case} {{ {} }}", fields.join(", "));
+                            continue;
+                        }
                         match ty {
                             Some(ty) => _ = write!(out, "{sep}{case}({})", self.squire_type(ty)),
                             None => _ = write!(out, "{sep}{case}"),
@@ -1587,6 +1622,35 @@ fn add(text: Str) -> Item {
 
 fn all() -> List<Item> { list(items) }
 ";
+
+    /// A WIT case holding a record named after the variant and the case is
+    /// a case with named fields; the record is a type too only if something
+    /// else uses it.
+    #[test]
+    fn a_case_s_own_record_is_its_fields() {
+        let mut desc = todo_world(TODO);
+        desc.types = vec![
+            TypeDef::Record {
+                name: "ShapeRect".into(),
+                fields: vec![("wide".into(), AbiType::U32), ("tall".into(), AbiType::U8)],
+            },
+            TypeDef::Enum {
+                name: "Shape".into(),
+                cases: vec![("Dot".into(), None), ("Rect".into(), Some(AbiType::Named(0)))],
+                with_fields: Vec::new(),
+            },
+        ];
+        crate::abi::note_case_fields(&mut desc.types, |_| false);
+        desc.exports[0].result = Some(AbiType::Named(1));
+        desc.exports[1].result = None;
+        let shape = "enum Shape { Dot, Rect { wide: U32, tall: U8 } }\n";
+        let code = desc.preamble().unwrap();
+        assert!(code.starts_with(shape), "{code}");
+        desc.exports[1].result = Some(AbiType::List(Box::new(AbiType::Named(0))));
+        let code = desc.preamble().unwrap();
+        let both = format!("record ShapeRect {{ wide: U32, tall: U8 }}\n{shape}");
+        assert!(code.starts_with(&both), "{code}");
+    }
 
     #[test]
     fn a_module_runs_its_exports_and_calls_its_imports() {

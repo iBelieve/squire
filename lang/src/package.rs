@@ -1,11 +1,13 @@
 //! Packages: a Squire program in more than one file.
 //!
-//! A package is a folder with a manifest, a file named `package`:
+//! A package is a folder with a manifest, the data file `package.sqd`
+//! ([`crate::data`]; its schema is `lang/schemas/package.sq`):
 //!
 //! ```text
-//! # What the package is, and the libraries it uses.
-//! package squire:fetch@0.1.0
-//! library http = ../../lib/http
+//! // What the package is, and the libraries it uses.
+//! package: "squire:fetch@0.1.0"
+//!
+//! library http { path: "../../lib/http" }
 //! ```
 //!
 //! Its files and folders are its modules, and the tree on disk is the
@@ -51,10 +53,11 @@
 //! [`Source::locate`] and [`Source::place`] say which file's line one is.
 
 use crate::ast::{
-    At, Block, Expr, FnDef, ImplDef, Pattern, Piece, Pos, Stmt, StmtKind, Target, TraitDef, TypeBody,
-    TypeDef, TypeExpr,
+    At, Block, Expr, FieldsPattern, FnDef, Holds, ImplDef, Pattern, Piece, Pos, Stmt, StmtKind, Target,
+    TraitDef, TypeBody, TypeDef, TypeExpr,
 };
-use crate::diag::Diagnostic;
+use crate::data::Schema;
+use crate::diag::{DATA_FILE, Diagnostic, Kind};
 use crate::lexer::Tok;
 use crate::module::{FileHeader, Header, ModuleUse, Package, Use, file_header};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -62,7 +65,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 /// The manifest's name, in a package's folder.
-pub const MANIFEST: &str = "package";
+pub const MANIFEST: &str = "package.sqd";
 /// The root file of a package that builds to a component.
 pub const MAIN: &str = "main";
 /// The root file of a library.
@@ -79,51 +82,57 @@ pub fn own_name(name: &str) -> &str {
 pub struct Manifest {
     pub package: Package,
     /// Each library's name in this package, its folder (from this
-    /// package's) and the manifest's line.
-    pub libraries: Vec<(String, String, usize)>,
+    /// package's) and where the manifest names it.
+    pub libraries: Vec<(String, String, Pos)>,
 }
 
 impl Manifest {
-    pub fn parse(text: &str) -> Result<Manifest, String> {
-        let mut package = None;
-        let mut libraries: Vec<(String, String, usize)> = Vec::new();
-        for (i, line) in text.lines().enumerate() {
-            let n = i + 1;
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+    /// What the manifest `text` says, or everything wrong with it.
+    pub fn parse(text: &str) -> Result<Manifest, Vec<Diagnostic>> {
+        let schema = Schema::of_file(MANIFEST).expect("the system knows it");
+        let file = crate::data::read(text, &schema)?;
+        let mut errors = Vec::new();
+        let mut wrong = |pos, why: String| errors.push(manifest_error(pos, why));
+        let named = file.field("package");
+        let package = crate::module::parse_package(named.str(), named.pos.line as usize)
+            .map_err(|why| {
+                wrong(
+                    named.pos,
+                    format!("{why}: this is a name and a version, like \"squire:fetch@0.1.0\""),
+                )
+            })
+            .ok();
+        let mut libraries: Vec<(String, String, Pos)> = Vec::new();
+        for library in file.field("library").list() {
+            let (name, path) = (library.field("name").str(), library.field("path").str());
+            if !module_name(name) {
+                wrong(
+                    library.pos,
+                    format!(
+                        "`{name}` cannot name a library: use lines write it as a module, so lowercase words joined by _"
+                    ),
+                );
             }
-            if let Some(name) = line.strip_prefix("package ") {
-                if package.is_some() {
-                    return Err(format!("line {n}: a package has one name"));
-                }
-                package = Some(crate::module::parse_package(name, n)?);
-            } else if let Some((name, path)) = line.strip_prefix("library ").and_then(|l| l.split_once('=')) {
-                let (name, path) = (name.trim(), path.trim());
-                if !module_name(name) {
-                    return Err(format!(
-                        "line {n}: `{name}` cannot name a library: use lines write it as a module, so lowercase words joined by _"
-                    ));
-                }
-                if path.is_empty() || path.starts_with('/') {
-                    return Err(format!(
-                        "line {n}: a library is a folder, by its path from this one, like `library http = ../../lib/http`"
-                    ));
-                }
-                if libraries.iter().any(|(l, ..)| l == name) {
-                    return Err(format!("line {n}: there are two libraries named {name}"));
-                }
-                libraries.push((name.into(), path.into(), n));
-            } else {
-                return Err(format!(
-                    "line {n}: `{line}` is not a manifest's line: it has `package squire:fetch@0.1.0`, and `library http = ../../lib/http` for each library"
-                ));
+            if path.is_empty() || path.starts_with('/') {
+                wrong(
+                    library.field("path").pos,
+                    "a library is a folder, by its path from this one, like \"../../lib/http\"".into(),
+                );
             }
+            if libraries.iter().any(|(l, ..)| l == name) {
+                wrong(library.pos, format!("there are two libraries named {name}"));
+            }
+            libraries.push((name.into(), path.into(), library.pos));
         }
-        let package = package
-            .ok_or("the manifest has no package line, like `package squire:fetch@0.1.0`".to_string())?;
-        Ok(Manifest { package, libraries })
+        match package {
+            Some(package) if errors.is_empty() => Ok(Manifest { package, libraries }),
+            _ => Err(errors),
+        }
     }
+}
+
+fn manifest_error(pos: Pos, why: String) -> Diagnostic {
+    Diagnostic::coded(Kind::Type, &DATA_FILE, pos, why)
 }
 
 /// Whether `name` can name a module: a file or a folder.
@@ -317,7 +326,7 @@ impl Source {
                 if let Some(one) = header.modules.first() {
                     return at(
                         one.line,
-                        "a use line names an item of a module only in a package, a folder with a `package` file, and this file is not in one".into(),
+                        "a use line names an item of a module only in a package, a folder with a package.sqd, and this file is not in one".into(),
                     );
                 }
                 out.push(header);
@@ -329,8 +338,7 @@ impl Source {
                 Header::Package(package, _) => {
                     return at(
                         package.line,
-                        "the package's name is in its manifest, the file `package`: take this line out"
-                            .into(),
+                        "the package's name is in its manifest, package.sqd: take this line out".into(),
                     );
                 }
                 Header::World(_) if in_library || !root => {
@@ -700,8 +708,8 @@ struct Item {
     /// Its name in the whole program.
     global: Rc<str>,
     public: bool,
-    /// An enum's cases.
-    cases: Vec<Rc<str>>,
+    /// An enum's cases, and whether each has named fields.
+    cases: Vec<(Rc<str>, bool)>,
 }
 
 /// What a name in a file means.
@@ -713,9 +721,16 @@ struct Meaning {
     import: Option<Rc<str>>,
 }
 
-/// An enum with a case of some name, as a file knows it: the enum's name
-/// there, and what the case means.
-type Owned = (Rc<str>, Meaning);
+/// An enum with a case of some name, as a file knows it.
+#[derive(Debug, Clone)]
+struct Owned {
+    /// The enum's name there.
+    owner: Rc<str>,
+    /// What the case means.
+    case: Meaning,
+    /// Whether the case has named fields.
+    fields: bool,
+}
 
 /// The files' names, resolved.
 struct Modules<'a> {
@@ -816,7 +831,10 @@ impl<'a> Modules<'a> {
                     StmtKind::Trait(def) => add(&def.name, stmt.public, Vec::new()),
                     StmtKind::Type(def) => {
                         let cases = match &def.body {
-                            TypeBody::Enum(cases) => cases.iter().map(|(case, _)| case.clone()).collect(),
+                            TypeBody::Enum(cases) => cases
+                                .iter()
+                                .map(|(case, holds)| (case.clone(), matches!(holds, Holds::Fields(_))))
+                                .collect(),
                             _ => Vec::new(),
                         };
                         add(&def.name, stmt.public, cases);
@@ -915,7 +933,9 @@ impl<'a> Modules<'a> {
                 "{name} is private to {path}: mark it pub there to use it here"
             )),
             None => {
-                let owner = items.iter().find(|(_, i)| i.cases.iter().any(|c| **c == *name));
+                let owner = items
+                    .iter()
+                    .find(|(_, i)| i.cases.iter().any(|(c, _)| **c == *name));
                 if let Some((owner, _)) = owner {
                     return Err(format!(
                         "{name} is a case of {owner}: use {owner}, which brings its cases along"
@@ -943,12 +963,16 @@ impl<'a> Modules<'a> {
             let mut cases: HashMap<Rc<str>, Vec<Owned>> = HashMap::new();
             let mut define = |name: &Rc<str>, item: &Item, import: Option<Rc<str>>| {
                 let prefix = &item.global[..item.global.len() - own_name(&item.global).len()];
-                for case in &item.cases {
+                for (case, fields) in &item.cases {
                     let meaning = Meaning {
                         global: format!("{prefix}{case}").into(),
                         import: import.clone(),
                     };
-                    let owned = (name.clone(), meaning);
+                    let owned = Owned {
+                        owner: name.clone(),
+                        case: meaning,
+                        fields: *fields,
+                    };
                     cases.entry(case.clone()).or_default().push(owned);
                 }
                 let global = item.global.clone();
@@ -1146,11 +1170,11 @@ impl Names<'_, '_> {
     fn case(&mut self, name: &mut Rc<str>) {
         let known = self.modules.cases[self.file].get(name).cloned();
         match known.as_deref() {
-            Some([(_, meaning)]) => {
-                self.used.extend(meaning.import.clone());
-                *name = meaning.global.clone();
+            Some([Owned { case, .. }]) => {
+                self.used.extend(case.import.clone());
+                *name = case.global.clone();
             }
-            Some([(a, _), (b, _), ..]) => self.error(format!(
+            Some([Owned { owner: a, .. }, Owned { owner: b, .. }, ..]) => self.error(format!(
                 "{name} is a case of both {a} and {b}, which this file has: use one of them in a module of its own"
             )),
             _ => {
@@ -1169,16 +1193,20 @@ impl Names<'_, '_> {
     /// Replace the name of a value: a local, a case, a function or
     /// variable, or a type (`Type(args)`).
     fn value(&mut self, name: &mut Rc<str>) {
-        if self.is_local(name) {
-            return;
+        if !self.is_local(name) {
+            self.name(name);
         }
+    }
+
+    /// Replace a name that no local is: a case's, or another's.
+    fn name(&mut self, name: &mut Rc<str>) {
         let cases = self.modules.cases[self.file].get(name);
         let item = self.modules.scopes[self.file].get(name);
         match (cases, item) {
-            (Some(cases), Some(item)) if cases.iter().any(|(_, case)| case.global != item.global) => {
-                let owner = cases[0].0.clone();
+            (Some(cases), Some(item)) if cases.iter().any(|c| c.case.global != item.global) => {
+                let owner = cases[0].owner.clone();
                 self.used.extend(item.import.clone());
-                self.used.extend(cases[0].1.import.clone());
+                self.used.extend(cases[0].case.import.clone());
                 self.error(format!(
                     "{name} is a type and a case of {owner}, which this file both has: use one of them in a module of its own"
                 ));
@@ -1192,6 +1220,17 @@ impl Names<'_, '_> {
                     false => self.global(name),
                 }
             }
+        }
+    }
+
+    /// The `Name` of `Name { ... }`, in code or a pattern: a record, or a
+    /// case with named fields. A type can have the name of any other case.
+    fn braced(&mut self, name: &mut Rc<str>) {
+        let cases = self.modules.cases[self.file].get(name);
+        let with_fields = cases.is_some_and(|cases| cases.iter().any(|c| c.fields));
+        match self.modules.scopes[self.file].contains_key(name) && !with_fields {
+            true => self.global(name),
+            false => self.name(name),
         }
     }
 
@@ -1294,7 +1333,10 @@ impl Names<'_, '_> {
                     // A class's fields are its own code's business: others may
                     // hold what is in one, not name its type.
                     TypeBody::Class(_) | TypeBody::Resource(_) => Vec::new(),
-                    TypeBody::Enum(cases) => cases.iter().filter_map(|(_, t)| t.clone()).collect(),
+                    TypeBody::Enum(cases) => cases
+                        .iter()
+                        .flat_map(|(_, holds)| holds.types().cloned())
+                        .collect(),
                 };
                 held.extend(bounds(&def.bounds));
                 (def.name.clone(), held, &def.generics)
@@ -1366,15 +1408,14 @@ impl Names<'_, '_> {
                     fields.iter_mut().for_each(|(_, t, _)| n.ty(t));
                 }
                 TypeBody::Enum(cases) => {
-                    for (case, held) in cases {
+                    for (case, holds) in cases {
                         *case = n.modules.global(n.file, case);
-                        if let Some(held) = held {
-                            n.ty(held);
-                        }
+                        holds.types_mut().for_each(|t| n.ty(t));
                     }
                 }
             }
         });
+        def.defaults.iter_mut().for_each(|(_, value)| self.expr(value));
         self.global(&mut def.name);
     }
 
@@ -1572,8 +1613,8 @@ impl Names<'_, '_> {
                     }
                 }
             }
-            Expr::Record(name, fields, base) => {
-                self.global(name);
+            Expr::Record(name, fields, base, _) => {
+                self.braced(name);
                 fields.iter_mut().for_each(|(_, value)| self.expr(value));
                 if let Some(base) = base {
                     self.expr(base);
@@ -1599,6 +1640,10 @@ impl Names<'_, '_> {
                 if let Some(inner) = inner {
                     self.pattern(inner);
                 }
+            }
+            Pattern::Fields(FieldsPattern { name, fields, .. }) => {
+                self.braced(name);
+                fields.iter_mut().for_each(|(_, p)| self.pattern(p));
             }
             Pattern::Bind(name) => self.define(name),
             Pattern::Tuple(parts) => parts.iter_mut().for_each(|p| self.pattern(p)),
@@ -1747,8 +1792,11 @@ mod load {
         fn package(&mut self, dir: &Path) -> Result<(usize, bool), String> {
             let index = self.packages.len();
             let manifest_path = dir.join(MANIFEST);
-            let manifest = Manifest::parse(&read(&manifest_path)?)
-                .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+            let shown = manifest_path.display().to_string();
+            let manifest = Manifest::parse(&read(&manifest_path)?).map_err(|errors| {
+                let errors: Vec<String> = errors.iter().map(|e| e.show(&shown)).collect();
+                errors.join("\n")
+            })?;
             let mut found = Vec::new();
             modules(dir, "", &mut found)?;
             let root = |name: &str| found.iter().position(|(module, _)| module == name);
@@ -1795,12 +1843,12 @@ mod load {
                 libraries: BTreeMap::new(),
             });
             self.open.push(index);
-            for (name, path, line) in &manifest.libraries {
-                let at = |why: String| Err(format!("{}: line {line}: {why}", manifest_path.display()));
+            for (name, path, pos) in &manifest.libraries {
+                let at = |why: String| Err(manifest_error(*pos, why).show(&shown));
                 let folder = join(dir, path);
                 if !is_package(&folder) {
                     return at(format!(
-                        "there is no library in {}: a library is a folder with a file named package",
+                        "there is no library in {}: a library is a folder with a package.sqd",
                         folder.display()
                     ));
                 }
@@ -1841,7 +1889,7 @@ mod load {
                 true if is_package(path) => Some(path.to_path_buf()),
                 true => {
                     return Err(format!(
-                        "{} is a folder, but no package: one has a file named package, with a line like `package squire:fetch@0.1.0`",
+                        "{} is a folder, but no package: one has a package.sqd, with a line like `package: \"squire:fetch@0.1.0\"`",
                         path.display()
                     ));
                 }
@@ -1911,8 +1959,11 @@ mod tests {
         err.replace(&format!("{}/", dir.0.display()), "")
     }
 
-    const P: (&str, &str) = ("p/package", "package test:p@0.1.0\nlibrary geo = ../geo\n");
-    const GEO: (&str, &str) = ("geo/package", "package test:geo@0.1.0\n");
+    const P: (&str, &str) = (
+        "p/package.sqd",
+        "package: \"test:p@0.1.0\"\nlibrary geo { path: \"../geo\" }\n",
+    );
+    const GEO: (&str, &str) = ("geo/package.sqd", "package: \"test:geo@0.1.0\"\n");
 
     /// Every error in the package `p` of `files`, with a manifest and the
     /// library `geo` if `files` has one, as `squire check` shows them; each
@@ -1922,7 +1973,7 @@ mod tests {
         if files.iter().any(|(p, _)| p.starts_with("geo/")) {
             all.extend([P, GEO]);
         } else {
-            all.push(("p/package", "package test:p@0.1.0\n"));
+            all.push(("p/package.sqd", "package: \"test:p@0.1.0\"\n"));
         }
         let dir = folder(&all);
         let source = Source::load(&dir.0.join("p")).unwrap();
@@ -1968,21 +2019,35 @@ mod tests {
 
     #[test]
     fn manifests_say_what_is_wrong() {
-        let wrong = |text: &str| Manifest::parse(text).unwrap_err();
-        let m = Manifest::parse("# A comment.\n\npackage a:b@1.2.3\nlibrary x = ../y\n").unwrap();
-        assert_eq!((m.package.name.as_str(), m.libraries.len()), ("a:b", 1));
-        assert!(wrong("").contains("has no package line"));
-        assert!(wrong("package a:b@0.1.0\npackage a:c@0.1.0").contains("line 2: a package has one name"));
-        assert!(wrong("name = x").contains("line 1: `name = x` is not a manifest's line"));
-        assert!(wrong("library Http = ../h").contains("cannot name a library"));
-        assert!(wrong("library http = /h").contains("a library is a folder, by its path"));
-        assert!(wrong("library a = x\nlibrary a = y").contains("line 2: there are two libraries named a"));
+        let text = "// A comment.\npackage: \"a:b@1.2.3\"\nlibrary x { path: \"../y\" }\n";
+        let m = Manifest::parse(text).unwrap();
+        assert_eq!(m.package.to_string(), "a:b@1.2.3");
+        assert_eq!(
+            m.libraries,
+            [("x".into(), "../y".into(), Pos { line: 3, col: 1 })]
+        );
+
+        let wrong = |text: &str| {
+            let errors = Manifest::parse(text).unwrap_err();
+            let errors: Vec<String> = errors.iter().map(|e| e.show("m")).collect();
+            errors.join("\n")
+        };
+        assert!(wrong("").contains("this Package needs the field package"));
+        assert!(wrong("package: \"a:b\"").contains("m:1:10: type error[data-file]: `a:b` has no version"));
+        let libraries = |lines: &str| wrong(&format!("package: \"a:b@0.1.0\"\n{lines}"));
+        assert!(libraries("library Http { path: \"../h\" }").contains("cannot name a library"));
+        assert!(libraries("library http { path: \"/h\" }").contains("a library is a folder, by its path"));
+        let twice = libraries("library a { path: \"x\" }\nlibrary a { path: \"y\" }");
+        assert!(
+            twice.contains("m:3:1: type error[data-file]: there are two libraries named a"),
+            "{twice}"
+        );
     }
 
     #[test]
     fn folders_that_are_no_package_say_why() {
         assert!(refused(&[("p/a.sq", "")]).contains("is a folder, but no package"));
-        let m = ("p/package", "package test:p@0.1.0\n");
+        let m = ("p/package.sqd", "package: \"test:p@0.1.0\"\n");
         assert!(refused(&[m, ("p/a.sq", "")]).contains("p has no root"));
         assert!(refused(&[m, ("p/main.sq", ""), ("p/lib.sq", "")]).contains("both a main.sq and a lib.sq"));
         for bad in ["p/Big.sq", "p/a-b/c.sq", "p/a/main.sq", "p/2d.sq"] {
@@ -2004,15 +2069,24 @@ mod tests {
     #[test]
     fn libraries_are_folders_with_a_lib() {
         let (main, lib) = (("p/main.sq", ""), ("geo/lib.sq", ""));
-        assert!(refused(&[P, main]).contains("p/package: line 2: there is no library in geo"));
+        assert!(
+            refused(&[P, main])
+                .contains("p/package.sqd:2:1: type error[data-file]: there is no library in geo")
+        );
         assert!(refused(&[P, main, GEO, ("geo/main.sq", "")]).contains("geo is no library"));
-        let same = ("geo/package", "package test:p@0.2.0\n");
+        let same = ("geo/package.sqd", "package: \"test:p@0.2.0\"\n");
         assert!(refused(&[P, main, same, lib]).contains("p and geo are both test:p"));
-        let back = ("geo/package", "package test:geo@0.1.0\nlibrary more = ../more\n");
-        let more = ("more/package", "package test:more@0.1.0\nlibrary geo = ../geo\n");
+        let back = (
+            "geo/package.sqd",
+            "package: \"test:geo@0.1.0\"\nlibrary more { path: \"../more\" }\n",
+        );
+        let more = (
+            "more/package.sqd",
+            "package: \"test:more@0.1.0\"\nlibrary geo { path: \"../geo\" }\n",
+        );
         let circle = refused(&[P, main, back, lib, more, ("more/lib.sq", "")]);
         assert!(
-            circle.contains("more/package: line 2: geo uses this package in turn"),
+            circle.contains("more/package.sqd:2:1: type error[data-file]: geo uses this package in turn"),
             "{circle}"
         );
     }
@@ -2022,8 +2096,8 @@ mod tests {
     fn a_library_used_twice_is_one() {
         let dir = folder(&[
             (
-                "p/package",
-                "package test:p@0.1.0\nlibrary near = ../near\nlibrary geo = ../x/../geo\n",
+                "p/package.sqd",
+                "package: \"test:p@0.1.0\"\nlibrary near { path: \"../near\" }\nlibrary geo { path: \"../x/../geo\" }\n",
             ),
             ("x/y", ""),
             GEO,
@@ -2036,7 +2110,10 @@ mod tests {
                 "near/lib.sq",
                 "use geo/Point\npub fn dist(p: Point) -> Int { p.x }",
             ),
-            ("near/package", "package test:near@0.1.0\nlibrary geo = ../geo\n"),
+            (
+                "near/package.sqd",
+                "package: \"test:near@0.1.0\"\nlibrary geo { path: \"../geo\" }\n",
+            ),
         ]);
         let source = Source::load(&dir.0.join("p")).unwrap();
         assert_eq!(source.packages.len(), 3);
@@ -2145,7 +2222,7 @@ mod tests {
             ),
             (
                 "package test:q@0.1.0",
-                "p/main.sq:1:1: the package's name is in its manifest, the file `package`: take this line out",
+                "p/main.sq:1:1: the package's name is in its manifest, package.sqd: take this line out",
             ),
         ];
         for (main, want) in wrong {
@@ -2222,7 +2299,10 @@ mod tests {
         for path in sources(&programs, &|_| false).unwrap() {
             let text = fs::read_to_string(&path).unwrap();
             for text in text.split("\n---\n") {
-                let dir = folder(&[("p/package", "package test:p@0.1.0\n"), ("p/main.sq", text)]);
+                let dir = folder(&[
+                    ("p/package.sqd", "package: \"test:p@0.1.0\"\n"),
+                    ("p/main.sq", text),
+                ]);
                 let source = Source::load(&dir.0.join("p")).unwrap();
                 let read = source
                     .read(&HashSet::new())
@@ -2304,6 +2384,37 @@ mod tests {
             ("p/b.sq", on),
         ]);
         assert!(found[0].contains("On is a type and a case of E"), "{found:#?}");
+        // `Name { ... }` is a type or a case with named fields, so only one
+        // of those makes it either.
+        let main = format!(
+            "use @/a/E\nuse @/b/On\nmatch (On {{ x: 1 }}) {{ On {{ x }} => print(x, E.new()) }}\n{RUN}"
+        );
+        let with = |case: &str| {
+            errors(&[
+                ("p/main.sq", &main),
+                (
+                    "p/a.sq",
+                    &format!("pub enum E {{ On{case}, Off }}\npub fn E.new() -> E {{ Off }}\n"),
+                ),
+                ("p/b.sq", on),
+            ])
+        };
+        assert_eq!(with(""), Vec::<String>::new());
+        assert_eq!(with("(Int)"), Vec::<String>::new());
+        let found = with(" { x: Int }");
+        assert_eq!(found.len(), 2, "{found:#?}");
+        for (error, at) in found.iter().zip(["p/main.sq:3:8", "p/main.sq:3:23"]) {
+            assert!(
+                error.starts_with(at) && error.contains("On is a type and a case of E"),
+                "{found:#?}"
+            );
+        }
+        // A module's own type and case cannot share one either.
+        let found = one(
+            "use @/a/f\nprint(f())",
+            "pub fn f() -> Int { 1 }\nrecord On { x: Int }\nenum E { On { x: Int } }",
+        );
+        assert!(found.contains("a/On is"), "{found}");
     }
 
     /// A module's lets are set in order, those of the modules it uses
