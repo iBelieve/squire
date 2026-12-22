@@ -10,8 +10,9 @@
 //! ed25519 keys, and any user name will do: Squire has no users. Each
 //! session of a connection gets a shell of its own: on a terminal
 //! (`ssh squire`), for one command (`ssh squire ls`), or for the lines of a
-//! script (`ssh squire < script`). Nothing else SSH can do is there: no
-//! files (sftp), no port forwarding.
+//! script (`ssh squire < script`). A session can also copy files, as `scp`
+//! and `sftp` do ([`sftp`]). Nothing else SSH can do is there, such as port
+//! forwarding.
 //!
 //! [`session`] is the protocol. Here are the tasks around it, for each
 //! connection: one receives, one sends, and one runs each shell. They share
@@ -19,6 +20,7 @@
 
 mod keys;
 mod session;
+mod sftp;
 
 wit_bindgen::generate!({
     inline: "
@@ -31,6 +33,7 @@ wit_bindgen::generate!({
           import squire:random/entropy@0.1.0;
           import squire:net/listen@0.1.0;
           import squire:shells/shells@0.1.0;
+          import squire:storage/zones@0.1.0;
         }
     ",
     path: [
@@ -39,6 +42,8 @@ wit_bindgen::generate!({
         "../../wit/gen/squire-random.wit",
         "../../wit/gen/squire-net.wit",
         "../../wit/gen/squire-shells.wit",
+        "../../wit/gen/squire-block.wit",
+        "../../wit/gen/squire-storage.wit",
     ],
     world: "squire:ssh/ssh",
     generate_all,
@@ -47,10 +52,13 @@ wit_bindgen::generate!({
 use futures::future::{join, join3};
 use keys::Config;
 use session::{Request, Session};
+use sftp::{Entry, Files, Sftp};
 use squire::clock::{clock, timer};
 use squire::console::console::print;
 use squire::net::listen::{Accepted, Listener, tcp_listen};
 use squire::shells::shells::{self, Doing, Shell, Shown};
+use squire::storage::files::Folder;
+use squire::storage::zones;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -112,6 +120,7 @@ impl Guest for Ssh {
 /// Take connections, forever.
 async fn serve(config: Rc<Config>) -> Result<(), String> {
     let open = Rc::new(Cell::new(0));
+    let held = Rc::new(Cell::new(0));
     let closed = Rc::new(Signal::default());
     let mut has_failed = false;
     loop {
@@ -119,7 +128,7 @@ async fn serve(config: Rc<Config>) -> Result<(), String> {
         let error = match tcp_listen(PORT) {
             Ok(port) => {
                 has_failed = false;
-                take_connections(&port, &config, &open, &closed).await
+                take_connections(&port, &config, &open, &held, &closed).await
             }
             Err(e) => e,
         };
@@ -136,6 +145,7 @@ async fn take_connections(
     port: &Listener,
     config: &Rc<Config>,
     open: &Rc<Cell<usize>>,
+    held: &Rc<Cell<usize>>,
     closed: &Rc<Signal>,
 ) -> String {
     loop {
@@ -148,9 +158,9 @@ async fn take_connections(
             Err(e) => return e,
         };
         open.set(open.get() + 1);
-        let (config, open, closed) = (config.clone(), open.clone(), closed.clone());
+        let (config, open, held, closed) = (config.clone(), open.clone(), held.clone(), closed.clone());
         wit_bindgen::spawn_local(async move {
-            serve_client(&connection, config).await;
+            serve_client(&connection, config, held).await;
             drop(connection);
             open.set(open.get() - 1);
             closed.raise();
@@ -189,6 +199,8 @@ impl Signal {
 struct Login {
     session: RefCell<Session>,
     changed: Signal,
+    /// The bytes of the files that are being copied, of all logins.
+    held: Rc<Cell<usize>>,
     /// Why it ended, if it was not the client's wish.
     error: RefCell<Option<String>>,
 }
@@ -215,11 +227,12 @@ impl Login {
     }
 }
 
-async fn serve_client(connection: &Accepted, config: Rc<Config>) {
+async fn serve_client(connection: &Accepted, config: Rc<Config>, held: Rc<Cell<usize>>) {
     let peer = connection.peer().unwrap_or_else(|_| "a client".into());
     let login = Rc::new(Login {
         session: RefCell::new(Session::new(config)),
         changed: Signal::default(),
+        held,
         error: RefCell::new(None),
     });
     login.step();
@@ -333,20 +346,19 @@ async fn send(connection: &Accepted, login: &Rc<Login>) {
     let _ = connection.close();
 }
 
-/// Run a shell for the channel `number`, until either ends.
+/// Do what the channel `number` asked for, until either ends.
 async fn serve_channel(login: Rc<Login>, number: u32, request: Request) {
     let result = match request {
         Request::Terminal => serve_terminal(&login, number).await,
         Request::Script => serve_script(&login, number).await,
         Request::Command { line, has_terminal } => serve_command(&login, number, line, has_terminal).await,
+        Request::Files => serve_files(&login, number).await,
     };
     let status = match result {
         Ok(has_failed) => u32::from(has_failed),
         Err(e) => {
-            login
-                .session
-                .borrow_mut()
-                .show(number, &format!("the shell failed: {e}\r\n"));
+            let why = format!("the shell failed: {e}\r\n");
+            login.session.borrow_mut().show(number, why.as_bytes());
             1
         }
     };
@@ -357,7 +369,7 @@ async fn serve_channel(login: Rc<Login>, number: u32, request: Request) {
 /// Show `text` on the channel `number`.
 fn show(login: &Rc<Login>, number: u32, text: &str) {
     if !text.is_empty() {
-        login.session.borrow_mut().show(number, text);
+        login.session.borrow_mut().show(number, text.as_bytes());
         login.step();
     }
 }
@@ -369,6 +381,106 @@ async fn until_shown(login: &Rc<Login>, number: u32) {
         (session.is_closed(number) || session.unshown(number) < MAX_UNSHOWN).then_some(())
     };
     login.changed.until(is_shown).await
+}
+
+/// Copy files for the client. Gives whether it broke the protocol.
+async fn serve_files(login: &Rc<Login>, number: u32) -> Result<bool, String> {
+    let mut sftp = Sftp::new(Store, login.held.clone());
+    loop {
+        let input = login.changed.until(|| {
+            let mut session = login.session.borrow_mut();
+            let input = session.take_input(number);
+            let is_over = session.is_input_over(number) || session.is_closed(number);
+            (!input.is_empty() || is_over).then_some(input)
+        });
+        let input = input.await;
+        if input.is_empty() {
+            return Ok(false);
+        }
+        sftp.input(&input);
+        loop {
+            match sftp.answer() {
+                Ok(Some(answer)) => login.session.borrow_mut().show(number, &answer),
+                Ok(None) => break,
+                Err(e) => {
+                    print(&format!("cannot copy files: {e}"));
+                    return Ok(true);
+                }
+            }
+            login.step();
+            until_shown(login, number).await;
+        }
+    }
+}
+
+/// The files in the store, through its zones.
+struct Store;
+
+impl Store {
+    /// The folder at `path`.
+    fn folder(&self, path: &[String]) -> Result<Folder, String> {
+        let (zone, path) = path.split_first().ok_or("this is no zone")?;
+        let zone = match zone.as_str() {
+            "system" => zones::system()?,
+            "user" => zones::user()?,
+            _ => return Err(format!("there is no zone {zone}")),
+        };
+        match path {
+            [] => Ok(zone),
+            path => zone.open_folder(&path.join("/")),
+        }
+    }
+
+    /// The folder that `path` is in, and its name there.
+    fn place<'a>(&self, path: &'a [String]) -> Result<(Folder, &'a str), String> {
+        let (name, folder) = path.split_last().ok_or("this is no file")?;
+        Ok((self.folder(folder)?, name))
+    }
+}
+
+impl Files for Store {
+    fn entries(&self, path: &[String]) -> Result<Vec<Entry>, String> {
+        let entries = self.folder(path)?.entries()?.into_iter().map(|entry| Entry {
+            name: entry.name,
+            size: entry.file.map(|file| file.size),
+        });
+        Ok(entries.collect())
+    }
+
+    fn read(&self, path: &[String]) -> Result<Vec<u8>, String> {
+        let (folder, name) = self.place(path)?;
+        folder.open_file(name, false)?.read()
+    }
+
+    fn write(&self, path: &[String], data: &[u8]) -> Result<(), String> {
+        let (folder, name) = self.place(path)?;
+        let file = folder.open_file(name, true)?;
+        let saved = file.write(data);
+        if saved.is_err() && file.versions().is_ok_and(|versions| versions.is_empty()) {
+            // It was made just now, for nothing.
+            folder.remove(name)?;
+        }
+        saved.map(|_| ())
+    }
+
+    fn make_folder(&self, path: &[String]) -> Result<(), String> {
+        let (folder, name) = self.place(path)?;
+        folder.create_folder(name)?;
+        Ok(())
+    }
+
+    fn remove(&self, path: &[String]) -> Result<(), String> {
+        let (folder, name) = self.place(path)?;
+        folder.remove(name)
+    }
+
+    fn rename(&self, from: &[String], to: &[String]) -> Result<(), String> {
+        if from[0] != to[0] {
+            return Err("a file cannot move to another zone".into());
+        }
+        self.folder(&from[..1])?
+            .rename(&from[1..].join("/"), &to[1..].join("/"))
+    }
 }
 
 /// A shell without a terminal, for the lines that the client sends. Gives
