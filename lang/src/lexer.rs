@@ -33,7 +33,17 @@ pub enum Tok {
     Enum,
     Trait,
     Impl,
+    /// `pub`: before what a module lets others use (`crate::package`).
+    Pub,
+    /// `use`: only in a file's first lines (`crate::module::header`),
+    /// which take it out before the parser sees the file.
+    Use,
+    /// `provide` and `interface`: a top-level block of a package file
+    /// (`crate::export`, which takes them out before the parser sees it).
+    Provide,
+    Interface,
     Match,
+    Await,
     Fn,
     If,
     Else,
@@ -41,6 +51,7 @@ pub enum Tok {
     For,
     In,
     Return,
+    Yield,
     Break,
     Continue,
     True,
@@ -112,7 +123,12 @@ impl fmt::Display for Tok {
             Tok::Enum => "enum",
             Tok::Trait => "trait",
             Tok::Impl => "impl",
+            Tok::Use => "use",
+            Tok::Pub => "pub",
+            Tok::Provide => "provide",
+            Tok::Interface => "interface",
             Tok::Match => "match",
+            Tok::Await => "await",
             Tok::Fn => "fn",
             Tok::If => "if",
             Tok::Else => "else",
@@ -120,6 +136,7 @@ impl fmt::Display for Tok {
             Tok::For => "for",
             Tok::In => "in",
             Tok::Return => "return",
+            Tok::Yield => "yield",
             Tok::Break => "break",
             Tok::Continue => "continue",
             Tok::True => "true",
@@ -175,30 +192,74 @@ impl fmt::Display for Tok {
     }
 }
 
+/// Where something is in the source: a line and a column, both from 1.
+/// The column counts characters, not bytes. Positions order by line,
+/// then column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Pos {
+    pub line: u32,
+    pub col: u32,
+}
+
+impl Pos {
+    pub const fn new(line: u32, col: u32) -> Pos {
+        Pos { line, col }
+    }
+
+    /// The start of `line`: for what is about a whole line.
+    pub const fn line(line: u32) -> Pos {
+        Pos { line, col: 1 }
+    }
+}
+
+impl Default for Pos {
+    fn default() -> Pos {
+        Pos::line(1)
+    }
+}
+
 /// A piece of an interpolated string.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
     Text(Rc<str>),
-    /// Code between braces, and the line it is on.
-    Code(Rc<str>, u32),
+    /// Code between braces, and where it starts.
+    Code(Rc<str>, Pos),
 }
 
-/// A token and where it starts: a byte offset and a line, from 1.
+/// A token and where it starts: a byte offset, and a line and a column
+/// (characters), from 1.
 #[derive(Debug, Clone)]
 pub struct Token {
     pub tok: Tok,
     pub pos: usize,
     pub line: u32,
+    pub col: u32,
+}
+
+impl Token {
+    /// Where it starts, as a line and a column.
+    pub fn at(&self) -> Pos {
+        Pos::new(self.line, self.col)
+    }
 }
 
 /// Why source text is not a program.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SyntaxError {
     pub line: u32,
+    /// The column, in characters, from 1.
+    pub col: u32,
     pub message: String,
     /// Whether the source just stopped too soon: more lines could finish
     /// it (an open bracket, a trailing operator).
     pub incomplete: bool,
+}
+
+impl SyntaxError {
+    /// Where it is.
+    pub fn at(&self) -> Pos {
+        Pos::new(self.line, self.col)
+    }
 }
 
 impl fmt::Display for SyntaxError {
@@ -207,27 +268,75 @@ impl fmt::Display for SyntaxError {
     }
 }
 
+/// The keyword `word`, if it is one.
+pub fn keyword(word: &str) -> Option<Tok> {
+    Some(match word {
+        "let" => Tok::Let,
+        "var" => Tok::Var,
+        "record" => Tok::Record,
+        "class" => Tok::Class,
+        "resource" => Tok::Resource,
+        "own" => Tok::Own,
+        "enum" => Tok::Enum,
+        "trait" => Tok::Trait,
+        "impl" => Tok::Impl,
+        "use" => Tok::Use,
+        "pub" => Tok::Pub,
+        "provide" => Tok::Provide,
+        "interface" => Tok::Interface,
+        "match" => Tok::Match,
+        "await" => Tok::Await,
+        "fn" => Tok::Fn,
+        "if" => Tok::If,
+        "else" => Tok::Else,
+        "while" => Tok::While,
+        "for" => Tok::For,
+        "in" => Tok::In,
+        "return" => Tok::Return,
+        "yield" => Tok::Yield,
+        "break" => Tok::Break,
+        "continue" => Tok::Continue,
+        "true" => Tok::True,
+        "false" => Tok::False,
+        "nil" => Tok::Nil,
+        _ => return None,
+    })
+}
+
 /// Split `source` into tokens, ending with [`Tok::Eof`].
 pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
+    lex_from(source, 1)
+}
+
+/// [`lex`], with `source`'s first line being number `line`.
+pub fn lex_from(source: &str, mut line: u32) -> Result<Vec<Token>, SyntaxError> {
     let bytes = source.as_bytes();
     let mut tokens: Vec<Token> = Vec::new();
     // The open brackets: newlines count inside braces and at the top only.
     let mut open: Vec<u8> = Vec::new();
-    let mut line = 1;
     let mut i = 0;
-    let error = |line, message: String| SyntaxError {
-        line,
+    // The column of `counted`, a byte offset on this line: each token's
+    // column counts on from the last one's.
+    let mut counted = 0;
+    let mut col = 1;
+    let error = |at: Pos, message: String| SyntaxError {
+        line: at.line,
+        col: at.col,
         message,
         incomplete: false,
     };
     while i < bytes.len() {
         let start = i;
         let c = bytes[i];
+        col += source[counted..start].chars().count() as u32;
+        counted = start;
+        let at = Pos::new(line, col);
         let push = |tokens: &mut Vec<Token>, tok| {
             tokens.push(Token {
                 tok,
                 pos: start,
                 line,
+                col: at.col,
             })
         };
         match c {
@@ -245,6 +354,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                     push(&mut tokens, Tok::Newline);
                 }
                 line += 1;
+                counted = i;
+                col = 1;
             }
             b' ' | b'\t' | b'\r' => i += 1,
             b'/' if bytes.get(i + 1) == Some(&b'/') => {
@@ -267,8 +378,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                 let n = u64::from_str_radix(&digits, radix).map_err(|e| {
                     let text = &source[start..i];
                     match e.kind() {
-                        std::num::IntErrorKind::PosOverflow => error(line, too_big(text)),
-                        _ => error(line, format!("bad number {text}")),
+                        std::num::IntErrorKind::PosOverflow => error(at, too_big(text)),
+                        _ => error(at, format!("bad number {text}")),
                     }
                 })?;
                 push(&mut tokens, Tok::Int(n));
@@ -292,10 +403,10 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                 let tok = if float {
                     Tok::Float(
                         text.parse()
-                            .map_err(|_| error(line, format!("bad number {text}")))?,
+                            .map_err(|_| error(at, format!("bad number {text}")))?,
                     )
                 } else {
-                    Tok::Int(text.parse().map_err(|_| error(line, too_big(&text)))?)
+                    Tok::Int(text.parse().map_err(|_| error(at, too_big(&text)))?)
                 };
                 push(&mut tokens, tok);
             }
@@ -305,12 +416,12 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                 let mut pieces = Vec::new();
                 loop {
                     let Some(ch) = source[i..].chars().next() else {
-                        return Err(error(line, "this string has no closing quote".into()));
+                        return Err(error(at, "this string has no closing quote".into()));
                     };
                     i += ch.len_utf8();
                     match ch {
                         '"' => break,
-                        '\n' => return Err(error(line, "this string has no closing quote".into())),
+                        '\n' => return Err(error(at, "this string has no closing quote".into())),
                         '{' if bytes.get(i) == Some(&b'{') => {
                             i += 1;
                             s.push('{');
@@ -320,28 +431,33 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                             s.push('}');
                         }
                         '}' => {
-                            return Err(error(line, "a } on its own in a string: write }} for one".into()));
+                            return Err(error(at, "a } on its own in a string: write }} for one".into()));
                         }
                         '{' => {
                             let end = code_end(source, i).ok_or_else(|| {
-                                error(line, "this string's { has no closing } on its line".into())
+                                error(at, "this string's { has no closing } on its line".into())
                             })?;
                             let code = source[i..end].trim();
+                            // Where the code starts: after the brace and
+                            // any spaces before it.
+                            let skipped = source[start..i].chars().count() + source[i..end].len()
+                                - source[i..end].trim_start().len();
+                            let code_at = Pos::new(line, col + skipped as u32);
                             if code.is_empty() {
                                 return Err(error(
-                                    line,
+                                    at,
                                     "{} in a string needs code in it: write {{ for a {".into(),
                                 ));
                             }
                             if !s.is_empty() {
                                 pieces.push(Piece::Text(std::mem::take(&mut s).into()));
                             }
-                            pieces.push(Piece::Code(code.into(), line));
+                            pieces.push(Piece::Code(code.into(), code_at));
                             i = end + 1;
                         }
                         '\\' => {
                             let escaped =
-                                escape(bytes.get(i)).ok_or_else(|| error(line, UNKNOWN_ESCAPE.into()))?;
+                                escape(bytes.get(i)).ok_or_else(|| error(at, UNKNOWN_ESCAPE.into()))?;
                             i += 1;
                             s.push(escaped);
                         }
@@ -360,17 +476,16 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
             b'\'' => {
                 // A character: `'a'`, `'\n'`, `'é'`.
                 i += 1;
-                let bad = |line| {
+                let bad = |at| {
                     error(
-                        line,
+                        at,
                         "a character is one character between quotes: 'a', '\\n' or '\\''".into(),
                     )
                 };
                 let ch = match source[i..].chars().next() {
                     Some('\\') => {
                         i += 1;
-                        let escaped =
-                            escape(bytes.get(i)).ok_or_else(|| error(line, UNKNOWN_ESCAPE.into()))?;
+                        let escaped = escape(bytes.get(i)).ok_or_else(|| error(at, UNKNOWN_ESCAPE.into()))?;
                         i += 1;
                         escaped
                     }
@@ -378,10 +493,10 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                         i += ch.len_utf8();
                         ch
                     }
-                    _ => return Err(bad(line)),
+                    _ => return Err(bad(at)),
                 };
                 if bytes.get(i) != Some(&b'\'') {
-                    return Err(bad(line));
+                    return Err(bad(at));
                 }
                 i += 1;
                 push(&mut tokens, Tok::Char(ch));
@@ -390,30 +505,14 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                let tok = match &source[start..i] {
-                    "let" => Tok::Let,
-                    "var" => Tok::Var,
-                    "record" => Tok::Record,
-                    "class" => Tok::Class,
-                    "resource" => Tok::Resource,
-                    "own" => Tok::Own,
-                    "enum" => Tok::Enum,
-                    "trait" => Tok::Trait,
-                    "impl" => Tok::Impl,
-                    "match" => Tok::Match,
-                    "fn" => Tok::Fn,
-                    "if" => Tok::If,
-                    "else" => Tok::Else,
-                    "while" => Tok::While,
-                    "for" => Tok::For,
-                    "in" => Tok::In,
-                    "return" => Tok::Return,
-                    "break" => Tok::Break,
-                    "continue" => Tok::Continue,
-                    "true" => Tok::True,
-                    "false" => Tok::False,
-                    "nil" => Tok::Nil,
-                    name => Tok::Ident(name.into()),
+                // Before a colon or after a dot, a name is a field's (or a
+                // parameter's), and can be any word: `{ provide: x }`.
+                let field = source[i..].trim_start_matches([' ', '\t']).starts_with(':')
+                    || matches!(tokens.last(), Some(Token { tok: Tok::Dot, .. }));
+                let word = &source[start..i];
+                let tok = match keyword(word) {
+                    Some(tok) if !field => tok,
+                    _ => Tok::Ident(word.into()),
                 };
                 push(&mut tokens, tok);
             }
@@ -469,7 +568,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                                 b'?' => Tok::Question,
                                 _ => {
                                     let ch = source[i..].chars().next().unwrap_or('?');
-                                    return Err(error(line, format!("unexpected character {ch:?}")));
+                                    return Err(error(at, format!("unexpected character {ch:?}")));
                                 }
                             };
                             (tok, 1)
@@ -490,10 +589,12 @@ pub fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
             }
         }
     }
+    col += source[counted..].chars().count() as u32;
     tokens.push(Token {
         tok: Tok::Eof,
         pos: source.len(),
         line,
+        col,
     });
     Ok(tokens)
 }
@@ -569,7 +670,7 @@ mod tests {
                 Tok::Char('\n'),
                 Tok::Char('\''),
                 Tok::Char('é'),
-                Tok::Interp(vec![Piece::Code("'}'".into(), 1)].into()),
+                Tok::Interp(vec![Piece::Code("'}'".into(), Pos::new(1, 21))].into()),
                 Tok::Eof
             ]
         );
@@ -635,7 +736,7 @@ mod tests {
 
     #[test]
     fn strings_with_code_in_them() {
-        let code = |s: &str| Piece::Code(s.into(), 1);
+        let code = |s: &str, col| Piece::Code(s.into(), Pos::new(1, col));
         let text = |s: &str| Piece::Text(s.into());
         assert_eq!(
             toks(r#""a {x + 1} b {xs.join("}}")}{{}}""#),
@@ -643,9 +744,9 @@ mod tests {
                 Tok::Interp(
                     [
                         text("a "),
-                        code("x + 1"),
+                        code("x + 1", 5),
                         text(" b "),
-                        code(r#"xs.join("}}")"#),
+                        code(r#"xs.join("}}")"#, 15),
                         text("{}")
                     ]
                     .into()
@@ -695,5 +796,22 @@ mod tests {
                 Tok::Eof
             ]
         );
+    }
+
+    #[test]
+    fn a_field_can_have_any_name() {
+        let name = |name: &str| Tok::Ident(name.into());
+        assert_eq!(
+            toks("use : x.provide"),
+            [
+                name("use"),
+                Tok::Colon,
+                name("x"),
+                Tok::Dot,
+                name("provide"),
+                Tok::Eof
+            ]
+        );
+        assert_eq!(toks("0..match"), [Tok::Int(0), Tok::DotDot, Tok::Match, Tok::Eof]);
     }
 }

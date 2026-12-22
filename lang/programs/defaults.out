@@ -1,0 +1,10 @@
+Style { size: 12, scale: -1.5, small: 255, name: "plain", align: End(3), tags: ["a", "b"], next: None, pair: (1, true) }
+Style { size: 3, scale: -1.5, small: 255, name: "big", align: End(3), tags: ["a", "b"], next: None, pair: (1, true) }
+Style { size: 4, scale: -1.5, small: 7, name: "plain", align: End(3), tags: ["a", "b"], next: None, pair: (1, true) }
+Page { title: "t", style: Style { size: 20, scale: -1.5, small: 255, name: "plain", align: End(3), tags: ["a", "b"], next: None, pair: (1, true) }, border: Border { width: 1 } }
+[1] []
+Many { items: [], first: Some("x") }
+Many { items: [], first: None }
+Many { items: [1.5], first: None }
+Rule { use: "x", match: true, for: [2] } x true 1
+2 Border { width: 1 } 3

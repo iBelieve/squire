@@ -10,6 +10,23 @@ interface types {
     square(u64),
     named(string),
     dot,
+    /// In Squire a case with named fields, `Slab { wide: ..., ... }`: the
+    /// record's name says so (its enum's and its case's).
+    slab(shape-slab),
+    /// These have the names of a type here and a built-in one, so in
+    /// Squire they just hold their records.
+    small(shape-small),
+    %list(shape-list),
+  }
+
+  record shape-small { side: u16 }
+  record shape-list { sides: list<u8> }
+
+  record shape-slab {
+    wide: u32,
+    tall: u8,
+    note: option<string>,
+    area: f64,
   }
 
   record small {
@@ -103,4 +120,41 @@ world drops {
 world quiet {
   import host;
   export api;
+}
+
+/// Something an import has to say what it is for.
+///
+/// needs-id: test:gadget
+interface gadget {
+  poke: func();
+}
+
+/// It does not say.
+world no-id {
+  import gadget;
+}
+
+/// It does.
+world with-id {
+  @external-id("test:gadget")
+  import gadget;
+}
+
+interface waiter {
+  /// Gives `n` back, after waiting (or not) for something outside.
+  wait: async func(n: u32) -> u32;
+}
+
+interface tasker {
+  /// Runs tasks, which wait on `waiter` and yield to each other.
+  both: async func(n: u32) -> u32;
+  /// Fails in one of its tasks.
+  fails: async func() -> u32;
+}
+
+/// Async functions: tasks in an export call (`tasks.sq`).
+world tasks {
+  import console;
+  import waiter;
+  export tasker;
 }

@@ -13,7 +13,7 @@ use super::ints;
 use super::{Compiler, Lowered, reference, rt};
 use crate::ast::BinOp;
 use crate::types::{Ty, Width};
-use wasm_encoder::{BlockType, Instruction as I, ValType};
+use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 type Gen = Result<(), String>;
 
@@ -68,6 +68,14 @@ fn show_all(f: &mut FnGen, c: &mut Compiler, tys: &[Ty]) -> Gen {
     Ok(())
 }
 
+pub fn yield_now(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], ret: &Ty) -> Gen {
+    f.yield_now(c, tys, ret)
+}
+
+pub fn at_once(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], ret: &Ty) -> Gen {
+    f.at_once(c, tys, ret)
+}
+
 pub fn print(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     show_all(f, c, tys)?;
     f.emit(I::Call(rt::func::print));
@@ -96,6 +104,23 @@ pub fn assert(f: &mut FnGen, c: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
     f.close();
     let _ = c;
     f.emit(I::I32Const(0));
+    Ok(())
+}
+
+pub fn hash(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    let value = store(f, c, tys)[0];
+    f.emit(I::I64Const(0));
+    f.emit(I::LocalGet(value));
+    f.hash(c, &tys[0])
+}
+
+/// `todo()` or `todo(note)`: fail, as code not written yet. Nothing
+/// after it runs, so the stack holds whatever its type is.
+pub fn todo(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    if tys.is_empty() {
+        f.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)));
+    }
+    f.emit(I::Call(rt::func::fail_todo));
     Ok(())
 }
 
@@ -309,6 +334,7 @@ pub fn sort(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &**item {
         Ty::Float => f.emit(I::Call(rt::func::sort_float)),
         Ty::Str => f.emit(I::Call(rt::func::sort_str)),
+        Ty::Char => f.emit(I::Call(rt::func::sort_char)),
         Ty::Sized(Width::U64) => {
             let sort = helpers::sort_u64(c);
             f.emit(I::Call(sort));
@@ -424,7 +450,7 @@ pub fn utf8(f: &mut FnGen, c: &mut Compiler, _: &[Ty], result: &Ty) -> Gen {
     let Lowered::Enum { base, cases } = c.lower(result) else {
         return Err("utf8 gives an Option".into());
     };
-    let Some((some, _)) = cases[0].1 else {
+    let Some(some) = &cases[0].1 else {
         return Err("utf8 gives an Option".into());
     };
     let s = f.local(reference(rt::ty::bytes));
@@ -437,7 +463,7 @@ pub fn utf8(f: &mut FnGen, c: &mut Compiler, _: &[Ty], result: &Ty) -> Gen {
     f.emit(I::Else);
     f.emit(I::I32Const(0));
     f.emit(I::LocalGet(s));
-    f.emit(I::StructNew(some));
+    f.emit(I::StructNew(some.ty));
     f.close();
     Ok(())
 }

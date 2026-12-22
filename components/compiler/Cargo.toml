@@ -14,17 +14,20 @@ squire-engine = { workspace = true, features = ["compiler"] }
 # squire-engine turns on concurrency support, which brings Wasmtime's runtime
 # along; on wasm32 that runtime only links with the platform hooks in
 # src/runtime_hooks.rs, which need `custom-virtual-memory`.
-wasmtime = { workspace = true, features = ["cranelift", "winch", "custom-virtual-memory"] }
+wasmtime = { workspace = true, features = ["cranelift", "winch", "pulley", "custom-virtual-memory"] }
 wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
 # To switch off Cranelift's pass timing, which reads a clock that
 # wasm32-unknown-unknown does not have, and to build both compilers' aarch64
 # backends (the device's), which Wasmtime leaves to its `all-arch` feature.
 # Only aarch64: other hosts' `mkimage run` uses Pulley. Keep both in step
 # with Wasmtime's.
-cranelift-codegen = { version = "=0.138.1", default-features = false, features = ["arm64"] }
-winch-codegen = { version = "=51.0.1", default-features = false, features = ["arm64"] }
+cranelift-codegen = { version = "=0.139.0", default-features = false, features = ["arm64"] }
+winch-codegen = { version = "=52.0.0", default-features = false, features = ["arm64"] }
 # Composing components (fused links between them), on the device.
 wac-graph = "0.12.1"
+# Keeping what the composed components' imports are for (src/ids.rs).
+wasm-encoder = { workspace = true, features = ["wasmparser", "component-model"] }
+wasmparser.workspace = true
 
 [dev-dependencies]
 wat = "1"

@@ -9,3 +9,8 @@ Counter { name: "clicks", count: 5 } Counter { name: "taps", count: 3 } 5 clicks
 [10, 7, 3] text 10 and 4 {braces}
 ---
 error: assert: one is not more than two
+---
+before
+error: todo: split 2 ways
+---
+error: todo: not written yet

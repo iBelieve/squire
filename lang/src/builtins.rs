@@ -4,11 +4,12 @@
 //! `lang/programs` must call each with every kind of argument its type
 //! rule takes, and run the same both ways (`compile::tests`).
 
+use crate::auto_traits::Auto;
 use crate::check::Checker;
 use crate::compile::builtins as compiled;
 use crate::interp::{Interp, range_len};
 use crate::types::{Ty, Width};
-use crate::value::{Held, Value};
+use crate::value::{Held, Value, float_plain, hash, quote};
 
 /// A built-in function.
 ///
@@ -30,7 +31,7 @@ pub struct Builtin {
     pub doc: &'static str,
     /// Its type rule: the argument types to the result type.
     pub check: fn(&mut Checker, &[Ty]) -> Result<Ty, String>,
-    pub run: fn(&mut Interp, Vec<Value>) -> Result<Value, String>,
+    pub run: fn(&Interp, Vec<Value>) -> Result<Value, String>,
     /// How the compiler compiles a call of it (`compile::builtins`): every
     /// built-in has all three, so the interpreter and the compiler cannot
     /// differ in which there are.
@@ -55,6 +56,18 @@ impl Builtin {
 
 pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
+}
+
+/// How many arguments the built-in function `name` takes where it is
+/// passed as a value (`xs.iter().map(u32)`), if it can be: not a method,
+/// nor one that is only for the call written with it.
+pub fn arity_as_value(name: &str) -> Option<usize> {
+    let builtin = find(name).filter(|b| !b.method)?;
+    match builtin.name {
+        "min" | "max" => Some(2),
+        "drop" | "assert" | "todo" | "yield_now" | "at_once" => None,
+        _ => Some(1),
+    }
 }
 
 /// Built-in functions that change the place their first argument names
@@ -297,6 +310,7 @@ pub const BUILTINS: &[Builtin] = &[
             let Value::List(items) = &args[0] else {
                 return Err("bad argument".into());
             };
+            items.changeable()?;
             let mut items = items.borrow_mut();
             Interp::check_len(items.len() + 1)?;
             items.push(item);
@@ -344,7 +358,10 @@ pub const BUILTINS: &[Builtin] = &[
             Ok(item)
         },
         run: |_, args| match &args[0] {
-            Value::List(items) => items.borrow_mut().pop().ok_or_else(|| "the list is empty".into()),
+            Value::List(items) => {
+                items.changeable()?;
+                items.borrow_mut().pop().ok_or_else(|| "the list is empty".into())
+            }
             Value::Bytes(bytes) => match bytes.borrow_mut().pop() {
                 Some(byte) => Ok(Value::of_bits(Width::U8, byte.into())),
                 None => Err("the Bytes are empty".into()),
@@ -408,12 +425,10 @@ pub const BUILTINS: &[Builtin] = &[
             Value::Int(n) => Ok(Value::Int(*n)),
             Value::Sized(..) | Value::Char(_) => convert(&args[0], Width::S64),
             Value::Float(x) if x.is_finite() && x.abs() < 9.2e18 => Ok(Value::Int(*x as i64)),
-            Value::Float(x) => Err(format!("{x} does not fit in an Int")),
-            Value::Str(s) => s
-                .trim()
-                .parse()
+            Value::Float(x) => Err(format!("{} does not fit in an Int", float_plain(*x))),
+            Value::Str(s) => crate::text::parse_int(s.as_bytes())
                 .map(Value::Int)
-                .map_err(|_| format!("{s:?} is not an Int")),
+                .ok_or_else(|| format!("{} is not an Int", quote(s))),
             _ => Err("bad argument".into()),
         },
     },
@@ -435,11 +450,9 @@ pub const BUILTINS: &[Builtin] = &[
             Value::Int(n) => Ok(Value::Float(*n as f64)),
             Value::Sized(width, bits) => Ok(Value::Float(width.value(*bits) as f64)),
             Value::Float(x) => Ok(Value::Float(*x)),
-            Value::Str(s) => s
-                .trim()
-                .parse()
+            Value::Str(s) => crate::text::parse_float(s.as_bytes())
                 .map(Value::Float)
-                .map_err(|_| format!("{s:?} is not a Float")),
+                .ok_or_else(|| format!("{} is not a Float", quote(s))),
             _ => Err("bad argument".into()),
         },
     },
@@ -516,7 +529,7 @@ pub const BUILTINS: &[Builtin] = &[
         walks: false,
         method: false,
         compile: compiled::min,
-        doc: "min(a, b)           the smaller of two integers, Floats or Strs",
+        doc: "min(a, b)           the smaller of two integers, Floats, Chars or Strs",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, true)),
     },
@@ -525,7 +538,7 @@ pub const BUILTINS: &[Builtin] = &[
         walks: false,
         method: false,
         compile: compiled::max,
-        doc: "max(a, b)           the larger of two integers, Floats or Strs",
+        doc: "max(a, b)           the larger of two integers, Floats, Chars or Strs",
         check: |c, args| ordered_pair(c, args),
         run: |_, args| Ok(pick(args, false)),
     },
@@ -550,14 +563,15 @@ pub const BUILTINS: &[Builtin] = &[
         walks: true,
         method: true,
         compile: compiled::sort,
-        doc: "xs.sort() -> List   a sorted copy of a list of integers, Floats or Strs",
+        doc: "xs.sort() -> List   a sorted copy of a list of integers, Floats, Chars or Strs",
         check: |c, args| {
             arity(args, 1)?;
             let item = c.fresh();
             c.want(&args[0], &Ty::list(item.clone()), "the argument")?;
             match c.resolve(&item) {
                 _ if c.is_integer(&item) => Ok(args[0].clone()),
-                Ty::Float | Ty::Str => Ok(args[0].clone()),
+                ty if c.is_ordered(&ty) => Ok(args[0].clone()),
+                ty @ Ty::Param(_) => c.require(&ty, Auto::Ord).map(|()| args[0].clone()),
                 Ty::Var(_) => Err("cannot tell what the list holds: add a type".into()),
                 ty => Err(format!("cannot sort {}s", c.display(&ty))),
             }
@@ -572,6 +586,7 @@ pub const BUILTINS: &[Builtin] = &[
                 (Value::Sized(..), Value::Sized(..)) => a.int().map(|i| i.1).cmp(&b.int().map(|i| i.1)),
                 (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
                 (Value::Str(a), Value::Str(b)) => a.cmp(b),
+                (Value::Char(a), Value::Char(b)) => a.cmp(b),
                 _ => std::cmp::Ordering::Equal,
             });
             Ok(Value::list(items))
@@ -579,7 +594,8 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "slice",
-        walks: true,
+        // It charges for the part it copies, not the whole list.
+        walks: false,
         method: true,
         compile: compiled::slice,
         doc: "xs.slice(start, end)   items start to end (not included) of a list or Bytes",
@@ -593,11 +609,15 @@ pub const BUILTINS: &[Builtin] = &[
                 ty => Err(format!("takes a list or Bytes, not {}", c.display(&ty))),
             }
         },
-        run: |_, args| {
+        run: |interp, args| {
             let (Value::Int(start), Value::Int(end)) = (&args[1], &args[2]) else {
                 return Err("bad arguments".into());
             };
-            let bounds = |len: usize| within(*start, *end, len);
+            let bounds = |len: usize| {
+                let (start, end) = within(*start, *end, len)?;
+                interp.charge_builtin(end - start)?;
+                Ok::<_, String>((start, end))
+            };
             match &args[0] {
                 Value::List(items) => {
                     let items = items.borrow();
@@ -629,6 +649,63 @@ pub const BUILTINS: &[Builtin] = &[
             (Value::Bool(true), _) => Ok(Value::Nil),
             (_, why) => Err(why.display()),
         },
+    },
+    Builtin {
+        name: "todo",
+        walks: false,
+        method: false,
+        compile: compiled::todo,
+        doc: "todo() or todo(note: Str)   code not written yet: fits any type and fails when it runs; squire check lists it, and CI refuses it",
+        check: |c, args| {
+            if args.len() > 1 {
+                return Err(format!("takes a note or nothing, not {} arguments", args.len()));
+            }
+            if let Some(note) = args.first() {
+                c.want(note, &Ty::Str, "the note")?;
+            }
+            Ok(c.note_todo())
+        },
+        run: |_, args| match args.first() {
+            Some(note) => Err(note.display()),
+            None => Err("not written yet".into()),
+        },
+    },
+    Builtin {
+        name: "yield_now",
+        walks: false,
+        method: false,
+        compile: compiled::yield_now,
+        doc: "yield_now()         let the other tasks waiting to run run first (it suspends: await yield_now())",
+        check: |c, args| {
+            arity(args, 0)?;
+            c.suspends_here("yield_now")?;
+            Ok(Ty::Nil)
+        },
+        // The interpreter's scheduler runs it (`interp::Interp::yield_now`).
+        run: |_, _| Err("runs only in a task".into()),
+    },
+    Builtin {
+        name: "at_once",
+        walks: false,
+        method: false,
+        compile: compiled::at_once,
+        doc: "at_once(fs) -> List<T>  run the functions fs at once, for their results in order: each runs until it first waits, in turn, then all wait for the slowest (await it if any can suspend)",
+        check: |c, args| {
+            arity(args, 1)?;
+            let result = c.fresh();
+            let task = c.fresh_fn(vec![], result.clone());
+            c.want(&args[0], &Ty::list(task.clone()), "the functions")?;
+            if c.affine(&result) {
+                return Err(format!(
+                    "the functions give back {}, a resource: at_once cannot hold them (not yet)",
+                    c.display(&result)
+                ));
+            }
+            c.calls(&task, "at_once")?;
+            Ok(Ty::list(result))
+        },
+        // The interpreter's scheduler runs it (`interp::Interp::at_once`).
+        run: |_, _| Err("runs only in a task".into()),
     },
     Builtin {
         name: "u8",
@@ -809,6 +886,27 @@ pub const BUILTINS: &[Builtin] = &[
                 Ok(Value::str(&text))
             }
             _ => Err("bad argument".into()),
+        },
+    },
+    Builtin {
+        name: "hash",
+        walks: false,
+        method: true,
+        compile: compiled::hash,
+        doc: "x.hash() -> Int     a number that is the same for equal values: what a Map finds its keys by",
+        check: |c, args| {
+            arity(args, 1)?;
+            if let Ty::Var(_) = c.resolve(&args[0]) {
+                return Err("cannot tell the type of this: add a type".into());
+            }
+            c.require(&args[0], Auto::Hash)?;
+            Ok(Ty::Int)
+        },
+        run: |interp, args| {
+            let mut work = 0;
+            let hash = hash(&args[0], &mut work)?;
+            interp.charge_builtin(work)?;
+            Ok(Value::Int(hash))
         },
     },
     Builtin {
@@ -1139,8 +1237,12 @@ fn ordered_pair(c: &mut Checker, args: &[Ty]) -> Result<Ty, String> {
     c.want(&args[1], &args[0], "the second argument")?;
     match c.resolve(&args[0]) {
         _ if c.is_integer(&args[0]) => Ok(args[0].clone()),
-        ty @ (Ty::Float | Ty::Str) => Ok(ty),
-        ty => Err(format!("takes integers, Floats or Strs, not {}", c.display(&ty))),
+        ty if c.is_ordered(&ty) => Ok(ty),
+        ty @ Ty::Param(_) => c.require(&ty, Auto::Ord).map(|()| ty),
+        ty => Err(format!(
+            "takes integers, Floats, Chars or Strs, not {}",
+            c.display(&ty)
+        )),
     }
 }
 
@@ -1153,6 +1255,7 @@ fn pick(mut args: Vec<Value>, smaller: bool) -> Value {
         (Value::Sized(..), Value::Sized(..)) => a.int().map(|i| i.1) <= b.int().map(|i| i.1),
         (Value::Float(x), Value::Float(y)) => x <= y,
         (Value::Str(x), Value::Str(y)) => x <= y,
+        (Value::Char(x), Value::Char(y)) => x <= y,
         _ => true,
     };
     if less == smaller { a } else { b }

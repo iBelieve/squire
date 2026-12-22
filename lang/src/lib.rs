@@ -18,20 +18,52 @@
 //! from hanging the shell; if the component traps anyway, the kernel
 //! restarts it and the shell opens a new session.
 //!
-//! The same interpreter also runs a Squire file as a component of its own
-//! ([`module`]): `lang/runtime` builds it without the REPL (feature
-//! `repl` off), and `squire-mkimage` packs a file into it.
+//! Squire has no `async fn`: the checker works out which functions can
+//! suspend ([`effects`]), and a function type says so (`fn(), suspends`).
+//! A call that can suspend must be marked, `await f(x)`, and an `await`
+//! with nothing that can suspend after it is an error, so the code shows
+//! every place other tasks may run. A generic function marks its calls of
+//! what it is passed (`await f(x)` in `map`), which suspend only when
+//! that does. `yield_now()` suspends; `at_once(fs)` runs a list of
+//! closures as tasks, each until it is done or suspends, in turn, and
+//! gives their results in order; a world's async import suspends too. The
+//! interpreter evaluates with Rust futures, and the compiler makes only
+//! the functions that can suspend resumable ([`compile`]'s `suspend`). A
+//! world's async export may suspend; its sync exports and its top-level
+//! code may not.
+//!
+//! A Squire file that names a WIT world, that starts with `use` lines
+//! naming the interfaces it imports, or that is a package file defining its
+//! contracts and serving them in Squire ([`export`]), is a component of
+//! its own:
+//! `squire-mkimage` compiles it ([`compile::world_module`]), and
+//! [`module`] runs it in the interpreter, the reference the compiled glue
+//! is tested against.
+//!
+//! A program can be a folder of files, its modules, and use libraries:
+//! see [`package`]. Its records also say what a data file (`.sqd`) holds:
+//! see [`data`].
 
 pub mod abi;
 pub mod ast;
+pub mod auto_traits;
 pub mod builtins;
 pub mod check;
 pub mod compile;
+pub mod data;
+pub mod diag;
+pub mod dupes;
+pub mod effects;
+pub mod export;
 pub mod interp;
 pub mod lexer;
 pub mod module;
+pub mod package;
 pub mod parser;
 pub mod session;
+/// Numbers and strings as text, shared with compiled programs' runtime.
+#[path = "../rt/text.rs"]
+pub mod text;
 pub mod types;
 pub mod value;
 #[cfg(any(test, feature = "wit"))]
@@ -93,3 +125,5 @@ export!(Lang);
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod text_tests;

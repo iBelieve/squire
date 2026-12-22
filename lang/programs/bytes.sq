@@ -1,5 +1,5 @@
 // Bytes: making them, reading and writing numbers, and what fails.
-let b = bytes("héllo")
+var b = bytes("héllo")
 print(b, b.len(), b[1], b.utf8(), bytes([u8(255)]).utf8(), b.hex(), bytes(0).hex())
 print(bytes(3), bytes([u8(1), 2, 255]), bytes(b) == b, bytes(b) != bytes("x"), list(b))
 b.push(33)
@@ -10,12 +10,12 @@ b[2] <<= 1
 for x in b.slice(0, 3) {
     print(x)
 }
-let n = bytes(8)
+var n = bytes(8)
 n.set_be(0, u16(258))
 n.set_le(2, u32(16909060))
 n.set_be(4, s16(-2))
 print(n, n.u16_be(0), n.u16_le(0), n.u32_le(2), n.u32_be(4), n.u64_be(0), n.u64_le(0))
-let all = bytes(64)
+var all = bytes(64)
 all.set_be(0, u8(1))
 all.set_le(1, u8(2))
 all.set_be(2, u16(772))
@@ -34,7 +34,7 @@ all.set_be(44, int(-5))
 all.set_le(52, int(-5))
 print(all)
 print(all.u16_be(2), all.u16_le(4), all.u32_be(6), all.u32_le(10), all.u64_be(14), all.u64_le(22), all.u64_be(44), all.u64_le(52))
-print(b.len(), b.hex(), str(b), [b], "{b}")
+print(b.len(), b.hex(), str(b), [bytes(b)], "{b}")
 let header = bytes([u8(0x12), 0x34, 0x00, 0x35, 0x00, 0x1c, 0xab, 0xcd])
 print("ports", header.u16_be(0), header.u16_be(2), "length", header.u16_be(4), "checksum", header.u16_be(6).hex())
 ---
@@ -56,18 +56,18 @@ print(bytes(2000000))
 ---
 print(bytes(3)[3])
 ---
-let b = bytes(3)
+var b = bytes(3)
 b[-1] = 1
 ---
 print(bytes(3).slice(2, 5))
 ---
 print(bytes(3).slice(2, 1))
 ---
-let b = bytes(3)
+var b = bytes(3)
 b[0] = 255
 b[0] += 1
 ---
-let big = bytes(1048576)
+var big = bytes(1048576)
 big.push(1)
 ---
 print(bytes(600000) + bytes(600000))

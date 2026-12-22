@@ -1,605 +1,290 @@
-//! Squire files as components: a `.sq` file in the image becomes a
-//! component of the WIT world its first line names (see `lang::module`).
-//!
-//! By default the file is compiled (`lang::compile::world_module`, by way
-//! of `lang::wit`): the component is the file's own WebAssembly GC code
-//! and the compiler's runtime, with no interpreter in it.
-//!
-//! With `--squire-interpreter`, the component is instead the Squire
-//! interpreter's core module (`lang/runtime`, built for WebAssembly) with
-//! the file packed in: this turns the world into a
-//! `lang::module::Descriptor` and checks the file against it, so a file
-//! that does not type-check never makes an image; then it rewrites the
-//! core module, adding
-//!
-//! - the descriptor, as a passive data segment that `descriptor_read`
-//!   copies out (`descriptor_len` gives its length);
-//! - an import for each function the world imports, and `call`, which
-//!   calls one of them with its core parameters taken from the runtime's
-//!   slots, and puts its result in slot 0;
-//! - an export for each function the world exports, named as
-//!   `wit-component` expects (`squire:todo/todos@0.1.0#add`), which puts
-//!   its core parameters in the slots, calls `squire_export` with its
-//!   index and returns slot 0; and its post-return function, which calls
-//!   `squire_post`.
-//!
-//! The runtime's three `squire:module` imports become those functions, so
-//! the module imports only what the world does. Then the world goes in as
-//! a `component-type` section and `wit-component` makes the component, as
-//! for any other core module. All of this is packaging, not compilation:
-//! the device compiles the component like any other.
+//! Squire files as components: a `.sq` file in the image, or a package
+//! (a folder of them, see `lang::package`), becomes a
+//! component of the WIT world its first line names, or, for a file that
+//! starts with `use` lines, of the console app's world plus the
+//! interfaces they name (see `lang::module`).
+//! It is checked against the world, so a file that does not type-check
+//! never makes an image, and compiled (`lang::compile::world_module`, by
+//! way of `lang::wit`): the component is the file's own WebAssembly GC
+//! code and the compiler's runtime, with no interpreter in it.
 
-use lang::abi::{Abi, Core};
-use lang::module::{CoreNames, Descriptor, Func, Module};
-use std::borrow::Cow;
-use std::collections::HashMap;
+use lang::package::Source;
 use std::fs;
-use std::path::Path;
-use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
-use wasm_encoder::{
-    CodeSection, DataCountSection, DataSection, ElementSection, EntityType, ExportKind, ExportSection,
-    Function, FunctionSection, GlobalSection, ImportSection, Instruction, MemArg, MemorySection,
-    StartSection, TableSection, TypeSection, ValType,
-};
-use wasmparser::{Payload, TypeRef};
+use std::path::{Path, PathBuf};
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
-/// The component for the Squire file `file`, compiled, with the WIT files
-/// in `wit_dir`.
+/// The Squire file or package at `path`, read.
+pub fn load(path: &Path) -> Result<Source> {
+    Source::load(path).map_err(Error::msg)
+}
+
+/// The component for the Squire file or package `file`, compiled, with the
+/// WIT files in `wit_dir`.
 pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
-    let source = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    lang::wit::component(&source, wit_dir).map_err(|e| Error::msg(format!("{}: {e}", file.display())))
+    lang::wit::component(load(file)?, wit_dir).map_err(|e| Error::msg(format!("{}: {e}", file.display())))
 }
 
-/// The runtime's imports that this replaces.
-const RUNTIME_MODULE: &str = "squire:module";
-
-/// The component for the Squire file `file`, made with the interpreter's
-/// core module `runtime` and the WIT files in `wit_dir`.
-pub fn interpreted(file: &Path, runtime: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
-    let source = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let what = |e: String| Error::msg(format!("{}: {e}", file.display()));
-    let (resolve, world, desc, names) = lang::wit::world(&source, wit_dir).map_err(what)?;
-    Module::check(&desc).map_err(what)?;
-    let runtime = fs::read(runtime).with_context(|| format!("reading {}", runtime.display()))?;
-    let core = rewrite(&runtime, &desc, &names).with_context(|| format!("packing {}", file.display()))?;
-    lang::wit::componentize(core, &resolve, world).map_err(what)
-}
-
-fn val_type(core: Core) -> ValType {
-    match core {
-        Core::I32 => ValType::I32,
-        Core::I64 => ValType::I64,
-        Core::F32 => ValType::F32,
-        Core::F64 => ValType::F64,
+/// In CI (`lang::diag::in_ci`), fail if the Squire file `file`, which
+/// goes in the image as source (for the shell's `squire build`), has a
+/// `todo()` in it, so none ships; a file compiled to a component is
+/// refused by `lang::compile` itself.
+pub fn refuse_todos(file: &Path, wit_dir: Option<&Path>) -> Result<()> {
+    if !lang::diag::in_ci() {
+        return Ok(());
     }
-}
-
-/// A function's core signature, lowered (imports) or lifted (exports):
-/// parameters and results.
-fn core_signature(abi: Abi, func: &Func, lowered: bool) -> (Vec<Core>, Vec<Core>) {
-    let (mut params, _) = abi.flat_params(&func.params);
-    let (results, in_memory) = abi.flat_results(func.result.as_ref());
-    if lowered && in_memory {
-        // The caller passes where the result goes.
-        params.push(Core::I32);
-        return (params, Vec::new());
+    let source = load(file)?;
+    if let Some(&line) = todos(&source, wit_dir).first() {
+        let (path, line) = source.place_line(line);
+        bail!("{path}:{line}: {} (CI refuses it)", lang::diag::TODO_MESSAGE);
     }
-    (params, results)
+    Ok(())
 }
 
-fn slot(index: usize) -> MemArg {
-    MemArg {
-        offset: 8 * index as u64,
-        align: 3,
-        target: wasm_encoder::MemArgTarget::Memory(0),
-        ordering: None,
-    }
-}
-
-/// Load slot `index` (its address on the stack) as a `core` value.
-fn load_slot(f: &mut Function, index: usize, core: Core) {
-    match core {
-        Core::I32 => f
-            .instruction(&Instruction::I64Load(slot(index)))
-            .instruction(&Instruction::I32WrapI64),
-        Core::I64 => f.instruction(&Instruction::I64Load(slot(index))),
-        Core::F32 => f.instruction(&Instruction::F32Load(MemArg {
-            align: 2,
-            ..slot(index)
-        })),
-        Core::F64 => f.instruction(&Instruction::F64Load(slot(index))),
+/// The lines of the `todo()`s in the Squire file `source`: a program, or
+/// a component's file if its WIT is in `wit_dir`.
+fn todos(source: &Source, wit_dir: Option<&Path>) -> Vec<u32> {
+    let found = match (source.header(), wit_dir) {
+        (Ok(lang::module::Header::Program), _) => lang::diag::check_program(source),
+        (Ok(_), Some(wit)) => lang::wit::diagnostics(source, wit).unwrap_or_default(),
+        _ => Vec::new(),
     };
+    found
+        .iter()
+        .filter(|d| d.code == "todo")
+        .map(|d| d.line)
+        .collect()
 }
 
-/// Store a `core` value (address and value on the stack) in slot `index`,
-/// zero-extended to 64 bits.
-fn store_slot(f: &mut Function, index: usize, core: Core) {
-    match core {
-        Core::I32 => f.instruction(&Instruction::I64ExtendI32U),
-        Core::I64 => f,
-        Core::F32 => f
-            .instruction(&Instruction::I32ReinterpretF32)
-            .instruction(&Instruction::I64ExtendI32U),
-        Core::F64 => f.instruction(&Instruction::I64ReinterpretF64),
+/// Write the WIT package of each Squire file or package in `files`, and in
+/// the folders among them, that defines a contract (an `interface` or `provide Name` block) to
+/// `<wit_dir>/gen/NAMESPACE-NAME.wit`, or with `check`, fail if a file there is not
+/// what would be written, or is generated for no package file of `files`.
+pub fn wit(wit_dir: &Path, files: &[PathBuf], check: bool) -> Result<()> {
+    wit_in(Path::new("."), wit_dir, files, check)
+}
+
+/// [`wit`], with the paths relative to `root` (and shown as given).
+fn wit_in(root: &Path, wit_dir: &Path, files: &[PathBuf], check: bool) -> Result<()> {
+    let wit_dir = &match root == Path::new(".") {
+        true => wit_dir.to_path_buf(),
+        false => root.join(wit_dir),
     };
-    f.instruction(&Instruction::I64Store(slot(index)));
-}
-
-/// Remaps function indices: old imports kept, old imports replaced by new
-/// functions, and old functions after the new imports.
-struct Remap {
-    map: Vec<u32>,
-}
-
-impl Reencode for Remap {
-    type Error = std::convert::Infallible;
-
-    fn function_index(&mut self, func: u32) -> Result<u32, wasm_encoder::reencode::Error<Self::Error>> {
-        Ok(self.map[func as usize])
-    }
-}
-
-/// The runtime core module with the descriptor, the world's imports and
-/// exports, and their glue (see the module docs).
-fn rewrite(runtime: &[u8], desc: &Descriptor, names: &CoreNames) -> Result<Vec<u8>> {
-    let abi = Abi { defs: &desc.types };
-    let payloads: Vec<Payload> = wasmparser::Parser::new(0)
-        .parse_all(runtime)
-        .collect::<Result<_, _>>()
-        .map_err(|e| Error::msg(format!("{e}")))?;
-
-    // First pass: what the module has.
-    let mut type_count = 0u32;
-    let mut imports: Vec<wasmparser::Import> = Vec::new();
-    let mut defined = 0u32;
-    let mut data_count = 0u32;
-    let mut exports: HashMap<String, u32> = HashMap::new();
-    for payload in &payloads {
-        match payload {
-            Payload::TypeSection(s) => {
-                for group in s.clone() {
-                    type_count += group?.types().len() as u32;
-                }
-            }
-            Payload::ImportSection(s) => {
-                for import in s.clone().into_imports() {
-                    imports.push(import?);
-                }
-            }
-            Payload::FunctionSection(s) => defined = s.count(),
-            Payload::DataSection(s) => data_count = s.count(),
-            Payload::ExportSection(s) => {
-                for export in s.clone() {
-                    let export = export?;
-                    if export.kind == wasmparser::ExternalKind::Func {
-                        exports.insert(export.name.to_string(), export.index);
-                    }
-                }
-            }
-            _ => {}
+    let gen_dir = wit_dir.join("gen");
+    let mut wanted = Vec::new();
+    let mut programs = Vec::new();
+    for file in files {
+        let path = root.join(file);
+        match path.is_dir() {
+            true => programs.extend(lang::package::sources(&path, &|_| false).map_err(Error::msg)?),
+            false => programs.push(path),
         }
     }
-    let kept: Vec<&wasmparser::Import> = imports.iter().filter(|i| i.module != RUNTIME_MODULE).collect();
-    let kept_funcs = kept.iter().filter(|i| matches!(i.ty, TypeRef::Func(_))).count() as u32;
-    let new_imported = kept_funcs + desc.imports.len() as u32;
-    // The new functions, after the old ones.
-    let base = new_imported + defined;
-    let (call_fn, len_fn, read_fn) = (base, base + 1, base + 2);
-    let glue_fn = |export: usize| base + 3 + 2 * export as u32;
-
-    let mut map = Vec::new();
-    let mut kept_index = 0;
-    for import in &imports {
-        if let TypeRef::Func(_) = import.ty {
-            map.push(match (import.module, import.name) {
-                (RUNTIME_MODULE, "call") => call_fn,
-                (RUNTIME_MODULE, "descriptor_len") => len_fn,
-                (RUNTIME_MODULE, "descriptor_read") => read_fn,
-                (RUNTIME_MODULE, name) => bail!("the runtime imports {name}, which is not glue"),
-                _ => {
-                    kept_index += 1;
-                    kept_index - 1
-                }
-            });
+    programs.sort();
+    let mut packages = Vec::new();
+    for path in &programs {
+        // As given, for the generated file's header.
+        let shown = path.strip_prefix(root).unwrap_or(path).display().to_string();
+        let source = load(path)?;
+        let at = |e: String| Error::msg(format!("{shown}: {}", source.locate(e)));
+        if let lang::module::Header::Package(package, _) = source.header().map_err(at)? {
+            let needs = lang::wit::needs(&source).map_err(at)?;
+            packages.push((shown, source, package, needs));
         }
     }
-    map.extend((0..defined).map(|i| new_imported + i));
-    let runtime_fn = |name: &str| -> Result<u32> {
-        let old = exports
-            .get(name)
-            .with_context(|| format!("the runtime has no export {name}"))?;
-        Ok(map[*old as usize])
-    };
-    let (slots_fn, export_fn, post_fn) = (
-        runtime_fn("squire_slots")?,
-        runtime_fn("squire_export")?,
-        runtime_fn("squire_post")?,
-    );
-    let mut remap = Remap { map };
-
-    // New types, after the old ones.
-    let mut new_types: Vec<(Vec<ValType>, Vec<ValType>)> = Vec::new();
-    let mut type_of = |params: Vec<ValType>, results: Vec<ValType>| -> u32 {
-        let signature = (params, results);
-        let index = match new_types.iter().position(|t| *t == signature) {
-            Some(i) => i,
-            None => {
-                new_types.push(signature);
-                new_types.len() - 1
-            }
+    let mut stale = Vec::new();
+    while !packages.is_empty() {
+        // A file whose interfaces come from others' files goes after them, so
+        // that it finds their WIT written (if none can go first, in order).
+        let next = packages
+            .iter()
+            .position(|(_, _, package, needs)| {
+                let mut others = packages.iter().map(|(_, _, p, _)| &p.name);
+                !others.any(|other| *other != package.name && needs.contains(other))
+            })
+            .unwrap_or(0);
+        let (shown, source, package, _) = packages.remove(next);
+        let at = |e: String| match stale.is_empty() {
+            true => Error::msg(format!("{shown}: {e}")),
+            // It may be wrong only because of those.
+            false => out_of_date(&stale),
         };
-        type_count + index as u32
-    };
-    let lowered: Vec<_> = desc
-        .imports
-        .iter()
-        .map(|f| core_signature(abi, f, true))
-        .collect();
-    let lifted: Vec<_> = desc
-        .exports
-        .iter()
-        .map(|f| core_signature(abi, f, false))
-        .collect();
-    let vals = |cores: &[Core]| cores.iter().map(|c| val_type(*c)).collect::<Vec<_>>();
-    let import_types: Vec<u32> = lowered.iter().map(|(p, r)| type_of(vals(p), vals(r))).collect();
-    let call_type = type_of(vec![ValType::I32, ValType::I32], vec![]);
-    let len_type = type_of(vec![], vec![ValType::I32]);
-    let read_type = type_of(vec![ValType::I32], vec![]);
-    let glue_types: Vec<(u32, u32)> = lifted
-        .iter()
-        .map(|(p, r)| (type_of(vals(p), vals(r)), type_of(vals(r), vec![])))
-        .collect();
-
-    // The new functions' code.
-    let descriptor = desc.encode();
-    let descriptor_len = u32::try_from(descriptor.len()).context("the Squire file is too big")?;
-    let mut new_code = Vec::new();
-    // call(import, slots)
-    let mut f = Function::new([(1, ValType::I32)]);
-    for _ in 0..=desc.imports.len() {
-        f.instruction(&Instruction::Block(wasm_encoder::BlockType::Empty));
-    }
-    f.instruction(&Instruction::LocalGet(0));
-    let targets: Vec<u32> = (0..desc.imports.len() as u32).collect();
-    f.instruction(&Instruction::BrTable(
-        Cow::Owned(targets),
-        desc.imports.len() as u32,
-    ));
-    for (import, (params, results)) in lowered.iter().enumerate() {
-        f.instruction(&Instruction::End);
-        if let Some(result) = results.first() {
-            // Slot 0's address, under the result.
-            f.instruction(&Instruction::LocalGet(1));
-            for (i, core) in params.iter().enumerate() {
-                f.instruction(&Instruction::LocalGet(1));
-                load_slot(&mut f, i, *core);
+        let (resolve, _) = lang::wit::load_wits_for(&[wit_dir], Some(&package.name)).map_err(at)?;
+        let made = lang::wit::package_file(&source, &shown, resolve).map_err(at)?;
+        // `squire:todo` -> `squire-todo.wit`: one file per package.
+        let path = gen_dir.join(format!("{}.wit", package.name.replace(':', "-")));
+        if let Some(wit) = made.wit {
+            if let Some((_, other)) = wanted.iter().find(|(p, _)| *p == path) {
+                bail!(
+                    "{} and {other} are both in package {}: a package's contracts are in one file for now",
+                    shown,
+                    package.name
+                );
             }
-            f.instruction(&Instruction::Call(kept_funcs + import as u32));
-            store_slot(&mut f, 0, *result);
-        } else {
-            for (i, core) in params.iter().enumerate() {
-                f.instruction(&Instruction::LocalGet(1));
-                load_slot(&mut f, i, *core);
-            }
-            f.instruction(&Instruction::Call(kept_funcs + import as u32));
-        }
-        f.instruction(&Instruction::Return);
-    }
-    f.instruction(&Instruction::End);
-    f.instruction(&Instruction::Unreachable);
-    f.instruction(&Instruction::End);
-    new_code.push(f);
-    // descriptor_len() -> i32
-    let mut f = Function::new([]);
-    f.instruction(&Instruction::I32Const(descriptor_len as i32));
-    f.instruction(&Instruction::End);
-    new_code.push(f);
-    // descriptor_read(dst)
-    let mut f = Function::new([]);
-    f.instruction(&Instruction::LocalGet(0));
-    f.instruction(&Instruction::I32Const(0));
-    f.instruction(&Instruction::I32Const(descriptor_len as i32));
-    f.instruction(&Instruction::MemoryInit {
-        mem: 0,
-        data_index: data_count,
-    });
-    f.instruction(&Instruction::End);
-    new_code.push(f);
-    // Each export, and its post-return function.
-    for (export, (params, results)) in lifted.iter().enumerate() {
-        let slots_local = params.len() as u32;
-        let mut f = Function::new([(1, ValType::I32)]);
-        f.instruction(&Instruction::Call(slots_fn));
-        f.instruction(&Instruction::LocalSet(slots_local));
-        for (i, core) in params.iter().enumerate() {
-            f.instruction(&Instruction::LocalGet(slots_local));
-            f.instruction(&Instruction::LocalGet(i as u32));
-            store_slot(&mut f, i, *core);
-        }
-        f.instruction(&Instruction::I32Const(export as i32));
-        f.instruction(&Instruction::Call(export_fn));
-        if let Some(result) = results.first() {
-            f.instruction(&Instruction::LocalGet(slots_local));
-            load_slot(&mut f, 0, *result);
-        }
-        f.instruction(&Instruction::End);
-        new_code.push(f);
-        let mut f = Function::new([]);
-        f.instruction(&Instruction::Call(post_fn));
-        f.instruction(&Instruction::End);
-        new_code.push(f);
-    }
-
-    // Second pass: write the module.
-    let mut module = wasm_encoder::Module::new();
-    let mut code_written = false;
-    let mut data_written = false;
-    let mut types = TypeSection::new();
-    let mut functions = FunctionSection::new();
-    let mut code = CodeSection::new();
-    let write_code = |module: &mut wasm_encoder::Module, code: &mut CodeSection| {
-        module.section(&DataCountSection {
-            count: data_count + 1,
-        });
-        for f in &new_code {
-            code.function(f);
-        }
-        module.section(code);
-    };
-    for payload in &payloads {
-        match payload {
-            Payload::TypeSection(s) => {
-                RoundtripReencoder.parse_type_section(&mut types, s.clone())?;
-            }
-            Payload::ImportSection(_) => {
-                // The types first, with the new ones.
-                for (params, results) in &new_types {
-                    types
-                        .ty()
-                        .function(params.iter().copied(), results.iter().copied());
-                }
-                module.section(&types);
-                let mut section = ImportSection::new();
-                for import in &kept {
-                    section.import(
-                        import.module,
-                        import.name,
-                        RoundtripReencoder.entity_type(import.ty)?,
-                    );
-                }
-                for ((module_name, field), ty) in names.imports.iter().zip(&import_types) {
-                    section.import(module_name, field, EntityType::Function(*ty));
-                }
-                module.section(&section);
-            }
-            Payload::FunctionSection(s) => {
-                RoundtripReencoder.parse_function_section(&mut functions, s.clone())?;
-                functions
-                    .function(call_type)
-                    .function(len_type)
-                    .function(read_type);
-                for (glue, post) in &glue_types {
-                    functions.function(*glue).function(*post);
-                }
-                module.section(&functions);
-            }
-            Payload::TableSection(s) => {
-                let mut section = TableSection::new();
-                remap.parse_table_section(&mut section, s.clone())?;
-                module.section(&section);
-            }
-            Payload::MemorySection(s) => {
-                let mut section = MemorySection::new();
-                RoundtripReencoder.parse_memory_section(&mut section, s.clone())?;
-                module.section(&section);
-            }
-            Payload::GlobalSection(s) => {
-                let mut section = GlobalSection::new();
-                remap.parse_global_section(&mut section, s.clone())?;
-                module.section(&section);
-            }
-            Payload::ExportSection(s) => {
-                let mut section = ExportSection::new();
-                for export in s.clone() {
-                    let export = export?;
-                    match (export.kind, export.name) {
-                        (wasmparser::ExternalKind::Memory, "memory") => {
-                            section.export("memory", ExportKind::Memory, export.index);
-                        }
-                        (wasmparser::ExternalKind::Func, "cabi_realloc") => {
-                            section.export(
-                                "cabi_realloc",
-                                ExportKind::Func,
-                                remap.function_index(export.index)?,
-                            );
-                        }
-                        // The rest are the runtime's own, for the glue.
-                        _ => {}
+            if fs::read_to_string(&path).ok().as_deref() != Some(wit.as_str()) {
+                match check {
+                    true => stale.push(format!("{} is out of date", path.display())),
+                    false => {
+                        fs::create_dir_all(&gen_dir)
+                            .with_context(|| format!("making {}", gen_dir.display()))?;
+                        fs::write(&path, &wit).with_context(|| format!("writing {}", path.display()))?;
+                        println!("wrote {}", path.display());
                     }
                 }
-                for (export, name) in names.exports.iter().enumerate() {
-                    section.export(name, ExportKind::Func, glue_fn(export));
-                    section.export(
-                        &format!("cabi_post_{name}"),
-                        ExportKind::Func,
-                        glue_fn(export) + 1,
-                    );
-                }
-                module.section(&section);
             }
-            Payload::StartSection { func, .. } => {
-                module.section(&StartSection {
-                    function_index: remap.function_index(*func)?,
-                });
-            }
-            Payload::ElementSection(s) => {
-                let mut section = ElementSection::new();
-                remap.parse_element_section(&mut section, s.clone())?;
-                module.section(&section);
-            }
-            Payload::DataCountSection { .. } => {}
-            Payload::CodeSectionStart { .. } => {}
-            Payload::CodeSectionEntry(body) => {
-                remap.parse_function_body(&mut code, body.clone())?;
-            }
-            Payload::DataSection(s) => {
-                if !code_written {
-                    write_code(&mut module, &mut code);
-                    code_written = true;
-                }
-                let mut section = DataSection::new();
-                remap.parse_data_section(&mut section, s.clone())?;
-                section.passive(descriptor.iter().copied());
-                module.section(&section);
-                data_written = true;
-            }
-            Payload::End(_) => {
-                if !code_written {
-                    write_code(&mut module, &mut code);
-                    code_written = true;
-                }
-                if !data_written {
-                    let mut section = DataSection::new();
-                    section.passive(descriptor.iter().copied());
-                    module.section(&section);
-                }
-            }
-            // Custom sections (names, producers) go: their indices would
-            // be wrong now.
-            Payload::Version { .. } | Payload::CustomSection(_) => {}
-            other => bail!("the runtime has a section this cannot rewrite: {other:?}"),
+            wanted.push((path, shown));
         }
     }
-    let bytes = module.finish();
-    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
-        .validate_all(&bytes)
-        .map_err(|e| Error::msg(format!("the rewritten runtime is not valid: {e}")))?;
-    Ok(bytes)
+    // Generated files no package file makes any more.
+    if let Ok(entries) = fs::read_dir(&gen_dir) {
+        for entry in entries {
+            let path = entry?.path();
+            if wanted.iter().any(|(p, _)| *p == path) {
+                continue;
+            }
+            match check {
+                true => stale.push(format!("{} is made by no package file", path.display())),
+                false => {
+                    fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+                    println!("removed {}", path.display());
+                }
+            }
+        }
+    }
+    if !stale.is_empty() {
+        return Err(out_of_date(&stale));
+    }
+    Ok(())
+}
+
+/// The error for the generated WIT files that `stale` says are not what
+/// the package files make.
+fn out_of_date(stale: &[String]) -> Error {
+    Error::msg(format!(
+        "generated WIT is out of date:\n  {}\nrun tools/gen-wit.sh to write it again",
+        stale.join("\n  ")
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lang::module::world_of;
-    use lang::wit::{describe, load_wit};
-    use wit_component::StringEncoding;
+    use lang::module::Module;
 
     fn repo() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+    }
+
+    /// A todo() in a file placed as source is found (and refused in CI).
+    #[test]
+    fn todos_in_source_files_are_found() {
+        let wit = repo().join("wit");
+        assert_eq!(
+            todos(&"fn f() -> Int {\n  todo()\n}\nprint(1)\n".into(), Some(&wit)),
+            [2]
+        );
+        assert_eq!(todos(&"print(1)\n".into(), None), Vec::<u32>::new());
+        let todo = fs::read_to_string(repo().join("components/todo.sq")).unwrap();
+        assert_eq!(todos(&todo.as_str().into(), Some(&wit)), Vec::<u32>::new());
+        let unfinished = todo.replace("        Ok(list(items))\n", "        todo()\n");
+        assert_ne!(unfinished, todo);
+        assert_eq!(todos(&unfinished.into(), Some(&wit)).len(), 1);
     }
 
     /// The Squire files in the repository, checked against their worlds
     /// and compiled, as `build` does.
     #[test]
     fn squire_files_check_against_their_worlds() {
-        let (resolve, packages) = load_wit(&repo().join("wit")).unwrap();
-        for file in ["components/todo.sq", "system/tests/todo-client.sq"] {
+        for file in [
+            "components/todo.sq",
+            "system/tests/todo-client.sq",
+            "apps/hello.sq",
+            "apps/spinner.sq",
+            "apps/ping.sq",
+            "components/pong.sq",
+            "drivers/pl011.sq",
+            "drivers/virtio-rng.sq",
+            "drivers/virtio-net.sq",
+            "drivers/virtio-blk.sq",
+        ] {
             let source = fs::read_to_string(repo().join(file)).unwrap();
-            let (world, _) = world_of(&source).unwrap();
-            let world = resolve.select_world(&packages, Some(world)).unwrap();
-            let (desc, names) = describe(&resolve, world, source.clone()).unwrap();
+            let (_, _, desc, names) =
+                lang::wit::world(&source, &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e}"));
             Module::check(&desc).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert_eq!(names.exports.len(), desc.exports.len());
             compile(&repo().join(file), &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e:#}"));
         }
     }
 
-    /// A stand-in for the runtime: its imports, and exports that record
-    /// what the glue passes.
-    const RUNTIME: &str = r#"(module
-        (import "squire:module" "call" (func $call (param i32 i32)))
-        (import "squire:module" "descriptor_len" (func $len (result i32)))
-        (import "squire:module" "descriptor_read" (func $read (param i32)))
-        (memory (export "memory") 1)
-        (func (export "squire_slots") (result i32) i32.const 1024)
-        (func (export "squire_export") (param i32)
-            (call $read (i32.const 2048))
-            (call $call (i32.const 0) (i32.const 1024)))
-        (func (export "squire_post"))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
-        (data (i32.const 8) "data"))"#;
-
+    /// The WIT in wit/gen is what the package files make: tools/gen-wit.sh
+    /// writes it again.
     #[test]
-    fn the_runtime_becomes_a_component_of_the_world() {
-        let (resolve, packages) = load_wit(&repo().join("wit")).unwrap();
-        let world = resolve
-            .select_world(&packages, Some("squire:todo/service"))
-            .unwrap();
-        let source = fs::read_to_string(repo().join("components/todo.sq")).unwrap();
-        let (desc, names) = describe(&resolve, world, source).unwrap();
-        assert_eq!(
-            names.imports,
-            [("squire:console/console@0.1.0".to_string(), "print".to_string())]
-        );
-        assert_eq!(
-            names.exports,
-            [
-                "squire:todo/todos@0.1.0#add",
-                "squire:todo/todos@0.1.0#finish",
-                "squire:todo/todos@0.1.0#all"
-            ]
-        );
-        let runtime = wat::parse_str(RUNTIME).unwrap();
-        let mut core = rewrite(&runtime, &desc, &names).unwrap();
-        // Only the world's imports are left, and the descriptor is in.
-        let module_imports: Vec<String> = wasmparser::Parser::new(0)
-            .parse_all(&core)
-            .filter_map(|p| match p.unwrap() {
-                Payload::ImportSection(s) => Some(
-                    s.into_imports()
-                        .map(|i| i.unwrap().module.to_string())
-                        .collect::<Vec<_>>(),
-                ),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        assert_eq!(module_imports, ["squire:console/console@0.1.0"]);
-        let encoded = desc.encode();
-        assert!(core.windows(encoded.len()).any(|w| w == encoded));
-        wit_component::embed_component_metadata(&mut core, &resolve, world, StringEncoding::UTF8, false)
-            .unwrap();
-        wit_component::ComponentEncoder::default()
-            .module(&core)
-            .unwrap()
-            .validate(true)
-            .encode()
-            .unwrap();
+    fn generated_wit_is_up_to_date() {
+        let root = repo().canonicalize().unwrap();
+        let files = ["components", "apps", "drivers", "system"].map(PathBuf::from);
+        wit_in(&root, Path::new("wit"), &files, true).unwrap();
+    }
+
+    /// Two files of one package would write one generated file.
+    #[test]
+    fn a_package_s_contracts_are_in_one_file() {
+        let dir = std::env::temp_dir().join(format!("squire-wit-{}", std::process::id()));
+        fs::create_dir_all(dir.join("wit")).unwrap();
+        for wit in ["console.wit", "lifecycle.wit"] {
+            fs::copy(repo().join("wit").join(wit), dir.join("wit").join(wit)).unwrap();
+        }
+        let file = "package test:one@0.1.0\nprovide P {\n    fn f() -> U32 { u32(1) }\n}\n";
+        fs::write(dir.join("a.sq"), file).unwrap();
+        fs::write(dir.join("b.sq"), file.replace("provide P", "provide Q")).unwrap();
+        let files = [PathBuf::from("a.sq"), PathBuf::from("b.sq")];
+        let err = wit_in(&dir, Path::new("wit"), &files, true)
+            .unwrap_err()
+            .to_string();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(err.contains("are both in package test:one"), "{err}");
+    }
+
+    /// A file that serves an interface comes after the one that defines it,
+    /// so that the WIT of both can be written at once.
+    #[test]
+    fn wit_is_generated_in_the_order_it_is_needed() {
+        let dir = std::env::temp_dir().join(format!("squire-wit-order-{}", std::process::id()));
+        fs::create_dir_all(dir.join("wit")).unwrap();
+        for wit in ["console.wit", "lifecycle.wit"] {
+            fs::copy(repo().join("wit").join(wit), dir.join("wit").join(wit)).unwrap();
+        }
+        let serves = "package test:a@0.1.0\nprovide test:b/P {\n    fn f() -> U32 { u32(1) }\n}\n";
+        let defines = "package test:b@0.1.0\ninterface P {\n    fn f() -> U32\n}\n";
+        fs::write(dir.join("a.sq"), serves).unwrap();
+        fs::write(dir.join("b.sq"), defines).unwrap();
+        let files = [PathBuf::from("a.sq"), PathBuf::from("b.sq")];
+        let run = |check| wit_in(&dir, Path::new("wit"), &files, check).map_err(|e| e.to_string());
+        let before = run(true).unwrap_err();
+        let made = run(false);
+        let after = run(true);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(before.contains("test-b.wit is out of date"), "{before}");
+        made.unwrap();
+        after.unwrap();
     }
 
     /// Async functions are lifted and lowered without the async ABI: a
     /// Squire module's calls simply wait.
     #[test]
     fn async_imports_and_exports_are_called_plainly() {
-        let (resolve, packages) = load_wit(&repo().join("wit")).unwrap();
-        let world = resolve.select_world(&packages, Some("squire:demo/beat")).unwrap();
-        let (desc, names) = describe(&resolve, world, String::new()).unwrap();
+        let source = "world squire:demo/beat\n\n\
+            fn run(args: List<Str>) -> Result<Nil, Str> {\n\
+                await Timer.wait_for(u64(args.len()))\n\
+                Ok(nil)\n\
+            }\n";
+        let (_, _, desc, names) = lang::wit::world(source, &repo().join("wit")).unwrap();
         assert!(
             names
                 .imports
                 .contains(&("squire:clock/timer@0.1.0".to_string(), "wait-for".to_string()))
         );
         assert_eq!(names.exports, ["run"]);
-        let mut core = rewrite(&wat::parse_str(RUNTIME).unwrap(), &desc, &names).unwrap();
-        wit_component::embed_component_metadata(&mut core, &resolve, world, StringEncoding::UTF8, false)
-            .unwrap();
-        wit_component::ComponentEncoder::default()
-            .module(&core)
-            .unwrap()
-            .validate(true)
-            .encode()
-            .unwrap();
-    }
-
-    #[test]
-    fn worlds_squire_cannot_use_yet_are_refused() {
-        let (resolve, packages) = load_wit(&repo().join("wit")).unwrap();
-        let world = resolve
-            .select_world(&packages, Some("squire:ping/ping-app"))
-            .unwrap();
-        let err = describe(&resolve, world, String::new()).err().unwrap();
-        assert!(format!("{err:#}").contains("resources yet"), "{err:#}");
+        assert_eq!(desc.exports.len(), 1);
+        lang::wit::component(source, &repo().join("wit")).unwrap();
     }
 }

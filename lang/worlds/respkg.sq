@@ -1,0 +1,56 @@
+// A package file that defines and serves resources (crate::export): a class
+// and a resource in its block are WIT resources, their `new` the
+// constructor, functions with `self` methods and the rest static, and a
+// resource's own `drop` stays out of the WIT.
+package test:respkg@0.1.0
+
+/// Counters and files, handed out as WIT resources.
+provide Store {
+    /// A running total: a class, so the handle and the service share it.
+    class Counter { var total: U64 }
+
+    fn Counter.new(start: U64) -> Counter {
+        Counter { total: start }
+    }
+
+    /// Add `n`: the new total.
+    fn Counter.add(self, n: U64) -> U64 {
+        self.total += n
+        self.total
+    }
+
+    fn Counter.zero() -> Counter {
+        Counter(u64(0))
+    }
+
+    /// A file: a resource, closed when its handle goes.
+    resource File { name: Str }
+
+    fn File.new(name: Str) -> File {
+        print("opening {name}")
+        File { name: name }
+    }
+
+    fn File.name(self) -> Str {
+        self.name
+    }
+
+    fn File.drop(self) {
+        print("closing {self.name}")
+    }
+
+    /// A counter's total: the counter is lent for the call.
+    fn peek(c: Counter) -> U64 {
+        c.total
+    }
+
+    /// Close a file, given for good.
+    fn close(own f: File) -> Str {
+        "closed {f.name}"
+    }
+
+    /// Close files, given for good: how many.
+    fn close_all(own fs: List<File>) -> U32 {
+        u32(fs.len())
+    }
+}

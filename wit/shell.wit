@@ -9,7 +9,8 @@ package squire:shell@0.1.0;
 /// What it starts gets some of its own capabilities: the console, the
 /// clock and entropy.
 world shell {
-  include squire:serial/terminal-app@0.1.0;
+  include squire:console/app@0.1.0;
+  import squire:serial/port@0.1.0;
   import squire:random/entropy@0.1.0;
   import squire:net/egress@0.1.0;
   import squire:lang/repl@0.1.0;

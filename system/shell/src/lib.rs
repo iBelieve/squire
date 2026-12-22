@@ -49,14 +49,14 @@ wit_bindgen::generate!({
         "../../wit/clock.wit",
         "../../wit/hw.wit",
         "../../wit/virtio.wit",
-        "../../wit/serial.wit",
-        "../../wit/random.wit",
-        "../../wit/net.wit",
+        "../../wit/gen/squire-serial.wit",
+        "../../wit/gen/squire-random.wit",
+        "../../wit/gen/squire-net.wit",
         "../../wit/lang.wit",
-        "../../wit/block.wit",
+        "../../wit/gen/squire-block.wit",
         "../../wit/storage.wit",
         "../../wit/launch.wit",
-        "../../wit/todo.wit",
+        "../../wit/gen/squire-todo.wit",
         "../../wit/shell.wit",
     ],
     world: "squire:shell/shell",
@@ -73,7 +73,7 @@ use repl::{Entered, Repl};
 use squire::clock::clock;
 use squire::console::console::print;
 use squire::lang::compiler;
-use squire::launch::launcher::{self, Component, Instance};
+use squire::launch::launcher::{self, Component, ComponentImport, Instance};
 use squire::random::entropy;
 use squire::serial::port;
 use squire::storage::files::{File, Folder, Kind};
@@ -537,13 +537,14 @@ fn wasm_name(source: &str) -> String {
     format!("{}.wasm", source.strip_suffix(".sq").unwrap_or(source))
 }
 
-/// The links to give a component with `imports`: those of [`GIVES`] it
-/// imports. An error names what else it wants.
-fn links_for(imports: &[String]) -> Result<Vec<String>, String> {
+/// The links to give a component with `imports`, by the names it gives
+/// them: every import, if each is of one of the interfaces in [`GIVES`].
+/// An error names what else it wants.
+fn links_for(imports: &[ComponentImport]) -> Result<Vec<String>, String> {
     let others: Vec<&str> = imports
         .iter()
-        .filter(|i| !GIVES.contains(&i.as_str()))
-        .map(|i| short(i))
+        .filter(|i| !GIVES.contains(&i.interface.as_str()))
+        .map(|i| short(&i.interface))
         .collect();
     if !others.is_empty() {
         return Err(format!(
@@ -551,7 +552,7 @@ fn links_for(imports: &[String]) -> Result<Vec<String>, String> {
             others.join(", ")
         ));
     }
-    Ok(imports.to_vec())
+    Ok(imports.iter().map(|i| i.name.clone()).collect())
 }
 
 /// `console` for `squire:console/console@0.1.0`.
@@ -671,9 +672,18 @@ mod tests {
 
     #[test]
     fn components_get_only_what_the_shell_gives() {
-        let imports = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let console = imports(&["squire:console/console@0.1.0"]);
-        assert_eq!(links_for(&console), Ok(console.clone()));
+        let import = |name: &str, interface: &str| ComponentImport {
+            name: name.into(),
+            interface: interface.into(),
+        };
+        let imports = |names: &[&str]| names.iter().map(|n| import(n, n)).collect::<Vec<_>>();
+        let console = "squire:console/console@0.1.0";
+        assert_eq!(links_for(&imports(&[console])), Ok(vec![console.into()]));
+        // Whatever the component calls it: the interface decides.
+        let dice = import("dice", "squire:random/entropy@0.1.0");
+        assert_eq!(links_for(&[dice]), Ok(vec!["dice".into()]));
+        let zones = import("console", "squire:storage/zones@0.1.0");
+        assert!(links_for(&[zones]).unwrap_err().starts_with("it wants zones,"));
         assert_eq!(links_for(&[]), Ok(vec![]));
         let greedy = imports(&[
             "squire:console/console@0.1.0",

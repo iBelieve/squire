@@ -5,9 +5,9 @@
 //!
 //! The linked module's index spaces: the console's `print` is the only
 //! import (function 0); then `rt.wat`'s functions, then `fmt.rs`'s. Types
-//! and data segments likewise: `rt.wat`'s, then `fmt.rs`'s. The memory,
-//! the table and the globals (its stack pointer) are `fmt.rs`'s: `rt.wat`
-//! defines none. It exports the memory and
+//! and data segments likewise: `rt.wat`'s, then `fmt.rs`'s; globals too
+//! (`fmt.rs`'s is its stack pointer). The memory and the table are
+//! `fmt.rs`'s: `rt.wat` defines none. It exports the memory and
 //! `cabi_realloc`, which the component model needs.
 
 use std::collections::BTreeMap;
@@ -44,6 +44,7 @@ pub fn build(rt_dir: &Path, out_dir: &Path) -> Result<()> {
             "(ref null $bytes)",
             "(i32.lt_s (call $str_cmp (local.get $x) (local.get $y)) (i32.const 0))",
         ),
+        ("char", "i32", "(i32.lt_u (local.get $x) (local.get $y))"),
     ]
     .iter()
     .map(|(name, val, less)| {
@@ -103,6 +104,8 @@ struct Linked {
     module: Vec<u8>,
     /// Names of `rt.wat`'s things, by kind, with their linked indices.
     names: BTreeMap<&'static str, BTreeMap<String, u32>>,
+    /// Names of `rt.wat`'s struct fields: type, field, name.
+    fields: Vec<(u32, u32, String)>,
 }
 
 /// What each module brings, counted while linking.
@@ -179,6 +182,10 @@ impl Reencode for Fmt<'_> {
     fn data_index(&mut self, data: u32) -> std::result::Result<u32, Error<String>> {
         Ok(self.wat.datas + data)
     }
+
+    fn global_index(&mut self, global: u32) -> std::result::Result<u32, Error<String>> {
+        Ok(self.wat.globals + global)
+    }
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -216,6 +223,7 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
     let mut code = CodeSection::new();
     let mut data = DataSection::new();
     let mut names: BTreeMap<&'static str, BTreeMap<String, u32>> = BTreeMap::new();
+    let mut fields = Vec::new();
 
     // rt.wat: its imports resolve to fmt.rs, except the console's print.
     let mut wat_imports = Vec::new();
@@ -252,7 +260,7 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
             Payload::TypeSection(s) => w.parse_type_section(&mut types, s).map_err(err)?,
             Payload::FunctionSection(s) => w.parse_function_section(&mut functions, s).map_err(err)?,
             Payload::TagSection(s) => w.parse_tag_section(&mut tags, s).map_err(err)?,
-            Payload::GlobalSection(_) => return Err("rt.wat may define no globals".into()),
+            Payload::GlobalSection(s) => w.parse_global_section(&mut globals, s).map_err(err)?,
             Payload::CodeSectionEntry(body) => w.parse_function_body(&mut code, body).map_err(err)?,
             Payload::DataSection(s) => w.parse_data_section(&mut data, s).map_err(err)?,
             Payload::TableSection(_) | Payload::MemorySection(_) | Payload::ElementSection(_) => {
@@ -262,10 +270,21 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
                 if let KnownCustom::Name(reader) = c.as_known() {
                     for name in reader {
                         let (kind, map) = match name.map_err(err)? {
+                            Name::Field(map) => {
+                                for naming in map {
+                                    let naming = naming.map_err(err)?;
+                                    for field in naming.names {
+                                        let field = field.map_err(err)?;
+                                        fields.push((naming.index, field.index, field.name.to_string()));
+                                    }
+                                }
+                                continue;
+                            }
                             Name::Function(map) => ("func", map),
                             Name::Type(map) => ("ty", map),
                             Name::Tag(map) => ("tag", map),
                             Name::Data(map) => ("data", map),
+                            Name::Global(map) => ("global", map),
                             _ => continue,
                         };
                         for naming in map {
@@ -339,13 +358,14 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
     let mut counts_names = BTreeMap::new();
     counts_names.insert("types".to_string(), wc.types + fc.types);
     counts_names.insert("funcs".to_string(), 1 + wc.funcs + fc.funcs);
-    counts_names.insert("globals".to_string(), fc.globals);
+    counts_names.insert("globals".to_string(), wc.globals + fc.globals);
     counts_names.insert("datas".to_string(), wc.datas + fc.datas);
     counts_names.insert("tags".to_string(), wc.tags);
     names.insert("count", counts_names);
     Ok(Linked {
         module: module.finish(),
         names,
+        fields,
     })
 }
 
@@ -381,6 +401,7 @@ fn write_pieces(linked: &Linked, out_dir: &Path) -> Result<()> {
         );
     }
     rs.push_str("];\n");
+    write_uses(&linked.module, &mut rs)?;
     for (kind, names) in &linked.names {
         let _ = writeln!(
             rs,
@@ -392,5 +413,197 @@ fn write_pieces(linked: &Linked, out_dir: &Path) -> Result<()> {
         }
         rs.push_str("}\n");
     }
+    // The runtime's names, for the name section of every program: rt.wat's
+    // functions, types and tags (fmt.rs's go unnamed).
+    rs.push_str("\n/// The runtime's names, by index, for the name section.\npub mod names {\n");
+    for (kind, konst) in [
+        ("func", "FUNCS"),
+        ("ty", "TYPES"),
+        ("tag", "TAGS"),
+        ("data", "DATAS"),
+    ] {
+        let mut by_index: Vec<(u32, &str)> = linked
+            .names
+            .get(kind)
+            .into_iter()
+            .flatten()
+            .map(|(name, index)| (*index, name.trim_start_matches('$')))
+            .collect();
+        by_index.sort();
+        by_index.dedup_by_key(|(index, _)| *index);
+        let _ = writeln!(rs, "    pub const {konst}: &[(u32, &str)] = &[");
+        for (index, name) in by_index {
+            let _ = writeln!(rs, "        ({index}, {:?}),", format!("rt.{name}"));
+        }
+        rs.push_str("    ];\n");
+    }
+    let mut fields = linked.fields.clone();
+    fields.sort();
+    rs.push_str("    pub const FIELDS: &[(u32, u32, &str)] = &[\n");
+    for (ty, field, name) in fields {
+        let _ = writeln!(rs, "        ({ty}, {field}, {name:?}),");
+    }
+    rs.push_str("    ];\n}\n");
     std::fs::write(out_dir.join("rt.rs"), rs).map_err(err)
+}
+
+/// For leaving out what a program never uses (`ModuleBuilder::finish`):
+/// where each function's code and each data segment is in the section's
+/// items, what each function uses, and what the runtime itself must keep
+/// (its exports and tables).
+fn write_uses(module: &[u8], rs: &mut String) -> Result<()> {
+    use wasmparser::{DataKind, ElementItems, ElementKind, ExternalKind, Operator as O};
+    let mut roots = Vec::new();
+    let mut code = Vec::new();
+    let mut uses = Vec::new();
+    let mut datas = Vec::new();
+    let mut code_start = 0;
+    let mut data_start = 0;
+    let imported = 1;
+    let refs = |e: wasmparser::ConstExpr, roots: &mut Vec<u32>| -> Result<()> {
+        let mut ops = e.get_operators_reader();
+        while !ops.eof() {
+            if let O::RefFunc { function_index } = ops.read().map_err(err)? {
+                roots.push(function_index);
+            }
+        }
+        Ok(())
+    };
+    for payload in Parser::new(0).parse_all(module) {
+        match payload.map_err(err)? {
+            Payload::ImportSection(s) => {
+                if s.into_imports().count() != imported {
+                    return Err("the runtime imports more than print".into());
+                }
+            }
+            Payload::ExportSection(s) => {
+                for export in s {
+                    let export = export.map_err(err)?;
+                    if export.kind == ExternalKind::Func {
+                        roots.push(export.index);
+                    }
+                }
+            }
+            Payload::StartSection { func, .. } => roots.push(func),
+            Payload::GlobalSection(s) => {
+                for global in s {
+                    refs(global.map_err(err)?.init_expr, &mut roots)?;
+                }
+            }
+            Payload::TableSection(s) => {
+                for table in s {
+                    if let wasmparser::TableInit::Expr(e) = table.map_err(err)?.init {
+                        refs(e, &mut roots)?;
+                    }
+                }
+            }
+            Payload::ElementSection(s) => {
+                for element in s {
+                    let element = element.map_err(err)?;
+                    // A declared segment's functions are named where
+                    // `ref.func` is.
+                    if matches!(element.kind, ElementKind::Declared) {
+                        continue;
+                    }
+                    match element.items {
+                        ElementItems::Functions(f) => {
+                            for func in f {
+                                roots.push(func.map_err(err)?);
+                            }
+                        }
+                        ElementItems::Expressions(_, e) => {
+                            for expr in e {
+                                refs(expr.map_err(err)?, &mut roots)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Payload::CodeSectionStart { unchecked_range, .. } => {
+                let range = unchecked_range.start as usize..unchecked_range.end as usize;
+                let mut reader = wasmparser::BinaryReader::new(&module[range.clone()], range.start as u64);
+                reader.read_var_u32().map_err(err)?;
+                code_start = reader.original_position() as usize;
+            }
+            Payload::CodeSectionEntry(body) => {
+                let end = body.range().end as usize;
+                code.push((code.last().map_or(code_start, |&(_, e)| e), end));
+                let (mut funcs, mut data) = (Vec::new(), Vec::new());
+                let mut ops = body.get_operators_reader().map_err(err)?;
+                while !ops.eof() {
+                    match ops.read().map_err(err)? {
+                        O::Call { function_index }
+                        | O::ReturnCall { function_index }
+                        | O::RefFunc { function_index } => {
+                            funcs.push(function_index);
+                        }
+                        O::MemoryInit { data_index, .. }
+                        | O::DataDrop { data_index }
+                        | O::ArrayNewData {
+                            array_data_index: data_index,
+                            ..
+                        }
+                        | O::ArrayInitData {
+                            array_data_index: data_index,
+                            ..
+                        } => data.push(data_index),
+                        _ => {}
+                    }
+                }
+                funcs.sort_unstable();
+                funcs.dedup();
+                data.sort_unstable();
+                data.dedup();
+                uses.push((funcs, data));
+            }
+            Payload::DataSection(s) => {
+                let range = s.range().start as usize..s.range().end as usize;
+                let mut reader = wasmparser::BinaryReader::new(&module[range.clone()], range.start as u64);
+                reader.read_var_u32().map_err(err)?;
+                data_start = reader.original_position() as usize;
+                for data in s {
+                    let data = data.map_err(err)?;
+                    datas.push((
+                        data.range.start as usize,
+                        data.range.end as usize,
+                        matches!(data.kind, DataKind::Passive),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    let _ = writeln!(rs, "\n/// Functions the runtime itself uses (exports, tables).");
+    let _ = writeln!(rs, "pub const ROOTS: &[u32] = &{roots:?};");
+    let _ = writeln!(
+        rs,
+        "\n/// Each defined function's code: where it is in the code section's items\n/// (its size first), and the functions and data segments it uses."
+    );
+    rs.push_str("pub const CODE: &[(usize, usize, &[u32], &[u32])] = &[\n");
+    for ((start, end), (funcs, data)) in code.iter().zip(&uses) {
+        let _ = writeln!(
+            rs,
+            "    ({}, {}, &{funcs:?}, &{data:?}),",
+            start - code_start,
+            end - code_start
+        );
+    }
+    rs.push_str("];\n");
+    let _ = writeln!(
+        rs,
+        "\n/// Each data segment: where it is in the data section's items, and\n/// whether it is passive (kept only if used)."
+    );
+    rs.push_str("pub const DATA: &[(usize, usize, bool)] = &[\n");
+    for (start, end, passive) in &datas {
+        let _ = writeln!(
+            rs,
+            "    ({}, {}, {passive}),",
+            start - data_start,
+            end - data_start
+        );
+    }
+    rs.push_str("];\n");
+    Ok(())
 }

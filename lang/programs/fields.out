@@ -1,0 +1,91 @@
+the origin on the y axis
+on the x axis at 3 at 3, 4
+l spans 8
+5
+---
+Rect { width: 2.0, height: 1.5, filled: true } Circle(1.0) Empty
+Rect { width: 2.0, height: 1.5, filled: true } 1
+3.0 12.0 0.0
+true false
+true
+false false true
+false
+true false
+---
+(0 + 1 * x) is x
+Binary { op: Add, left: Num(0), right: Binary { op: Mul, left: Num(1), right: Name { text: "x", line: 7 } } }
+Num(42)
+true false
+4157
+---
+Pair { first: "a", second: 1 }
+4 Node { left: Node { left: Node { left: Leaf, value: 1, right: Leaf }, value: 2, right: Leaf }, value: 5, right: Node { left: Leaf, value: 8, right: Leaf } }
+3 [1, 2] 1.5
+43
+---
+close a
+have b
+close b
+after the match
+copy 3 from in to out
+close out
+close in
+ran
+idle
+ran
+close x
+nine to y
+close y
+close q
+close p
+skipped
+one
+end of the block
+close two
+close one
+close kept
+None
+---
+Move { x: 1, y: 2 }
+3
+---
+Some(10) None Some(30)
+-2542551306092569651 false 7824424530014728171
+---
+Point { x: 1, y: 2 } 3 4
+7 [3] in
+3 in
+8
+2
+30
+0 l 1
+10
+20
+2
+41
+4
+---
+closed a.log
+closed a.from
+3 to a.to
+closed a.to
+closed b.to
+b.from b.log
+closed b.log
+closed b.from
+looks at c.from
+3
+end of the block
+closed c.log
+closed c.to
+closed c.from
+sees d.to
+closed d.log
+closed d.to
+closed d.from
+closed e.log
+closed e.to
+kept e.from
+closed e.from
+---
+13

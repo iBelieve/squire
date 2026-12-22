@@ -1,0 +1,193 @@
+// Values made before a call that suspends are kept for after it: in
+// arithmetic, arguments, lists, records, strings and tuples.
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n
+}
+fn add3(a: Int, b: Int, c: Int) -> Int { a + b * 10 + c * 100 }
+record Point { x: Int, y: Int }
+fn work(tag: Str) -> Str {
+    let sum = 1 + await slow(2) * 3 + await slow(4)
+    let args = add3(await slow(1), 2, await slow(3))
+    let xs = [await slow(5), 6, await slow(7)]
+    let p = Point { x: await slow(8), y: 9 }
+    let text = "{tag}: {await slow(10)} and {await slow(11)}"
+    let (a, b) = (await slow(12), 13)
+    "{text} {sum} {args} {xs} {p.x},{p.y} {a},{b}"
+}
+print(await work("one"))
+let both = await at_once([fn() { await work("x") }, fn() { await work("y") }])
+print("{both}")
+---
+// Suspending in conditions, loops, matches, and after break and continue.
+fn flag(b: Bool) -> Bool {
+    await yield_now()
+    b
+}
+fn steps(name: Str) -> Int {
+    var total = 0
+    var i = 0
+    while await flag(i < 6) {
+        i += 1
+        if i == 2 {
+            continue
+        }
+        if await flag(i == 5) {
+            break
+        }
+        total += match i % 3 {
+            0 => { await yield_now(); 100 }
+            1 => 10
+            _ => { await yield_now(); 1 }
+        }
+        for j in [1, 2] {
+            if j == 2 && await flag(true) {
+                print("{name} {i}.{j}")
+            }
+        }
+    }
+    total
+}
+print("{await at_once([fn() { await steps("a") }, fn() { await steps("b") }])}")
+---
+// A loop over a list made by a function that suspends, and a range.
+fn numbers() -> List<Int> {
+    await yield_now()
+    [3, 1, 2]
+}
+fn walk(name: Str) -> Int {
+    var sum = 0
+    for n in await numbers() {
+        await yield_now()
+        sum += n
+        print("{name} at {n}")
+    }
+    for k in 0..3 {
+        await yield_now()
+        sum += k * 100
+    }
+    sum
+}
+print("{await at_once([fn() { await walk("a") }, fn() { await walk("b") }])}")
+---
+// Closures that capture a variable they change, across suspending.
+fn counter(name: Str) -> Int {
+    var count = 0
+    let bump = fn() { count += 1 }
+    bump()
+    await yield_now()
+    bump()
+    let twice = fn() {
+        bump()
+        await yield_now()
+        bump()
+    }
+    await twice()
+    print("{name} counted {count}")
+    count
+}
+print("{await at_once([fn() { await counter("a") }, fn() { await counter("b") }])}")
+---
+// Generic functions, copied once for functions that suspend and once for
+// those that do not; and top-level functions as values.
+fn apply_all<T>(xs: List<T>, f: fn(T) -> T) -> List<T> {
+    var out: List<T> = []
+    for x in xs {
+        out.push(await f(x))
+    }
+    out
+}
+fn double(n: Int) -> Int { n * 2 }
+fn slow_double(n: Int) -> Int {
+    await yield_now()
+    n * 2
+}
+print("{apply_all([1, 2], double)}")
+print("{await at_once([fn() { await apply_all([1, 2], slow_double) }, fn() { await apply_all([3], slow_double) }])}")
+let f = slow_double
+print("{await at_once([fn() { await f(21) }])}")
+---
+// Recursion that suspends at every level.
+fn depth(n: Int) -> Int {
+    if n == 0 {
+        return 0
+    }
+    await yield_now()
+    1 + await depth(n - 1)
+}
+print("{await at_once([fn() { await depth(200) }, fn() { await depth(3) }])}")
+---
+// Many tasks, each yielding many times.
+fn spin(n: Int) -> Int {
+    var i = 0
+    while i < n {
+        await yield_now()
+        i += 1
+    }
+    n
+}
+var fs: List<fn() -> Int> = []
+for k in 0..300 {
+    fs.push(fn() { await spin(k % 7) })
+}
+let results = await at_once(fs)
+print("{results.len()} tasks, {results.iter().sum()} rounds")
+---
+// at_once again and again, in a loop, in one task.
+fn round(k: Int) -> Int {
+    let xs = await at_once([fn() { await yield_now(); k }, fn() { k * 10 }])
+    xs[0] + xs[1]
+}
+var total = 0
+for k in 1..4 {
+    total += await round(k)
+}
+print("{total}")
+---
+// ? after a call that suspends.
+fn maybe(n: Int) -> Option<Int> {
+    await yield_now()
+    if n > 0 { Some(n) } else { None }
+}
+fn add(a: Int, b: Int) -> Option<Int> {
+    Some(await maybe(a)? + await maybe(b)?)
+}
+print("{await at_once([fn() { await add(1, 2) }, fn() { await add(1, 0) }])}")
+---
+// Resources moved into a call that suspends, and fields replaced while
+// another task runs.
+resource File { name: Str }
+fn File.drop(self) { print("close {self.name}") }
+resource Box { var file: Option<File> }
+fn keep(own f: File) -> Str {
+    await yield_now()
+    "kept {f.name}"
+}
+fn swap(b: Box, name: Str) {
+    b.file = Some(File { name: name })
+    await yield_now()
+    print("swapped in {name}")
+}
+let b = Box { file: None }
+print("{await at_once([fn() { await keep(File { name: "a" }) }, fn() { await swap(b, "b1"); "x" }, fn() { await swap(b, "b2"); "y" }])}")
+b.file = None
+print("done")
+---
+// A task fails while others wait in at_once of their own.
+fn inner() -> Int {
+    await at_once([fn() { await yield_now(); await yield_now(); 1 }, fn() { await yield_now(); 2 }])[0]
+}
+fn fails() -> Int {
+    await yield_now()
+    let xs: List<Int> = []
+    xs[0]
+}
+print("{await at_once([fn() { await inner() }, fn() { await fails() }])}")
+---
+// A function passed one that suspends, through another it is passed.
+fn twice(f: fn(fn())) { await f(fn() { print("in"); await yield_now(); print("back") }) }
+fn user(g: fn()) { await g() }
+fn feed(a: fn(fn()), b: fn()) { await a(b) }
+fn slow() { await yield_now(); print("slow done") }
+await at_once([fn() { await twice(user) }, fn() { print("other") }])
+await at_once([fn() { await feed(user, slow) }, fn() { print("other 2") }])

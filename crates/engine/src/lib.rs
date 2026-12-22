@@ -66,7 +66,7 @@ pub const DEVICE_TARGET: &str = "aarch64-unknown-none";
 
 /// The Wasmtime version that the workspace pins (`Cargo.toml`). Part of
 /// [`Tier::fingerprint`]; a unit test in `tools/mkimage` keeps it in step.
-pub const WASMTIME_VERSION: &str = "51.0.1";
+pub const WASMTIME_VERSION: &str = "52.0.0";
 
 /// What kind of code a component is compiled to. See the crate docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +189,12 @@ fn shared() -> Config {
     // calls, matches, lets and closures all reach `MAX_DEPTH` first.
     config.max_wasm_stack(1 << 20);
     config.wasm_component_model_async(true);
+
+    // Components may import one interface under several names, and say what
+    // an import is for (`(implements ..)` and `(external-id ..)`): how a
+    // driver declares the device it drives (`wit/virtio.wit`). An engine
+    // without this refuses such a component.
+    config.wasm_component_model_implements(true);
 
     // The kernel gives Wasmtime no virtual memory tricks yet, so linear
     // memories are plain heap allocations: no address space reservation, no

@@ -1,0 +1,23 @@
+nested 36
+returned 2
+? left Err("not a number")
+after [10, 2, 3] 4 ["a", "x", "bb", "ccc"]
+---
+error: push: the list cannot change while a loop walks it
+---
+1
+error: the list cannot change while a loop walks it
+---
+error: pop: the list cannot change while a loop walks it
+---
+20
+---
+walk 1
+walk 2
+grow
+error: push: the list cannot change while a loop walks it
+---
+walk 1
+walk 2
+grow
+[0, 3] [1, 2, 3]

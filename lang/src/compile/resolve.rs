@@ -146,6 +146,7 @@ impl Resolver {
             | StmtKind::Impl(_)
             | StmtKind::Break
             | StmtKind::Continue => {}
+            StmtKind::Yield(value) => self.expr(value),
             StmtKind::Assign(target, _, value) => {
                 match target {
                     Target::Var(name) => self.use_name(name),
@@ -171,6 +172,7 @@ impl Resolver {
             Pattern::Bind(name) => self.bind(name, key(pattern), false),
             Pattern::Case(_, Some(inner)) => self.pattern(inner),
             Pattern::Tuple(parts) => parts.iter().for_each(|p| self.pattern(p)),
+            Pattern::Fields(p) => p.fields.iter().for_each(|(_, p)| self.pattern(p)),
             _ => {}
         }
     }
@@ -180,7 +182,7 @@ impl Resolver {
             Expr::Nil | Expr::Bool(_) | Expr::Int(..) | Expr::Float(_) | Expr::Char(_) | Expr::Str(_) => {}
             Expr::Var(name) => self.use_name(name),
             Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| self.expr(e)),
-            Expr::Unary(_, e) | Expr::Field(e, _) | Expr::Try(e) => self.expr(e),
+            Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => self.expr(e),
             Expr::Binary(_, a, b)
             | Expr::And(a, b)
             | Expr::Or(a, b)
@@ -224,7 +226,7 @@ impl Resolver {
                     }
                 }
             }
-            Expr::Record(_, fields, base) => {
+            Expr::Record(_, fields, base, _) => {
                 fields.iter().for_each(|(_, e)| self.expr(e));
                 if let Some(base) = base {
                     self.expr(base);
@@ -286,7 +288,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
     match expr {
         Expr::Var(name) => add(name),
         Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| walk(e, add)),
-        Expr::Unary(_, e) | Expr::Field(e, _) | Expr::Try(e) => walk(e, add),
+        Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => walk(e, add),
         Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Range(a, b) | Expr::Index(a, b) => {
             walk(a, add);
             walk(b, add);
@@ -323,7 +325,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
                 }
             }
         }
-        Expr::Record(_, fields, base) => {
+        Expr::Record(_, fields, base, _) => {
             fields.iter().for_each(|(_, e)| walk(e, add));
             if let Some(base) = base {
                 walk(base, add);

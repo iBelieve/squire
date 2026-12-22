@@ -4,8 +4,11 @@
 //! noted first, so a type that holds itself gets a recursive function).
 
 use super::func::FnGen;
-use super::{Compiler, Lowered, ints, reference, rt};
+use super::{CaseBody, Compiler, Lowered, ints, reference, rt};
+use crate::ast::Holds;
+use crate::check::{Collection, collection, map_types};
 use crate::types::{Ty, Width};
+use crate::value::hash_bytes;
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 /// The most items a list may hold, as in the interpreter (`interp::MAX_LEN`).
@@ -28,8 +31,12 @@ pub(super) fn helper(
     let index = c.m.add_func(func_ty);
     c.helpers.insert((kind, ty.clone()), index);
     let mut f = FnGen::new(std::rc::Rc::new([]), params, Ty::Nil, false);
+    f.name = match ty {
+        Ty::Nil => kind.to_string(),
+        ty => format!("{kind}<{ty}>"),
+    };
     make(c, &mut f)?;
-    c.m.define_func(index, f.finish()?);
+    f.define(c, index)?;
     Ok(index)
 }
 
@@ -99,6 +106,23 @@ pub fn list_get(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
+/// Fail (as `fail_walked(what)`) if a loop is walking the list in local
+/// `at`, of struct type `list`: it cannot change until the loop ends.
+pub fn changeable(f: &mut FnGen, list: u32, at: u32, what: i32) {
+    f.emit(I::LocalGet(at));
+    f.emit(I::StructGet {
+        struct_type_index: list,
+        field_index: WALKERS,
+    });
+    f.open(I::If(BlockType::Empty));
+    f.emit(I::I32Const(what));
+    f.emit(I::Call(rt::func::fail_walked));
+    f.close();
+}
+
+/// A list's field counting the loops walking it.
+pub const WALKERS: u32 = 2;
+
 /// `xs[i] = x`.
 pub fn list_set(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
@@ -127,6 +151,7 @@ pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
     helper(c, "push", ty, vec![reference(list), item], None, |_, f| {
         let n = f.local(ValType::I32);
         let grown = f.local(reference(array));
+        changeable(f, list, 0, 0);
         len(f, list, 0);
         f.emit(I::LocalTee(n));
         f.emit(I::I32Const(MAX_LEN));
@@ -185,6 +210,7 @@ pub fn list_pop(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
     helper(c, "pop", ty, vec![reference(list)], Some(item), |_, f| {
         let n = f.local(ValType::I32);
+        changeable(f, list, 0, 1);
         len(f, list, 0);
         f.emit(I::I32Eqz);
         f.open(I::If(BlockType::Empty));
@@ -251,6 +277,7 @@ pub fn list_concat(c: &mut Compiler, ty: &Ty) -> u32 {
             });
             f.emit(I::LocalGet(total));
             f.emit(I::LocalGet(out));
+            f.emit(I::I32Const(0));
             f.emit(I::StructNew(list));
             Ok(())
         },
@@ -308,6 +335,7 @@ pub fn list_slice(c: &mut Compiler, ty: &Ty) -> u32 {
             });
             f.emit(I::LocalGet(n));
             f.emit(I::LocalGet(out));
+            f.emit(I::I32Const(0));
             f.emit(I::StructNew(list));
             Ok(())
         },
@@ -382,8 +410,18 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.close();
                 f.emit(I::I32Const(1));
             }
-            // Objects are equal only to themselves.
-            Ty::Named(name, _) if c.checker.type_info(name).is_some_and(|info| info.class) => {
+            // As the prelude compares them.
+            Ty::Named(..) if map_types(ty).is_some() => {
+                let same = map_method(c, "Map.same", ty)?;
+                f.emit(I::LocalGet(0));
+                f.emit(I::LocalGet(1));
+                f.emit(I::Call(same));
+            }
+            // A Set is equal by its Map, as a record by its fields; other
+            // objects only to themselves.
+            Ty::Named(name, _)
+                if collection(ty).is_none() && c.checker.type_info(name).is_some_and(|info| info.class) =>
+            {
                 f.emit(I::I32Const(0));
             }
             Ty::Named(..) | Ty::Tuple(_) => match c.lower(ty) {
@@ -423,22 +461,28 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     f.emit(I::I32Const(0));
                     f.emit(I::Return);
                     f.close();
-                    for (k, (_, holds)) in cases.iter().enumerate() {
-                        let Some((st, held)) = holds else { continue };
+                    for (k, (_, body)) in cases.iter().enumerate() {
+                        let Some(body) = body else { continue };
                         f.emit(I::LocalGet(tag));
                         f.emit(I::I32Const(k as i32));
                         f.emit(I::I32Eq);
                         f.open(I::If(BlockType::Empty));
-                        for side in 0..2 {
-                            f.emit(I::LocalGet(side));
-                            f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
-                            f.emit(I::StructGet {
-                                struct_type_index: *st,
-                                field_index: 1,
-                            });
+                        for (i, held) in body.fields() {
+                            for side in 0..2 {
+                                f.emit(I::LocalGet(side));
+                                f.emit(I::RefCastNullable(HeapType::Concrete(body.ty)));
+                                f.emit(I::StructGet {
+                                    struct_type_index: body.ty,
+                                    field_index: i,
+                                });
+                            }
+                            f.equal(c, held)?;
+                            f.emit(I::I32Eqz);
+                            f.open(I::If(BlockType::Empty));
+                            f.emit(I::I32Const(0));
+                            f.emit(I::Return);
+                            f.close();
                         }
-                        f.equal(c, held)?;
-                        f.emit(I::Return);
                         f.close();
                     }
                     f.emit(I::I32Const(1));
@@ -446,6 +490,79 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 _ => return Err(format!("cannot compare {ty}s")),
             },
             ty => return Err(format!("cannot compare {ty}s")),
+        }
+        Ok(())
+    })
+}
+
+/// The prelude's Map method `name`, for the Map type `ty`.
+pub fn map_method(c: &mut Compiler, name: &str, ty: &Ty) -> Result<u32, String> {
+    let (key, value) = map_types(ty).ok_or_else(|| format!("{ty} is not a Map"))?;
+    c.instance(&name.into(), vec![key, value], vec![])
+}
+
+/// Mix a value of `ty`, which has `Hash`, into a hash: a function from
+/// the hash and the value to the new hash. As `value::hash` does, so that
+/// both engines give the same.
+pub fn hash(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
+    let val = c.val(ty);
+    let params = vec![ValType::I64, val];
+    helper(c, "hash", ty, params, Some(ValType::I64), |c, f| {
+        match ty {
+            Ty::Range => {
+                f.emit(I::LocalGet(0));
+                for field in 0..2 {
+                    f.emit(I::LocalGet(1));
+                    f.emit(I::StructGet {
+                        struct_type_index: rt::ty::range,
+                        field_index: field,
+                    });
+                    f.emit(I::Call(rt::func::hash_mix));
+                }
+            }
+            Ty::Named(..) | Ty::Tuple(_) => match c.lower(ty) {
+                Lowered::Record { ty: st, fields } => {
+                    f.emit(I::LocalGet(0));
+                    for (i, (_, fty)) in fields.iter().enumerate() {
+                        f.emit(I::LocalGet(1));
+                        f.emit(I::StructGet {
+                            struct_type_index: st,
+                            field_index: i as u32,
+                        });
+                        f.hash(c, fty)?;
+                    }
+                }
+                Lowered::Enum { base, cases } => {
+                    for (k, (name, holds)) in cases.iter().enumerate() {
+                        f.emit(I::LocalGet(1));
+                        f.emit(I::StructGet {
+                            struct_type_index: base,
+                            field_index: 0,
+                        });
+                        f.emit(I::I32Const(k as i32));
+                        f.emit(I::I32Eq);
+                        f.open(I::If(BlockType::Empty));
+                        f.emit(I::LocalGet(0));
+                        f.emit(I::I64Const(hash_bytes(0, name.as_bytes()) as i64));
+                        f.emit(I::Call(rt::func::hash_mix));
+                        let fields = holds.iter().flat_map(|body| body.fields().map(|f| (body.ty, f)));
+                        for (st, (i, held)) in fields {
+                            f.emit(I::LocalGet(1));
+                            f.emit(I::RefCastNullable(HeapType::Concrete(st)));
+                            f.emit(I::StructGet {
+                                struct_type_index: st,
+                                field_index: i,
+                            });
+                            f.hash(c, held)?;
+                        }
+                        f.emit(I::Return);
+                        f.close();
+                    }
+                    f.emit(I::Unreachable);
+                }
+                _ => return Err(format!("cannot hash {ty}s")),
+            },
+            ty => return Err(format!("cannot hash {ty}s")),
         }
         Ok(())
     })
@@ -757,6 +874,23 @@ fn stop_if_full(c: &mut Compiler, f: &mut FnGen) {
     f.close();
 }
 
+/// Replace the record or object of type `ty` on the stack with its field
+/// `field`, for the field's type.
+fn get_field(c: &mut Compiler, f: &mut FnGen, ty: &Ty, field: &str) -> Result<Ty, String> {
+    let Lowered::Record { ty: st, fields } = c.lower(ty) else {
+        return Err(format!("a {ty} has no fields"));
+    };
+    let index = fields
+        .iter()
+        .position(|(name, _)| **name == *field)
+        .ok_or_else(|| format!("{ty} has no field {field}"))?;
+    f.emit(I::StructGet {
+        struct_type_index: st,
+        field_index: index as u32,
+    });
+    Ok(fields[index].1.clone())
+}
+
 /// Write how a value of `ty` shows as source text to the output: a
 /// function taking the value.
 fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
@@ -771,6 +905,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.emit(I::Call(out));
             }
             Ty::Nil | Ty::Var(_) | Ty::Param(_) => put(c, f, "nil"),
+            Ty::Iter(..) => return Err("an Iter cannot print".into()),
             Ty::Fn(..) => {
                 // Its text is in the closure.
                 let (closure, _) = c.fn_types(ty);
@@ -888,32 +1023,99 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 put(c, f, ")");
                 leave(c, f, false);
             }
+            // Map { "a": 1, "b": 2 }, Set { 1, 2 }.
+            Ty::Named(name, _) if matches!(collection(ty), Some(Collection::Map | Collection::Set)) => {
+                enter(c, f, &format!("{name} {{ ... }}"), true, true, true);
+                put(c, f, &format!("{name} {{"));
+                f.emit(I::LocalGet(0));
+                // A Set's Map, whose keys are its items.
+                let is_set = collection(ty) == Some(Collection::Set);
+                let map_ty = match is_set {
+                    true => get_field(c, f, ty, "map")?,
+                    false => ty.clone(),
+                };
+                let map_val = c.val(&map_ty);
+                let map = f.local(map_val);
+                f.emit(I::LocalSet(map));
+                let [hashes, keys, values] = ["hashes", "keys", "values"].map(|field| {
+                    f.emit(I::LocalGet(map));
+                    let list_ty = get_field(c, f, &map_ty, field)?;
+                    let (list, array, _) = list_parts(c, &list_ty);
+                    let local = f.local(reference(list));
+                    f.emit(I::LocalSet(local));
+                    Ok::<_, String>((list_ty, list, array, local))
+                });
+                let (hashes, keys, values) = (hashes?, keys?, values?);
+                let i = f.local(ValType::I32);
+                let shown = f.local(ValType::I32);
+                let item = |f: &mut FnGen, (_, list, array, local): &(Ty, u32, u32, u32)| {
+                    items(f, *list, *local);
+                    f.emit(I::LocalGet(i));
+                    f.emit(I::ArrayGet(*array));
+                };
+                let done = f.open(I::Block(BlockType::Empty));
+                let top = f.open(I::Loop(BlockType::Empty));
+                f.emit(I::LocalGet(i));
+                len(f, hashes.1, hashes.3);
+                f.emit(I::I32GeU);
+                f.br_if(done);
+                // One that is not removed.
+                item(f, &hashes);
+                f.emit(I::I64Const(0));
+                f.emit(I::I64GeS);
+                f.open(I::If(BlockType::Empty));
+                f.emit(I::LocalGet(shown));
+                f.open(I::If(BlockType::Empty));
+                put(c, f, ", ");
+                f.emit(I::Else);
+                put(c, f, " ");
+                f.close();
+                f.emit(I::I32Const(1));
+                f.emit(I::LocalSet(shown));
+                for (list, before) in [(&keys, ""), (&values, ": ")] {
+                    if !before.is_empty() {
+                        if is_set {
+                            break;
+                        }
+                        put(c, f, before);
+                    }
+                    let Ty::List(item_ty) = &list.0 else {
+                        return Err(format!("cannot print a {ty}"));
+                    };
+                    let write_item = write(c, item_ty)?;
+                    item(f, list);
+                    f.emit(I::Call(write_item));
+                }
+                stop_if_full(c, f);
+                f.close();
+                f.emit(I::LocalGet(i));
+                f.emit(I::I32Const(1));
+                f.emit(I::I32Add);
+                f.emit(I::LocalSet(i));
+                f.br(top);
+                f.close();
+                f.close();
+                f.emit(I::LocalGet(shown));
+                f.open(I::If(BlockType::Empty));
+                put(c, f, " ");
+                f.close();
+                put(c, f, "}");
+                leave(c, f, true);
+            }
             Ty::Named(name, _) => match c.lower(ty) {
                 Lowered::Record { ty: st, fields } => {
                     let class = c.checker.type_info(name).is_some_and(|info| info.class);
+                    let name = crate::package::own_name(name);
                     enter(c, f, &format!("{name} {{ ... }}"), class, class, true);
                     put(c, f, &format!("{name} {{ "));
-                    for (i, (field, fty)) in fields.iter().enumerate() {
-                        let text = match i {
-                            0 => format!("{field}: "),
-                            _ => format!(", {field}: "),
-                        };
-                        put(c, f, &text);
-                        let write_field = write(c, fty)?;
-                        f.emit(I::LocalGet(0));
-                        f.emit(I::StructGet {
-                            struct_type_index: st,
-                            field_index: i as u32,
-                        });
-                        f.emit(I::Call(write_field));
-                        stop_if_full(c, f);
-                    }
+                    write_fields(c, f, st, 0, 0, &fields)?;
                     put(c, f, " }");
                     leave(c, f, class);
                 }
                 Lowered::Enum { base, cases } => {
                     let done = f.open(I::Block(BlockType::Empty));
                     for (k, (case, holds)) in cases.iter().enumerate() {
+                        let case = crate::package::own_name(case);
                         f.emit(I::LocalGet(0));
                         f.emit(I::StructGet {
                             struct_type_index: base,
@@ -924,7 +1126,22 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                         f.open(I::If(BlockType::Empty));
                         match holds {
                             None => put(c, f, case),
-                            Some((st, held)) => {
+                            Some(CaseBody {
+                                ty: st,
+                                holds: Holds::Fields(fields),
+                            }) => {
+                                enter(c, f, &format!("{case} {{ ... }}"), false, false, true);
+                                put(c, f, &format!("{case} {{ "));
+                                let v = f.local(reference(*st));
+                                f.emit(I::LocalGet(0));
+                                f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
+                                f.emit(I::LocalSet(v));
+                                write_fields(c, f, *st, 1, v, fields)?;
+                                put(c, f, " }");
+                                leave(c, f, false);
+                            }
+                            Some(body) => {
+                                let (st, held) = (&body.ty, body.one()?);
                                 let write_held = write(c, held)?;
                                 enter(c, f, &format!("{case}(...)"), false, false, true);
                                 put(c, f, &format!("{case}("));
@@ -950,6 +1167,34 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
         }
         Ok(())
     })
+}
+
+/// Write the `fields` of the struct in the local `value`, of the type `st`,
+/// whose first is its field `first`: `x: 1, y: 2`.
+fn write_fields(
+    c: &mut Compiler,
+    f: &mut FnGen,
+    st: u32,
+    first: u32,
+    value: u32,
+    fields: &[(std::rc::Rc<str>, Ty)],
+) -> Result<(), String> {
+    for (i, (field, ty)) in fields.iter().enumerate() {
+        let text = match i {
+            0 => format!("{field}: "),
+            _ => format!(", {field}: "),
+        };
+        put(c, f, &text);
+        let write_field = write(c, ty)?;
+        f.emit(I::LocalGet(value));
+        f.emit(I::StructGet {
+            struct_type_index: st,
+            field_index: first + i as u32,
+        });
+        f.emit(I::Call(write_field));
+        stop_if_full(c, f);
+    }
+    Ok(())
 }
 
 /// `xs.sort()` for a `List<U64>`: as Ints with the top bit flipped, which
@@ -1112,7 +1357,7 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     _ => None,
                 };
                 if let Some(method) = method.filter(|m| c.fns.contains_key(m)) {
-                    let func = c.instance(&method, vec![])?;
+                    let func = c.instance(&method, vec![], vec![])?;
                     let first = f.local(reference(rt::ty::bytes));
                     f.guarded(c, first, |f| {
                         f.emit(I::LocalGet(v));
@@ -1143,12 +1388,14 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 }
             }
             Lowered::Enum { base, cases } => {
-                for (k, (_, holds)) in cases.iter().enumerate() {
-                    let Some((st, held)) = holds else { continue };
-                    if !c.checker.affine(held) {
+                for (k, (_, body)) in cases.iter().enumerate() {
+                    let Some(body) = body else { continue };
+                    let st = &body.ty;
+                    let owned: Vec<(u32, &Ty)> =
+                        body.fields().filter(|(_, held)| c.checker.affine(held)).collect();
+                    if owned.is_empty() {
                         continue;
                     }
-                    let step = drop_step(c, held)?;
                     f.emit(I::LocalGet(v));
                     f.emit(I::StructGet {
                         struct_type_index: base,
@@ -1157,14 +1404,18 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     f.emit(I::I32Const(k as i32));
                     f.emit(I::I32Eq);
                     f.open(I::If(BlockType::Empty));
-                    f.emit(I::LocalGet(v));
-                    f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
-                    f.emit(I::StructGet {
-                        struct_type_index: *st,
-                        field_index: 1,
-                    });
-                    f.emit(I::RefFunc(step));
-                    f.emit(I::Call(push));
+                    // Pushed in order, so the last field pops first.
+                    for (i, held) in owned {
+                        let step = drop_step(c, held)?;
+                        f.emit(I::LocalGet(v));
+                        f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
+                        f.emit(I::StructGet {
+                            struct_type_index: *st,
+                            field_index: i,
+                        });
+                        f.emit(I::RefFunc(step));
+                        f.emit(I::Call(push));
+                    }
                     f.close();
                 }
             }
@@ -1245,8 +1496,9 @@ fn helper_typed(
     c.helpers.insert((kind, ty.clone()), index);
     let anyref = ValType::Ref(wasm_encoder::RefType::ANYREF);
     let mut f = FnGen::new(std::rc::Rc::new([]), vec![anyref], Ty::Nil, false);
+    f.name = format!("{kind}<{ty}>");
     make(c, &mut f)?;
-    c.m.define_func(index, f.finish()?);
+    f.define(c, index)?;
     Ok(index)
 }
 

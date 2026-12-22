@@ -214,7 +214,12 @@ impl kernel::HostComponent for Init {
     }
 
     async fn imports(&mut self, component: Resource<Loaded>) -> Result<Result<Vec<String>, String>> {
-        self.components.get_mut(&component)?.imports(&self.context).await
+        let imports = self
+            .components
+            .get_mut(&component)?
+            .imports(&self.context)
+            .await?;
+        Ok(imports.map(|imports| imports.into_iter().map(|i| i.name).collect()))
     }
 
     async fn drop(&mut self, component: Resource<Loaded>) -> Result<()> {

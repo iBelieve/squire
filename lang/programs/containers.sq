@@ -70,15 +70,16 @@ print(early())
 // function doing it) ends.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
-fn set(xs: List<File>, n: Str) {
+fn set(own xs: List<File>, n: Str) -> List<File> {
     xs[0] = File { name: n }
     print("set {n}")
+    xs
 }
 {
     var xs = [File { name: "a" }, File { name: "b" }]
     xs[1] = File { name: "c" }
     print("assigned")
-    set(xs, "d")
+    xs = set(xs, "d")
     print("end")
 }
 ---
@@ -92,7 +93,7 @@ fn fill(own xs: List<File>) {
 }
 {
     let e: List<File> = []
-    let m = e
+    var m = e
     m.push(File { name: "late" })
     print("mid")
 }
@@ -123,7 +124,7 @@ print("after")
 // list's items.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
-resource Dir { name: Str, files: List<File> }
+resource Dir { name: Str, var files: List<File> }
 fn Dir.drop(self) { print("closing dir {self.name} with {self.files.len()}") }
 fn Dir.add(self, n: Str) { self.files.push(File { name: n }) }
 {
@@ -150,3 +151,56 @@ print(both(false))
 fn three() -> List<File> { [File { name: "1" }, File { name: "2" }, File { name: "3" }] }
 print(three().pop().name)
 print("after")
+---
+// A loop over a list, run again by the loop around it, starts over.
+var rounds = 0
+while rounds < 2 {
+    rounds += 1
+    for x in [1, 2] {
+        print("{rounds}.{x}")
+    }
+}
+fn again() {
+    for _ in 0..2 {
+        for s in "ab" {
+            print(s)
+        }
+    }
+}
+again()
+---
+// A list that can change moves to its new name, so each name sees only
+// its own list; assigning the var again gives it a new one.
+record Chunk { items: List<Int> }
+fn chunks(xs: List<Int>, size: Int) -> List<Chunk> {
+    var out = []
+    var row = []
+    for x in xs {
+        row.push(x)
+        if row.len() == size {
+            out.push(Chunk { items: row })
+            row = []
+        }
+    }
+    if row.len() > 0 {
+        out.push(Chunk { items: row })
+    }
+    out
+}
+fn take_all(own xs: List<Int>) -> List<Int> {
+    xs.push(0)
+    xs
+}
+let cs = chunks([1, 2, 3, 4, 5], 2)
+for c in cs {
+    print(c.items)
+}
+fn hand_over() {
+    var built = [7]
+    built.push(8)
+    let kept = take_all(built)
+    built = [9]
+    built.push(10)
+    print(kept, built)
+}
+hand_over()

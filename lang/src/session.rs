@@ -23,9 +23,11 @@ pub enum Outcome {
 
 pub struct Session {
     checker: Checker,
-    interp: Interp,
+    pub(crate) interp: Interp,
     /// The globals and types the prelude defined.
     prelude: BTreeSet<Rc<str>>,
+    /// The last syntax or type error shown, for `:explain`.
+    last_error: Option<(crate::diag::Kind, String)>,
 }
 
 impl Default for Session {
@@ -34,6 +36,7 @@ impl Default for Session {
             checker: Checker::default(),
             interp: Interp::default(),
             prelude: BTreeSet::new(),
+            last_error: None,
         };
         let block = parse(PRELUDE).expect("the prelude parses");
         let out = session.run(&block, true);
@@ -69,23 +72,41 @@ const HELP: &[&str] = &[
     "  take(x.f)   replace(x.f, v)     x.f's value, leaving None there (or putting v)",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
     "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
+    "  enum Expr { Num(Int), Add { left: Expr, right: Expr } }    a case can have named fields",
+    "  match e { Num(n) => n, Add { left, .. } => 0 }    a pattern names fields (records' too);",
+    "                                  x: 0 matches one's value, and .. ignores the rest",
+    "  let Point { x, y } = p          and for Point { x, .. } in ps take a record apart",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",
     "  f()?                            in a function: the value in a Some or Ok,",
     "                                  or return the None or Err",
     "  let b: U8 = 0xff                sized integers: U8 U16 U32 U64 S8 S16 S32 (Int is 64 bits);",
     "                                  u8(x), int(x) and the like convert, overflow is an error",
     "  a & b  a | b  a ^ b  !a  a << n  a >> n    bits; a.wrapping_add(b) wraps around",
-    "  let p = bytes(8)  p[0]  p.u16_be(2)  p.set_le(4, u32(x))    Bytes, for binary data",
+    "  var p = bytes(8)  p[0]  p.u16_be(2)  p.set_le(4, u32(x))    Bytes, for binary data",
     "  'a'  '\\n'  for c in s { ... }  c.is_ascii_digit()    Char: one character (a code point)",
     "  s.byte_len()  s.byte_at(i)  s.byte_slice(i, j)  s.byte_find(t)    a Str's UTF-8 bytes (fast)",
     "  s.char_len()  s.char_at(i)  s.substring(i, j)  s.find(t)    its characters (walk it)",
     "  s.trim()  s.lines()  s.replace(a, b)  s.parse_int()  s.starts_with(t)  s.contains(t)",
     "  let b = StrBuilder(); b.push(s); b.push_char(c); b.to_str()    build a string in a loop",
+    "  xs.iter().map(f).filter(g).sum()    an Iter: items one at a time, as a loop asks",
+    "                                  (iter or rev on lists and ranges, s.chars(); map filter take skip",
+    "                                  enumerate zip, then sum count find any all reduce to_list)",
+    "  fn evens(n: Int) -> Iter<Int> { for i in 0..n { if i % 2 == 0 { yield i } } }",
+    "                                  a function making an Iter yields its items",
+    "  for await row in rows() { ... }    a loop over an Iter whose code can suspend",
+    "  var m = Map(); m[key] = 1; m[key] += 1; m.get(key); m.remove(key)    a Map, in the order keys went in",
+    "                                  (m.len() m.contains_key(k) m.keys() m.values() m.copy();",
+    "                                  Map.from(pairs); for (key, value) in m.iter() { ... })",
+    "  var s = Set(); s.insert(x); s.contains(x); a.union(b)    a Set (remove iter intersection",
+    "                                  difference is_subset; Set.from(xs.iter()))",
     "  trait Show { fn show(self) -> Str }    methods a type can have (a body is a default)",
     "  impl Show for Point { fn show(self) -> Str { ... } }    gives Point the trait",
     "  impl<T: Show> Show for List<T> { ... }    for every List whose items have Show",
     "  fn show_all<T: Show>(xs: List<T>) -> Str { ... }    T must have Show: x.show()",
-    "  types: Nil Bool Int U8..S32 Float Char Str Bytes Range List<T> Option<T> Result<T, E> fn(T) -> U",
+    "  fn f<T: Hash>(x: T)             built-in traits, which a type has if all it holds does:",
+    "                                  Eq (a == b), Hash (keys of a Map, items of a Set), Ord (a < b, sort)",
+    "  types: Nil Bool Int U8..S32 Float Char Str Bytes Range List<T> Map<K, V> Set<T> Iter<T>",
+    "         Option<T> Result<T, E> fn(T) -> U",
     "Redefine a function and every caller uses the new one; a global may change",
     "its type only while nothing else uses it.",
     "Built in:",
@@ -97,6 +118,7 @@ const COMMANDS: &[&str] = &[
     "  :defs        what you have defined, and their types",
     "  :show NAME   the source of a function",
     "  :type EXPR   the type of an expression, without running it",
+    "  :explain     why the last error is one, and how to fix it (:explain CODE, :explain all)",
     "  :reset       forget your definitions",
 ];
 
@@ -109,6 +131,20 @@ impl Session {
         if let Some(command) = trimmed.strip_prefix(':') {
             return Outcome::Done(self.command(command));
         }
+        let outcome = self.eval_code(source, trimmed);
+        if let Outcome::Done(lines) = &outcome {
+            for line in lines {
+                if let Some(message) = line.strip_prefix("type error: ") {
+                    self.last_error = Some((crate::diag::Kind::Type, message.into()));
+                } else if let Some(message) = line.strip_prefix("syntax error: ") {
+                    self.last_error = Some((crate::diag::Kind::Syntax, message.into()));
+                }
+            }
+        }
+        outcome
+    }
+
+    fn eval_code(&mut self, source: &str, trimmed: &str) -> Outcome {
         let multiline = trimmed.contains('\n');
         match parse(source) {
             Err(e) if e.incomplete && !source.ends_with('\n') => Outcome::Incomplete,
@@ -156,26 +192,28 @@ impl Session {
                 (Ok(_), Shown::Note(note)) => self.interp.print(&note),
                 (Ok(value), Shown::Nothing) => self.interp.finish_value(made.then_some(value)),
             };
-            out.append(&mut self.interp.output);
+            out.append(self.interp.output.get_mut());
             if let Err(e) = shown {
                 out.push(as_error(e));
                 // Resources the failed input put in globals go with it.
                 let doomed: Vec<Value> = self
                     .interp
                     .globals
+                    .get_mut()
                     .iter()
                     .filter(|(name, value)| {
                         value.resource_ptr().is_some()
-                            && saved_values.0.get(*name).and_then(Value::resource_ptr) != value.resource_ptr()
+                            && saved_values.0.borrow().get(*name).and_then(Value::resource_ptr)
+                                != value.resource_ptr()
                     })
                     .map(|(_, value)| value.clone())
                     .collect();
                 self.checker.restore(saved_types);
                 (self.interp.globals, self.interp.types) = saved_values;
                 self.interp.start();
-                self.interp.retired = doomed;
+                *self.interp.retired.get_mut() = doomed;
                 let dropped = self.interp.finish();
-                out.append(&mut self.interp.output);
+                out.append(self.interp.output.get_mut());
                 if let Err(e) = dropped {
                     out.push(as_error(e));
                 }
@@ -184,7 +222,7 @@ impl Session {
         }
         // Globals defined again drop what they held, once all is done.
         let dropped = self.interp.finish();
-        out.append(&mut self.interp.output);
+        out.append(self.interp.output.get_mut());
         if let Err(e) = dropped {
             out.push(as_error(e));
         }
@@ -194,7 +232,7 @@ impl Session {
     /// A global's value, for tests.
     #[cfg(test)]
     pub fn global(&self, name: &str) -> Option<Value> {
-        self.interp.globals.get(name).cloned()
+        self.interp.globals.borrow().get(name).cloned()
     }
 
     fn command(&mut self, command: &str) -> Vec<String> {
@@ -254,7 +292,10 @@ impl Session {
                         None => vec!["enum Result<T, E> { Ok(T), Err(E) } (built in)".into()],
                     };
                 }
-                match (self.checker.globals().get(arg), self.interp.globals.get(arg)) {
+                match (
+                    self.checker.globals().get(arg),
+                    self.interp.globals.get_mut().get(arg),
+                ) {
                     (Some(global), Some(Value::Fn(f))) if global.kind == Kind::Fn => {
                         f.def.source.lines().map(String::from).collect()
                     }
@@ -279,10 +320,32 @@ impl Session {
                 },
                 Err(e) => vec![format!("syntax error: {}", e.message)],
             },
+            "explain" => {
+                use crate::diag;
+                let code = match (arg, &self.last_error) {
+                    ("all", _) => {
+                        return diag::all()
+                            .map(|code| format!("  {:<18} {}", code.name, code.title))
+                            .collect();
+                    }
+                    ("", Some((kind, message))) => diag::classify(*kind, message),
+                    ("", None) => {
+                        return vec![
+                            "no error to explain yet: :explain CODE explains one (:explain all lists them)"
+                                .into(),
+                        ];
+                    }
+                    (name, _) => match diag::find(name) {
+                        Some(code) => code,
+                        None => return vec![format!("no code named {name}: :explain all lists them")],
+                    },
+                };
+                diag::explain(code).lines().map(String::from).collect()
+            }
             "reset" => {
                 self.interp.start();
                 let dropped = self.interp.drop_globals();
-                let mut out = std::mem::take(&mut self.interp.output);
+                let mut out = self.interp.output.take();
                 if let Err(e) = dropped {
                     out.push(e);
                 }

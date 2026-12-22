@@ -25,8 +25,9 @@ interface kernel {
     /// of them. Each instance of the result has its own plug instances.
     compose: static func(socket: borrow<component>, plugs: list<borrow<component>>) -> result<component, string>;
 
-    /// The interfaces it imports, by full name, such as
-    /// `squire:console/console@0.1.0`. This compiles it, if it was not
+    /// Its imports, by name: an interface's full name, such as
+    /// `squire:console/console@0.1.0`, or the name the component gave the
+    /// import, such as `tablet`. This compiles it, if it was not
     /// yet: an error is the compiler's.
     imports: func() -> result<list<string>, string>;
   }
@@ -39,7 +40,8 @@ interface kernel {
     /// The kernel, with the device of this name, such as `uart`: for a
     /// driver's `squire:hw/device` import (milestone 8), or its
     /// `squire:virtio/device` import for a virtio device such as
-    /// `virtio-rng`. A device has one driver at a time: an instance holds
+    /// `virtio-rng`. The import has to say it is for that device, by one of
+    /// its IDs (see `squire:virtio/device`). A device has one driver at a time: an instance holds
     /// it from its start until it is gone.
     device(string),
     /// An instance started before, which exports the interface under the
@@ -50,7 +52,7 @@ interface kernel {
 
   /// One import of a new instance, and who provides it.
   record link {
-    /// The interface's full name.
+    /// The import's name, as `component.imports` gives it.
     name: string,
     provider: provider,
   }
@@ -76,8 +78,11 @@ interface kernel {
     /// Every import needs exactly one link: a component can use nothing it
     /// was not given. A spawned instance cannot provide links (see
     /// `spawn`), and a name stays taken while an instance with it is alive,
-    /// spawned ones included. `on-trap` says what happens if it traps; a
-    /// restarted instance serves calls, but does not `run` again.
+    /// spawned ones included. If the component exports
+    /// `squire:lifecycle/lifecycle`, its `start` runs first: its error is
+    /// this call's. `on-trap` says what happens if it traps; a restarted
+    /// instance runs that `start` again (if it fails, the instance stays
+    /// stopped) and serves calls, but does not `run` again.
     start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<instance, string>;
 
     /// Call its `run` export (from the `squire:console/app` world) with
