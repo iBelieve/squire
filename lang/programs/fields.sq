@@ -1,0 +1,221 @@
+// A pattern looks into a record: each field is matched, named (`x` alone
+// is `x: x`) or ignored, and .. ignores the rest.
+record Point { x: Int, y: Int }
+record Line { from: Point, to: Point, label: Str }
+fn place(p: Point) -> Str {
+    match p {
+        Point { x: 0, y: 0 } => "the origin",
+        Point { x: 0, .. } => "on the y axis",
+        Point { y: 0, x } => "on the x axis at {x}",
+        Point { x, y } => "at {x}, {y}",
+    }
+}
+print(place(Point { x: 0, y: 0 }), place(Point { x: 0, y: 2 }))
+print(place(Point { x: 3, y: 0 }), place(Point { x: 3, y: 4 }))
+fn describe(l: Line) -> Str {
+    match l {
+        Line { from: Point { x: a, .. }, to: Point { x: b, .. }, label } =>
+            "{label} spans {b - a}",
+    }
+}
+print(describe(Line { from: Point { x: 1, y: 2 }, to: Point { x: 9, y: 0 }, label: "l" }))
+let origin = match Some((Point { x: 5, y: 6 }, true)) {
+    Some((Point { x, .. }, true)) => x,
+    Some((_, _)) => 1,
+    None => 0,
+}
+print(origin)
+---
+// A case can have named fields: made and matched as a record.
+enum Shape {
+    Empty,
+    Circle(Float),
+    Rect { width: Float, height: Float, filled: Bool },
+}
+let width = 2.0
+let rect = Rect { width, filled: true, height: 1.5 }
+print(rect, Circle(1.0), Empty)
+print("{rect}", [rect].len())
+fn area(s: Shape) -> Float {
+    match s {
+        Rect { width, height, filled: _ } => width * height,
+        Circle(r) => 3.0 * r * r,
+        Empty => 0.0,
+    }
+}
+print(area(rect), area(Circle(2.0)), area(Empty))
+fn solid(s: Shape) -> Bool {
+    match s { Rect { filled, .. } => filled, Circle(_) => false, Empty => false }
+}
+print(solid(rect), solid(Empty))
+print(rect == Rect { width: 2.0, height: 1.5, filled: true })
+print(rect == Rect { width: 2.0, height: 1.5, filled: false }, rect == Empty, rect != Circle(1.0))
+print(rect == Rect { width: 2.5, height: 1.5, filled: true })
+fn Shape.is_wide(self) -> Bool {
+    match self { Rect { width, height, .. } => width > height, Circle(_) => false, Empty => false }
+}
+print(rect.is_wide(), Empty.is_wide())
+---
+// A syntax tree, as a compiler has one: cases that hold their own type.
+enum Op { Add, Mul }
+enum Expr {
+    Num(Int),
+    Name { text: Str, line: Int },
+    Binary { op: Op, left: Expr, right: Expr },
+}
+fn show(e: Expr) -> Str {
+    match e {
+        Num(n) => str(n),
+        Name { text, .. } => text,
+        Binary { op: Add, left, right } => "({show(left)} + {show(right)})",
+        Binary { op: Mul, left, right } => "{show(left)} * {show(right)}",
+    }
+}
+fn simplify(e: Expr) -> Expr {
+    match e {
+        Binary { op, left, right } => match (op, simplify(left), simplify(right)) {
+            (Add, Num(a), Num(b)) => Num(a + b),
+            (Mul, Num(a), Num(b)) => Num(a * b),
+            (Mul, Num(1), other) => other,
+            (Add, Num(0), other) => other,
+            (o, l, r) => Binary { op: o, left: l, right: r },
+        },
+        other => other,
+    }
+}
+let x = Name { text: "x", line: 7 }
+let tree = Binary { op: Add, left: Num(0), right: Binary { op: Mul, left: Num(1), right: x } }
+print(show(tree), "is", show(simplify(tree)))
+print(tree)
+print(simplify(Binary { op: Mul, left: Num(6), right: Num(7) }))
+print(simplify(tree) == x, tree == simplify(tree))
+fn deep(n: Int) -> Expr {
+    var e = Num(0)
+    for _i in 0..n {
+        e = Binary { op: Add, left: e, right: Num(1) }
+    }
+    e
+}
+print(str(deep(120)).byte_len())
+---
+// Generic records and cases take apart as others do, a field at each of
+// the kinds of value.
+record Pair<A, B> { first: A, second: B }
+enum Tree<T> {
+    Leaf,
+    Node { left: Tree<T>, value: T, right: Tree<T> },
+}
+fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {
+    match p { Pair { first, second } => Pair { first: second, second: first } }
+}
+print(swap(Pair { first: 1, second: "a" }))
+fn Tree<T>.size(self) -> Int {
+    match self {
+        Leaf => 0,
+        Node { left, right, .. } => left.size() + 1 + right.size(),
+    }
+}
+fn insert(t: Tree<Int>, n: Int) -> Tree<Int> {
+    match t {
+        Leaf => Node { left: Leaf, value: n, right: Leaf },
+        Node { left, value, right } => if n < value {
+            Node { left: insert(left, n), value, right }
+        } else {
+            Node { left, value, right: insert(right, n) }
+        },
+    }
+}
+var t = Leaf
+for n in [5, 2, 8, 1] {
+    t = insert(t, n)
+}
+print(t.size(), t)
+record Mixed { b: U8, c: Char, s: Str, f: Float, xs: List<Int>, o: Option<Int> }
+let m = Mixed { b: 255, c: 'q', s: "str", f: 1.5, xs: [1, 2], o: Some(3) }
+print(match m {
+    Mixed { b: 255, c: 'q', s: "no", .. } => "wrong",
+    Mixed { b: 255, c: 'q', s: "str", o: Some(n), xs, f } => "{n} {xs} {f}",
+    Mixed { .. } => "other",
+})
+// A closure keeps the fields it captures.
+fn adder(p: Pair<Int, Int>) -> fn(Int) -> Int {
+    match p { Pair { first, second } => fn(n) { n * first + second } }
+}
+print(adder(Pair { first: 10, second: 3 })(4))
+---
+// Resources in fields: a match that takes the value gives the fields it
+// names to the arm, and drops the others at once.
+resource File { name: Str }
+fn File.drop(self) { print("close {self.name}") }
+fn file(name: Str) -> File { File { name } }
+record Both { a: File, n: Int, b: File }
+enum Job {
+    Idle,
+    Copy { from: File, size: Int, to: File },
+}
+fn first(own both: Both) {
+    match both {
+        Both { b, .. } => print("have {b.name}"),
+    }
+    print("after the match")
+}
+first(Both { a: file("a"), n: 1, b: file("b") })
+fn run(own job: Job) {
+    match job {
+        Copy { to, from, size } => print("copy {size} from {from.name} to {to.name}"),
+        Idle => print("idle"),
+    }
+    print("ran")
+}
+run(Copy { from: file("in"), size: 3, to: file("out") })
+run(Idle)
+fn skip(own job: Job) {
+    match job {
+        Copy { size: 9, from: _, to } => print("nine to {to.name}"),
+        Copy { .. } => print("skipped"),
+        Idle => print("idle"),
+    }
+}
+skip(Copy { from: file("x"), size: 9, to: file("y") })
+skip(Copy { from: file("p"), size: 1, to: file("q") })
+// One that only looks lends them.
+fn look(job: Job) -> Str {
+    match job {
+        Copy { from, .. } => from.name,
+        Idle => "none",
+    }
+}
+{
+    let job = Copy { from: file("one"), size: 0, to: file("two") }
+    print(look(job))
+    print("end of the block")
+}
+// What a case's fields took drops if a later field leaves.
+fn try_copy(to: Option<Int>) -> Option<Int> {
+    let job = Copy { from: file("kept"), size: to?, to: file("never") }
+    drop(job)
+    to
+}
+print(try_copy(None))
+---
+// A field that waits: what came before it is kept over the wait.
+enum Msg { Quit, Move { x: Int, y: Int } }
+fn later(n: Int) -> Int { await yield_now(); n }
+fn make() -> Msg { Move { x: 1, y: await later(2) } }
+fn total(m: Msg) -> Int {
+    match m {
+        Move { x, y } => x + await later(y),
+        Quit => 0,
+    }
+}
+print(await make())
+print(await total(await make()))
+---
+// A case with named fields is a key as any other: equal ones hash alike.
+enum Key { Root, At { row: Int, name: Str }, Id(Int) }
+var seen = Map.new()
+seen.insert(At { row: 1, name: "a" }, 10)
+seen.insert(At { name: "a", row: 2 }, 20)
+seen.insert(Root, 30)
+print(seen.get(At { name: "a", row: 1 }), seen.get(At { row: 1, name: "b" }), seen.get(Root))
+print(At { row: 1, name: "a" }.hash(), At { row: 1, name: "a" }.hash() == At { row: 2, name: "a" }.hash(), Id(3).hash())
