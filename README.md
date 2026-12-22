@@ -89,7 +89,7 @@ cargo run -p squire-cli -- explain unused-name     # why it is an error, and how
 cargo run -p squire-cli -- health app.sq           # app.sq: ok, longest repeat 3 code lines (at most 4)
 ```
 
-A **Squire file can be a component** too. Its `package` line names the WIT package it defines, a `provide` block defines an interface and has its code, and `use` lines name the interfaces it calls, as static functions of a type per interface (`Todos.add(...)`); an imported interface is not a value. `provide squire:random/Entropy { ... }` serves an interface another package defines, as [`drivers/virtio-rng.sq`](drivers/virtio-rng.sq) does, and an `interface` block is a contract only, for others to serve. The shell's `todo` command talks to a to-do list written that way ([`components/todo.sq`](components/todo.sq)), which `system/boot.graph` starts like any other component:
+A **Squire file can be a component** too. Its `package` line names the WIT package it defines, a `provide` block defines an interface and has its code, and `use` lines name the interfaces it calls, as static functions of a type per interface (`Todos.add(...)`); an imported interface is not a value. `provide squire:random/Entropy { ... }` serves an interface another package defines, as [`drivers/virtio-rng.sq`](drivers/virtio-rng.sq) does, and an `interface` block is a contract only, for others to serve: its functions have no bodies, and a resource it hands out no fields (`resource Connection`, in [`system/net.sq`](system/net.sq)). The shell's `todo` command talks to a to-do list written that way ([`components/todo.sq`](components/todo.sq)), which `system/boot.graph` starts like any other component:
 
 ```
 package squire:todo@0.1.0
@@ -158,7 +158,7 @@ start shell {
 
 `tools/mkimage` works out every other link from what the components import and export ([`tools/mkimage/src/wiring.rs`](tools/mkimage/src/wiring.rs)) and writes the full graph to [`system/boot.graph`](system/boot.graph), which init follows. That file is checked in, so a review shows each link that changes, and an image build fails if it is out of date (`tools/build-image.sh --wire` writes it again). A build also fails if nothing provides an import, if two services do, if a component uses another service's insides or something restricted it was not given, and if anything outside a `drivers/` folder asks for a device.
 
-The network ([`wit/net.wit`](wit/net.wit) and [`system/ethernet.sq`](system/ethernet.sq)): three untrusted components, and only the last one reaches anything outside.
+The network (its interfaces are in [`system/net.sq`](system/net.sq) and [`system/ethernet.sq`](system/ethernet.sq)): three untrusted components, and only the last one reaches anything outside.
 
 - **virtio-net** ([`drivers/virtio-net.sq`](drivers/virtio-net.sq), written in Squire) drives the network card through kernel-owned virtqueues, like the entropy driver, and serves Ethernet frames (`squire:ethernet/link`).
 - **netstack** ([`components/netstack`](components/netstack)) is TCP/IP ([smoltcp](https://github.com/smoltcp-rs/smoltcp)) on those frames, with an address from DHCP, and serves TCP connections and UDP sockets (`squire:net/sockets`). No call holds it for more than a 50 ms slice, so its callers take turns.
