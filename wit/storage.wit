@@ -1,7 +1,6 @@
 package squire:storage@0.1.0;
 
-/// Folders and files, as capabilities (the storage milestone, and the
-/// planning doc's Storage section).
+/// Folders and files, as capabilities (the planning doc's Storage section).
 ///
 /// A `folder` handle is a folder and everything in it, and nothing else:
 /// paths are relative, names separated by `/`, with no `.` or `..`, so no

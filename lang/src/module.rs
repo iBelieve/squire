@@ -5,7 +5,7 @@
 //! (`Console.print("hi")`): an imported interface is not a value.
 //!
 //! ```text
-//! world squire:demo/spinner
+//! world squire:console/app
 //!
 //! fn run(_args: List<Str>) -> Result<Nil, Str> {
 //!     Console.print("started at {Clock.now()}")
@@ -364,7 +364,7 @@ pub enum Header {
     /// No `world` or `use` lines: a program, its top-level code being
     /// what it runs (`crate::compile::module`).
     Program,
-    /// `world squire:demo/spinner`: a component of that WIT world.
+    /// `world squire:console/app`: a component of that WIT world.
     World(String),
     /// `use squire:todo/Todos` lines: an app (the `squire:console/app`
     /// world) that also imports each interface they name. Only those
@@ -832,14 +832,14 @@ fn module_use(line: &str) -> Option<(bool, &str)> {
 }
 
 /// The world a Squire file names on its first line (`world
-/// squire:demo/spinner`), and the file with that line blanked, so that
-/// line numbers stay the same. Comments and blank lines may come first.
+/// squire:console/app`), and the file with that line blanked, so that line
+/// numbers stay the same. Comments and blank lines may come first.
 pub fn world_of(source: &str) -> Result<(String, String), String> {
     match header(source)? {
         (Header::World(world), rest) => Ok((world, rest)),
-        _ => Err(
-            "a Squire module starts with the world it implements, like `world squire:demo/spinner`".into(),
-        ),
+        _ => {
+            Err("a Squire module starts with the world it implements, like `world squire:console/app`".into())
+        }
     }
 }
 
@@ -1836,7 +1836,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         d
     };
     if header == Header::Program {
-        return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:demo/spinner`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
+        return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:console/app`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
     }
     // Errors with places of their own, every one or the first.
     let errors = |mut wrong: Vec<(Pos, String)>| {

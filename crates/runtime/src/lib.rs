@@ -25,24 +25,25 @@
 //! and `squire:init/kernel` (`wit/init.wit`), which only init gets. Through
 //! it, init compiles components, composes them, starts instances of them
 //! with each import linked to the kernel or to another instance (see
-//! [`squire_link`]), and runs them (milestone 5). Nothing else is started
-//! by the runtime, so what init links is all that any component can do.
+//! [`squire_link`]), and runs them. Nothing else is started by the runtime,
+//! so what init links is all that any component can do.
 //!
-//! Init can also link a driver to a device (milestone 8): the device's
-//! registers and interrupt line, through `squire:hw/device` (see
-//! [`devices`]), or a virtio device, whose queues and DMA memory the kernel
-//! owns, through `squire:virtio/device` (see [`virtio`]). The driver's
-//! import says which device it is for, and gets no other. And it says what happens when an instance traps: the
-//! instance is gone, the call that trapped fails (its caller gets an error
-//! where the function has one), and the instance stays stopped or a fresh
-//! one takes its place, up to [`MAX_RESTARTS`] times a minute.
+//! Init can also link a driver to a device: the device's registers and
+//! interrupt line, through `squire:hw/device` (see [`devices`]), or a virtio
+//! device, whose queues and DMA memory the kernel owns, through
+//! `squire:virtio/device` (see [`virtio`]). The driver's import says which
+//! device it is for, and gets no other. And it says what happens when an
+//! instance traps: the instance is gone, the call that trapped fails (its
+//! caller gets an error where the function has one), and the instance stays
+//! stopped or a fresh one takes its place, up to [`MAX_RESTARTS`] times a
+//! minute.
 //!
-//! All of it runs as tasks on the kernel's scheduler (milestone 6). Every
-//! call into WebAssembly is async: a guest gives the CPU back when it waits
-//! (for a timer, or for a busy component it calls) and when the timer
-//! interrupt advances the engine's epoch, so guests that never wait share
-//! the CPU too. Init can spawn an instance's `run` as a task of its own,
-//! which keeps running after init is done.
+//! All of it runs as tasks on the kernel's scheduler. Every call into
+//! WebAssembly is async: a guest gives the CPU back when it waits (for a
+//! timer, or for a busy component it calls) and when the timer interrupt
+//! advances the engine's epoch, so guests that never wait share the CPU
+//! too. Init can spawn an instance's `run` as a task of its own, which
+//! keeps running after init is done.
 
 #![no_std]
 
