@@ -1,7 +1,7 @@
 // A library's root: all that other packages can use of it is what this file
 // marks `pub` or passes on.
 use text/digits
-pub use @/point/{Point, Corner}
+pub use @/point/{Point, Corner, Stored}
 pub use @/point/half_way as middle
 
 pub let origin = Point { x: 0, y: 0 }
@@ -18,4 +18,12 @@ pub fn Point.parse(text: Str) -> Point {
 test "a point is parsed, and what is none is the origin" {
     assert_eq(Point.parse("4,5"), Point { x: 4, y: 5 })
     assert_eq(Point.parse("4,x"), origin)
+}
+
+// A module's variable names the parameter it has the name of, as a local does.
+let x = 2
+let y = 5
+
+test "a point at a module's variables" {
+    assert_eq(Point.at(x, y), Point.at(x: 2, y: 5))
 }

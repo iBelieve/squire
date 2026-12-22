@@ -1,0 +1,225 @@
+// while let runs its body for as long as the value fits the pattern, and
+// works the value out again each time round.
+class Queue { var items: List<Int> }
+fn Queue.next(self) -> Option<Int> {
+    if self.items.len() > 0 { Some(self.items.pop()) } else { None }
+}
+let q = Queue { items: [5, 4, 3, 2, 1] }
+while let Some(n) = q.next() {
+    if n == 2 {
+        continue
+    }
+    if n == 4 {
+        break
+    }
+    print("got", n)
+}
+print("left", q.items)
+while let Some(3) = q.next() { print("never") }
+print("left", q.items)
+// The name is new each round, so closures keep their round's.
+var fs: List<fn() -> Int> = []
+var i = 0
+fn below(n: Int) -> Option<Int> { if n < 3 { Some(n * 10) } else { None } }
+while let Some(x) = below(i) {
+    fs.push(fn() { x + i })
+    i += 1
+}
+print(fs.iter().map(fn(f) { f() }).to_list())
+---
+// Patterns look as deep as a match's do.
+enum Token { Num(Int), Op { sign: Char, tight: Bool }, End }
+record Read { token: Token, at: Int }
+fn read(at: Int) -> Result<Read, Str> {
+    match at {
+        0 => Ok(Read { token: Num(7), at })
+        1 => Ok(Read { token: Num(8), at })
+        2 => Ok(Read { token: Op { sign: '+', tight: true }, at })
+        3 => Ok(Read { token: End, at })
+        _ => Err("past the end")
+    }
+}
+fn scan() -> Result<Int, Str> {
+    var at = 0
+    while let Read { token: Num(n), at: here } = read(at)? {
+        print("number", n, here)
+        at += 1
+    }
+    while let (Ok(Read { token: Op { sign, .. }, .. }), true) = (read(at), at < 5) {
+        print("sign", sign)
+        at += 1
+    }
+    while let Ok(_) = read(at) { at += 1 }
+    print("stopped at", at)
+    Ok(at)
+}
+print(scan())
+---
+// A return and a ? leave from inside, and loops nest.
+fn digit(row: Int, at: Int) -> Result<Option<Int>, Str> {
+    if row == 3 { Err("no row {row}") } else if at < 3 { Ok(Some(row * 3 + at)) } else { Ok(None) }
+}
+fn find(want: Int) -> Result<Int, Str> {
+    var row = 0
+    while true {
+        var at = 0
+        while let Some(n) = digit(row, at)? {
+            if n == want {
+                return Ok(row * 10 + at)
+            }
+            at += 1
+        }
+        row += 1
+    }
+}
+print(find(5), find(9))
+---
+// The body owns what the pattern names, and what it does not name ends at
+// once; so does the value that does not fit.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn open(n: Int) -> Result<(File, File), File> {
+    if n < 4 {
+        Ok((File { name: "a{n}" }, File { name: "b{n}" }))
+    } else {
+        Err(File { name: "last" })
+    }
+}
+var n = 0
+while let Ok((f, _)) = open(n) {
+    print("have", f.name)
+    n += 1
+    if n == 1 { continue }
+    if n == 2 { drop(f) }
+    print("round", n)
+}
+print("done")
+fn kept() -> Option<File> {
+    while let Ok((f, g)) = open(0) {
+        print("between", g.name)
+        return Some(f)
+    }
+    None
+}
+{
+    let k = kept()
+    print("kept", match k { Some(f) => f.name, None => "none" })
+}
+while let Ok((f, g)) = open(1) {
+    print("both", f.name, g.name)
+    break
+}
+print("end")
+---
+// A body's last value ends each round; a variable matched is taken, and can
+// be given again.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn next(n: Int) -> Option<File> { if n > 0 { Some(File { name: "f{n}" }) } else { None } }
+{
+    var n = 2
+    var file = next(n)
+    while let Some(f) = file {
+        n -= 1
+        print("reading", f.name)
+        file = next(n)
+    }
+    print("n", n)
+}
+---
+// A field is only lent to the body.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Holder { var file: Option<File>, var reads: Int }
+fn Holder.read(self) {
+    while let Some(f) = self.file {
+        self.reads += 1
+        print("reading", f.name, self.reads)
+        if self.reads == 2 { break }
+    }
+}
+{
+    let h = Holder { file: Some(File { name: "h" }), reads: 0 }
+    h.read()
+    print("still", h.reads)
+}
+---
+// Suspending in the value and in the body, with values kept across it.
+class Source { var left: Int, name: Str }
+fn Source.read(self) -> Result<Option<Str>, Str> {
+    await yield_now()
+    if self.left == 0 {
+        return Ok(None)
+    }
+    self.left -= 1
+    Ok(Some("{self.name}{self.left}"))
+}
+fn drain(name: Str, count: Int) -> Result<Int, Str> {
+    let source = Source { left: count, name }
+    var total = 0
+    while let Some(part) = await source.read()? {
+        print("read", part)
+        await yield_now()
+        if part == "a1" {
+            continue
+        }
+        let seen = fn() { total += part.byte_len() }
+        seen()
+        await yield_now()
+        seen()
+        print("after", part)
+    }
+    Ok(total)
+}
+print(await at_once([fn() { await drain("a", 3) }, fn() { await drain("b", 2) }]))
+---
+// What the body owns and gave away before it suspends stays given away.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn next(n: Int) -> Option<(File, File, File)> {
+    if n > 1 { return None }
+    Some((File { name: "x{n}" }, File { name: "y{n}" }, File { name: "z{n}" }))
+}
+fn work() {
+    var n = 0
+    while let Some((x, y, _)) = next(n) {
+        n += 1
+        drop(x)
+        await yield_now()
+        print("back", y.name)
+    }
+}
+await work()
+---
+// An Iter's own function can loop so, and its items go to a loop's body.
+fn halves(start: Int) -> Iter<Int> {
+    var n = start
+    while let Some(half) = halve(n) {
+        yield half
+        n = half
+    }
+}
+fn halve(n: Int) -> Option<Int> { if n > 1 { Some(n / 2) } else { None } }
+for h in halves(20) {
+    if h == 1 { break }
+    await yield_now()
+    print("half", h)
+}
+print(halves(9).sum())
+---
+// A body that ends by leaving, whatever type its value has.
+fn step(n: Int) -> Option<Int> { if n < 5 { Some(n) } else { None } }
+fn leaves(limit: Int) -> Float {
+    var n = 0
+    while let Some(x) = step(n) {
+        await yield_now()
+        n += 1
+        if x > limit { return 1.5 } else { continue }
+    }
+    return 0.5
+}
+fn first() -> Str {
+    while let Some(x) = step(3) { return "got {x}" }
+    return "none"
+}
+print(await leaves(2), await leaves(9), first())

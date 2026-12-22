@@ -11,12 +11,13 @@
 use super::coverage::{self, kind, note};
 use super::helpers::{self, Owed};
 use super::ints;
+use super::layout;
 use super::module::FuncBody;
 use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
-use super::{CaseBody, Compiler, Lowered, concrete_in, reference, rt};
+use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, StmtKind, Target, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, StmtKind, Target, UnOp,
 };
 use crate::check::{built_in_case, map_types, type_key};
 use crate::interp::is_place;
@@ -28,6 +29,9 @@ use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 type Gen = Result<(), String>;
 
 mod iter;
+mod small;
+
+pub(super) use small::Small;
 
 /// How code reaches a name.
 #[derive(Clone)]
@@ -51,6 +55,8 @@ pub(super) enum Binding {
     /// A function literal passed to code compiled into its caller: its
     /// value is in a local, and a call of it is its code (see [`iter`]).
     Closure(Rc<iter::ClosureArg>),
+    /// Always this number.
+    Constant(I<'static>),
 }
 
 /// The most locals a function may have: what engines accept
@@ -58,7 +64,7 @@ pub(super) enum Binding {
 const MAX_LOCALS: usize = 50_000;
 
 /// The runtime's functions that always fail (throw `$fail`).
-const NEVER_RETURN: [u32; 12] = [
+const NEVER_RETURN: [u32; 13] = [
     rt::func::fail,
     rt::func::fail_assert,
     rt::func::fail_todo,
@@ -71,6 +77,7 @@ const NEVER_RETURN: [u32; 12] = [
     rt::func::fail_too_long_in,
     rt::func::fail_slice,
     rt::func::fail_slice_in,
+    rt::func::fail_byte_at,
 ];
 
 /// A list a loop walks: its local and struct type, and the local that is
@@ -81,6 +88,20 @@ struct Walk {
     list: u32,
     on: u32,
 }
+
+/// A part of a value matched, holding a resource, that the pattern does not
+/// name.
+struct Unbound {
+    local: u32,
+    ty: Ty,
+    /// Left out only if each of these locals holds the number beside it:
+    /// the patterns between `|`s it is in, and which of them fits.
+    when: Vec<(u32, i32)>,
+}
+
+/// What a pattern between `|`s names: the name, the local its value is in,
+/// and its type.
+type Named = (Rc<str>, u32, Ty);
 
 pub struct FnGen {
     /// What each type parameter stands for in this copy of the function.
@@ -120,7 +141,10 @@ pub struct FnGen {
     unpacking: bool,
     /// The parts holding resources that the pattern being compiled does
     /// not name, in locals: if it matches (and does not lend), they drop.
-    unbound: Vec<(u32, Ty)>,
+    unbound: Vec<Unbound>,
+    /// In a pattern between `|`s: what it names, each in a local. It is
+    /// bound once one of them fits.
+    named: Option<Vec<Named>>,
     /// The local holding how many values the function's caller owed
     /// before the call: fields it replaced drop when it returns.
     deferred: Option<u32>,
@@ -140,6 +164,8 @@ pub struct FnGen {
     handed_on: Option<Rc<iter::IterCall>>,
     /// How many functions' code is being compiled into this one.
     inlined: u32,
+    /// The small functions whose code is being compiled in place.
+    inlining: small::Inlining,
 }
 
 impl FnGen {
@@ -162,6 +188,7 @@ impl FnGen {
             lending: false,
             unpacking: false,
             unbound: Vec::new(),
+            named: None,
             deferred: None,
             top,
             name: String::new(),
@@ -171,7 +198,13 @@ impl FnGen {
             expansions: Vec::new(),
             handed_on: None,
             inlined: 0,
+            inlining: Default::default(),
         }
+    }
+
+    /// Note that this is the code of the top-level function `name`.
+    pub(super) fn is_code_of(&mut self, name: &Rc<str>) {
+        self.inlining = small::Inlining::of(name.clone());
     }
 
     /// Finish the function (see [`finish`](Self::finish)) as function
@@ -179,21 +212,25 @@ impl FnGen {
     pub fn define(mut self, c: &mut Compiler, index: u32) -> Result<(), String> {
         c.m.name_func(index, std::mem::take(&mut self.name));
         c.m.name_locals(index, std::mem::take(&mut self.local_names));
-        let body = self.finish()?;
+        let body = self.finish(c)?;
         c.m.define_func(index, body);
         Ok(())
     }
 
     /// The function's code, or an error if it needs more locals than
     /// WebAssembly engines accept.
-    pub fn finish(mut self) -> Result<FuncBody, String> {
-        if self.locals.len() > MAX_LOCALS {
+    pub fn finish(self, c: &Compiler) -> Result<FuncBody, String> {
+        let mut locals = self.param_types;
+        locals.extend(self.locals);
+        let code = layout::pack(self.code, c.m.layouts(), &mut locals);
+        let locals = locals.split_off(self.params as usize);
+        if locals.len() > MAX_LOCALS {
             return Err(format!(
                 "a function needs {} WebAssembly locals, more than the {MAX_LOCALS} engines accept: split it into smaller functions",
-                self.locals.len()
+                locals.len()
             ));
         }
-        Ok(FuncBody::new(self.locals.drain(..), &self.code))
+        Ok(FuncBody::new(locals, &code))
     }
 
     /// How many locals the function has.
@@ -210,6 +247,31 @@ impl FnGen {
         if fails {
             self.code.push(I::Unreachable);
         }
+    }
+
+    /// Take back an integer constant, if the code so far ends with one (an
+    /// integer's, or a character's made an integer).
+    pub(super) fn take_constant(&mut self) -> Option<i64> {
+        match self.code[..] {
+            [.., I::I64Const(n)] => {
+                self.code.pop();
+                Some(n)
+            }
+            [.., I::I32Const(n), I::I64ExtendI32U] => {
+                self.code.truncate(self.code.len() - 2);
+                Some(i64::from(n as u32))
+            }
+            _ => None,
+        }
+    }
+
+    /// Take back the constant the code so far ends with, if it does: an
+    /// integer, a character or a Bool.
+    fn take_number(&mut self) -> Option<I<'static>> {
+        if let Some(I::I32Const(_)) = self.code.last() {
+            return self.code.pop();
+        }
+        self.take_constant().map(I::I64Const)
     }
 
     /// How many instructions so far.
@@ -229,6 +291,16 @@ impl FnGen {
     }
 
     pub(super) fn local(&mut self, val: ValType) -> u32 {
+        if self.inlining.active() {
+            let local = self.free_local(val);
+            self.use_local(local);
+            return local;
+        }
+        self.new_local(val)
+    }
+
+    /// A local nothing used before.
+    fn new_local(&mut self, val: ValType) -> u32 {
         self.locals.push(val);
         self.params + self.locals.len() as u32 - 1
     }
@@ -246,7 +318,7 @@ impl FnGen {
             }
         };
         while self.scratch[at].1.len() <= n {
-            let l = self.local(val);
+            let l = self.new_local(val);
             self.scratch[at].1.push(l);
         }
         self.scratch[at].1[n]
@@ -298,8 +370,10 @@ impl FnGen {
     }
 
     fn bind(&mut self, name: &Rc<str>, binding: Binding) {
-        // Internal names (" box f") start with a space.
-        if let Binding::Local(local) | Binding::Boxed(local, _) = binding
+        // Internal names (" box f") start with a space. Locals of code
+        // compiled in place are used again, so have no one name.
+        if !self.inlining.active()
+            && let Binding::Local(local) | Binding::Boxed(local, _) = binding
             && !name.starts_with(' ')
         {
             self.local_names.entry(local).or_insert_with(|| name.to_string());
@@ -350,6 +424,7 @@ impl FnGen {
             // compiled away.
             Binding::Iter(_) => self.emit(I::I32Const(0)),
             Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
+            Binding::Constant(ref i) => self.emit(i.clone()),
             Binding::Local(local) => self.emit(I::LocalGet(local)),
             Binding::Boxed(local, boxed) => {
                 self.emit(I::LocalGet(local));
@@ -382,6 +457,18 @@ impl FnGen {
                 });
             }
         }
+    }
+
+    /// Take the value (of type `val`) on the stack off it, to
+    /// [`get`](Self::get) again: a number as it is, anything else in a
+    /// local.
+    fn keep(&mut self, val: ValType) -> Binding {
+        if let Some(number) = self.take_number() {
+            return Binding::Constant(number);
+        }
+        let local = self.local(val);
+        self.emit(I::LocalSet(local));
+        Binding::Local(local)
     }
 
     /// Store the value in local `value` to `binding`.
@@ -418,6 +505,7 @@ impl FnGen {
                 });
             }
             Binding::Captured { .. } => unreachable!("a captured variable that can change is boxed"),
+            Binding::Constant(_) => unreachable!("a constant never changes"),
         }
     }
 
@@ -479,7 +567,7 @@ impl FnGen {
                 // As the interpreter's `run_top`: the fields it replaced
                 // drop, then what it made.
                 if c.resources {
-                    f.settle(c, Owed::Deferred, None);
+                    f.settle(c, None);
                 }
                 if let Some((local, ty)) = made {
                     f.emit(I::LocalGet(local));
@@ -499,7 +587,8 @@ impl FnGen {
     pub fn drop_globals(&mut self, c: &mut Compiler) -> Gen {
         let first = self.local(reference(rt::ty::bytes));
         let settle = helpers::settle(c, Owed::Retired);
-        self.emit(I::I32Const(0));
+        let len = helpers::owed_len(c, Owed::Retired);
+        self.emit(I::GlobalGet(len));
         self.emit(I::Call(settle));
         self.emit(I::LocalSet(first));
         let mut held: Vec<(Rc<str>, u32, Ty)> = c
@@ -632,14 +721,14 @@ impl FnGen {
         self.emit(I::LocalGet(mark));
         self.emit(I::I32Ne);
         self.open(I::If(BlockType::Empty));
-        self.settle(c, Owed::Deferred, Some(mark));
+        self.settle(c, Some(mark));
         self.close();
     }
 
-    /// Drop what the list `which` owes past the mark in the local `mark`
-    /// (or 0), throwing the first failure.
-    pub(super) fn settle(&mut self, c: &mut Compiler, which: Owed, mark: Option<u32>) {
-        let settle = helpers::settle(c, which);
+    /// Drop the fields replaced past the mark in the local `mark` (or 0),
+    /// throwing the first failure.
+    fn settle(&mut self, c: &mut Compiler, mark: Option<u32>) {
+        let settle = helpers::settle(c, Owed::Deferred);
         match mark {
             Some(mark) => self.emit(I::LocalGet(mark)),
             None => self.emit(I::I32Const(0)),
@@ -683,6 +772,7 @@ impl FnGen {
                 Binding::Local(local) => self.local_type(*local),
                 Binding::Closure(f) => self.local_type(f.value),
                 Binding::Iter(_) => ValType::I32,
+                Binding::Constant(_) => unreachable!("code compiled in place makes no function"),
                 Binding::Captured { env, field, .. } => self.field_type(c, *env, *field),
                 Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => reference(*boxed),
             });
@@ -717,6 +807,7 @@ impl FnGen {
                             field,
                         }
                     }
+                    Binding::Constant(_) => unreachable!("code compiled in place makes no function"),
                     Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => Binding::CapturedBox {
                         local: env_local,
                         env,
@@ -739,6 +830,7 @@ impl FnGen {
             match *binding {
                 Binding::Local(local) => self.emit(I::LocalGet(local)),
                 Binding::Iter(_) => self.emit(I::I32Const(0)),
+                Binding::Constant(_) => unreachable!("code compiled in place makes no function"),
                 Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
                 Binding::Boxed(local, _) => self.emit(I::LocalGet(local)),
                 Binding::Captured { local, env, field }
@@ -878,16 +970,21 @@ impl FnGen {
             false => owned.iter().collect(),
         };
         for (local, ty) in order {
-            let drop = helpers::drop(c, ty)?;
-            let local = *local;
-            self.guarded(c, first, |f| {
-                f.emit(I::LocalGet(local));
-                f.emit(I::Call(drop));
-                Ok(())
-            })?;
+            self.drop_guarded(c, *local, ty, first)?;
         }
         self.throw_first(first);
         Ok(())
+    }
+
+    /// Drop the value in `local`, of type `ty`, catching what that throws
+    /// (see [`Self::guarded`]).
+    fn drop_guarded(&mut self, c: &mut Compiler, local: u32, ty: &Ty, first: u32) -> Gen {
+        let drop = helpers::drop(c, ty)?;
+        self.guarded(c, first, |f| {
+            f.emit(I::LocalGet(local));
+            f.emit(I::Call(drop));
+            Ok(())
+        })
     }
 
     /// Run `code`, catching what it throws: the first message caught goes
@@ -1135,9 +1232,9 @@ impl FnGen {
                     let ty = self.ty(c, value);
                     self.new_box(c, name, &ty, Some(key(&stmt.kind)));
                 }
-                StmtKind::Unpack(pattern, value) => {
+                StmtKind::Unpack(pattern, value) | StmtKind::LetElse(At { node: pattern, .. }, value, _) => {
                     let ty = self.ty(c, value);
-                    for (name, site, ty) in parts_of(c, pattern, &ty) {
+                    for (name, site, ty) in parts_of(c, pattern, &ty)? {
                         if c.boxed.contains(&site) {
                             self.new_box(c, name, &ty, Some(site));
                         }
@@ -1227,7 +1324,11 @@ impl FnGen {
                 let s = self.local(c.val(&ty));
                 self.emit(I::LocalSet(s));
                 let unbound = self.match_pattern(c, pattern, s, &ty, lends, true, None)?;
-                self.drop_all(c, &unbound, true)?;
+                self.drop_unbound(c, &unbound)?;
+                self.emit(I::I32Const(0));
+            }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                self.let_else(c, pattern, value, otherwise)?;
                 self.emit(I::I32Const(0));
             }
             StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => {
@@ -1249,18 +1350,17 @@ impl FnGen {
                 let o = self.local(reference(st));
                 self.emit(I::LocalSet(o));
                 self.take(c, value)?;
-                let v = self.local(val);
-                self.emit(I::LocalSet(v));
+                let mut v = self.keep(val);
                 if let Some(op) = op {
                     self.emit(I::LocalGet(o));
                     self.emit(I::StructGet {
                         struct_type_index: st,
                         field_index: index,
                     });
-                    self.emit(I::LocalGet(v));
+                    self.get(&v);
                     let value_ty = self.ty(c, value);
                     self.binary_op(c, *op, &field_ty, &value_ty)?;
-                    self.emit(I::LocalSet(v));
+                    v = self.keep(val);
                 }
                 // What the field held drops when the call doing this
                 // ends: until then, it may still be lending it.
@@ -1276,7 +1376,7 @@ impl FnGen {
                     self.emit(I::Call(owe));
                 }
                 self.emit(I::LocalGet(o));
-                self.emit(I::LocalGet(v));
+                self.get(&v);
                 self.emit(I::StructSet {
                     struct_type_index: st,
                     field_index: index,
@@ -1292,7 +1392,16 @@ impl FnGen {
                 };
                 let val = c.val(&ty);
                 self.take(c, value)?;
-                let tmp = self.local(c.val(&value_ty));
+                if let Some(op) = op {
+                    let by = self.keep(c.val(&value_ty));
+                    match self.lookup(name) {
+                        Some(binding) => self.get(&binding),
+                        None => self.get_global(c, name, &format!("{name} has no value yet")),
+                    }
+                    self.get(&by);
+                    self.binary_op(c, *op, &ty, &value_ty)?;
+                }
+                let tmp = self.local(val);
                 self.emit(I::LocalSet(tmp));
                 // What the variable held drops: a local's now, a global's
                 // when the program is done.
@@ -1316,20 +1425,6 @@ impl FnGen {
                     self.emit(I::I32Const(0));
                     return Ok(());
                 }
-                let tmp = match op {
-                    Some(op) => {
-                        match self.lookup(name) {
-                            Some(binding) => self.get(&binding),
-                            None => self.get_global(c, name, &format!("{name} has no value yet")),
-                        }
-                        self.emit(I::LocalGet(tmp));
-                        self.binary_op(c, *op, &ty, &value_ty)?;
-                        let result = self.local(val);
-                        self.emit(I::LocalSet(result));
-                        result
-                    }
-                    None => tmp,
-                };
                 match self.lookup(name) {
                     Some(binding) => self.set(&binding, tmp),
                     None => {
@@ -1455,7 +1550,8 @@ impl FnGen {
                 self.emit(I::I64Const(ints::repr(*n)));
             }
             Expr::Float(x) => self.emit(I::F64Const((*x).into())),
-            Expr::Char(ch) => self.emit(I::I32Const(*ch as i32)),
+            Expr::Char(ch, byte) if byte.get() => self.emit(I::I64Const(*ch as i64)),
+            Expr::Char(ch, _) => self.emit(I::I32Const(*ch as i32)),
             Expr::Str(s) => self.text(c, s),
             Expr::List(items, _) => {
                 let ty = self.ty(c, e);
@@ -1539,7 +1635,11 @@ impl FnGen {
                 let known = match &right.node {
                     // As the i64 it is held as (a U64's bits).
                     Expr::Int(n, _) => Some(*n as i64),
-                    Expr::Var(name) if self.lookup(name).is_none() => c.consts.get(name).copied(),
+                    Expr::Var(name) => match self.lookup(name) {
+                        Some(Binding::Constant(I::I64Const(n))) => Some(n),
+                        Some(_) => None,
+                        None => c.consts.get(name).copied(),
+                    },
                     _ => None,
                 };
                 self.binary_known(c, *op, &lty, &rty, known)?;
@@ -1565,28 +1665,32 @@ impl FnGen {
                 self.expr(c, end)?;
                 self.emit(I::StructNew(rt::ty::range));
             }
-            Expr::Call(callee, args, new) => match &*new.borrow() {
-                // `Counter(args)`: `Counter.new(args)`.
-                Some(f) => self.call_global(c, e, f, None, args)?,
-                None => self.call(c, e, callee, args)?,
-            },
+            Expr::Call(callee, args, new) => {
+                coverage::args(args);
+                match &*new.borrow() {
+                    // `Counter(args)`: `Counter.new(args)`.
+                    Some(f) => self.call_global(c, e, f, None, &args.all())?,
+                    None => self.call(c, e, callee, &args.all())?,
+                }
+            }
             Expr::Method(receiver, name, args, chosen) => {
                 let chosen = chosen.borrow().clone();
+                coverage::args(args);
                 note(|| coverage::callee(&chosen).into());
                 match chosen {
-                    Callee::Method(method) => self.call_global(c, e, &method, Some(receiver), args)?,
-                    Callee::Static(f) => self.call_global(c, e, &f, None, args)?,
+                    Callee::Method(method) => self.call_global(c, e, &method, Some(receiver), &args.all())?,
+                    Callee::Static(f) => self.call_global(c, e, &f, None, &args.all())?,
                     // With the program's types known, a trait's method is
                     // the method of the receiver's type.
                     Callee::Trait(_) => {
                         let ty = self.ty(c, receiver);
                         let key = type_key(&ty).ok_or_else(|| format!("a {ty} has no methods"))?;
                         let method: Rc<str> = format!("{key}.{name}").into();
-                        self.call_global(c, e, &method, Some(receiver), args)?;
+                        self.call_global(c, e, &method, Some(receiver), &args.all())?;
                     }
                     Callee::Builtin => {
                         let mut all: Vec<&Expr> = vec![receiver];
-                        all.extend(args.iter().map(|a| &a.node));
+                        all.extend(args.given.iter().map(|a| &a.node));
                         self.builtin(c, e, name, &all)?;
                     }
                 }
@@ -1675,6 +1779,7 @@ impl FnGen {
             Expr::While(cond, body) => {
                 let done = self.open(I::Block(BlockType::Empty));
                 let top = self.open(I::Loop(BlockType::Empty));
+                let endless = c.rec.endless.contains(&std::ptr::from_ref(e));
                 self.expr(c, cond)?;
                 self.emit(I::I32Eqz);
                 self.br_if(done);
@@ -1685,6 +1790,33 @@ impl FnGen {
                 let ty = self.block_ty(c, body);
                 self.discard(c, &ty)?;
                 self.br(top);
+                self.close();
+                self.close();
+                // Of any type: nothing after a loop that never ends runs.
+                self.emit(if endless { I::Unreachable } else { I::I32Const(0) });
+            }
+            Expr::WhileLet(pattern, value, body) => {
+                let ty = self.ty(c, value);
+                let s = self.local(c.val(&ty));
+                let done = self.open(I::Block(BlockType::Empty));
+                let top = self.open(I::Loop(BlockType::Empty));
+                let lends = self.subject(c, value)?;
+                self.emit(I::LocalSet(s));
+                let misfit = self.open(I::Block(BlockType::Empty));
+                self.loops.push((done, top, self.frames.len()));
+                self.scopes.push(Vec::new());
+                self.frames.push(Vec::new());
+                let result = self.while_let_body(c, pattern, s, &ty, lends, misfit, body);
+                self.scopes.pop();
+                self.loops.pop();
+                result?;
+                self.close_frame(c)?;
+                self.br(top);
+                self.close();
+                // What does not fit ends here, and so does the loop.
+                if !lends && c.checker.affine(&ty) {
+                    self.drop_all(c, &[(s, ty)], true)?;
+                }
                 self.close();
                 self.close();
                 self.emit(I::I32Const(0));
@@ -1836,34 +1968,41 @@ impl FnGen {
                     self.emit(I::Call(drop));
                 }
             }
-            Expr::Match(subject, arms) => {
+            Expr::Match(subject, arms, form) => {
                 let subject_ty = self.ty(c, subject);
                 let sval = c.val(&subject_ty);
                 let ty = self.ty(c, e);
                 let val = c.val(&ty);
-                // A match on a field, a global or a lent variable only
-                // looks: what it names is lent to the arm. Otherwise it
-                // takes the value.
-                let lends = self.lends(subject);
-                match lends {
-                    true => self.expr(c, subject)?,
-                    false => self.take(c, subject)?,
-                }
+                let lends = self.subject(c, subject)?;
                 let s = self.local(sval);
                 self.emit(I::LocalSet(s));
                 let done = self.open(I::Block(BlockType::Result(val)));
-                for arm in arms {
+                let taken = self.local(ValType::I32);
+                for (i, arm) in arms.iter().enumerate() {
                     let next = self.open(I::Block(BlockType::Empty));
                     self.scopes.push(Vec::new());
                     self.frames.push(Vec::new());
-                    let unbound =
-                        self.match_pattern(c, &arm.pattern, s, &subject_ty, lends, false, Some(next))?;
+                    let mut unbound = Vec::new();
+                    self.chosen(c, taken, i, next, |f, c| {
+                        unbound =
+                            f.match_pattern(c, &arm.pattern, s, &subject_ty, lends, false, Some(next))?;
+                        Ok(())
+                    })?;
+                    if let Some(guard) = &arm.guard {
+                        self.guard(c, guard, s, &subject_ty, lends, next)?;
+                    }
                     // Resources the pattern does not name end here; those
                     // it names are the arm's.
-                    self.drop_all(c, &unbound, true)?;
+                    self.resumable(c, false, None, |f, c| f.drop_unbound(c, &unbound))?;
                     let body = self.take(c, &arm.body);
                     self.scopes.pop();
                     body?;
+                    // Without an else, nothing takes the value.
+                    if *form == Form::IfLet {
+                        let ty = self.ty(c, &arm.body);
+                        self.discard(c, &ty)?;
+                        self.emit(I::I32Const(0));
+                    }
                     self.close_frame(c)?;
                     self.br(done);
                     self.close();
@@ -1877,15 +2016,108 @@ impl FnGen {
         Ok(())
     }
 
+    /// The value a match or a `while let` matches, and whether it only
+    /// looks at it: what it names in a field, a global or a lent variable
+    /// is lent to its body. Otherwise it takes the value.
+    fn subject(&mut self, c: &mut Compiler, subject: &Expr) -> Result<bool, String> {
+        let lends = self.lends(subject);
+        match lends {
+            true => self.expr(c, subject)?,
+            false => self.take(c, subject)?,
+        }
+        Ok(lends)
+    }
+
+    /// The guard of a match's arm whose pattern fits: go to `next` if it is
+    /// false. It only looks at what the pattern names; until it is true,
+    /// the value matched, in the local `s`, is whole and the match's.
+    fn guard(&mut self, c: &mut Compiler, guard: &Expr, s: u32, ty: &Ty, lends: bool, next: u32) -> Gen {
+        note(|| "expr match with a guard".into());
+        let sites = self.can_suspend() && self.has_sites(c, guard);
+        if sites {
+            note(|| "expr match with a guard that suspends".into());
+        }
+        let names = self.scopes.last().expect("the arm's").iter();
+        let named: Vec<u32> = names
+            .filter_map(|(_, binding)| match binding {
+                Binding::Local(local) if !self.lent.contains(local) => Some(*local),
+                _ => None,
+            })
+            .collect();
+        self.lent.extend(&named);
+        let mut whole = Vec::new();
+        if !lends && c.checker.affine(ty) {
+            whole.push((s, ty.clone()));
+        }
+        let owned = std::mem::replace(self.frames.last_mut().expect("the arm's"), whole);
+        self.resumable(c, sites, Some(ValType::I32), |f, c| f.expr(c, guard))?;
+        self.emit(I::I32Eqz);
+        self.br_if(next);
+        *self.frames.last_mut().expect("the arm's") = owned;
+        named.iter().for_each(|local| _ = self.lent.remove(local));
+        Ok(())
+    }
+
+    /// `let pattern = value else { ... }`: the names are the block's, and
+    /// so are the resources they hold, but not in the `else`.
+    fn let_else(&mut self, c: &mut Compiler, pattern: &Pattern, value: &Expr, otherwise: &Block) -> Gen {
+        let ty = self.ty(c, value);
+        let lends = self.subject(c, value)?;
+        let s = self.local(c.val(&ty));
+        self.emit(I::LocalSet(s));
+        let fits = self.open(I::Block(BlockType::Empty));
+        let misfit = self.open(I::Block(BlockType::Empty));
+        self.resuming_in(misfit);
+        self.scopes.push(Vec::new());
+        self.frames.push(Vec::new());
+        let unbound = self.match_pattern(c, pattern, s, &ty, lends, true, Some(misfit));
+        let named = self.scopes.pop().expect("pushed");
+        let owned = self.frames.pop().expect("pushed");
+        self.drop_unbound(c, &unbound?)?;
+        self.br(fits);
+        self.close();
+        if !lends && c.checker.affine(&ty) {
+            self.resumable(c, false, None, |f, c| f.drop_all(c, &[(s, ty)], true))?;
+        }
+        self.block(c, otherwise)?;
+        self.emit(I::Unreachable);
+        self.close();
+        self.scopes.last_mut().expect("the block's").extend(named);
+        self.frames.last_mut().expect("the block's").extend(owned);
+        Ok(())
+    }
+
+    /// One round of a `while let`, in a scope and a frame of its own: match
+    /// the value in the local `s`, going to `misfit` if it does not fit,
+    /// and run `body`.
+    #[allow(clippy::too_many_arguments)]
+    fn while_let_body(
+        &mut self,
+        c: &mut Compiler,
+        pattern: &Pattern,
+        s: u32,
+        ty: &Ty,
+        lends: bool,
+        misfit: u32,
+        body: &Block,
+    ) -> Gen {
+        // Resuming in the body, its names have their values already.
+        self.resumable(c, false, None, |f, c| {
+            let unbound = f.match_pattern(c, pattern, s, ty, lends, false, Some(misfit))?;
+            f.drop_unbound(c, &unbound)
+        })?;
+        self.block(c, body)?;
+        let ty = self.block_ty(c, body);
+        self.discard(c, &ty)
+    }
+
     /// A string constant.
     pub(super) fn text(&mut self, c: &mut Compiler, s: &str) {
-        let data = c.m.data(s.as_bytes());
-        self.emit(I::I32Const(0));
+        let (number, at, text) = c.m.text(s.as_bytes());
+        self.emit(I::I32Const(number as i32));
+        self.emit(I::I32Const(at as i32));
         self.emit(I::I32Const(s.len() as i32));
-        self.emit(I::ArrayNewData {
-            array_type_index: rt::ty::bytes,
-            array_data_index: data,
-        });
+        self.emit(I::Call(text));
     }
 
     /// The value of the name `name`, of type `ty`.
@@ -1955,27 +2187,40 @@ impl FnGen {
             .iter()
             .position(|(n, _)| **n == *name)
             .ok_or_else(|| format!("{ty} has no case {name}"))?;
-        self.emit(I::I32Const(tag as i32));
         match (&cases[tag].1, holds) {
             (Some(body), Some(value)) => {
+                let start = self.code.len();
+                self.emit(I::I32Const(tag as i32));
                 self.take(c, value)?;
-                self.emit(I::StructNew(body.ty));
+                // `Some(true)`, `Ok(nil)`, `Some(None)`.
+                if let [_, i] = &self.code[start..]
+                    && let Some(holds) = c.constant(i)
+                {
+                    self.code.truncate(start);
+                    let value = c.constant_case(base, body.ty, tag as i32, holds);
+                    self.emit(I::GlobalGet(value));
+                } else {
+                    self.emit(I::StructNew(body.ty));
+                }
             }
-            (None, None) => self.emit(I::StructNew(base)),
+            (None, None) => {
+                let value = c.constant_case(base, base, tag as i32, Constant::Nothing);
+                self.emit(I::GlobalGet(value));
+            }
             _ => return Err(format!("{name} holds the wrong number of values")),
         }
         Ok(())
     }
 
-    /// A call `e` of the top-level function `name` (a method or a static
-    /// function), with `receiver` as self if it is a method.
+    /// A call `e` of the top-level function `name` (perhaps a method or a
+    /// static function), with `receiver` as self if it is a method.
     fn call_global(
         &mut self,
         c: &mut Compiler,
         e: &Expr,
         name: &Rc<str>,
         receiver: Option<&Expr>,
-        args: &[At<Expr>],
+        args: &[&At<Expr>],
     ) -> Gen {
         let callee_ty = self.concrete(
             c.rec
@@ -1992,9 +2237,12 @@ impl FnGen {
         let type_args = c.type_args(name, &callee_ty);
         let effs = c.effect_args(name, &callee_ty);
         self.check_suspends(c, e, name, &type_args, &effs)?;
-        let func = c.instance(name, type_args, effs)?;
         let mut all: Vec<&Expr> = receiver.into_iter().collect();
         all.extend(args.iter().map(|a| &a.node));
+        if let Some(small) = self.small(c, name, &type_args, &effs) {
+            return self.call_small(c, name, &small, (type_args, effs), &all);
+        }
+        let func = c.instance(name, type_args, effs)?;
         let own = owns(&c.fns[name]);
         let temps = self.args(c, &all, &own)?;
         self.emit(I::Call(func));
@@ -2004,7 +2252,7 @@ impl FnGen {
 
     /// `take(place)` or `replace(place, new)`: put the new value (None for
     /// take) in the place, leaving what it held on the stack.
-    fn change_place(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[At<Expr>]) -> Gen {
+    fn change_place(&mut self, c: &mut Compiler, e: &Expr, name: &str, args: &[&At<Expr>]) -> Gen {
         let ty = self.ty(c, e);
         let val = c.val(&ty);
         // The place's object first, then the new value, as for an
@@ -2073,7 +2321,7 @@ impl FnGen {
         Ok(())
     }
 
-    fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[At<Expr>]) -> Gen {
+    fn call(&mut self, c: &mut Compiler, e: &Expr, callee: &Expr, args: &[&At<Expr>]) -> Gen {
         if let Expr::Var(name) = callee
             && let Some(Binding::Closure(f)) = self.lookup(name)
         {
@@ -2084,26 +2332,8 @@ impl FnGen {
             let is_local = self.lookup(name).is_some();
             let is_global_var = c.globals.contains_key(name);
             if !is_local && !is_global_var {
-                if c.fns.get(name).is_some_and(|def| iter::inlined(def)) {
-                    return self.inline_call(c, e, name, None, args);
-                }
                 if c.fns.contains_key(name) {
-                    let callee_ty = self.concrete(
-                        c.rec
-                            .callees
-                            .get(&(e as *const Expr))
-                            .ok_or("a call without a type")?,
-                    );
-                    let type_args = c.type_args(name, &callee_ty);
-                    let effs = c.effect_args(name, &callee_ty);
-                    self.check_suspends(c, e, name, &type_args, &effs)?;
-                    let func = c.instance(name, type_args, effs)?;
-                    let own = owns(&c.fns[name]);
-                    let all: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
-                    let temps = self.args(c, &all, &own)?;
-                    self.emit(I::Call(func));
-                    self.site(c, e)?;
-                    return self.drop_all(c, &temps, true);
+                    return self.call_global(c, e, name, None, args);
                 }
                 if c.checker.case_type(name).is_some() || built_in_case(name).is_some() {
                     let ty = self.ty(c, e);
@@ -2168,7 +2398,7 @@ impl FnGen {
 
     /// `__host(i, args...)`, in the preamble of a world's file (the call
     /// `e`): call import `i` (see `wit`).
-    fn host(&mut self, c: &mut Compiler, e: &Expr, args: &[At<Expr>]) -> Gen {
+    fn host(&mut self, c: &mut Compiler, e: &Expr, args: &[&At<Expr>]) -> Gen {
         let [
             At {
                 node: Expr::Int(i, _),
@@ -2261,9 +2491,9 @@ impl FnGen {
         else {
             return Err("? in a function that returns no Option or Result".into());
         };
-        self.emit(I::I32Const(1));
         match (&cases[1].1, &rcases[1].1) {
             (Some(CaseBody { ty: st, .. }), Some(CaseBody { ty: rst, .. })) => {
+                self.emit(I::I32Const(1));
                 self.emit(I::LocalGet(v));
                 self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
                 self.emit(I::StructGet {
@@ -2272,7 +2502,10 @@ impl FnGen {
                 });
                 self.emit(I::StructNew(*rst));
             }
-            _ => self.emit(I::StructNew(rbase)),
+            _ => {
+                let none = c.constant_case(rbase, rbase, 1, Constant::Nothing);
+                self.emit(I::GlobalGet(none));
+            }
         }
         self.leave(c)
     }
@@ -2304,7 +2537,7 @@ impl FnGen {
         lends: bool,
         unpacking: bool,
         fail: Option<u32>,
-    ) -> Result<Vec<(u32, Ty)>, String> {
+    ) -> Result<Vec<Unbound>, String> {
         let lending = std::mem::replace(&mut self.lending, lends);
         let unpacking = std::mem::replace(&mut self.unpacking, unpacking);
         let outer = std::mem::take(&mut self.unbound);
@@ -2326,13 +2559,17 @@ impl FnGen {
         match pattern {
             Pattern::Any => {
                 if !self.lending && c.checker.affine(ty) {
-                    self.unbound.push((s, ty.clone()));
+                    self.leave_out(s, ty);
                 }
             }
-            Pattern::Bind(name) => {
-                self.emit(I::LocalGet(s));
-                self.bind_value(c, name, key(pattern), ty);
-            }
+            Pattern::Bind(name) => match &mut self.named {
+                Some(named) => named.push((name.clone(), s, ty.clone())),
+                None => {
+                    self.emit(I::LocalGet(s));
+                    self.bind_value(c, name, key(pattern), ty);
+                }
+            },
+            Pattern::Or(either) => self.either(c, pattern, either, s, ty, fail)?,
             Pattern::Tuple(parts) => {
                 let Lowered::Record { ty: st, fields } = c.lower(ty) else {
                     return Err(format!("a {ty} is not a tuple"));
@@ -2358,10 +2595,46 @@ impl FnGen {
                     self.br_if(fail);
                 }
             },
+            Pattern::Char(ch) if ty.width().is_some() => {
+                note(|| "pattern Char for a U8".into());
+                self.emit(I::LocalGet(s));
+                self.emit(I::I64Const(*ch as i64));
+                self.emit(I::I64Ne);
+                self.br_if(fail);
+            }
             Pattern::Char(ch) => {
                 self.emit(I::LocalGet(s));
                 self.emit(I::I32Const(*ch as i32));
                 self.emit(I::I32Ne);
+                self.br_if(fail);
+            }
+            Pattern::Range(range) => {
+                // Within the range if as far from its start as it is long,
+                // or less: one test, unsigned.
+                let number = ty.width();
+                if number.is_some() && range.chars {
+                    note(|| "pattern range of characters for a U8".into());
+                }
+                let (min, max) = number.map_or((0, i128::from(u32::from(char::MAX))), |w| (w.min(), w.max()));
+                let start = range.start.unwrap_or(min);
+                let length = range.last().unwrap_or(max) - start;
+                // Nothing is below an unsigned type's 0.
+                if length < 0 {
+                    self.br(fail);
+                    return Ok(());
+                }
+                self.emit(I::LocalGet(s));
+                if number.is_some() {
+                    self.emit(I::I64Const(ints::repr(start)));
+                    self.emit(I::I64Sub);
+                    self.emit(I::I64Const(ints::repr(length)));
+                    self.emit(I::I64GtU);
+                } else {
+                    self.emit(I::I32Const(start as i32));
+                    self.emit(I::I32Sub);
+                    self.emit(I::I32Const(length as i32));
+                    self.emit(I::I32GtU);
+                }
                 self.br_if(fail);
             }
             Pattern::Bool(b) => {
@@ -2371,6 +2644,22 @@ impl FnGen {
                 self.br_if(fail);
             }
             Pattern::Str(text) => {
+                // Most texts differ in length, or in their first byte: no
+                // call for those.
+                self.emit(I::LocalGet(s));
+                self.emit(I::ArrayLen);
+                self.emit(I::I32Const(text.len() as i32));
+                self.emit(I::I32Ne);
+                self.br_if(fail);
+                let Some(&first) = text.as_bytes().first() else {
+                    return Ok(());
+                };
+                self.emit(I::LocalGet(s));
+                self.emit(I::I32Const(0));
+                self.emit(I::ArrayGetU(rt::ty::bytes));
+                self.emit(I::I32Const(first.into()));
+                self.emit(I::I32Ne);
+                self.br_if(fail);
                 self.emit(I::LocalGet(s));
                 self.text(c, text);
                 self.emit(I::Call(rt::func::str_eq));
@@ -2431,6 +2720,106 @@ impl FnGen {
                 _ => return Err(format!("a {ty} has no fields")),
             },
         }
+        Ok(())
+    }
+
+    /// Match `either`, the patterns of the [`Pattern::Or`] `pattern`, as
+    /// [`Self::pattern`]: the first that fits. What it names goes in the
+    /// same locals, whichever that is.
+    fn either(
+        &mut self,
+        c: &mut Compiler,
+        pattern: &Pattern,
+        either: &[Pattern],
+        s: u32,
+        ty: &Ty,
+        fail: u32,
+    ) -> Gen {
+        let names = pattern.names();
+        let outer = self.named.replace(Vec::new());
+        let left_out = self.unbound.len();
+        let mut bound: Vec<Named> = Vec::new();
+        // Which one fits, if they may leave out different parts.
+        let which =
+            (!names.is_empty() && !self.lending && c.checker.affine(ty)).then(|| self.local(ValType::I32));
+        let fits = self.open(I::Block(BlockType::Empty));
+        for (i, pattern) in either.iter().enumerate() {
+            let next = self.open(I::Block(BlockType::Empty));
+            let from = self.unbound.len();
+            self.pattern(c, pattern, s, ty, next)?;
+            let named = std::mem::take(self.named.as_mut().expect("set above"));
+            for (n, name) in names.iter().enumerate() {
+                let (_, local, ty) = named
+                    .iter()
+                    .find(|(other, ..)| other == *name)
+                    .ok_or_else(|| format!("a pattern between | does not name {name}"))?;
+                if i == 0 {
+                    let kept = self.local(c.val(ty));
+                    bound.push(((*name).clone(), kept, ty.clone()));
+                }
+                self.emit(I::LocalGet(*local));
+                self.emit(I::LocalSet(bound[n].1));
+            }
+            if let Some(which) = which {
+                self.emit(I::I32Const(i as i32));
+                self.emit(I::LocalSet(which));
+                for part in &mut self.unbound[from..] {
+                    part.when.push((which, i as i32));
+                }
+            }
+            self.br(fits);
+            self.close();
+        }
+        self.br(fail);
+        self.close();
+        self.named = outer;
+        if names.is_empty() {
+            // The whole value is left out, whichever fits.
+            self.unbound.truncate(left_out);
+            if !self.lending && c.checker.affine(ty) {
+                self.leave_out(s, ty);
+            }
+        }
+        let mut sites = Vec::new();
+        bind_sites(pattern, &mut sites);
+        for ((name, local, ty), site) in bound.into_iter().zip(sites) {
+            match &mut self.named {
+                Some(named) => named.push((name, local, ty)),
+                None => {
+                    self.emit(I::LocalGet(local));
+                    self.bind_value(c, &name, site, &ty);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The part in the local `local`, holding a resource, has no name.
+    fn leave_out(&mut self, local: u32, ty: &Ty) {
+        self.unbound.push(Unbound {
+            local,
+            ty: ty.clone(),
+            when: Vec::new(),
+        });
+    }
+
+    /// Drop the parts a match left out, the last first.
+    fn drop_unbound(&mut self, c: &mut Compiler, unbound: &[Unbound]) -> Gen {
+        if unbound.is_empty() {
+            return Ok(());
+        }
+        let first = self.local(reference(rt::ty::bytes));
+        for Unbound { local, ty, when } in unbound.iter().rev() {
+            for &(which, i) in when {
+                self.emit(I::LocalGet(which));
+                self.emit(I::I32Const(i));
+                self.emit(I::I32Eq);
+                self.open(I::If(BlockType::Empty));
+            }
+            self.drop_guarded(c, *local, ty, first)?;
+            when.iter().for_each(|_| self.close());
+        }
+        self.throw_first(first);
         Ok(())
     }
 
@@ -2911,21 +3300,57 @@ fn case_fields(
     Err(format!("{ty} has no case {name} with named fields"))
 }
 
-/// The names the pattern of a `let` binds, each with its site and the type
-/// of the part it names, in a value of type `ty`.
-fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Vec<(&'p Rc<str>, usize, Ty)> {
+/// The sites of the names `pattern` binds (see [`key`]), in the order of
+/// [`Pattern::names`].
+fn bind_sites(pattern: &Pattern, out: &mut Vec<usize>) {
     match pattern {
-        Pattern::Bind(name) => return vec![(name, key(pattern), ty.clone())],
-        Pattern::Any => return Vec::new(),
+        Pattern::Bind(_) => out.push(key(pattern)),
+        Pattern::Case(_, Some(inner)) => bind_sites(inner, out),
+        Pattern::Tuple(parts) => parts.iter().for_each(|p| bind_sites(p, out)),
+        Pattern::Fields(FieldsPattern { fields, .. }) => fields.iter().for_each(|(_, p)| bind_sites(p, out)),
+        Pattern::Or(either) => bind_sites(&either[0], out),
         _ => {}
     }
-    match c.lower(ty) {
-        Lowered::Record { fields, .. } => inner_patterns(pattern, &fields)
-            .zip(&fields)
-            .flat_map(|(p, (_, ty))| parts_of(c, p, ty))
-            .collect(),
-        _ => Vec::new(),
+}
+
+/// A name a `let`'s pattern binds, its site, and the type of what it names.
+type Part<'p> = (&'p Rc<str>, usize, Ty);
+
+/// The names the pattern of a `let` binds, in a value of type `ty`.
+fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Result<Vec<Part<'p>>, String> {
+    match pattern {
+        Pattern::Bind(name) => return Ok(vec![(name, key(pattern), ty.clone())]),
+        Pattern::Or(either) => return parts_of(c, &either[0], ty),
+        Pattern::Tuple(_) | Pattern::Fields(_) | Pattern::Case(_, Some(_)) => {}
+        Pattern::Any
+        | Pattern::Case(_, None)
+        | Pattern::Int(_)
+        | Pattern::Char(_)
+        | Pattern::Range(_)
+        | Pattern::Str(_)
+        | Pattern::Bool(_) => return Ok(Vec::new()),
     }
+    let fields = match (c.lower(ty), pattern) {
+        (Lowered::Record { fields, .. }, _) => fields,
+        (Lowered::Enum { cases, .. }, Pattern::Fields(p)) => case_fields(ty, cases, &p.name)?.2,
+        (Lowered::Enum { cases, .. }, Pattern::Case(name, Some(inner))) => {
+            let held = cases
+                .iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, body)| body.as_ref());
+            let held = held
+                .ok_or_else(|| format!("{ty} has no case {name} holding a value"))?
+                .one()?
+                .clone();
+            return parts_of(c, inner, &held);
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let mut parts = Vec::new();
+    for (p, (_, ty)) in inner_patterns(pattern, &fields).zip(&fields) {
+        parts.extend(parts_of(c, p, ty)?);
+    }
+    Ok(parts)
 }
 
 /// The pattern within a `let`'s `pattern` for each of `fields`, those of the

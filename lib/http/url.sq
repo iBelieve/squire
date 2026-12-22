@@ -15,10 +15,10 @@ pub fn Url.parse(url: Str) -> Result<Url, Str> {
     if !url.starts_with(scheme) {
         return Err("{url}: only https:// URLs")
     }
-    let rest = url.byte_slice(scheme.byte_len(), url.byte_len()).split("#")[0]
+    let rest = url.byte_slice(start: scheme.byte_len(), end: url.byte_len()).split("#")[0]
     let end = path_start(rest)
-    let authority = rest.byte_slice(0, end)
-    let path = rest.byte_slice(end, rest.byte_len())
+    let authority = rest.byte_slice(start: 0, end: end)
+    let path = rest.byte_slice(start: end, end: rest.byte_len())
     if authority.contains("@") {
         return Err("{url}: no user names in URLs")
     }
@@ -28,10 +28,7 @@ pub fn Url.parse(url: Str) -> Result<Url, Str> {
         2 => parse_port(parts[1]),
         _ => None,
     }
-    let port = match given {
-        Some(n) => n,
-        None => { return Err("{url}: a bad port") }
-    }
+    let Some(port) = given else { return Err("{url}: a bad port") }
     if parts[0] == "" {
         return Err("{url}: no host")
     }
@@ -65,8 +62,8 @@ fn path_start(rest: Str) -> Int {
 
 fn parse_port(text: Str) -> Option<U16> {
     match text.parse_int() {
-        Ok(n) => if n >= 0 && n <= 65535 { Some(u16(n)) } else { None },
-        Err(_) => None,
+        Ok(n) if n >= 0 && n <= 65535 => Some(u16(n)),
+        Ok(_) | Err(_) => None,
     }
 }
 

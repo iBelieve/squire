@@ -115,7 +115,7 @@ impl FnGen {
         }
         match e {
             Expr::Nil
-            | Expr::Char(_)
+            | Expr::Char(..)
             | Expr::Bool(_)
             | Expr::Int(..)
             | Expr::Float(_)
@@ -131,14 +131,14 @@ impl FnGen {
             | Expr::Index(a, b) => self.has_sites(c, a) | self.has_sites(c, b),
             Expr::Call(callee, args, _) => {
                 let mut found = self.call_site(c, e) | self.has_sites(c, callee);
-                for arg in args {
+                for arg in &args.given {
                     found |= self.has_sites(c, arg);
                 }
                 found
             }
             Expr::Method(receiver, _, args, _) => {
                 let mut found = self.call_site(c, e) | self.has_sites(c, receiver);
-                for arg in args {
+                for arg in &args.given {
                     found |= self.has_sites(c, arg);
                 }
                 found
@@ -149,7 +149,9 @@ impl FnGen {
                     | self.block_has_sites(c, then)
                     | otherwise.as_ref().is_some_and(|o| self.has_sites(c, o))
             }
-            Expr::While(cond, body) => self.has_sites(c, cond) | self.block_has_sites(c, body),
+            Expr::While(cond, body) | Expr::WhileLet(_, cond, body) => {
+                self.has_sites(c, cond) | self.block_has_sites(c, body)
+            }
             // A loop asking an Iter that suspends for items: its code is
             // compiled in the loop.
             Expr::For(_, iter, body) => {
@@ -165,8 +167,12 @@ impl FnGen {
                 fields.iter().any(|(_, value)| self.has_sites(c, value))
                     | base.as_ref().is_some_and(|b| self.has_sites(c, b))
             }
-            Expr::Match(subject, arms) => {
-                self.has_sites(c, subject) | arms.iter().any(|arm| self.has_sites(c, &arm.body))
+            Expr::Match(subject, arms, _) => {
+                self.has_sites(c, subject)
+                    | arms.iter().any(|arm| {
+                        let guard = arm.guard.as_ref().is_some_and(|guard| self.has_sites(c, guard));
+                        guard | self.has_sites(c, &arm.body)
+                    })
             }
         }
     }
@@ -188,6 +194,9 @@ impl FnGen {
                         Target::Index(list, index) => self.has_sites(c, list) | self.has_sites(c, index),
                         Target::Field(object, _) => self.has_sites(c, object),
                     }
+            }
+            StmtKind::LetElse(_, value, otherwise) => {
+                self.has_sites(c, value) | self.block_has_sites(c, otherwise)
             }
             StmtKind::Return(Some(value)) => self.has_sites(c, value),
             StmtKind::Yield(value) => self.yield_sites() | self.has_sites(c, value),
@@ -263,7 +272,7 @@ impl FnGen {
         }
         let (name, first) = match e {
             Expr::Call(callee, args, _) => match &callee.node {
-                Expr::Var(name) => (name.clone(), args.first()),
+                Expr::Var(name) => (name.clone(), args.given.first()),
                 callee => return suspends(&self.ty(c, callee)),
             },
             Expr::Method(receiver, name, _, chosen) => match &*chosen.borrow() {
@@ -397,6 +406,48 @@ impl FnGen {
         }
         self.close();
         Ok(())
+    }
+
+    /// `matching`, which goes to `next` unless arm `i` of a match fits, and
+    /// otherwise names what the arm has. As the function resumes, in the
+    /// arm that ran before (kept in the local `taken`), its names have
+    /// their values already: matching again would bring back what the arm
+    /// gave away.
+    pub(super) fn chosen(
+        &mut self,
+        c: &mut Compiler,
+        taken: u32,
+        i: usize,
+        next: u32,
+        matching: impl FnOnce(&mut FnGen, &mut Compiler) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.guarding() {
+            return matching(self, c);
+        }
+        self.emit(I::GlobalGet(rt::global::mode));
+        self.emit(I::I32Const(REWINDING));
+        self.emit(I::I32Eq);
+        self.open(I::If(BlockType::Empty));
+        self.emit(I::LocalGet(taken));
+        self.emit(I::I32Const(i as i32));
+        self.emit(I::I32Ne);
+        self.br_if(next);
+        self.emit(I::Else);
+        matching(self, c)?;
+        self.emit(I::I32Const(i as i32));
+        self.emit(I::LocalSet(taken));
+        self.close();
+        Ok(())
+    }
+
+    /// Go to `label` if the function resumes in the code there.
+    pub(super) fn resuming_in(&mut self, label: u32) {
+        if self.guarding() {
+            self.emit(I::GlobalGet(rt::global::mode));
+            self.emit(I::I32Const(REWINDING));
+            self.emit(I::I32Eq);
+            self.br_if(label);
+        }
     }
 
     /// After the call `e`: if it can suspend, and did, unwind.

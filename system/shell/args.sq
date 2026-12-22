@@ -8,8 +8,8 @@ pub fn one(args: List<Str>, usage: Str) -> Result<Str, Str> {
 /// The number `text` is, if it is one from 0 to the largest U32.
 pub fn number(text: Str) -> Option<U32> {
     match text.parse_int() {
-        Ok(n) => if n >= 0 && n <= 0xffff_ffff { Some(u32(n)) } else { None },
-        Err(_) => None,
+        Ok(n) if n >= 0 && n <= 0xffff_ffff => Some(u32(n)),
+        Ok(_) | Err(_) => None,
     }
 }
 

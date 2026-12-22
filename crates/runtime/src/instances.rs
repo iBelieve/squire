@@ -10,8 +10,8 @@ use crate::devices::resource_interfaces;
 use crate::devices::{Claim, Device, Slot};
 use crate::launch::Grant;
 use crate::{
-    Budget, Guest, MAX_RESTARTS, Platform, RESTART_WINDOW_NS, console, link_device_types, link_to_device,
-    link_to_kernel,
+    Budget, Guest, LINK, MAX_RESTARTS, Missing, Platform, RESTART_WINDOW_NS, console, link_device_types,
+    link_optional, link_to_device, link_to_kernel,
 };
 use alloc::boxed::Box;
 use alloc::format;
@@ -19,7 +19,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor, cannot_fail};
+use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor};
 use squire_sched::{Handle, OwnedMutexGuard};
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, Instance, Linker};
@@ -129,7 +129,7 @@ impl Loaded {
             Err(e) => return Ok(Err(e)),
         };
         let (component, _) = compiled.current();
-        Ok(Ok(linkable_imports(&component)))
+        Ok(squire_optional::read(&self.wasm).map(|optional| linkable_imports(&component, &optional)))
     }
 }
 
@@ -144,20 +144,24 @@ pub(crate) struct Import {
     pub interface: String,
     /// What the component says it is for, if anything: a device's ID.
     pub external_id: Option<String>,
+    /// Whether the component can do without it ([`squire_optional`]).
+    pub optional: bool,
 }
 
 /// The imports of `component` that something has to be linked to: all
-/// but the shared modules it imports, which the kernel gives it
-/// (`crate::shared`).
-fn linkable_imports(component: &Component) -> Vec<Import> {
+/// but the shared modules it imports, and the interface it asks about its
+/// own links ([`LINK`]), which the kernel gives it. It can do without those
+/// that `optional` names.
+fn linkable_imports(component: &Component, optional: &[String]) -> Vec<Import> {
     component
         .component_type()
         .imports(component.engine())
-        .filter(|(_, item)| !matches!(item.ty, ComponentItem::Module(_)))
+        .filter(|(name, item)| !matches!(item.ty, ComponentItem::Module(_)) && *name != LINK)
         .map(|(name, item)| Import {
             name: name.into(),
             interface: item.implements.unwrap_or(name).into(),
             external_id: item.external_id.map(Into::into),
+            optional: optional.iter().any(|o| o == name),
         })
         .collect()
 }
@@ -173,8 +177,20 @@ pub struct Running {
     /// Set when its spawned `run` is over: then it is not listed, and its
     /// name is free.
     pub(crate) done: Arc<AtomicBool>,
+    /// Whether it is [`Outcome::Absent`].
+    absent: bool,
     /// Set to make it trap at the next timer tick while it runs.
     pub(crate) stop: Arc<AtomicBool>,
+}
+
+impl Running {
+    /// It, as what provides an import of another.
+    pub(crate) fn provided(&self) -> Provided {
+        match self.absent {
+            true => Provided::Absent(self.callee.clone()),
+            false => Provided::Instance(self.callee.clone()),
+        }
+    }
 }
 
 /// Who provides an import of an instance.
@@ -185,6 +201,10 @@ pub(crate) enum Provided {
     /// A device of this name, which the machine does not have.
     NoDevice(String),
     Instance(Arc<Callee<Guest>>),
+    /// The place of an instance that is [`Outcome::Absent`].
+    Absent(Arc<Callee<Guest>>),
+    /// Nothing, which only an import that is optional can have.
+    Nothing,
 }
 
 /// What became of an instance that was asked for properly.
@@ -192,10 +212,30 @@ pub(crate) enum Provided {
 pub(crate) enum Outcome {
     Running,
     /// It cannot run on this machine as it is, for this reason: it has no
-    /// device to drive, or something it needs is absent.
+    /// device to drive, or something it needs (an import that is not
+    /// optional) comes from an instance that is absent.
     Absent(String),
     /// It should have started, and did not, for this reason.
     Failed(String),
+}
+
+impl Provided {
+    /// Why it is not there as an instance linked to it starts, if it is not:
+    /// what that goes by for as long as it runs.
+    fn missing(&self) -> Option<Missing> {
+        match self {
+            Provided::Kernel | Provided::Device(_) => None,
+            Provided::Nothing => Some(Missing::NoProvider),
+            Provided::NoDevice(device) => Some(Missing::Unsupported(no_device(device))),
+            Provided::Absent(callee) => callee.stopped().map(Missing::Unsupported),
+            Provided::Instance(callee) => callee.stopped().map(Missing::Failed),
+        }
+    }
+}
+
+/// Why a driver of `device` cannot run on this machine.
+fn no_device(device: &str) -> String {
+    format!("the machine has no {device}")
 }
 
 impl Context {
@@ -275,6 +315,7 @@ impl Context {
             context: self.clone(),
             name: name.clone(),
             compiled: compiled.clone(),
+            optional: squire_optional::read(&loaded.wasm)?,
             links,
             stop: stop.clone(),
         };
@@ -304,6 +345,7 @@ impl Context {
             name,
             spawned,
             done,
+            absent: matches!(outcome, Outcome::Absent(_)),
             stop,
         };
         Ok((running, outcome))
@@ -423,6 +465,8 @@ struct Recipe {
     /// Its code: whatever is the best there is when it starts (see
     /// [`Compiled`]), so that a restart may run faster code.
     compiled: Compiled,
+    /// The names of the imports it can do without.
+    optional: Vec<String>,
     /// Who provides each of its imports.
     links: Vec<(String, Provided)>,
     /// Set when someone stops it: it is not restarted then.
@@ -431,8 +475,9 @@ struct Recipe {
 
 /// Fail unless `links` link each of `imports`, those of the instance `name`,
 /// once, and each device to an import that is for it, or to one for a
-/// device, if the machine does not have it. This is before any of
-/// the instance's code runs, or a device is taken.
+/// device, if the machine does not have it. Only one that is optional can
+/// be linked to nothing. This is before any of the instance's code runs, or
+/// a device is taken.
 fn check_links(name: &str, imports: &[Import], links: &[(String, Provided)]) -> Result<(), String> {
     for (i, (link, provider)) in links.iter().enumerate() {
         let Some(import) = imports.iter().find(|i| i.name == *link) else {
@@ -456,6 +501,11 @@ fn check_links(name: &str, imports: &[Import], links: &[(String, Provided)]) -> 
             Provided::NoDevice(device) if resource_interfaces(&import.interface).is_empty() => {
                 return Err(format!("the device {device} cannot provide {}", import.interface));
             }
+            Provided::Nothing if !import.optional => {
+                return Err(format!(
+                    "nothing provides its import {link}, which is not optional"
+                ));
+            }
             _ => {}
         }
     }
@@ -478,30 +528,37 @@ fn interface_of<'a>(name: &'a str, imports: &'a [Import]) -> &'a str {
 /// `imports`: a device provides the interfaces of its resources too.
 fn with_a_device(interface: &str, imports: &[Import], links: &[(String, Provided)]) -> bool {
     links.iter().any(|(link, provider)| {
-        matches!(provider, Provided::Device(_) | Provided::NoDevice(_))
-            && resource_interfaces(interface_of(link, imports)).contains(&interface)
+        matches!(
+            provider,
+            Provided::Device(_) | Provided::NoDevice(_) | Provided::Nothing
+        ) && resource_interfaces(interface_of(link, imports)).contains(&interface)
     })
 }
 
-/// Why an instance of `component` with `links`, which are right, cannot run
-/// now, if it cannot: the machine lacks its device, or an interface that
-/// cannot report an error comes from an instance that is not there.
-fn missing(component: &Component, links: &[(String, Provided)]) -> Option<String> {
-    links.iter().find_map(|(link, provider)| match provider {
-        Provided::NoDevice(device) => Some(format!("the machine has no {device}")),
-        Provided::Instance(callee) => {
-            let why = callee.stopped()?;
-            let function = cannot_fail(component, link)?;
-            Some(format!("it needs {link}, whose {function} cannot fail: {why}"))
-        }
-        Provided::Kernel | Provided::Device(_) => None,
-    })
+/// What to link to nothing, for an instance with `links` for `imports`: each
+/// optional one without a link, but for what comes with a device.
+pub(crate) fn left_open(imports: &[Import], links: &[(String, Provided)]) -> Vec<(String, Provided)> {
+    let with_a_device = |interface: &str| {
+        let mut devices = imports.iter().map(|i| resource_interfaces(&i.interface));
+        devices.any(|types| types.contains(&interface))
+    };
+    imports
+        .iter()
+        .filter(|i| i.optional && !with_a_device(&i.interface))
+        .filter(|i| links.iter().all(|(link, _)| *link != i.name))
+        .map(|i| (i.name.clone(), Provided::Nothing))
+        .collect()
 }
 
-/// Why something `links` link to is not there, if anything is not.
-fn empty_link(links: &[(String, Provided)]) -> Option<String> {
-    links.iter().find_map(|(_, provider)| match provider {
-        Provided::Instance(callee) => callee.stopped(),
+/// Why an instance with `links`, which are right, for `imports` cannot run
+/// on this machine, if it cannot: what an import that is not optional comes
+/// from is absent, or is a device that the machine lacks.
+fn missing(imports: &[Import], links: &[(String, Provided)]) -> Option<String> {
+    let optional = |link: &str| imports.iter().any(|i| i.name == link && i.optional);
+    let mut needed = links.iter().filter(|(link, _)| !optional(link));
+    needed.find_map(|(link, provider)| match provider {
+        Provided::NoDevice(device) => Some(no_device(device)),
+        Provided::Absent(callee) => Some(format!("it needs {link}: {}", callee.stopped()?)),
         _ => None,
     })
 }
@@ -512,8 +569,9 @@ fn empty_link(links: &[(String, Provided)]) -> Option<String> {
 async fn start(recipe: Recipe, restart: bool) -> Result<(Arc<Callee<Guest>>, Outcome), String> {
     let name = recipe.name.clone();
     let (component, _) = recipe.compiled.current();
-    check_links(&name, &linkable_imports(&component), &recipe.links)?;
-    if let Some(why) = missing(&component, &recipe.links) {
+    let imports = linkable_imports(&component, &recipe.optional);
+    check_links(&name, &imports, &recipe.links)?;
+    if let Some(why) = missing(&imports, &recipe.links) {
         let message = format!("{name} is not there: {why}");
         return Ok((Callee::empty(&name, &component, message), Outcome::Absent(why)));
     }
@@ -522,16 +580,7 @@ async fn start(recipe: Recipe, restart: bool) -> Result<(Arc<Callee<Guest>>, Out
     let (store, instance, component) = match instantiate(&recipe, component.clone()).await {
         Ok(instantiated) => instantiated,
         Err(NotStarted::Links(e)) => return Err(e),
-        Err(NotStarted::Itself(e)) => {
-            // It may have failed only for want of what is not there.
-            let outcome = match empty_link(&recipe.links) {
-                Some(empty) => Outcome::Absent(format!("{e} ({empty})")),
-                None => Outcome::Failed(e.clone()),
-            };
-            let message = format!("{name} did not start: {e}");
-            return Ok((Callee::empty(&name, &component, message), outcome));
-        }
-        Err(NotStarted::Trapped(e)) => {
+        Err(NotStarted::Failed(e)) => {
             let message = format!("{name} did not start: {e}");
             return Ok((Callee::empty(&name, &component, message), Outcome::Failed(e)));
         }
@@ -547,7 +596,14 @@ async fn start(recipe: Recipe, restart: bool) -> Result<(Arc<Callee<Guest>>, Out
         restart,
         restarts: Vec::new(),
     };
-    let callee = Callee::new(&name, store, instance, &component, Some(Box::new(supervisor)));
+    let callee = Callee::new(
+        &name,
+        store,
+        instance,
+        &component,
+        Some(Box::new(supervisor)),
+        Some(|guest| &mut guest.links),
+    );
     Ok((callee, Outcome::Running))
 }
 
@@ -556,16 +612,15 @@ async fn start(recipe: Recipe, restart: bool) -> Result<(Arc<Callee<Guest>>, Out
 enum NotStarted {
     /// A link cannot be made.
     Links(String),
-    /// Its [`LIFECYCLE`] `start` returned an error.
-    Itself(String),
-    /// It trapped, or ran out of something, as it started.
-    Trapped(String),
+    /// Its [`LIFECYCLE`] `start` returned an error, or it trapped, or ran
+    /// out of something, as it started.
+    Failed(String),
 }
 
 impl NotStarted {
     fn message(&self) -> &str {
         match self {
-            NotStarted::Links(e) | NotStarted::Itself(e) | NotStarted::Trapped(e) => e,
+            NotStarted::Links(e) | NotStarted::Failed(e) => e,
         }
     }
 }
@@ -587,8 +642,11 @@ async fn instantiate(
     guest.stop = recipe.stop.clone();
     let mut linker = Linker::new(&engine);
     let mut kernel_links = Links::new(context.scheduler.clone(), context.cleanups.clone());
-    let imports = linkable_imports(&component);
-    for (name, provider) in &recipe.links {
+    let imports = linkable_imports(&component, &recipe.optional);
+    // What nothing provides comes last: it can use a provided resource.
+    let is_nothing = |link: &&(String, Provided)| matches!(link.1, Provided::Nothing);
+    let provided = recipe.links.iter().filter(|link| !is_nothing(link));
+    for (name, provider) in provided.chain(recipe.links.iter().filter(is_nothing)) {
         let interface = interface_of(name, &imports);
         let linked = match provider {
             Provided::Kernel => link_to_kernel(&mut linker, name, interface).map(|()| {
@@ -597,7 +655,9 @@ async fn instantiate(
                     let grants = recipe
                         .links
                         .iter()
-                        .filter(|(_, p)| !matches!(p, Provided::Device(_)))
+                        .filter(|(_, p)| {
+                            !matches!(p, Provided::Device(_) | Provided::NoDevice(_) | Provided::Nothing)
+                        })
                         .map(|(name, provider)| Grant {
                             name: name.clone(),
                             interface: interface_of(name, &imports).into(),
@@ -609,20 +669,32 @@ async fn instantiate(
             }),
             Provided::Device(device) => {
                 let slot = Slot(guest.devices.len() as u32);
-                link_to_device(&mut linker, name, device, slot).and_then(|()| {
+                link_to_device(&mut linker, name, interface, slot).and_then(|()| {
                     let claim = Claim::new(device, context.platform).map_err(Error::msg)?;
                     guest.devices.push(claim);
                     Ok(())
                 })
             }
-            Provided::NoDevice(device) => Err(Error::msg(format!("the machine has no {device}"))),
-            Provided::Instance(callee) => {
+            Provided::NoDevice(_) | Provided::Nothing if !resource_interfaces(interface).is_empty() => {
+                link_to_device(&mut linker, name, interface, Slot::NONE)
+            }
+            Provided::NoDevice(_) | Provided::Nothing => {
+                let why = format!("nothing provides {name}");
+                kernel_links.link_nothing(&mut linker, &component, name, &why, |guest: &mut Guest| {
+                    &mut guest.links
+                })
+            }
+            Provided::Instance(callee) | Provided::Absent(callee) => {
                 let id = kernel_links.add(callee.clone());
                 kernel_links.link(&mut linker, &component, name, id, |guest: &mut Guest| {
                     &mut guest.links
                 })
             }
         };
+        let import = imports.iter().find(|i| i.name == *name);
+        if import.is_some_and(|i| i.optional) {
+            guest.optional.push((name.clone(), provider.missing()));
+        }
         linked.map_err(|e| NotStarted::Links(format!("cannot link {name}: {}", e.root_cause())))?;
     }
     // What comes with its devices.
@@ -632,6 +704,9 @@ async fn instantiate(
                 .map_err(|e| NotStarted::Links(format!("cannot link {name}: {}", e.root_cause())))?;
         }
     }
+    // What it asks about its own links, if it asks.
+    link_optional(&mut linker)
+        .map_err(|e| NotStarted::Links(format!("cannot link {LINK}: {}", e.root_cause())))?;
     // The shared modules it imports, compiled with it.
     for (import, module) in recipe.compiled.modules().iter() {
         linker.root().module(import, module).map_err(|e| {
@@ -646,7 +721,7 @@ async fn instantiate(
     let instance = linker
         .instantiate_async(&mut store, &component)
         .await
-        .map_err(|e| NotStarted::Trapped(format!("{}", e.root_cause())))?;
+        .map_err(|e| NotStarted::Failed(format!("{}", e.root_cause())))?;
     // It sets itself up before anyone can call it: if it cannot, it is
     // dropped here, and with it any device it claimed.
     lifecycle_start(&mut store, &instance).await?;
@@ -664,14 +739,14 @@ async fn lifecycle_start<T: Send + 'static>(
     };
     let start = instance
         .get_export_index(&mut *store, Some(&interface), "start")
-        .ok_or_else(|| NotStarted::Trapped(format!("its {LIFECYCLE} has no start")))?;
+        .ok_or_else(|| NotStarted::Failed(format!("its {LIFECYCLE} has no start")))?;
     let start = instance
         .get_typed_func::<(), (Result<(), String>,)>(&mut *store, start)
-        .map_err(|e| NotStarted::Trapped(format!("its {LIFECYCLE} start has the wrong type: {e}")))?;
+        .map_err(|e| NotStarted::Failed(format!("its {LIFECYCLE} start has the wrong type: {e}")))?;
     match start.call_async(&mut *store, ()).await {
         Ok((Ok(()),)) => Ok(()),
-        Ok((Err(e),)) => Err(NotStarted::Itself(format!("it failed to start: {e}"))),
-        Err(trap) => Err(NotStarted::Trapped(format!(
+        Ok((Err(e),)) => Err(NotStarted::Failed(format!("it failed to start: {e}"))),
+        Err(trap) => Err(NotStarted::Failed(format!(
             "it trapped as it started: {}",
             trap_report(&trap)
         ))),
@@ -764,7 +839,9 @@ pub(crate) fn short_name(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::VIRTIO_DEVICE;
     use crate::devices::{Interrupt, Kind};
+    use alloc::string::ToString;
     use squire_sched::Signal;
     use squire_virtio::{Dma, Mmio, Region};
 
@@ -867,11 +944,11 @@ mod tests {
 
     #[test]
     fn a_driver_can_have_two_devices() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
         let mut linker = Linker::new(&engine);
-        link_to_device(&mut linker, "entropy", &RNG, Slot(0)).unwrap();
-        link_to_device(&mut linker, "card", &NET, Slot(1)).unwrap();
+        link_to_device(&mut linker, "entropy", VIRTIO_DEVICE, Slot(0)).unwrap();
+        link_to_device(&mut linker, "card", VIRTIO_DEVICE, Slot(1)).unwrap();
         let scheduler = squire_sched::Scheduler::new(&Nothing);
         let mut guest = Guest::new(&Nothing, &scheduler.handle(), "two", &Budget::new(1 << 20));
         for device in [&RNG, &NET] {
@@ -888,9 +965,9 @@ mod tests {
 
     #[test]
     fn a_device_links_only_to_an_import_for_it() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
-        let imports = linkable_imports(&component);
+        let imports = linkable_imports(&component, &[]);
         let link = |name: &str, device| (String::from(name), Provided::Device(device));
         let check = |links: &[(String, Provided)]| check_links("two", &imports, links);
         assert_eq!(check(&[link("entropy", &RNG), link("card", &NET)]), Ok(()));
@@ -914,22 +991,24 @@ mod tests {
 
     #[test]
     fn a_driver_without_its_device_has_nothing_to_run_for() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
         let no_card = (String::from("card"), Provided::NoDevice("virtio-net".into()));
         let links = [(String::from("entropy"), Provided::Device(&RNG)), no_card];
-        assert_eq!(check_links("two", &linkable_imports(&component), &links), Ok(()));
+        let imports = linkable_imports(&component, &[]);
+        assert_eq!(check_links("two", &imports, &links), Ok(()));
         assert_eq!(
-            missing(&component, &links).as_deref(),
+            missing(&imports, &links).as_deref(),
             Some("the machine has no virtio-net")
         );
-        assert_eq!(missing(&component, &links[..1]), None);
+        assert_eq!(missing(&imports, &links[..1]), None);
 
         // Only an import for a device can be left without one.
         let imports = [Import {
             name: "squire:block/block-device@0.1.0".into(),
             interface: "squire:block/block-device@0.1.0".into(),
             external_id: None,
+            optional: false,
         }];
         let links = [(imports[0].name.clone(), Provided::NoDevice("uart".into()))];
         assert_eq!(
@@ -938,34 +1017,171 @@ mod tests {
         );
     }
 
+    /// A driver that can do without its card starts without it, and what it
+    /// does with it traps.
     #[test]
-    fn an_empty_link_matters_only_to_functions_that_cannot_fail() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+    fn a_driver_can_do_without_a_device() {
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
+        let component = Component::new(&engine, TWO_DEVICES).unwrap();
+        let imports = linkable_imports(&component, &["card".into()]);
+        for no_card in [Provided::NoDevice("virtio-net".into()), Provided::Nothing] {
+            let links = [
+                (String::from("entropy"), Provided::Device(&RNG)),
+                (String::from("card"), no_card),
+            ];
+            assert_eq!(check_links("two", &imports, &links), Ok(()));
+            assert_eq!(missing(&imports, &links), None);
+        }
+        let mut linker = Linker::new(&engine);
+        for import in ["entropy", "card"] {
+            link_to_device(&mut linker, import, VIRTIO_DEVICE, Slot::NONE).unwrap();
+        }
+        let scheduler = squire_sched::Scheduler::new(&Nothing);
+        let guest = Guest::new(&Nothing, &scheduler.handle(), "two", &Budget::new(1 << 20));
+        let mut store = Guest::store(&engine, guest);
+        let error = ready(async {
+            let instance = linker.instantiate_async(&mut store, &component).await.unwrap();
+            let both = instance.get_typed_func::<(), (u32,)>(&mut store, "both").unwrap();
+            both.call_async(&mut store, ()).await.unwrap_err()
+        });
+        assert_eq!(error.root_cause().to_string(), "two has no such device");
+    }
+
+    /// An import of `a:b/c`, and what is to be linked to it.
+    fn mac(optional: bool, provided: Provided) -> (Vec<Import>, [(String, Provided); 1]) {
+        let import = Import {
+            name: "a:b/c".into(),
+            interface: "a:b/c".into(),
+            external_id: None,
+            optional,
+        };
+        (Vec::from([import]), [("a:b/c".into(), provided)])
+    }
+
+    /// The place of a driver without its device.
+    fn no_driver() -> Provided {
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let provider = Component::new(&engine, "(component)").unwrap();
         let why = "nic is not there: the machine has no virtio-net";
-        let links = [(
-            String::from("a:b/c"),
-            Provided::Instance(Callee::empty("nic", &provider, why.into())),
-        )];
-        let caller = |result: &str| {
-            let wat =
-                format!(r#"(component (import "a:b/c" (instance (export "mac" (func (result {result}))))))"#);
-            Component::new(&engine, wat).unwrap()
-        };
-        assert_eq!(missing(&caller("(result u32 (error string))"), &links), None);
+        Provided::Absent(Callee::empty("nic", &provider, why.into()))
+    }
+
+    #[test]
+    fn what_needs_something_absent_is_absent() {
+        let (imports, links) = mac(false, no_driver());
         assert_eq!(
-            missing(&caller("u32"), &links).unwrap(),
-            format!("it needs a:b/c, whose mac cannot fail: {why}")
+            missing(&imports, &links).unwrap(),
+            "it needs a:b/c: nic is not there: the machine has no virtio-net"
         );
-        assert_eq!(empty_link(&links).as_deref(), Some(why));
-        assert_eq!(empty_link(&[(String::from("x"), Provided::Kernel)]), None);
+        let (imports, links) = mac(true, no_driver());
+        assert_eq!(missing(&imports, &links), None);
+        // One that failed to start is as one that trapped.
+        let Provided::Absent(failed) = no_driver() else {
+            unreachable!()
+        };
+        let (imports, links) = mac(false, Provided::Instance(failed));
+        assert_eq!(missing(&imports, &links), None);
+    }
+
+    #[test]
+    fn only_an_optional_import_is_linked_to_nothing() {
+        let check = |optional| {
+            let (imports, links) = mac(optional, Provided::Nothing);
+            check_links("caller", &imports, &links)
+        };
+        assert_eq!(check(true), Ok(()));
+        assert_eq!(
+            check(false).unwrap_err(),
+            "nothing provides its import a:b/c, which is not optional"
+        );
+    }
+
+    /// What a launcher gives a component nothing for.
+    #[test]
+    fn what_comes_with_a_device_is_not_left_open() {
+        let import = |name: &str, optional| Import {
+            name: name.into(),
+            interface: name.into(),
+            external_id: None,
+            optional,
+        };
+        let imports = [
+            import(crate::DMA, true),
+            import(crate::VIRTQUEUE, true),
+            import(VIRTIO_DEVICE, true),
+            import("a:b/given", true),
+            import("a:b/open", true),
+            import("a:b/needed", false),
+        ];
+        let mut links = Vec::from([(String::from("a:b/given"), Provided::Kernel)]);
+        let open = left_open(&imports, &links);
+        let names: Vec<&str> = open.iter().map(|(name, _)| &**name).collect();
+        assert_eq!(names, [VIRTIO_DEVICE, "a:b/open"]);
+        links.extend(open);
+        assert_eq!(check_links("driver", &imports[..5], &links), Ok(()));
+    }
+
+    /// A component can ask whether an optional import is there.
+    #[test]
+    fn a_component_knows_what_it_can_use() {
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
+        let asks = format!(
+            r#"(component
+                (import "{LINK}" (instance $link
+                    (export "is-available" (func (param "name" string) (result bool)))))
+                (core module $memory (memory (export "memory") 1) (data (i32.const 0) "a:b/c"))
+                (core instance $memory (instantiate $memory))
+                (core func $ask (canon lower (func $link "is-available")
+                    (memory (core memory $memory "memory"))))
+                (core module $m
+                    (import "" "ask" (func $ask (param i32 i32) (result i32)))
+                    (func (export "ask") (param i32) (result i32) (call $ask (i32.const 0) (local.get 0))))
+                (core instance $i (instantiate $m (with "" (instance (export "ask" (func $ask))))))
+                (func (export "ask") (param "length" u32) (result bool) (canon lift (core func $i "ask"))))"#
+        );
+        let component = Component::new(&engine, asks).unwrap();
+        // It needs no link.
+        assert_eq!(linkable_imports(&component, &[]), []);
+        let scheduler = squire_sched::Scheduler::new(&Nothing);
+        // One that failed to start is not there either.
+        let Provided::Absent(failed) = no_driver() else {
+            unreachable!()
+        };
+        let why = "nic is not there: the machine has no virtio-net";
+        for (provided, missing) in [
+            (Provided::Kernel, None),
+            (Provided::Nothing, Some(Missing::NoProvider)),
+            (
+                Provided::NoDevice("uart".into()),
+                Some(Missing::Unsupported("the machine has no uart".into())),
+            ),
+            (no_driver(), Some(Missing::Unsupported(why.into()))),
+            (Provided::Instance(failed), Some(Missing::Failed(why.into()))),
+        ] {
+            assert_eq!(provided.missing(), missing);
+            let mut linker = Linker::new(&engine);
+            link_optional(&mut linker).unwrap();
+            let mut guest = Guest::new(&Nothing, &scheduler.handle(), "asks", &Budget::new(1 << 20));
+            guest.optional.push(("a:b/c".into(), provided.missing()));
+            let mut store = Guest::store(&engine, guest);
+            let answers = ready(async {
+                let instance = linker.instantiate_async(&mut store, &component).await.unwrap();
+                let ask = instance
+                    .get_typed_func::<(u32,), (bool,)>(&mut store, "ask")
+                    .unwrap();
+                let known = ask.call_async(&mut store, (5,)).await.unwrap().0;
+                // `a:b` is not one of its optional imports.
+                (known, ask.call_async(&mut store, (3,)).await.unwrap().0)
+            });
+            assert_eq!(answers, (missing.is_none(), true));
+        }
     }
 
     /// What [`lifecycle_start`] makes of a component whose lifecycle
     /// start returns `start` (the body of a core function returning a
     /// pointer to its result), or of one without it.
     fn started(start: Option<&str>) -> Result<(), NotStarted> {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let wat = match start {
             Some(body) => alloc::format!(
                 r#"(component
@@ -1003,9 +1219,9 @@ mod tests {
         assert_eq!(started(Some("i32.const 0")), Ok(()));
         assert_eq!(
             started(Some("i32.const 16")),
-            Err(NotStarted::Itself("it failed to start: no go".into()))
+            Err(NotStarted::Failed("it failed to start: no go".into()))
         );
-        let Err(NotStarted::Trapped(trapped)) = started(Some("unreachable")) else {
+        let Err(NotStarted::Failed(trapped)) = started(Some("unreachable")) else {
             panic!("it did not trap");
         };
         assert!(trapped.starts_with("it trapped as it started: "), "{trapped}");

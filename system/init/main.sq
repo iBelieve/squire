@@ -1,4 +1,4 @@
-// Init: the root component (milestone 5), written in Squire.
+// Init: the root component, written in Squire.
 //
 // The kernel starts init at boot, and nothing else. Init reads the
 // composition graph (`system/boot.graph`, unless its arguments name other
@@ -16,24 +16,26 @@
 // out its link to the console and it cannot log; in fact it cannot start,
 // because a component only runs with every import linked.
 //
-// An instance can be restarted when it traps (milestone 8), a driver
-// linked to a device, and the kernel told to keep compiled code on disk
-// through a store (the storage milestone); see graph.sq.
+// An instance can be restarted when it traps, a driver linked to a device,
+// and the kernel told to keep compiled code on disk through a store; see
+// graph.sq.
 //
 // A machine need not have every device the graph names. A driver without
-// its device is left out, which is no failure, and what uses the driver
-// starts all the same: its calls to the driver return errors, so a machine
-// with no network card boots to a shell whose `fetch` says why it cannot.
-// An instance that fails to start leaves its place empty in the same way,
-// but its step failed. Steps that run or use an instance that was left out
-// are left out too.
+// its device is left out, which is no failure, and so is what needs it. A
+// component that can do without another says that the import is optional: it
+// starts all the same, and asks whether it is there. The network stack does
+// so for its driver, so a machine with no network card has everything above
+// the stack, and its shell's `fetch` says why it cannot. An instance that
+// fails to start is as one that trapped: its step failed, but what uses it
+// starts. Its calls fail, unless the import is optional: then it is not
+// there. Steps that run or use an instance that was left out are left out
+// too.
 //
 // A step that fails is reported and the others still run (one that names a
 // component that did not load, or an instance whose links were wrong,
 // fails too). A graph that does not parse runs no steps at all. Once a
 // graph's last step has run, init lets go of its instances: those that were
-// spawned keep running in tasks of their own (milestone 6), and the rest
-// stop.
+// spawned keep running in tasks of their own, and the rest stop.
 use squire:init/Kernel
 use @/graph/{Action, Graph, Source, Wire, parse, resolve}
 
@@ -41,7 +43,7 @@ use @/graph/{Action, Graph, Source, Wire, parse, resolve}
 let DEFAULT_GRAPH = "system/boot.graph"
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
-    let paths = if args.len() > 1 { args.slice(1, args.len()) } else { [DEFAULT_GRAPH] }
+    let paths = if args.len() > 1 { args.slice(start: 1, end: args.len()) } else { [DEFAULT_GRAPH] }
     let components = Components { all: [], files: Map() }
     var failed = 0
     for path in paths {
@@ -105,7 +107,7 @@ fn Components.load(self, path: Str) -> Result<Int, Str> {
         None => {
             let component = match Component.load(path) {
                 Ok(loaded) => loaded,
-                Err(e) => { return Err("cannot load {path}: {e}") }
+                Err(e) => return Err("cannot load {path}: {e}"),
             }
             let index = self.add(component)
             self.files.insert(path, index)
@@ -150,7 +152,7 @@ fn System.take(self, action: Action, components: Components) -> Result<Nil, Str>
         Run { instance, args } => {
             let at = self.place(instance)?
             if !self.places[at].absent {
-                explain(self.places[at].instance.run([instance] + args), "{instance} failed")?
+                self.places[at].instance.run([instance] + args).map_err(fn(e) { "{instance} failed: {e}" })?
                 print("{instance} finished")
             }
             Ok(nil)
@@ -158,7 +160,7 @@ fn System.take(self, action: Action, components: Components) -> Result<Nil, Str>
         Spawn { instance, args } => {
             let at = self.place(instance)?
             if !self.places[at].absent {
-                explain(self.places[at].instance.spawn([instance] + args), "cannot spawn {instance}")?
+                self.places[at].instance.spawn([instance] + args).map_err(fn(e) { "cannot spawn {instance}: {e}" })?
                 print("spawned {instance}")
             }
             Ok(nil)
@@ -166,7 +168,7 @@ fn System.take(self, action: Action, components: Components) -> Result<Nil, Str>
         KeepCompiled(instance) => {
             let at = self.place(instance)?
             if !self.places[at].absent {
-                explain(Kernel.keep_compiled(self.places[at].instance), "cannot keep compiled code in {instance}")?
+                Kernel.keep_compiled(self.places[at].instance).map_err(fn(e) { "cannot keep compiled code in {instance}: {e}" })?
             }
             Ok(nil)
         }
@@ -181,7 +183,7 @@ fn System.take(self, action: Action, components: Components) -> Result<Nil, Str>
 fn System.define(self, name: Str, index: Int, components: Components) -> Result<Nil, Str> {
     self.named.insert(name, index)
     if self.graph.starts(name) {
-        let _ = explain(components.all[index].imports(), "cannot compile {name}")?
+        let _ = components.all[index].imports().map_err(fn(e) { "cannot compile {name}: {e}" })?
     }
     Ok(nil)
 }
@@ -201,15 +203,15 @@ fn System.compose(self, socket: Str, plugs: List<Str>, components: Components) -
 // restarted when it traps if `restart`.
 fn System.start(self, name: Str, component: Component, links: List<Wire>, restart: Bool) -> Result<Nil, Str> {
     let why = "cannot start {name}"
-    let imports = explain(component.imports(), why)?
+    let imports = component.imports().map_err(fn(e) { "{why}: {e}" })?
     var linked = []
     for link in links {
-        let import_name = explain(resolve(link.import_name, imports), why)?
+        let import_name = resolve(link.import_name, imports).map_err(fn(e) { "{why}: {e}" })?
         linked.push(Link { name: import_name, provider: self.provider(link)? })
     }
     let made = match Instance.start(name, component, linked, if restart { Restart } else { Stop }) {
         Ok(made) => made,
-        Err(e) => { return Err("{why}: {e}") }
+        Err(e) => return Err("{why}: {e}"),
     }
     let (absent, result) = match made.started {
         Running => {
@@ -231,6 +233,7 @@ fn System.provider(self, link: Wire) -> Result<Provider, Str> {
     match link.source {
         FromKernel => Ok(BuiltIn),
         FromDevice(device) => Ok(Device(device)),
+        FromNothing => Ok(Nothing),
         FromInstance(name) => Ok(ExportOf(self.places[self.place(name)?].instance.share()?)),
     }
 }
@@ -261,14 +264,6 @@ fn started_line(name: Str, links: List<Wire>, restart: Bool) -> Str {
         return "started {name}{restarts}, with no links"
     }
     "started {name}{restarts}: {links.iter().map(fn(link) { link.text() }).to_list().join(", ")}"
-}
-
-// `result`, with `what` before its error.
-fn explain<T>(own result: Result<T, Str>, what: Str) -> Result<T, Str> {
-    match result {
-        Ok(value) => Ok(value),
-        Err(e) => Err("{what}: {e}"),
-    }
 }
 
 // A kernel whose boot image holds the files in `files`. It keeps what init
@@ -334,6 +329,7 @@ fake Kernel {
                 BuiltIn => ", {link.name} <- kernel",
                 Device(device) => ", {link.name} <- device {device}",
                 ExportOf(instance) => ", {link.name} <- {instance.name}",
+                Nothing => ", {link.name} <- nothing",
             }
         }
         asked.push(if on_trap == Restart { "{line}, restart" } else { line })
@@ -376,6 +372,7 @@ test "init does what the graph says, in order" {
         "    device <- kernel uart",
         "instance y = both",
         "    device <- x",
+        "    console <- nothing",
         "keep-compiled x",
         "run x 1 2",
         "spawn y",
@@ -390,7 +387,7 @@ test "init does what the graph says, in order" {
         "imports a.wasm",
         "start x = a.wasm, squire:console/console@0.1.0 <- kernel, test:a/device <- device uart, restart",
         "imports a.wasm+b.wasm",
-        "start y = a.wasm+b.wasm, test:a/device <- x",
+        "start y = a.wasm+b.wasm, test:a/device <- x, squire:console/console@0.1.0 <- nothing",
         "keep-compiled x",
         "run x 1 2",
         "spawn y",
@@ -409,7 +406,7 @@ test "what the machine has nothing for is left out, which is no failure" {
         "keep-compiled gone",
         "run user",
     ])?
-    assert_eq(asked.slice(asked.len() - 2, asked.len()), ["start user = a.wasm, test:a/device <- gone", "run user"])
+    assert_eq(asked.slice(start: asked.len() - 2, end: asked.len()), ["start user = a.wasm, test:a/device <- gone", "run user"])
 }
 
 test "steps that fail are counted, and the others still run" {
@@ -453,10 +450,4 @@ test "an instance's line says how it is linked" {
     assert_eq(started_line("ping", links, false), "started ping: clock <- kernel, pong <- p")
     assert_eq(started_line("ping", links, true), "started ping (restarts if it traps): clock <- kernel, pong <- p")
     assert_eq(started_line("ping", [], true), "started ping (restarts if it traps), with no links")
-}
-
-test "an error says what could not be done" {
-    assert_eq(explain(Ok(1), "cannot count"), Ok(1))
-    let failed: Result<Int, Str> = explain(Err("no numbers"), "cannot count")
-    assert_eq(failed, Err("cannot count: no numbers"))
 }

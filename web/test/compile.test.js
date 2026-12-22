@@ -41,7 +41,7 @@ test("the runtime folds away, and shows when asked", () => {
   assert.match(shown, / {2};; runtime, hidden: \d+ types\n/);
   assert.doesNotMatch(shown, /\(func \$rt\./);
   assert.doesNotMatch(shown, /\(import /);
-  assert.ok(shown.split("\n").length < 600);
+  assert.ok(shown.split("\n").length < 650);
 
   const all = fold(module, true).map((p) => p.text).join("");
   assert.equal(all, module.endsWith("\n") ? module : `${module}\n`);
@@ -69,7 +69,7 @@ test("items sort into the program's and the runtime's", () => {
   )
   (data $rt.d_in (;0;) " in ")
   (data (;1;) (i32.const 65536) "")
-  (data $text.1 (;2;) "hi")
+  (data $texts (;2;) "hi")
 )
 `;
   const sorted = items(module).items.map((item) => [item.text.split("\n")[0].trim().split(" ").slice(0, 2).join(" "), item.runtime]);
@@ -89,7 +89,7 @@ test("items sort into the program's and the runtime's", () => {
     ["(func $main", false],
     ["(data $rt.d_in", true],
     ["(data (;1;)", true],
-    ["(data $text.1", false],
+    ["(data $texts", false],
   ]);
 });
 

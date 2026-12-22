@@ -18,7 +18,8 @@ arguments back, and check that both print the same.
   The tests also run `res.sq` as a package file that serves the same
   interface in a `provide test:res/Api` block.
 - `tasks.sq`: an async export that runs tasks, which wait on async imports:
-  while one waits, the others run.
+  while one waits, the others run. The tests also make several calls of it
+  at once, which overlap.
 - `uses.sq`: an app that names no world, only `use` lines: its world is
   `squire:console/app` (from `wit/console.wit`) plus what they name.
 - `twice.sq`: an app that imports one interface three times, under two
@@ -27,7 +28,9 @@ arguments back, and check that both print the same.
   (`package`, `interface Forms`, `provide Points`, and `provide
   test:abi/Swapper` serving another package's; `interface Archive` is a
   contract with a resource, which nothing here serves): the test checks
-  the WIT generated from it, then runs it both ways.
+  the WIT generated from it, then runs it both ways. Some of its functions
+  have optional and symmetric parameters, which the WIT notes in their
+  documentation; `Host.many` in `abi.wit` has such a note written by hand.
 - `respkg.sq`: a package file whose block defines a class and a resource,
   which become WIT resources (constructor, methods, a static function,
   lent and given): the test checks their WIT, then runs it both ways

@@ -9,18 +9,20 @@ mod ids;
 /// `wac-graph` (as `wac plug` does). The imports left open stay for what
 /// they were for ([`ids`]).
 pub fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
-    use wac_graph::{CompositionGraph, EncodeOptions, types::Package};
+    use wac_graph::{CompositionGraph, EncodeOptions, NodeKind, types::Package};
     use wasmparser::{Validator, WasmFeatures};
 
     let mut graph = CompositionGraph::new();
     let mut parts = Vec::new();
     let mut register = |name: &str, bytes: Vec<u8>| {
-        parts.push(ids::of(&bytes).map_err(|e| format!("{name}: {e}"))?);
+        let imports = ids::of(&bytes).map_err(|e| format!("{name}: {e}"))?;
         let package = Package::from_bytes(name, None, bytes, graph.types_mut())
             .map_err(|e| format!("{name}: {e:#}"))?;
-        graph
+        let id = graph
             .register_package(package)
-            .map_err(|e| format!("{name}: {}", chain(&e)))
+            .map_err(|e| format!("{name}: {}", chain(&e)))?;
+        parts.push((id, imports));
+        Ok::<_, String>(id)
     };
     let socket = register("socket", socket)?;
     let plugs = plugs
@@ -29,6 +31,21 @@ pub fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> 
         .map(|(i, bytes)| register(&format!("plug {i}"), bytes))
         .collect::<Result<Vec<_>, _>>()?;
     wac_graph::plug(&mut graph, plugs, socket).map_err(|e| chain(&e))?;
+    // What the imports left open are for: those of the parts that are in it,
+    // but for what another part provides.
+    let mut open = Vec::new();
+    for (package, mut imports) in parts {
+        let mut nodes = graph.node_ids();
+        let Some(instance) = nodes.find(|&id| {
+            graph[id].package() == Some(package) && matches!(graph[id].kind(), NodeKind::Instantiation(_))
+        }) else {
+            continue;
+        };
+        for (name, _) in graph.get_instantiation_arguments(instance) {
+            imports.ids.remove(name);
+        }
+        open.push(imports);
+    }
     // Validated below instead, with the parser Wasmtime uses: wac-graph's is
     // older and does not know all that Squire's Wasmtime runs, such as
     // `v128.load` from a GC array.
@@ -37,7 +54,7 @@ pub fn compose(socket: Vec<u8>, plugs: Vec<Vec<u8>>) -> Result<Vec<u8>, String> 
         ..EncodeOptions::default()
     };
     let composed = graph.encode(options).map_err(|e| chain(&e))?;
-    let composed = ids::keep(&composed, &parts)?;
+    let composed = ids::keep(&composed, &open)?;
     Validator::new_with_features(WasmFeatures::all())
         .validate_all(&composed)
         .map_err(|e| format!("the composed component is invalid: {e}"))?;
@@ -126,7 +143,7 @@ mod tests {
             let import = format!(r#"(component (import "test:x/log" {id} (instance (export "log" (func))))"#);
             PLUG.replacen("(component", &import, 1)
         };
-        let log_id = |wasm: &[u8]| super::ids::of(wasm).unwrap()["test:x/log"].clone();
+        let log_id = |wasm: &[u8]| super::ids::of(wasm).unwrap().ids["test:x/log"].clone();
 
         let composed = compose(wasm(&on("virtio:rng")), vec![wasm(PLUG)]).unwrap();
         assert_eq!(log_id(&composed).as_deref(), Some("virtio:rng"));
@@ -138,7 +155,7 @@ mod tests {
         let composed = compose(wasm(SOCKET), vec![wasm(&named)]).unwrap();
         assert_eq!(log_id(&composed), None);
         assert_eq!(
-            super::ids::of(&composed).unwrap()["tablet"].as_deref(),
+            super::ids::of(&composed).unwrap().ids["tablet"].as_deref(),
             Some("virtio:input")
         );
 
@@ -153,6 +170,44 @@ mod tests {
         );
         let err = compose(wasm(SOCKET), vec![wasm(&same)]).unwrap_err();
         assert!(err.contains("one for nothing in particular"), "{err}");
+
+        // What only one part can do without, the result cannot.
+        let optional = |wat: &str| {
+            let mut wasm = wasm(wat);
+            squire_optional::add(&mut wasm, ["test:x/log"]);
+            wasm
+        };
+        let logs = plug("");
+        let composed = compose(optional(SOCKET), vec![optional(&logs)]).unwrap();
+        assert_eq!(squire_optional::read(&composed).unwrap(), ["test:x/log"]);
+        let composed = compose(wasm(SOCKET), vec![optional(&logs)]).unwrap();
+        assert!(squire_optional::read(&composed).unwrap().is_empty());
+        let composed = compose(optional(SOCKET), vec![wasm(PLUG)]).unwrap();
+        assert_eq!(squire_optional::read(&composed).unwrap(), ["test:x/log"]);
+    }
+
+    /// A cache: it provides what it also needs.
+    #[test]
+    fn a_plug_can_import_what_it_exports() {
+        let import = r#"(component (import "test:x/api" {id} (instance (export "f" (func (result u32)))))"#;
+        let cache = |id: &str| wasm(&PLUG.replacen("(component", &import.replace("{id}", id), 1));
+        let optional = |mut wasm: Vec<u8>| {
+            squire_optional::add(&mut wasm, ["test:x/api"]);
+            wasm
+        };
+        let api = |socket, cache| {
+            let composed = compose(socket, vec![cache]).unwrap();
+            let id = super::ids::of(&composed).unwrap().ids["test:x/api"].clone();
+            (squire_optional::read(&composed).unwrap(), id)
+        };
+        // The import left open is the cache's, whatever the socket's was.
+        assert_eq!(
+            api(wasm(SOCKET), optional(cache(""))),
+            (vec!["test:x/api".into()], None)
+        );
+        assert_eq!(api(optional(wasm(SOCKET)), cache("")), (vec![], None));
+        let id = r#"(external-id "virtio:rng")"#;
+        assert_eq!(api(wasm(SOCKET), cache(id)), (vec![], Some("virtio:rng".into())));
     }
 
     #[test]

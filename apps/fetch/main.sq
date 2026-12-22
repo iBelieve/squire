@@ -1,11 +1,11 @@
-// fetch: get an `https` URL, or post to one, and print the response (the
-// network milestone).
+// fetch: get an `https` URL, or post to one, and print the response.
 //
 // A console app: all it can reach of the network is HTTP, which init's
 // graph links it to, and through it only the hosts it was granted. It never
 // sees an address, a connection or a key.
 //
 //     run fetch https://example.com/
+//     run fetch --stream https://example.com/events
 //     run fetch --post {} --header Content-Type:application/json https://example.com/
 use squire:net/Http
 use terminal/text_lines
@@ -14,8 +14,15 @@ use terminal/text_lines
 let MAX_LINES = 40
 let WIDTH = 120
 
+// The most of an unfinished line that `--stream` holds back.
+let MAX_REST = 16 * 1024
+
 fn run(args: List<Str>) -> Result<Nil, Str> {
-    let response = Http.send(read_args(args)?)?
+    let asked = read_args(args)?
+    if asked.stream {
+        return show_stream(asked.request)
+    }
+    let response = Http.send(asked.request)?
     let cut = if response.truncated { ", cut short" } else { "" }
     print("{response.status} {response.reason} ({response.body.len()} bytes{cut})")
     let lines = text_lines(response.body, WIDTH)
@@ -28,13 +35,63 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-/// The request that the words `args` ask for.
-fn read_args(args: List<Str>) -> Result<Request, Str> {
-    let usage = "usage: fetch [--post TEXT] [--header NAME:VALUE]... URL"
+/// Print the response to `request` while it comes.
+fn show_stream(request: Request) -> Result<Nil, Str> {
+    let response = Http.stream(request)?
+    let head = response.head()
+    print("{head.status} {head.reason}")
+    var parts = 0
+    var size = 0
+    // The start of a line whose end is still to come.
+    var rest = bytes(0)
+    while let Some(part) = response.read()? {
+        parts += 1
+        size += part.len()
+        let text = rest + part
+        let end = if text.len() > MAX_REST { text.len() } else { lines_end(text) }
+        show(text[0..end])
+        rest = text[end..text.len()]
+    }
+    show(rest)
+    print("({size} bytes in {parts} parts)")
+    Ok(nil)
+}
+
+fn show(text: Bytes) {
+    for line in text_lines(text, WIDTH) {
+        print(line)
+    }
+}
+
+/// Where the last whole line of `text` ends.
+fn lines_end(text: Bytes) -> Int {
+    var end = text.len()
+    while end > 0 && text[end - 1] != 10 {
+        end -= 1
+    }
+    end
+}
+
+test "a line is whole once its end came" {
+    for (text, end) in [("", 0), ("a", 0), ("a\n", 2), ("a\nbc", 2), ("a\n\nb", 3)] {
+        assert_eq(lines_end(bytes(text)), end)
+    }
+}
+
+/// What the words `args` ask for.
+record Asked {
+    request: Request,
+    /// Whether to print the response while it comes.
+    stream: Bool,
+}
+
+fn read_args(args: List<Str>) -> Result<Asked, Str> {
+    let usage = "usage: fetch [--stream] [--post TEXT] [--header NAME:VALUE]... URL"
     var method = Get
     var body = bytes(0)
     var headers: List<Header> = []
     var url: Option<Str> = None
+    var stream = false
     var at = 1
     while at < args.len() {
         let word = args[at]
@@ -46,6 +103,10 @@ fn read_args(args: List<Str>) -> Result<Request, Str> {
             url = Some(word)
             continue
         }
+        if word == "--stream" {
+            stream = true
+            continue
+        }
         let value = needed(args.get(at), "{word} needs a value: {usage}")?
         at += 1
         match word {
@@ -55,13 +116,14 @@ fn read_args(args: List<Str>) -> Result<Request, Str> {
             }
             "--header" => {
                 let colon = needed(value.byte_find(":"), "{value} is no header: {usage}")?
-                let rest = value.byte_slice(colon + 1, value.byte_len())
-                headers.push(Header { name: value.byte_slice(0, colon), value: rest.trim() })
+                let rest = value.byte_slice(start: colon + 1, end: value.byte_len())
+                headers.push(Header { name: value.byte_slice(start: 0, end: colon), value: rest.trim() })
             }
-            _ => { return Err(usage) }
+            _ => return Err(usage)
         }
     }
-    Ok(Request { method: method, url: needed(url, usage)?, headers: headers, body: body })
+    let request = Request { method: method, url: needed(url, usage)?, headers: headers, body: body }
+    Ok(Asked { request: request, stream: stream })
 }
 
 fn needed<T>(x: Option<T>, error: Str) -> Result<T, Str> {

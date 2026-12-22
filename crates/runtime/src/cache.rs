@@ -1,5 +1,5 @@
 //! The compile cache: components the compiler has compiled this boot, so
-//! that the same component is compiled once (milestone 7).
+//! that the same component is compiled once.
 //!
 //! An entry is keyed by a SHA-256 hash of the component's WebAssembly and
 //! of the engine fingerprint of its tiers (`squire_engine::Tier::fingerprint`:
@@ -17,17 +17,16 @@
 //!   Init and the components it starts can ask for a compile, never put
 //!   code in the cache.
 //! - It lives in kernel memory, one per boot. Once init says where
-//!   (`keep-compiled`, the storage milestone), entries are also kept on
-//!   disk, in the system zone, through the store component, and looked up
-//!   there when memory has none. The store and the block driver below it
-//!   are not trusted with native code, so entries on disk are [`seal`]ed
-//!   with an HMAC under a key in the boot image, which no component can
-//!   read: an entry that does not [`unseal`] (changed, cut short, from
-//!   another boot image, for another engine) is compiled again. A new
-//!   compiler or engine has a new fingerprint, so its keys miss.
+//!   (`keep-compiled`), entries are also kept on disk, in the system zone,
+//!   through the store component, and looked up there when memory has none.
+//!   The store and the block driver below it are not trusted with native
+//!   code, so entries on disk are [`seal`]ed with an HMAC under a key in
+//!   the boot image, which no component can read: an entry that does not
+//!   [`unseal`] (changed, cut short, from another boot image, for another
+//!   engine) is compiled again. A new compiler or engine has a new
+//!   fingerprint, so its keys miss.
 //! - Native code is mapped read-only and executable by the kernel, never
-//!   writable (see the kernel's `wasm.rs`); Pulley bytecode is data to the
-//!   CPU, never executable pages.
+//!   writable (see the kernel's `wasm.rs`).
 //! - Labels and zones do not exist yet. Once they do, the key also takes
 //!   the zone of the component's source, so a component the user or an
 //!   agent wrote never shares an entry with a system one.
@@ -228,8 +227,8 @@ mod tests {
 
     #[test]
     fn another_engine_never_shares_entries() {
-        let a = Cache::<()>::with_fingerprint("wasmtime 1 pulley", 100);
-        let b = Cache::<()>::with_fingerprint("wasmtime 2 pulley", 100);
+        let a = Cache::<()>::with_fingerprint("wasmtime 1", 100);
+        let b = Cache::<()>::with_fingerprint("wasmtime 2", 100);
         assert!(a.key(b"hello") != b.key(b"hello"));
         assert!(a.key(b"hello") == a.key(b"hello"));
     }

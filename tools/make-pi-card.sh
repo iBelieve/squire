@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Make an image of an SD card that boots Squire on a Raspberry Pi 4: the
+# firmware, the release kernel and the boot image, on a FAT32 partition.
+# Write it to a card with Raspberry Pi Imager ("Use custom"), or with dd.
+# Everything on the card is lost. Connect the display before the power, to
+# the HDMI port next to the USB-C one.
+#
+#   tools/make-pi-card.sh [out.img]
+#
+# The default image is target/pi/squire-pi4.img. Prints the image's path on
+# the last line. Needs mtools (in Ubuntu and Homebrew), and what
+# tools/build-image.sh needs.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+out="${1:-$root/target/pi/squire-pi4.img}"
+command -v mformat >/dev/null || {
+    echo "make-pi-card.sh: needs mtools" >&2
+    exit 1
+}
+
+"$root/tools/get-pi-firmware.sh"
+(cd "$root/kernel" && cargo build --release) >&2
+target_dir=$(cd "$root/kernel" && cargo metadata --format-version 1 --no-deps |
+    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+host="$(rustc -vV | sed -n 's/^host: //p')"
+boot_image=$("$root/tools/build-image.sh" | tail -n 1)
+
+work="$(mktemp -d -t squire-card.XXXXXX)"
+trap 'rm -rf "$work"' EXIT
+"$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy" -O binary \
+    "$target_dir/aarch64-unknown-none/release/squire-kernel" "$work/kernel8.img"
+cat >"$work/config.txt" <<'EOF'
+# Squire on a Raspberry Pi 4 (tools/make-pi-card.sh).
+arm_64bit=1
+kernel=kernel8.img
+# Well past the kernel and the memory it clears when it starts.
+initramfs squire.img 0x08000000
+
+# A picture that fills the screen, even if the display wakes up late.
+hdmi_force_hotplug=1
+disable_overscan=1
+
+# The kernel's serial port on the header's pins, not on the Bluetooth chip.
+dtoverlay=disable-bt
+enable_uart=1
+EOF
+
+# One partition, 1 MiB into the card.
+rm -f "$out"
+python3 - "$out" <<'PY'
+import struct
+import sys
+
+SECTOR, START, SECTORS = 512, 2048, (512 << 20) // 512
+# Not the boot partition of a PC (0), type 0x0c (FAT32), and no addresses as
+# cylinders, heads and sectors.
+partition = struct.pack("<B3sB3sII", 0, b"\xfe\xff\xff", 0x0C, b"\xfe\xff\xff", START, SECTORS)
+with open(sys.argv[1], "wb") as card:
+    card.seek(446)
+    card.write(partition)
+    card.seek(510)
+    card.write(b"\x55\xaa")
+    card.truncate((START + SECTORS) * SECTOR)
+PY
+partition="$out@@1M"
+mformat -i "$partition" -F -c 8 -H 2048 -T $(((512 << 20) / 512)) -h 255 -s 63 -v SQUIRE ::
+mcopy -i "$partition" -s "$root/target/pi/firmware"/* "$work/kernel8.img" "$work/config.txt" ::/
+mcopy -i "$partition" "$boot_image" ::/squire.img
+echo "$out"

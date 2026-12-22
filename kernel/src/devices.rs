@@ -1,50 +1,43 @@
 //! The devices that init can give drivers.
 //!
-//! The PL011 UART's input (milestone 8): the kernel keeps the UART's
-//! output and setup for its own console (`uart.rs`), and a driver
-//! component gets the registers it needs to read what is typed and echo
-//! it, and the UART's interrupt. What it sends goes through the kernel's
-//! console, so the two take turns line by line rather than byte by byte.
-//! `squire-runtime` checks every register access against
-//! [`PL011_REGISTERS`]; this module only does the volatile reads and
-//! writes, and routes the interrupt.
+//! The PL011 UART's input: the kernel keeps the UART's output and setup for
+//! its own console (`uart.rs`), and a driver component gets the registers
+//! it needs to read what is typed and echo it, and the UART's interrupt.
+//! What it sends goes through the kernel's console, so the two take turns
+//! line by line rather than byte by byte. `squire-runtime` checks every
+//! register access against [`PL011_REGISTERS`]; this module only does the
+//! volatile reads and writes, and routes the interrupt.
 //!
-//! And the virtio devices in the device tree (the virtio foundation
-//! milestone), named by type: `virtio-rng`, then `virtio-rng-2` and so on.
-//! Their drivers get no registers: the kernel drives the transport and
-//! owns their queues (`squire-virtio`), with DMA memory from the frame
-//! allocator ([`FrameDma`]).
+//! And the virtio devices in the device tree, named by type: `virtio-rng`,
+//! then `virtio-rng-2` and so on. Their drivers get no registers: the kernel
+//! drives the transport and owns their queues (`squire-virtio`), with DMA
+//! memory from the frame allocator ([`FrameDma`]).
 
-use crate::dtb::Machine;
-use crate::{frame, gic, uart};
+use crate::{frame, gic, output};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
 use core::ptr::{NonNull, read_volatile, write_volatile};
 use spin::Once;
+use squire_kernel::machine::{Machine, Uart};
 use squire_runtime::devices::{Device, DeviceIo, Interrupt, Kind, Register};
 use squire_sched::Signal;
 use squire_virtio::{Dma, Mmio, Region, transport};
-
-/// The UART's interrupt: SPI 1 on QEMU's `virt` machine.
-const UART_IRQ: u32 = 33;
 
 // PL011 registers and bits a driver may use.
 const DR: u32 = 0x00;
 const FR: u32 = 0x18;
 const IMSC: u32 = 0x38;
-const RIS: u32 = 0x3c;
-const MIS: u32 = 0x40;
 const ICR: u32 = 0x44;
 /// Receive, receive timeout, and the four receive error interrupts.
 const RX_INTERRUPTS: u32 = 1 << 4 | 1 << 6 | 0b1111 << 7;
 
 /// What the UART's driver may touch: read a byte and send one, read the
-/// flags and interrupt status, and mask and clear the receive interrupts.
+/// flags, and mask and clear the receive interrupts.
 /// Not the line setup (baud rate, format, enabling the UART), which the
 /// kernel's console depends on, and not the transmit interrupt, which it
 /// does not use.
-static PL011_REGISTERS: [Register; 6] = [
+static PL011_REGISTERS: [Register; 4] = [
     Register {
         offset: DR,
         read: true,
@@ -61,41 +54,32 @@ static PL011_REGISTERS: [Register; 6] = [
         write: RX_INTERRUPTS,
     },
     Register {
-        offset: RIS,
-        read: true,
-        write: 0,
-    },
-    Register {
-        offset: MIS,
-        read: true,
-        write: 0,
-    },
-    Register {
         offset: ICR,
         read: false,
         write: RX_INTERRUPTS,
     },
 ];
 
-struct Pl011;
+/// The PL011 UART, whose registers start here.
+struct Pl011(usize);
 
 impl DeviceIo for Pl011 {
     fn read32(&self, offset: u32) -> u32 {
         // SAFETY: `offset` is one of PL011_REGISTERS (squire-runtime checks
         // before calling), so this is a PL011 register in its MMIO region.
-        unsafe { read_volatile((uart::PL011_BASE + offset as usize) as *const u32) }
+        unsafe { read_volatile((self.0 + offset as usize) as *const u32) }
     }
 
     fn write32(&self, offset: u32, value: u32) {
         // Output goes through the kernel's console, which waits for room in
         // the FIFO and keeps the kernel's lines whole.
         if offset == DR {
-            uart::send_for_driver(terminal_safe(value as u8));
+            output::send_for_driver(terminal_safe(value as u8));
             return;
         }
         // SAFETY: as in `read32`, and `value` only has bits that
         // PL011_REGISTERS lets the driver write.
-        unsafe { write_volatile((uart::PL011_BASE + offset as usize) as *mut u32, value) }
+        unsafe { write_volatile((self.0 + offset as usize) as *mut u32, value) }
     }
 }
 
@@ -125,25 +109,25 @@ fn terminal_safe(byte: u8) -> u8 {
     }
 }
 
-static UART_SIGNAL: Signal = Signal::new();
-
-/// The PL011 UART at 0x0900_0000.
-static UART: Device = Device::new(
-    "uart",
-    &["dt:arm,pl011"],
-    Kind::Registers {
-        registers: &PL011_REGISTERS,
-        io: &Pl011,
-    },
-    &GicLine(UART_IRQ),
-    &UART_SIGNAL,
-);
+/// The serial console's UART, for its driver.
+fn uart_device(uart: &Uart, signal: &'static Signal) -> &'static Device {
+    Box::leak(Box::new(Device::new(
+        "uart",
+        &["dt:arm,pl011"],
+        Kind::Registers {
+            registers: &PL011_REGISTERS,
+            io: Box::leak(Box::new(Pl011(uart.registers.start))),
+        },
+        Box::leak(Box::new(GicLine(uart.intid))),
+        signal,
+    )))
+}
 
 /// Every device, for init: the UART, then the virtio devices.
 static DEVICES: Once<Vec<&'static Device>> = Once::new();
 
-/// The virtio devices' interrupts, and the signal each raises.
-static VIRTIO_IRQS: Once<Vec<(u32, &'static Signal)>> = Once::new();
+/// The devices' interrupts, and the signal each raises.
+static IRQS: Once<Vec<(u32, &'static Signal)>> = Once::new();
 
 /// Every device init can give a driver.
 pub fn all() -> &'static [&'static Device] {
@@ -225,25 +209,28 @@ unsafe impl Dma for FrameDma {
 /// the device tree that a driver component may have (see
 /// [`squire_virtio::driver_may_have`]). Call once, with the heap up.
 pub fn init(machine: &Machine) {
-    let mut devices: Vec<&'static Device> = alloc::vec![&UART];
-    let mut irqs = Vec::new();
+    let mut devices: Vec<&'static Device> = Vec::new();
+    let mut irqs: Vec<(u32, &'static Signal)> = Vec::new();
+    if let Some(uart) = &machine.uart {
+        let signal = Box::leak(Box::new(Signal::new()));
+        devices.push(uart_device(uart, signal));
+        irqs.push((uart.intid, signal));
+    }
     for slot in machine.virtio_slots() {
-        if slot.size < transport::MIN_WINDOW {
+        let (base, size) = (slot.registers.start, slot.registers.len());
+        if size < transport::MIN_WINDOW {
             println!(
                 "virtio: {:#x}: a register window of {:#x} bytes is too small",
-                slot.base, slot.size
+                base, size
             );
             continue;
         }
-        let io: &'static VirtioMmio = Box::leak(Box::new(VirtioMmio {
-            base: slot.base,
-            size: slot.size,
-        }));
+        let io: &'static VirtioMmio = Box::leak(Box::new(VirtioMmio { base, size }));
         let device_type = match transport::probe(io) {
             Ok(device_type) => device_type,
             Err(transport::ProbeError::Empty) => continue,
             Err(e) => {
-                println!("virtio: {:#x}: {e}", slot.base);
+                println!("virtio: {:#x}: {e}", base);
                 continue;
             }
         };
@@ -251,17 +238,17 @@ pub fn init(machine: &Machine) {
         if !squire_virtio::driver_may_have(device_type) {
             println!(
                 "virtio: {:#x}: a {} device (type {device_type}), which no driver may have yet",
-                slot.base,
+                base,
                 kind.unwrap_or("unknown")
             );
             continue;
         }
         let kind = kind.expect("drivers only get known types");
-        let base = format!("virtio-{kind}");
-        let same = devices.iter().filter(|d| is_numbered(d.name, &base)).count();
+        let name = format!("virtio-{kind}");
+        let same = devices.iter().filter(|d| is_numbered(d.name, &name)).count();
         let name = match same {
-            0 => base,
-            n => format!("{base}-{}", n + 1),
+            0 => name,
+            n => format!("{name}-{}", n + 1),
         };
         let signal: &'static Signal = Box::leak(Box::new(Signal::new()));
         let device: &'static Device = Box::leak(Box::new(Device::new(
@@ -275,14 +262,11 @@ pub fn init(machine: &Machine) {
         )));
         // Quiet until a driver starts it.
         transport::reset(io);
-        println!(
-            "virtio: {} at {:#x}, interrupt {}",
-            device.name, slot.base, slot.intid
-        );
+        println!("virtio: {} at {:#x}, interrupt {}", device.name, base, slot.intid);
         devices.push(device);
         irqs.push((slot.intid, signal));
     }
-    VIRTIO_IRQS.call_once(|| irqs);
+    IRQS.call_once(|| irqs);
     DEVICES.call_once(|| devices);
 }
 
@@ -301,15 +285,9 @@ fn is_numbered(name: &str, base: &str) -> bool {
 /// mask it until its driver waits again and raise the device's signal, so
 /// the scheduler wakes the driver. Returns whether it was a device's.
 pub fn handle_irq(intid: u32) -> bool {
-    let signal = match intid {
-        UART_IRQ => &UART_SIGNAL,
-        _ => match VIRTIO_IRQS
-            .get()
-            .and_then(|irqs| irqs.iter().find(|(i, _)| *i == intid))
-        {
-            Some((_, signal)) => *signal,
-            None => return false,
-        },
+    let irqs = IRQS.get().map_or(&[][..], Vec::as_slice);
+    let Some((_, signal)) = irqs.iter().find(|(i, _)| *i == intid) else {
+        return false;
     };
     gic::disable(intid);
     signal.raise();

@@ -105,6 +105,23 @@ pub fn inline_int(f: &mut FnGen, op: BinOp, known: Option<i64>) -> bool {
         f.close();
     };
     match (op, known) {
+        (BinOp::Add | BinOp::Sub, _) if let Some(k) = f.take_constant() => {
+            if k == 0 {
+                return true;
+            }
+            let (a, out) = (f.scratch(ValType::I64, 0), f.scratch(ValType::I64, 1));
+            f.emit(I::LocalTee(a));
+            f.emit(I::I64Const(k));
+            f.emit(if op == BinOp::Add { I::I64Add } else { I::I64Sub });
+            f.emit(I::LocalTee(out));
+            f.emit(I::LocalGet(a));
+            // It overflowed if it went the other way.
+            let up = (op == BinOp::Add) == (k > 0);
+            f.emit(if up { I::I64LtS } else { I::I64GtS });
+            fail(f, if op == BinOp::Add { 0 } else { 1 });
+            f.emit(I::LocalGet(out));
+            true
+        }
         (BinOp::Add | BinOp::Sub, _) => {
             // Both operands are on the stack already.
             let (a, b, out) = (
@@ -440,49 +457,60 @@ pub fn abs(c: &mut Compiler, f: &mut FnGen, width: Width) -> Gen {
 /// built-in `who` does if it does not fit ("u8: 300 does not fit in a U8
 /// (0 to 255)").
 pub fn convert(c: &mut Compiler, f: &mut FnGen, from: Width, to: Width, who: &'static str) -> Gen {
-    if from == to {
+    // Every value fits: the i64 stays as it is.
+    if to.min() <= from.min() && from.max() <= to.max() {
         return Ok(());
     }
-    let func = helper(
+    // A constant that fits is one of the new type.
+    if let Some(n) = f.take_constant() {
+        f.emit(I::I64Const(n));
+        let value = match from {
+            Width::U64 => i128::from(n as u64),
+            _ => i128::from(n),
+        };
+        if to.fits(value) {
+            return Ok(());
+        }
+    }
+    let fail = helper(
         c,
         who,
         &Ty::func(vec![from.ty()], to.ty()),
         vec![ValType::I64],
-        Some(ValType::I64),
+        None,
         |c, f| {
             let rest = format!(" does not fit in {} ({} to {})", to.a_name(), to.min(), to.max());
-            // Negative as an i64 does not fit: a U64 past the largest Int
-            // fits only in a U64, and a negative value not in a U64.
-            let negative_fails = from == Width::U64 || (to == Width::U64 && from.signed());
-            let mut checks = 0;
-            if negative_fails {
-                f.emit(I::LocalGet(0));
-                f.emit(I::I64Const(0));
-                f.emit(I::I64LtS);
-                checks += 1;
-            }
-            // Else (a value in the i64), it fits if cutting it to size
-            // keeps it.
-            if to.bits() < 64 {
-                f.emit(I::LocalGet(0));
-                f.emit(I::LocalGet(0));
-                normalize(f, to);
-                f.emit(I::I64Ne);
-                checks += 1;
-            }
-            if checks == 2 {
-                f.emit(I::I32Or);
-            }
-            if checks > 0 {
-                f.open(I::If(BlockType::Empty));
-                fail_with(c, f, &format!("{who}: "), 0, from, &rest);
-                f.close();
-            }
-            f.emit(I::LocalGet(0));
+            fail_with(c, f, &format!("{who}: "), 0, from, &rest);
             Ok(())
         },
     )?;
-    f.emit(I::Call(func));
+    let x = f.scratch(ValType::I64, 0);
+    f.emit(I::LocalSet(x));
+    f.emit(I::LocalGet(x));
+    if to.bits() < 64 {
+        // It fits if cutting it to size keeps it. (A U64 past the largest
+        // Int, negative as an i64, fits in none of these, and cutting one
+        // to a signed size could keep it.)
+        if from == Width::U64 && to.signed() {
+            f.emit(I::I64Const(to.max() as i64));
+            f.emit(I::I64GtU);
+        } else {
+            f.emit(I::LocalGet(x));
+            normalize(f, to);
+            f.emit(I::I64Ne);
+        }
+    } else {
+        // Between Int and U64, or to a U64 from a signed one: what is
+        // negative as an i64 does not fit.
+        f.emit(I::I64Const(0));
+        f.emit(I::I64LtS);
+    }
+    f.open(I::If(BlockType::Empty));
+    f.emit(I::LocalGet(x));
+    f.emit(I::Call(fail));
+    f.emit(I::Unreachable);
+    f.close();
+    f.emit(I::LocalGet(x));
     Ok(())
 }
 

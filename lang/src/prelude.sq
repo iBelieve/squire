@@ -4,7 +4,8 @@
 // Tests.
 
 // In a test: stop with an error showing both unless got == want.
-fn assert_eq<T: Eq>(got: T, want: T) -> Nil {
+// Which is which matters only to the error.
+fn assert_eq<T: Eq>(got: T, want: T) -> Nil symmetric(got, want) {
     // In a list, a Str shows its quotes.
     let shown = "got {[got]}, want {[want]}"
     assert(got == want, shown)
@@ -33,6 +34,11 @@ fn List<T>.reverse(self) -> List<T> {
 
 fn List<T>.get(self, i: Int) -> Option<T> {
     if i >= 0 && i < self.len() { Some(self[i]) } else { None }
+}
+
+// The last item, or None if there are none.
+fn List<T>.last(self) -> Option<T> {
+    self.get(self.len() - 1)
 }
 
 // Iterators: an Iter makes its items one at a time, as a loop asks for
@@ -72,7 +78,7 @@ fn Bytes.chunks(self, n: Int) -> Iter<Bytes> {
     var at = 0
     while at < all.len() {
         let end = if n < all.len() - at { at + n } else { all.len() }
-        yield all.slice(at, end)
+        yield all[at..end]
         at = end
     }
 }
@@ -332,7 +338,7 @@ fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
     if self.hashes.len() * 4 > self.table.len() * 3 {
         self.rebuild()
     } else {
-        self.place(code, self.hashes.len())
+        self.place(code: code, number: self.hashes.len())
     }
 }
 
@@ -394,7 +400,7 @@ fn Map<K, V>.rebuild(self) -> Nil {
     }
     self.table = table
     for i in 0..self.hashes.len() {
-        self.place(self.hashes[i], i + 1)
+        self.place(code: self.hashes[i], number: i + 1)
     }
 }
 
@@ -548,6 +554,29 @@ fn Option<T>.unwrap_or(self, default: T) -> T {
     }
 }
 
+// Result.
+
+fn Result<T, E>.is_ok(self) -> Bool {
+    match self {
+        Ok(_) => true
+        Err(_) => false
+    }
+}
+
+fn Result<T, E>.is_err(self) -> Bool {
+    !self.is_ok()
+}
+
+// The result with its error, if it has one, changed by f:
+//
+//     let n = text.parse_int().map_err(fn(e) { "line {line}: {e}" })?
+fn Result<T, E>.map_err<F>(self, f: fn(E) -> F) -> Result<T, F> {
+    match self {
+        Ok(value) => Ok(value)
+        Err(error) => Err(await f(error))
+    }
+}
+
 // Characters. The ascii tests are true only for ASCII characters, as in
 // Rust: a lexer or a protocol wants exactly these.
 
@@ -595,11 +624,11 @@ fn Char.to_ascii_lowercase(self) -> Char {
 // Bytes, as ASCII: for code that reads text a byte at a time.
 
 fn U8.is_ascii_digit(self) -> Bool {
-    self >= u8('0') && self <= u8('9')
+    self >= '0' && self <= '9'
 }
 
 fn U8.is_ascii_alphabetic(self) -> Bool {
-    (self >= u8('a') && self <= u8('z')) || (self >= u8('A') && self <= u8('Z'))
+    (self >= 'a' && self <= 'z') || (self >= 'A' && self <= 'Z')
 }
 
 fn U8.is_ascii_alphanumeric(self) -> Bool {
@@ -607,7 +636,7 @@ fn U8.is_ascii_alphanumeric(self) -> Bool {
 }
 
 fn U8.is_ascii_whitespace(self) -> Bool {
-    self == u8(' ') || self == u8('\t') || self == u8('\n') || self == u8('\r') || self == 12
+    self == ' ' || self == '\t' || self == '\n' || self == '\r' || self == 12
 }
 
 // How many bytes the character takes in UTF-8: 1 to 4.
@@ -647,10 +676,7 @@ fn StrBuilder.byte_len(self) -> Int {
 
 fn StrBuilder.to_str(self) -> Str {
     // Only strings went in, so the bytes are UTF-8.
-    match self.bytes.utf8() {
-        Some(s) => s
-        None => ""
-    }
+    self.bytes.utf8().unwrap_or("")
 }
 
 // Strings. A string's methods say what they count: byte_len, byte_at,
@@ -704,7 +730,7 @@ fn Str.byte_find(self, part: Str) -> Option<Int> {
 // and char_at.
 fn Str.find(self, part: Str) -> Option<Int> {
     match self.byte_find(part) {
-        Some(at) => Some(self.byte_slice(0, at).char_len())
+        Some(at) => Some(self.byte_slice(start: 0, end: at).char_len())
         None => None
     }
 }
@@ -725,7 +751,7 @@ fn Str.replace(self, from: Str, to: Str) -> Str {
     while !done {
         match self.byte_find_from(from, at) {
             Some(found) => {
-                out.push(self.byte_slice(at, found))
+                out.push(self.byte_slice(start: at, end: found))
                 out.push(to)
                 at = found + from.byte_len()
             }
@@ -734,7 +760,7 @@ fn Str.replace(self, from: Str, to: Str) -> Str {
             }
         }
     }
-    out.push(self.byte_slice(at, self.byte_len()))
+    out.push(self.byte_slice(start: at, end: self.byte_len()))
     out.to_str()
 }
 
@@ -745,7 +771,7 @@ fn Str.trim_start(self) -> Str {
     while start < self.byte_len() && self.byte_at(start).is_ascii_whitespace() {
         start += 1
     }
-    self.byte_slice(start, self.byte_len())
+    self.byte_slice(start: start, end: self.byte_len())
 }
 
 // The string without ASCII whitespace at its end.
@@ -754,7 +780,7 @@ fn Str.trim_end(self) -> Str {
     while end > 0 && self.byte_at(end - 1).is_ascii_whitespace() {
         end -= 1
     }
-    self.byte_slice(0, end)
+    self.byte_slice(start: 0, end: end)
 }
 
 // The string without ASCII whitespace at either end.
@@ -769,22 +795,22 @@ fn Str.lines(self) -> List<Str> {
     var start = 0
     var i = 0
     while i < self.byte_len() {
-        if self.byte_at(i) == u8('\n') {
+        if self.byte_at(i) == '\n' {
             var end = i
-            if end > start && self.byte_at(end - 1) == u8('\r') {
+            if end > start && self.byte_at(end - 1) == '\r' {
                 end -= 1
             }
-            out.push(self.byte_slice(start, end))
+            out.push(self.byte_slice(start: start, end: end))
             start = i + 1
         }
         i += 1
     }
     if start < self.byte_len() {
         var end = self.byte_len()
-        if self.byte_at(end - 1) == u8('\r') {
+        if self.byte_at(end - 1) == '\r' {
             end -= 1
         }
-        out.push(self.byte_slice(start, end))
+        out.push(self.byte_slice(start: start, end: end))
     }
     out
 }
@@ -795,8 +821,8 @@ fn Str.parse_int(self) -> Result<Int, Str> {
     let bad = Err("\"{self}\" is not an Int")
     var i = 0
     var negative = false
-    if self.byte_len() > 0 && (self.byte_at(0) == u8('-') || self.byte_at(0) == u8('+')) {
-        negative = self.byte_at(0) == u8('-')
+    if self.byte_len() > 0 && (self.byte_at(0) == '-' || self.byte_at(0) == '+') {
+        negative = self.byte_at(0) == '-'
         i = 1
     }
     if i == self.byte_len() {
@@ -808,10 +834,10 @@ fn Str.parse_int(self) -> Result<Int, Str> {
     let smallest = -9223372036854775807 - 1
     while i < self.byte_len() {
         let b = self.byte_at(i)
-        if b < u8('0') || b > u8('9') {
+        if b < '0' || b > '9' {
             return bad
         }
-        let digit = int(b - u8('0'))
+        let digit = int(b - '0')
         if n < (smallest + digit) / 10 {
             return bad
         }

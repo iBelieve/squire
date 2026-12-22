@@ -1,7 +1,7 @@
 //! Kernel links: wiring one component instance's imports to another
 //! instance's exports, with each instance in a store of its own.
 //!
-//! Squire links components in two ways (milestone 4):
+//! Squire links components in two ways:
 //!
 //! - A **fused link** composes the caller and the callee into one component
 //!   ahead of time (the compiler component's `compose`). Wasmtime then
@@ -9,23 +9,22 @@
 //!   runs, but the two share one store, so a trap in either ends both.
 //! - A **kernel link**, this crate, keeps them apart: each has its own store,
 //!   memory limit and instance state, and the kernel forwards every call.
-//!   That costs more per call, and buys the planning doc's crash decision
-//!   (milestone 8): the two survive each other's traps.
+//!   That costs more per call, and buys the planning doc's crash decision:
+//!   the two survive each other's traps.
 //!
 //! A [`Callee`] is an instance that serves calls through kernel links. Many
-//! callers can link to the same one (milestone 5: init's composition graph
-//! shares one `pong` between its callers). Each caller has its own
-//! [`Links`], holding the callees it is linked to and the resources it holds
-//! in each.
+//! callers can link to the same one (init's composition graph shares one
+//! `pong` between its callers). Each caller has its own [`Links`], holding
+//! the callees it is linked to and the resources it holds in each.
 //!
-//! Calls are async (milestone 6): each caller runs in a task of the kernel's
-//! scheduler (`squire-sched`). A callee whose functions are not async runs
-//! one call at a time. A call to one that is busy, say with another caller's
-//! call that was preempted halfway, waits its turn instead of failing; other
-//! tasks run meanwhile. A callee that exports an async function serves many
-//! calls at once (see `serve.rs`): each starts right away, and goes on as the
-//! others wait. Callers can only link to instances started before them, so
-//! calls cannot go round in a cycle and wait for each other forever.
+//! Calls are async: each caller runs in a task of the kernel's scheduler
+//! (`squire-sched`). A callee whose functions are not async runs one call at
+//! a time. A call to one that is busy, say with another caller's call that
+//! was preempted halfway, waits its turn instead of failing; other tasks run
+//! meanwhile. A callee that exports an async function serves many calls at
+//! once (see `serve.rs`): each starts right away, and goes on as the others
+//! wait. Callers can only link to instances started before them, so calls
+//! cannot go round in a cycle and wait for each other forever.
 //!
 //! While a call of a function that is not async runs, its caller waits as a
 //! whole. An async function (`async func` in WIT) is called as the
@@ -45,8 +44,9 @@
 //!
 //! A link is to a callee's place, which can be empty from the start
 //! ([`Callee::empty`]): the machine lacks the device it drives, say. Calls
-//! then fail as they do after a trap, so a caller that uses functions with
-//! such results can run without it ([`cannot_fail`] finds the others).
+//! then fail as they do after a trap. An import that no callee provides at
+//! all is linked to nothing ([`Links::link_nothing`]), which fails the same
+//! way. A caller that is to run without either asks before it calls.
 //!
 //! The caller imports an interface; [`Links::link`] defines each function in
 //! it, in the caller's [`Linker`], as a call to the function of the same
@@ -56,6 +56,11 @@
 //! except resources: a resource handle belongs to one store, so the callee's
 //! resources are held here, and the caller gets a handle of a host resource
 //! type standing in for each.
+//!
+//! A `stream<u8>`, and the future that says how it ended, belong to one store
+//! too: the kernel passes the bytes on, a part at a time, as the reader asks
+//! for them (see `stream.rs`). A function can only take a stream together
+//! with such a future.
 //!
 //! Types are checked when linking: every function the caller imports must
 //! have the same type in the callee, down to whether each resource is owned
@@ -69,23 +74,26 @@
 extern crate alloc;
 
 mod serve;
+mod stream;
 
 pub use serve::{MAX_ARGUMENT_BYTES, MAX_CALLS, MAX_RESULT_BYTES};
+pub use stream::MAX_STREAMS;
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use squire_sched::{Handle, MutexGuard, OwnedMutexGuard};
+use stream::{Passing, Side, Streams};
 use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
 use wasmtime::component::{
-    Accessor, Component, ComponentExportIndex, Instance, Linker, ResourceAny, ResourceDynamic, ResourceType,
-    Val,
+    Accessor, Component, ComponentExportIndex, Instance, Linker, LinkerInstance, ResourceAny,
+    ResourceDynamic, ResourceType, Val,
 };
 use wasmtime::{AsContextMut, Error, Result, Store, StoreContextMut, bail, format_err};
 
@@ -99,8 +107,9 @@ pub const MAX_HANDLES: usize = 1 << 16;
 /// [`Arc`]) by every caller linked to it, and by whoever started it.
 pub struct Callee<U: Send + 'static> {
     live: Arc<squire_sched::Mutex<Live<U>>>,
-    /// What it is asked to do, if it exports async functions: then it
-    /// serves many calls at once. Otherwise, each call locks `live`.
+    /// What it is asked to do, if it exports async functions, or if streams
+    /// can go through its links: then it serves many calls at once.
+    /// Otherwise, each call locks `live`.
     queue: Option<Arc<serve::Queue<U>>>,
     /// What it exports, by interface: functions and resources by name.
     /// The same for every instance of the component.
@@ -108,6 +117,8 @@ pub struct Callee<U: Send + 'static> {
     /// Its resource types, by number, as its component's types name them (in
     /// its functions' types).
     resource_types: Vec<ResourceType>,
+    /// Where its instance counts while it ends, if it has links.
+    cleanups: Option<Cleanups>,
 }
 
 /// A function or resource that a callee exports.
@@ -117,7 +128,7 @@ enum Export {
     /// and its type.
     Func(usize, ComponentFunc),
     /// A resource type, by its number among the callee's (see
-    /// [`Live::resources`]).
+    /// [`Running::resources`]).
     Resource(usize),
 }
 
@@ -140,7 +151,7 @@ pub trait Supervisor<U>: Send {
 
 /// The instance behind a [`Callee`], locked for one call at a time: the
 /// running one, or why there is none.
-pub struct Live<U: 'static> {
+pub struct Live<U: Send + 'static> {
     name: String,
     running: Option<Running<U>>,
     /// Why it is stopped, when it is.
@@ -159,7 +170,14 @@ pub struct Live<U: 'static> {
     /// [`Live::resource_exports`], to find them in a component compiled
     /// again.
     paths: Vec<(String, String)>,
+    /// Finds its own links, in which it is the caller (see [`Callee::new`]).
+    links: Option<GetLinks<U>>,
+    /// What it is asked to do (see [`Callee`]), if anything.
+    queue: Weak<serve::Queue<U>>,
 }
+
+/// Finds an instance's links in its store's data.
+pub type GetLinks<U> = fn(&mut U) -> &mut Links<U>;
 
 /// A running instance, in its store.
 struct Running<U: 'static> {
@@ -167,26 +185,8 @@ struct Running<U: 'static> {
     instance: Instance,
     /// Its resource types, by number.
     resources: Vec<ResourceType>,
-}
-
-impl<U: 'static> Running<U> {
-    /// `instance`, in `store`, whose resource types are exported at
-    /// `resource_exports`. `None` if one is not there.
-    fn new(
-        mut store: Store<U>,
-        instance: Instance,
-        resource_exports: &[ComponentExportIndex],
-    ) -> Option<Self> {
-        let resources = resource_exports
-            .iter()
-            .map(|index| instance.get_resource(&mut store, index))
-            .collect::<Option<Vec<_>>>()?;
-        Some(Running {
-            store,
-            instance,
-            resources,
-        })
-    }
+    /// The streams that its links hold an end of in the store.
+    streams: Streams,
 }
 
 impl<U: Send + 'static> Drop for Callee<U> {
@@ -194,7 +194,7 @@ impl<U: Send + 'static> Drop for Callee<U> {
     /// they held it.
     fn drop(&mut self) {
         if let Some(queue) = &self.queue {
-            queue.close();
+            queue.close(self.cleanups.as_ref());
         }
     }
 }
@@ -202,18 +202,27 @@ impl<U: Send + 'static> Drop for Callee<U> {
 impl<U: Send + 'static> Callee<U> {
     /// `instance` of `component`, which lives in `store`, as a callee
     /// called `name`. When it traps, `supervisor` decides what happens;
-    /// without one, it stays stopped.
+    /// without one, it stays stopped. If it is linked to callees of its own,
+    /// `links` finds those links in its store's data.
     pub fn new(
         name: &str,
-        store: Store<U>,
+        mut store: Store<U>,
         instance: Instance,
         component: &Component,
         supervisor: Option<Box<dyn Supervisor<U>>>,
+        links: Option<GetLinks<U>>,
     ) -> Arc<Self> {
-        Callee::with(name, component, supervisor, |resource_exports| {
-            Running::new(store, instance, resource_exports)
-                .ok_or_else(|| format!("{name} lacks its component's resources"))
-        })
+        let cleanups = links.map(|links| links(store.data_mut()).cleanups.clone());
+        let stopped = format!("{name} lacks its component's exports");
+        let callee = Callee::with(name, component, supervisor, links, cleanups, stopped);
+        // (Not before there is a queue: streams that are open already need a
+        // session.)
+        callee
+            .live
+            .try_lock()
+            .expect("nobody else has it yet")
+            .start(store, instance);
+        callee
     }
 
     /// The place of an instance of `component` called `name`, with nothing
@@ -221,18 +230,19 @@ impl<U: Send + 'static> Callee<U> {
     /// one, with the same type checks, and every call fails with `why`, like
     /// a call to an instance that trapped.
     pub fn empty(name: &str, component: &Component, why: String) -> Arc<Self> {
-        Callee::with(name, component, None, |_| Err(why))
+        Callee::with(name, component, None, None, None, why)
     }
 
-    /// A callee that exports what `component` does. Its exports are looked
-    /// up now, so that linking to it never has to wait for a call it is busy
-    /// with. `running` gives what runs in it, from where its resource types
-    /// are exported (see [`Live::resource_exports`]), or why nothing does.
+    /// A callee that exports what `component` does, in which nothing runs
+    /// yet, for the reason `stopped`. Its exports are looked up now, so that
+    /// linking to it never has to wait for a call it is busy with.
     fn with(
         name: &str,
         component: &Component,
         supervisor: Option<Box<dyn Supervisor<U>>>,
-        running: impl FnOnce(&[ComponentExportIndex]) -> Result<Running<U>, String>,
+        links: Option<GetLinks<U>>,
+        cleanups: Option<Cleanups>,
+        stopped: String,
     ) -> Arc<Self> {
         let engine = component.engine();
         let mut exports = Vec::new();
@@ -279,32 +289,38 @@ impl<U: Send + 'static> Callee<U> {
             exports.push((interface.into(), items));
         }
         paths.extend(resource_paths);
-        let (running, stopped) = match running(&resource_exports) {
-            Ok(running) => (Some(running), String::new()),
-            Err(why) => (None, why),
-        };
-        let serves = exports
+        let has_async = exports
             .iter()
             .flat_map(|(_, items)| items)
-            .any(|(_, export)| match export {
-                Export::Func(_, ty) => ty.async_(),
-                Export::Resource(_) => false,
-            });
-        let live = Arc::new(squire_sched::Mutex::new(Live {
-            name: name.into(),
-            running,
-            stopped,
-            generation: 0,
-            supervisor,
-            funcs,
-            resource_exports,
-            paths,
-        }));
+            .any(|(_, export)| matches!(export, Export::Func(_, ty) if ty.async_()));
+        let serves = has_async || passes_streams(component);
+        let live = |queue| {
+            let live = Live {
+                name: name.into(),
+                running: None,
+                stopped,
+                generation: 0,
+                supervisor,
+                funcs,
+                resource_exports,
+                paths,
+                links,
+                queue,
+            };
+            Arc::new(squire_sched::Mutex::new(live))
+        };
+        let (live, queue) = if serves {
+            let queue = serve::Queue::new(live);
+            (queue.live(), Some(queue))
+        } else {
+            (live(Weak::new()), None)
+        };
         Arc::new(Callee {
-            queue: serves.then(|| serve::Queue::new(live.clone())),
+            queue,
             live,
             exports,
             resource_types,
+            cleanups,
         })
     }
 
@@ -329,15 +345,22 @@ impl<U: Send + 'static> Callee<U> {
     /// The callee, to call it directly, once its current call (and any
     /// others waiting before this one) is done. If it serves many calls at
     /// once, that is once none is left: it takes new ones meanwhile, as
-    /// those it is serving may wait for them.
+    /// those it is serving may wait for them. (Streams that are open do not
+    /// hold it up.)
     pub async fn lock(&self) -> MutexGuard<'_, Live<U>> {
+        let _waiting = self.queue.as_ref().map(serve::Queue::wait_for_lock);
         self.live.lock().await
     }
 
     /// Like [`Callee::lock`], with a guard that can move into a task of its
     /// own.
     pub fn lock_owned(&self) -> impl Future<Output = OwnedMutexGuard<Live<U>>> + Send + use<U> {
-        self.live.lock_owned()
+        let queue = self.queue.clone();
+        let lock = self.live.lock_owned();
+        async move {
+            let _waiting = queue.as_ref().map(serve::Queue::wait_for_lock);
+            lock.await
+        }
     }
 
     /// The callee, or an error if it is busy with a call.
@@ -348,7 +371,50 @@ impl<U: Send + 'static> Callee<U> {
     }
 }
 
+impl<U: Send + 'static> Drop for Live<U> {
+    /// It is stopped, in the middle of the streams it was writing.
+    fn drop(&mut self) {
+        if let Some(running) = &self.running {
+            running.streams.fail(&format!("{} was stopped", self.name));
+        }
+    }
+}
+
 impl<U: Send + 'static> Live<U> {
+    /// `instance`, in `store`, runs from now on, unless it lacks one of the
+    /// resource types: whether it does.
+    fn start(&mut self, mut store: Store<U>, instance: Instance) -> bool {
+        let resources = self
+            .resource_exports
+            .iter()
+            .map(|index| instance.get_resource(&mut store, index))
+            .collect::<Option<Vec<_>>>();
+        let Some(resources) = resources else {
+            return false;
+        };
+        let streams = match self.links {
+            Some(links) => {
+                let links = links(store.data_mut());
+                let (queue, scheduler) = (self.queue.clone(), links.scheduler.clone());
+                links.streams.on_open(Arc::new(move || {
+                    if let Some(queue) = queue.upgrade() {
+                        queue.start_session(&scheduler);
+                    }
+                }));
+                links.streams.clone()
+            }
+            // Only calls to it open any, which a session serves.
+            None => Streams::default(),
+        };
+        self.running = Some(Running {
+            store,
+            instance,
+            resources,
+            streams,
+        });
+        true
+    }
+
     /// Its name, for messages.
     pub fn name(&self) -> &str {
         &self.name
@@ -379,7 +445,9 @@ impl<U: Send + 'static> Live<U> {
         let message = format!("{} trapped: {}", self.name, error.root_cause());
         // The store goes first, and with it what it held (such as a
         // device), so that a fresh instance can have it.
-        self.running = None;
+        if let Some(running) = self.running.take() {
+            running.streams.fail(&message);
+        }
         self.generation += 1;
         self.stopped = message.clone();
         let Some(supervisor) = &mut self.supervisor else {
@@ -396,18 +464,13 @@ impl<U: Send + 'static> Live<U> {
                     component.get_export_index(Some(&interface), name)
                 })
                 .collect::<Option<Vec<_>>>();
-            let fresh = found.and_then(|mut funcs| {
-                let resource_exports = funcs.split_off(self.funcs.len());
-                let running = Running::new(store, instance, &resource_exports)?;
-                Some((funcs, resource_exports, running))
+            let started = found.is_some_and(|mut funcs| {
+                self.resource_exports = funcs.split_off(self.funcs.len());
+                self.funcs = funcs;
+                self.start(store, instance)
             });
-            match fresh {
-                Some((funcs, resource_exports, running)) => {
-                    self.funcs = funcs;
-                    self.resource_exports = resource_exports;
-                    self.running = Some(running);
-                }
-                None => self.stopped = format!("{message}, and its fresh instance lacks its exports"),
+            if !started {
+                self.stopped = format!("{message}, and its fresh instance lacks its exports");
             }
         }
         message
@@ -488,22 +551,6 @@ impl ErrorResult {
     }
 }
 
-/// The first function of `component`'s import `name` that cannot tell its
-/// caller that a call failed, if there is one: it does not return a `result`
-/// whose error is a `string` or nothing. Linked to a callee with nothing in
-/// it ([`Callee::empty`]), calling it traps.
-pub fn cannot_fail(component: &Component, name: &str) -> Option<String> {
-    let engine = component.engine();
-    let component = component.component_type();
-    let ComponentItem::ComponentInstance(import) = component.get_import(engine, name)?.ty else {
-        return None;
-    };
-    import.exports(engine).find_map(|(name, item)| match item.ty {
-        ComponentItem::ComponentFunc(ty) if ErrorResult::of(&ty).is_none() => Some(name.into()),
-        _ => None,
-    })
-}
-
 /// Fail a call with `message`: as an error result if the function has one
 /// (`error`), else as an error, which traps the caller.
 fn fail(error: Option<ErrorResult>, results: &mut [Val], message: String) -> Result<()> {
@@ -525,8 +572,14 @@ pub struct Links<U: Send + 'static> {
     /// The next host resource type number to stand in for a callee's
     /// resource type in the caller.
     next_type: u32,
+    /// The caller's resource types so far, each with the number of the host
+    /// resource type standing in for it, and who provides it, if anyone.
+    stand_ins: Vec<(ResourceType, u32, Option<ProviderId>)>,
     /// What its calls of async functions take. (There is one other at most.)
     counts: Arc<serve::Counts>,
+    /// The streams that they hold an end of in the caller's store, and those
+    /// that calls to the caller itself opened there, if it is a callee too.
+    streams: Streams,
     /// Where dropping the caller's leftover resources runs (see `Drop`).
     scheduler: Handle,
     cleanups: Cleanups,
@@ -584,6 +637,9 @@ impl<U: Send + 'static> Drop for Links<U> {
     /// is a task of its own. Errors are ignored: a callee that traps there
     /// is handled as any trap, and the caller is gone.
     fn drop(&mut self) {
+        // The store goes, maybe in the middle of what it writes. (The data
+        // goes first, and if it is a callee's, that said more already.)
+        self.streams.fail("its writer was stopped");
         for provider in &mut self.providers {
             let resources: Vec<Held> = provider.handles.drain().collect();
             if resources.is_empty() {
@@ -609,6 +665,16 @@ async fn drop_resource<U: Send + 'static>(callee: &Arc<Callee<U>>, scheduler: &H
     let Held {
         resource, generation, ..
     } = held;
+    discard(callee, scheduler, resource, generation).await;
+}
+
+/// Drop `resource`, of the instance `generation` of `callee`.
+async fn discard<U: Send + 'static>(
+    callee: &Arc<Callee<U>>,
+    scheduler: &Handle,
+    resource: ResourceAny,
+    generation: u64,
+) {
     match &callee.queue {
         Some(queue) => queue.drop_resource(scheduler, resource, generation).await,
         None => callee.lock().await.drop_resource(resource, generation).await,
@@ -622,7 +688,9 @@ impl<U: Send + 'static> Links<U> {
         Links {
             providers: Vec::new(),
             next_type: 0,
+            stand_ins: Vec::new(),
             counts: Arc::default(),
+            streams: Streams::default(),
             scheduler,
             cleanups,
         }
@@ -712,7 +780,7 @@ impl<U: Send + 'static> Links<U> {
                 bail!("the provider does not export {name} in {interface}");
             };
             match item.ty {
-                ComponentItem::Resource(_) => {
+                ComponentItem::Resource(ty) => {
                     let Export::Resource(number) = *export else {
                         bail!("{name} in {interface} is not a resource in the provider");
                     };
@@ -725,23 +793,8 @@ impl<U: Send + 'static> Links<U> {
                             stand_in
                         }
                     };
-                    linker.resource_async(
-                        name,
-                        ResourceType::host_dynamic(stand_in),
-                        move |mut store, rep| {
-                            Box::new(async move {
-                                let links = get(store.data_mut());
-                                let scheduler = links.scheduler.clone();
-                                let provider = &mut links.providers[provider.0];
-                                let Some(held) = provider.handles.take(rep) else {
-                                    bail!("dropped an unknown handle");
-                                };
-                                let callee = provider.callee.clone();
-                                drop_resource(&callee, &scheduler, held).await;
-                                Ok(())
-                            })
-                        },
-                    )?;
+                    self.stand_ins.push((ty, stand_in, Some(provider)));
+                    define_resource(&mut linker, name, stand_in, provider, get)?;
                 }
                 ComponentItem::ComponentFunc(ty) => {
                     let Export::Func(index, ref func_ty) = *export else {
@@ -749,6 +802,12 @@ impl<U: Send + 'static> Links<U> {
                     };
                     if !same_func_type(&ty, func_ty, &same_resource) {
                         bail!("{name} in {interface} has a different type in the provider");
+                    }
+                    if ty.params().any(|(_, ty)| holds_bare_stream(&ty)) {
+                        bail!(
+                            "{name} in {interface} takes a stream that cannot say how it ended: \
+                             links pass those in a tuple<stream<u8>, future<result<_, string>>>"
+                        );
                     }
                     let error = ErrorResult::of(&ty);
                     if ty.async_() {
@@ -785,6 +844,96 @@ impl<U: Send + 'static> Links<U> {
         }
         Ok(())
     }
+
+    /// Define every function and resource of `component`'s import `name` in
+    /// `linker`, for an import that nothing provides: each call fails with
+    /// `why`, as one to a callee that is stopped does.
+    ///
+    /// A resource type that it shares with an import that is provided is that
+    /// provider's, so [`link`](Self::link) those first.
+    pub fn link_nothing<T: Send + 'static>(
+        &mut self,
+        linker: &mut Linker<T>,
+        component: &Component,
+        name: &str,
+        why: &str,
+        get: fn(&mut T) -> &mut Links<U>,
+    ) -> Result<()> {
+        let engine = linker.engine().clone();
+        let component = component.component_type();
+        let Some(ComponentItem::ComponentInstance(import)) =
+            component.get_import(&engine, name).map(|import| import.ty)
+        else {
+            bail!("the component does not import an interface {name}");
+        };
+        let mut linker = linker.instance(name)?;
+        for (name, item) in import.exports(&engine) {
+            match item.ty {
+                ComponentItem::Type(_) => {}
+                ComponentItem::Resource(ty) => {
+                    // Another interface can `use` it: the same type.
+                    let (stand_in, provider) = match self.stand_ins.iter().find(|(t, ..)| *t == ty) {
+                        Some(&(_, stand_in, provider)) => (stand_in, provider),
+                        None => {
+                            let stand_in = self.next_type;
+                            self.next_type += 1;
+                            self.stand_ins.push((ty, stand_in, None));
+                            (stand_in, None)
+                        }
+                    };
+                    if let Some(provider) = provider {
+                        define_resource(&mut linker, name, stand_in, provider, get)?;
+                        continue;
+                    }
+                    linker.resource(name, ResourceType::host_dynamic(stand_in), |_, _| {
+                        bail!("dropped an unknown handle")
+                    })?;
+                }
+                ComponentItem::ComponentFunc(ty) => {
+                    let error = ErrorResult::of(&ty);
+                    let why = String::from(why);
+                    if ty.async_() {
+                        linker.func_new_concurrent(name, move |_, _, _, results| {
+                            let failed = fail(error, results, why.clone());
+                            Box::pin(async move { failed })
+                        })?;
+                    } else {
+                        linker.func_new(name, move |_, _, _, results| fail(error, results, why.clone()))?;
+                    }
+                }
+                _ => bail!("{name}: only functions and resources can be linked"),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Define the resource `name` of a caller's import, for which the host
+/// resource type `stand_in` stands in: dropping one drops it in `provider`.
+fn define_resource<T: Send + 'static, U: Send + 'static>(
+    linker: &mut LinkerInstance<'_, T>,
+    name: &str,
+    stand_in: u32,
+    provider: ProviderId,
+    get: fn(&mut T) -> &mut Links<U>,
+) -> Result<()> {
+    linker.resource_async(
+        name,
+        ResourceType::host_dynamic(stand_in),
+        move |mut store, rep| {
+            Box::new(async move {
+                let links = get(store.data_mut());
+                let scheduler = links.scheduler.clone();
+                let provider = &mut links.providers[provider.0];
+                let Some(held) = provider.handles.take(rep) else {
+                    bail!("dropped an unknown handle");
+                };
+                let callee = provider.callee.clone();
+                drop_resource(&callee, &scheduler, held).await;
+                Ok(())
+            })
+        },
+    )
 }
 
 /// How a call reaches its caller's store.
@@ -838,21 +987,42 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
     };
     let mut params = params.to_vec();
     let mut stand_ins = Vec::new();
-    let (callee, scheduler) = caller.with(|mut store| {
+    let (callee, scheduler, streams, passing) = caller.with(|mut store| {
         for_each_resource(&mut params, &mut |resource| {
             stand_ins.push(ResourceDynamic::try_from_resource_any(*resource, &mut store)?);
             Ok(())
         })?;
         let links = get(store.data_mut());
         let callee = links.providers[provider_id.0].callee.clone();
-        Result::<_>::Ok((callee, links.scheduler.clone()))
+        let (scheduler, streams) = (links.scheduler.clone(), links.streams.clone());
+        // (Dropped if the call fails: their writers find the reader gone.)
+        let passing = stream::take_out(store, &mut params, &streams, Side::Caller);
+        Result::<_>::Ok((callee, scheduler, streams, passing))
     })?;
+    let passing = match passing {
+        Ok(passing) => passing,
+        Err(e) => {
+            // The caller gave these up.
+            let given = caller.with(|mut store| {
+                get(store.data_mut()).providers[provider_id.0].give(&stand_ins, &mut params)
+            })?;
+            for given in given.iter().filter(|given| given.owned) {
+                discard(&callee, &scheduler, given.resource, given.generation).await;
+            }
+            return fail(error, results, format!("{}", e.root_cause()));
+        }
+    };
 
     // Swap the stand-ins for the provider's resources, and call it.
     let returned = if let Some(queue) = &callee.queue {
         let given = caller
             .with(|mut store| get(store.data_mut()).providers[provider_id.0].give(&stand_ins, &mut params))?;
-        let call = queue.call(&scheduler, index, params, given, results.len(), counted);
+        let arguments = serve::Arguments {
+            values: params,
+            given,
+            passing,
+        };
+        let call = queue.call(&scheduler, index, arguments, results.len(), counted);
         match call.await {
             Ok(returned) => returned,
             Err(message) => return fail(error, results, message),
@@ -884,6 +1054,8 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
             values,
             generation,
             types,
+            // (It has no function that passes any.)
+            passing: Vec::new(),
         }
     };
 
@@ -893,7 +1065,19 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         mut values,
         generation,
         types,
+        passing,
     } = returned;
+    if let Err(e) = caller.with(|store| stream::give(store, &mut values, passing, &streams, Side::Caller)) {
+        let mut resources = Vec::new();
+        for_each_resource(&mut values, &mut |resource| {
+            resources.push(*resource);
+            Ok(())
+        })?;
+        for resource in resources {
+            discard(&callee, &scheduler, resource, generation).await;
+        }
+        return fail(error, results, format!("{}", e.root_cause()));
+    }
     caller.with(|mut store| {
         let mut stand_ins = Vec::new();
         let provider = &mut get(store.data_mut()).providers[provider_id.0];
@@ -938,6 +1122,8 @@ struct Returned {
     /// The instance that ran it, and its resource types, by number.
     generation: u64,
     types: Vec<ResourceType>,
+    /// The streams in `values`.
+    passing: Vec<Passing>,
 }
 
 impl<U: Send> Provider<U> {
@@ -1031,8 +1217,10 @@ fn same_type(a: &Type, b: &Type, same_resource: &Same<'_>) -> bool {
         (Type::Option(a), Type::Option(b)) => same_type(&a.ty(), &b.ty(), same_resource),
         (Type::Result(a), Type::Result(b)) => same(a.ok(), b.ok()) && same(a.err(), b.err()),
         (Type::Own(a), Type::Own(b)) | (Type::Borrow(a), Type::Borrow(b)) => same_resource(a, b),
-        // Futures, streams and error contexts are refused when called.
-        (Type::Future(_), Type::Future(_)) | (Type::Stream(_), Type::Stream(_)) => true,
+        // (Those that links cannot pass are refused when called, and so are
+        // error contexts.)
+        (Type::Future(a), Type::Future(b)) => same(a.ty(), b.ty()),
+        (Type::Stream(a), Type::Stream(b)) => same(a.ty(), b.ty()),
         (Type::ErrorContext, Type::ErrorContext) => true,
         (Type::Bool, Type::Bool)
         | (Type::S8, Type::S8)
@@ -1051,23 +1239,77 @@ fn same_type(a: &Type, b: &Type, same_resource: &Same<'_>) -> bool {
     }
 }
 
-/// Whether values of type `ty` can hold resources (or other values tied to a
-/// store, which kernel links do not pass yet).
+/// Whether values of type `ty` can hold resources, or other values tied to a
+/// store.
 fn has_resources(ty: &Type) -> bool {
+    holds(ty, false)
+}
+
+/// Whether a function that `component` imports or exports, in an interface,
+/// passes streams or futures.
+fn passes_streams(component: &Component) -> bool {
+    let engine = component.engine();
+    let ty = component.component_type();
+    ty.imports(engine).chain(ty.exports(engine)).any(|(_, item)| {
+        let ComponentItem::ComponentInstance(interface) = item.ty else {
+            return false;
+        };
+        interface.exports(engine).any(|(_, item)| match item.ty {
+            ComponentItem::ComponentFunc(ty) => {
+                ty.params().any(|(_, ty)| holds(&ty, true)) || ty.results().any(|ty| holds(&ty, true))
+            }
+            _ => false,
+        })
+    })
+}
+
+/// Whether values of type `ty` can hold a stream that is not in a tuple with
+/// a future only (see [`for_each_handle`]).
+fn holds_bare_stream(ty: &Type) -> bool {
     match ty {
-        Type::Own(_) | Type::Borrow(_) | Type::Future(_) | Type::Stream(_) | Type::ErrorContext => true,
-        Type::List(list) => has_resources(&list.ty()),
-        Type::FixedLengthList(list) => has_resources(&list.ty()),
-        Type::Map(map) => has_resources(&map.key()) || has_resources(&map.value()),
-        Type::Record(record) => record.fields().any(|field| has_resources(&field.ty)),
-        Type::Tuple(tuple) => tuple.types().any(|ty| has_resources(&ty)),
+        Type::Stream(_) => true,
+        Type::Tuple(tuple) => {
+            let mut types = tuple.types();
+            let pair = matches!(
+                (types.next(), types.next(), types.next()),
+                (Some(Type::Stream(_)), Some(Type::Future(_)), None)
+            );
+            !pair && tuple.types().any(|ty| holds_bare_stream(&ty))
+        }
+        Type::List(list) => holds_bare_stream(&list.ty()),
+        Type::FixedLengthList(list) => holds_bare_stream(&list.ty()),
+        Type::Map(map) => holds_bare_stream(&map.key()) || holds_bare_stream(&map.value()),
+        Type::Record(record) => record.fields().any(|field| holds_bare_stream(&field.ty)),
         Type::Variant(variant) => variant
             .cases()
-            .any(|case| case.ty.is_some_and(|ty| has_resources(&ty))),
-        Type::Option(option) => has_resources(&option.ty()),
+            .any(|case| case.ty.is_some_and(|ty| holds_bare_stream(&ty))),
+        Type::Option(option) => holds_bare_stream(&option.ty()),
+        Type::Result(result) => [result.ok(), result.err()]
+            .iter()
+            .flatten()
+            .any(holds_bare_stream),
+        _ => false,
+    }
+}
+
+/// Whether values of type `ty` can hold values tied to a store, or if
+/// `streams`, streams or futures.
+fn holds(ty: &Type, streams: bool) -> bool {
+    match ty {
+        Type::Own(_) | Type::Borrow(_) | Type::ErrorContext => !streams,
+        Type::Future(_) | Type::Stream(_) => true,
+        Type::List(list) => holds(&list.ty(), streams),
+        Type::FixedLengthList(list) => holds(&list.ty(), streams),
+        Type::Map(map) => holds(&map.key(), streams) || holds(&map.value(), streams),
+        Type::Record(record) => record.fields().any(|field| holds(&field.ty, streams)),
+        Type::Tuple(tuple) => tuple.types().any(|ty| holds(&ty, streams)),
+        Type::Variant(variant) => variant
+            .cases()
+            .any(|case| case.ty.is_some_and(|ty| holds(&ty, streams))),
+        Type::Option(option) => holds(&option.ty(), streams),
         Type::Result(result) => {
-            result.ok().is_some_and(|ty| has_resources(&ty))
-                || result.err().is_some_and(|ty| has_resources(&ty))
+            result.ok().is_some_and(|ty| holds(&ty, streams))
+                || result.err().is_some_and(|ty| holds(&ty, streams))
         }
         Type::Bool
         | Type::S8
@@ -1115,30 +1357,42 @@ fn size(values: &[Val]) -> usize {
 
 /// Call `f` on every resource in `values`, depth first, in order.
 fn for_each_resource(values: &mut [Val], f: &mut dyn FnMut(&mut ResourceAny) -> Result<()>) -> Result<()> {
+    for_each_handle(values, &mut |value, _| match value {
+        Val::Resource(resource) => f(resource),
+        Val::ErrorContext(_) => bail!("kernel links cannot pass error contexts yet"),
+        // (See `stream.rs`.)
+        _ => Ok(()),
+    })
+}
+
+/// Call `f` on every value in `values` that is tied to a store, depth first,
+/// in order, saying whether it is a stream in a tuple with a future only.
+fn for_each_handle(values: &mut [Val], f: &mut dyn FnMut(&mut Val, bool) -> Result<()>) -> Result<()> {
     for value in values {
         match value {
-            Val::Resource(resource) => f(resource)?,
+            Val::Resource(_) | Val::Future(_) | Val::Stream(_) | Val::ErrorContext(_) => f(value, false)?,
+            Val::Tuple(pair) if matches!(pair[..], [Val::Stream(_), Val::Future(_)]) => {
+                f(&mut pair[0], true)?;
+                f(&mut pair[1], false)?;
+            }
             Val::List(values) | Val::Tuple(values) | Val::FixedLengthList(values) => {
-                for_each_resource(values, f)?;
+                for_each_handle(values, f)?;
             }
             Val::Map(entries) => {
                 for (key, value) in entries {
-                    for_each_resource(core::slice::from_mut(key), f)?;
-                    for_each_resource(core::slice::from_mut(value), f)?;
+                    for_each_handle(core::slice::from_mut(key), f)?;
+                    for_each_handle(core::slice::from_mut(value), f)?;
                 }
             }
             Val::Record(fields) => {
                 for (_, value) in fields {
-                    for_each_resource(core::slice::from_mut(value), f)?;
+                    for_each_handle(core::slice::from_mut(value), f)?;
                 }
             }
             Val::Variant(_, Some(value))
             | Val::Option(Some(value))
             | Val::Result(Ok(Some(value)) | Err(Some(value))) => {
-                for_each_resource(core::slice::from_mut(&mut **value), f)?;
-            }
-            Val::Future(_) | Val::Stream(_) | Val::ErrorContext(_) => {
-                bail!("kernel links cannot pass futures, streams or error contexts yet")
+                for_each_handle(core::slice::from_mut(&mut **value), f)?;
             }
             Val::Bool(_)
             | Val::S8(_)

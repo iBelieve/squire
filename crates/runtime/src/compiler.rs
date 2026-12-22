@@ -1,24 +1,19 @@
 //! The compiler component, and the tiers of code it compiles to.
 //!
 //! Every component is compiled on the device, by the compiler component
-//! (`components/compiler`), to code of one of three tiers
-//! (`squire_engine::Tier`). How the runtime uses them is its [`Code`]:
-//!
-//! - [`Code::Tiered`], the default where the compiler has a backend for the
-//!   platform: a component is compiled with Winch first, which is several
-//!   times faster than Cranelift, so that it starts soon. Once an instance
-//!   of it starts, and the compiler has had nothing else to do for
-//!   [`OPTIMIZE_WHEN_IDLE_NS`], it is compiled again with Cranelift in the
-//!   background, by a second compiler instance, and the faster code takes
-//!   the place of the baseline code (as Android's runtime does with the
-//!   code its JIT compiler profiles). Wasmtime cannot swap the code of an
-//!   instance that is running, so instances keep the code they started
-//!   with; everything started after the swap (a new instance, an instance
-//!   restarting after a trap) gets the optimized code.
-//!   What Winch cannot compile (the GC proposal, for one) is compiled with
-//!   Cranelift from the start.
-//! - [`Code::Optimized`]: Cranelift only.
-//! - [`Code::Pulley`]: Pulley bytecode, interpreted, as before native code.
+//! (`components/compiler`), to code of one of two tiers
+//! (`squire_engine::Tier`). A component is compiled with Winch first, which
+//! is several times faster than Cranelift, so that it starts soon. Once an
+//! instance of it starts, and the compiler has had nothing else to do for
+//! [`OPTIMIZE_WHEN_IDLE_NS`], it is compiled again with Cranelift in the
+//! background, by a second compiler instance, and the faster code takes
+//! the place of the baseline code (as Android's runtime does with the code
+//! its JIT compiler profiles). Wasmtime cannot swap the code of an instance
+//! that is running, so instances keep the code they started with;
+//! everything started after the swap (a new instance, an instance
+//! restarting after a trap) gets the optimized code. What Winch cannot
+//! compile (the GC proposal, for one) is compiled with Cranelift from the
+//! start.
 //!
 //! Components that the boot image carries precompiled
 //! ([`precompiled`](crate::precompiled)) are not compiled at all. What it
@@ -26,8 +21,8 @@
 //! and a swap updates the cache too. Once init names a store
 //! (`keep-compiled`), compiled code is also kept on disk, sealed, and
 //! looked up there before compiling: so a reboot skips compiling what was
-//! compiled before (the storage milestone), and gets the optimized code
-//! straight away if the background compiler got to it.
+//! compiled before, and gets the optimized code straight away if the
+//! background compiler got to it.
 
 use crate::cache::{self, Cache};
 use crate::precompiled::Precompiled;
@@ -42,7 +37,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use squire_engine::Tier;
+use squire_engine::{DEVICE_TARGET, Tier};
 use squire_link::Callee;
 use squire_sched::Handle;
 use wasmtime::component::{Component, Linker};
@@ -66,56 +61,19 @@ use bindings::Compiler as Instance;
 /// compiles that something is waiting for (booting, starting an app).
 pub const OPTIMIZE_WHEN_IDLE_NS: u64 = 500_000_000;
 
-/// What the runtime has components compiled to. See the module docs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Code {
-    /// Pulley bytecode.
-    Pulley,
-    /// Native code from Cranelift.
-    Optimized,
-    /// Native code from Winch, then from Cranelift in the background.
-    Tiered,
-}
-
-impl Code {
-    /// The tier a component is compiled to first.
-    fn first_tier(self) -> Tier {
-        match self {
-            Code::Pulley => Tier::Pulley,
-            Code::Optimized => Tier::Optimized,
-            Code::Tiered => Tier::Baseline,
-        }
-    }
-
-    /// The setting's name, as `code=` on the kernel command line takes it.
-    pub fn parse(name: &str) -> Option<Code> {
-        match name {
-            "pulley" => Some(Code::Pulley),
-            "optimized" => Some(Code::Optimized),
-            "tiered" => Some(Code::Tiered),
-            _ => None,
-        }
-    }
-}
-
-/// The engines that compiled components run in, one per tier, and the
-/// target the native ones are for.
+/// The engines that compiled components run in, one per tier,
+/// each for [`DEVICE_TARGET`].
 #[derive(Clone)]
 pub struct Engines {
-    /// For `squire_engine::Tier::Pulley`.
-    pub pulley: Engine,
-    /// For `squire_engine::Tier::Baseline`, for `target`.
+    /// For [`Tier::Baseline`].
     pub baseline: Engine,
-    /// For `squire_engine::Tier::Optimized`, for `target`.
+    /// For [`Tier::Optimized`]. The compiler component runs in it too.
     pub optimized: Engine,
-    /// The target triple of native code, such as `aarch64-unknown-none`.
-    pub target: String,
 }
 
 impl Engines {
     fn get(&self, tier: Tier) -> &Engine {
         match tier {
-            Tier::Pulley => &self.pulley,
             Tier::Baseline => &self.baseline,
             Tier::Optimized => &self.optimized,
         }
@@ -193,11 +151,7 @@ impl Compiled {
 
 /// What the foreground compiler and the background one share.
 struct Shared {
-    /// What components are compiled to.
-    code: Code,
     engines: Engines,
-    /// The engine the compiler component runs in.
-    compiler_engine: Engine,
     compiler: Component,
     platform: &'static dyn Platform,
     scheduler: Handle,
@@ -286,7 +240,6 @@ pub(crate) struct FromImage {
 /// The compiler component, in a store of its own: the foreground compiler,
 /// which compiles what someone is waiting for.
 pub(crate) struct Compiler {
-    code: Code,
     shared: Arc<Shared>,
     instance: Instance,
     store: Store<StoreLimits>,
@@ -297,12 +250,10 @@ pub(crate) struct Compiler {
 }
 
 impl Compiler {
-    /// Instantiate the compiler component, in `compiler_engine`, to compile
-    /// to code of `code` for `engines`.
+    /// Instantiate the compiler component, loaded in `engines.optimized`, to
+    /// compile for `engines`.
     pub(crate) async fn start(
         engines: Engines,
-        code: Code,
-        compiler_engine: &Engine,
         compiler: Component,
         platform: &'static dyn Platform,
         scheduler: Handle,
@@ -313,19 +264,14 @@ impl Compiler {
             precompiled,
             modules,
         } = image;
-        let (store, instance) = instantiate(compiler_engine, &compiler, COMPILER_MEMORY).await?;
-        let fingerprint = match code {
-            Code::Tiered => format!(
-                "{} then {}",
-                Tier::Baseline.fingerprint(Some(&engines.target)),
-                Tier::Optimized.fingerprint(Some(&engines.target))
-            ),
-            _ => code.first_tier().fingerprint(Some(&engines.target)).to_string(),
-        };
+        let (store, instance) = instantiate(&engines.optimized, &compiler, COMPILER_MEMORY).await?;
+        let fingerprint = format!(
+            "{} then {}",
+            Tier::Baseline.fingerprint(Some(DEVICE_TARGET)),
+            Tier::Optimized.fingerprint(Some(DEVICE_TARGET))
+        );
         let shared = Arc::new(Shared {
-            code,
             engines,
-            compiler_engine: compiler_engine.clone(),
             compiler,
             platform,
             scheduler,
@@ -340,7 +286,6 @@ impl Compiler {
             saving: spin::Mutex::default(),
         });
         Ok(Compiler {
-            code,
             shared,
             instance,
             store,
@@ -399,7 +344,7 @@ impl Compiler {
             );
             return Ok(Ok(compiled));
         }
-        let mut tier = self.code.first_tier();
+        let mut tier = Tier::Baseline;
         let preempted_before = preemptions();
         let code = match self.compile_to(name, wasm, tier).await? {
             Attempt::Compiled(code) => code,
@@ -439,8 +384,7 @@ impl Compiler {
         // SAFETY: deserializing trusts the bytes to be Wasmtime output for
         // this engine. They come from the compiler component, which uses
         // the same Wasmtime and the configuration of this tier. Native code
-        // and Pulley bytecode are trusted alike, so the compiler is part of
-        // the trusted computing base (see the planning doc).
+        // is trusted, so the compiler is part of the trusted computing base (see the planning doc).
         let component = unsafe { Component::deserialize(self.shared.engines.get(tier), &code)? };
         let compiled = Compiled::new(component, tier);
         self.shared.cache.lock().insert(key, compiled.clone(), code.len());
@@ -482,7 +426,7 @@ impl Compiler {
         }
         let tier = match imports.iter().all(|i| self.shared.modules.optimized(i)) {
             true => Tier::Optimized,
-            false => self.code.first_tier(),
+            false => Tier::Baseline,
         };
         // What Winch refuses, Cranelift compiles, modules and component
         // alike (they share one engine), as in `compile`.
@@ -603,7 +547,7 @@ impl Compiler {
         self.shared.background.lock().foreground = true;
         let result = self
             .instance
-            .call_compile_module(&mut self.store, &wasm, tier.into(), &self.shared.engines.target)
+            .call_compile_module(&mut self.store, &wasm, tier.into(), DEVICE_TARGET)
             .await;
         self.foreground_done();
         let trapped = result.is_err();
@@ -639,7 +583,7 @@ impl Compiler {
         self.shared.background.lock().foreground = true;
         let result = self
             .instance
-            .call_compile_component(&mut self.store, wasm, tier.into(), &self.shared.engines.target)
+            .call_compile_component(&mut self.store, wasm, tier.into(), DEVICE_TARGET)
             .await;
         self.foreground_done();
         let trapped = result.is_err();
@@ -655,7 +599,6 @@ impl Compiler {
     pub(crate) fn optimizer(&self) -> Optimizer {
         Optimizer {
             shared: self.shared.clone(),
-            code: self.code,
         }
     }
 }
@@ -665,7 +608,6 @@ impl Compiler {
 #[derive(Clone)]
 pub(crate) struct Optimizer {
     shared: Arc<Shared>,
-    code: Code,
 }
 
 impl Optimizer {
@@ -674,7 +616,7 @@ impl Optimizer {
     /// for the background compiler, which starts working once the
     /// foreground compiler is idle.
     pub(crate) fn started(&self, name: &str, wasm: &Arc<[u8]>, compiled: &Compiled) {
-        if self.code != Code::Tiered || !compiled.queue() {
+        if !compiled.queue() {
             return;
         }
         if wasm.len() > OPTIMIZE_MAX_BYTES {
@@ -780,7 +722,7 @@ impl Compiler {
                 );
                 // The cache stays: what is in it was compiled before.
                 (self.store, self.instance) = instantiate(
-                    &self.shared.compiler_engine,
+                    &self.shared.engines.optimized,
                     &self.shared.compiler,
                     COMPILER_MEMORY,
                 )
@@ -793,8 +735,7 @@ impl Compiler {
 
 impl Shared {
     /// The compiled code for `key` (the component `name`), if the disk
-    /// has it, sealed with this boot image's key, for a tier this boot
-    /// uses, and its size.
+    /// has it, sealed with this boot image's key, and its size.
     async fn load(&self, name: &str, key: &cache::Key) -> Option<(Compiled, usize)> {
         let disk = self.disk.lock().clone()?;
         let signing_key = self.signing_key.as_ref()?;
@@ -815,10 +756,9 @@ impl Shared {
             );
             return None;
         };
-        let tier = match (tier, self.code) {
-            (0, Code::Pulley) => Tier::Pulley,
-            (1, Code::Tiered) => Tier::Baseline,
-            (2, Code::Tiered | Code::Optimized) => Tier::Optimized,
+        let tier = match tier {
+            1 => Tier::Baseline,
+            2 => Tier::Optimized,
             _ => return None,
         };
         // SAFETY: deserializing trusts the bytes to be Wasmtime output for
@@ -849,7 +789,6 @@ impl Shared {
             return;
         }
         let number = match tier {
-            Tier::Pulley => 0,
             Tier::Baseline => 1,
             Tier::Optimized => 2,
         };
@@ -1004,7 +943,6 @@ fn root_cause(message: &str) -> &str {
 impl From<Tier> for bindings::Tier {
     fn from(tier: Tier) -> Self {
         match tier {
-            Tier::Pulley => bindings::Tier::Pulley,
             Tier::Baseline => bindings::Tier::Baseline,
             Tier::Optimized => bindings::Tier::Optimized,
         }
@@ -1065,7 +1003,7 @@ async fn optimize(shared: Arc<Shared>) {
         let (store, instance) = match &mut compiler {
             Some(compiler) => compiler,
             None => match instantiate(
-                &shared.compiler_engine,
+                &shared.engines.optimized,
                 &shared.compiler,
                 BACKGROUND_COMPILER_MEMORY,
             )
@@ -1083,12 +1021,7 @@ async fn optimize(shared: Arc<Shared>) {
         };
         let start = platform.now_ns();
         let result = instance
-            .call_compile_component(
-                &mut *store,
-                &job.wasm,
-                Tier::Optimized.into(),
-                &shared.engines.target,
-            )
+            .call_compile_component(&mut *store, &job.wasm, Tier::Optimized.into(), DEVICE_TARGET)
             .await;
         let name = &job.name;
         let code = match result {

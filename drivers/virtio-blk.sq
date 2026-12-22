@@ -33,8 +33,11 @@ let SECTOR = 512
 // holds.
 let MAX_SECTORS = 128
 
-// The header's size: the type (4 bytes), 4 reserved, the sector (8).
-let HEADER = 16
+// What a request starts with: its type, 4 reserved bytes, and the sector.
+record Header le {
+    kind: U32 at 0
+    sector: U64 at 8
+}
 
 // Request types.
 let READ = 0
@@ -98,7 +101,7 @@ fn open() -> Result<Disk, Str> {
         sectors: capacity(),
         read_only: features & HAS_READ_ONLY != u64(0),
         can_flush: features & HAS_FLUSH != u64(0),
-        buffers: [Dma.allocate(u32(HEADER))?, Dma.allocate(u32(1))?, Dma.allocate(u32(MAX_SECTORS * SECTOR))?],
+        buffers: [Dma.allocate(u32(Header.size()))?, Dma.allocate(u32(1))?, Dma.allocate(u32(MAX_SECTORS * SECTOR))?],
     }
     let access = if disk.read_only { ", read-only" } else { "" }
     let cache = if disk.can_flush { "" } else { ", no flush (writes are durable at once)" }
@@ -136,16 +139,13 @@ fn Disk.request(self, kind: Int, sector: U64, size: Int, new: Bytes) -> Result<B
     let status = buffers.pop()
     let header = buffers.pop()
 
-    var head = bytes(HEADER)
-    head.set_le(0, u32(kind))
-    head.set_le(8, sector)
-    header.write(u32(0), head)
+    header.write(u32(0), Header { kind: u32(kind), sector: sector }.to_bytes())
     status.write(u32(0), bytes([u8(0xff)]))
     if kind == WRITE {
         data.write(u32(0), new)
     }
 
-    var chain = [Part { buffer: header, len: u32(HEADER), device_writes: false }]
+    var chain = [Part { buffer: header, len: u32(Header.size()), device_writes: false }]
     // A flush has no data, so its chain leaves that buffer out.
     var unused: List<Buffer> = []
     if size > 0 {
@@ -161,9 +161,9 @@ fn Disk.request(self, kind: Int, sector: U64, size: Int, new: Bytes) -> Result<B
     var back = used.buffers
     let status_back = back.pop()
     let data_back = if size > 0 { back.pop() } else { unused.pop() }
-    let code = int(status_back.read(u32(0), u32(1))[0])
+    let code = int(status_back.read(offset: u32(0), len: u32(1))[0])
     let result = match code {
-        0 => Ok(if kind == READ { data_back.read(u32(0), u32(size)) } else { bytes(0) }),
+        0 => Ok(if kind == READ { data_back.read(offset: u32(0), len: u32(size)) } else { bytes(0) }),
         2 => Err("the disk does not support that"),
         _ => Err("the disk failed (status {code})"),
     }
@@ -212,7 +212,7 @@ fake Device {
             buffers.push(part.buffer)
         }
         let first = chain.pop()
-        assert_eq(int(first.len), HEADER)
+        assert_eq(int(first.len), Header.size())
         buffers.push(first.buffer)
         let status = if fails != 0 { fails } else { Device.request(buffers, size) }
         buffers[0].write(u32(0), bytes([u8(status)]))
@@ -225,14 +225,14 @@ fake Device {
     // Do the request in `buffers` (the status first, the header last) with
     // `size` bytes of data, and return its status.
     fn request(buffers: List<Buffer>, size: Int) -> Int {
-        let head = buffers[buffers.len() - 1].read(u32(0), u32(HEADER))
+        let head = buffers[buffers.len() - 1].read(offset: u32(0), len: u32(Header.size()))
         let at = int(head.u64_le(8)) * SECTOR
         let kind = int(head.u32_le(0))
         if kind == READ {
-            buffers[1].write(u32(0), stored.slice(at, at + size))
+            buffers[1].write(u32(0), stored[at..at + size])
         } else if kind == WRITE {
-            let data = buffers[1].bytes.slice(0, size)
-            stored = stored.slice(0, at) + data + stored.slice(at + size, stored.len())
+            let data = buffers[1].bytes[0..size]
+            stored = stored[0..at] + data + stored[at + size..stored.len()]
         } else if kind == FLUSH {
             flushes += 1
         } else {
@@ -250,7 +250,7 @@ fake Dma {
     }
 
     fn Buffer.read(self, offset: U32, len: U32) -> Bytes {
-        self.bytes.slice(int(offset), int(offset + len))
+        self.bytes[int(offset)..int(offset + len)]
     }
 
     fn Buffer.write(self, offset: U32, data: Bytes) {
@@ -272,7 +272,7 @@ test "what is written is read back, and nothing around it changes" {
     assert_eq(BlockDevice.read(u64(6), u32(1))?, bytes(SECTOR))
     assert_eq(BlockDevice.read(u64(9), u32(1))?, bytes(SECTOR))
     // The device took no more than the sectors, though the buffer is larger.
-    assert_eq(stored.slice(7 * SECTOR, 9 * SECTOR), data)
+    assert_eq(stored[7 * SECTOR..9 * SECTOR], data)
 }
 
 test "it has the size the device says, and reads to its end" {
