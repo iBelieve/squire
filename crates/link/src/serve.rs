@@ -1,0 +1,483 @@
+//! Serving many calls at once, for a callee that exports async functions.
+//!
+//! What callers ask of it goes in its [`Queue`]. While anything is there, a
+//! task of the kernel's scheduler (a session) has the instance locked, and
+//! runs all of it in one event loop of Wasmtime's: a request starts as soon
+//! as it is in the queue, and goes on while others wait. An async function
+//! lets others run whenever it waits, and between, as the component model
+//! says; one that is not async runs from start to finish.
+//!
+//! Nothing bounds how much runs at once here, since a call may wait for one
+//! that comes after it: each caller has a bound ([`Counts`]).
+//!
+//! A trap ends the instance, and so every call it was serving: each fails
+//! with the trap's message. Requests that had not started go to the
+//! instance that takes its place.
+//!
+//! A call whose caller cancelled it, or is gone, goes on to its end, for the
+//! component model has no way to stop it that a guest must follow. The
+//! resources it returns are dropped then. Once nobody holds the callee, the
+//! session ends, whatever it is serving, and the instance with it.
+
+use crate::{Given, Live, Returned, Running, for_each_resource, size};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::mem::take;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::{Context, Poll, Waker};
+use futures::StreamExt;
+use futures::channel::oneshot;
+use futures::stream::FuturesUnordered;
+use squire_sched::Handle;
+use wasmtime::component::{Accessor, ResourceAny, Val};
+use wasmtime::{Result, format_err};
+
+/// The most calls of async functions a caller may have under way through
+/// its links at a time: it can start them without waiting for any, and the
+/// kernel keeps the arguments of each in its heap.
+pub const MAX_CALLS: usize = 256;
+
+/// The most bytes those arguments may take, if there is more than one call.
+pub const MAX_ARGUMENT_BYTES: usize = 16 << 20;
+
+/// The most bytes of results that may wait for a caller to take them, if
+/// there is more than one.
+pub const MAX_RESULT_BYTES: usize = 64 << 20;
+
+/// What a caller's calls of async functions take in the kernel, until each
+/// is over: that is when the callee is done with it, even if the caller
+/// cancelled it, and the caller has its result.
+#[derive(Default)]
+pub(crate) struct Counts {
+    calls: AtomicUsize,
+    arguments: AtomicUsize,
+    results: AtomicUsize,
+}
+
+/// A call that counts in its caller's [`Counts`], until dropped.
+pub(crate) struct Counted {
+    counts: Arc<Counts>,
+    arguments: usize,
+    results: usize,
+}
+
+impl Counted {
+    /// Count a call with `params`, or say why there are too many.
+    pub(crate) fn new(counts: &Arc<Counts>, params: &[Val]) -> Result<Counted, String> {
+        // (Dropped if it is one too many.)
+        let counted = Counted {
+            counts: counts.clone(),
+            arguments: size(params),
+            results: 0,
+        };
+        let calls = counts.calls.fetch_add(1, Ordering::Relaxed);
+        let bytes = counts.arguments.fetch_add(counted.arguments, Ordering::Relaxed);
+        if calls >= MAX_CALLS {
+            return Err(format!("too many calls at once (at most {MAX_CALLS})"));
+        }
+        if calls > 0 && bytes + counted.arguments > MAX_ARGUMENT_BYTES {
+            return Err(format!(
+                "the arguments of the calls under way take more than {MAX_ARGUMENT_BYTES} bytes"
+            ));
+        }
+        Ok(counted)
+    }
+
+    /// The call gave `values`, which wait for the caller.
+    fn returned(&mut self, values: &[Val]) -> Result<(), String> {
+        self.results = size(values);
+        let before = self.counts.results.fetch_add(self.results, Ordering::Relaxed);
+        if before > 0 && before + self.results > MAX_RESULT_BYTES {
+            return Err(format!(
+                "the results of calls that wait to be taken take more than {MAX_RESULT_BYTES} bytes"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.counts.calls.fetch_sub(1, Ordering::Relaxed);
+        self.counts.arguments.fetch_sub(self.arguments, Ordering::Relaxed);
+        self.counts.results.fetch_sub(self.results, Ordering::Relaxed);
+    }
+}
+
+/// What a callee is asked to do.
+pub(crate) struct Queue<U: Send + 'static> {
+    live: Arc<squire_sched::Mutex<Live<U>>>,
+    state: spin::Mutex<State<U>>,
+}
+
+struct State<U: Send + 'static> {
+    requests: VecDeque<Request<U>>,
+    /// Whether a session is running.
+    session: bool,
+    /// Whether nobody holds the callee.
+    closed: bool,
+    /// Wakes the session, if it waits for requests.
+    waker: Option<Waker>,
+}
+
+enum Request<U: Send + 'static> {
+    Call(Call<U>),
+    Drop(Dropping),
+}
+
+struct Call<U: Send + 'static> {
+    /// Its number (see [`crate::Export::Func`]).
+    func: usize,
+    params: Vec<Val>,
+    /// The resources in `params`.
+    given: Vec<Given>,
+    results: usize,
+    /// For an async function.
+    counted: Option<Counted>,
+    reply: Reply<U>,
+}
+
+/// A resource to drop, of the instance `generation`.
+struct Dropping {
+    resource: ResourceAny,
+    generation: u64,
+    /// Whoever waits for it, until it is done, or has to wait for a call:
+    /// dropped then.
+    done: Option<oneshot::Sender<()>>,
+}
+
+/// What a call returned, until its caller has it: if it is gone, the
+/// resources drop.
+struct Unclaimed<U: Send + 'static> {
+    returned: Option<Returned>,
+    queue: Arc<Queue<U>>,
+    scheduler: Handle,
+    _counted: Option<Counted>,
+}
+
+impl<U: Send + 'static> Drop for Unclaimed<U> {
+    fn drop(&mut self) {
+        let Some(mut returned) = self.returned.take() else {
+            return;
+        };
+        let mut resources = Vec::new();
+        // (It fails for no resource.)
+        let _ = for_each_resource(&mut returned.values, &mut |resource| {
+            resources.push(*resource);
+            Ok(())
+        });
+        for resource in resources {
+            drop(
+                self.queue
+                    .drop_resource(&self.scheduler, resource, returned.generation),
+            );
+        }
+    }
+}
+
+impl<U: Send + 'static> Queue<U> {
+    pub(crate) fn new(live: Arc<squire_sched::Mutex<Live<U>>>) -> Arc<Self> {
+        Arc::new(Queue {
+            live,
+            state: spin::Mutex::new(State {
+                requests: VecDeque::new(),
+                session: false,
+                closed: false,
+                waker: None,
+            }),
+        })
+    }
+
+    /// Call the function `func` with `params`, which hold the resources
+    /// `given`: what it returns, or a message saying why it failed. The call
+    /// is made now, whether or not the future is awaited.
+    pub(crate) fn call(
+        self: &Arc<Self>,
+        scheduler: &Handle,
+        func: usize,
+        params: Vec<Val>,
+        given: Vec<Given>,
+        results: usize,
+        counted: Option<Counted>,
+    ) -> impl Future<Output = Result<Returned, String>> + Send + use<U> {
+        let (reply, answer) = oneshot::channel();
+        let call = Call {
+            func,
+            params,
+            given,
+            results,
+            counted,
+            reply,
+        };
+        self.push(scheduler, Request::Call(call));
+        async move {
+            let mut unclaimed = answer
+                .await
+                .expect("a session answers each call while its callee is held")?;
+            Ok(unclaimed.returned.take().expect("not claimed yet"))
+        }
+    }
+
+    /// Drop `resource`, of the instance `generation`; done once it is, or
+    /// that instance is gone, or it has to wait for a call that the resource
+    /// is lent to. It drops whether or not the future is awaited.
+    pub(crate) fn drop_resource(
+        self: &Arc<Self>,
+        scheduler: &Handle,
+        resource: ResourceAny,
+        generation: u64,
+    ) -> impl Future<Output = ()> + Send + use<U> {
+        let (done, dropped) = oneshot::channel();
+        let dropping = Dropping {
+            resource,
+            generation,
+            done: Some(done),
+        };
+        self.push(scheduler, Request::Drop(dropping));
+        async move {
+            let _ = dropped.await;
+        }
+    }
+
+    /// Put a request in the queue, and start a session if none is running.
+    fn push(self: &Arc<Self>, scheduler: &Handle, request: Request<U>) {
+        let mut state = self.state.lock();
+        if state.closed {
+            // (Dropped once unlocked: it may hold what pushes again.)
+            drop(state);
+            return;
+        }
+        state.requests.push_back(request);
+        let waker = state.waker.take();
+        let running = core::mem::replace(&mut state.session, true);
+        drop(state);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        if !running {
+            scheduler.spawn(session(self.clone(), scheduler.clone()));
+        }
+    }
+
+    /// Nobody holds the callee any more: end the session.
+    pub(crate) fn close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        let waker = state.waker.take();
+        let requests = take(&mut state.requests);
+        drop(state);
+        drop(requests);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
+    /// The next request, or else wake `waker` when there is one.
+    fn next(&self, waker: &Waker) -> Option<Request<U>> {
+        let mut state = self.state.lock();
+        let request = state.requests.pop_front();
+        state.waker = request.is_none().then(|| waker.clone());
+        request
+    }
+
+    /// End the session, unless there are requests.
+    fn end(&self) -> bool {
+        let mut state = self.state.lock();
+        state.session = !state.requests.is_empty();
+        state.waker = None;
+        !state.session
+    }
+}
+
+/// Do what is in `queue`, until it is empty.
+async fn session<U: Send + 'static>(queue: Arc<Queue<U>>, scheduler: Handle) {
+    loop {
+        // Unlocked between, for those who wait to call it directly.
+        let mut live = queue.live.lock().await;
+        let mut open = BTreeMap::new();
+        if let Err(trap) = run(&queue, &scheduler, &mut live, &mut open).await {
+            let message = live.trapped(trap).await;
+            for reply in open.into_values() {
+                let _ = reply.send(Err(message.clone()));
+            }
+        }
+        drop(live);
+        if queue.end() {
+            return;
+        }
+    }
+}
+
+/// The calls that are open, by number, and where each one's result goes.
+type Open<U> = BTreeMap<u64, Reply<U>>;
+type Reply<U> = oneshot::Sender<Result<Unclaimed<U>, String>>;
+
+/// A request under way: gives its number and results as it is done, or the
+/// error that it trapped with.
+type Work<'a> = Pin<Box<dyn Future<Output = Result<(u64, Vec<Val>)>> + Send + 'a>>;
+
+/// Do what is in `queue` with the instance running now, until nothing is
+/// left to do, nobody holds the callee, or it traps. The calls that were `open` then stay there.
+async fn run<U: Send + 'static>(
+    queue: &Arc<Queue<U>>,
+    scheduler: &Handle,
+    live: &mut Live<U>,
+    open: &mut Open<U>,
+) -> Result<()> {
+    let gone = live.gone();
+    let generation = live.generation;
+    let Some(running) = &mut live.running else {
+        while let Some(request) = queue.next(Waker::noop()) {
+            if let Request::Call(call) = request {
+                let _ = call.reply.send(Err(gone.clone()));
+            }
+        }
+        return Ok(());
+    };
+    let Running {
+        store,
+        instance,
+        resources: types,
+    } = running;
+    let (instance, funcs) = (*instance, &live.funcs);
+    store
+        .run_concurrent(async |accessor| {
+            let mut work = FuturesUnordered::<Work<'_>>::new();
+            // The resources lent to each open call; and those to drop that
+            // are, once it is done. (A caller that is gone drops what it
+            // held, while its calls go on.)
+            let mut lent: BTreeMap<u64, Vec<ResourceAny>> = BTreeMap::new();
+            let mut later: Vec<Dropping> = Vec::new();
+            let mut counts: BTreeMap<u64, Counted> = BTreeMap::new();
+            let mut last = 0;
+            let mut step = |cx: &mut Context<'_>| loop {
+                while let Some(request) = queue.next(cx.waker()) {
+                    last += 1;
+                    let number = last;
+                    let call = match request {
+                        Request::Call(call) => call,
+                        Request::Drop(mut dropping) => {
+                            if is_lent(&lent, dropping.resource) {
+                                // Its holder may be the one the call waits
+                                // for.
+                                dropping.done = None;
+                                later.push(dropping);
+                            } else if dropping.generation == generation {
+                                work.push(Box::pin(drop_now(accessor, number, dropping)));
+                            }
+                            continue;
+                        }
+                    };
+                    // A caller can give away what a call it cancelled still
+                    // borrows.
+                    let refused = if call.reply.is_canceled() {
+                        Some("cancelled".into())
+                    } else if call.given.iter().any(|given| given.generation != generation) {
+                        Some(gone.clone())
+                    } else if call
+                        .given
+                        .iter()
+                        .any(|given| given.owned && is_lent(&lent, given.resource))
+                    {
+                        Some("the resource is still lent to a call that was cancelled".into())
+                    } else {
+                        None
+                    };
+                    if let Some(message) = refused {
+                        // Those that are still here go, as the caller gave
+                        // them up.
+                        for given in call.given.iter().filter(|given| given.owned) {
+                            drop(queue.drop_resource(scheduler, given.resource, given.generation));
+                        }
+                        let _ = call.reply.send(Err(message));
+                        continue;
+                    }
+                    let borrowed = call.given.iter().filter(|given| !given.owned);
+                    lent.insert(number, borrowed.map(|given| given.resource).collect());
+                    open.insert(number, call.reply);
+                    if let Some(counted) = call.counted {
+                        counts.insert(number, counted);
+                    }
+                    let (index, params) = (&funcs[call.func], call.params);
+                    let mut values = vec![Val::Bool(false); call.results];
+                    work.push(Box::pin(async move {
+                        let func = accessor
+                            .with(|mut access| instance.get_func(&mut access, index))
+                            // The supervisor broke its promise of the same
+                            // component.
+                            .ok_or_else(|| format_err!("it has no such function"))?;
+                        func.call_concurrent(accessor, &params, &mut values).await?;
+                        Ok((number, values))
+                    }));
+                }
+                // (Asked once there is a waker for it.)
+                if queue.closed() {
+                    return Poll::Ready(Ok(()));
+                }
+                let (number, values) = match work.poll_next_unpin(cx) {
+                    Poll::Ready(Some(Ok(done))) => done,
+                    Poll::Ready(Some(Err(trap))) => return Poll::Ready(Err(trap)),
+                    Poll::Ready(None) => return Poll::Ready(Ok(())),
+                    Poll::Pending => return Poll::Pending,
+                };
+                // Of a resource, dropped: nobody waits for more.
+                let Some(reply) = open.remove(&number) else {
+                    continue;
+                };
+                lent.remove(&number);
+                for dropping in take(&mut later) {
+                    match is_lent(&lent, dropping.resource) {
+                        true => later.push(dropping),
+                        false => {
+                            last += 1;
+                            work.push(Box::pin(drop_now(accessor, last, dropping)));
+                        }
+                    }
+                }
+                let mut counted = counts.remove(&number);
+                let refused = counted.as_mut().and_then(|c| c.returned(&values).err());
+                let unclaimed = Unclaimed {
+                    returned: Some(Returned {
+                        values,
+                        generation,
+                        types: types.clone(),
+                    }),
+                    queue: queue.clone(),
+                    scheduler: scheduler.clone(),
+                    _counted: counted,
+                };
+                // If the caller is gone, what it returned drops.
+                let _ = reply.send(match refused {
+                    Some(message) => Err(message),
+                    None => Ok(unclaimed),
+                });
+            };
+            core::future::poll_fn(|cx| step(cx)).await
+        })
+        .await
+        .flatten()
+}
+
+fn is_lent(lent: &BTreeMap<u64, Vec<ResourceAny>>, resource: ResourceAny) -> bool {
+    lent.values().any(|lent| lent.contains(&resource))
+}
+
+async fn drop_now<U: Send + 'static>(
+    accessor: &Accessor<U>,
+    number: u64,
+    dropping: Dropping,
+) -> Result<(u64, Vec<Val>)> {
+    dropping.resource.resource_drop_concurrent(accessor).await?;
+    Ok((number, Vec::new()))
+}

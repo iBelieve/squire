@@ -30,8 +30,6 @@ fail() {
 }
 
 "$root/tools/install-pi-qemu.sh"
-card=$("$root/tools/make-pi-card.sh" | tail -n 1)
-
 work="$(mktemp -d -t squire-pi.XXXXXX)"
 qemu=
 cleanup() {
@@ -39,7 +37,8 @@ cleanup() {
     rm -rf "$work"
 }
 trap cleanup EXIT
-mcopy -i "$card@@1M" ::/kernel8.img ::/squire.img ::/bcm2711-rpi-4-b.dtb "$work/"
+"$root/tools/make-pi-card.sh" "$work/card.img"
+mcopy -i "$work/card.img@@1M" ::/kernel8.img ::/squire.img ::/bcm2711-rpi-4-b.dtb "$work/"
 
 : >"$log"
 "$root/target/pi/qemu-system-aarch64" -machine raspi4b -display none -monitor none \
