@@ -5600,6 +5600,10 @@ fn nothing_else_changes_how_a_map_works() {
         "type error: Map's method place is its own: use its others, like x.len()"
     );
     assert_eq!(
+        one("{ let m: Map<Int, Int> = Map(); for i in m.entries() { print(i) } }"),
+        "type error: Map's method entries is its own: use its others, like x.len()"
+    );
+    assert_eq!(
         one("fn Map<K, V>.lose(self) -> Nil { self.count = 0 }"),
         "type error: Map's fields are its own: use its methods, like x.len()"
     );

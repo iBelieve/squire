@@ -396,8 +396,9 @@ static CODES: &[Code] = &[
                   comments do not count. The limit is fixed: squire health shows the repeats below it.\n\n\
                   Runs that are the same but for one statement, changed in one or missing from it, count too,\n\
                   by the lines that are the same. The function then takes that part as a parameter as well (a\n\
-                  value, or a function to call there), or a Bool that says whether to do it. If the statement\n\
-                  should be the same in both, the fix is to correct the one that is wrong and share it all.\n\n\
+                  value, or a Bool that says whether to do it). If what differs is inside a loop, the loop can\n\
+                  be an Iter that both go through. If the statement should be the same in both, correct the\n\
+                  one that is wrong and share it all.\n\n\
                   fn total(xs: List<Int>) -> Int { var n = 0; for x in xs { n += x }; n }\n\
                   let a = total(prices)   // not the same loop written out twice\n\
                   let b = total(taxes)",

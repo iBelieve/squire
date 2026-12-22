@@ -31,6 +31,7 @@ use crate::ast::{
 };
 use crate::diag::{Diagnostic, Kind};
 use crate::lexer::{Pos, Tok, lex};
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -263,10 +264,16 @@ fn near_copies(code: &[Vec<Code>], code_lines: &CodeLines, min_lines: u32) -> Ve
                 }
                 // The first run ends before the second starts.
                 let a = &a[..a.iter().take_while(|s| s.end < b[0].line).count()];
-                let mut both = Pairing::default();
-                let same = both.same_start(a, b);
-                covered.extend((1..same).map(|n| [(segment, i + n), (other, j + n)]));
-                let Some((both, more_a, more_b)) = both.align(&a[same..], &b[same..], false) else {
+                let both = Pairing::default();
+                let clash = both.clash.clone();
+                let same = both.clone().same_start(a, b);
+                let aligned = both.align(a, b, false);
+                // A later start gives more only if the names paired before
+                // it are in the way.
+                if !clash.get() {
+                    covered.extend((1..same).map(|n| [(segment, i + n), (other, j + n)]));
+                }
+                let Some((both, count_a, count_b)) = aligned else {
                     continue;
                 };
                 let Some(change) = both.change else { continue };
@@ -285,8 +292,8 @@ fn near_copies(code: &[Vec<Code>], code_lines: &CodeLines, min_lines: u32) -> Ve
                     };
                     (run, changed)
                 };
-                let (a, changed_a) = run(segment, i, same + more_a, change.from);
-                let (b, changed_b) = run(other, j, same + more_b, change.to);
+                let (a, changed_a) = run(segment, i, count_a, change.from);
+                let (b, changed_b) = run(other, j, count_b, change.to);
                 let group = Group {
                     runs: vec![a, b],
                     near: true,
@@ -446,6 +453,9 @@ struct Pairing<'a> {
     /// Each local name of the first run and what the second calls it.
     names: Vec<(&'a str, &'a str)>,
     change: Option<Change>,
+    /// Whether a statement was not the same because of the names paired
+    /// before it, in any way that was tried.
+    clash: Rc<Cell<bool>>,
 }
 
 impl<'a> Pairing<'a> {
@@ -456,7 +466,12 @@ impl<'a> Pairing<'a> {
             (Norm::Local(a), Norm::Local(b)) => {
                 let (a, b): (&str, &str) = (a, b);
                 match self.names.iter().find(|n| n.0 == a || n.1 == b) {
-                    Some(&known) => known == (a, b),
+                    Some(&known) => {
+                        if known != (a, b) {
+                            self.clash.set(true);
+                        }
+                        known == (a, b)
+                    }
                     None => {
                         self.names.push((a, b));
                         true
@@ -517,45 +532,80 @@ impl<'a> Pairing<'a> {
     /// of each run it takes. That is as far as they are the same, or if
     /// `whole`, all of both or nothing.
     fn align(mut self, a: &'a [Code], b: &'a [Code], whole: bool) -> Option<(Self, usize, usize)> {
-        let same = self.same_start(a, b);
-        let (rest_a, rest_b) = (&a[same..], &b[same..]);
-        if rest_a.is_empty() && rest_b.is_empty() || self.change.is_some() {
-            let all = rest_a.is_empty() && rest_b.is_empty();
-            return (all || !whole).then_some((self, same, same));
+        // Where a statement pairs new names, and how much was before it.
+        let mut pairs_names = Vec::new();
+        let mut same = 0;
+        while same < a.len().min(b.len()) {
+            let (items, names) = (self.items.len(), self.names.len());
+            if !self.same(&a[same], &b[same]) {
+                break;
+            }
+            if self.names.len() > names {
+                pairs_names.push((same, items, names));
+            }
+            same += 1;
         }
-        let (next_a, next_b) = (rest_a.first(), rest_b.first());
+        let ended = same == a.len() && same == b.len();
+        if ended || self.change.is_some() {
+            return (ended || !whole).then_some((self, same, same));
+        }
         let mut ways = Vec::new();
-        if let (Some(a), Some(b)) = (next_a, next_b)
-            && let Some(both) = self.clone().inside(a, b)
+        if let (Some(next_a), Some(next_b)) = (a.get(same), b.get(same))
+            && let Some(both) = self.clone().inside(next_a, next_b)
         {
-            ways.push(both.align(&rest_a[1..], &rest_b[1..], whole).map(|w| (w, 1, 1)));
+            let at = same + 1;
+            let way = both.align(&a[at..], &b[at..], whole);
+            ways.extend(way.map(|(both, more_a, more_b)| (both, at + more_a, at + more_b)));
         }
-        // A run neither starts nor ends with the statement that differs:
-        // it is the shorter run without it.
-        if !self.items.is_empty() {
-            let lines = |stmt: &Code| (stmt.line, stmt.end);
-            for (from, to) in [(next_a, next_b), (None, next_b), (next_a, None)] {
-                let (skip_a, skip_b) = (from.is_some().into(), to.is_some().into());
-                if skip_a + skip_b == 0 {
-                    continue;
-                }
-                let mut both = self.clone();
-                both.change = Some(Change {
-                    from: from.map(lines),
-                    to: to.map(lines),
-                });
-                let way = both.align(&rest_a[skip_a..], &rest_b[skip_b..], whole);
-                ways.push(way.filter(|w| whole || w.1 > 0).map(|w| (w, skip_a, skip_b)));
+        self.skip(a, b, same, whole, &mut ways);
+        // The statement that differs can look the same as the other's next
+        // one, and pair names wrongly.
+        if self.clash.get() {
+            for (at, items, names) in pairs_names {
+                let mut before = self.clone();
+                before.items.truncate(items);
+                before.names.truncate(names);
+                before.skip(a, b, at, whole, &mut ways);
             }
         }
         // The first of the best.
-        ways.into_iter()
-            .flatten()
-            .rev()
-            .max_by_key(|((both, ..), ..)| both.items.len())
-            .map(|((both, more_a, more_b), skip_a, skip_b)| {
-                (both, same + skip_a + more_a, same + skip_b + more_b)
-            })
+        ways.into_iter().rev().max_by_key(|(both, ..)| both.items.len())
+    }
+
+    /// Add to `ways` those that skip a statement after the first `at` of
+    /// each run, which are compared: one of the first run, of the second
+    /// or of both.
+    fn skip(
+        &self,
+        a: &'a [Code],
+        b: &'a [Code],
+        at: usize,
+        whole: bool,
+        ways: &mut Vec<(Self, usize, usize)>,
+    ) {
+        // A run neither starts nor ends with the statement that differs:
+        // it is the shorter run without it.
+        if self.items.is_empty() {
+            return;
+        }
+        let (next_a, next_b) = (a.get(at), b.get(at));
+        let lines = |stmt: &Code| (stmt.line, stmt.end);
+        for (from, to) in [(next_a, next_b), (None, next_b), (next_a, None)] {
+            if from.is_none() && to.is_none() {
+                continue;
+            }
+            let (at_a, at_b) = (at + usize::from(from.is_some()), at + usize::from(to.is_some()));
+            let mut both = self.clone();
+            both.change = Some(Change {
+                from: from.map(lines),
+                to: to.map(lines),
+            });
+            if let Some((both, more_a, more_b)) = both.align(&a[at_a..], &b[at_b..], whole)
+                && (whole || more_a > 0)
+            {
+                ways.push((both, at_a + more_a, at_b + more_b));
+            }
+        }
     }
 }
 
@@ -1449,6 +1499,46 @@ print(a([1]) + b([2]))
         let found = errors(&source);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].1.contains("(line 15 changed from line 6)"), "{found:?}");
+    }
+
+    #[test]
+    fn names_paired_wrongly_do_not_hide_a_near_copy() {
+        // The first line pairs p with q, but the rest is about p in both.
+        let source = "\
+fn a(p: Int, _q: Int) {
+    print(p)
+    print(1.5)
+    print(true)
+    print(p + 1)
+    print('c')
+    print(p)
+    print([p])
+}
+fn b(p: Int, q: Int) {
+    print(q)
+    print(1.5)
+    print(true)
+    print(p * 2)
+    print('c')
+    print(p)
+    print([p])
+}
+a(p: 1, q: 2)
+b(p: 1, q: 2)
+";
+        let found = errors(source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].1.contains("(line 14 changed from line 5)"), "{found:?}");
+        // The line added looks like the one after it.
+        let body = "    print(true)\n    print(\"a\")\n    print(p)\n    print(r)\n    print([p])\n    print([r, p])\n}\n";
+        let more = body.replace("    print(p)\n", "    print(q)\n    print(p)\n");
+        let source = format!(
+            "fn a(p: Int, r: Int) {{\n{body}fn b(p: Int, r: Int, q: Int) {{\n{more}a(p: 1, r: 2)\nb(p: 1, r: 2, q: 3)\n"
+        );
+        let found = errors(&source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].1.contains("(6 equal code lines"), "{found:?}");
+        assert!(found[0].1.contains("(line 12 added)"), "{found:?}");
     }
 
     #[test]

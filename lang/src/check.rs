@@ -323,7 +323,7 @@ const COLLECTION_CHANGES: &[&str] = &[
 
 /// Their methods that only their other methods call: they could break
 /// what the class keeps true.
-const COLLECTION_OWN: &[&str] = &["Map.entry_of", "Map.place", "Map.rebuild"];
+const COLLECTION_OWN: &[&str] = &["Map.entries", "Map.entry_of", "Map.place", "Map.rebuild"];
 
 /// Whether `name` is a method (or static function) of a Map or a Set.
 fn of_collection(name: &str) -> bool {
