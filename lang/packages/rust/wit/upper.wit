@@ -1,0 +1,10 @@
+package test:upper@0.1.0;
+
+interface upper {
+  /// `text` in capitals; an error if it is empty.
+  upper: func(text: string) -> result<string, string>;
+}
+
+world joined {
+  export upper;
+}
