@@ -69,6 +69,7 @@ instance terminal-shell = shell restart
     files <- store
     http <- terminal-shell-http
     launcher <- kernel
+    power <- kernel
     repl <- lang
     todos <- todo
     zones <- store
@@ -100,6 +101,7 @@ instance ssh-shell = shell restart
     files <- store
     http <- ssh-shell-http
     launcher <- kernel
+    power <- kernel
     repl <- lang
     todos <- todo
     zones <- store

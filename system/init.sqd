@@ -9,6 +9,7 @@
 start terminal {
     give Shells
     give Launcher
+    give Power
     give Zones
 
     allow "example.com"
@@ -25,6 +26,7 @@ start ssh {
     give Listen
     give Shells
     give Launcher
+    give Power
     give Zones
 
     allow "example.com"

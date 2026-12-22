@@ -9,12 +9,14 @@
 //
 // The commands are in files of their own: storage (files.sq, with the
 // shell's place in it in place.sq), components (components.sq), the
-// language's REPL (repl.sq) and other services (services.sq).
+// language's REPL (repl.sq), other services (services.sq) and the machine's
+// power (power.sq).
 use squire:clock/Clock
 use @/args/one
 use @/components/{Program, build, ps, run as run_component, spawn, stop}
 use @/files/{cat, ls, mkdir, mv, revert, rm, versions, write as write_file}
 use @/place/Place
+use @/power/{reboot, shutdown}
 use @/repl/{Conversation, Entered}
 use @/services/{fetch, random, todo_list}
 use terminal/{Edit, Editor, words}
@@ -42,6 +44,8 @@ let HELP = [
     "  squire            the Squire language's REPL (:quit or Ctrl-D to come back)",
     "  squire build FILE.sq [OUT.wasm]   compile a Squire program, for run",
     "  uptime            time since boot",
+    "  shutdown          power the machine off",
+    "  reboot            start the machine again",
     "  todo [add TEXT | done N]   the to-do list, a service written in Squire",
     "storage (paths are relative to the folder you are in):",
     "  ls [PATH]         what is in a folder",
@@ -378,6 +382,8 @@ fn Shell.lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, Str> {
         "random" => random(args),
         "fetch" => await fetch(one(args, "takes one URL")?),
         "uptime" => Ok(["up {hours(Clock.now())}"]),
+        "shutdown" => nothing(shutdown(args)),
+        "reboot" => nothing(reboot(args)),
         "todo" => todo_list(args),
         "ls" => ls(self.place, args),
         "cd" => nothing(self.place.cd(args)),

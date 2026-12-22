@@ -33,8 +33,8 @@
 //! is linked to the first of these that has it:
 //!
 //! 1. The kernel: the console and the clocks for anyone, a device only for
-//!    a driver (its import says which, by ID), and the launcher only for a
-//!    service it is given to.
+//!    a driver (its import says which, by ID), and the launcher and the
+//!    machine's power only for a service they are given to.
 //! 2. Another component of the same service, except for a driver.
 //! 3. The one service that provides it, if it is not restricted, or is
 //!    given.
@@ -57,7 +57,8 @@ use lang::data::{self, Schema, Value};
 use lang::diag::{DATA_FILE, Diagnostic, Kind};
 use lang::module::type_name;
 use squire_runtime::{
-    CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, LINK, TIMER, VIRTIO_DEVICE, VIRTIO_TYPES, WALL_CLOCK,
+    CLOCK, CONSOLE, DEVICE, DEVICE_TYPES, LAUNCHER, LINK, POWER, TIMER, VIRTIO_DEVICE, VIRTIO_TYPES,
+    WALL_CLOCK,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -70,6 +71,9 @@ use wit_parser::{WorldItem, WorldKey};
 
 /// What the kernel provides to every component.
 const KERNEL: [&str; 4] = [CONSOLE, CLOCK, TIMER, WALL_CLOCK];
+
+/// What the kernel provides only to a service it is given to.
+const KERNEL_RESTRICTED: [&str; 2] = [LAUNCHER, POWER];
 
 /// The interface the kernel keeps compiled code through.
 const COMPILE_CACHE: &str = "squire:storage/compile-cache";
@@ -774,7 +778,7 @@ impl<'a> Linker<'a> {
             return Ok(Some("kernel".into()));
         }
         let nothing = || Ok(Some("nothing".into()));
-        if interface == LAUNCHER {
+        if KERNEL_RESTRICTED.contains(&interface) {
             if import.optional && !self.is_given(user[0], interface) {
                 return nothing();
             }
@@ -1399,6 +1403,10 @@ spawn-with ssh system/keys
             error(&[driver(LAUNCHER)], "start shell { give Launcher }")
                 .ends_with("Launcher is restricted, and a driver is given nothing restricted")
         );
+        assert!(
+            error(&[app("shell", &[POWER])], "start shell")
+                .ends_with("Power is restricted: it needs `give Power` under `start shell` in the init file")
+        );
     }
 
     /// A driver uses what services provide, not the insides of its own.
@@ -1589,7 +1597,8 @@ spawn-with ssh system/keys
         capabilities.sort();
         let mut known = [
             &KERNEL[..],
-            &[LAUNCHER, DEVICE, VIRTIO_DEVICE],
+            &KERNEL_RESTRICTED,
+            &[DEVICE, VIRTIO_DEVICE],
             &DEVICE_TYPES,
             &VIRTIO_TYPES,
         ]

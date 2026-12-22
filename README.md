@@ -23,8 +23,8 @@ Components run as native code. What boot needs is compiled when the image is bui
 - **Kernel:** boots on aarch64, on QEMU's `virt` machine and the Raspberry Pi 4 (so far tested in emulation, and showing only its log), runs components on [Wasmtime](https://wasmtime.dev), preempts the ones that never wait, and restarts those that crash if the graph says so.
 - **Drivers:** the serial port, disk, network card and entropy device each have a driver written in Squire. Drivers are untrusted: the kernel owns the DMA memory and queues, and a driver never sees a physical address.
 - **Storage:** an ext4 disk with versioned files, a journal, and separate zones for the system, the user and each app.
-- **Network:** TCP/IP, and a single way out that speaks only TLS, to hosts the configuration allows. Apps use an HTTP service on top of it. The one service the network can reach is SSH, and only if you put a key in the image.
-- **Shell:** a text console for browsing files, fetching web pages, and starting and stopping programs, on the serial port and over SSH.
+- **Network:** TCP/IP, and a single way out that speaks only TLS, to hosts the configuration allows. Apps use an HTTP service on top of it.
+- **Shell:** a text console for browsing files, fetching web pages, starting and stopping programs, and powering the machine off.
 - **The Squire language:** statically typed, with familiar syntax, compiled to WebAssembly GC. It has a REPL, packages, unit tests and a strict checker, and most new components are written in it.
 - **TypeScript:** apps can be written in TypeScript, and share one JavaScript engine.
 
@@ -59,7 +59,7 @@ The first build also builds the JavaScript engine from source, which takes sever
 
 ```sh
 cd kernel
-cargo run --release       # build everything and boot to the shell; quit with Ctrl-A X
+cargo run --release       # build everything and boot to the shell; quit with shutdown, or Ctrl-A X
 ```
 
 Type `help` at the shell to see its commands, or `squire` for the language's REPL. The disk (`target/squire/disk.img`) keeps what you write from one boot to the next. [kernel/README.md](kernel/README.md) has more ways to run the kernel, including on a Raspberry Pi 4.
