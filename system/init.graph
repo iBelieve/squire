@@ -1,9 +1,0 @@
-# What Squire starts at boot, and what only the system can decide: the
-# restricted interfaces and the hosts a service gets. Every other link
-# follows from what the services provide (services/NAME/service) and what
-# their components import: tools/build-image.sh --wire works them all out
-# and writes them to system/boot.graph, which init follows. See
-# tools/mkimage/src/wiring.rs for the rules.
-start shell
-    give launcher zones
-    allow example.com *.example.com wikipedia.org *.wikipedia.org

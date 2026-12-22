@@ -193,7 +193,12 @@ impl Expr {
             }
             Expr::Record(name, fields, None, _) => {
                 let fields = fields.iter().map(|(f, e)| Some((f.clone(), at(e)?)));
-                Expr::Record(name.clone(), fields.collect::<Option<_>>()?, None, OnceCell::new())
+                Expr::Record(
+                    name.clone(),
+                    fields.collect::<Option<_>>()?,
+                    None,
+                    OnceCell::new(),
+                )
             }
             _ => return None,
         })

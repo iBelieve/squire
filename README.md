@@ -113,12 +113,21 @@ provide Todos {
 
 The build generates the interface's WIT from the block ([`wit/gen/squire-todo.wit`](wit/gen/squire-todo.wit), checked in), so a component in any language can import it. A file can also name a hand-written WIT world on its first line instead (`world squire:console/app`), and define a function for each function the world exports.
 
-A program too long for one file is a **package**: a folder with a file named `package`, which names it and the libraries it uses. Its files and folders are its modules, with no line anywhere that lists them, and the whole folder builds to one component:
+Configuration is written in Squire's **data files**, `.sqd`. One is data only, with no code to run, and its schema is an ordinary Squire record, whose fields can have defaults (as they can in any program):
+
+```
+record Service { description: Str = "", provide: List<Provide> = [] }
+record Provide { interface: Str, restricted: Bool = false, per_app: Bool = false }
+```
+
+A line sets a field (`description: "Files on the disk"`), or adds an item to one that is a list (`provide Zones { restricted: true }`): what follows the field's name is the item's first field, and the braces hold the others. An unknown field, a missing one or a value of the wrong type is an error with its line and column. The files the system knows (`service.sqd`, `init.sqd`, `package.sqd`) have their schemas in [`lang/schemas`](lang/schemas); any other can name its own in its first line, a `pub` record of a package in the same repository (`schema acme:backup/Settings`), so that `squire check` can check it. [`lang/src/data.rs`](lang/src/data.rs) has the rules.
+
+A program too long for one file is a **package**: a folder with a manifest, `package.sqd`, which names it and the libraries it uses. Its files and folders are its modules, with no line anywhere that lists them, and the whole folder builds to one component:
 
 ```
 fetch/
-  package          package squire:fetch@0.1.0
-                   library http = ../../lib/http
+  package.sqd      package: "squire:fetch@0.1.0"
+                   library http { path: "../../lib/http" }
   main.sq          the root: what a file on its own would be
   commands/ls.sq   the module commands/ls
 ```
@@ -127,20 +136,24 @@ A file keeps what it defines to itself, but for what it marks `pub`. Another fil
 
 `tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and compiles it with the WebAssembly GC compiler, with glue for each import and export that copies Squire's GC values to and from the component model's canonical ABI ([`lang/src/compile/wit.rs`](lang/src/compile/wit.rs)), to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`), `char` is `Char` and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. The file's top-level code runs as the instance starts, before anything can call it: every such component exports `squire:lifecycle/lifecycle`'s `start` ([`wit/lifecycle.wit`](wit/lifecycle.wit)), which the kernel calls right after it instantiates a component that exports it, and again for each fresh instance a restart makes. An error there fails the start (init's step fails with the message) or ends the restarts, so a driver that cannot set up its device stays stopped rather than restart again and again. `?` works in that top-level code on a `Result` whose `Err` is a `Str`: an `Err` fails the start with its message, so a driver writes `let queue = open()?` and its exports use `queue` directly. A run-time error in an export prints on the console and traps the component, so the kernel restarts it if its graph says so. The interpreter runs the same files the same way ([`lang/src/module.rs`](lang/src/module.rs)) as the reference the compiler is tested against: a test passes every WIT type both ways through each ([`lang/worlds`](lang/worlds)).
 
-**Services wire themselves** when the boot image is built. A service is a folder of components in the image, `services/NAME/`, with its drivers in `drivers/`. Its `service` file ([`services/`](services)) says what it provides, and everything else in the folder is private to it:
+**Services wire themselves** when the boot image is built. A service is a folder of components in the image, `services/NAME/`, with its drivers in `drivers/`. Its `service.sqd` ([`services/`](services)) says what it provides, and everything else in the folder is private to it:
 
 ```
-provides files
-provides zones restricted
-provides egress per app
+description: "Files, versions, labels and zones, in an ext4 file system on the disk"
+
+provide Files
+provide Zones { restricted: true }
+provide CompileCache { restricted: true }
 ```
 
-`restricted` means a service gets it only if the system says so, and `per app` gives each service that uses it an instance of its own. The **init graph** ([`system/init.graph`](system/init.graph)) holds only what the system decides:
+`restricted` means a service gets it only if the system says so, and `per_app` gives each service that uses it an instance of its own. The **init file** ([`system/init.sqd`](system/init.sqd)) holds only what the system decides:
 
 ```
-start shell
-    give launcher zones
-    allow example.com *.example.com wikipedia.org *.wikipedia.org
+start shell {
+    give Launcher
+    give Zones
+    allow "example.com"
+}
 ```
 
 `tools/mkimage` works out every other link from what the components import and export ([`tools/mkimage/src/wiring.rs`](tools/mkimage/src/wiring.rs)) and writes the full graph to [`system/boot.graph`](system/boot.graph), which init follows. That file is checked in, so a review shows each link that changes, and an image build fails if it is out of date (`tools/build-image.sh --wire` writes it again). A build also fails if nothing provides an import, if two services do, if a component uses another service's insides or something restricted it was not given, and if anything outside a `drivers/` folder asks for a device.
@@ -284,7 +297,7 @@ components/  Base components: on-device compiler, pong, the network stack and eg
 drivers/     Drivers, as components: the PL011 UART, virtio entropy, virtio network and virtio disks (today)
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers, the store, HTTP)
 system/      Higher-level OS: init, the composition graphs, the shell, the store and test components (today); file browser, providers (planned)
-services/    What each service provides (NAME/service); its components are still in components/, drivers/, system/ and lang/
+services/    What each service provides (NAME/service.sqd); its components are still in components/, drivers/, system/ and lang/
 apps/        Built-in apps (today: hello and spinner, written in Squire; ping, beat and fetch, in Rust; squire:console components; and ts-hello and ts-greet, in TypeScript)
 lang/        The Squire language: its REPL component (parser, type checker, interpreter, compiler)
 web/         The web REPL: the language component in a browser, served by a Cloudflare Worker

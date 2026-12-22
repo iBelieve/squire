@@ -35,3 +35,8 @@ print(many("x"))
 let ints: Many<Int> = Many {}
 print(ints)
 print(Many { items: [1.5] })
+
+// A field can be named like a keyword.
+record Rule { use: Str, match: Bool = true, for: List<Int> = [] }
+let rule = Rule { use: "x", for: [2] }
+print(rule, rule.use, rule.match, rule.for.len())

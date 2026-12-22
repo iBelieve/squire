@@ -71,6 +71,17 @@ impl Diagnostic {
         }
     }
 
+    /// An error whose code does not come from its message.
+    pub fn coded(kind: Kind, code: &Code, pos: Pos, message: String) -> Diagnostic {
+        Diagnostic {
+            kind,
+            code: code.name,
+            line: pos.line,
+            col: pos.col,
+            message,
+        }
+    }
+
     /// An error that came as text: `type error: line 3: ...`, `syntax
     /// error: ...` or any other (a type error on line 1, where a
     /// component's file names what it is).
@@ -264,6 +275,7 @@ fn contains_words(message: &str, pattern: &str) -> bool {
 pub fn find(name: &str) -> Option<&'static Code> {
     std::iter::once(&SYNTAX)
         .chain(CODES.iter())
+        .chain(std::iter::once(&DATA_FILE))
         .chain(std::iter::once(&OTHER))
         .find(|code| code.name == name)
 }
@@ -272,6 +284,7 @@ pub fn find(name: &str) -> Option<&'static Code> {
 pub fn all() -> impl Iterator<Item = &'static Code> {
     std::iter::once(&SYNTAX)
         .chain(CODES.iter())
+        .chain(std::iter::once(&DATA_FILE))
         .chain(std::iter::once(&OTHER))
 }
 
@@ -297,9 +310,31 @@ pub static OTHER: Code = Code {
     patterns: &[],
 };
 
+/// The code of the errors in data files, which [`crate::data`] finds.
+pub static DATA_FILE: Code = Code {
+    name: "data-file",
+    title: "a data file (.sqd) that is not what its schema says",
+    explain: "A data file holds one record, its schema: each line sets a field, as `field: value`, or\n\
+              adds an item to one that is a List, as `field value`. A field without a default must be\n\
+              set, once, to a value of its type.\n\n\
+              description: \"Files on the disk\"\n\
+              provide Files\n\
+              provide Zones { restricted: true }",
+    patterns: &[],
+};
+
 /// The codes of type errors, most specific first: the first whose pattern
 /// a message contains is its code.
 static CODES: &[Code] = &[
+    Code {
+        name: "field-default",
+        title: "a field's default that cannot be one",
+        explain: "A field's default is a constant of its type: a literal, an enum's case, or a list, tuple or\n\
+                  record of them. Each record made without the field gets one of its own.\n\n\
+                  record Style { size: Int = 12, tags: List<Str> = [] }\n\
+                  Style {}   // Style { size: 12, tags: [] }",
+        patterns: &["the default of", "is made with that default again"],
+    },
     Code {
         name: "duplicate-code",
         title: "the same code in two places",
@@ -326,7 +361,7 @@ static CODES: &[Code] = &[
     Code {
         name: "module-use",
         title: "a use line that names nothing usable, or a name no use line brings",
-        explain: "In a package (a folder with a file named package), a file names what it takes from another:\n\
+        explain: "In a package (a folder with a package.sqd), a file names what it takes from another:\n\
                   use @/commands/ls/run takes the item run of commands/ls.sq: @ is the package's folder. use http/Url\n\
                   takes what a library offers, by the name the manifest gives it. main.sq (lib.sq in a library) is the root: it uses the others, and none\n\
                   uses it. A line naming something the file never uses is an error.",

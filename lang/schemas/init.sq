@@ -1,0 +1,14 @@
+// system/init.sqd: what the system decides, and nothing that follows from
+// the services themselves (tools/mkimage/src/wiring.rs).
+record Init {
+    start: List<Start> = []
+}
+
+/// A service started at boot, which keeps running.
+record Start {
+    service: Str
+    /// The restricted interfaces it can use.
+    give: List<Str> = []
+    /// The hosts its egress lets it reach.
+    allow: List<Str> = []
+}

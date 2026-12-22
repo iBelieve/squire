@@ -32,7 +32,7 @@
 //! squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
 //! squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
 //! squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
-//! squire-mkimage wire [--check] <wit-dir> <init.graph> <services-dir> <boot.graph> [PATH=FILE...]
+//! squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]
 //! ```
 //!
 //! `wit` writes the WIT package of each Squire package file among the files
@@ -44,8 +44,8 @@
 //!
 //! `wire` works out how the services in the image are linked, from what
 //! their components (the `FILE`s at `services/...`, made into components
-//! as `build` does) import and export, the `service` files in
-//! `<services-dir>` and the init graph, and writes the graph init follows
+//! as `build` does) import and export, the `service.sqd` files in
+//! `<services-dir>` and the init file, and writes the graph init follows
 //! at boot to `<boot.graph>`. An import that nothing may provide is an
 //! error. With `--check` it changes nothing and fails if `<boot.graph>` is
 //! not what it would write (`wiring.rs`).
@@ -116,7 +116,7 @@ const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share
        squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
        squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
        squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
-       squire-mkimage wire [--check] <wit-dir> <init.graph> <services-dir> <boot.graph> [PATH=FILE...]";
+       squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]";
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();

@@ -10,8 +10,8 @@
 #   tools/build-image.sh [--wire] [out.img [PATH=FILE...]]
 #
 # The image's services are wired here: tools/mkimage works out each link of
-# system/boot.graph, which init follows at boot, from system/init.graph,
-# services/*/service and what the components import and export. That file
+# system/boot.graph, which init follows at boot, from system/init.sqd,
+# services/*/service.sqd and what the components import and export. That file
 # is checked in, so that a change shows every link it changes; the build
 # fails if it is out of date, and with --wire writes it again.
 #
@@ -119,7 +119,7 @@ squire_files=(
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
-"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.graph" \
+"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.sqd" \
     "$root/services" "$root/system/boot.graph" "${files[@]}" >&2
 if [[ ! -d tools/js/node_modules ]]; then
     npm ci --prefix tools/js --ignore-scripts --no-audit --no-fund >&2

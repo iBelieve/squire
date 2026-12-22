@@ -256,6 +256,45 @@ fn redefinitions_keep_callers_checked() {
 }
 
 #[test]
+fn a_field_s_default_is_a_constant_of_its_type() {
+    for (input, error) in [
+        (
+            "record P { x: Int = f() }",
+            "the default of x is not a constant: a literal, an enum's case, or a list, tuple or record of them",
+        ),
+        (
+            "record P { x: Int = \"a\" }",
+            "the default of x should be Int, not Str",
+        ),
+        (
+            "record P { q: Q = Q {} }; record Q { p: List<P> = [P {}] }",
+            "is made with that default again, without end: give the field a value there",
+        ),
+    ] {
+        let found = one(input);
+        assert!(found.contains(error), "{input}: {found}");
+        let code = crate::diag::classify(crate::diag::Kind::Type, &found).name;
+        assert_eq!(code, "field-default", "{found}");
+    }
+    assert_eq!(
+        one("record P { x: Int = 1, y: Int }; P {}"),
+        "type error: P needs y too (or ..other to copy the rest from another P)"
+    );
+    assert!(one("enum E { A = 1 }").starts_with("syntax error"));
+}
+
+#[test]
+fn only_a_field_is_named_like_a_keyword() {
+    assert_eq!(eval(&["record R { use: Int }; R { use: 1 }.use"])[1], "1 : Int");
+    for input in ["let use: Int = 1", "fn f(use: Int) -> Int { 1 }"] {
+        assert_eq!(
+            one(input),
+            "syntax error: use is a keyword, so only a field can have that name"
+        );
+    }
+}
+
+#[test]
 fn run_time_errors_say_where() {
     assert_eq!(
         one("[1, 2][5]"),

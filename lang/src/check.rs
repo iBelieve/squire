@@ -27,8 +27,8 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, Fields, FnDef, ImplDef, Pattern, Piece, Pos, Stmt, StmtKind, Target, TraitDef,
-    TypeBody, TypeDef, TypeExpr, UnOp,
+    At, BinOp, Block, Callee, Expr, Fields, FnDef, ImplDef, Pattern, Piece, Pos, Stmt, StmtKind, Target,
+    TraitDef, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::builtins;
 use crate::effects::{self, Effects, Why};
@@ -3264,7 +3264,9 @@ impl Checker {
         while !todo.is_empty() {
             let ready = |def: &&Rc<TypeDef>| {
                 let mut made = Vec::new();
-                def.defaults.iter().for_each(|(_, value)| records_in(value, &mut made));
+                def.defaults
+                    .iter()
+                    .for_each(|(_, value)| records_in(value, &mut made));
                 !todo.iter().any(|other| made.contains(&other.name))
             };
             let Some(next) = todo.iter().position(ready) else {
@@ -5107,7 +5109,10 @@ impl Checker {
             None => {
                 // As if they were written here, so that a generic record's
                 // are of this one's type.
-                let left_out = info.defaults.iter().filter(|(f, _)| !fields.iter().any(|(g, _)| f == g));
+                let left_out = info
+                    .defaults
+                    .iter()
+                    .filter(|(f, _)| !fields.iter().any(|(g, _)| f == g));
                 let filled = defaults.get_or_init(|| {
                     left_out
                         .map(|(f, value)| {

@@ -41,13 +41,15 @@
 //! is tested against.
 //!
 //! A program can be a folder of files, its modules, and use libraries:
-//! see [`package`].
+//! see [`package`]. Its records also say what a data file (`.sqd`) holds:
+//! see [`data`].
 
 pub mod abi;
 pub mod ast;
 pub mod builtins;
 pub mod check;
 pub mod compile;
+pub mod data;
 pub mod diag;
 pub mod dupes;
 pub mod effects;

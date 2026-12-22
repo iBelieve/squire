@@ -181,6 +181,17 @@ impl Parser<'_> {
         }
     }
 
+    /// The name of a value, which code has to be able to use: before a
+    /// colon a keyword reads as a name, but that is for fields.
+    fn value_name(&mut self) -> Parsed<Rc<str>> {
+        match self.peek() {
+            Tok::Ident(name) if lexer::keyword(name).is_some() => {
+                Err(self.error(format!("{name} is a keyword, so only a field can have that name")))
+            }
+            _ => self.name(),
+        }
+    }
+
     fn nest(&mut self) -> Parsed<()> {
         self.nesting += 1;
         if self.nesting > MAX_NESTING {
@@ -274,7 +285,7 @@ impl Parser<'_> {
                     self.skip_newlines();
                     return Ok(StmtKind::Unpack(pattern, self.expr()?));
                 }
-                let name = self.name()?;
+                let name = self.value_name()?;
                 let ty = if self.eat(&Tok::Colon) {
                     Some(self.ty()?)
                 } else {
@@ -562,7 +573,7 @@ impl Parser<'_> {
             if own && !named {
                 return Err(self.error("only named functions take own parameters".into()));
             }
-            let name = self.name()?;
+            let name = self.value_name()?;
             if params.iter().any(|p| p.name == name) {
                 return Err(self.error(format!("two parameters named {name}")));
             }
