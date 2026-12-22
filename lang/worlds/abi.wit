@@ -123,6 +123,20 @@ world tester {
   export api;
 }
 
+/// One that a file can do without: each function can say that nothing is
+/// there.
+interface spare {
+  ask: func() -> u32;
+}
+
+/// Another, with another interface's types.
+interface absent {
+  use types.{color};
+
+  paint: func(c: color) -> result<_, string>;
+  clear: func();
+}
+
 interface swapper {
   swap: func();
 }
@@ -155,6 +169,14 @@ world no-id {
 world with-id {
   @external-id("test:gadget")
   import gadget;
+}
+
+/// It says what it can do without.
+world can-do-without {
+  /// Something spare.
+  /// @optional
+  import spare;
+  export ask: func() -> result<u32, string>;
 }
 
 /// Something outside to wait for, on a clock of the tests' own: it moves

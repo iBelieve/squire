@@ -1,5 +1,4 @@
-//! The store: the one component that holds the disk (the storage
-//! milestone).
+//! The store: the one component that holds the disk.
 //!
 //! It is in the `squire:storage/store` world (`wit/storage.wit`): it gets
 //! the console and a block device, which init's graph links to the virtio
@@ -22,6 +21,9 @@ wit_bindgen::generate!({
     world: "squire:storage/store",
     generate_all,
 });
+
+// Without a disk, its calls return errors.
+squire_optional::imports!("squire:block/block-device@0.1.0");
 
 use exports::squire::storage::files::{
     self, Entry, FileInfo, Guest as FilesGuest, GuestFile, GuestFolder, Kind, Version,

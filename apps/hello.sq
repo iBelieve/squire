@@ -1,5 +1,5 @@
-// The first program Squire runs, now written in Squire: a component in
-// the `squire:console/app` world (wit/console.wit).
+// The first program Squire ran: a component in the `squire:console/app`
+// world (wit/console.wit).
 //
 // It greets whoever its arguments name, through the console's `print`
 // import. Its arguments come from the composition graph (`run hello

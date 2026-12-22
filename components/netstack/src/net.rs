@@ -38,10 +38,7 @@ impl<'a, L: Link> Listener<'a, L> {
 impl<L: Link> Drop for Listener<'_, L> {
     fn drop(&mut self) {
         self.0.stack.borrow_mut().listening = false;
-        self.0.round.set(self.0.round.get() + 1);
-        for waker in self.0.waiting.take() {
-            waker.wake();
-        }
+        self.0.wake();
     }
 }
 
@@ -71,16 +68,27 @@ impl<L: Link> Net<L> {
                 self.woken().await;
                 continue;
             }
-            let took = self.stack.borrow_mut().take_arrived()?;
-            let _listener = Listener::new(self);
-            if !took {
-                let idle = self.stack.borrow_mut().idle_ns();
-                L::arrival(&self.stack, idle.min(left).min(LISTEN_NS)).await?;
+            if self.stack.borrow_mut().take_arrived()? {
+                // More may keep coming, so the other calls get a turn.
+                self.wake();
+                yield_now().await;
+                continue;
             }
+            let _listener = Listener::new(self);
+            let idle = self.stack.borrow_mut().idle_ns();
+            L::arrival(&self.stack, idle.min(left).min(LISTEN_NS)).await?;
         }
     }
 
-    /// Wait for the call that listens to stop.
+    /// Let the calls that wait look again.
+    fn wake(&self) {
+        self.round.set(self.round.get() + 1);
+        for waker in self.waiting.take() {
+            waker.wake();
+        }
+    }
+
+    /// Wait until [`wake`](Self::wake).
     async fn woken(&self) {
         let round = self.round.get();
         std::future::poll_fn(|cx| {
@@ -120,6 +128,17 @@ impl<L: Link> Net<L> {
         self.stack.borrow_mut().tcp_receive(handle, max)
     }
 
+    /// Like `tcp_receive`, but of what arrived already, without waiting. It
+    /// takes that in even if a call listens for it, so that a connection the
+    /// peer closed is not taken for a good one. The one that listens learns
+    /// of what came for it when its wait ends, [`LISTEN_NS`] later at most.
+    pub fn tcp_take(&self, handle: SocketHandle, max: usize) -> Result<Option<Vec<u8>>, String> {
+        let arrived = self.stack.borrow_mut().tcp_arrived(handle);
+        self.wake();
+        arrived?;
+        self.stack.borrow_mut().tcp_receive(handle, max)
+    }
+
     /// A datagram and where it came from, after waiting for one.
     pub async fn udp_receive(
         &self,
@@ -128,4 +147,17 @@ impl<L: Link> Net<L> {
         self.until(|stack| stack.udp_ready(handle)).await?;
         self.stack.borrow_mut().udp_receive(handle)
     }
+}
+
+/// Let the other calls run.
+async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut yielded, true) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }

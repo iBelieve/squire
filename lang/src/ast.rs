@@ -40,8 +40,9 @@ pub enum Expr {
     /// the checker notes it (`Int` unless something says otherwise).
     Int(i128, Rc<Cell<Width>>),
     Float(f64),
-    /// `'a'`.
-    Char(char),
+    /// `'a'`, and whether it is a `U8`, not a `Char`: the checker sets that
+    /// where a `U8` is wanted.
+    Char(char, Rc<Cell<bool>>),
     Str(Rc<str>),
     /// `[a, b]`, and whether its items are resources (the checker says).
     List(Vec<At<Expr>>, Rc<Cell<bool>>),
@@ -78,11 +79,24 @@ pub enum Expr {
     Record(Rc<str>, Fields, Option<Box<At<Expr>>>, OnceCell<Fields>),
     /// `x.field`.
     Field(Box<At<Expr>>, Rc<str>),
-    Match(Box<At<Expr>>, Vec<Arm>),
+    Match(Box<At<Expr>>, Vec<Arm>, Form),
     /// `x?`: the value in a `Some` or `Ok`, or return the `None` or `Err`.
     Try(Box<At<Expr>>),
     /// `(a, b)`: a tuple, of two or more values.
     Tuple(Vec<At<Expr>>),
+}
+
+/// How a [`Expr::Match`] is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// `match value { ... }`.
+    Match,
+    /// `if let pattern = value { ... }`: an arm for the pattern, and a `_`
+    /// arm that does nothing.
+    IfLet,
+    /// `if let pattern = value { ... } else ...`: the `_` arm is what comes
+    /// after the `else`.
+    IfLetElse,
 }
 
 /// Values for a record's fields, by name.
@@ -165,10 +179,12 @@ pub enum Piece {
     Code(At<Expr>),
 }
 
-/// `pattern => body`, in a match.
+/// `pattern => body` or `pattern if guard => body`, in a match.
 #[derive(Debug)]
 pub struct Arm {
     pub pattern: Pattern,
+    /// Asked once the pattern fits: if it is false, the next arm is tried.
+    pub guard: Option<At<Expr>>,
     pub body: At<Expr>,
     /// Where its pattern starts.
     pub pos: Pos,
@@ -182,7 +198,10 @@ pub enum Pattern {
     Bind(Rc<str>),
     /// An integer, of whatever integer type is matched.
     Int(i128),
+    /// A character, of a `Char` or a `U8`.
     Char(char),
+    /// `1..5`, `1..=5`, `1..`, `'a'..='z'` and the like.
+    Range(RangePattern),
     Str(Rc<str>),
     Bool(bool),
     /// `Case` or `Case(pattern)`.
@@ -192,6 +211,49 @@ pub enum Pattern {
     Fields(FieldsPattern),
     /// `(a, b)`: a tuple's parts.
     Tuple(Vec<Pattern>),
+    /// `a | b`: what fits any of these, two or more, tried in order. Each
+    /// names the same things, of the same types.
+    Or(Vec<Pattern>),
+}
+
+/// A range of integers, or of characters (by their numbers), in a pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangePattern {
+    /// Whether its ends are characters.
+    pub chars: bool,
+    /// Where it starts: `None` for the least value.
+    pub start: Option<i128>,
+    /// Where it ends: `None` for the greatest value.
+    pub end: Option<i128>,
+    /// Whether it includes its end: written `..=`, not `..`.
+    pub included: bool,
+}
+
+impl RangePattern {
+    /// The last value in it, if it has an end.
+    pub fn last(&self) -> Option<i128> {
+        self.end.map(|end| if self.included { end } else { end - 1 })
+    }
+
+    pub fn contains(&self, n: i128) -> bool {
+        self.start.is_none_or(|start| start <= n) && self.last().is_none_or(|last| n <= last)
+    }
+}
+
+impl fmt::Display for RangePattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let chars = self.chars;
+        let end =
+            |f: &mut fmt::Formatter<'_>, n: Option<i128>| match (n, n.and_then(|n| char::from_u32(n as u32)))
+            {
+                (None, _) => Ok(()),
+                (_, Some(c)) if chars => write!(f, "{c:?}"),
+                (Some(n), _) => write!(f, "{n}"),
+            };
+        end(f, self.start)?;
+        f.write_str(if self.included { "..=" } else { ".." })?;
+        end(f, self.end)
+    }
 }
 
 /// `Name { field: pattern, ... }`, in a pattern.
@@ -251,6 +313,11 @@ impl Expr {
         Expr::Int(n, Rc::new(Cell::new(Width::S64)))
     }
 
+    /// A character literal: a `Char`, unless the checker finds it is a byte.
+    pub fn char(c: char) -> Expr {
+        Expr::Char(c, Rc::new(Cell::new(false)))
+    }
+
     /// Another expression like this one, with nothing of what the checker
     /// noted in it, if it is a constant: a literal, an enum's case, or a
     /// list, tuple or record of them. `None` if it is not, or if a name in
@@ -263,7 +330,7 @@ impl Expr {
             Expr::Bool(b) => Expr::Bool(*b),
             Expr::Int(n, _) => Expr::int(*n),
             Expr::Float(x) => Expr::Float(*x),
-            Expr::Char(c) => Expr::Char(*c),
+            Expr::Char(c, _) => Expr::char(*c),
             Expr::Str(s) => Expr::Str(s.clone()),
             Expr::List(items, _) => Expr::List(all(items)?, Rc::default()),
             Expr::Tuple(items) => Expr::Tuple(all(items)?),
@@ -302,7 +369,7 @@ impl Expr {
             (Expr::Bool(a), Expr::Bool(b)) => a == b,
             (Expr::Int(a, _), Expr::Int(b, _)) => a == b,
             (Expr::Float(a), Expr::Float(b)) => a.to_bits() == b.to_bits(),
-            (Expr::Char(a), Expr::Char(b)) => a == b,
+            (Expr::Char(a, _), Expr::Char(b, _)) => a == b,
             (Expr::Str(a), Expr::Str(b)) | (Expr::Var(a), Expr::Var(b)) => a == b,
             (Expr::List(a, _), Expr::List(b, _)) | (Expr::Tuple(a), Expr::Tuple(b)) => all(a, b),
             (Expr::Unary(a, x), Expr::Unary(b, y)) => a == b && x.same_constant(y),
@@ -345,7 +412,7 @@ impl fmt::Display for Constant<'_> {
                 let point = if text.contains('.') { "" } else { ".0" };
                 write!(f, "{text}{point}")
             }
-            Expr::Char(c) => f.write_str(&crate::value::quote_char(*c)),
+            Expr::Char(c, _) => f.write_str(&crate::value::quote_char(*c)),
             Expr::Str(s) => {
                 f.write_str("\"")?;
                 for part in s.split_inclusive(['{', '}']) {
@@ -451,6 +518,10 @@ pub enum StmtKind {
     /// [`Pattern::Fields`] of names, `_`s, tuples and records, so it always
     /// fits.
     Unpack(Pattern, At<Expr>),
+    /// `let Some(n) = value else { ... }`, inside a block: names what the
+    /// pattern does for the rest of the block. If the value does not fit,
+    /// runs the `else`, which leaves (it returns, breaks or continues).
+    LetElse(At<Pattern>, At<Expr>, Block),
     /// `record`, `class`, `resource` or `enum`.
     Type(Rc<TypeDef>),
     /// `trait Name { ... }`.
@@ -621,6 +692,24 @@ pub enum Target {
     Field(At<Expr>, Rc<str>),
 }
 
+/// The static function of an interface that says whether it is there, which
+/// `available Clock` calls. No WIT name becomes it.
+pub const AVAILABLE: &str = "__available";
+
+/// The static function of an interface that says why it is not there.
+pub const WHY_MISSING: &str = "why_missing";
+
+/// The interface that `expr` asks about, if it is `available Clock`.
+pub fn asks_about(expr: &Expr) -> Option<&Rc<str>> {
+    match expr {
+        Expr::Method(receiver, name, ..) if &**name == AVAILABLE => match &receiver.node {
+            Expr::Var(interface) => Some(interface),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A function: named by a `fn` statement, or a value (`fn(x) { ... }`).
 #[derive(Debug)]
 pub struct FnDef {
@@ -638,6 +727,9 @@ pub struct FnDef {
     /// The parameters it treats alike, `symmetric(a, b)`: a call can give
     /// them in any order, so it need not name them.
     pub symmetric: Vec<Rc<str>>,
+    /// The interfaces that have to be there to call it, `requires Clock`,
+    /// each one that a `use optional` line names.
+    pub requires: Vec<At<Rc<str>>>,
     pub body: Block,
     /// The function's own source text, for `:show`.
     pub source: Rc<str>,
@@ -723,7 +815,8 @@ pub enum TypeExpr {
 }
 
 impl Pattern {
-    /// The names it binds, in order.
+    /// The names it binds, in order (of an [`Pattern::Or`], as its first
+    /// pattern has them).
     pub fn names(&self) -> Vec<&Rc<str>> {
         let mut out = Vec::new();
         self.collect_names(&mut out);
@@ -738,6 +831,7 @@ impl Pattern {
             Pattern::Fields(FieldsPattern { fields, .. }) => {
                 fields.iter().for_each(|(_, p)| p.collect_names(out));
             }
+            Pattern::Or(either) => either[0].collect_names(out),
             _ => {}
         }
     }
@@ -805,6 +899,10 @@ fn walk_stmt<'a>(kind: &'a StmtKind, into_fns: bool, visit: &mut impl FnMut(Node
         StmtKind::Yield(value) | StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) => {
             walk_expr(value, into_fns, visit)
         }
+        StmtKind::LetElse(_, value, otherwise) => {
+            walk_expr(value, into_fns, visit);
+            walk(otherwise, into_fns, visit);
+        }
         StmtKind::Assign(target, _, value) => {
             match target {
                 Target::Var(_) => {}
@@ -841,7 +939,7 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
         | Expr::Bool(_)
         | Expr::Int(..)
         | Expr::Float(_)
-        | Expr::Char(_)
+        | Expr::Char(..)
         | Expr::Str(_)
         | Expr::Var(_) => {}
         Expr::Fn(def) => {
@@ -902,9 +1000,12 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
                 go(base, visit);
             }
         }
-        Expr::Match(scrutinee, arms) => {
+        Expr::Match(scrutinee, arms, _) => {
             go(scrutinee, visit);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    go(guard, visit);
+                }
                 go(&arm.body, visit);
             }
         }

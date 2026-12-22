@@ -16,19 +16,19 @@
 //! same repository). Of one that says neither, it checks the syntax.
 //!
 //! `check` reads a program (top-level code) or a component: a file whose
-//! first lines name a world (`world squire:demo/spinner`), the interfaces
-//! it uses (`use squire:todo/Todos`) or the package it serves, checked
-//! against the WIT files in `--wit` (default `wit`). It prints
-//! every error, a line each (`file:3:9: type error[unused-name]: ...`,
-//! the column counted in characters), or with `--json` one JSON object
-//! a line, and exits with 1 if there were
-//! any (2 if a file could not be read). A `todo()` (code `todo`) is listed
-//! too, but fails the check only in CI (`CI` set: `lang::diag::in_ci`). Each top-level definition shows
-//! its first error (and the unused names and the like found before it);
-//! the checks over a whole file (which calls need `await`, say) run once
-//! it has no other errors, so fixing these can show more. So does the
-//! check for duplicate code (`duplicate-code`): a run of statements, 5
-//! code lines or more, that repeats another.
+//! first lines name a world (`world squire:console/app`), the interfaces it
+//! uses (`use squire:todo/Todos`) or the package it serves, checked against
+//! the WIT files in `--wit` (default `wit`). It prints every error, a line
+//! each (`file:3:9: type error[unused-name]: ...`, the column counted in
+//! characters), or with `--json` one JSON object a line, and exits with 1 if
+//! there were any (2 if a file could not be read). A `todo()` (code `todo`)
+//! is listed too, but fails the check only in CI (`CI` set:
+//! `lang::diag::in_ci`). Each top-level definition shows its first error (and
+//! the unused names and the like found before it); the checks over a whole
+//! file (which calls need `await`, say) run once it has no other errors, so
+//! fixing these can show more. So does the check for duplicate code
+//! (`duplicate-code`): a run of statements, 5 code lines or more, that
+//! repeats another.
 //!
 //! `health` shows how close each file is to the limits the language
 //! fixes: its longest repeat, and each repeat of 3 code lines or more,

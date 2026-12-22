@@ -5,7 +5,7 @@
 // console, the clock and entropy, if it imports them (`links_for`). Nothing
 // else: no storage, no serial port, no launcher.
 use squire:clock/Clock
-use squire:lang/Compiler
+use optional squire:lang/Compiler
 use squire:launch/Launcher
 use @/args/one
 use @/files/{last_name, name_of}
@@ -140,6 +140,9 @@ pub fn build(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     if args[0] != "build" || args.len() < 2 || args.len() > 3 {
         return Err("takes nothing (for the REPL), or build FILE.sq [OUT.wasm]")
     }
+    if !available Compiler {
+        return Err("no Squire compiler: {Compiler.why_missing().message()}")
+    }
     let source = args[1]
     let out = args.get(2).unwrap_or(wasm_name(source))
     match place.open_file(source, false)?.read()?.utf8() {
@@ -161,16 +164,16 @@ fn ms_since(before: U64) -> U64 {
 }
 
 // The links to give a component with `imports`, by the names it gives
-// them: every import, if each is of one of the interfaces in `GIVES`. An
-// error names what else it wants. The interface decides, whatever the
-// component calls it.
+// them: every import of one of the interfaces in `GIVES`. An error names
+// what else it wants, and cannot do without. The interface decides,
+// whatever the component calls it.
 fn links_for(imports: List<ComponentImport>) -> Result<List<Str>, Str> {
-    let others = imports.iter().filter(fn(i) { !GIVES.contains(i.interface) })
+    let others = imports.iter().filter(fn(i) { !i.optional && !GIVES.contains(i.interface) })
     let wants = others.map(fn(i) { short(i.interface) }).to_list()
     if wants.len() > 0 {
         return Err("it wants {wants.join(", ")}, and the shell gives only the console, the clock and entropy")
     }
-    Ok(imports.iter().map(fn(i) { i.name }).to_list())
+    Ok(imports.iter().filter(fn(i) { GIVES.contains(i.interface) }).map(fn(i) { i.name }).to_list())
 }
 
 // `console` for `squire:console/console@0.1.0`.
@@ -210,7 +213,7 @@ let CONSOLE = "squire:console/console@0.1.0"
 let ZONES = "squire:storage/zones@0.1.0"
 
 fn import(name: Str, wants: Str) -> ComponentImport {
-    ComponentImport { name: name, interface: wants }
+    ComponentImport { name: name, interface: wants, optional: false }
 }
 
 test "a component gets the console, the clock and entropy" {
@@ -226,6 +229,13 @@ test "a component that wants anything else is refused" {
     let port = "squire:serial/port@0.1.0"
     let greedy = [import(name: CONSOLE, wants: CONSOLE), import(name: ZONES, wants: ZONES), import(name: port, wants: port)]
     assert_eq(links_for(greedy), Err("it wants zones, port, {why}"))
+}
+
+test "a component starts without what it can do without" {
+    let zones = ComponentImport { name: ZONES, interface: ZONES, optional: true }
+    assert_eq(links_for([import(name: CONSOLE, wants: CONSOLE), zones]), Ok([CONSOLE]))
+    let entropy = "squire:random/entropy@0.1.0"
+    assert_eq(links_for([ComponentImport { name: entropy, interface: entropy, optional: true }]), Ok([entropy]))
 }
 
 test "an instance's name is free and plain" {
@@ -245,7 +255,7 @@ test "a build is saved next to its source" {
 test "a component's error stays on its line, and is cut" {
     assert_eq(end_line("a", Ok(nil)), "a finished")
     assert_eq(end_line("a", Err("x\r\nFiles> ls")), "a failed: x??Files> ls")
-    let long = bytes((0..MAX_ERROR * 2).iter().map(fn(_) { u8('x') }).to_list()).utf8().unwrap_or("")
+    let long = bytes((0..MAX_ERROR * 2).iter().map(fn(_) { 'x' }).to_list()).utf8().unwrap_or("")
     assert_eq(end_line("a", Err(long)).byte_len(), "a failed: ".byte_len() + MAX_ERROR)
 }
 

@@ -1,5 +1,4 @@
-//! Virtio devices with the kernel in charge of DMA (the virtio foundation
-//! milestone).
+//! Virtio devices with the kernel in charge of DMA.
 //!
 //! A virtio device reads and writes memory by physical address: the
 //! addresses in its queues' descriptors. A driver that could write a

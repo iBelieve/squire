@@ -21,8 +21,8 @@
 //! and a swap updates the cache too. Once init names a store
 //! (`keep-compiled`), compiled code is also kept on disk, sealed, and
 //! looked up there before compiling: so a reboot skips compiling what was
-//! compiled before (the storage milestone), and gets the optimized code
-//! straight away if the background compiler got to it.
+//! compiled before, and gets the optimized code straight away if the
+//! background compiler got to it.
 
 use crate::cache::{self, Cache};
 use crate::precompiled::Precompiled;

@@ -414,7 +414,6 @@ fn by_return(stop: Int) -> Int {
         }
         i += 1
     }
-    -1
 }
 by_break(1)
 by_break(9)
@@ -440,4 +439,19 @@ fn look(o: Option<File>) -> Str { match o { Some(f) => f.name, None => "none" } 
     let x = o
     let plain: Option<Int> = o
     print(x == plain)
+}
+---
+// Moving a resource out of a record whose fields are kept in another order
+// leaves the rest as it was: the other file still closes.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+record Entry { on: Bool, size: U8, file: File, at: Int, spare: File, low: S8 }
+fn use_up(own f: File) { print("using {f.name}") }
+{
+    let entry = Entry {
+        on: true, size: 250, file: File { name: "a" }, at: -7, spare: File { name: "b" }, low: -8,
+    }
+    print(entry.on, entry.size, entry.at, entry.low)
+    use_up(entry.file)
+    print("end")
 }

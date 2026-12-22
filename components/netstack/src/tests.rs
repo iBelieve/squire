@@ -78,6 +78,8 @@ struct Network {
     up: bool,
     /// How many more frames the link has room for.
     room: usize,
+    /// Whether frames for nobody keep coming, one each millisecond.
+    noisy: bool,
 }
 
 impl Network {
@@ -105,6 +107,7 @@ impl Network {
             listening: false,
             up: true,
             room: usize::MAX,
+            noisy: false,
         }
     }
 
@@ -154,6 +157,10 @@ impl Link for Network {
 
     fn receive(&mut self) -> Result<Vec<Vec<u8>>, String> {
         self.serve();
+        if self.noisy {
+            self.now_ns += 1_000_000;
+            self.wire.to_client.push(vec![0xff; 60]);
+        }
         Ok(std::mem::take(&mut self.wire.to_client))
     }
 
@@ -619,4 +626,67 @@ fn frames_wait_for_room_on_the_link() {
     assert!(!stack.tcp_established(connection).unwrap());
     stack.link_mut().room = usize::MAX;
     assert!(stack.tcp_established(connection).unwrap());
+}
+
+#[test]
+fn frames_that_keep_coming_do_not_hold_up_the_other_calls() {
+    let mut stack = stack();
+    let silent = stack.udp_bind().unwrap();
+    stack.link_mut().noisy = true;
+    let before = stack.link_mut().now_ns;
+    let net = &stack.0;
+    let now = || net.stack.borrow().now_ns();
+    let first = async {
+        assert!(net.udp_receive(silent).await.unwrap().is_none());
+        now()
+    };
+    let second = async { now() };
+    let done = all::<std::pin::Pin<Box<dyn Future<Output = u64>>>>(vec![Box::pin(first), Box::pin(second)]);
+    assert!(done[0] - before >= WAIT_NS, "the first gave up early: {done:?}");
+    assert!(done[1] - before < WAIT_NS / 5, "the second had to wait: {done:?}");
+}
+
+#[test]
+fn a_closed_connection_is_known_while_another_call_listens() {
+    let mut stack = stack();
+    stack.link_mut().listen();
+    let connection = stack.tcp_connect(SERVER, 7).unwrap();
+    until(|| Ok(stack.tcp_established(connection)?.then_some(())));
+    let silent = stack.udp_bind().unwrap();
+    let net = &stack.0;
+    let mut waits = pin!(net.udp_receive(silent));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(waits.as_mut().poll(&mut cx).is_pending());
+    assert!(net.stack.borrow().listening);
+    assert_eq!(net.tcp_take(connection, 1), Ok(Some(Vec::new())));
+    {
+        let mut stack = net.stack.borrow_mut();
+        let network = stack.link_mut();
+        network.sockets.get_mut::<tcp::Socket>(network.tcp).close();
+    }
+    assert_eq!(net.tcp_take(connection, 1), Ok(None));
+}
+
+#[test]
+fn replies_do_not_pile_up_while_the_link_takes_none() {
+    let mut stack = stack();
+    // The two know each other's addresses after this.
+    let socket = stack.udp_bind().unwrap();
+    stack.udp_send(socket, SERVER, 53, b"abc").unwrap();
+    until(|| stack.udp_receive(socket));
+    stack.link_mut().room = 0;
+    for _ in 0..200 {
+        // To a port nobody has, which the stack answers with an error.
+        let network = stack.link_mut();
+        let server = network.sockets.get_mut::<udp::Socket>(network.udp);
+        server.send_slice(b"abc", (IpAddress::Ipv4(CLIENT), 9)).unwrap();
+        stack.stack().take_arrived().unwrap();
+        stack.stack().poll().unwrap();
+    }
+    let network = stack.link_mut();
+    network.room = usize::MAX;
+    network.wire.to_server.clear();
+    stack.stack().poll().unwrap();
+    let sent = stack.link_mut().wire.to_server.len();
+    assert!((1..=33).contains(&sent), "sent {sent}");
 }
