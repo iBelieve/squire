@@ -1,0 +1,3 @@
+package: "test:geometry@0.1.0"
+
+library text { path: "../text" }

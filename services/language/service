@@ -1,4 +1,0 @@
-# The Squire language: its REPL, an interpreter that imports nothing, so
-# code typed into it can only compute, and its compiler.
-provides repl
-provides compiler
