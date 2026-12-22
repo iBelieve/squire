@@ -261,7 +261,7 @@ impl Size {
             }
             Expr::Str(_) => self.add(CALL),
             Expr::List(items, _) | Expr::Tuple(items) => {
-                self.add(MAKE)?;
+                self.add(MAKE + items.len() as u32)?;
                 self.all(items)
             }
             Expr::Await(x) => self.expr(x),
@@ -306,8 +306,11 @@ impl Size {
                 self.expr(receiver)?;
                 self.all(args)
             }
-            Expr::Record(_, fields, base, _) => {
-                self.add(MAKE)?;
+            Expr::Record(_, fields, base, defaults) => {
+                // The fields left out are code here too.
+                let defaults = defaults.get().into_iter().flatten();
+                self.add(MAKE + fields.len() as u32 + defaults.clone().count() as u32)?;
+                self.all(defaults.map(|(_, value)| value))?;
                 self.all(fields.iter().map(|(_, value)| value))?;
                 self.all(base.as_deref())
             }
