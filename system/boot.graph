@@ -17,6 +17,11 @@ instance store = store restart
     console <- kernel
 keep-compiled store
 
+component pl011 = services/shell/drivers/pl011.wasm
+instance pl011 = pl011 restart
+    console <- kernel
+    device <- kernel uart
+
 component virtio-rng = services/random/drivers/virtio-rng.wasm
 instance virtio-rng = virtio-rng restart
     console <- kernel
@@ -49,11 +54,6 @@ instance lang = lang restart
 component todo = services/todo/todo.wasm
 instance todo = todo restart
     console <- kernel
-
-component pl011 = services/shell/drivers/pl011.wasm
-instance pl011 = pl011 restart
-    console <- kernel
-    device <- kernel uart
 
 component shell = services/shell/shell.wasm
 instance shell = shell

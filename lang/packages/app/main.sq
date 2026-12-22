@@ -4,7 +4,7 @@
 use test:abi/Host
 use @/shapes/{Shape, Named, describe as describe_shape, area}
 use @/shapes/round/Circle
-use @/counts/{next, Tally, limits}
+use @/counts/{next, times, Tally, limits}
 use geometry/{Point, origin, Corner as Bend, middle}
 use text/{shout, Padded}
 
@@ -29,6 +29,7 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     print(shout("hi"), Padded { text: "x", width: 3 }.show(), Host.echo_char('q'))
     print(Circle.new(9).name(), shapes_of([Square(1), Round(Circle.new(1))]))
     print(shapes_of, name_of(Square(1)))
+    print(times([p, origin, p]), Set.from([p, p].iter()).len())
     match args.get(1) {
         Some(text) => Err(shout(text)),
         None => Ok(nil),

@@ -1208,7 +1208,8 @@ impl Names<'_, '_> {
     fn receiver(&mut self, name: &mut Rc<str>) {
         let a_type = self.modules.scopes[self.file].contains_key(name)
             || self.modules.interfaces.contains_key(&**name)
-            || crate::check::BUILT_IN_TYPES.contains(&&**name);
+            || crate::check::BUILT_IN_TYPES.contains(&&**name)
+            || crate::check::COLLECTIONS.contains(&&**name);
         match a_type && !self.is_local(name) {
             true => self.global(name),
             false => self.value(name),
@@ -2309,6 +2310,23 @@ mod tests {
             found.ends_with("a/None is already a case of Option: pick another name"),
             "{found}"
         );
+        for (def, says) in [
+            ("record Map { x: Int }", "a/Map is built in: pick another name"),
+            (
+                "record None { x: Int }",
+                "a/None is a case of Option: pick another name",
+            ),
+            (
+                "trait Hash { fn h(self) -> Int }",
+                "a/Hash is built in: pick another name",
+            ),
+        ] {
+            let found = one(
+                "use @/a/f\nprint(f())",
+                &format!("pub fn f() -> Int {{ 1 }}\n{def}"),
+            );
+            assert!(found.ends_with(says), "{found}");
+        }
         // Two items of one name, whatever else has it.
         let main = format!("use @/a/E\nuse @/b/On\nuse @/c/On\nprint(On.new(), E.new())\n{RUN}");
         let on = "pub record On { x: Int }\npub fn On.new() -> On { On { x: 1 } }\n";

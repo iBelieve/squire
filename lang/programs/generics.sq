@@ -96,13 +96,13 @@ record Labeled<T> { label: Str, value: T }
 }
 print("after")
 ---
-// A type can ask traits of its type arguments: every Map's keys have
+// A type can ask traits of its type arguments: every Table's keys have
 // Key, and its methods can count on that without saying so.
 trait Key { fn key(self) -> Int }
 impl Key for Int { fn key(self) -> Int { self } }
 impl Key for Str { fn key(self) -> Int { self.byte_len() } }
-record Map<K: Key, V> { keys: List<K>, values: List<V> }
-fn Map<K, V>.get(self, key: K) -> Option<V> {
+record Table<K: Key, V> { keys: List<K>, values: List<V> }
+fn Table<K, V>.get(self, key: K) -> Option<V> {
     for i in 0..self.keys.len() {
         if self.keys[i].key() == key.key() {
             return Some(self.values[i])
@@ -110,19 +110,19 @@ fn Map<K, V>.get(self, key: K) -> Option<V> {
     }
     None
 }
-fn Map<K, V>.with(self, key: K, value: V) -> Map<K, V> {
+fn Table<K, V>.with(self, key: K, value: V) -> Table<K, V> {
     var keys = self.keys.slice(0, self.keys.len())
     var values = self.values.slice(0, self.values.len())
     keys.push(key)
     values.push(value)
-    Map { keys: keys, values: values }
+    Table { keys: keys, values: values }
 }
-fn total<K, V>(m: Map<K, V>) -> Int { m.keys.iter().map(fn(k) { k.key() }).sum() }
-let m = Map { keys: [1, 2], values: ["one", "two"] }.with(3, "three")
+fn total<K, V>(m: Table<K, V>) -> Int { m.keys.iter().map(fn(k) { k.key() }).sum() }
+let m = Table { keys: [1, 2], values: ["one", "two"] }.with(3, "three")
 print(m.get(2))
 print(m.get(5))
 print(total(m))
-let n: Map<Str, Bool> = Map { keys: [], values: [] }
+let n: Table<Str, Bool> = Table { keys: [], values: [] }
 print(n.with("abc", true).get("xyz"))
 ---
 // Types holding each other with fixed type arguments.
