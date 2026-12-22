@@ -17,7 +17,7 @@ fn panic(info: &PanicInfo) -> ! {
     // SAFETY: this never returns, and IRQs are off.
     unsafe { crate::output::emergency_print(format_args!("\nkernel panic: {info}\n")) };
     if POWER_OFF.load(Ordering::Relaxed) {
-        crate::psci::system_off();
+        crate::power::apply(squire_runtime::PowerChange::Off);
     }
     // SAFETY: as above.
     unsafe { crate::network::run_after_panic() };

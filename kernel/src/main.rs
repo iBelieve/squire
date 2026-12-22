@@ -33,8 +33,10 @@
 //! The first three need a Raspberry Pi 4.
 //!
 //! The power button (QEMU's `system_powerdown`) powers the machine off once
-//! the work in the background is done: once what the kernel optimized is
-//! on disk, so that the next boot finds it there.
+//! what the kernel has compiled is on disk, so that the next boot finds it
+//! there. It does not wait for code that is still being optimized, or for
+//! any component. A component linked to `squire:power/power`, as the shell
+//! is, can ask for the same, or for a restart.
 //!
 //! Words after a lone `--` are arguments for init: the composition graphs to
 //! follow, if not the default `system/boot.graph`.
@@ -59,6 +61,7 @@ mod mmu;
 mod network;
 mod panic;
 mod pcie;
+mod power;
 mod power_button;
 mod psci;
 mod restart;
@@ -72,7 +75,9 @@ mod window;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::arch::global_asm;
+use spin::Once;
 use squire_kernel::{bootimage::BootImage, cmdline, machine, machine::Machine};
+use squire_runtime::PowerChange;
 use squire_sched::{Handle, Scheduler};
 
 global_asm!(include_str!("boot.s"));
@@ -104,9 +109,9 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     println!();
     println!("hello from squire");
 
-    psci::init(machine.psci);
+    power::init(&machine);
     let exit_after = cmdline::get(machine.bootargs, "test-exit-after");
-    panic::power_off_on_panic(exit_after.is_some() && psci::available());
+    panic::power_off_on_panic(exit_after.is_some() && power::available());
     let exit_after: Option<u64> = exit_after.map(|s| s.parse().expect("bad test-exit-after"));
 
     for ram in machine.ram.as_slice() {
@@ -154,7 +159,6 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     gic::init(machine.gic.as_ref().expect("the device tree has no GICv2"));
     rtc::init(machine.rtc.as_ref());
     power_button::init(machine.power_button.as_ref());
-    restart::init(machine.power_manager.as_ref());
     let watchdog = cmdline::get(machine.bootargs, "watchdog").map(|seconds| match seconds {
         "" => restart::MAX_SECONDS,
         n => n.parse().expect("bad watchdog"),
@@ -201,12 +205,14 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     let hang_after = cmdline::get(machine.bootargs, "test-hang-after");
     let hang_after: Option<u64> = hang_after.map(|s| s.parse().expect("bad test-hang-after"));
     let handle = scheduler.handle();
+    handle.spawn(change_power_when_asked(handle.clone(), exit_after));
     scheduler.handle().spawn(async move {
         if let Some(boot) = boot
             && let Err(e) = boot.await
         {
             panic!("running the boot image failed: {e:?}");
         }
+        INIT_FINISHED.call_once(|| Counts::now(&handle));
         if let Some(seconds) = hang_after {
             handle.sleep(seconds * 1_000_000_000).await;
             println!("hanging, as test-hang-after says");
@@ -215,55 +221,83 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
                 arch::wait_for_interrupt();
             }
         }
-        if exit_after.is_some() || power_button::present() {
-            power_off_when_done(handle, exit_after).await;
-        }
-        // Stay alive, so the scheduler keeps idling when nothing else runs.
-        core::future::pending::<()>().await;
     });
     scheduler.run();
     unreachable!("the kernel's own task never finishes");
 }
 
-/// How often the kernel looks at the power button, and, once it is
-/// pressed, whether the work in the background is done.
+/// What the timer has done so far.
+struct Counts {
+    ns: u64,
+    ticks: u64,
+    preemptions: u64,
+}
+
+impl Counts {
+    fn now(scheduler: &Handle) -> Counts {
+        Counts {
+            ns: scheduler.now_ns(),
+            ticks: timer::ticks(),
+            preemptions: squire_runtime::preemptions(),
+        }
+    }
+}
+
+/// The counts when init had finished, once it has.
+static INIT_FINISHED: Once<Counts> = Once::new();
+
+/// How often the kernel looks at the power button and for requests, and,
+/// once there is one, whether compiled code is saved.
 const POWER_POLL_NS: u64 = 100_000_000;
 
-/// The kernel's own task, once init has finished: power off once the power
-/// button was pressed and the work in the background is done (compiled
-/// code optimized and on disk), or, with `test-exit-after`, `exit_after`
-/// seconds from now at the latest, while the instances that init spawned
-/// keep running. In a test run it prints what the timer did meanwhile.
-/// Without either, the kernel prints nothing once init has finished: the
-/// console is the shell's.
-async fn power_off_when_done(scheduler: Handle, exit_after: Option<u64>) {
-    let (start_ns, start_ticks) = (scheduler.now_ns(), timer::ticks());
-    let start_preemptions = squire_runtime::preemptions();
-    let deadline = exit_after.map(|seconds| start_ns + seconds * 1_000_000_000);
-    let mut pressed = false;
-    loop {
+/// The longest that compiled code gets to be saved in once the machine is to
+/// power off or restart: the disk may have stopped answering.
+const SAVE_LIMIT_NS: u64 = 30_000_000_000;
+
+/// The kernel's own task: power off or restart once that was asked for (with
+/// the power button, or by a component) and compiled code is saved, or, with
+/// `test-exit-after`, power off `exit_after` seconds after init has finished
+/// at the latest. Whatever else runs is cut off. In a test run it prints
+/// what the timer did since init finished. Until then, the kernel prints
+/// nothing once init has finished: the console is the shell's.
+async fn change_power_when_asked(scheduler: Handle, exit_after: Option<u64>) {
+    let mut save_deadline = None;
+    let change = loop {
         scheduler.sleep(POWER_POLL_NS).await;
-        if !pressed && power_button::pressed() {
-            pressed = true;
-            println!("power button: powering off once the work in the background is done");
+        if power_button::pressed() {
+            power::request(PowerChange::Off);
+            println!("power button: powering off once compiled code is saved");
         }
-        if pressed && squire_runtime::background_idle() {
-            break;
+        let now = scheduler.now_ns();
+        if let Some(change) = power::requested() {
+            let deadline = *save_deadline.get_or_insert(now + SAVE_LIMIT_NS);
+            if squire_runtime::compiled_code_is_saved() {
+                break change;
+            }
+            if now >= deadline {
+                println!("giving up on saving compiled code");
+                break change;
+            }
         }
-        if deadline.is_some_and(|deadline| scheduler.now_ns() >= deadline) {
-            break;
+        if let (Some(seconds), Some(start)) = (exit_after, INIT_FINISHED.get())
+            && now >= start.ns + seconds * 1_000_000_000
+        {
+            break PowerChange::Off;
         }
-    }
+    };
     if exit_after.is_some() {
-        println!(
-            "ran {}s after init ({} timer interrupts, {} preemptions)",
-            (scheduler.now_ns() - start_ns) / 1_000_000_000,
-            timer::ticks() - start_ticks,
-            squire_runtime::preemptions() - start_preemptions,
-        );
-        println!("test run complete, powering off");
+        if let Some(start) = INIT_FINISHED.get() {
+            let end = Counts::now(&scheduler);
+            println!(
+                "ran {}s after init ({} timer interrupts, {} preemptions)",
+                (end.ns - start.ns) / 1_000_000_000,
+                end.ticks - start.ticks,
+                end.preemptions - start.preemptions,
+            );
+        }
+        println!("test run complete, {}", change.doing());
     } else {
-        println!("powering off");
+        println!("{}", change.doing());
     }
-    psci::system_off();
+    power::apply(change)
 }

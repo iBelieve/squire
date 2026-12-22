@@ -43,11 +43,15 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
+- Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
 
-## The Raspberry Pi 4's SD card (`drivers/pi-sd-card`)
+## Raspberry Pi
 
-- Let Squire's partition fill the card. It has the size of the image it came in, 256 MiB.
-- Use a card that is put in after the driver started. It only looks once.
-- Run the card's clock at more than 25 MHz, and have the controller move the data (DMA) with the kernel in charge of the memory. The driver copies every byte now.
+- Ethernet: receive multicast. The controller drops it now, which IPv6 and finding machines by name (mDNS) need.
+- The log over the network: say who may read it and restart the machine. With `log-to-network` and `restart-from-network`, anyone on the same network can.
+- Keep the end of the log over a restart. After a crash or a hang it is lost, unless `tools/pi-log.py` was running.
+- SD card: let Squire's partition fill the card. It has the size of the image it came in, 256 MiB.
+- SD card: use a card that is put in after the driver started. It only looks once.
+- SD card: run the card's clock at more than 25 MHz, and have the controller move the data (DMA) with the kernel in charge of the memory. The driver copies every byte now.
 - Keep what is typed on a USB keyboard while the shell waits for the card. The keyboard's driver only listens when it is asked, so keys typed right after a `write` can get lost.
-- Try a transfer again when it fails. A bad contact can spoil one now and then.
+- SD card: try a transfer again when it fails. A bad contact can spoil one now and then.

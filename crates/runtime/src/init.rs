@@ -55,6 +55,7 @@ mod bindings {
             "../../wit/usb.wit",
             "../../wit/nic.wit",
             "../../wit/launch.wit",
+            "../../wit/power.wit",
             "../../wit/init.wit",
         ],
         world: "squire:init/init",

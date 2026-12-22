@@ -98,6 +98,7 @@ mod capabilities {
             "../../wit/usb.wit",
             "../../wit/nic.wit",
             "../../wit/launch.wit",
+            "../../wit/power.wit",
             "../../wit/init.wit",
         ],
         world: "squire:init/capabilities",
@@ -149,9 +150,34 @@ pub trait Platform: squire_sched::Clock {
     /// `squire:clock/wall-clock`.
     fn unix_time(&self) -> u64;
 
+    /// Make `change` once [`compiled_code_is_saved`], for the instance `asker`
+    /// (`squire:power/power`), or say why the machine cannot. By default it
+    /// cannot.
+    fn change_power(&self, _asker: &str, _change: PowerChange) -> Result<(), &'static str> {
+        Err("there is no machine to power off or restart")
+    }
+
     /// The devices that init can link drivers to. None by default.
     fn devices(&self) -> &'static [&'static devices::Device] {
         &[]
+    }
+}
+
+/// What can happen to the machine's power.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerChange {
+    Off,
+    /// Off, and on again.
+    Restart,
+}
+
+impl PowerChange {
+    /// What the log calls making the change.
+    pub fn doing(self) -> &'static str {
+        match self {
+            PowerChange::Off => "powering off",
+            PowerChange::Restart => "restarting",
+        }
     }
 }
 
@@ -189,6 +215,9 @@ pub const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
 
 /// The launcher interface, which the kernel provides.
 pub const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
+
+/// The power interface, which the kernel provides.
+pub const POWER: &str = "squire:power/power@0.1.0";
 
 /// What a component can ask about its own links (`wit/link.wit`): the kernel
 /// gives it to each one that imports it.
@@ -272,32 +301,32 @@ pub fn preemptions() -> u64 {
     PREEMPTIONS.load(Ordering::Relaxed)
 }
 
-/// Tasks at work in the background: the background compiler, optimizing
-/// what started, and the task that keeps compiled code on disk.
-static BACKGROUND_TASKS: AtomicUsize = AtomicUsize::new(0);
+/// Tasks that are writing compiled code to disk.
+static SAVE_TASKS: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether no work is left in the background: nothing waits to be
-/// optimized or to go to disk. The kernel waits for this before it powers
-/// off (its power button), so that the next boot finds on disk what this
-/// one compiled.
-pub fn background_idle() -> bool {
-    BACKGROUND_TASKS.load(Ordering::Acquire) == 0
+/// Whether no compiled code waits to go to disk. The kernel waits for this
+/// before it powers off, so that the next boot finds on disk what this one
+/// compiled. It does not wait for the background compiler: code that is not
+/// optimized yet works too, and the next boot can optimize it.
+pub fn compiled_code_is_saved() -> bool {
+    SAVE_TASKS.load(Ordering::Acquire) == 0
 }
 
-/// A background task, counted in [`background_idle`] from when it is made,
-/// before the task is spawned, until it is dropped, when the task ends.
-pub(crate) struct BackgroundTask(());
+/// A task that writes compiled code to disk, counted in
+/// [`compiled_code_is_saved`] from when it is made, before the task is
+/// spawned, until it is dropped, when the task ends.
+pub(crate) struct SaveTask(());
 
-impl BackgroundTask {
-    pub(crate) fn start() -> BackgroundTask {
-        BACKGROUND_TASKS.fetch_add(1, Ordering::AcqRel);
-        BackgroundTask(())
+impl SaveTask {
+    pub(crate) fn start() -> SaveTask {
+        SAVE_TASKS.fetch_add(1, Ordering::AcqRel);
+        SaveTask(())
     }
 }
 
-impl Drop for BackgroundTask {
+impl Drop for SaveTask {
     fn drop(&mut self) {
-        BACKGROUND_TASKS.fetch_sub(1, Ordering::AcqRel);
+        SAVE_TASKS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -455,6 +484,24 @@ impl capabilities::squire::clock::wall_clock::Host for Guest {
     }
 }
 
+impl capabilities::squire::power::power::Host for Guest {
+    fn off(&mut self) -> Result<Result<(), String>> {
+        Ok(self.change_power(PowerChange::Off))
+    }
+
+    fn restart(&mut self) -> Result<Result<(), String>> {
+        Ok(self.change_power(PowerChange::Restart))
+    }
+}
+
+impl Guest {
+    fn change_power(&self, change: PowerChange) -> Result<(), String> {
+        self.platform
+            .change_power(&self.name, change)
+            .map_err(String::from)
+    }
+}
+
 impl<T> capabilities::squire::clock::timer::HostWithStore<T> for HasSelf<Guest> {
     /// A trap past [`MAX_TIMERS`] waits at once: each is a timer in the
     /// kernel's heap, outside the guest's memory limit.
@@ -484,7 +531,7 @@ impl<T> capabilities::squire::clock::timer::HostWithStore<T> for HasSelf<Guest> 
 /// implementation of it in `linker`. An error if the kernel does not provide
 /// it, or only with a device.
 fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Result<()> {
-    use capabilities::squire::{clock, launch};
+    use capabilities::squire::{clock, launch, power};
     let linker = &mut linker.instance(name)?;
     match interface {
         CONSOLE => console::squire::console::console::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
@@ -492,6 +539,7 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
         TIMER => clock::timer::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         WALL_CLOCK => clock::wall_clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         LAUNCHER => launch::launcher::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        POWER => power::power::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         DEVICE | VIRTIO_DEVICE | USB_HOST | NETWORK_CARD => {
             bail!("the kernel provides {interface} only with a device")
         }

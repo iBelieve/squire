@@ -49,7 +49,8 @@
 #   reports the trap the instruction raised.
 # - bare: a machine with no network card and no disk. Init leaves their
 #   drivers out, the shell starts all the same, and `fetch` and `ls` say what
-#   is missing.
+#   is missing. Then `reboot` starts the machine again, and `shutdown` powers
+#   it off.
 #
 # Init and the services boot.graph starts come precompiled in the boot image
 # (Cranelift's code, compiled on the host); everything else is compiled on
@@ -59,8 +60,8 @@
 # the start.
 #
 # When a machine is through, the test presses its power button (QMP's
-# system_powerdown), and the kernel powers off as soon as the work in the
-# background is done: what it optimized is on disk. It also powers off on
+# system_powerdown), and the kernel powers off as soon as the code it
+# has compiled is on disk. It also powers off on
 # panic, and by itself after `test-exit-after` seconds, which is only a
 # limit. After QEMU powers off, e2fsck checks the disk (and, with
 # SQUIRE_TEST_MOUNT=1 and sudo, Linux mounts the shell machine's and checks
@@ -244,7 +245,7 @@ wait_for_match() {
 }
 
 # Press the machine's power button through QEMU's QMP socket: the kernel
-# powers off once the work in the background is done. If that fails, the
+# powers off once compiled code is saved. If that fails, the
 # kernel still powers off after `test-exit-after`, only later.
 press_power_button() {
     python3 - "$typing/qmp.sock" <<'PY' >/dev/null || echo "could not press the power button (QMP)" >&2
@@ -427,9 +428,11 @@ demos_typist() {
     press_power_button
 }
 
-# On the tests' machine there is nothing to type.
+# On the tests' machine there is nothing to type. The kernel does not wait
+# for the background compiler before it powers off, so this does.
 tests_typist() {
     wait_for_match "^wasm: init failed: " || return 0
+    wait_for_match "^wasm: optimized [^ ]+ in the background in [0-9]+ ms" || return 0
     touch "$typing/done"
     press_power_button
 }
@@ -442,8 +445,16 @@ bare_typist() {
     wait_for_line "ls: there is no storage" || return 0
     printf 'random 8\r'
     wait_for_match "^[0-9a-f]{16}\$" || return 0
+    printf 'reboot now\r'
+    wait_for_line "reboot: takes no arguments" || return 0
+    # They work before init has finished too, but the test looks for its end.
+    wait_for_line "wasm: init finished" || return 0
+    printf 'reboot\r'
+    wait_for_line "Squire shell. Type help for the commands." 2 || return 0
+    wait_for_line "wasm: init finished" 2 || return 0
+    printf 'shutdown\r'
+    wait_for_line "shell: powering off once compiled code is saved" || return 0
     touch "$typing/done"
-    press_power_button
 }
 
 # The second boot's typing: the file saved in the first boot is there, and
@@ -455,6 +466,8 @@ second_typist() {
     printf 'cd apps\r'
     printf 'run hello.wasm again\r'
     wait_for_line "hello finished" || return 0
+    # Init still starts the TypeScript apps meanwhile.
+    wait_for_line "wasm: init finished" || return 0
     touch "$typing/done"
     press_power_button
 }
@@ -551,7 +564,7 @@ expected_boot=(
     "[virtio-blk] virtio-blk driver ready: 256 MiB"
     "[init] started virtio-blk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
     "wasm: store ("
-    "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel"
+    "[init] started store (restarts if it traps): block-device <- virtio-blk or pi-sd-card, console <- kernel"
     "wasm: keeping compiled components on disk, through store"
     # The serial driver, written in Squire, sets the UART up as it starts:
     # its top-level code, which the kernel runs before init's step is done.
@@ -578,7 +591,7 @@ expected_boot=(
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
     "wasm: shell ("
-    "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng or pi-rng, files <- store, http <- shell-http, keyboard <- usb-keyboard, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
+    "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng or pi-rng, files <- store, http <- shell-http, keyboard <- usb-keyboard, launcher <- kernel, port <- pl011, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "[init] spawned shell"
 )
 
@@ -912,7 +925,7 @@ first_boot() {
         -netdev "user,id=testnet" -device "virtio-net-device,netdev=testnet"
     check_disk
     expect_in_order "${expected_boot[@]}" "$@" \
-        "power button: powering off once the work in the background is done" "ran " "test run complete"
+        "power button: powering off once compiled code is saved" "ran " "test run complete"
     serial=$(tr -d '\r' <"$log")
     grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 code\)" <<<"$serial" ||
         fail "expected the native compiler"
@@ -922,7 +935,7 @@ first_boot() {
     has_line "[store] opened the disk (256 MiB)" || fail "expected the store to open the disk"
     has_line "Squire shell. Type help for the commands." || fail "expected the shell's greeting"
     # How long the kernel ran after init: until the test pressed the power
-    # button and the work in the background was done.
+    # button and compiled code was saved.
     ran=$(sed -nE 's/^ran ([0-9]+)s after init \([0-9]+ timer interrupts, [0-9]+ preemptions\)$/\1/p' <<<"$serial")
     [[ -n "$ran" ]] || fail "expected how long the kernel ran after init in its last line"
     ((ran < seconds)) || fail "the kernel ran all ${seconds}s after init: the power button did not power it off"
@@ -1019,7 +1032,7 @@ shell_machine() {
         "wasm: hello (" \
         "[hello] hello, again!" \
         "hello finished" \
-        "power button: powering off once the work in the background is done" \
+        "power button: powering off once compiled code is saved" \
         "test run complete"
     serial=$(tr -d '\r' <"$log")
     check_precompiled
@@ -1151,15 +1164,22 @@ bare_machine() {
     serial=$(tr -d '\r' <"$log")
     for want in \
         "[init] left out virtio-blk: the machine has no virtio-blk" \
-        "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel" \
+        "[init] left out pi-sd-card: the machine has no sd-card" \
+        "[init] started store (restarts if it traps): block-device <- virtio-blk or pi-sd-card, console <- kernel" \
         "[init] left out virtio-net: the machine has no virtio-net" \
         "[init] left out usb-keyboard: the machine has no usb" \
         "[init] shell-egress finished" \
         "[init] spawned shell" \
         "wasm: init finished"; do
-        has_line "$want" || fail "expected \"$want\""
+        has_line "$want" 2 || fail "expected \"$want\" in both boots"
     done
+    expect_in_order "hello from squire" \
+        "shell: restarting once compiled code is saved" "test run complete, restarting" \
+        "hello from squire" \
+        "shell: powering off once compiled code is saved" "test run complete, powering off"
     check_failures ""
+    ran=$(sed -nE 's/^ran ([0-9]+)s after init .*/\1/p' <<<"$serial" | tail -n 1)
+    ((ran < seconds)) || fail "the kernel ran all ${seconds}s after init: shutdown did not power it off"
 }
 
 # Boot the machines at the same time, and show what each did when it is done.
@@ -1184,5 +1204,5 @@ PASS: on four machines at once, the kernel booted, with init and the services pr
 - shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing and found the saved file.
 - demos: ping called pong over both kinds of link, and two endless spinners made progress while the shell answered.
 - tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, and traps in Winch's code reached Wasmtime.
-- bare: with no network card and no disk, the shell started, and said what was missing.
+- bare: with no network card and no disk, the shell started, said what was missing, restarted the machine and powered it off.
 PASS
