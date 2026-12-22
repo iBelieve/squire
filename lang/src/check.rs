@@ -6686,7 +6686,7 @@ impl Checker {
                     builtin.usage()
                 ));
             }
-            self.arrange(name, &None, args)?;
+            self.arrange(name, &builtins::slots(name), args)?;
             let args = &args.given;
             *chosen.borrow_mut() = Callee::Builtin;
             let mut tys = vec![receiver_ty];
@@ -6843,7 +6843,7 @@ impl Checker {
         let defined = self.scheme_of(name).is_some();
         let slots = match defined {
             true => self.slots_of(name),
-            false => None,
+            false => builtins::slots(name),
         };
         let known = defined
             || self.case_type(name).is_some()

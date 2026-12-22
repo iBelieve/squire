@@ -104,7 +104,7 @@ fn Editor.edit(self, code: Int, after_cr: Bool) -> Edit {
 
 // Take the last `n` characters back.
 fn Editor.rub_out(self, n: Int) -> Edit {
-    self.line = self.line.byte_slice(0..self.line.byte_len() - n)
+    self.line = self.line.byte_slice(start: 0, end: self.line.byte_len() - n)
     if n == 0 { Nothing } else { Echo((0..n).iter().map(fn(_) { RUB_OUT }).to_list().join("")) }
 }
 
@@ -155,5 +155,5 @@ test "a line has a limit" {
     let editor = Editor()
     let long = (0..MAX_LINE + 10).iter().map(fn(_) { "x" }).to_list().join("")
     assert_eq(feed_all(editor, bytes(long)).len(), MAX_LINE)
-    assert_eq(feed_all(editor, bytes("\r")), [Enter(long.byte_slice(0..MAX_LINE))])
+    assert_eq(feed_all(editor, bytes("\r")), [Enter(long.byte_slice(start: 0, end: MAX_LINE))])
 }

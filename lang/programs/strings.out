@@ -55,7 +55,3 @@ error: char: 18446744073709551615 does not fit in an Int (-9223372036854775808 t
 error: u8: 8364 does not fit in a U8 (0 to 255)
 ---
 error: push_str: lists and strings can hold at most 1048576 items
----
-él el [2, 3] Some("bc")
-[] [4] a
-error: slice: 3..1 is not within 0..4

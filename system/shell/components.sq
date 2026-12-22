@@ -102,7 +102,7 @@ fn start(place: Place, args: List<Str>) -> Result<(Instance, Str, Str), Str> {
 // The arguments of the instance `name`'s `run`: its name, then what follows
 // the file in `args`.
 fn argv(name: Str, args: List<Str>) -> List<Str> {
-    [name] + args.slice(1..args.len())
+    [name] + args.slice(start: 1, end: args.len())
 }
 
 pub fn stop(spawned: Spawned, args: List<Str>) -> Result<List<Str>, Str> {
@@ -199,7 +199,7 @@ fn instance_name(file: Str, taken: List<Str>) -> Str {
 }
 
 fn without(name: Str, ending: Str) -> Str {
-    if name.ends_with(ending) { name.byte_slice(0..name.byte_len() - ending.byte_len()) } else { name }
+    if name.ends_with(ending) { name.byte_slice(start: 0, end: name.byte_len() - ending.byte_len()) } else { name }
 }
 
 fn plain_char(c: Char) -> Char {

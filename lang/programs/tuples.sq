@@ -27,7 +27,7 @@ print(pairs.iter().map(fn(p) { p.1 }).to_list())
 print(pairs.iter().filter(fn(p) { p.0 % 2 == 1 }).to_list())
 print(pairs.contains((2, "two")), pairs.contains((2, "dos")))
 print(pairs.iter().reduce(0, fn(total, p) { total + p.0 }))
-print(pairs.slice(1..3))
+print(pairs.slice(start: 1, end: 3))
 ---
 // let takes a tuple apart into names; _ skips a part. At the top level
 // the names are globals.

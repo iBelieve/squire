@@ -67,7 +67,7 @@ pub fn Volume<D>.inode(self, number: Int) -> Result<Inode, Str> {
     let offset = index * layout.inode_size
     let block = self.blocks.block(table + offset / layout.block_size)?
     let start = offset % layout.block_size
-    Inode.parse(number, block.slice(start..start + layout.inode_size), layout.block_size)
+    Inode.parse(number, block.slice(start, end: start + layout.inode_size), layout.block_size)
 }
 
 /// What is at `path`, names with `/` between, from the root folder; None if
@@ -179,7 +179,7 @@ pub fn Volume<D>.read(self, file: Inode, start: Int, count: Int) -> Result<Bytes
         data.push_bytes(match run.start {
             Some(from) => {
                 let read = self.blocks.read(start: from, count: (skipped + taken + size - 1) / size)?
-                if skipped == 0 && read.len() == taken { read } else { read.slice(skipped..skipped + taken) }
+                if skipped == 0 && read.len() == taken { read } else { read.slice(start: skipped, end: skipped + taken) }
             }
             None => bytes(taken),
         })
@@ -197,7 +197,7 @@ pub fn Volume<D>.link_target(self, link: Inode) -> Result<Str, Str> {
         self.read(link, start: 0, count: min(link.size, self.superblock.block_size))?
     } else if link.size < link.map.len() {
         // A short one is where the extents would be.
-        link.map.slice(0..link.size)
+        link.map.slice(start: 0, end: link.size)
     } else {
         return Err("the file system is damaged: a link makes no sense")
     }

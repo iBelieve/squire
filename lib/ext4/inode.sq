@@ -71,9 +71,9 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, St
         links: links,
         size: int(size),
         modified: int(raw.u32_le(0x10).signed()) + later,
-        map: raw.slice(0x28..0x64),
+        map: raw.slice(start: 0x28, end: 0x64),
         has_extents: raw.u32_le(0x20) & HAS_EXTENTS != 0,
-        attributes: raw.slice(fields..raw.len()),
+        attributes: raw.slice(start: fields, end: raw.len()),
         attribute_block: int(raw.u32_le(0x68)) | int(raw.u16_le(0x76)) << 32,
     })
 }

@@ -73,7 +73,7 @@ fn Bytes.chunks(self, n: Int) -> Iter<Bytes> {
     var at = 0
     while at < all.len() {
         let end = if n < all.len() - at { at + n } else { all.len() }
-        yield all.slice(at..end)
+        yield all.slice(start: at, end: end)
         at = end
     }
 }
@@ -705,7 +705,7 @@ fn Str.byte_find(self, part: Str) -> Option<Int> {
 // and char_at.
 fn Str.find(self, part: Str) -> Option<Int> {
     match self.byte_find(part) {
-        Some(at) => Some(self.byte_slice(0..at).char_len())
+        Some(at) => Some(self.byte_slice(start: 0, end: at).char_len())
         None => None
     }
 }
@@ -726,7 +726,7 @@ fn Str.replace(self, from: Str, to: Str) -> Str {
     while !done {
         match self.byte_find_from(from, at) {
             Some(found) => {
-                out.push(self.byte_slice(at..found))
+                out.push(self.byte_slice(start: at, end: found))
                 out.push(to)
                 at = found + from.byte_len()
             }
@@ -735,7 +735,7 @@ fn Str.replace(self, from: Str, to: Str) -> Str {
             }
         }
     }
-    out.push(self.byte_slice(at..self.byte_len()))
+    out.push(self.byte_slice(start: at, end: self.byte_len()))
     out.to_str()
 }
 
@@ -746,7 +746,7 @@ fn Str.trim_start(self) -> Str {
     while start < self.byte_len() && self.byte_at(start).is_ascii_whitespace() {
         start += 1
     }
-    self.byte_slice(start..self.byte_len())
+    self.byte_slice(start: start, end: self.byte_len())
 }
 
 // The string without ASCII whitespace at its end.
@@ -755,7 +755,7 @@ fn Str.trim_end(self) -> Str {
     while end > 0 && self.byte_at(end - 1).is_ascii_whitespace() {
         end -= 1
     }
-    self.byte_slice(0..end)
+    self.byte_slice(start: 0, end: end)
 }
 
 // The string without ASCII whitespace at either end.
@@ -775,7 +775,7 @@ fn Str.lines(self) -> List<Str> {
             if end > start && self.byte_at(end - 1) == u8('\r') {
                 end -= 1
             }
-            out.push(self.byte_slice(start..end))
+            out.push(self.byte_slice(start: start, end: end))
             start = i + 1
         }
         i += 1
@@ -785,7 +785,7 @@ fn Str.lines(self) -> List<Str> {
         if self.byte_at(end - 1) == u8('\r') {
             end -= 1
         }
-        out.push(self.byte_slice(start..end))
+        out.push(self.byte_slice(start: start, end: end))
     }
     out
 }

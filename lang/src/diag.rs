@@ -348,7 +348,7 @@ static CODES: &[Code] = &[
                   a call names them. It names an optional one (which has a default) too, and may name any\n\
                   other. Arguments go in the order of the parameters. A variable with the parameter's own\n\
                   name is name enough. If swapping them changes nothing, say so where the function is defined,\n\
-                  with symmetric. Function values and built-ins have no names for their arguments.\n\n\
+                  with symmetric. Function values, and most built-ins, have no names for their arguments.\n\n\
                   fn copy(from: Str, to: Str, retries: Int = 3) { ... }\n\
                   copy(from: \"a\", to: \"b\")\n\
                   copy(from, to, retries: 5)   // with variables from and to\n\
@@ -803,7 +803,7 @@ static CODES: &[Code] = &[
         name: "string-units",
         title: "a string length or index without saying bytes or characters",
         explain: "A Str is UTF-8. Say which unit: s.byte_len() or s.char_len(), s.byte_at(i) or\n\
-                  s.char_at(i), s.byte_slice(a..b) or s.substring(a..b).",
+                  s.char_at(i), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b).",
         patterns: &["a string counts in bytes or in characters"],
     },
     Code {
