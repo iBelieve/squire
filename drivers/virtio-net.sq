@@ -41,8 +41,7 @@ let MIN_FRAME = 14
 // A buffer holds a header and the largest frame.
 let BUFFER = u32(HEADER + MAX_FRAME)
 
-// The longest `receive` waits, whatever it is asked, and the longest
-// `send` waits for a buffer.
+// The longest `arrival` waits, whatever it is asked.
 let MAX_WAIT_NS = u64(100_000_000)
 
 // The card's queues: queue 0 receives, queue 1 transmits.
@@ -56,6 +55,12 @@ let mac_address = read_mac()
 // them, or is done with them and they wait in its queue for `free_buffer`.
 var allocated = 0
 
+// Frames that `arrival` took from the card, for the next `receive`.
+var held: List<Bytes> = []
+
+// Whether an `arrival` is waiting.
+var is_waiting = false
+
 for _ in 0..QUEUE_SIZE {
     give_for_receiving(Dma.allocate(BUFFER)?)
 }
@@ -66,28 +71,40 @@ provide squire:ethernet/Link {
         Ok(mac_address)
     }
 
-    fn send(frame: Bytes) -> Result<Nil, Str> {
+    fn send(frame: Bytes) -> Result<Bool, Str> {
         let size = frame.len()
         if size < MIN_FRAME || size > MAX_FRAME {
             return Err("a frame is {MIN_FRAME} to {MAX_FRAME} bytes, not {size}")
         }
-        let buffer = free_buffer()?
-        // The kernel made the buffer all zeros and nothing writes its
-        // first bytes, so the header is there already.
-        buffer.write(u32(HEADER), frame)
-        let _ = transmitting.submit([Part { buffer: buffer, len: u32(HEADER + size), device_writes: false }])
-        Ok(nil)
+        match free_buffer()? {
+            Some(buffer) => {
+                // The kernel made the buffer all zeros and nothing writes
+                // its first bytes, so the header is there already.
+                buffer.write(u32(HEADER), frame)
+                let _ = transmitting.submit([Part { buffer: buffer, len: u32(HEADER + size), device_writes: false }])
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
-    fn receive(timeout_ns: U64) -> Result<List<Bytes>, Str> {
-        let frames = arrived()
-        if frames.len() > 0 {
-            return Ok(frames)
+    fn receive() -> Result<List<Bytes>, Str> {
+        Ok(replace(held, []) + arrived())
+    }
+
+    fn arrival(timeout_ns: U64) -> Result<Nil, Str> {
+        // The kernel takes one wait at a time. There is another only if a
+        // caller went while it waited, and then not for long.
+        if !is_waiting && held.len() == 0 {
+            is_waiting = true
+            let first = await receiving.wait_up_to(min(timeout_ns, MAX_WAIT_NS))
+            is_waiting = false
+            match first {
+                Some(used) => { held = held + frame_in(used) }
+                None => {}
+            }
         }
-        match receiving.wait_up_to(min(timeout_ns, MAX_WAIT_NS)) {
-            Some(used) => Ok(frame_in(used) + arrived()),
-            None => Ok([]),
-        }
+        Ok(nil)
     }
 }
 
@@ -113,20 +130,17 @@ fn mac_text() -> Str {
 }
 
 // A buffer to send a frame in: one the card is done with, or a new one, or
-// if it has all there may be, the next it is done with.
-fn free_buffer() -> Result<Buffer, Str> {
+// none if the card has all there may be.
+fn free_buffer() -> Result<Option<Buffer>, Str> {
     if let Some(used) = transmitting.poll() {
-        return Ok(buffer_of(used))
+        return Ok(Some(buffer_of(used)))
     }
-    if allocated < QUEUE_SIZE {
-        let buffer = Dma.allocate(BUFFER)?
-        allocated += 1
-        return Ok(buffer)
+    if allocated == QUEUE_SIZE {
+        return Ok(None)
     }
-    match transmitting.wait_up_to(MAX_WAIT_NS) {
-        Some(used) => Ok(buffer_of(used)),
-        None => Err("the network card is not sending"),
-    }
+    let buffer = Dma.allocate(BUFFER)?
+    allocated += 1
+    Ok(Some(buffer))
 }
 
 // The buffer of a chain: the driver submits them one buffer long.
@@ -140,11 +154,17 @@ fn buffer_of(own used: Used) -> Buffer {
 // it back, and a flood of frames would keep a call here for good.
 fn arrived() -> List<Bytes> {
     var frames = []
-    for _ in 0..QUEUE_SIZE {
-        let Some(used) = receiving.poll() else { return frames }
+    for used in filled().take(QUEUE_SIZE) {
         frames = frames + frame_in(used)
     }
     frames
+}
+
+// The receive buffers the card has filled, as long as there are any.
+fn filled() -> Iter<Used> {
+    while let Some(used) = receiving.poll() {
+        yield used
+    }
 }
 
 // The frame in a receive buffer the card filled, if it holds one, and the

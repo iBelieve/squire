@@ -32,7 +32,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Order tuples and records with `<`, and sort by them.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.
-- Pass resources to generic functions.
+- Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.
+- Implement traits for generic types that hold a resource, such as `Box<File>`.
+- Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
 
@@ -41,3 +43,16 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
+- Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
+
+## Raspberry Pi 4
+
+- Run the TypeScript apps. The boot image for the board leaves them out: they are more than half of its size, and the firmware gives up on a file that takes longer than 30 seconds to load over the network.
+
+## The shell and SSH
+
+- Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
+- Restart the SSH server if it traps. It stays stopped now.
+- Copy files over SSH, with `scp` and `sftp`.
+- Compile a program that one login runs without holding up the shells of the others.
+- Release versions of the SSH library, `sunset`: it is pinned to a commit that its author has not merged.

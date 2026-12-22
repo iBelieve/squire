@@ -4,9 +4,9 @@
 # It is the same kernel that runs in QEMU's `virt` machine, but its boot
 # image is compressed, and without the TypeScript apps; and the Raspberry Pi
 # has its RAM, UART and interrupt controller elsewhere, no virtio devices, a
-# screen, and firmware that cannot power it off. (QEMU does not run the real
-# firmware: it loads the files itself and answers the kernel's requests for
-# a framebuffer.) Init must follow system/boot.graph to its end, leaving out
+# screen, and no PSCI: a power manager turns it off. (QEMU does not run the
+# real firmware: it loads the files itself and answers the kernel's requests
+# for a framebuffer.) Init must follow system/boot.graph to its end, leaving out
 # the drivers of the devices it does not have, the shell must greet, and the
 # timer must tick; and the screen must show the same lines as the serial
 # console.
@@ -44,11 +44,12 @@ mcopy -i "$work/card.img@@1M" ::/kernel8.img ::/squire.img.gz ::/bcm2711-rpi-4-b
 "$root/target/pi/qemu-system-aarch64" -machine raspi4b -display none -monitor none \
     -global bcm2835-fb.xres=1920 -global bcm2835-fb.yres=1080 \
     -dtb "$work/bcm2711-rpi-4-b.dtb" -kernel "$work/kernel8.img" -initrd "$work/squire.img.gz" \
-    -append "test-exit-after=2" -serial "file:$log" \
+    -append "test-exit-after=2" -no-shutdown -serial "file:$log" \
     -qmp "unix:$work/qmp.sock,server=on,wait=off" </dev/null &
 qemu=$!
 
-# The kernel cannot power the machine off, so it halts, and this stops QEMU.
+# With -no-shutdown, QEMU stays when the machine is off, for the screen to be
+# read.
 finished="test run complete, powering off"
 for ((i = 0; i < timeout_s * 10; i++)); do
     if grep -qF -e "$finished" -e "kernel panic" "$log"; then
@@ -82,4 +83,18 @@ echo >>"$work/expected"
 sleep 1
 "$root/tools/read-screen.py" "$work/qmp.sock" >"$work/screen" || fail "could not read the screen"
 diff "$work/expected" "$work/screen" >&2 || fail "the screen (>) does not show the end of the log (<)"
+python3 - "$work/qmp.sock" <<'PY' || fail "the kernel did not power the machine off"
+import json, socket, sys
+
+qmp = socket.socket(socket.AF_UNIX)
+qmp.connect(sys.argv[1])
+replies = qmp.makefile("rw")
+replies.readline()  # QEMU's greeting
+for command in ("qmp_capabilities", "query-status"):
+    replies.write(json.dumps({"execute": command}) + "\n")
+    replies.flush()
+    while "return" not in (reply := json.loads(replies.readline())):
+        pass
+sys.exit(reply["return"]["status"] != "shutdown")
+PY
 echo "PASS: booted on an emulated Raspberry Pi 4 (serial log: $log)"

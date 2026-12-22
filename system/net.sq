@@ -2,11 +2,11 @@ package squire:net@0.1.0
 
 /// TCP and UDP over IPv4, as the network stack serves them.
 ///
-/// The stack serves all its callers, one call at a time. So no call holds
-/// it for long: a call that waits for the network waits a slice of time
-/// (50 ms) at most, and returns empty-handed if nothing came; the caller
-/// calls again until its own deadline. Errors are messages, as for the
-/// network driver's `squire:ethernet/Link` (system/ethernet.sq).
+/// The stack serves all its callers, and takes other calls while one waits
+/// for the network: those are async. Each waits a second at most, and
+/// returns empty-handed if nothing came; the caller calls again until its
+/// own deadline. Errors are messages, as for the network driver's
+/// `squire:ethernet/Link` (system/ethernet.sq).
 interface Sockets {
     /// An IPv4 address, `a.b.c.d`.
     record Ipv4Address { a: U8, b: U8, c: U8, d: U8 }
@@ -21,28 +21,30 @@ interface Sockets {
     }
 
     /// The stack's settings, once DHCP gave it some: none if it has none
-    /// yet, after waiting a slice for them.
-    fn current_settings() -> Result<Option<Settings>, Str>
+    /// yet, after waiting for them.
+    async fn current_settings() -> Result<Option<Settings>, Str>
 
     /// A TCP connection. Dropping it closes it.
     resource TcpConnection
 
-    /// Whether it is established, after waiting a slice for it. An error
-    /// if it never will be: refused, reset, or timed out.
-    fn TcpConnection.established(self) -> Result<Bool, Str>
+    /// Whether it is established, after waiting for it. An error if it
+    /// never will be: refused, reset, or timed out.
+    async fn TcpConnection.established(self) -> Result<Bool, Str>
 
-    /// Queue `bytes` to send, and return how many fit: none if there was
-    /// no room, after waiting a slice for some.
+    /// Queue `bytes` to send, without waiting, and return how many fit.
     fn TcpConnection.send(self, bytes: Bytes) -> Result<U32, Str>
 
-    /// Up to `max` bytes that arrived, after waiting a slice for some
-    /// (empty if none came). None once the peer has closed its side and
-    /// every byte it sent has been read.
-    fn TcpConnection.receive(self, max: U32) -> Result<Option<Bytes>, Str>
+    /// Whether `send` has room for some bytes, or fails, after waiting for
+    /// it.
+    async fn TcpConnection.has_room(self) -> Result<Bool, Str>
 
-    /// Whether `receive` has something to return now, bytes or the end,
-    /// without waiting for it.
-    fn TcpConnection.arrived(self) -> Result<Bool, Str>
+    /// Up to `max` bytes that arrived, after waiting for some (empty if
+    /// none came). None once the peer has closed its side and every byte it
+    /// sent has been read.
+    async fn TcpConnection.receive(self, max: U32) -> Result<Option<Bytes>, Str>
+
+    /// Like `receive`, but without waiting.
+    fn TcpConnection.take(self, max: U32) -> Result<Option<Bytes>, Str>
 
     /// Close the sending side, once everything queued is sent.
     fn TcpConnection.close(self) -> Result<Nil, Str>
@@ -64,11 +66,49 @@ interface Sockets {
     /// Send `data` to `address` on `port`.
     fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str>
 
-    /// A datagram that arrived, after waiting a slice for one.
-    fn UdpSocket.receive_from(self) -> Result<Option<Datagram>, Str>
+    /// A datagram that arrived, after waiting for one.
+    async fn UdpSocket.receive_from(self) -> Result<Option<Datagram>, Str>
 
     /// A UDP socket on a fresh local port.
     fn udp_bind() -> Result<UdpSocket, Str>
+}
+
+/// TCP connections from outside, as the network stack serves them. Its calls
+/// wait as those of `Sockets` do. Whoever has it can take connections, but
+/// not make any.
+interface Listen {
+    /// A port that takes connections. Dropping it resets those not accepted
+    /// yet.
+    resource Listener
+
+    /// A connection that came in, after waiting for one.
+    async fn Listener.accept(self) -> Result<Option<Accepted>, Str>
+
+    /// Take connections on `port`, which nothing else listens on.
+    fn tcp_listen(port: U16) -> Result<Listener, Str>
+
+    /// A TCP connection from outside. Dropping it closes it. It ends when
+    /// the peer has not been heard from for 30 seconds; one that is only
+    /// quiet is asked every 10 whether it is there.
+    resource Accepted
+
+    /// Who it is from: `192.0.2.1:50000`.
+    fn Accepted.peer(self) -> Result<Str, Str>
+
+    /// Queue `bytes` to send, without waiting, and return how many fit.
+    fn Accepted.send(self, bytes: Bytes) -> Result<U32, Str>
+
+    /// Whether `send` has room for some bytes, or fails, after waiting for
+    /// it.
+    async fn Accepted.has_room(self) -> Result<Bool, Str>
+
+    /// Up to `max` bytes that arrived, after waiting for some (empty if
+    /// none came). None once the peer has closed its side and every byte it
+    /// sent has been read.
+    async fn Accepted.receive(self, max: U32) -> Result<Option<Bytes>, Str>
+
+    /// Close the sending side, once everything queued is sent.
+    fn Accepted.close(self) -> Result<Nil, Str>
 }
 
 /// The one way out: TLS connections to the hosts a component was granted,
@@ -82,20 +122,21 @@ interface Sockets {
 /// leaves the machine.
 interface Egress {
     /// A TLS connection to a host. Dropping it tells the host we are done,
-    /// as `close` does.
+    /// as `close` does. An app can use several at once, but each by one
+    /// call at a time: another is an error.
     resource Connection
 
     /// Send all of `bytes`, in 30 seconds at most: send much in pieces. If it
     /// fails, nothing more can be sent, but what the host answered before
     /// can still be read. An error too if the host is not granted
     /// any more for what the client knows by now.
-    fn Connection.write(self, bytes: Bytes) -> Result<Nil, Str>
+    async fn Connection.write(self, bytes: Bytes) -> Result<Nil, Str>
 
     /// The next bytes from the host, waiting for them. None at the end:
     /// once the host has closed the connection properly (TLS's
     /// `close_notify`). An error if it closed it any other way, since what
     /// came may have been cut short.
-    fn Connection.read(self) -> Result<Option<Bytes>, Str>
+    async fn Connection.read(self) -> Result<Option<Bytes>, Str>
 
     /// Whether the connection is open and has nothing to read, without
     /// waiting. A client that kept it for later asks before it uses it
@@ -108,7 +149,7 @@ interface Egress {
     /// Connect to `host` on `port` with TLS, and check that it is `host`
     /// (its certificate, from a root egress trusts). An error if the host is
     /// not granted, cannot be found or reached, or is not who it says.
-    fn connect(host: Str, port: U16) -> Result<Connection, Str>
+    async fn connect(host: Str, port: U16) -> Result<Connection, Str>
 }
 
 /// HTTP for apps: what most need of the network. Each client gets an
@@ -147,7 +188,8 @@ interface Http {
     record Head { status: U16, reason: Str, headers: List<(Str, Str)> }
 
     /// A response whose body still comes. Dropping it before its end closes
-    /// the connection. An app has 8 at most: each has a connection.
+    /// the connection. An app can have 8 requests under way at most, of any
+    /// kind: each has a connection.
     resource Incoming
 
     fn Incoming.head(self) -> Head
@@ -155,29 +197,29 @@ interface Http {
     /// The next bytes of the body, as soon as some come, and none at its
     /// end. An error if none come for half a minute, or the body stops too
     /// soon. Do not leave it unread for long: the server may give up.
-    fn Incoming.read(self) -> Result<Option<Bytes>, Str>
+    async fn Incoming.read(self) -> Result<Option<Bytes>, Str>
 
     /// Send `request`, as `send` does, but return once the response's head
     /// is there: for a body that comes bit by bit, or is long.
-    fn stream(request: Request) -> Result<Incoming, Str>
+    async fn stream(request: Request) -> Result<Incoming, Str>
 
     /// Send `request`: a `Post` or `Patch` once, others maybe a second time
     /// if the connection closed before an answer came. A response with an
     /// error's status is a response; an error is a bad request, a host that
     /// is not granted or not reached, or an answer that is not HTTP, stops
     /// too soon or takes more than a minute, sending the request included.
-    fn send(request: Request) -> Result<Response, Str>
+    async fn send(request: Request) -> Result<Response, Str>
 
     /// `send` with one method, for most requests: `Http.get(url)`, or with
     /// headers, `Http.get(url, headers: [("Accept", "text/html")])`. The
     /// library `http` has some ready, such as `Header.content_type(Json)`.
-    fn get(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str>
+    async fn get(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 
-    fn post(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str>
+    async fn post(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 
-    fn put(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str>
+    async fn put(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 
-    fn patch(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str>
+    async fn patch(url: Str, body: Bytes, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 
-    fn delete(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str>
+    async fn delete(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str>
 }
