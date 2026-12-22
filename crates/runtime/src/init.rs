@@ -147,11 +147,15 @@ pub(crate) async fn run(
 }
 
 fn too_many_components<T>() -> Result<T, String> {
-    Err(format!("too many handles to components (at most {MAX_COMPONENT_HANDLES})"))
+    Err(format!(
+        "too many handles to components (at most {MAX_COMPONENT_HANDLES})"
+    ))
 }
 
 fn too_many_instances<T>() -> Result<T, String> {
-    Err(format!("too many handles to instances (at most {MAX_INSTANCE_HANDLES})"))
+    Err(format!(
+        "too many handles to instances (at most {MAX_INSTANCE_HANDLES})"
+    ))
 }
 
 impl kernel::Host for Init {

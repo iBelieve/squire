@@ -58,7 +58,7 @@
 use crate::ast::{Args, At, Block, Constant, Expr, FnDef, Holds, StmtKind, TypeBody, TypeDef, TypeExpr};
 use crate::lexer::{Tok, Token, lex};
 use crate::module::{Package, Use, field_name, type_name};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -76,6 +76,8 @@ pub struct Exports {
     docs: HashMap<String, String>,
     /// The line of each block's type and each block.
     lines: HashMap<String, u32>,
+    /// The functions that contracts say are async: `Todos.add`.
+    waits: HashSet<String>,
     /// Where the rewrite changed the length of a line: see [`Shift`].
     pub shifts: Vec<Shift>,
 }
@@ -487,6 +489,29 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             let token = &tokens[j];
             match &token.tok {
                 Tok::Newline | Tok::Semi => {
+                    j += 1;
+                    continue;
+                }
+                Tok::Ident(word) if &**word == "async" && tokens[j + 1].tok == Tok::Fn => {
+                    if !matches!(block.kind, Kind::Contract) {
+                        return err(
+                            token.line,
+                            "whether a function here can wait follows from its code: write fn, without async (only an interface block, which has no code, says it)",
+                        );
+                    }
+                    let named = |t: &Token| match &t.tok {
+                        Tok::Ident(name) => name.to_string(),
+                        _ => String::new(),
+                    };
+                    let mut full = named(&tokens[j + 2]);
+                    if tokens[j + 3].tok == Tok::Dot {
+                        full = format!("{full}.{}", named(&tokens[j + 4]));
+                    } else {
+                        full = format!("{name}.{full}");
+                    }
+                    exports.waits.insert(full);
+                    // As long, so that columns stay.
+                    edits.push((token.pos, token.pos + word.len(), " ".repeat(word.len())));
                     j += 1;
                     continue;
                 }
@@ -1514,7 +1539,13 @@ pub fn wit(
                 out.push('\n');
             }
             let served = iface.served();
-            let suspending = |f: &str| served && suspends(f);
+            let suspending = |f: &str| {
+                if served {
+                    suspends(f)
+                } else {
+                    exports.waits.contains(f)
+                }
+            };
             contract.type_def(&mut out, ty, "  ", &iface.methods, &suspending)?;
             first = false;
         }
@@ -1542,7 +1573,12 @@ pub fn wit(
                 out.push('\n');
             }
             first = false;
-            let suspending = iface.served() && suspends(&format!("{}.{f}", iface.name));
+            let full = format!("{}.{f}", iface.name);
+            let suspending = if iface.served() {
+                suspends(&full)
+            } else {
+                exports.waits.contains(&full)
+            };
             contract.func(&mut out, &iface.name, f, *line, suspending)?;
         }
         out.push_str("}\n");
