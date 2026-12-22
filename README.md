@@ -115,11 +115,29 @@ The build generates the interface's WIT from the block ([`wit/gen/squire-todo.wi
 
 `tools/mkimage` checks the file against its world when it builds the image, so a file that does not type-check never boots, and compiles it with the WebAssembly GC compiler, with glue for each import and export that copies Squire's GC values to and from the component model's canonical ABI ([`lang/src/compile/wit.rs`](lang/src/compile/wit.rs)), to make the component. WIT records and variants are Squire records and enums, `option` and `result` are `Option` and `Result`, WIT's integers are the sized integers (`u32` is `U32`, `s64` is `Int`), `char` is `Char` and `list<u8>` is `Bytes`; resources, tuples and flags are not supported yet. The file's top-level code runs as the instance starts, before anything can call it: every such component exports `squire:lifecycle/lifecycle`'s `start` ([`wit/lifecycle.wit`](wit/lifecycle.wit)), which the kernel calls right after it instantiates a component that exports it, and again for each fresh instance a restart makes. An error there fails the start (init's step fails with the message) or ends the restarts, so a driver that cannot set up its device stays stopped rather than restart again and again. `?` works in that top-level code on a `Result` whose `Err` is a `Str`: an `Err` fails the start with its message, so a driver writes `let queue = open()?` and its exports use `queue` directly. A run-time error in an export prints on the console and traps the component, so the kernel restarts it if its graph says so. The interpreter runs the same files the same way ([`lang/src/module.rs`](lang/src/module.rs)) as the reference the compiler is tested against: a test passes every WIT type both ways through each ([`lang/worlds`](lang/worlds)).
 
+**Services wire themselves** when the boot image is built. A service is a folder of components in the image, `services/NAME/`, with its drivers in `drivers/`. Its `service` file ([`services/`](services)) says what it provides, and everything else in the folder is private to it:
+
+```
+provides files
+provides zones restricted
+provides egress per app
+```
+
+`restricted` means a service gets it only if the system says so, and `per app` gives each service that uses it an instance of its own. The **init graph** ([`system/init.graph`](system/init.graph)) holds only what the system decides:
+
+```
+start shell
+    give launcher zones
+    allow example.com *.example.com wikipedia.org *.wikipedia.org
+```
+
+`tools/mkimage` works out every other link from what the components import and export ([`tools/mkimage/src/wiring.rs`](tools/mkimage/src/wiring.rs)) and writes the full graph to [`system/boot.graph`](system/boot.graph), which init follows. That file is checked in, so a review shows each link that changes, and an image build fails if it is out of date (`tools/build-image.sh --wire` writes it again). A build also fails if nothing provides an import, if two services do, if a component uses another service's insides or something restricted it was not given, and if anything outside a `drivers/` folder asks for a device.
+
 The network ([`wit/net.wit`](wit/net.wit)): three untrusted components, and only the last one reaches anything outside.
 
 - **virtio-net** ([`drivers/virtio-net.sq`](drivers/virtio-net.sq), written in Squire) drives the network card through kernel-owned virtqueues, like the entropy driver, and serves Ethernet frames (`squire:net/link`).
 - **netstack** ([`components/netstack`](components/netstack)) is TCP/IP ([smoltcp](https://github.com/smoltcp-rs/smoltcp)) on those frames, with an address from DHCP, and serves TCP connections and UDP sockets (`squire:net/sockets`). No call holds it for more than a 50 ms slice, so its callers take turns.
-- **egress** ([`components/egress`](components/egress)) is the one way out (`squire:net/egress`): a client asks for a TLS connection to a host by name, and egress checks the name against the client's **grants** before it even looks it up (a name that is not granted never leaves the machine, not even as a DNS query), looks it up, connects, and does TLS 1.3 with rustls and a pure-Rust crypto provider, checking the certificate against Mozilla's roots at the time the real-time clock says. Clients never see an address, a socket or a byte in the clear. Each client gets an egress instance of its own, configured by the graph: `run shell-egress allow example.com *.example.com`. The taint and grants milestone plugs into the same check.
+- **egress** ([`components/egress`](components/egress)) is the one way out (`squire:net/egress`): a client asks for a TLS connection to a host by name, and egress checks the name against the client's **grants** before it even looks it up (a name that is not granted never leaves the machine, not even as a DNS query), looks it up, connects, and does TLS 1.3 with rustls and a pure-Rust crypto provider, checking the certificate against Mozilla's roots at the time the real-time clock says. Clients never see an address, a socket or a byte in the clear. Each client gets an egress instance of its own (`provides egress per app`), configured by the init graph: `allow example.com *.example.com` under `start shell`. The taint and grants milestone plugs into the same check.
 
 The shell's new `fetch https://example.com/` goes out that way. `tools/qemu-test.sh` tests it all without the internet: a second network card, a DNS and an HTTPS server on the host, and a root certificate made for the run (`system/tests/net.graph`).
 
@@ -144,8 +162,8 @@ The virtio foundation: safe DMA for driver components. Every device after the UA
 The first virtio driver is **virtio-rng** ([`drivers/virtio-rng.sq`](drivers/virtio-rng.sq), now written in Squire), which serves `squire:random/entropy` ([`system/random.sq`](system/random.sq)); the shell's new `random` command reads from it. It starts its device as it starts (its top-level code), so a device it cannot set up fails its graph step:
 
 ```
-component virtio-rng = drivers/virtio-rng.wasm
-instance rng = virtio-rng restart
+component virtio-rng = services/random/drivers/virtio-rng.wasm
+instance virtio-rng = virtio-rng restart
     console <- kernel
     device <- kernel virtio-rng
 ```
@@ -161,18 +179,18 @@ Milestone 7: compile once, compile fast. The compiler component now runs as **na
 
 `compiler=pulley` on the kernel command line (or `squire-mkimage run --compiler pulley`) brings back the Pulley compiler to compare. The compiler is still the one thing compiled on the host; since the storage milestone the cache persists across boots.
 
-Milestone 8, built before 7: the first driver as a component. The PL011 UART driver ([`drivers/pl011`](drivers/pl011)) is an ordinary component. The kernel gives it a device ([`wit/hw.wit`](wit/hw.wit)): the UART's registers, only those it needs and only the bits it may write (the kernel keeps the line setup for its own console), and its interrupt line, which the driver waits on. Typing at the serial console reaches the **shell** ([`system/shell`](system/shell)) through the driver, over a kernel link to `squire:serial/port` ([`wit/serial.wit`](wit/serial.wit)). The composition graph ([`system/boot.graph`](system/boot.graph)) is now just that:
+Milestone 8, built before 7: the first driver as a component. The PL011 UART driver ([`drivers/pl011`](drivers/pl011)) is an ordinary component. The kernel gives it a device ([`wit/hw.wit`](wit/hw.wit)): the UART's registers, only those it needs and only the bits it may write (the kernel keeps the line setup for its own console), and its interrupt line, which the driver waits on. Typing at the serial console reaches the **shell** ([`system/shell`](system/shell)) through the driver, over a kernel link to `squire:serial/port` ([`wit/serial.wit`](wit/serial.wit)). The composition graph ([`system/boot.graph`](system/boot.graph)) starts both:
 
 ```
-component pl011 = drivers/pl011.wasm
-instance serial = pl011 restart
+component pl011 = services/shell/drivers/pl011.wasm
+instance pl011 = pl011 restart
     console <- kernel
     device <- kernel uart
 
-component shell = system/shell.wasm
+component shell = services/shell/shell.wasm
 instance shell = shell
     console <- kernel
-    port <- serial
+    port <- pl011
 spawn shell
 ```
 
@@ -216,6 +234,7 @@ SQUIRE_CMDLINE="-- system/demos.graph system/boot.graph" cargo run --release   #
 tools/check.sh            # everything CI runs: fmt, clippy, unit tests, Miri, cargo-deny, ShellCheck, QEMU boot test
 tools/qemu-test.sh        # just the QEMU end-to-end boot test
 tools/build-image.sh      # just the boot image (target/squire/boot.img) and a fresh disk
+tools/build-image.sh --wire   # the same, writing system/boot.graph again after a change to a service
 ```
 
 See [kernel/README.md](kernel/README.md) for more.
@@ -253,6 +272,7 @@ components/  Base components: on-device compiler, pong, the network stack and eg
 drivers/     Drivers, as components: the PL011 UART, virtio entropy, virtio network and virtio disks (today)
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers, the store, HTTP)
 system/      Higher-level OS: init, the composition graphs, the shell, the store and test components (today); file browser, providers (planned)
+services/    What each service provides (NAME/service); its components are still in components/, drivers/, system/ and lang/
 apps/        Built-in apps (today: hello and spinner, written in Squire; ping, beat and fetch, in Rust; squire:console components; and ts-hello and ts-greet, in TypeScript)
 lang/        The Squire language: its REPL component (parser, type checker, interpreter, compiler)
 web/         The web REPL: the language component in a browser, served by a Cloudflare Worker

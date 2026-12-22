@@ -4,10 +4,16 @@
 # files among them compiled by tools/mkimage), build the TypeScript apps
 # into components (tools/js/build.mjs), then have
 # tools/mkimage precompile the compiler (to native code and to Pulley) and
-# the components in `precompiled` (to native code), and pack everything
-# into a tar archive the kernel gets as its initrd.
+# init and the services (to native code), and pack everything into a tar
+# archive the kernel gets as its initrd.
 #
-#   tools/build-image.sh [out.img [PATH=FILE...]]
+#   tools/build-image.sh [--wire] [out.img [PATH=FILE...]]
+#
+# The image's services are wired here: tools/mkimage works out each link of
+# system/boot.graph, which init follows at boot, from system/init.graph,
+# services/*/service and what the components import and export. That file
+# is checked in, so that a change shows every link it changes; the build
+# fails if it is out of date, and with --wire writes it again.
 #
 # Extra PATH=FILE arguments put more files in the image (tools/qemu-test.sh
 # adds a test graph that way). The default image is target/squire/boot.img.
@@ -29,23 +35,30 @@ target_dir=$(cargo metadata --format-version 1 --no-deps |
     echo "could not find cargo's target directory" >&2
     exit 1
 }
+wire=(wire --check)
+if [[ "${1:-}" == --wire ]]; then
+    wire=(wire)
+    shift
+fi
 out="${1:-$target_dir/squire/boot.img}"
 shift || true
 mkdir -p "$(dirname "$out")"
 
 # The components that go into the image: crate name and path in the image.
+# A service's are in services/NAME/, and its drivers in services/NAME/drivers/:
+# the folder decides what a component may use (tools/mkimage/src/wiring.rs).
 components=(
     init=system/init.wasm
     beat=apps/beat.wasm
-    pl011=drivers/pl011.wasm
-    netstack=services/netstack.wasm
-    egress=services/egress.wasm
+    pl011=services/shell/drivers/pl011.wasm
+    netstack=services/network/netstack.wasm
+    egress=services/network/egress.wasm
     fetch=apps/fetch.wasm
-    lang=system/lang.wasm
-    shell=system/shell.wasm
+    lang=services/language/lang.wasm
+    shell=services/shell/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
-    virtio-blk=drivers/virtio-blk.wasm
-    store=system/store.wasm
+    virtio-blk=services/storage/drivers/virtio-blk.wasm
+    store=services/storage/store.wasm
     wasi-adapter=system/wasi.wasm
 )
 
@@ -63,25 +76,6 @@ js_apps=(
 shared=(
     apps/ts-hello.wasm
     apps/ts-greet.wasm
-)
-
-# The components precompiled on the host, by their path in the image:
-# init and the services system/boot.graph starts, so that booting compiles
-# nothing on the device. Apps and everything else the device compiles, and
-# keeps on disk for the next boot. Native code takes room: these come to
-# about 17 MiB of the image.
-precompiled=(
-    system/init.wasm
-    drivers/virtio-blk.wasm
-    system/store.wasm
-    drivers/pl011.wasm
-    drivers/virtio-rng.wasm
-    system/lang.wasm
-    services/todo.wasm
-    drivers/virtio-net.wasm
-    services/netstack.wasm
-    services/egress.wasm
-    system/shell.wasm
 )
 
 # What a fresh disk holds: crate (or file in the repository) and place. A
@@ -114,17 +108,19 @@ done
 # world (or the one its use lines and exports make) and compiles it to
 # WebAssembly GC code.
 squire_files=(
-    services/todo.wasm=components/todo.sq
+    services/todo/todo.wasm=components/todo.sq
     apps/hello.wasm=apps/hello.sq
     apps/spinner.wasm=apps/spinner.sq
     apps/ping.wasm=apps/ping.sq
-    services/pong.wasm=components/pong.sq
-    drivers/virtio-rng.wasm=drivers/virtio-rng.sq
-    drivers/virtio-net.wasm=drivers/virtio-net.sq
+    apps/pong.wasm=components/pong.sq
+    services/random/drivers/virtio-rng.wasm=drivers/virtio-rng.sq
+    services/network/drivers/virtio-net.wasm=drivers/virtio-net.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
+"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.graph" \
+    "$root/services" "$root/system/boot.graph" "${files[@]}" >&2
 if [[ ! -d tools/js/node_modules ]]; then
     npm ci --prefix tools/js --ignore-scripts --no-audit --no-fund >&2
 fi
@@ -136,10 +132,14 @@ for app in "${js_apps[@]}"; do
     files+=("$path=$js_out")
 done
 
-precompile=()
-for path in "${precompiled[@]}"; do
+# Init and the components system/boot.graph starts are precompiled on the
+# host, so that booting compiles nothing on the device. Apps and everything
+# else the device compiles, and keeps on disk for the next boot. Native
+# code takes room: these come to about 17 MiB of the image.
+precompile=(--precompile system/init.wasm)
+while read -r path; do
     precompile+=(--precompile "$path")
-done
+done < <(sed -n 's/^component .* = //p' system/boot.graph)
 for path in "${shared[@]}"; do
     precompile+=(--share "$path")
 done
