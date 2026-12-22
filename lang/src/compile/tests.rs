@@ -1133,11 +1133,11 @@ fn programs_cover_the_language() {
 
 #[test]
 fn a_file_that_names_a_world_is_not_a_program() {
-    let err = super::module("// A spinner.\nworld squire:demo/spinner\n\nfn run() -> Int { 1 }")
+    let err = super::module("// A spinner.\nworld squire:console/app\n\nfn run() -> Int { 1 }")
         .err()
         .unwrap();
     assert!(
-        err.starts_with("this file is a component of the world squire:demo/spinner:"),
+        err.starts_with("this file is a component of the world squire:console/app:"),
         "{err}"
     );
     let err = super::module("use squire:todo/Todos\n\nTodos.all()")

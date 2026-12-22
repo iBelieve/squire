@@ -452,7 +452,7 @@ static CODES: &[Code] = &[
     Code {
         name: "world-export",
         title: "a world's export missing, or of the wrong type",
-        explain: "A file that names a world (world squire:demo/spinner) defines each function the world\n\
+        explain: "A file that names a world (world squire:console/app) defines each function the world\n\
                   exports, with the WIT type the world gives it; only an async func export can suspend.",
         patterns: &["the world exports", "the world gives", "the world lends"],
     },

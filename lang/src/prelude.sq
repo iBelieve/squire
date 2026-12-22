@@ -36,6 +36,11 @@ fn List<T>.get(self, i: Int) -> Option<T> {
     if i >= 0 && i < self.len() { Some(self[i]) } else { None }
 }
 
+// The last item, or None if there are none.
+fn List<T>.last(self) -> Option<T> {
+    self.get(self.len() - 1)
+}
+
 // Iterators: an Iter makes its items one at a time, as a loop asks for
 // them, so a chain like xs.iter().map(f).filter(g).sum() makes no lists
 // on the way (compiled, it is one loop). An Iter is used once, where it
@@ -546,6 +551,29 @@ fn Option<T>.unwrap_or(self, default: T) -> T {
     match self {
         Some(value) => value
         None => default
+    }
+}
+
+// Result.
+
+fn Result<T, E>.is_ok(self) -> Bool {
+    match self {
+        Ok(_) => true
+        Err(_) => false
+    }
+}
+
+fn Result<T, E>.is_err(self) -> Bool {
+    !self.is_ok()
+}
+
+// The result with its error, if it has one, changed by f:
+//
+//     let n = text.parse_int().map_err(fn(e) { "line {line}: {e}" })?
+fn Result<T, E>.map_err<F>(self, f: fn(E) -> F) -> Result<T, F> {
+    match self {
+        Ok(value) => Ok(value)
+        Err(error) => Err(await f(error))
     }
 }
 
