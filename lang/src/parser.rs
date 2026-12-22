@@ -1499,7 +1499,7 @@ impl Parser<'_> {
                         },
                     );
                 }
-                return at(Expr::For(name, Box::new(iter), Rc::new(body)));
+                return at(Expr::For(name, Box::new(iter), Rc::new(body), OnceCell::new()));
             }
             _ => return Err(self.unexpected("an expression")),
         };
@@ -1544,13 +1544,16 @@ impl Parser<'_> {
         self.expect(&Tok::While)?;
         if !self.eat(&Tok::Let) {
             let cond = self.head()?;
-            return Ok(At::new(pos, Expr::While(Box::new(cond), self.block()?)));
+            return Ok(At::new(pos, Expr::While(Box::new(cond), Rc::new(self.block()?))));
         }
         let pattern = Box::new(At::new(self.pos(), self.pattern()?));
         self.expect(&Tok::Assign)?;
         let value = self.head()?;
         let body = self.block_with(pattern.names())?;
-        Ok(At::new(pos, Expr::WhileLet(pattern, Box::new(value), body)))
+        Ok(At::new(
+            pos,
+            Expr::WhileLet(pattern, Box::new(value), Rc::new(body)),
+        ))
     }
 
     /// `match x { pattern => value, ... }`, at `match`.

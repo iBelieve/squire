@@ -1,7 +1,7 @@
 //! Values, and how they print.
 
 use crate::ast::FnDef;
-use crate::interp::Env;
+use crate::interp::{Env, Writer};
 use crate::package::own_name;
 use crate::text;
 use crate::types::Width;
@@ -53,6 +53,8 @@ pub enum Value {
     /// An `Iter`: the call of the function that makes its items, which
     /// runs as they are asked for (once: the checker sees to that).
     Iter(Rc<IterCall>),
+    /// What writes a Stream: in the prelude's `Stream`, its only owner.
+    Writer(Rc<Writer>),
 }
 
 /// The call an `Iter` is: the function whose result is the `Iter`, and
@@ -521,6 +523,7 @@ impl Value {
                 out.push(')');
             }
             Value::Iter(_) => out.push_str("Iter"),
+            Value::Writer(_) => out.push_str("Writer"),
             Value::Fn(f) => out.push_str(&f.def.shown()),
         }
     }
@@ -738,6 +741,7 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         | Value::Fn(_)
         | Value::Object(_)
         | Value::Iter(_)
+        | Value::Writer(_)
         | Value::List(_)
         | Value::Bytes(_) => {
             return Err("this value cannot be hashed".into());

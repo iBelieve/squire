@@ -58,7 +58,13 @@
 //! `shape` is a Squire `record Item` or `enum Shape`, its cases
 //! capitalized too. WIT's integers are Squire's sized integers, checked as
 //! they cross (see [`crate::abi`]); tuples and flags are not supported
-//! yet.
+//! yet, but for the tuple that a stream is.
+//!
+//! `tuple<stream<u8>, future<result<_, e>>>`, which is how WASI 0.3 passes
+//! bytes that come as they are read, is Squire's `Stream<Bytes, E>`: what
+//! the future says is how it ended. Generated code turns each into the
+//! other ([`Descriptor::preamble`]). Only compiled files can pass one, not
+//! those this interpreter runs, whose host has no streams.
 //!
 //! Resources cross both ways. One the world imports is a Squire resource
 //! (`Tally`) holding its handle, which only generated code sees: its
@@ -118,6 +124,67 @@ pub struct Descriptor {
     /// In a package file, the interfaces it defines: those whose WIT is
     /// generated from it.
     pub contracts: Vec<String>,
+    /// The streams its imports and exports pass ([`AbiType::Stream`]), by
+    /// the type of error each can end with.
+    pub streams: Vec<Option<AbiType>>,
+}
+
+/// What the code generated for a kind of stream ([`Descriptor::preamble`])
+/// calls the component model for, each a number after those of the world's
+/// imports ([`Descriptor::stream_call`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamCall {
+    /// `(stream) -> Bytes`: read a part. Waits.
+    Read,
+    /// `(stream, Bytes) -> U32`: write some of a part. Waits; gives what
+    /// `Copied` does.
+    Write,
+    /// `() -> U32`: how the last read or write went: how many bytes it
+    /// copied, above 4 bits that are not 0 if the other end is gone.
+    Copied,
+    /// `(future) -> Result<Nil, E>`: how the stream ended. Waits.
+    ReadEnd,
+    /// `(future, Result<Nil, E>)`: say how it ended. Waits.
+    WriteEnd,
+    /// `(stream, future)`: drop the ends that were read.
+    DropRead,
+    /// `(stream)`: drop the end that was written.
+    DropWrite,
+    /// `(future)`: drop the end that was written.
+    DropWriteEnd,
+}
+
+impl StreamCall {
+    pub const ALL: [StreamCall; 8] = [
+        StreamCall::Read,
+        StreamCall::Write,
+        StreamCall::Copied,
+        StreamCall::ReadEnd,
+        StreamCall::WriteEnd,
+        StreamCall::DropRead,
+        StreamCall::DropWrite,
+        StreamCall::DropWriteEnd,
+    ];
+
+    /// Whether it can suspend the task that calls it.
+    pub fn waits(self) -> bool {
+        matches!(
+            self,
+            StreamCall::Read | StreamCall::Write | StreamCall::ReadEnd | StreamCall::WriteEnd
+        )
+    }
+}
+
+/// The function of the preamble that makes a Stream of kind `k` of the
+/// handles of one that comes in: `(stream, future) -> Stream<Bytes, E>`.
+pub fn stream_in(k: usize) -> Rc<str> {
+    format!("__stream_in{k}").into()
+}
+
+/// The one that writes a Stream of kind `k` to the handles of one that goes
+/// out: `(own Stream<Bytes, E>, stream, future) -> Nil`. It suspends.
+pub fn stream_out(k: usize) -> Rc<str> {
+    format!("__stream_out{k}").into()
 }
 
 /// A function the world imports or exports.
@@ -899,15 +966,131 @@ impl Descriptor {
                 Ty::result(or_nil(ok), or_nil(err))
             }
             Named(i) | Own(i) | Borrow(i) => Ty::named(self.types[*i as usize].name(), vec![]),
+            Stream(k) => Ty::named(crate::check::STREAM, vec![Ty::Bytes, self.stream_error(*k)]),
         }
     }
 
     /// Whether a value of `ty` moves across rather than being lent: it is
-    /// or holds an owned resource that the world imports (or a
-    /// `resource` the file defines, which [`check_world`] asks the
+    /// or holds a stream, or an owned resource that the world imports (or
+    /// a `resource` the file defines, which [`check_world`] asks the
     /// checker about).
     pub fn moves(&self, ty: &AbiType) -> bool {
-        self.holds(ty, &mut |t| matches!(t, AbiType::Own(_)))
+        self.holds(ty, &mut |t| matches!(t, AbiType::Own(_) | AbiType::Stream(_)))
+    }
+
+    /// The Squire type of the error that streams of kind `k` can end with.
+    fn stream_error(&self, k: u32) -> Ty {
+        let error = self.streams[k as usize].as_ref();
+        error.map_or(Ty::Nil, |t| self.squire_type(t))
+    }
+
+    /// The number that the preamble calls `call` by, for streams of kind `k`.
+    pub fn stream_call(&self, k: usize, call: StreamCall) -> usize {
+        self.imports.len() + k * StreamCall::ALL.len() + call as usize
+    }
+
+    /// Whether each function the preamble calls the host for can suspend, by
+    /// number.
+    fn host_waits(&self) -> Vec<bool> {
+        let streams = self.streams.iter().flat_map(|_| StreamCall::ALL);
+        let imports = self.imports.iter().map(|f| f.is_async);
+        imports.chain(streams.map(StreamCall::waits)).collect()
+    }
+
+    /// Whether `func` passes a stream.
+    pub fn passes_stream(&self, func: &Func) -> bool {
+        let mut types = func.params.iter().chain(&func.result);
+        types.any(|t| self.holds(t, &mut |t| matches!(t, AbiType::Stream(_))))
+    }
+
+    /// Fail if a function passes a stream and is not async, or a stream can
+    /// end with a resource.
+    fn check_streams(&self) -> Result<(), String> {
+        for func in self.imports.iter().chain(&self.exports) {
+            if !func.is_async && self.passes_stream(func) {
+                return Err(format!(
+                    "{} passes a stream, which goes on after it returned: it has to be an async func",
+                    func.name
+                ));
+            }
+        }
+        for error in self.streams.iter().flatten() {
+            let tied = |t: &AbiType| matches!(t, AbiType::Own(_) | AbiType::Borrow(_) | AbiType::Stream(_));
+            if self.holds(error, &mut |t| tied(t)) {
+                return Err("a stream cannot end with a resource or another stream yet".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The code that reads and writes the streams that cross. One that
+    /// comes in is a Stream like any other, which a function writes: it
+    /// reads the component model's stream. One that goes out is read by a
+    /// function that writes it there, which runs as a task of its own.
+    fn stream_code(&self, out: &mut String) {
+        for k in 0..self.streams.len() {
+            let error = self.stream_error(k as u32);
+            let call = |call| format!("{HOST}({}", self.stream_call(k, call));
+            use StreamCall::*;
+            _ = write!(
+                out,
+                "resource Ends__{k} {{ stream: U32, end: U32 }}
+fn Ends__{k}.drop(self) -> Nil {{ {drop_read}, 0, self.stream, self.end) }}
+fn __stream_code{k}() -> U32 {{ {copied}, 0) }}
+fn __stream_read{k}(stream: U32) -> Bytes {{ await {read}, 0, stream) }}
+fn __stream_read_end{k}(end: U32) -> Result<Nil, {error}> {{ await {read_end}, 0, end) }}
+fn __stream_write{k}(stream: U32, part: Bytes) -> U32 {{ await {write}, 0, stream, part) }}
+fn __stream_write_end{k}(end: U32, how: Result<Nil, {error}>) -> Nil {{ await {write_end}, 0, end, how) }}
+fn __stream_drop{k}(stream: U32) -> Nil {{ {drop_write}, 0, stream) }}
+fn __stream_drop_end{k}(end: U32) -> Nil {{ {drop_end}, 0, end) }}
+fn {stream_in}(stream: U32, end: U32) -> Stream<Bytes, {error}> {{
+    __stream_parts{k}(Ends__{k} {{ stream: stream, end: end }})
+}}
+fn __stream_parts{k}(own from: Ends__{k}) -> Stream<Bytes, {error}> {{
+    var open = true
+    while open {{
+        let part = await __stream_read{k}(from.stream)
+        open = int(__stream_code{k}()) % 16 == 0
+        if part.len() > 0 {{
+            yield part
+        }}
+    }}
+    (await __stream_read_end{k}(from.end))?
+}}
+fn {stream_out}(own from: Stream<Bytes, {error}>, stream: U32, end: U32) -> Nil {{
+    let how = await __stream_send{k}(from, stream)
+    __stream_drop{k}(stream)
+    await __stream_write_end{k}(end, how)
+    __stream_drop_end{k}(end)
+}}
+fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil, {error}> {{
+    for await item in from {{
+        let part = item?
+        var start = 0
+        while start < part.len() {{
+            let end = if part.len() - start > {MAX_PART} {{ start + {MAX_PART} }} else {{ part.len() }}
+            let code = int(await __stream_write{k}(stream, part.slice(start, end)))
+            start += code / 16
+            if code % 16 != 0 {{
+                return Ok(nil)
+            }}
+        }}
+    }}
+    Ok(nil)
+}}
+",
+                drop_read = call(DropRead),
+                copied = call(Copied),
+                read = call(Read),
+                read_end = call(ReadEnd),
+                write = call(Write),
+                write_end = call(WriteEnd),
+                drop_write = call(DropWrite),
+                drop_end = call(DropWriteEnd),
+                stream_in = stream_in(k),
+                stream_out = stream_out(k),
+            );
+        }
     }
 
     /// Whether `ty` is or holds a type `is` says yes to.
@@ -964,7 +1147,10 @@ impl Descriptor {
             }
         }
         let mut funcs = self.imports.iter().chain(&self.exports);
-        fields && !funcs.any(|f| f.params.iter().chain(&f.result).any(|t| names(t, index)))
+        let mut errors = self.streams.iter().flatten();
+        fields
+            && !errors.any(|t| names(t, index))
+            && !funcs.any(|f| f.params.iter().chain(&f.result).any(|t| names(t, index)))
     }
 
     /// The resources the world exports, by index in [`Self::types`].
@@ -1087,6 +1273,7 @@ impl Descriptor {
     /// What `fakes` define is left out: it is in the file.
     pub fn preamble(&self, fakes: &[Faked]) -> Result<String, String> {
         self.check_resources()?;
+        self.check_streams()?;
         let mut out = String::new();
         let mut names = BTreeSet::new();
         let mut taken = |name: &str| -> Result<(), String> {
@@ -1220,9 +1407,13 @@ impl Descriptor {
                 }
             }
         }
+        self.stream_code(&mut out);
         Ok(out)
     }
 }
+
+/// The most bytes a Stream that crosses reads or writes at a time.
+pub const MAX_PART: u32 = 64 << 10;
 
 /// Whether one of `fakes` defines the world's type `name`: its interface's,
 /// or one that comes along with it from another (`Buffer` with a `Device`
@@ -1397,6 +1588,19 @@ pub struct CoreNames {
     /// (`squire:lifecycle/lifecycle@0.1.0#start`): the file's top-level code,
     /// which the kernel runs as the instance starts.
     pub lifecycle: Option<String>,
+    /// For each of the descriptor's streams, where its intrinsics are.
+    pub streams: Vec<StreamNames>,
+}
+
+/// Where the intrinsics of a kind of stream come from: the core module and
+/// the function they are named after (`[stream-new-0]open`), and the
+/// places of the stream and the future among those the function passes.
+#[derive(Debug, Clone)]
+pub struct StreamNames {
+    pub module: String,
+    pub func: String,
+    pub stream: usize,
+    pub future: usize,
 }
 
 /// The interface every compiled file's component exports, whose `start`
@@ -1858,9 +2062,10 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
         Ok(block) => Ok((block, text.to_string(), what)),
         Err(e) => Err(Found::Message(format!("syntax error in {what}: {e}\n{text}"))),
     };
-    if !fakes.is_empty() {
+    if !fakes.is_empty() || !desc.streams.is_empty() {
         // The imports' code uses types the fakes define, and the fakes'
-        // types those of the imports, so they are checked together.
+        // types those of the imports, so they are checked together. And a
+        // stream can end with an error of a type the file defines.
         let (imports, _) = crate::parser::parse_file(&preamble, IMPORTS_LINE, false).map_err(|e| {
             Found::Message(format!(
                 "syntax error in the code for the world's imports: {e}\n{preamble}"
@@ -1883,7 +2088,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
             "" => IMPORTS_LINE..u32::MAX,
             _ => 0..u32::MAX,
         };
-        checker.host_async = desc.imports.iter().map(|f| f.is_async).collect();
+        checker.host_async = desc.host_waits();
         // The file's top-level code runs as the instance starts.
         checker.top_never = what.is_empty().then(|| {
             "a module's top-level code runs as its instance starts, so it cannot suspend (not yet): move this into a function an export calls".to_string()
@@ -1971,7 +2176,7 @@ impl Module {
             let f = self
                 .interp
                 .globals
-                .get_mut()
+                .borrow()
                 .get(&name)
                 .cloned()
                 .ok_or_else(|| format!("{name} has no value"))?;

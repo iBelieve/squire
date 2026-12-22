@@ -20,6 +20,9 @@ arguments back, and check that both print the same.
 - `tasks.sq`: an async export that runs tasks, which wait on async imports:
   while one waits, the others run. The tests also make several calls of it
   at once, which overlap.
+- `streams.wit` + `streams.sq`: streams of bytes both ways, alone and in
+  records. Compiled only: the interpreter's host has no streams. The tests
+  (`lang/src/compile/stream_tests.rs`) are its host.
 - `uses.sq`: an app that names no world, only `use` lines: its world is
   `squire:console/app` (from `wit/console.wit`) plus what they name.
 - `twice.sq`: an app that imports one interface three times, under two

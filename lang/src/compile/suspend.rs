@@ -154,7 +154,10 @@ impl FnGen {
             }
             // A loop asking an Iter that suspends for items: its code is
             // compiled in the loop.
-            Expr::For(_, iter, body) => {
+            Expr::For(_, iter, _, stream) if let Some(stream) = stream.get() => {
+                self.has_sites(c, iter) | self.has_sites(c, stream)
+            }
+            Expr::For(_, iter, body, _) => {
                 matches!(self.ty(c, iter), Ty::Iter(_, Eff::Suspends))
                     | self.has_sites(c, iter)
                     | self.block_has_sites(c, body)
@@ -200,7 +203,11 @@ impl FnGen {
     /// Whether a `yield` in the code being compiled runs a loop body that
     /// holds a site.
     fn yield_sites(&self) -> bool {
-        self.suspending.expansions.last().is_some_and(|(sites, _)| *sites)
+        // A Stream's writer waits there.
+        match self.suspending.expansions.last() {
+            Some((sites, _)) => *sites,
+            None => self.writer.is_some(),
+        }
     }
 
     /// Start compiling, in place, the code of an Iter's function for a
@@ -275,7 +282,7 @@ impl FnGen {
             _ => return false,
         };
         match &*name {
-            "yield_now" => true,
+            "yield_now" | "__written" => true,
             crate::module::HOST => match first.map(|a| &a.node) {
                 Some(Expr::Int(i, _)) => c.checker.host_async.get(*i as usize) == Some(&true),
                 _ => false,
@@ -438,6 +445,11 @@ impl FnGen {
         if !self.call_site(c, e) {
             return Ok(());
         }
+        self.suspended()
+    }
+
+    /// After code that may have suspended: if it did, unwind.
+    pub(super) fn suspended(&mut self) -> Result<(), String> {
         let Some(susp) = self.suspending.susp.as_mut() else {
             return Err("internal error: a call that can suspend, in a function that cannot".into());
         };

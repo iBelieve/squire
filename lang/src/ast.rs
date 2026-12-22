@@ -65,11 +65,13 @@ pub enum Expr {
     Index(Box<At<Expr>>, Box<At<Expr>>),
     Block(Block),
     If(Box<At<Expr>>, Block, Option<Box<At<Expr>>>),
-    While(Box<At<Expr>>, Block),
+    While(Box<At<Expr>>, Rc<Block>),
     /// `while let pattern = value { ... }`: works out the value each time
     /// round, and ends the first time it does not fit the pattern.
-    WhileLet(Box<At<Pattern>>, Box<At<Expr>>, Block),
-    For(Rc<str>, Box<At<Expr>>, Rc<Block>),
+    WhileLet(Box<At<Pattern>>, Box<At<Expr>>, Rc<Block>),
+    /// `for name in items { ... }`. For a loop over a Stream, the checker
+    /// fills in the `while let` it is ([`over_stream`]).
+    For(Rc<str>, Box<At<Expr>>, Rc<Block>, OnceCell<Box<At<Expr>>>),
     Fn(Rc<FnDef>),
     /// `"a {x} b"`.
     Interp(Vec<Piece>),
@@ -752,6 +754,42 @@ pub fn loop_head(iter: &Expr) -> &Expr {
     }
 }
 
+/// The name, which no program can write, that a loop over a Stream gives
+/// the Stream.
+pub const LOOP_STREAM: &str = "(stream)";
+
+/// The loop that `for await name in LOOP_STREAM { body }` is, at `pos`:
+/// `while let Some(name) = await LOOP_STREAM.next() { body }`.
+pub fn over_stream(name: &Rc<str>, body: &Rc<Block>, pos: Pos) -> At<Expr> {
+    let item = match &**name {
+        "_" => Pattern::Any,
+        _ => Pattern::Bind(name.clone()),
+    };
+    let some = Pattern::Case("Some".into(), Some(Box::new(item)));
+    let stream = At::new(pos, Expr::Var(LOOP_STREAM.into()));
+    let next = Expr::Method(
+        Box::new(stream),
+        "next".into(),
+        Box::default(),
+        RefCell::default(),
+    );
+    let next = At::new(pos, Expr::Await(Box::new(At::new(pos, next))));
+    let loops = Expr::WhileLet(Box::new(At::new(pos, some)), Box::new(next), body.clone());
+    At::new(pos, loops)
+}
+
+/// The types of the items and of the error of the Stream that the function
+/// `def` writes, if it does: its result is one, and it yields.
+pub fn writes_stream(def: &FnDef) -> Option<(&TypeExpr, &TypeExpr)> {
+    match &def.ret {
+        Some(TypeExpr::Named(name, args)) if &**name == "Stream" && yields(&def.body) => match &args[..] {
+            [item, error] => Some((item, error)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether `block` yields: has a `yield` of its own (not one in a
 /// function inside it).
 pub fn yields(block: &Block) -> bool {
@@ -883,7 +921,7 @@ fn walk_expr<'a>(expr: &'a Expr, into_fns: bool, visit: &mut impl FnMut(Node<'a>
             go(cond, visit);
             walk(body, into_fns, visit);
         }
-        Expr::For(_, iter, body) => {
+        Expr::For(_, iter, body, _) => {
             go(iter, visit);
             walk(body, into_fns, visit);
         }

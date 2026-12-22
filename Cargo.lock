@@ -1931,6 +1931,7 @@ name = "squire-link"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "lang",
  "spin 0.12.3",
  "squire-engine",
  "squire-sched",

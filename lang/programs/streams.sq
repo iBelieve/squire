@@ -1,0 +1,281 @@
+// Streams: written with yield, read with for await, each one owned.
+
+resource File {
+    name: Str
+}
+
+fn File.drop(self) {
+    print("close", self.name)
+}
+
+fn count(n: Int) -> Stream<Int, Str> {
+    print("start")
+    var i = 0
+    while i < n {
+        print("yield", i)
+        yield i
+        i += 1
+    }
+    print("end")
+}
+
+fn check(n: Int) -> Result<Int, Str> {
+    if n == 2 { Err("two is bad") } else { Ok(n * 10) }
+}
+
+fn checked(n: Int) -> Stream<Int, Str> {
+    for i in 0..n {
+        await yield_now()
+        yield check(i)?
+    }
+}
+
+fn lines(own file: File, words: Str) -> Stream<Str, Str> {
+    for word in words.split(" ") {
+        let shown = "{file.name}: {word}"
+        await yield_now()
+        yield shown
+    }
+}
+
+// Passed what makes its items, and read as it is written.
+fn mapped<T, U, E>(own s: Stream<T, E>, own f: fn(T) -> U) -> Stream<U, E> {
+    for await item in s {
+        yield await f(item?)
+    }
+}
+
+record Answer {
+    code: Int
+    body: Stream<Str, Str>
+}
+
+fn answer(words: Str) -> Answer {
+    Answer { code: 200, body: lines(File { name: "answer" }, words) }
+}
+
+fn show_all(own s: Stream<Int, Str>) {
+    for await part in s {
+        match part {
+            Ok(n) => print("got", n)
+            Err(e) => print("failed:", e)
+        }
+    }
+    print("done")
+}
+
+fn first(own s: Stream<Str, Str>) -> Option<Str> {
+    for await part in s {
+        match part {
+            Ok(text) => { return Some(text) }
+            Err(_) => { return None }
+        }
+    }
+    None
+}
+
+fn sum(own s: Stream<Int, Str>) -> Result<Int, Str> {
+    var total = 0
+    for await part in s {
+        total += part?
+    }
+    Ok(total)
+}
+
+await show_all(count(3))
+await show_all(count(0))
+await show_all(checked(4))
+
+// Leaving early ends the writer, and drops what it holds.
+print(await first(lines(File { name: "a" }, "one two three")))
+
+// Never read: its code never runs, but what it was passed drops.
+fn unread() {
+    let _s = lines(File { name: "b" }, "one two")
+    print("not read")
+}
+unread()
+
+// Leaving a loop, and a round of it.
+fn some() {
+    for await part in count(9) {
+        let n = match part {
+            Ok(n) => n
+            Err(_) => { return }
+        }
+        if n == 0 {
+            continue
+        }
+        print("some", n)
+        if n == 2 {
+            break
+        }
+    }
+}
+await some()
+
+// One stream feeds another.
+fn double(x: Int) -> Int {
+    x * 2
+}
+print(await sum(mapped(count(3), double)))
+print(await sum(mapped(checked(3), double)))
+fn slowly(x: Int) -> Int {
+    await yield_now()
+    x + 100
+}
+await show_all(mapped(mapped(count(2), double), slowly))
+
+// In a record, moved out of it.
+fn read_answer() {
+    let a = answer("p q")
+    print(a.code)
+    for await part in a.body {
+        print(part)
+    }
+}
+await read_answer()
+
+// By hand, one part at a time; past its end there is nothing.
+fn by_hand() {
+    let a = count(2)
+    let b = count(1)
+    print(await a.next(), await b.next())
+    print(await b.next(), await a.next())
+    print(await b.next(), await a.next())
+    print(a)
+}
+await by_hand()
+
+// Two readers at once, each with a stream of its own.
+fn read_named(name: Str) -> Int {
+    var n = 0
+    for await part in lines(File { name: name }, "1 2") {
+        match part {
+            Ok(text) => print(text)
+            Err(_) => {}
+        }
+        n += 1
+        if n == 2 {
+            continue
+        }
+    }
+    n
+}
+print(await at_once([fn() { await read_named("left") }, fn() { await read_named("right") }]))
+
+// A writer that runs tasks.
+fn batches() -> Stream<List<Int>, Str> {
+    for i in 0..2 {
+        yield await at_once([fn() { await slowly(i) }, fn() { i }])
+    }
+    return
+}
+fn show_batches() {
+    for await batch in batches() {
+        print(batch)
+    }
+}
+await show_batches()
+
+// A global Stream is read by whoever asks.
+let shared = count(5)
+print(await shared.next())
+print(await shared.next())
+
+// Small functions, compiled in place, leave only their own code.
+fn plus_one(n: Int) -> Result<Int, Str> {
+    if n == 3 { return Err("three") }
+    Ok(n + 1)
+}
+fn halved(n: Int) -> Int {
+    if n < 0 { return 0 }
+    n / 2
+}
+fn mixed(n: Int) -> Stream<Int, Str> {
+    for i in 0..n {
+        yield halved(i - 1)
+        yield match plus_one(i) { Ok(m) => m, Err(_) => -1 }
+        yield plus_one(i)?
+    }
+}
+for n in [2, 5] {
+    for await item in mixed(n) { print(item) }
+}
+---
+// How a writer ends, and what its Stream can hold and be held in.
+resource R { n: Int }
+fn R.drop(self) { print("drop", self.n) }
+
+fn early(n: Int) -> Stream<Int, Str> {
+    let r = R { n: 100 }
+    for i in 0..10 {
+        if i == n { return }
+        let inner = R { n: i }
+        yield i
+    }
+}
+fn chained(own xs: List<Int>) -> Stream<Str, Int> {
+    for x in xs.iter().filter(fn(x) { x % 2 == 0 }).map(fn(x) { x * 3 }) {
+        let r = R { n: x }
+        yield "x{x}"
+    }
+    if xs.len() > 3 { Err(xs.len())? }
+}
+fn nested(n: Int) -> Stream<Int, Str> {
+    for await a in early(n) {
+        for await b in early(a?) {
+            yield a? * 10 + b?
+        }
+    }
+}
+fn flts() -> Stream<Float, Str> {
+    yield 1.5
+    yield 2.5
+ }
+fn bools() -> Stream<Bool, Str> {
+    yield true
+    yield false
+ }
+fn parts() -> Stream<Bytes, Str> {
+    yield bytes("abc")
+    await yield_now()
+    yield bytes("de")
+}
+fn empty() -> Stream<Int, Str> { if false { yield 1 } }
+fn hold(own s: Stream<Int, Str>) -> Option<Stream<Int, Str>> { Some(s) }
+
+for await x in early(3) { print(x) }
+for await x in chained([1, 2, 3, 4]) { print(x) }
+for await x in nested(3) { print(x) }
+for await x in nested(4) {
+    print(x)
+    if x == Ok(21) { break }
+}
+for await x in flts() { print(x) }
+for await x in bools() { print(x) }
+for await x in parts() { print(x) }
+for await x in empty() { print(x) }
+print("held")
+match hold(early(2)) {
+    Some(s) => {
+        for await x in s { if x == Ok(0) { continue }
+ print("got", x) }
+    }
+    None => {}
+}
+var kept: List<Stream<Int, Str>> = []
+kept.push(early(2))
+kept.push(early(1))
+while kept.len() > 0 {
+    let s = kept.pop()
+    let first = await s.next()
+    print(first)
+}
+fn fails() -> Stream<Int, Str> {
+    let r = R { n: 7 }
+    yield 1
+    let xs: List<Int> = []
+    yield xs[3]
+}
+for await x in fails() { print(x) }

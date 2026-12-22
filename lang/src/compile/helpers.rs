@@ -914,6 +914,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
             }
             Ty::Nil | Ty::Var(_) | Ty::Param(_) => put(c, f, "nil"),
             Ty::Iter(..) => return Err("an Iter cannot print".into()),
+            Ty::Writer => put(c, f, "Writer"),
             Ty::Fn(..) => {
                 // Its text is in the closure.
                 let (closure, _) = c.fn_types(ty);
@@ -1386,14 +1387,15 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
         match c.lower(ty) {
             // A tuple's parts drop as a record's fields.
             Lowered::Record { ty: st, fields } => {
-                let method: Option<std::rc::Rc<str>> = match ty {
-                    Ty::Named(name, _) if c.checker.type_info(name).is_some_and(|info| info.resource) => {
-                        Some(format!("{name}.drop").into())
+                // Its method, with the type's own arguments.
+                let method: Option<(std::rc::Rc<str>, Vec<Ty>)> = match ty {
+                    Ty::Named(name, args) if c.checker.type_info(name).is_some_and(|info| info.resource) => {
+                        Some((format!("{name}.drop").into(), args.to_vec()))
                     }
                     _ => None,
                 };
-                if let Some(method) = method.filter(|m| c.fns.contains_key(m)) {
-                    let func = c.instance(&method, vec![], vec![])?;
+                if let Some((method, args)) = method.filter(|(m, _)| c.fns.contains_key(m)) {
+                    let func = c.instance(&method, args, vec![])?;
                     let first = f.local(reference(rt::ty::bytes));
                     f.guarded(c, first, |f| {
                         f.emit(I::LocalGet(v));

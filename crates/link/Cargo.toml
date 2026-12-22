@@ -13,6 +13,7 @@ squire-sched.workspace = true
 wasmtime = { workspace = true, features = ["runtime", "component-model-async"] }
 
 [dev-dependencies]
+lang = { path = "../../lang", default-features = false, features = ["wit"] }
 squire-engine.workspace = true
 squire-sched.workspace = true
 wasmtime = { workspace = true, features = ["cranelift", "std", "wat"] }

@@ -1411,7 +1411,8 @@ impl Names<'_, '_> {
         let a_type = self.modules.scopes[self.file].contains_key(name)
             || self.modules.interfaces.contains_key(&**name)
             || crate::check::BUILT_IN_TYPES.contains(&&**name)
-            || crate::check::COLLECTIONS.contains(&&**name);
+            || crate::check::COLLECTIONS.contains(&&**name)
+            || &**name == crate::check::STREAM;
         match a_type && !self.is_local(name) {
             true => self.global(name),
             false => self.value(name),
@@ -1776,17 +1777,17 @@ impl Names<'_, '_> {
             }
             Expr::While(cond, body) => {
                 self.expr(cond);
-                self.block(body);
+                self.block(fresh(body));
             }
             Expr::WhileLet(pattern, value, body) => {
                 self.expr(value);
                 self.pos = pattern.pos;
                 self.scoped(|n| {
                     n.pattern(&mut pattern.node);
-                    n.block(body);
+                    n.block(fresh(body));
                 });
             }
-            Expr::For(name, iter, body) => {
+            Expr::For(name, iter, body, _) => {
                 self.expr(iter);
                 self.scoped(|n| {
                     n.define(name);

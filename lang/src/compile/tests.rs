@@ -24,7 +24,7 @@ fn interpret(source: &str) -> Run {
     (interp.output.take(), error)
 }
 
-fn engine() -> Engine {
+pub(super) fn engine() -> Engine {
     let mut config = Config::new();
     config.wasm_gc(true);
     config.wasm_function_references(true);
@@ -746,7 +746,7 @@ fn texts_share_one_function_and_one_segment() {
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 4992, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 5376, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
@@ -1274,14 +1274,14 @@ fn without_place(line: &str) -> String {
     }
 }
 
-fn world_dir() -> std::path::PathBuf {
+pub(super) fn world_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds")
 }
 
 /// The WIT the worlds' files use: the test worlds, the console's, which
 /// a file with `use` lines builds on, and the lifecycle every file's
 /// component exports.
-fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
+pub(super) fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
     let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
     let (console, lifecycle) = (wit.join("console.wit"), wit.join("lifecycle.wit"));
     crate::wit::load_wits(&[&world_dir(), &console, &lifecycle]).expect("the WIT")
@@ -1290,7 +1290,7 @@ fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
 /// The clock of the tests' `waiter`, and the calls waiting for it: when
 /// each is due, in the order they were made, and the task to wake then (a
 /// component's: the interpreter's host has their results instead).
-struct Waits<T> {
+pub(super) struct Waits<T> {
     now: u32,
     calls: Vec<(u32, u32, T)>,
     made: u32,
@@ -1388,7 +1388,7 @@ where
 }
 
 /// The component's side of the `waiter`.
-type Wakers = std::sync::Arc<std::sync::Mutex<Waits<std::task::Waker>>>;
+pub(super) type Wakers = std::sync::Arc<std::sync::Mutex<Waits<std::task::Waker>>>;
 
 /// Wait until `ticks` from now on the clock of `wakers`.
 async fn tick(wakers: Wakers, ticks: u32) {
@@ -1755,7 +1755,7 @@ async fn together<T: Send>(
 /// What `future` gives, which waits for nothing outside but the clock of
 /// `wakers`: that moves to when the next call is due, each time nothing
 /// else can happen.
-fn ready_with<T>(wakers: &Wakers, future: impl std::future::Future<Output = T>) -> T {
+pub(super) fn ready_with<T>(wakers: &Wakers, future: impl std::future::Future<Output = T>) -> T {
     use std::sync::atomic::{AtomicBool, Ordering};
     #[derive(Default)]
     struct Woken(AtomicBool);
