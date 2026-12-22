@@ -26,5 +26,4 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
             print(progress(seconds, rounds))
         }
     }
-    Err("the spinner stopped")
 }

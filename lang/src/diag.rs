@@ -342,6 +342,27 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "optional-interface",
+        title: "an interface that may be missing, used where nothing says it is there",
+        explain: "What a use optional line names may be missing where the program runs, so the code asks\n\
+                  before it calls it. It is there in an if available, after an if !available that leaves,\n\
+                  and in a function that requires it, which only such code can call. The answer stays the\n\
+                  same while the program runs. What another component calls (run, an export) cannot have\n\
+                  requires, nor can a trait's methods: ask inside those.\n\n\
+                  use optional squire:clock/Clock\n\
+                  fn stamp() -> Str requires Clock { \"at {Clock.now()}\" }\n\
+                  fn show() { if available Clock { print(stamp()) } else { print(Clock.why_missing().message()) } }",
+        patterns: &[
+            "which may be missing",
+            "which it requires and which may be missing",
+            "a use optional line names",
+            "cannot have requires",
+            "have requires:",
+            "but nothing in it needs that: leave requires",
+            "so it is for where that is known",
+        ],
+    },
+    Code {
         name: "argument-names",
         title: "an argument that has to have a name, or has a wrong one",
         explain: "Two required parameters side by side of one type could be swapped and nothing would tell, so\n\
@@ -684,6 +705,7 @@ static CODES: &[Code] = &[
             "was moved on line",
             "is moved inside a loop",
             "is given away to",
+            "so it cannot move it",
             "cannot be moved out of",
             "moved into a place inside itself",
             "a resource is in one place at a time",
@@ -739,14 +761,25 @@ static CODES: &[Code] = &[
         explain: "A match covers every value: name each enum case (no _ for an enum's cases), so adding a\n\
                   case makes every match on it an error until it handles the new one. A pattern of a\n\
                   record or a case names every field, or ends with .. to ignore the rest. let and for\n\
-                  have no other arms, so they take apart only tuples and records.",
+                  have no other arms, so they take apart only tuples and records.\n\n\
+                  match c { '+' | '-' => \"sign\", _ => \"other\" }",
         patterns: &[
             "does not cover",
             "add an arm",
             "this pattern leaves out",
             "ignores nothing",
+            "and no arm has it",
             "only what always fits",
         ],
+    },
+    Code {
+        name: "either-pattern",
+        title: "patterns between | that name different things",
+        explain: "a | b fits what either pattern fits, and the code after => cannot tell which it was, so\n\
+                  each names the same things, of the same types. Write _ for what only one has, or give\n\
+                  each an arm of its own.\n\n\
+                  match shape { Circle(n) | Square(n) => n, Rect { w, .. } => w }",
+        patterns: &["of the patterns between |", "in the patterns between |"],
     },
     Code {
         name: "endless-while-let",
@@ -757,14 +790,25 @@ static CODES: &[Code] = &[
         patterns: &["so the while let would never end"],
     },
     Code {
+        name: "pattern-always-fits",
+        title: "an if let or a let ... else whose pattern always fits",
+        explain: "if let and let ... else are for a pattern that some values do not fit. A name, or a tuple\n\
+                  or a record of names, fits them all: use a plain let.\n\n\
+                  let Some(port) = parse_port(text) else { return Err(\"a bad port\") }",
+        patterns: &["so there is no else to go to"],
+    },
+    Code {
         name: "control-flow",
         title: "return, break or continue in the wrong place",
-        explain: "return is for functions, break and continue for loops.",
+        explain: "return is for functions, break and continue for loops. The else of a let ... else\n\
+                  leaves the block by one of them.",
         patterns: &[
             "works only inside a function",
             "outside a function",
             "outside a loop",
             "cannot return early",
+            "the else of this let goes on",
+            "which its else leaves",
         ],
     },
     Code {
@@ -904,6 +948,7 @@ static CODES: &[Code] = &[
         explain: "A value's type is not the one this place needs. The message says which type was expected\n\
                   and which was found; convert with str(x), int(x), float(x) and the like.",
         patterns: &[
+            "cannot index a",
             "cannot match",
             "cannot order",
             "cannot loop over",
@@ -914,6 +959,7 @@ static CODES: &[Code] = &[
             "should return",
             "works on",
             "cannot use",
+            "so it is not a U8",
             "takes ",
             "cannot be compared",
             "cannot take",
@@ -990,6 +1036,18 @@ mod tests {
                 "list-lent",
             ),
             (
+                "only some of the patterns between | name x: name it in each, or write _ for it",
+                "either-pattern",
+            ),
+            (
+                "x is a different type in the patterns between |, Int and Str: use another name in an arm of its own",
+                "either-pattern",
+            ),
+            (
+                "'é' is more than one byte, so it is not a U8: only an ASCII character can be one",
+                "type-mismatch",
+            ),
+            (
                 "this match does not cover None: add an arm for it",
                 "not-exhaustive",
             ),
@@ -1001,6 +1059,10 @@ mod tests {
             (
                 "lines 9-14 repeat lines 2-7 (6 code lines; a repeat may have at most 4): move them into a function and call it from both places",
                 "duplicate-code",
+            ),
+            (
+                "Clock.now needs Clock, which may be missing (its use line says optional): put this in if available Clock { ... }, or in a function that requires Clock",
+                "optional-interface",
             ),
             ("anything new", "type"),
         ] {

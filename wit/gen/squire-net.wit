@@ -114,13 +114,6 @@ interface egress {
 /// instance of its own, which reaches the hosts its egress was granted, over
 /// TLS only (components/http).
 interface http {
-  /// A header. A response's have their names in lower case; in a request
-  /// the case does not matter.
-  record header {
-    name: string,
-    value: string,
-  }
-
   enum method {
     get,
     head,
@@ -135,20 +128,22 @@ interface http {
     method: method,
     /// An `https` address.
     url: string,
-    /// Printable ASCII. Those that say where the request goes and how
-    /// long it is, such as `Host`, are not the app's to set.
-    headers: list<header>,
+    /// Names, in any case, and values, both printable ASCII. Those that
+    /// say where the request goes and how long it is, such as `Host`,
+    /// are not the app's to set.
+    headers: list<tuple<string, string>>,
     /// Empty for none, as it has to be with `Get` and `Head`. At most
     /// 1 MiB.
     body: list<u8>,
   }
 
   /// What a server answered. The reason and the headers are printable
-  /// ASCII, whatever the server sent.
+  /// ASCII, whatever the server sent, and the headers' names are in lower
+  /// case.
   record response {
     status: u16,
     reason: string,
-    headers: list<header>,
+    headers: list<tuple<string, string>>,
     /// At most 256 KiB.
     body: list<u8>,
     /// Whether the body was longer, and cut there.
@@ -159,7 +154,7 @@ interface http {
   record head {
     status: u16,
     reason: string,
-    headers: list<header>,
+    headers: list<tuple<string, string>>,
   }
 
   /// A response whose body still comes. Dropping it before its end closes
@@ -183,6 +178,22 @@ interface http {
   /// too soon or takes more than a minute, sending the request included.
   send: func(request: request) -> result<response, string>;
 
-  /// GET the `https` address `url`: `send` with no headers of its own.
-  get: func(url: string) -> result<response, string>;
+  /// `send` with one method, for most requests: `Http.get(url)`, or with
+  /// headers, `Http.get(url, headers: [("Accept", "text/html")])`. The
+  /// library `http` has some ready, such as `Header.content_type(Json)`.
+  ///
+  /// @default headers = []
+  get: func(url: string, headers: list<tuple<string, string>>) -> result<response, string>;
+
+  /// @default headers = []
+  post: func(url: string, body: list<u8>, headers: list<tuple<string, string>>) -> result<response, string>;
+
+  /// @default headers = []
+  put: func(url: string, body: list<u8>, headers: list<tuple<string, string>>) -> result<response, string>;
+
+  /// @default headers = []
+  patch: func(url: string, body: list<u8>, headers: list<tuple<string, string>>) -> result<response, string>;
+
+  /// @default headers = []
+  delete: func(url: string, headers: list<tuple<string, string>>) -> result<response, string>;
 }

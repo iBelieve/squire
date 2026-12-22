@@ -58,6 +58,8 @@ wit_bindgen::generate!({
     sync: ["export:run"],
 });
 
+squire_optional::imports!("squire:random/entropy@0.1.0");
+
 use exports::squire::net::egress::{self, GuestConnection};
 use grants::{Grants, Host, Pattern};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};

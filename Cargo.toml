@@ -5,6 +5,7 @@ members = [
     "crates/compose",
     "crates/engine",
     "crates/link",
+    "crates/optional",
     "crates/runtime",
     "crates/sched",
     "crates/virtio",
@@ -14,7 +15,7 @@ members = [
     "components/netstack",
     "components/egress",
     "system/init",
-    "system/store",
+    
     "lang",
     "lang/packages/rust/crate",
     "web/printer",
@@ -47,6 +48,7 @@ wat = "1.264.0"
 squire-compose = { path = "crates/compose" }
 squire-engine = { path = "crates/engine" }
 squire-link = { path = "crates/link" }
+squire-optional = { path = "crates/optional" }
 squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
 squire-virtio = { path = "crates/virtio" }
@@ -82,11 +84,6 @@ inherits = "release"
 debug = false
 strip = true
 
-# The store's tests replay hundreds of crashes, hashing every file each
-# time: quick enough only optimized.
+# The store's tests replay hundreds of crashes: quick enough only optimized.
 [profile.dev.package.squire-store]
-opt-level = 2
-[profile.dev.package.ext4plus]
-opt-level = 2
-[profile.dev.package.sha2]
 opt-level = 2

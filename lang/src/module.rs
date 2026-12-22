@@ -20,6 +20,33 @@
 //! reach: a `use` line it never calls is an error, and so is a call of
 //! an interface it does not use.
 //!
+//! `use optional` is for an interface the file can do without. The
+//! component starts where nothing provides it, and `available Clock` says
+//! whether it is there, which stays as it is while the component runs. The
+//! checker sees that the file asks before it calls the interface: in an `if
+//! available Clock { ... }`, after an `if !available Clock { return ... }`,
+//! or in a function that `requires Clock`, which only such code can call.
+//! Where it is known to be missing, `Clock.why_missing()` says why, as a
+//! `Missing` (`wit/link.wit`), whose `message` is a line for people.
+//! Without `optional`, the component needs a provider to start.
+//!
+//! ```text
+//! use optional squire:clock/Clock
+//!
+//! fn stamp() -> Str requires Clock {
+//!     "at {Clock.now()}"
+//! }
+//!
+//! fn run(_args: List<Str>) -> Result<Nil, Str> {
+//!     if available Clock {
+//!         print(stamp())
+//!     } else {
+//!         print("no clock: {Clock.why_missing().message()}")
+//!     }
+//!     Ok(nil)
+//! }
+//! ```
+//!
 //! ```text
 //! use squire:todo/Todos
 //!
@@ -57,8 +84,8 @@
 //! function and `WallClock` as a type, and a WIT record `item` or variant
 //! `shape` is a Squire `record Item` or `enum Shape`, its cases
 //! capitalized too. WIT's integers are Squire's sized integers, checked as
-//! they cross (see [`crate::abi`]); tuples and flags are not supported
-//! yet.
+//! they cross (see [`crate::abi`]), and a WIT `tuple<string, u32>` is a
+//! `(Str, U32)`; flags are not supported yet.
 //!
 //! Resources cross both ways. One the world imports is a Squire resource
 //! (`Tally`) holding its handle, which only generated code sees: its
@@ -75,7 +102,7 @@
 //! returns.
 
 use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
-use crate::ast::{Block, Constant, Expr, FnDef, Node, StmtKind};
+use crate::ast::{Block, Constant, Expr, FnDef, Node, StmtKind, WHY_MISSING};
 use crate::check::{Checker, Kind, same_param};
 use crate::diag::{Diagnostic, Kind as DiagKind};
 use crate::interp::{Flow, Host, Interp, PrintFn, is_place};
@@ -85,7 +112,7 @@ use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::{Scheme, Ty, Width};
 use crate::value::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -115,6 +142,9 @@ pub struct Descriptor {
     /// In a package file, the types of [`Descriptor::types`] the file defines:
     /// those in its `interface` and `provide` blocks.
     pub defined: Vec<String>,
+    /// The full name of each optional import, by its Squire name
+    /// (`entropy`).
+    pub optional: Vec<(String, String)>,
     /// In a package file, the interfaces it defines: those whose WIT is
     /// generated from it.
     pub contracts: Vec<String>,
@@ -266,13 +296,17 @@ pub enum FuncKind {
     Static(u32),
     /// An imported resource's `drop`: the handle's `[resource-drop]`.
     Drop(u32),
+    /// What the file asks about an interface it can do without, whether it is
+    /// there (`available Clock`) or why it is not (`Clock.why_missing()`): a
+    /// call of [`LINK`] with the import's name, its one parameter in WIT.
+    Link,
 }
 
 impl FuncKind {
     /// The resource it belongs to.
     pub fn resource(self) -> Option<u32> {
         match self {
-            FuncKind::Free => None,
+            FuncKind::Free | FuncKind::Link => None,
             FuncKind::Constructor(t) | FuncKind::Method(t) | FuncKind::Static(t) | FuncKind::Drop(t) => {
                 Some(t)
             }
@@ -441,7 +475,8 @@ pub(crate) fn parse_package(text: &str, line: usize) -> Result<Package, String> 
 
 /// One `use` line: `use squire:todo/Todos`, `use squire:todo/Todos@0.1`,
 /// `use squire:todo/Todos as Tasks`, `use squire:clock/{Timer, WallClock}`,
-/// `use squire:virtio/Device for "virtio:rng"`.
+/// `use squire:virtio/Device for "virtio:rng"`,
+/// `use optional squire:random/Entropy`.
 /// The package is named as WIT names it, and each interface as Squire
 /// code calls it.
 #[derive(Debug, Clone, PartialEq)]
@@ -459,9 +494,16 @@ pub struct Use {
     /// that hands out a device, it is the device's ID, which the kernel
     /// checks before the file's code runs.
     pub external_id: Option<String>,
+    /// Whether the file can do without them (`use optional`): it runs where
+    /// nothing provides them, and asks before it calls them.
+    pub optional: bool,
     /// Its line, from 1.
     pub line: usize,
 }
+
+/// The interface that says whether an optional import is there, which an
+/// `available Clock` asks.
+pub const LINK: &str = "squire:link/optional";
 
 impl Use {
     /// The interface of WIT name `name` as the line wrote it, for
@@ -600,16 +642,24 @@ pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) 
         version,
         interfaces,
         external_id,
+        optional: false,
         line,
     })
 }
 
 /// One `use` line's text after `use `.
 fn parse_use(text: &str, line: usize) -> Result<Use, String> {
-    parse_path(text, line, &|why| {
+    let bad = |why: &str| {
         format!(
-            "syntax error: line {line}: {why}: a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks`, `use squire:clock/{{Timer, WallClock}}` or `use squire:virtio/Device for \"virtio:rng\"`"
+            "syntax error: line {line}: {why}: a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks`, `use squire:clock/{{Timer, WallClock}}`, `use squire:virtio/Device for \"virtio:rng\"` or `use optional squire:random/Entropy`"
         )
+    };
+    let Some(path) = text.trim_start().strip_prefix("optional ") else {
+        return parse_path(text, line, &bad);
+    };
+    Ok(Use {
+        optional: true,
+        ..parse_path(path, line, &bad)?
     })
 }
 
@@ -652,6 +702,9 @@ fn parse_module_use(text: &str, public: bool, line: usize) -> Result<ModuleUse, 
             "syntax error: line {line}: {why}: a use line names items of a module by its path, where @ is the package's folder, like `use @/url/Url` or `use @/commands/ls/run as ls`, or of a library, like `use http/{{Url, get}}`"
         ))
     };
+    if text.starts_with("optional ") {
+        return bad("only an interface of another component can be optional".into());
+    }
     let (path, items) = match text.split_once('{') {
         Some((path, list)) => {
             let Some((items, rest)) = list.split_once('}') else {
@@ -869,7 +922,7 @@ impl Descriptor {
         match func.kind {
             FuncKind::Constructor(_) | FuncKind::Static(_) => true,
             FuncKind::Free => self.package_file && func.interface.is_some(),
-            FuncKind::Method(_) | FuncKind::Drop(_) => false,
+            FuncKind::Method(_) | FuncKind::Drop(_) | FuncKind::Link => false,
         }
     }
 
@@ -898,6 +951,7 @@ impl Descriptor {
                 };
                 Ty::result(or_nil(ok), or_nil(err))
             }
+            Tuple(parts) => Ty::tuple(parts.iter().map(|t| self.squire_type(t)).collect()),
             Named(i) | Own(i) | Borrow(i) => Ty::named(self.types[*i as usize].name(), vec![]),
         }
     }
@@ -918,6 +972,7 @@ impl Descriptor {
         match ty {
             AbiType::List(t) | AbiType::Option(t) => self.holds(t, is),
             AbiType::Result(a, b) => [a, b].into_iter().flatten().any(|t| self.holds(t, is)),
+            AbiType::Tuple(parts) => parts.iter().any(|t| self.holds(t, is)),
             AbiType::Named(i) => match &self.types[*i as usize] {
                 TypeDef::Record { fields, .. } => fields.iter().any(|(_, t)| self.holds(t, is)),
                 TypeDef::Enum { cases, .. } => cases
@@ -937,6 +992,7 @@ impl Descriptor {
             match ty {
                 AbiType::List(t) | AbiType::Option(t) => names(t, index),
                 AbiType::Result(a, b) => [a, b].into_iter().flatten().any(|t| names(t, index)),
+                AbiType::Tuple(parts) => parts.iter().any(|t| names(t, index)),
                 AbiType::Named(i) => *i == index,
                 _ => false,
             }
@@ -1043,7 +1099,10 @@ impl Descriptor {
 
     /// The Squire type of a function.
     pub fn fn_type(&self, func: &Func) -> Ty {
-        let params = func.params.iter().map(|t| self.squire_type(t)).collect();
+        let params = match func.kind {
+            FuncKind::Link => Vec::new(),
+            _ => func.params.iter().map(|t| self.squire_type(t)).collect(),
+        };
         let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
         Ty::func(params, ret)
     }
@@ -1052,7 +1111,9 @@ impl Descriptor {
     /// `Counter.add`, or `Clock.now`, a function of an interface.
     pub fn import_name(&self, func: &Func) -> String {
         match (&func.interface, func.kind) {
-            (Some(interface), FuncKind::Free) => format!("{}.{}", type_name(interface), func.name),
+            (Some(interface), FuncKind::Free | FuncKind::Link) => {
+                format!("{}.{}", type_name(interface), func.name)
+            }
             _ => func.squire_name(self),
         }
     }
@@ -1066,6 +1127,33 @@ impl Descriptor {
             (None, Some(interface)) => fakes.iter().any(|f| *f.name == *type_name(interface)),
             (None, None) => false,
         }
+    }
+
+    /// The function with which a fake of the optional `interface` says
+    /// whether it is there, `fn available() -> Bool`; without it, it is. None
+    /// if that is a function of the interface.
+    fn fake_says(&self, interface: &str) -> Option<String> {
+        let says = format!("{}.available", type_name(interface));
+        let taken = self.imports.iter().any(|f| self.import_name(f) == says);
+        (!taken).then_some(says)
+    }
+
+    /// The functions of interfaces the file can do without, each with its
+    /// interface, and whether that has to be there to call it (or missing,
+    /// for `why_missing`). A resource's methods need no provider: whoever has
+    /// the resource got it from one.
+    fn optional_functions(&self) -> BTreeMap<Rc<str>, (Rc<str>, bool)> {
+        let functions = self.imports.iter().filter_map(|f| {
+            let there = match f.kind {
+                FuncKind::Free | FuncKind::Constructor(_) | FuncKind::Static(_) => true,
+                FuncKind::Link if f.name == WHY_MISSING => false,
+                _ => return None,
+            };
+            let interface = f.interface.as_ref()?;
+            let optional = self.optional.iter().any(|(name, _)| name == interface);
+            optional.then(|| (self.import_name(f).into(), (type_name(interface).into(), there)))
+        });
+        functions.collect()
     }
 
     /// Whether one of `fakes` stands in for the import `func`. With a
@@ -1144,15 +1232,53 @@ impl Descriptor {
             }
         }
         let mut interfaces = BTreeSet::new();
+        // Whether the type of why one is missing has its method.
+        let mut explained = false;
         for (index, func) in self.imports.iter().enumerate() {
             if let (Some(interface), None) = (&func.interface, func.kind.resource())
                 && interfaces.insert(interface.clone())
             {
                 let ty = type_name(interface);
-                taken(&ty)?;
-                _ = writeln!(out, "record {ty} {{}}");
+                // An interface of one resource, both of one name.
+                let resource = |def: &TypeDef| matches!(def, TypeDef::Resource { .. }) && def.name() == ty;
+                let free = |f: &Func| f.kind == FuncKind::Free && f.interface.as_ref() == Some(interface);
+                if self.imports.iter().any(free) || !self.types.iter().any(resource) {
+                    taken(&ty)?;
+                    _ = writeln!(out, "record {ty} {{}}");
+                }
             }
             if self.is_faked(func, fakes) {
+                continue;
+            }
+            if let (Some(interface), FuncKind::Link, Some(result)) =
+                (&func.interface, func.kind, &func.result)
+            {
+                let import = self.optional.iter().find(|(name, _)| name == interface);
+                let (_, import) = import.ok_or("an optional import without a name")?;
+                let fake = fakes.iter().find(|f| *f.name == *type_name(interface));
+                let says = self.fake_says(interface);
+                let says = says.filter(|s| fake.is_some_and(|f| f.fns.iter().any(|(name, _)| **name == **s)));
+                let result = self.squire_type(result);
+                let answer = match (func.name == WHY_MISSING, says, fake) {
+                    (false, Some(says), _) => format!("{says}()"),
+                    (false, None, Some(_)) => "true".into(),
+                    // Nothing is there in a test but what it has fakes of.
+                    (false, None, None) if self.source.is_for_tests() => "false".into(),
+                    (true, ..) if self.source.is_for_tests() => "NoProvider".into(),
+                    _ => format!("{HOST}({index}, 0, {import:?})"),
+                };
+                _ = writeln!(
+                    out,
+                    "fn {}.{}() -> {result} {{ {answer} }}",
+                    type_name(interface),
+                    func.name
+                );
+                if func.name == WHY_MISSING && !std::mem::replace(&mut explained, true) {
+                    _ = writeln!(
+                        out,
+                        "fn {result}.message(self) -> Str {{ match self {{ NoProvider => \"nothing provides it\", Unsupported(why) | Failed(why) => why }} }}"
+                    );
+                }
                 continue;
             }
             let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
@@ -1537,6 +1663,12 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
     for func in &desc.exports {
         let name = desc.export_name(func);
         let is_static = desc.export_is_static(func);
+        let requires = checker.globals().get(&*name).and_then(|g| g.requires.first());
+        if let Some(interface) = requires {
+            return Err(Found::Message(format!(
+                "type error: the world exports {name}, which any component can call, so it cannot have requires: ask inside it, with if available {interface} {{ ... }}"
+            )));
+        }
         let Some(misfit) = misfit(desc, checker, func, &name, is_static) else {
             continue;
         };
@@ -1641,6 +1773,19 @@ fn wrong_fakes(desc: &Descriptor, fakes: &[Faked]) -> Vec<(Pos, String)> {
                 format!("a fake stands in for an interface the file uses, and it uses no {name}"),
             ));
             continue;
+        }
+        let says = fake.fns.iter().find(|(f, _)| {
+            let optional = desc.optional.iter().find(|(i, _)| type_name(i) == **name);
+            optional.and_then(|(i, _)| desc.fake_says(i)).as_deref() == Some(&**f)
+        });
+        if let Some((_, pos)) = says
+            && !fake.says_available
+        {
+            wrong.push((
+                *pos,
+                "the fake's available says whether the interface is there: fn available() -> Bool { ... }"
+                    .into(),
+            ));
         }
         for ty in &fake.types {
             let of_world = desc.types.iter().find(|t| t.name() == &*ty.name);
@@ -1878,6 +2023,12 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
     for (block, text, what) in parts {
         if what.is_empty() {
             checker.private = std::mem::take(&mut private);
+            checker.optional = desc.optional_functions();
+            checker.faked = fakes
+                .iter()
+                .flat_map(|f| &f.fns)
+                .map(|(name, _)| name.clone())
+                .collect();
         }
         checker.host_lines = match what {
             "" => IMPORTS_LINE..u32::MAX,

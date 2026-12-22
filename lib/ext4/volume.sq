@@ -86,10 +86,8 @@ pub fn Volume<D>.find(self, path: Str) -> Result<Option<Inode>, Str> {
         if here.kind != Folder {
             return Ok(None)
         }
-        match self.lookup(here, name)? {
-            Some(inode) => { here = inode }
-            None => { return Ok(None) }
-        }
+        let Some(inode) = self.lookup(here, name)? else { return Ok(None) }
+        here = inode
     }
     Ok(Some(here))
 }
@@ -99,9 +97,8 @@ pub fn Volume<D>.lookup(self, folder: Inode, name: Str) -> Result<Option<Inode>,
     let wanted = bytes(name)
     var next = 0
     while let Some((i, block)) = self.folder_block(folder, next)? {
-        match inode_of(block, name: wanted)? {
-            Some(number) => { return Ok(Some(self.inode(number)?)) }
-            None => {}
+        if let Some(number) = inode_of(block, name: wanted)? {
+            return Ok(Some(self.inode(number)?))
         }
         next = i + 1
     }
@@ -134,10 +131,10 @@ pub fn Volume<D>.folder_block(self, folder: Inode, from: Int) -> Result<Option<(
     var i = from
     while i < self.blocks_of(folder) {
         let run = self.run(folder, i)?
-        match run.start {
-            Some(at) => { return Ok(Some((i, self.blocks.block(at)?))) }
-            None => { i += run.count }
+        if let Some(at) = run.start {
+            return Ok(Some((i, self.blocks.block(at)?)))
         }
+        i += run.count
     }
     Ok(None)
 }

@@ -115,7 +115,7 @@ impl FnGen {
         }
         match e {
             Expr::Nil
-            | Expr::Char(_)
+            | Expr::Char(..)
             | Expr::Bool(_)
             | Expr::Int(..)
             | Expr::Float(_)
@@ -167,8 +167,12 @@ impl FnGen {
                 fields.iter().any(|(_, value)| self.has_sites(c, value))
                     | base.as_ref().is_some_and(|b| self.has_sites(c, b))
             }
-            Expr::Match(subject, arms) => {
-                self.has_sites(c, subject) | arms.iter().any(|arm| self.has_sites(c, &arm.body))
+            Expr::Match(subject, arms, _) => {
+                self.has_sites(c, subject)
+                    | arms.iter().any(|arm| {
+                        let guard = arm.guard.as_ref().is_some_and(|guard| self.has_sites(c, guard));
+                        guard | self.has_sites(c, &arm.body)
+                    })
             }
         }
     }
@@ -190,6 +194,9 @@ impl FnGen {
                         Target::Index(list, index) => self.has_sites(c, list) | self.has_sites(c, index),
                         Target::Field(object, _) => self.has_sites(c, object),
                     }
+            }
+            StmtKind::LetElse(_, value, otherwise) => {
+                self.has_sites(c, value) | self.block_has_sites(c, otherwise)
             }
             StmtKind::Return(Some(value)) => self.has_sites(c, value),
             StmtKind::Yield(value) => self.yield_sites() | self.has_sites(c, value),
@@ -431,6 +438,16 @@ impl FnGen {
         self.emit(I::LocalSet(taken));
         self.close();
         Ok(())
+    }
+
+    /// Go to `label` if the function resumes in the code there.
+    pub(super) fn resuming_in(&mut self, label: u32) {
+        if self.guarding() {
+            self.emit(I::GlobalGet(rt::global::mode));
+            self.emit(I::I32Const(REWINDING));
+            self.emit(I::I32Eq);
+            self.br_if(label);
+        }
     }
 
     /// After the call `e`: if it can suspend, and did, unwind.

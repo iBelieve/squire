@@ -5,7 +5,8 @@ pub fn printable(text: Str) -> Str {
     for c in text {
         out.push_char(match c {
             '\t' => ' ',
-            _ => if c >= ' ' && c <= '~' { c } else { '?' },
+            ' '..='~' => c,
+            _ => '?',
         })
     }
     out.to_str()
