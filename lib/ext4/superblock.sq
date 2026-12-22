@@ -147,3 +147,51 @@ fn label(field: Bytes) -> Str {
     }
     field.slice(0, end).utf8().unwrap_or("")
 }
+
+test "features this cannot read are named" {
+    assert_eq(check_features(KNOWN), Ok(nil))
+    assert_eq(
+        check_features(KNOWN | 0x4 | 0x10000),
+        Err("the file system has changes in its journal that are not replayed, encryption, which cannot be read yet"),
+    )
+    assert_eq(check_features(KNOWN | 0x8000_0000), Err("the file system has unknown features (80000000)"))
+    assert_eq(
+        check_features(FILE_TYPES),
+        Err("the file system is older than ext4: its files have no extents, or its folders no types"),
+    )
+}
+
+test "a superblock whose numbers do not fit is refused" {
+    let good = Superblock {
+        block_size: 1024,
+        blocks: 9000,
+        first_block: 1,
+        blocks_per_group: 8192,
+        inodes: 256,
+        inodes_per_group: 128,
+        inode_size: 256,
+        descriptor_size: 32,
+        uuid: bytes(16),
+        label: "",
+    }
+    let disk = 9000 * 1024
+    assert_eq(good.groups(), 2)
+    assert_eq(good.check(disk), Ok(nil))
+    assert_eq(good.check(disk - 1), Err("the file system is larger than its disk"))
+    for bad in [
+        Superblock { inodes: 255, ..good },
+        Superblock { inode_size: 200, ..good },
+        Superblock { descriptor_size: 16, ..good },
+        Superblock { first_block: 0, ..good },
+        Superblock { blocks_per_group: 0, ..good },
+        Superblock { inodes_per_group: 8193, ..good },
+    ] {
+        assert_eq(bad.check(disk), damaged())
+    }
+}
+
+test "a label ends at its first zero" {
+    assert_eq(label(bytes("squire") + bytes(10)), "squire")
+    assert_eq(label(bytes("sixteen letters!")), "sixteen letters!")
+    assert_eq(label(bytes([u8(0xff)])), "")
+}

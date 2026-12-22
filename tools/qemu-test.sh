@@ -662,13 +662,13 @@ expected=(
     "[fetch] hello from the Squire test server"
     "[fetch] third line"
     "[init] fetch finished"
-    # A certificate for another name, and a name never granted.
-    "[init] line 48: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
-    "[init] line 52: fetch failed: elsewhere.test is not granted"
     # A request with a body and headers of its own.
     "[fetch] 5 bytes of text/plain, X-Test squire: hello"
     # One that is sent in pieces.
     "[fetch] 40000 bytes of text/plain, X-Test long: xxx"
+    # A certificate for another name, and a name never granted.
+    "[init] line 55: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
+    "[init] line 59: fetch failed: elsewhere.test is not granted"
     # A component that uses the GC proposal: Winch cannot compile it, so
     # Cranelift does. Its objects outlive collections and moves, and a
     # second instance that keeps everything alive traps when its GC heap
@@ -901,6 +901,9 @@ dns_asked=$(sort -u "$net/dns.log" 2>/dev/null | tr '\n' ' ')
 for request_line in "GET /hello HTTP/1.1" "Host: squire.test:$https_port" "User-Agent: Squire"; do
     grep -qxF "$request_line" "$net/http.log" 2>/dev/null || fail "expected \"$request_line\" in the HTTPS server's log"
 done
+# All of fetch's requests went over one connection.
+connections=$(grep -cxF connected "$net/http.log" 2>/dev/null || true)
+[[ "$connections" == 1 ]] || fail "expected one connection to the HTTPS server, got ${connections:-none}"
 # How long the kernel ran after init: until the test pressed the power
 # button and the work in the background was done. The kernel counted
 # preemptions while it ran.
@@ -933,8 +936,8 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
 [init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
 [init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
-[init] line 48: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
-[init] line 52: fetch failed: elsewhere.test is not granted
+[init] line 55: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
+[init] line 59: fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
 [init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
 wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed

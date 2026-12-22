@@ -4,7 +4,7 @@
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
-use smoltcp::socket::{dhcpv4, tcp, udp};
+use smoltcp::socket::{Socket, dhcpv4, tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
 use std::collections::VecDeque;
@@ -32,6 +32,9 @@ pub const SLICE_NS: u64 = 50_000_000;
 
 /// The most sockets at once, of either kind, for all callers together.
 pub const MAX_SOCKETS: usize = 32;
+
+/// The most sockets that callers may hold, with those that are over.
+const MAX_HANDLES: usize = 8 * MAX_SOCKETS;
 
 /// A TCP connection's receive and send buffers.
 const TCP_RX_BUFFER: usize = 64 * 1024;
@@ -308,12 +311,49 @@ impl<L: Link> Stack<L> {
     }
 
     fn add(&mut self, socket: impl smoltcp::socket::AnySocket<'static>) -> Result<SocketHandle, String> {
-        if self.sockets.iter().count() >= MAX_SOCKETS + usize::from(self.dhcp.is_some()) {
+        if self.open_sockets() >= MAX_SOCKETS {
+            // Connections that their callers do not use time out as it
+            // polls.
+            self.flush()?;
+            self.empty_dead();
+        }
+        if self.open_sockets() >= MAX_SOCKETS {
             return Err(format!(
                 "the network stack has {MAX_SOCKETS} sockets open already"
             ));
         }
+        if self.sockets.iter().count() >= MAX_HANDLES {
+            return Err("the network stack's callers hold too many closed connections".into());
+        }
         Ok(self.sockets.add(socket))
+    }
+
+    /// How many sockets there are, but for the DHCP client and the emptied
+    /// ones.
+    fn open_sockets(&self) -> usize {
+        self.sockets
+            .iter()
+            .filter(|(_, socket)| match socket {
+                Socket::Tcp(socket) => socket.recv_capacity() > 0,
+                Socket::Dhcpv4(_) => false,
+                _ => true,
+            })
+            .count()
+    }
+
+    /// Take the buffers of connections that are over and read to their end,
+    /// which their callers have not dropped yet. What is left behaves the
+    /// same.
+    fn empty_dead(&mut self) {
+        for (_, socket) in self.sockets.iter_mut() {
+            if let Socket::Tcp(socket) = socket
+                && socket.state() == tcp::State::Closed
+                && !socket.can_recv()
+            {
+                let none = || tcp::SocketBuffer::new(Vec::new());
+                *socket = tcp::Socket::new(none(), none());
+            }
+        }
     }
 
     /// Start connecting to `address` on `port`.
@@ -370,13 +410,38 @@ impl<L: Link> Stack<L> {
         Ok(sent)
     }
 
+    /// Whether `tcp_receive` has something to return now, bytes or the end,
+    /// without waiting for it.
+    pub fn tcp_arrived(&mut self, handle: SocketHandle) -> Result<bool, String> {
+        // What the link has already, a few frames at a time, for a slice
+        // at most: other connections' frames may keep coming.
+        let deadline = self.link.now_ns().saturating_add(SLICE_NS);
+        loop {
+            self.flush()?;
+            if self.tcp_ready(handle) {
+                return Ok(true);
+            }
+            if self.link.now_ns() >= deadline {
+                return Ok(false);
+            }
+            let frames = self.link.receive(0)?;
+            if frames.is_empty() {
+                return Ok(false);
+            }
+            self.frames.received.extend(frames);
+        }
+    }
+
+    /// Whether the connection has bytes to read, or none will come.
+    fn tcp_ready(&mut self, handle: SocketHandle) -> bool {
+        let socket = self.tcp(handle);
+        socket.can_recv() || !socket.may_recv() && !connecting(socket.state())
+    }
+
     /// Up to `max` bytes that arrived, after waiting a slice for some.
     /// `None` at the end.
     pub fn tcp_receive(&mut self, handle: SocketHandle, max: usize) -> Result<Option<Vec<u8>>, String> {
-        self.pump(|stack| {
-            let socket = stack.tcp(handle);
-            socket.can_recv() || !socket.may_recv() && !connecting(socket.state())
-        })?;
+        self.pump(|stack| stack.tcp_ready(handle))?;
         let socket = self.tcp(handle);
         if !socket.can_recv() {
             if socket.may_recv() || connecting(socket.state()) {
