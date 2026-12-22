@@ -29,13 +29,12 @@ pub fn load(path: &Path) -> Result<Source> {
 pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
     let source = load(file)?;
     let at = |e: String| Error::msg(format!("{}: {e}", file.display()));
-    let component = lang::wit::component(&source, wit_dir).map_err(at)?;
-    let mut crates = Vec::new();
+    let mut component = lang::wit::component(&source, wit_dir).map_err(at)?;
     for folder in source.crates() {
         let built = crate::componentize(&build_crate(&folder)?)?;
         // Its calls cannot reach past the package it is in, which the
         // package's `use` lines would not show.
-        let imports = imports(&built)?;
+        let (imports, exports) = interfaces(&built)?;
         if !imports.is_empty() {
             bail!(
                 "the Rust crate {} imports {}: a crate in a Squire package imports nothing, so that the package's use lines are all it can reach",
@@ -43,13 +42,48 @@ pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
                 imports.join(", ")
             );
         }
-        crates.push(built);
+        component = join(component, built, &exports)
+            .map_err(|e| at(format!("joining the Rust crate {}: {e}", folder.display())))?;
     }
-    if crates.is_empty() {
-        return Ok(component);
+    Ok(component)
+}
+
+/// `package` joined with the Rust crate `built`, which exports `exports`.
+/// It has to fill an import, and each one that it has the interface for:
+/// `compose` leaves open those whose types differ.
+fn join(package: Vec<u8>, built: Vec<u8>, exports: &[String]) -> Result<Vec<u8>, String> {
+    // The versions may differ, if they are compatible.
+    let unversioned = |name: &str| name.split('@').next().unwrap_or_default().to_string();
+    let exports: Vec<_> = exports.iter().map(|e| unversioned(e)).collect();
+    let open = |component: &[u8]| -> Result<Vec<String>, String> {
+        let (mut imports, _) = interfaces(component).map_err(|e| format!("{e:#}"))?;
+        imports.retain(|i| exports.contains(&unversioned(i)));
+        Ok(imports)
+    };
+    let wanted = open(&package)?;
+    if wanted.is_empty() {
+        return Err(format!(
+            "the package uses none of the interfaces it exports ({})",
+            exports.join(", ")
+        ));
     }
-    squire_compose::compose(component, crates)
-        .map_err(|e| at(format!("joining the package and its Rust crates: {e}")))
+    let differ = |names: &[String]| {
+        format!(
+            "its {} is not the one the package uses: was it built from other WIT?",
+            names.join(", ")
+        )
+    };
+    let joined = squire_compose::compose(package, vec![built]).map_err(|e| {
+        // None of them fits.
+        match e.contains("no matching imports") {
+            true => differ(&wanted),
+            false => e,
+        }
+    })?;
+    match open(&joined)? {
+        left if left.is_empty() => Ok(joined),
+        left => Err(differ(&left)),
+    }
 }
 
 /// Build the Rust crate in `folder` to WebAssembly, with Cargo (which does
@@ -86,14 +120,16 @@ pub fn build_crate(folder: &Path) -> Result<PathBuf> {
     }
 }
 
-/// The names of what `component` imports.
-fn imports(component: &[u8]) -> Result<Vec<String>> {
+/// The names of what `component` imports, and of what it exports.
+fn interfaces(component: &[u8]) -> Result<(Vec<String>, Vec<String>)> {
     let decoded = wit_component::decode(component).map_err(|e| Error::msg(format!("{e:#}")))?;
     let wit_component::DecodedWasm::Component(resolve, world) = decoded else {
         bail!("a WIT package, not a component");
     };
-    let imports = resolve.worlds[world].imports.keys();
-    Ok(imports.map(|key| resolve.name_world_key(key)).collect())
+    let world = &resolve.worlds[world];
+    let imports = world.imports.keys().map(|key| resolve.name_world_key(key));
+    let exports = world.exports.keys().map(|key| resolve.name_world_key(key));
+    Ok((imports.collect(), exports.collect()))
 }
 
 /// In CI (`lang::diag::in_ci`), fail if the Squire file `file`, which
@@ -302,7 +338,7 @@ mod tests {
         let joined = compile(&package, &wit);
         fs::remove_dir_all(&wit).unwrap();
         let joined = joined.unwrap();
-        assert_eq!(imports(&joined).unwrap(), Vec::<String>::new());
+        assert_eq!(interfaces(&joined).unwrap().0, Vec::<String>::new());
 
         let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
         let component = Component::new(&engine, &joined).unwrap();
@@ -325,6 +361,46 @@ mod tests {
         };
         assert_eq!(call(&["hey", "you"]), Ok("HEY!YOU!".into()));
         assert_eq!(call(&["hey", ""]), Err("no text".into()));
+    }
+
+    /// A crate with an interface that the package does not use, or uses with
+    /// other types, is not left out in silence.
+    #[test]
+    fn rust_crates_have_to_fit_their_package() {
+        let api = |name: &str, ty: &str| {
+            format!(
+                r#"(core module $m{name} (func (export "f") (result {ty}) ({ty}.const 1)))
+                (core instance $c{name} (instantiate $m{name}))
+                (func $f{name} (result {}) (canon lift (core func $c{name} "f")))
+                (instance $i{name} (export "f" (func $f{name})))
+                (export "test:x/{name}@0.1.0" (instance $i{name}))"#,
+                if ty == "i32" { "u32" } else { "u64" }
+            )
+        };
+        let component = |parts: &[String]| wat::parse_str(format!("(component {})", parts.concat())).unwrap();
+        let uses = |name: &str| {
+            format!(r#"(import "test:x/{name}@0.1.0" (instance (export "f" (func (result u32)))))"#)
+        };
+        let package = component(&[uses("a"), uses("b")]);
+        let join = |parts: &[String]| {
+            let built = component(parts);
+            let (_, exports) = interfaces(&built).unwrap();
+            super::join(package.clone(), built, &exports)
+        };
+        let joined = join(&[api("a", "i32")]).unwrap();
+        assert_eq!(interfaces(&joined).unwrap().0, ["test:x/b@0.1.0"]);
+        join(&[api("a", "i32"), api("c", "i32")]).unwrap();
+
+        let err = join(&[api("c", "i32")]).unwrap_err();
+        assert!(
+            err.contains("uses none of the interfaces it exports (test:x/c)"),
+            "{err}"
+        );
+        // One of two fits, and the only one does not.
+        for parts in [vec![api("a", "i32"), api("b", "i64")], vec![api("b", "i64")]] {
+            let err = join(&parts).unwrap_err();
+            assert!(err.contains("its test:x/b@0.1.0 is not the one"), "{err}");
+        }
     }
 
     /// A crate that would reach further than its package's use lines say.
