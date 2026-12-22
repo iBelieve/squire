@@ -482,6 +482,7 @@ async fn start(recipe: Recipe, restart: bool) -> Result<Arc<Callee<Guest>>, Stri
         instance,
         &component,
         Some(Box::new(supervisor)),
+        Some(|guest| &mut guest.links),
     ))
 }
 

@@ -28,7 +28,9 @@ arguments back, and check that both print the same.
   (`package`, `interface Forms`, `provide Points`, and `provide
   test:abi/Swapper` serving another package's; `interface Archive` is a
   contract with a resource, which nothing here serves): the test checks
-  the WIT generated from it, then runs it both ways.
+  the WIT generated from it, then runs it both ways. Some of its functions
+  have optional and symmetric parameters, which the WIT notes in their
+  documentation; `Host.many` in `abi.wit` has such a note written by hand.
 - `respkg.sq`: a package file whose block defines a class and a resource,
   which become WIT resources (constructor, methods, a static function,
   lent and given): the test checks their WIT, then runs it both ways

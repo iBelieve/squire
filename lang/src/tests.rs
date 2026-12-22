@@ -295,7 +295,7 @@ fn a_field_s_default_is_a_constant_of_its_type() {
         let found = one(input);
         assert!(found.contains(error), "{input}: {found}");
         let code = crate::diag::classify(crate::diag::Kind::Type, &found).name;
-        assert_eq!(code, "field-default", "{found}");
+        assert_eq!(code, "default-value", "{found}");
     }
     assert_eq!(
         one("record P { x: Int = 1, y: Int }; P {}"),
@@ -317,6 +317,220 @@ fn a_default_that_changes_takes_its_users_along() {
         assert_eq!(eval(&[one, make, new, "f()"]), ["P { x: 1 } : P"]);
     }
     assert_eq!(eval(&[one, make, "\n\nrecord P { x: Int = 1 }"]), ["record P"]);
+}
+
+/// A parameter with a default is optional, and what a call names has to be
+/// right.
+#[test]
+fn calls_name_their_arguments() {
+    let copy = "fn copy(from: Str, to: Str, retries: Int = 3, fast: Bool = false) -> Str { from + to + \"{retries} {fast}\" }";
+    for (call, error) in [
+        (
+            "copy(\"a\", \"b\")",
+            "name this argument of copy, as from: ... (from and to are of one type, so nothing would tell if they were swapped)",
+        ),
+        (
+            "copy(from: \"a\", \"b\")",
+            "name this argument of copy, as to: ... (to and from are of one type",
+        ),
+        // A variable names its own parameter only.
+        (
+            "let to = \"a\"; let from = \"b\"; copy(to, from)",
+            "name this argument of copy, as from: ...",
+        ),
+        ("copy(to: \"a\", from: \"b\")", "copy needs its argument from too"),
+        ("copy(from: \"a\")", "copy needs its argument to too"),
+        (
+            "copy(from: \"a\", to: \"b\", 5)",
+            "retries is optional in copy, so name it: retries: ...",
+        ),
+        (
+            "copy(from: \"a\", to: \"b\", fast: true, retries: 5)",
+            "retries goes before fast: arguments are in the order of copy's parameters",
+        ),
+        (
+            "copy(from: \"a\", to: \"b\", to: \"c\")",
+            "copy gets its argument to twice",
+        ),
+        (
+            "copy(from: \"a\", to: \"b\", tries: 5)",
+            "copy has no parameter tries, only from, to, retries, fast",
+        ),
+        (
+            "copy(from: \"a\", to: \"b\", retries: 1, fast: true, 5)",
+            "copy takes 4 arguments at most, not 5",
+        ),
+        (
+            "copy(from: \"a\", to: 5)",
+            "the argument to of copy should be Str, not Int",
+        ),
+        (
+            "let g = copy; g(from: \"a\", to: \"b\", 1, true)",
+            "g has no names for its arguments: leave out from:",
+        ),
+        (
+            "fn f() -> Int { 1 }; f(x: 1)",
+            "f has no parameter x: it takes none",
+        ),
+        (
+            "[1, 2].slice(0, 1)",
+            "name this argument of slice, as start: ... (start and end are of one type",
+        ),
+        (
+            "\"abc\"[0..1]",
+            "s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)",
+        ),
+        (
+            "[1, 2].push(item: 1)",
+            "push has no names for its arguments: leave out item:",
+        ),
+        ("Some(x: 1)", "Some has no names for its arguments: leave out x:"),
+        ("nope(x: 1)", "no function named nope"),
+        (
+            "fn f(n: Int, at: Int = nope) -> Int { n + at }",
+            "the default of at is not a constant: a literal, an enum's case",
+        ),
+        (
+            "fn f(n: Int, at: Int = \"a\") -> Int { n + at }",
+            "the default of at should be Int, not Str",
+        ),
+        (
+            "fn f<T>(n: Int, at: List<T> = [1]) -> Int { n + at.len() }",
+            "the default of at should be",
+        ),
+        (
+            "trait T { fn f(self, n: Int = 1) -> Int }; impl T for Int { fn f(self, n: Int = 1) -> Int { self + n } }",
+            "Int.f takes its arguments as trait T says: leave out what it says of n, its default",
+        ),
+        (
+            "trait T { fn f(self, a: Int, b: Int) -> Int }; impl T for Int { fn f(self, a: Int, b: Int) -> Int symmetric(a, b) { self + a + b } }",
+            "Int.f takes its arguments as trait T says: leave out what it says of a, its symmetric",
+        ),
+        (
+            "trait T { fn f(self, a: Int, b: Int) -> Int }; impl T for Int { fn f(self, b: Int, a: Int) -> Int { self + a - b } }",
+            "Int.f has b where trait T has a: calls go by the trait's names, so use them here too",
+        ),
+        (
+            "trait T { fn f(self, a: Int, b: Int) -> Int }; fn g<X: T>(x: X) -> Int { x.f(1, 2) }",
+            "name this argument of T.f, as a: ...",
+        ),
+    ] {
+        let found = eval(&[copy, call]).pop().unwrap();
+        assert!(found.contains(error), "{call}: {found}");
+        let code = crate::diag::classify(crate::diag::Kind::Type, &found).name;
+        let want = match error {
+            e if e.starts_with("the default of") => "default-value",
+            e if e.contains("should be") => "type-mismatch",
+            e if e.contains("no function named") => "undefined",
+            e if e.contains("at most") => code,
+            e if e.contains("s.byte_slice") => "string-units",
+            e if e.contains("as trait T says") => "trait-rules",
+            _ => "argument-names",
+        };
+        assert_eq!(code, want, "{found}");
+    }
+    // A required argument needs no name, whatever a variable is called.
+    let setup = "fn f(n: Int, size: Int = 1) -> Int { n * 10 + size }; let size = 4";
+    assert_eq!(eval(&[setup, "f(size)"]), ["41 : Int"]);
+    assert_eq!(eval(&[setup, "f(1, size)"]), ["14 : Int"]);
+}
+
+#[test]
+fn optional_and_symmetric_parameters_are_written_so() {
+    for (input, error) in [
+        (
+            "fn f(a: Int = 1, b: Str) {}",
+            "b is required, so it goes before a, which has a default",
+        ),
+        (
+            "let f = fn(a: Int = 1) { a }",
+            "only a named function's parameters can be optional",
+        ),
+        (
+            "fn f(a: Int, b: Int) symmetric(a, c) {}",
+            "symmetric names parameters, and c is not one",
+        ),
+        (
+            "fn f(a: Int, b: Int) symmetric(a) {}",
+            "symmetric names two or more parameters that can be swapped, like symmetric(a, b)",
+        ),
+        (
+            "fn f(a: Int, b: Str, c: Int) symmetric(a, c) {}",
+            "symmetric is for parameters of one type side by side, in order: a and c are not",
+        ),
+        (
+            "fn f(a: Int, b: Int) symmetric(b, a) {}",
+            "symmetric is for parameters of one type side by side, in order: b and a are not",
+        ),
+        (
+            "fn f(a: Int, b: Int = 1) symmetric(a, b) {}",
+            "b has a default, so a call names it anyway: leave it out of symmetric",
+        ),
+    ] {
+        let found = one(input);
+        assert!(found.starts_with("syntax error"), "{input}: {found}");
+        assert!(found.contains(error), "{input}: {found}");
+    }
+}
+
+/// Code that calls a function was checked with its names and defaults.
+#[test]
+fn argument_names_that_change_take_their_users_along() {
+    let (one, user) = (
+        "fn f(a: Int, b: Int = 1) -> Int { a + b }",
+        "fn g() -> Int { f(1) }",
+    );
+    for new in [
+        "fn f(a: Int, b: Int = 2) -> Int { a + b }",
+        "fn f(a: Int, c: Int = 1) -> Int { a + c }",
+        "fn f(a: Int, b: Int) -> Int { a + b }",
+    ] {
+        let line = eval(&[one, user, new]).pop().unwrap();
+        assert!(
+            line.contains("would change the names or defaults its calls rely on, but g uses it"),
+            "{new}: {line}"
+        );
+    }
+    // A name no call has to give can change.
+    let same = "fn f(x: Int, b: Int = 1) -> Int { x * b }";
+    assert_eq!(eval(&[one, user, same, "g()"]).pop().unwrap(), "1 : Int");
+}
+
+/// A constant shown as code reads back as itself.
+#[test]
+fn constants_show_as_code() {
+    use crate::ast::{Constant, StmtKind};
+    for text in [
+        "nil",
+        "true",
+        "\"\\u{200d}{{\\u{1b}}}\"",
+        "'\\u{7d}'",
+        "-3",
+        "9223372036854775807",
+        "1.0",
+        "-2.5",
+        "100000000000000000000000000.0",
+        "0.00000000000000000001",
+        "'\\''",
+        "'{'",
+        "\"a \\\"q\\\" {{x}} \\n\"",
+        "[]",
+        "[1, 2]",
+        "(1, \"a\")",
+        "None",
+        "Some(End(-1))",
+        "P { x: 1, q: [Q {}] }",
+    ] {
+        let parsed = |text: &str| {
+            let mut block = crate::parser::parse(&format!("{text}\n")).unwrap();
+            match block.stmts.pop().unwrap().kind {
+                StmtKind::Expr(e) => e.constant(&|_| true).unwrap_or_else(|| panic!("{text}")),
+                _ => panic!("{text}"),
+            }
+        };
+        let (value, shown) = (parsed(text), Constant(&parsed(text)).to_string());
+        assert!(value.same_constant(&parsed(&shown)), "{text}: {shown}");
+    }
 }
 
 #[test]
@@ -669,12 +883,12 @@ fn strings_count_bytes_and_chars_are_their_own_type() {
     assert_eq!(one("\"héllo\".byte_len()"), "6 : Int");
     assert_eq!(one("\"héllo\".char_len()"), "5 : Int");
     assert_eq!(one("\"héllo\".char_at(1)"), "'é' : Char");
-    assert_eq!(one("\"héllo\".substring(1, 3)"), "\"él\" : Str");
+    assert_eq!(one("\"héllo\".substring(start: 1, end: 3)"), "\"él\" : Str");
     assert_eq!(one("\"héllo\".find(\"l\")"), "Some(2) : Option<Int>");
     assert_eq!(one("\"héllo\".byte_find(\"l\")"), "Some(3) : Option<Int>");
     assert_eq!(
         one("\"héllo\".len()"),
-        "type error: len: a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(a, b) or s.substring(a, b)"
+        "type error: len: a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)"
     );
     assert_eq!(one("list(\"hé\")"), "['h', 'é'] : List<Char>");
     assert_eq!(
@@ -885,11 +1099,11 @@ fn option_result_and_the_question_mark() {
     let parse = "fn digit(s: Str) -> Result<Int, Str> {\n  match s { \"0\" => Ok(0), \"1\" => Ok(1), _ => Err(\"not a digit: {s}\") }\n}";
     let sum = "fn add(a: Str, b: Str) -> Result<Int, Str> { Ok(digit(a)? + digit(b)?) }";
     assert_eq!(
-        eval(&[parse, sum, "add(\"1\", \"1\")"]),
+        eval(&[parse, sum, "add(a: \"1\", b: \"1\")"]),
         ["Ok(2) : Result<Int, Str>"]
     );
     assert_eq!(
-        eval(&[parse, sum, "add(\"1\", \"x\")"]),
+        eval(&[parse, sum, "add(a: \"1\", b: \"x\")"]),
         ["Err(\"not a digit: x\") : Result<Int, Str>"]
     );
     // ? returns before the rest runs.
@@ -1042,7 +1256,7 @@ fn built_ins_are_called_one_way() {
     assert_eq!(one("len([1])"), "type error: len is a method: write xs.len()");
     assert_eq!(
         one("slice([1], 0, 1)"),
-        "type error: slice is a method: write xs.slice(start, end)"
+        "type error: slice is a method: write xs.slice(start: a, end: b)"
     );
     assert_eq!(
         one("[1].print()"),
@@ -1366,7 +1580,10 @@ fn bytes() {
         one("bytes([1, 2]) + bytes([3])"),
         "bytes([0x01, 0x02, 0x03]) : Bytes"
     );
-    assert_eq!(one("bytes([1, 2, 3]).slice(1, 3)"), "bytes([0x02, 0x03]) : Bytes");
+    assert_eq!(
+        one("bytes([1, 2, 3]).slice(start: 1, end: 3)"),
+        "bytes([0x02, 0x03]) : Bytes"
+    );
     assert_eq!(one("list(bytes([1, 2]))"), "[1, 2] : List<U8>");
     assert_eq!(one("bytes([1, 2]) == bytes([1, 2])"), "true : Bool");
     assert_eq!(one("bytes([0xde, 0xad, 1]).hex()"), "\"dead01\" : Str");
@@ -2541,7 +2758,7 @@ fn a_moved_resource_cannot_be_used() {
         eval(&[
             FILE,
             "fn h(a: File, own b: File) { }",
-            "{ let f = File { name: \"x\" }; h(f, f) }"
+            "{ let f = File { name: \"x\" }; h(a: f, b: f) }"
         ]),
         [twice]
     );
@@ -3097,14 +3314,14 @@ fn the_checker_works_out_which_functions_suspend() {
     assert_eq!(
         eval(&[
             "fn two(f: fn(), g: fn()) { await at_once([f, g]) }",
-            "fn x() { two(fn() {}, fn() {}) }"
+            "fn x() { two(f: fn() {}, g: fn() {}) }"
         ]),
         ["x : fn() -> List<Nil>"]
     );
     assert_eq!(
         eval(&[
             "fn two(f: fn(), g: fn()) { await at_once([f, g]) }",
-            "fn y() { await two(fn() {}, fn() { await yield_now() }) }"
+            "fn y() { await two(f: fn() {}, g: fn() { await yield_now() }) }"
         ]),
         ["y : fn() -> List<Nil>, suspends"]
     );
@@ -3146,7 +3363,7 @@ fn calls_that_can_suspend_need_await_and_only_they() {
     // it gives suspends if what it was passed does.
     assert_eq!(
         eval(&[
-            "fn compose(f: fn(Int) -> Int, g: fn(Int) -> Int) -> fn(Int) -> Int { fn(x) { await g(f(x)) } }\nfn slow(x: Int) -> Int { await yield_now(); x }\nfn add1(x: Int) -> Int { x + 1 }\nfn a() -> Int { await compose(slow, add1)(1) }\nfn b() -> Int { compose(add1, add1)(1) }"
+            "fn compose(f: fn(Int) -> Int, g: fn(Int) -> Int) -> fn(Int) -> Int { fn(x) { await g(f(x)) } }\nfn slow(x: Int) -> Int { await yield_now(); x }\nfn add1(x: Int) -> Int { x + 1 }\nfn a() -> Int { await compose(f: slow, g: add1)(1) }\nfn b() -> Int { compose(f: add1, g: add1)(1) }"
         ]),
         [
             "compose : fn(fn(Int) -> Int, fn(Int) -> Int) -> fn(Int) -> Int",
@@ -4820,7 +5037,7 @@ fn types_have_eq_hash_and_ord_by_what_they_hold() {
     // Hash and Ord have Eq; what holds a Map<K, V> has K: Hash.
     assert_eq!(
         eval(&[
-            "fn same<T: Eq>(a: T, b: T) -> Bool { a == b }",
+            "fn same<T: Eq>(a: T, b: T) -> Bool symmetric(a, b) { a == b }",
             "fn both<K: Hash, O: Ord>(a: K, b: O) -> Bool { same(a, a) && same(b, b) }",
             "fn has<K, V>(m: Map<K, V>, k: K) -> Bool { m.contains_key(k) }",
             "(both(1, 'a'), has(Map.from([(1, 2)].iter()), 1))"
