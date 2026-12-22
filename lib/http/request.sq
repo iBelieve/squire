@@ -1,0 +1,70 @@
+use @/text/printable
+use @/url/{Url, lower}
+
+/// A request, to write to a connection to its URL's host.
+pub record Request {
+    /// In capitals: `GET`.
+    method: Str,
+    url: Url,
+    /// Names, in any case, and values.
+    headers: List<(Str, Str)>,
+    body: Bytes,
+}
+
+/// The headers that say where a request goes and where it ends. They are
+/// written here, so a program cannot make a server read one request as
+/// another, or as one for another host.
+let OWN_HEADERS = [
+    "host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer", "expect",
+]
+
+/// The bytes that go before its body. The connection closes after the
+/// response. An error if the method, the URL or a header is not one that
+/// HTTP can send, or the body is one the method does not have.
+pub fn Request.head(self) -> Result<Bytes, Str> {
+    if !is_token(self.method) {
+        return Err("a bad method: {printable(self.method)}")
+    }
+    if self.body.len() > 0 && (self.method == "GET" || self.method == "HEAD") {
+        return Err("a {self.method} request has no body")
+    }
+    let url = self.url
+    url.check()?
+    let out = StrBuilder()
+    out.push("{self.method} {url.path} HTTP/1.1\r\n")
+    out.push(if url.port == u16(443) { "Host: {url.host}\r\n" } else { "Host: {url.host}:{url.port}\r\n" })
+    if !self.has("user-agent") {
+        out.push("User-Agent: Squire\r\n")
+    }
+    if !self.has("accept") {
+        out.push("Accept: */*\r\n")
+    }
+    for (name, value) in self.headers {
+        if !is_token(name) {
+            return Err("a bad header name: {printable(name)}")
+        }
+        if OWN_HEADERS.iter().any(fn(h) { h == lower(name) }) {
+            return Err("the header {name} is not a program's to set")
+        }
+        if !value.chars().all(fn(c) { c == '\t' || c >= ' ' && c <= '~' }) {
+            return Err("a value for the header {name} that is not printable ASCII")
+        }
+        out.push("{name}: {value}\r\n")
+    }
+    // A server may wait for the body of these, unless it is told of none.
+    let may_have_body = ["POST", "PUT", "PATCH"].iter().any(fn(m) { m == self.method })
+    if self.body.len() > 0 || may_have_body {
+        out.push("Content-Length: {self.body.len()}\r\n")
+    }
+    out.push("Connection: close\r\n\r\n")
+    Ok(bytes(out.to_str()))
+}
+
+fn Request.has(self, name: Str) -> Bool {
+    self.headers.iter().any(fn(h) { lower(h.0) == name })
+}
+
+/// Whether `text` can be a method or a header's name (RFC 9110, 5.6.2).
+fn is_token(text: Str) -> Bool {
+    text != "" && text.chars().all(fn(c) { c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(str(c)) })
+}

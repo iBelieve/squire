@@ -11,8 +11,8 @@ it gets to DIR/dns.log, and each HTTP request line and header to
 DIR/http.log. It serves until killed.
 
 DNS: squire.test and wrong-name.test are 10.0.2.2; every other name does
-not exist. HTTPS: GET /hello answers a few lines of text; anything else is
-a 404.
+not exist. HTTPS: GET /hello answers a few lines of text, and POST /echo what
+it got; anything else is a 404.
 """
 
 import http.server
@@ -40,8 +40,17 @@ def main():
             log("http.log", self.requestline)
             for name, value in self.headers.items():
                 log("http.log", f"{name}: {value}")
-            body = BODY if self.path == "/hello" else b"not found\n"
-            self.send_response(200 if self.path == "/hello" else 404)
+            self.answer(BODY if self.path == "/hello" else None)
+
+        def do_POST(self):
+            sent = self.rfile.read(int(self.headers["Content-Length"]))
+            kind, extra = self.headers["Content-Type"], self.headers["X-Test"]
+            text = f"{len(sent)} bytes of {kind}, X-Test {extra}: ".encode() + sent + b"\n"
+            self.answer(text if self.path == "/echo" else None)
+
+        def answer(self, body):
+            self.send_response(404 if body is None else 200)
+            body = body or b"not found\n"
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()

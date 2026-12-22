@@ -24,9 +24,13 @@
   (type $list_int (struct (field $len (mut i32)) (field $items (mut (ref null $arr_int))) (field $walkers (mut i32))))
   (type $arr_float (array (mut f64)))
   (type $list_float (struct (field $len (mut i32)) (field $items (mut (ref null $arr_float))) (field $walkers (mut i32))))
-  ;; A Char is its code point.
-  (type $arr_char (array (mut i32)))
-  (type $list_char (struct (field $len (mut i32)) (field $items (mut (ref null $arr_char))) (field $walkers (mut i32))))
+  ;; Lists of small integers hold them at their own size, signed or not;
+  ;; a U8's or S8's array is $bytes. A Char is its code point.
+  (type $list_8 (struct (field $len (mut i32)) (field $items (mut (ref null $bytes))) (field $walkers (mut i32))))
+  (type $arr_16 (array (mut i16)))
+  (type $list_16 (struct (field $len (mut i32)) (field $items (mut (ref null $arr_16))) (field $walkers (mut i32))))
+  (type $arr_32 (array (mut i32)))
+  (type $list_32 (struct (field $len (mut i32)) (field $items (mut (ref null $arr_32))) (field $walkers (mut i32))))
   (type $range (struct (field $start i64) (field $end i64)))
   ;; A list: its length, an array with room for more, and how many loops
   ;; are walking it (while any is, it cannot change).
@@ -105,6 +109,7 @@
   (data $d_not_code_point " is not a character's code point")
   (data $d_char "char: ")
   (data $d_push_str "push_str")
+  (data $d_push_bytes "push_bytes")
   (data $d_byte "byte ")
   (data $d_byte_at "byte_at")
   (data $d_byte_slice "byte_slice")
@@ -726,20 +731,20 @@
     (i32.or (i32.shl (local.get $c) (i32.const 3)) (local.get $n)))
 
   ;; `list(s)`: its characters.
-  (func $chars (param $s (ref null $bytes)) (result (ref null $list_char))
-    (local $out (ref null $arr_char)) (local $n i32) (local $at i32) (local $len i32) (local $d i32)
+  (func $chars (param $s (ref null $bytes)) (result (ref null $list_32))
+    (local $out (ref null $arr_32)) (local $n i32) (local $at i32) (local $len i32) (local $d i32)
     (local.set $len (array.len (local.get $s)))
     ;; No more characters than bytes.
-    (local.set $out (array.new_default $arr_char (local.get $len)))
+    (local.set $out (array.new_default $arr_32 (local.get $len)))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $at) (local.get $len)))
         (local.set $d (call $decode (local.get $s) (local.get $at)))
-        (array.set $arr_char (local.get $out) (local.get $n) (i32.shr_u (local.get $d) (i32.const 3)))
+        (array.set $arr_32 (local.get $out) (local.get $n) (i32.shr_u (local.get $d) (i32.const 3)))
         (local.set $n (i32.add (local.get $n) (i32.const 1)))
         (local.set $at (i32.add (local.get $at) (i32.and (local.get $d) (i32.const 7))))
         (br $next)))
-    (struct.new $list_char (local.get $n) (local.get $out) (i32.const 0)))
+    (struct.new $list_32 (local.get $n) (local.get $out) (i32.const 0)))
 
   ;; Whether `s` holds `sep` at byte `at`.
   (func $holds_at (param $s (ref null $bytes)) (param $at i32) (param $sep (ref null $bytes)) (result i32)
@@ -992,18 +997,13 @@
       (struct.get $buf $items (local.get $b)) (i32.const 0) (struct.get $buf $len (local.get $b)))
     (local.get $out))
 
-  ;; `bytes(xs)` for a List<U8> (held as Ints).
-  (func $bytes_of_list (param $list (ref null $list_int)) (result (ref null $buf))
-    (local $out (ref null $buf)) (local $i i32) (local $len i32)
-    (local.set $len (struct.get $list_int $len (local.get $list)))
+  ;; `bytes(xs)` for a List<U8>.
+  (func $bytes_of_list (param $list (ref null $list_8)) (result (ref null $buf))
+    (local $out (ref null $buf)) (local $len i32)
+    (local.set $len (struct.get $list_8 $len (local.get $list)))
     (local.set $out (call $buf_new (local.get $len)))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
-        (array.set $bytes (struct.get $buf $items (local.get $out)) (local.get $i)
-          (i32.wrap_i64 (array.get $arr_int (struct.get $list_int $items (local.get $list)) (local.get $i))))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $next)))
+    (array.copy $bytes $bytes (struct.get $buf $items (local.get $out)) (i32.const 0)
+      (struct.get $list_8 $items (local.get $list)) (i32.const 0) (local.get $len))
     (local.get $out))
 
   ;; A copy of the bytes, as an array of just their length.
@@ -1015,18 +1015,8 @@
     (local.get $out))
 
   ;; `list(b)`: a List<U8>.
-  (func $bytes_list (param $b (ref null $buf)) (result (ref null $list_int))
-    (local $items (ref null $arr_int)) (local $i i32) (local $len i32)
-    (local.set $len (struct.get $buf $len (local.get $b)))
-    (local.set $items (array.new_default $arr_int (local.get $len)))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
-        (array.set $arr_int (local.get $items) (local.get $i)
-          (i64.extend_i32_u (array.get_u $bytes (struct.get $buf $items (local.get $b)) (local.get $i))))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $next)))
-    (struct.new $list_int (local.get $len) (local.get $items) (i32.const 0)))
+  (func $bytes_list (param $b (ref null $buf)) (result (ref null $list_8))
+    (struct.new $list_8 (struct.get $buf $len (local.get $b)) (call $bytes_items (local.get $b)) (i32.const 0)))
 
   ;; Fail unless `0 <= i < b.len()`.
   (func $bytes_check (param $b (ref null $buf)) (param $i i64)
@@ -1066,15 +1056,25 @@
     (array.set $bytes (struct.get $buf $items (local.get $b)) (local.get $len) (i32.wrap_i64 (local.get $x)))
     (struct.set $buf $len (local.get $b) (i32.add (local.get $len) (i32.const 1))))
 
-  ;; `b.push_str(s)`: the bytes of `s` added to `b`, growing it to at
-  ;; least twice its length when it is full.
+  ;; `b.push_str(s)`.
   (func $bytes_push_str (param $b (ref null $buf)) (param $s (ref null $bytes))
-    (local $len i32) (local $n i32) (local $need i32) (local $grown (ref null $bytes))
+    (if (call $bytes_append (local.get $b) (local.get $s) (array.len (local.get $s)))
+      (then (call $fail_too_long_in (array.new_data $bytes $d_push_str (i32.const 0) (i32.const 8))))))
+
+  ;; `b.push_bytes(more)`. `more` can be `b`.
+  (func $bytes_push_bytes (param $b (ref null $buf)) (param $more (ref null $buf))
+    (if (call $bytes_append (local.get $b)
+          (struct.get $buf $items (local.get $more)) (struct.get $buf $len (local.get $more)))
+      (then (call $fail_too_long_in (array.new_data $bytes $d_push_bytes (i32.const 0) (i32.const 10))))))
+
+  ;; Add the first `n` bytes of `s` to `b`, growing it to at least twice
+  ;; its length when it is full: 1 if it would be too long.
+  (func $bytes_append (param $b (ref null $buf)) (param $s (ref null $bytes)) (param $n i32) (result i32)
+    (local $len i32) (local $need i32) (local $grown (ref null $bytes))
     (local.set $len (struct.get $buf $len (local.get $b)))
-    (local.set $n (array.len (local.get $s)))
     (local.set $need (i32.add (local.get $len) (local.get $n)))
     (if (i32.gt_u (local.get $need) (i32.const 1048576))
-      (then (call $fail_too_long_in (array.new_data $bytes $d_push_str (i32.const 0) (i32.const 8)))))
+      (then (return (i32.const 1))))
     (if (i32.gt_u (local.get $need) (array.len (struct.get $buf $items (local.get $b))))
       (then
         (local.set $grown (array.new_default $bytes
@@ -1087,7 +1087,8 @@
         (struct.set $buf $items (local.get $b) (local.get $grown))))
     (array.copy $bytes $bytes (struct.get $buf $items (local.get $b)) (local.get $len)
       (local.get $s) (i32.const 0) (local.get $n))
-    (struct.set $buf $len (local.get $b) (local.get $need)))
+    (struct.set $buf $len (local.get $b) (local.get $need))
+    (i32.const 0))
 
   ;; `b.pop()`.
   (func $bytes_pop (param $b (ref null $buf)) (result i64)
@@ -1454,5 +1455,5 @@
       (call $child_failed (local.get $t) (local.get $message))
       (br $next)))
 
-  ;; @sorts: build.rs puts the sort functions here, from rt_sort.wat.
+  ;; @sorts: build.rs puts the functions of rt_sort.wat and rt_numbers.wat here.
 )

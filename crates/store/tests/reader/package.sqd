@@ -1,0 +1,4 @@
+// What the tests in ../ext4.rs read disks with.
+package: "squire:ext4-reader@0.1.0"
+
+library ext4 { path: "../../../../lib/ext4" }

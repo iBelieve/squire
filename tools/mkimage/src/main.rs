@@ -245,10 +245,15 @@ fn manifest(
         if is_squire(file) {
             // Every file of a package, and of the libraries it uses.
             let source = squire::load(file)?;
-            // Cargo knows what each Rust crate is made of: its module is
-            // newer if any of that is.
+            // Cargo knows what each Rust crate is made of. The module's hash
+            // and not its time, as Cargo can put back an older one.
             for folder in source.crates() {
-                timestamps.push(squire::build_crate(&folder)?);
+                let module = fs::read(squire::build_crate(&folder)?)?;
+                let hash: String = Sha256::digest(&module)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                manifest += &format!("  {} {hash}\n", folder.display());
             }
             for part in source.paths() {
                 if part != *file {
