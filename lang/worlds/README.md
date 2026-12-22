@@ -18,7 +18,8 @@ arguments back, and check that both print the same.
   The tests also run `res.sq` as a package file that serves the same
   interface in a `provide test:res/Api` block.
 - `tasks.sq`: an async export that runs tasks, which wait on async imports:
-  while one waits, the others run.
+  while one waits, the others run. The tests also make several calls of it
+  at once, which overlap.
 - `uses.sq`: an app that names no world, only `use` lines: its world is
   `squire:console/app` (from `wit/console.wit`) plus what they name.
 - `twice.sq`: an app that imports one interface three times, under two
