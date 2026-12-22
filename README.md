@@ -339,7 +339,7 @@ Squire is a monorepo: the kernel, the system components, the shell, built-in app
 kernel/      Rust no_std kernel for aarch64 (boot, memory, interrupts, Wasmtime runtime, linker, scheduler)
 wit/         The Squire WIT worlds: system interfaces, resources and labels (today: console, clock and timer, devices, virtio, block devices, storage, the launcher, serial ports, entropy, the network, the language's REPL, the to-do service, init, the lifecycle every Squire component exports, the compiler, ping, demos, the WASI adapter), and WASI 0.3's (wit/wasi)
 components/  Base components: on-device compiler, pong, the network stack, egress and HTTP (in Squire), the to-do service in Squire, the WASI adapter (today); console (planned)
-drivers/     Drivers, as components: the PL011 UART, virtio entropy, virtio network and virtio disks (today)
+drivers/     Drivers, as components: the PL011 UART, USB keyboards, virtio entropy, virtio network and virtio disks (today)
 crates/      Rust libraries shared by the kernel, components and tools (Wasmtime config, kernel links, the boot image runtime, the scheduler, virtqueues and DMA buffers, the store)
 lib/         Squire libraries, compiled into the packages that use them (today: HTTP, terminals, and ext4, which reads the file system, so far only in tests)
 system/      Higher-level OS: init, the composition graphs, the shell, the store and test components (today); file browser, providers (planned)
