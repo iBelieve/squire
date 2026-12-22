@@ -2102,7 +2102,7 @@ mod tests {
         let wrong = [
             (
                 "use @/b/f",
-                "p/main.sq:1:1: there is no module b (a use line gives the whole path from the package's folder, then an item); there is @/a",
+                "p/main.sq:1:1: there is no module @/b (a use line gives the whole path from the package's folder, then an item); there is @/a",
             ),
             (
                 "use a/f",
@@ -2118,7 +2118,7 @@ mod tests {
             ),
             (
                 "use @/a/f",
-                "p/main.sq:1:1: the file takes f from a but never uses it: take it out of the use line",
+                "p/main.sq:1:1: the file takes f from @/a but never uses it: take it out of the use line",
             ),
             (
                 "use @/a/A",
