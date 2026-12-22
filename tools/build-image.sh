@@ -97,7 +97,7 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
-# The language, whose lexer is written in Squire.
+# The language, whose lexer and parser are written in Squire.
 lang="$target_dir/squire/lang.wasm"
 "$target_dir/release/squire-mkimage" lang "$wasm_dir/lang.wasm" "$lang"
 files+=("services/language/lang.wasm=$lang")

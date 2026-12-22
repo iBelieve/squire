@@ -1,7 +1,6 @@
 //! Which functions can suspend: the checker's effect inference.
 //!
-//! Squire has no `async fn`, but in an `interface` block, whose functions
-//! have no code to tell from (`crate::export`). A function suspends (waits while other tasks
+//! Squire has no `async fn`. A function suspends (waits while other tasks
 //! run) if it calls something that suspends: a built-in like `yield_now`,
 //! an async import of its world, or another function that suspends,
 //! including one it was passed. The checker works this out as it checks,

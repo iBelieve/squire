@@ -252,9 +252,9 @@ fn from_wit(Ipv4Address { a, b, c, d }: Ipv4Address) -> Ipv4Addr {
 }
 
 /// The stack's settings, once it has an address (from DHCP).
-async fn network_settings(until: u64) -> Result<sockets::Settings, String> {
+fn network_settings(until: u64) -> Result<sockets::Settings, String> {
     loop {
-        if let Some(settings) = sockets::current_settings().await? {
+        if let Some(settings) = sockets::current_settings()? {
             return Ok(settings);
         }
         if past(until) {
@@ -276,7 +276,7 @@ fn dns_server(
 }
 
 /// `name`'s IPv4 addresses, from `server`.
-async fn resolve(name: &str, server: (Ipv4Addr, u16), until: u64) -> Result<Vec<Ipv4Addr>, String> {
+fn resolve(name: &str, server: (Ipv4Addr, u16), until: u64) -> Result<Vec<Ipv4Addr>, String> {
     let now = clock::now();
     let cached = DNS_CACHE.with(|cache| {
         cache
@@ -298,7 +298,7 @@ async fn resolve(name: &str, server: (Ipv4Addr, u16), until: u64) -> Result<Vec<
         socket.send_to(to, port, &dns::query(id, name))?;
         let reply_by = deadline(DNS_TIMEOUT_NS).min(until);
         while !past(reply_by) {
-            let Some(datagram) = socket.receive_from().await? else {
+            let Some(datagram) = socket.receive_from()? else {
                 continue;
             };
             if from_wit(datagram.address) != address || datagram.port != port {
@@ -324,9 +324,9 @@ async fn resolve(name: &str, server: (Ipv4Addr, u16), until: u64) -> Result<Vec<
 }
 
 /// A TCP connection to `address` on `port`, established.
-async fn tcp_connect(address: Ipv4Addr, port: u16, until: u64) -> Result<TcpConnection, String> {
+fn tcp_connect(address: Ipv4Addr, port: u16, until: u64) -> Result<TcpConnection, String> {
     let connection = sockets::tcp_connect(to_wit(address), port)?;
-    while !connection.established().await? {
+    while !connection.established()? {
         if past(until) {
             return Err(format!("connecting to {address}:{port} timed out"));
         }
@@ -334,41 +334,28 @@ async fn tcp_connect(address: Ipv4Addr, port: u16, until: u64) -> Result<TcpConn
     Ok(connection)
 }
 
-/// The most bytes to take from a connection at once.
-const RECEIVE: u32 = 16 * 1024;
-
 /// TLS's transport: a TCP connection through the stack.
 struct Tcp(TcpConnection);
 
 impl tls::Transport for Tcp {
-    fn send(&mut self, bytes: &[u8]) -> Result<usize, String> {
-        Ok(self.0.send(bytes)? as usize)
-    }
-
-    async fn send_all(&mut self, mut bytes: &[u8]) -> Result<(), String> {
+    fn send(&mut self, mut bytes: &[u8]) -> Result<(), String> {
         // For all of them: a peer that takes a byte now and then does not
         // hold the caller for ever.
         let until = deadline(IO_TIMEOUT_NS);
-        loop {
-            bytes = &bytes[self.send(bytes)?..];
-            if bytes.is_empty() {
-                return Ok(());
-            }
-            while !self.0.has_room().await? {
-                if past(until) {
-                    return Err("sending timed out".into());
-                }
-            }
-            if past(until) {
+        while !bytes.is_empty() {
+            let sent = self.0.send(bytes)? as usize;
+            bytes = &bytes[sent..];
+            if !bytes.is_empty() && past(until) {
                 return Err("sending timed out".into());
             }
         }
+        Ok(())
     }
 
-    async fn receive(&mut self) -> Result<Option<Vec<u8>>, String> {
+    fn receive(&mut self) -> Result<Option<Vec<u8>>, String> {
         let until = deadline(IO_TIMEOUT_NS);
         loop {
-            match self.0.receive(RECEIVE).await? {
+            match self.0.receive(16 * 1024)? {
                 None => return Ok(None),
                 Some(bytes) if !bytes.is_empty() => return Ok(Some(bytes)),
                 Some(_) if past(until) => return Err("the server did not answer in time".into()),
@@ -377,38 +364,34 @@ impl tls::Transport for Tcp {
         }
     }
 
-    fn take(&mut self) -> Result<Option<Vec<u8>>, String> {
-        self.0.take(RECEIVE)
+    fn arrived(&mut self) -> Result<bool, String> {
+        self.0.arrived()
     }
 }
 
-/// Connect to `host` on `port` with TLS, if it is granted.
-async fn connect(host: &Host, port: u16) -> Result<tls::Session<Tcp>, String> {
+/// Connect to `host` on `port` with TLS, if `config` grants it.
+fn connect(config: &Config, host: &Host, port: u16) -> Result<tls::Session<Tcp>, String> {
     if port == 0 {
         return Err("port 0 is no port".into());
     }
-    let (tls, dns) = with_config(|config| {
-        config.grants.check(host, &client_labels())?;
-        Ok((config.tls.clone(), config.dns))
-    })?;
+    config.grants.check(host, &client_labels())?;
     let until = deadline(CONNECT_TIMEOUT_NS);
-    let settings = network_settings(until).await?;
+    let settings = network_settings(until)?;
     let addresses = match host {
         Host::Address(address) => vec![*address],
-        Host::Name(name) => resolve(name, dns_server(dns, &settings)?, until).await?,
+        Host::Name(name) => resolve(name, dns_server(config.dns, &settings)?, until)?,
     };
     let server_name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
     let mut last_error = String::new();
     for address in addresses {
-        let tcp = match tcp_connect(address, port, until).await {
+        let tcp = match tcp_connect(address, port, until) {
             Ok(tcp) => tcp,
             Err(e) => {
                 last_error = e;
                 continue;
             }
         };
-        let session = tls::Session::connect(tls, server_name, Tcp(tcp))
-            .await
+        let session = tls::Session::connect(config.tls.clone(), server_name, Tcp(tcp))
             .map_err(|e| format!("TLS with {host} failed: {e}"))?;
         print(&format!(
             "connected to {host} ({address}:{port}) with {}",
@@ -433,12 +416,12 @@ impl Guest for Egress {
 impl egress::Guest for Egress {
     type Connection = Connection;
 
-    async fn connect(host: String, port: u16) -> Result<egress::Connection, String> {
+    fn connect(host: String, port: u16) -> Result<egress::Connection, String> {
         let host = Host::parse(&host)?;
-        let session = connect(&host, port).await?;
+        let session = with_config(|config| connect(config, &host, port))?;
         Ok(egress::Connection::new(Connection {
             host,
-            session: RefCell::new(Some(session)),
+            session: RefCell::new(session),
         }))
     }
 }
@@ -456,60 +439,34 @@ fn with_config<T>(f: impl FnOnce(&Config) -> Result<T, String>) -> Result<T, Str
 /// A client's TLS connection.
 pub struct Connection {
     host: Host,
-    /// None while a call uses it.
-    session: RefCell<Option<tls::Session<Tcp>>>,
-}
-
-impl Connection {
-    /// Run `f` on the session, which is `f`'s alone while it waits.
-    async fn with_session<T>(
-        &self,
-        f: impl AsyncFnOnce(&mut tls::Session<Tcp>) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let mut session = self
-            .session
-            .take()
-            .ok_or("another call is using the connection")?;
-        let result = f(&mut session).await;
-        self.session.replace(Some(session));
-        result
-    }
+    session: RefCell<tls::Session<Tcp>>,
 }
 
 impl GuestConnection for Connection {
-    async fn write(&self, bytes: Vec<u8>) -> Result<(), String> {
+    fn write(&self, bytes: Vec<u8>) -> Result<(), String> {
         // On every write, not only as it connects: a client keeps
         // connections, and its data may have more labels by now.
         with_config(|config| config.grants.check(&self.host, &client_labels()).map(|_| ()))?;
-        self.with_session(async |session| session.write(&bytes).await)
-            .await
+        self.session.borrow_mut().write(&bytes)
     }
 
-    async fn read(&self) -> Result<Option<Vec<u8>>, String> {
-        self.with_session(async |session| session.read().await).await
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        self.session.borrow_mut().read()
     }
 
     fn is_quiet(&self) -> bool {
-        self.session
-            .borrow_mut()
-            .as_mut()
-            .is_some_and(tls::Session::is_quiet)
+        self.session.borrow_mut().is_quiet()
     }
 
     fn close(&self) -> Result<(), String> {
-        match &mut *self.session.borrow_mut() {
-            Some(session) => session.close(),
-            None => Err("another call is using the connection".into()),
-        }
+        self.session.borrow_mut().close()
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
         // Best effort: the TCP connection closes either way.
-        if let Some(session) = self.session.get_mut() {
-            let _ = session.close();
-        }
+        let _ = self.session.get_mut().close();
     }
 }
 

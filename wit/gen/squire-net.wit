@@ -4,11 +4,11 @@ package squire:net@0.1.0;
 
 /// TCP and UDP over IPv4, as the network stack serves them.
 ///
-/// The stack serves all its callers, and takes other calls while one waits
-/// for the network: those are async. Each waits a second at most, and
-/// returns empty-handed if nothing came; the caller calls again until its
-/// own deadline. Errors are messages, as for the network driver's
-/// `squire:ethernet/Link` (system/ethernet.sq).
+/// The stack serves all its callers, one call at a time. So no call holds
+/// it for long: a call that waits for the network waits a slice of time
+/// (50 ms) at most, and returns empty-handed if nothing came; the caller
+/// calls again until its own deadline. Errors are messages, as for the
+/// network driver's `squire:ethernet/Link` (system/ethernet.sq).
 interface sockets {
   /// An IPv4 address, `a.b.c.d`.
   record ipv4-address {
@@ -29,20 +29,19 @@ interface sockets {
 
   /// A TCP connection. Dropping it closes it.
   resource tcp-connection {
-    /// Whether it is established, after waiting for it. An error if it
-    /// never will be: refused, reset, or timed out.
-    established: async func() -> result<bool, string>;
-    /// Queue `bytes` to send, without waiting, and return how many fit.
+    /// Whether it is established, after waiting a slice for it. An error
+    /// if it never will be: refused, reset, or timed out.
+    established: func() -> result<bool, string>;
+    /// Queue `bytes` to send, and return how many fit: none if there was
+    /// no room, after waiting a slice for some.
     send: func(bytes: list<u8>) -> result<u32, string>;
-    /// Whether `send` has room for some bytes, or fails, after waiting for
-    /// it.
-    has-room: async func() -> result<bool, string>;
-    /// Up to `max` bytes that arrived, after waiting for some (empty if
-    /// none came). None once the peer has closed its side and every byte it
-    /// sent has been read.
-    receive: async func(max: u32) -> result<option<list<u8>>, string>;
-    /// Like `receive`, but without waiting.
-    take: func(max: u32) -> result<option<list<u8>>, string>;
+    /// Up to `max` bytes that arrived, after waiting a slice for some
+    /// (empty if none came). None once the peer has closed its side and
+    /// every byte it sent has been read.
+    receive: func(max: u32) -> result<option<list<u8>>, string>;
+    /// Whether `receive` has something to return now, bytes or the end,
+    /// without waiting for it.
+    arrived: func() -> result<bool, string>;
     /// Close the sending side, once everything queued is sent.
     close: func() -> result<_, string>;
   }
@@ -58,13 +57,13 @@ interface sockets {
   resource udp-socket {
     /// Send `data` to `address` on `port`.
     send-to: func(address: ipv4-address, port: u16, data: list<u8>) -> result<_, string>;
-    /// A datagram that arrived, after waiting for one.
-    receive-from: async func() -> result<option<datagram>, string>;
+    /// A datagram that arrived, after waiting a slice for one.
+    receive-from: func() -> result<option<datagram>, string>;
   }
 
   /// The stack's settings, once DHCP gave it some: none if it has none
-  /// yet, after waiting for them.
-  current-settings: async func() -> result<option<settings>, string>;
+  /// yet, after waiting a slice for them.
+  current-settings: func() -> result<option<settings>, string>;
 
   /// Start connecting to `address` on `port`, from a fresh local port.
   /// `established` says when it is connected.
@@ -85,19 +84,18 @@ interface sockets {
 /// leaves the machine.
 interface egress {
   /// A TLS connection to a host. Dropping it tells the host we are done,
-  /// as `close` does. An app can use several at once, but each by one
-  /// call at a time: another is an error.
+  /// as `close` does.
   resource connection {
     /// Send all of `bytes`, in 30 seconds at most: send much in pieces. If it
     /// fails, nothing more can be sent, but what the host answered before
     /// can still be read. An error too if the host is not granted
     /// any more for what the client knows by now.
-    write: async func(bytes: list<u8>) -> result<_, string>;
+    write: func(bytes: list<u8>) -> result<_, string>;
     /// The next bytes from the host, waiting for them. None at the end:
     /// once the host has closed the connection properly (TLS's
     /// `close_notify`). An error if it closed it any other way, since what
     /// came may have been cut short.
-    read: async func() -> result<option<list<u8>>, string>;
+    read: func() -> result<option<list<u8>>, string>;
     /// Whether the connection is open and has nothing to read, without
     /// waiting. A client that kept it for later asks before it uses it
     /// again: the host may have closed it since.
@@ -109,7 +107,7 @@ interface egress {
   /// Connect to `host` on `port` with TLS, and check that it is `host`
   /// (its certificate, from a root egress trusts). An error if the host is
   /// not granted, cannot be found or reached, or is not who it says.
-  connect: async func(host: string, port: u16) -> result<connection, string>;
+  connect: func(host: string, port: u16) -> result<connection, string>;
 }
 
 /// HTTP for apps: what most need of the network. Each client gets an
@@ -160,43 +158,42 @@ interface http {
   }
 
   /// A response whose body still comes. Dropping it before its end closes
-  /// the connection. An app can have 8 requests under way at most, of any
-  /// kind: each has a connection.
+  /// the connection. An app has 8 at most: each has a connection.
   resource incoming {
     head: func() -> head;
     /// The next bytes of the body, as soon as some come, and none at its
     /// end. An error if none come for half a minute, or the body stops too
     /// soon. Do not leave it unread for long: the server may give up.
-    read: async func() -> result<option<list<u8>>, string>;
+    read: func() -> result<option<list<u8>>, string>;
   }
 
   /// Send `request`, as `send` does, but return once the response's head
   /// is there: for a body that comes bit by bit, or is long.
-  %stream: async func(request: request) -> result<incoming, string>;
+  %stream: func(request: request) -> result<incoming, string>;
 
   /// Send `request`: a `Post` or `Patch` once, others maybe a second time
   /// if the connection closed before an answer came. A response with an
   /// error's status is a response; an error is a bad request, a host that
   /// is not granted or not reached, or an answer that is not HTTP, stops
   /// too soon or takes more than a minute, sending the request included.
-  send: async func(request: request) -> result<response, string>;
+  send: func(request: request) -> result<response, string>;
 
   /// `send` with one method, for most requests: `Http.get(url)`, or with
   /// headers, `Http.get(url, headers: [("Accept", "text/html")])`. The
   /// library `http` has some ready, such as `Header.content_type(.Json)`.
   ///
   /// @default headers = []
-  get: async func(url: string, headers: list<tuple<string, string>>) -> result<response, string>;
+  get: func(url: string, headers: list<tuple<string, string>>) -> result<response, string>;
 
   /// @default headers = []
-  post: async func(url: string, body: list<u8>, headers: list<tuple<string, string>>) -> result<response, string>;
+  post: func(url: string, body: list<u8>, headers: list<tuple<string, string>>) -> result<response, string>;
 
   /// @default headers = []
-  put: async func(url: string, body: list<u8>, headers: list<tuple<string, string>>) -> result<response, string>;
+  put: func(url: string, body: list<u8>, headers: list<tuple<string, string>>) -> result<response, string>;
 
   /// @default headers = []
-  patch: async func(url: string, body: list<u8>, headers: list<tuple<string, string>>) -> result<response, string>;
+  patch: func(url: string, body: list<u8>, headers: list<tuple<string, string>>) -> result<response, string>;
 
   /// @default headers = []
-  delete: async func(url: string, headers: list<tuple<string, string>>) -> result<response, string>;
+  delete: func(url: string, headers: list<tuple<string, string>>) -> result<response, string>;
 }

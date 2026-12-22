@@ -12,18 +12,14 @@ use std::sync::Arc;
 
 /// The byte stream under TLS: a TCP connection.
 pub trait Transport {
-    /// Send what there is room for of `bytes`, without waiting, and return
-    /// how many.
-    fn send(&mut self, bytes: &[u8]) -> Result<usize, String>;
-
     /// Send all of `bytes`.
-    async fn send_all(&mut self, bytes: &[u8]) -> Result<(), String>;
+    fn send(&mut self, bytes: &[u8]) -> Result<(), String>;
 
     /// Some bytes, waiting for them. None at the end of the stream.
-    async fn receive(&mut self) -> Result<Option<Vec<u8>>, String>;
+    fn receive(&mut self) -> Result<Option<Vec<u8>>, String>;
 
-    /// Like `receive`, but without waiting: empty if nothing arrived.
-    fn take(&mut self) -> Result<Option<Vec<u8>>, String>;
+    /// Whether `receive` has something to return now, without waiting.
+    fn arrived(&mut self) -> Result<bool, String>;
 }
 
 /// The most times [`Session::is_quiet`] takes what arrived: a server that
@@ -70,7 +66,7 @@ enum Progress {
 
 impl<T: Transport> Session<T> {
     /// Shake hands with `name` over `transport`.
-    pub async fn connect(
+    pub fn connect(
         config: Arc<ClientConfig>,
         name: ServerName<'static>,
         transport: T,
@@ -86,11 +82,9 @@ impl<T: Transport> Session<T> {
             we_closed: false,
         };
         loop {
-            let progress = session.process(Action::Nothing)?;
-            session.flush().await?;
-            match progress {
+            match session.process(Action::Nothing)? {
                 Progress::Done => return Ok(session),
-                Progress::NeedsBytes => session.receive().await?,
+                Progress::NeedsBytes => session.receive()?,
                 Progress::PeerClosed | Progress::Closed => {
                     return Err("the server closed the connection during the handshake".into());
                 }
@@ -112,13 +106,8 @@ impl<T: Transport> Session<T> {
 
     /// Get more bytes from the peer. An end of the stream without
     /// `close_notify` is an error: what came may have been cut short.
-    async fn receive(&mut self) -> Result<(), String> {
-        let received = self.transport.receive().await?;
-        self.received(received)
-    }
-
-    fn received(&mut self, bytes: Option<Vec<u8>>) -> Result<(), String> {
-        match bytes {
+    fn receive(&mut self) -> Result<(), String> {
+        match self.transport.receive()? {
             Some(bytes) => {
                 self.incoming.extend_from_slice(&bytes);
                 Ok(())
@@ -127,22 +116,8 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// Send the records in `outgoing`. If that fails, a part of them may be
-    /// gone, so nothing can follow them: they are dropped, and we send
-    /// nothing more. What the peer sent can still be read.
-    async fn flush(&mut self) -> Result<(), String> {
-        if self.outgoing.is_empty() {
-            return Ok(());
-        }
-        let sent = self.transport.send_all(&self.outgoing).await;
-        self.outgoing.clear();
-        self.we_closed |= sent.is_err();
-        sent
-    }
-
     /// Process the records received so far: decrypt data, answer the
-    /// handshake, and do `action` once application data can be sent. What
-    /// there is to send goes in `outgoing`.
+    /// handshake, and do `action` once application data can be sent.
     fn process(&mut self, action: Action<'_>) -> Result<Progress, String> {
         loop {
             let UnbufferedStatus { mut discard, state } =
@@ -167,7 +142,7 @@ impl<T: Transport> Session<T> {
                     None
                 }
                 ConnectionState::TransmitTlsData(transmit) => {
-                    // It is in `outgoing`, which goes before anything else.
+                    transmit_records(&mut self.transport, &mut self.outgoing, &mut self.we_closed)?;
                     transmit.done();
                     None
                 }
@@ -186,6 +161,9 @@ impl<T: Transport> Session<T> {
                             })?;
                             self.we_closed = true;
                         }
+                    }
+                    if !self.outgoing.is_empty() {
+                        transmit_records(&mut self.transport, &mut self.outgoing, &mut self.we_closed)?;
                     }
                     Some(Progress::Done)
                 }
@@ -208,16 +186,14 @@ impl<T: Transport> Session<T> {
     }
 
     /// Encrypt `bytes` and send them.
-    pub async fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         if self.we_closed {
             return Err("the connection is closed".into());
         }
         loop {
-            let progress = self.process(Action::Write(bytes))?;
-            self.flush().await?;
-            match progress {
+            match self.process(Action::Write(bytes))? {
                 Progress::Done => return Ok(()),
-                Progress::NeedsBytes => self.receive().await?,
+                Progress::NeedsBytes => self.receive()?,
                 // Once more: the peer is done sending, and we may still
                 // write.
                 Progress::PeerClosed => {}
@@ -228,7 +204,7 @@ impl<T: Transport> Session<T> {
 
     /// The next decrypted bytes, waiting for them; None once the peer has
     /// closed its side.
-    pub async fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
+    pub fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
         loop {
             if !self.plaintext.is_empty() {
                 return Ok(Some(std::mem::take(&mut self.plaintext)));
@@ -236,12 +212,8 @@ impl<T: Transport> Session<T> {
             if self.peer_closed {
                 return Ok(None);
             }
-            let progress = self.process(Action::Nothing)?;
-            self.flush().await?;
-            match progress {
-                Progress::Done | Progress::NeedsBytes if self.plaintext.is_empty() => {
-                    self.receive().await?;
-                }
+            match self.process(Action::Nothing)? {
+                Progress::Done | Progress::NeedsBytes if self.plaintext.is_empty() => self.receive()?,
                 _ => {}
             }
         }
@@ -258,35 +230,41 @@ impl<T: Transport> Session<T> {
             {
                 return false;
             }
-            let Ok(arrived) = self.transport.take() else {
-                return false;
-            };
-            if arrived.as_ref().is_some_and(Vec::is_empty) {
+            match self.transport.arrived() {
                 // Part of a record is something too.
-                return self.incoming.is_empty();
-            }
-            if self.received(arrived).is_err() {
-                return false;
+                Ok(false) => return self.incoming.is_empty(),
+                Ok(true) if self.receive().is_ok() => {}
+                _ => return false,
             }
         }
         false
     }
 
-    /// Send `close_notify`, once, without waiting: if there is no room for
-    /// it, the peer sees only the stream's end.
+    /// Send `close_notify`, once.
     pub fn close(&mut self) -> Result<(), String> {
         while !self.we_closed {
             match self.process(Action::CloseNotify)? {
                 Progress::Done | Progress::PeerClosed => {}
-                Progress::NeedsBytes | Progress::Closed => break,
+                Progress::NeedsBytes => self.receive()?,
+                Progress::Closed => break,
             }
-        }
-        let outgoing = std::mem::take(&mut self.outgoing);
-        if !outgoing.is_empty() {
-            self.transport.send(&outgoing)?;
         }
         Ok(())
     }
+}
+
+/// Send the records in `outgoing`. If that fails, a part of them may be
+/// gone, so nothing can follow them: they are dropped and `closed` is set.
+/// What the peer sent can still be read.
+fn transmit_records(
+    transport: &mut impl Transport,
+    outgoing: &mut Vec<u8>,
+    closed: &mut bool,
+) -> Result<(), String> {
+    let sent = transport.send(outgoing);
+    outgoing.clear();
+    *closed |= sent.is_err();
+    sent
 }
 
 /// What went wrong, in words: rustls without `std` describes some errors

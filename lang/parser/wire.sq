@@ -1,0 +1,740 @@
+// Tokens and the syntax tree as numbers, for the rest of the compiler, which
+// reads them in lang/src/front.rs. Each thing is written as what kind of
+// thing it is, if there are several, and then its parts, in order:
+//
+// - a text (a name or a string) as its number among the texts;
+// - a list as its length and its items;
+// - an optional thing as 0, or 1 and the thing;
+// - a Bool as 0 or 1, a U64 as its low and its high half;
+// - a place as its line and its column.
+//
+// Changing how a thing is written takes a new seed (tools/seed.sh), as the
+// parser in it writes the old way. Adding a kind of thing does not.
+use @/lexer/{Token, Piece, Pos}
+use @/parser/File
+use @/tree/{Arg, Arm, CaseDef, CaseName, Expr, Fake, FieldDef, FieldValue, Function, Generic, ImplDef}
+use @/tree/{Integer, Maker, Named, Op, Param, Pattern, Stmt, StmtKind, TraitDef, Type, TypeDef}
+
+/// How many numbers a part of them has, and a few more: far enough from the
+/// most a list holds.
+let PART = 1 << 19
+
+pub class Writer {
+    var parts: List<List<U32>>,
+    var numbers: List<U32>,
+    var texts: List<Str>,
+    var floats: List<Float>,
+    /// The number of each of the texts.
+    var known: Map<Str, U32>,
+}
+
+pub fn Writer.new() -> Writer {
+    Writer { parts: [], numbers: [], texts: [], floats: [], known: Map() }
+}
+
+/// The parts of the numbers, the texts and the floats.
+pub fn Writer.finish(self) -> (List<List<U32>>, List<Str>, List<Float>) {
+    self.parts.push(replace(self.numbers, []))
+    (replace(self.parts, []), replace(self.texts, []), replace(self.floats, []))
+}
+
+fn Writer.put(self, n: U32) { self.numbers.push(n) }
+
+fn Writer.flag(self, b: Bool) { self.put(if b { 1 } else { 0 }) }
+
+fn Writer.count(self, n: Int) { self.put(u32(n)) }
+
+fn Writer.u64(self, n: U64) {
+    self.put(u32(n & 0xffff_ffff))
+    self.put(u32(n >> 32))
+}
+
+fn Writer.text(self, text: Str) {
+    let n = match self.known.get(text) {
+        Some(n) => n,
+        None => {
+            let n = u32(self.texts.len())
+            self.texts.push(text)
+            self.known.insert(text, n)
+            n
+        }
+    }
+    self.put(n)
+}
+
+fn Writer.float(self, x: Float) {
+    self.count(self.floats.len())
+    self.floats.push(x)
+}
+
+fn Writer.pos(self, at: Pos) {
+    // Everything that can be there many times has a place.
+    if self.numbers.len() > PART {
+        self.parts.push(replace(self.numbers, []))
+    }
+    self.put(at.line)
+    self.put(at.col)
+}
+
+/// The bytes of the source from `start` to `end`.
+fn Writer.span(self, start: U32, end: U32) {
+    self.put(start)
+    self.put(end)
+}
+
+fn Writer.names(self, names: List<Str>) {
+    self.count(names.len())
+    for name in names {
+        self.text(name)
+    }
+}
+
+pub fn Writer.tokens(self, tokens: List<Token>) {
+    self.count(tokens.len())
+    for token in tokens {
+        self.pos(token.at)
+        self.span(start: token.start, end: token.end)
+        match token.tok {
+            .Int(n) => {
+                self.put(1)
+                self.u64(n)
+            }
+            .Float(x) => {
+                self.put(2)
+                self.float(x)
+            }
+            .Char(c) => {
+                self.put(3)
+                self.put(u32(c))
+            }
+            .Str(s) => {
+                self.put(4)
+                self.text(s)
+            }
+            .Interp(pieces) => {
+                self.put(5)
+                self.pieces(pieces)
+            }
+            .Name(name) => {
+                self.put(6)
+                self.text(name)
+            }
+            .Newline => self.put(7),
+            .Eof => self.put(8),
+            // A keyword or an operator: its text says which.
+            _ => self.put(0),
+        }
+    }
+}
+
+fn Writer.pieces(self, pieces: List<Piece>) {
+    self.count(pieces.len())
+    for piece in pieces {
+        match piece {
+            .Text(text) => {
+                self.put(0)
+                self.text(text)
+            }
+            .Code { start, end, at } => {
+                self.put(1)
+                self.pos(at)
+                self.span(start, end)
+            }
+        }
+    }
+}
+
+pub fn Writer.file(self, file: File) {
+    self.stmts(file.stmts)
+    self.count(file.fakes.len())
+    for Fake { name, at, end, stmts } in file.fakes {
+        self.text(name)
+        self.pos(at)
+        self.put(end)
+        self.stmts(stmts)
+    }
+}
+
+fn Writer.stmts(self, stmts: List<Stmt>) {
+    self.count(stmts.len())
+    for stmt in stmts {
+        self.pos(stmt.at)
+        self.put(stmt.end)
+        self.flag(stmt.public)
+        self.stmt(stmt.kind)
+    }
+}
+
+fn Writer.stmt(self, kind: StmtKind) {
+    match kind {
+        .Expr(value) => {
+            self.put(0)
+            self.expr(value)
+        }
+        .Let { name, ty, value, mutable } => {
+            self.put(1)
+            self.text(name)
+            self.optional_type(ty)
+            self.expr(value)
+            self.flag(mutable)
+        }
+        .Unpack { pattern, value } => {
+            self.put(2)
+            self.pattern(pattern)
+            self.expr(value)
+        }
+        .LetElse { at, pattern, value, otherwise } => {
+            self.put(3)
+            self.fitting(at, pattern, value, otherwise)
+        }
+        .Type(def) => {
+            self.put(4)
+            self.type_def(def)
+        }
+        .Trait(def) => {
+            self.put(5)
+            self.trait_def(def)
+        }
+        .Impl(def) => {
+            self.put(6)
+            self.impl_def(def)
+        }
+        .Fn(def) => {
+            self.put(7)
+            self.function(def)
+        }
+        .Assign { target, op, value } => {
+            self.put(8)
+            self.expr(target)
+            match op {
+                None => self.put(0),
+                Some(joined) => {
+                    self.put(1)
+                    self.put(number_of(joined))
+                }
+            }
+            self.expr(value)
+        }
+        .Return(value) => {
+            self.put(9)
+            self.optional_expr(value)
+        }
+        .Yield(value) => {
+            self.put(10)
+            self.expr(value)
+        }
+        .Break => self.put(11),
+        .Continue => self.put(12),
+        .Test { name, at, body } => {
+            self.put(13)
+            self.text(name)
+            self.pos(at)
+            self.stmts(body)
+        }
+    }
+}
+
+/// A pattern, the value it is for, and the block that goes with them.
+fn Writer.fitting(self, at: Pos, pattern: Pattern, value: Expr, stmts: List<Stmt>) {
+    self.pos(at)
+    self.pattern(pattern)
+    self.expr(value)
+    self.stmts(stmts)
+}
+
+fn Writer.generics(self, generics: List<Generic>) {
+    self.count(generics.len())
+    for Generic { name, traits } in generics {
+        self.text(name)
+        self.names(traits)
+    }
+}
+
+fn Writer.type_def(self, def: TypeDef) {
+    self.text(def.name)
+    self.pos(def.at)
+    self.span(start: def.start, end: def.end)
+    self.generics(def.generics)
+    match def.body {
+        .Record(fields) => {
+            self.put(0)
+            self.fields(fields)
+        }
+        .Class(fields) => {
+            self.put(1)
+            self.fields(fields)
+        }
+        .Resource(fields) => {
+            self.put(2)
+            self.fields(fields)
+        }
+        .Enum(cases) => {
+            self.put(3)
+            self.cases(cases)
+        }
+        .Layout { fields, places, big_endian } => {
+            self.put(4)
+            self.fields(fields)
+            for place in places {
+                self.u64(place.start)
+                self.u64(place.end)
+            }
+            self.flag(big_endian)
+        }
+    }
+    self.values(def.defaults)
+}
+
+fn Writer.fields(self, fields: List<FieldDef>) {
+    self.count(fields.len())
+    for FieldDef { name, ty, mutable } in fields {
+        self.text(name)
+        self.ty(ty)
+        self.flag(mutable)
+    }
+}
+
+fn Writer.cases(self, cases: List<CaseDef>) {
+    self.count(cases.len())
+    for CaseDef { name, holds } in cases {
+        self.text(name)
+        match holds {
+            .Nothing => self.put(0),
+            .One(ty) => {
+                self.put(1)
+                self.ty(ty)
+            }
+            .Fields(fields) => {
+                self.put(2)
+                self.fields(fields)
+            }
+        }
+    }
+}
+
+fn Writer.trait_def(self, def: TraitDef) {
+    self.text(def.name)
+    self.pos(def.at)
+    self.span(start: def.start, end: def.end)
+    self.count(def.methods.len())
+    for method in def.methods {
+        self.function(method.def)
+        self.flag(method.has_body)
+    }
+}
+
+fn Writer.impl_def(self, def: ImplDef) {
+    self.text(def.trait_name)
+    self.text(def.target)
+    self.pos(def.at)
+    self.span(start: def.start, end: def.end)
+    self.generics(def.generics)
+    self.names(def.args)
+    self.count(def.methods.len())
+    for method in def.methods {
+        self.function(method)
+    }
+}
+
+fn Writer.function(self, def: Function) {
+    match def.name {
+        None => self.put(0),
+        Some(name) => {
+            self.put(1)
+            self.text(name)
+        }
+    }
+    self.pos(def.at)
+    self.span(start: def.start, end: def.end)
+    self.optional_type(def.receiver)
+    self.generics(def.generics)
+    self.count(def.params.len())
+    for Param { name, ty, owned, default } in def.params {
+        self.text(name)
+        self.optional_type(ty)
+        self.flag(owned)
+        self.optional_expr(default)
+    }
+    self.optional_type(def.ret)
+    self.names(def.symmetric)
+    self.count(def.requires.len())
+    for needed in def.requires {
+        self.named(needed)
+    }
+    self.stmts(def.body)
+}
+
+fn Writer.optional_type(self, ty: Option<Type>) {
+    match ty {
+        None => self.put(0),
+        Some(given) => {
+            self.put(1)
+            self.ty(given)
+        }
+    }
+}
+
+fn Writer.ty(self, ty: Type) {
+    match ty {
+        .Named { name, args } => {
+            self.put(0)
+            self.text(name)
+            self.types(args)
+        }
+        .Fn { params, ret } => {
+            self.put(1)
+            self.types(params)
+            self.optional_type(ret)
+        }
+        .Tuple(parts) => {
+            self.put(2)
+            self.types(parts)
+        }
+    }
+}
+
+fn Writer.types(self, types: List<Type>) {
+    self.count(types.len())
+    for ty in types {
+        self.ty(ty)
+    }
+}
+
+fn Writer.optional_expr(self, expr: Option<Expr>) {
+    match expr {
+        None => self.put(0),
+        Some(given) => {
+            self.put(1)
+            self.expr(given)
+        }
+    }
+}
+
+fn Writer.exprs(self, exprs: List<Expr>) {
+    self.count(exprs.len())
+    for expr in exprs {
+        self.expr(expr)
+    }
+}
+
+fn Writer.values(self, fields: List<FieldValue>) {
+    self.count(fields.len())
+    for FieldValue { name, value } in fields {
+        self.text(name)
+        self.expr(value)
+    }
+}
+
+fn Writer.args(self, args: List<Arg>) {
+    self.count(args.len())
+    for Arg { name, value } in args {
+        match name {
+            None => self.put(0),
+            Some(called) => {
+                self.put(1)
+                self.named(called)
+            }
+        }
+        self.expr(value)
+    }
+}
+
+fn Writer.named(self, given: Named) {
+    self.pos(given.at)
+    self.text(given.name)
+}
+
+fn Writer.integer(self, n: Integer) {
+    self.flag(n.negative)
+    self.u64(n.size)
+}
+
+fn Writer.expr(self, expr: Expr) {
+    self.pos(expr.at)
+    match expr.kind {
+        .Nil => self.put(0),
+        .Bool(b) => {
+            self.put(1)
+            self.flag(b)
+        }
+        .Int(n) => {
+            self.put(2)
+            self.integer(n)
+        }
+        .Float(x) => {
+            self.put(3)
+            self.float(x)
+        }
+        .Char(c) => {
+            self.put(4)
+            self.put(u32(c))
+        }
+        .Str(s) => {
+            self.put(5)
+            self.text(s)
+        }
+        .List(items) => {
+            self.put(6)
+            self.exprs(items)
+        }
+        .Var(name) => {
+            self.put(7)
+            self.text(name)
+        }
+        .Argument(name) => {
+            self.put(8)
+            self.text(name)
+        }
+        .Not(value) => {
+            self.put(9)
+            self.expr(value)
+        }
+        .Negative(value) => {
+            self.put(10)
+            self.expr(value)
+        }
+        .Await(value) => {
+            self.put(11)
+            self.expr(value)
+        }
+        .Binary { op, left, right } => {
+            self.put(12)
+            self.put(number_of(op))
+            self.expr(left)
+            self.expr(right)
+        }
+        .Call { callee, args } => {
+            self.put(13)
+            self.expr(callee)
+            self.args(args)
+        }
+        .Method { base, name, args } => {
+            self.put(14)
+            self.expr(base)
+            self.text(name)
+            self.args(args)
+        }
+        .Index { base, index } => {
+            self.put(15)
+            self.expr(base)
+            self.expr(index)
+        }
+        .Field { base, name } => {
+            self.put(16)
+            self.expr(base)
+            self.text(name)
+        }
+        .Block(stmts) => {
+            self.put(17)
+            self.stmts(stmts)
+        }
+        .If { cond, then, otherwise } => {
+            self.put(18)
+            self.expr(cond)
+            self.stmts(then)
+            self.optional_expr(otherwise)
+        }
+        .While { cond, body } => {
+            self.put(19)
+            self.expr(cond)
+            self.stmts(body)
+        }
+        .WhileLet { at, pattern, value, body } => {
+            self.put(20)
+            self.fitting(at, pattern, value, body)
+        }
+        .For { name, items, body } => {
+            self.put(21)
+            self.text(name)
+            self.expr(items)
+            self.stmts(body)
+        }
+        .Fn(def) => {
+            self.put(22)
+            self.function(def)
+        }
+        .Interp(parts) => {
+            self.put(23)
+            self.count(parts.len())
+            for part in parts {
+                match part {
+                    .Text(text) => {
+                        self.put(0)
+                        self.text(text)
+                    }
+                    .Code(code) => {
+                        self.put(1)
+                        self.expr(code)
+                    }
+                }
+            }
+        }
+        .Record { maker, fields, base } => {
+            self.put(24)
+            self.maker(maker)
+            self.values(fields)
+            self.optional_expr(base)
+        }
+        .Match { subject, arms, form } => {
+            self.put(25)
+            self.put(match form {
+                .Match => 0,
+                .IfLet => 1,
+                .IfLetElse => 2,
+            })
+            self.expr(subject)
+            self.count(arms.len())
+            for Arm { at, pattern, guard, body } in arms {
+                self.pos(at)
+                self.pattern(pattern)
+                self.optional_expr(guard)
+                self.expr(body)
+            }
+        }
+        .Try(value) => {
+            self.put(26)
+            self.expr(value)
+        }
+        .Tuple(parts) => {
+            self.put(27)
+            self.exprs(parts)
+        }
+        .Case(case) => {
+            self.put(28)
+            self.case(case)
+        }
+        .Available(asked) => {
+            self.put(29)
+            self.named(asked)
+        }
+    }
+}
+
+fn Writer.case(self, case: CaseName) {
+    self.text(case.name)
+    self.flag(case.bare)
+    match case.owner {
+        None => self.put(0),
+        Some(owner) => {
+            self.put(1)
+            self.text(owner)
+        }
+    }
+}
+
+fn Writer.maker(self, maker: Maker) {
+    match maker {
+        .Record(name) => {
+            self.put(0)
+            self.text(name)
+        }
+        .Case(case) => {
+            self.put(1)
+            self.case(case)
+        }
+    }
+}
+
+fn number_of(op: Op) -> U32 {
+    match op {
+        .Add => 0,
+        .Sub => 1,
+        .Mul => 2,
+        .Div => 3,
+        .Rem => 4,
+        .Equal => 5,
+        .NotEqual => 6,
+        .Less => 7,
+        .LessOrEqual => 8,
+        .Greater => 9,
+        .GreaterOrEqual => 10,
+        .BitAnd => 11,
+        .BitOr => 12,
+        .BitXor => 13,
+        .ShiftLeft => 14,
+        .ShiftRight => 15,
+        .And => 16,
+        .Or => 17,
+        .To => 18,
+        .Through => 19,
+    }
+}
+
+fn Writer.optional_integer(self, n: Option<Integer>) {
+    match n {
+        None => self.put(0),
+        Some(given) => {
+            self.put(1)
+            self.integer(given)
+        }
+    }
+}
+
+fn Writer.patterns(self, patterns: List<Pattern>) {
+    self.count(patterns.len())
+    for pattern in patterns {
+        self.pattern(pattern)
+    }
+}
+
+fn Writer.pattern(self, pattern: Pattern) {
+    match pattern {
+        .Any => self.put(0),
+        .Bind(name) => {
+            self.put(1)
+            self.text(name)
+        }
+        .Int(n) => {
+            self.put(2)
+            self.integer(n)
+        }
+        .Char(c) => {
+            self.put(3)
+            self.put(u32(c))
+        }
+        .Str(s) => {
+            self.put(4)
+            self.text(s)
+        }
+        .Bool(b) => {
+            self.put(5)
+            self.flag(b)
+        }
+        .Range { chars, start, end, included } => {
+            self.put(6)
+            self.flag(chars)
+            self.optional_integer(start)
+            self.optional_integer(end)
+            self.flag(included)
+        }
+        .Case { case, inner } => {
+            self.put(7)
+            self.case(case)
+            match inner {
+                None => self.put(0),
+                Some(within) => {
+                    self.put(1)
+                    self.pattern(within)
+                }
+            }
+        }
+        .Fields { maker, fields, rest } => {
+            self.put(8)
+            self.maker(maker)
+            self.count(fields.len())
+            for field in fields {
+                self.text(field.name)
+                self.pattern(field.pattern)
+            }
+            self.flag(rest)
+        }
+        .Tuple(parts) => {
+            self.put(9)
+            self.patterns(parts)
+        }
+        .Or(either) => {
+            self.put(10)
+            self.patterns(either)
+        }
+    }
+}

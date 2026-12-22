@@ -18,7 +18,6 @@ use crate::capabilities::named_imports::squire::hw::device;
 use crate::capabilities::squire::hw::{irq, mmio};
 use crate::{Guest, Platform};
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use squire_sched::Signal;
@@ -183,8 +182,6 @@ pub struct Claim {
     /// The virtio device, once its driver started it. Dropped first, which
     /// resets the device before its memory goes back.
     pub(crate) session: Option<Session>,
-    /// Whether a `wait-up-to` for it is under way.
-    pub(crate) waiting: Arc<AtomicBool>,
 }
 
 impl Claim {
@@ -204,7 +201,6 @@ impl Claim {
             device,
             platform,
             session: None,
-            waiting: Arc::default(),
         })
     }
 }

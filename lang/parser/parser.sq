@@ -1,0 +1,1793 @@
+// Squire's parser: tokens to a syntax tree.
+//
+// ```text
+// program  = { stmt (NEWLINE | ";") }
+// stmt     = ["pub"] item | ...                       (pub: in a package's modules)
+// item     = ("let" | "var") NAME [":" type] "=" expr
+//          | "let" tuple "=" expr                      (tuple: "(" unpack "," unpack {"," unpack} ")",
+//                                                       unpack: NAME | "_" | tuple)
+//          | "fn" [TYPE [tparams] "."] NAME [tparams]
+//            "(" params ")" ["->" type] [alike] [needs] block
+//                                                    (with TYPE: a method if self is
+//                                                     first, else a static function)
+//          | "record" NAME "{" {NAME ":" type ","} "}"
+//          | "record" NAME ("le" | "be") "{" {NAME ":" type "at" INT [".." INT] ","} "}"
+//          | ("class" | "resource") NAME "{" {["let" | "var"] NAME ":" type ","} "}"
+//          | "enum" NAME "{" {NAME ["(" type ")" | "{" {NAME ":" type ","} "}"] ","} "}"
+//          | "trait" NAME "{" {method [block] ","} "}"
+//          | "impl" [tparams] NAME "for" TYPE ["<" NAME {"," NAME} ">"] "{" {method block ","} "}"
+//          | "test" STRING block                      (at the top level; `test` is a name
+//                                                     anywhere else)
+//          | "fake" NAME "{" {stmt} "}"               (at the top level of a file: functions,
+//                                                     types, lets and vars; `fake` is a name
+//                                                     anywhere else)
+//          | "return" [expr] | "yield" expr | "break" | "continue"
+//          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
+// expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
+// cmp      = range [("==" | "!=" | "<" | "<=" | ">" | ">=") range]
+// range    = sum [(".." | "..=") sum];  sum = product {("+" | "-") product}
+// product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | "available" NAME | postfix
+// postfix  = primary {"(" args ")" | "[" expr "]" (a range: a slice) | "." NAME ["(" args ")"] | "." INT | "?"}
+// primary  = INT | FLOAT | STRING | "true" | "false" | "nil" | NAME
+//          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" [expr {"," expr}] "]" | block
+//          | "fn" "(" params ")" ["->" type] block
+//          | "if" expr block ["else" (block | if)] | "while" expr block
+//          | "for" ["await"] (NAME | tuple) "in" expr block
+//          | case | (NAME | case) "{" {NAME [":" expr] ","} [".." expr] "}"
+//          | "match" expr "{" {pattern ["if" expr] "=>" expr ","} "}"
+// case     = "." NAME | NAME "." NAME                (or the NAME alone, the prelude's)
+// pattern  = one {"|" one}
+// one      = range | "_" | NAME | ["-"] INT | STRING | "true" | "false" | case ["(" pattern ")"]
+//          | "(" pattern "," pattern {"," pattern} ")"
+//          | (NAME | case) "{" {NAME [":" pattern] ","} [".."] "}"
+// range    = [end] ".." [end] | [end] "..=" end;  end = ["-"] INT | CHAR   (of CHARs: only "..=")
+// tparams  = "<" NAME [":" NAME {"+" NAME}] {"," NAME [":" NAME {"+" NAME}]} ">"
+// method   = "fn" NAME [tparams] "(" "self" {"," param} ")" ["->" type] [alike]
+// params   = [param {"," param}];  param = ["own"] NAME [":" type ["=" expr]]
+// alike    = "symmetric" "(" NAME "," NAME {"," NAME} ")"
+// needs    = "requires" NAME {"," NAME}               (interfaces; `requires` and `available`
+//                                                     are names anywhere else)
+// args     = [arg {"," arg}];  arg = [NAME ":"] expr
+// ```
+//
+// Commas between fields, cases and arms can be newlines instead. A
+// `Name {` after `if`, `while`, `for ... in` or `match` starts the block,
+// not a record (put the record in parentheses), as in Rust. Names of
+// types and cases start with a capital letter, and nothing else after a
+// dot does: `Kind.Folder` is a case, and `.Folder` on a line of its own
+// starts a match's arm, where `.len()` goes on with the line before.
+//
+// The cases of the prelude's enums need no dot: `Some`, `None`, `Ok` and
+// `Err`. It is only that: the parser puts the case in the name's place.
+//
+// ```text
+// type     = NAME ["<" type {"," type} ">"] | "fn" "(" [type {"," type}] ")" ["->" type]
+//          | "(" type "," type {"," type} ")"
+// ```
+//
+// `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`.
+use @/lexer/{Tok, Token, Piece, Pos, SyntaxError, lex, lex_code, is_keyword}
+use @/tree/{Arg, Arm, CaseDef, CaseName, Expr, ExprKind, Fake, FieldDef, FieldPattern}
+use @/tree/{FieldValue, Form, Function, Generic, Holds, ImplDef, Integer, Maker, Method, Named, Op, Param}
+use @/tree/{Part, Pattern, Place, Stmt, StmtKind, TraitDef, Type, TypeBody, TypeDef}
+
+/// How deeply expressions and blocks may nest, so that parsing (and
+/// running) the program stays within the stack.
+let MAX_NESTING = 64
+
+/// Where the last field of a byte layout can end: the most Bytes can hold.
+let MAX_LAYOUT = u64(1 << 20)
+
+/// A file, parsed: its code, and its `fake`s apart from it.
+pub record File { stmts: List<Stmt>, fakes: List<Fake> }
+
+/// Parse a file, its first line being number `line` in the whole program. If
+/// others can use what it defines (`shared`), it marks that `pub`.
+pub fn parse(source: Str, line: U32, shared: Bool) -> Result<File, SyntaxError> {
+    let parser = Parser.new(source, lex(source, line)?, shared)
+    let stmts = parser.stmts(.Eof)?
+    parser.expect(.Eof)?
+    Ok(File { stmts, fakes: replace(parser.fakes, []) })
+}
+
+class Parser {
+    source: Str,
+    /// They end with an Eof, which is never passed.
+    var tokens: List<Token>,
+    var at: Int,
+    var nesting: Int,
+    /// Whether `Name {` starts a block, not a record: in the condition of an
+    /// `if` or `while`, what a `for` loops over, what a `match` matches.
+    var no_record: Bool,
+    /// The parameters and loop variables whose code this is: the only names
+    /// that may hide a built-in function's.
+    var locals: List<Str>,
+    /// The names of the file's tests so far.
+    var tests: List<Str>,
+    var fakes: List<Fake>,
+    shared: Bool,
+}
+
+fn Parser.new(source: Str, own tokens: List<Token>, shared: Bool) -> Parser {
+    Parser { source, tokens, at: 0, nesting: 0, no_record: false, locals: [], tests: [], fakes: [], shared }
+}
+
+/// The cases of the prelude's enums (lang/src/prelude.sq), which need no dot,
+/// each with its enum.
+let BARE = Map.from([("Some", "Option"), ("None", "Option"), ("Ok", "Result"), ("Err", "Result")].iter())
+
+/// Whether `name` is one a type or a case can have.
+fn is_capital(name: Str) -> Bool { char(name.byte_at(0)).is_ascii_uppercase() }
+
+fn named_type(name: Str) -> Type { .Named { name, args: [] } }
+
+// The tokens.
+
+fn Parser.peek(self) -> Tok { self.tokens[self.at].tok }
+
+/// The token `n` after the next, or Eof.
+fn Parser.ahead(self, n: Int) -> Tok { self.tokens[min(self.at + n, self.tokens.len() - 1)].tok }
+
+/// Where the next token starts.
+fn Parser.pos(self) -> Pos { self.tokens[self.at].at }
+
+/// The byte it starts at.
+fn Parser.start(self) -> U32 { self.tokens[self.at].start }
+
+/// The byte after the last token taken.
+fn Parser.end(self) -> U32 { self.tokens[self.at - 1].end }
+
+fn Parser.next(self) -> Tok {
+    let tok = self.peek()
+    if tok != .Eof {
+        self.at += 1
+    }
+    tok
+}
+
+fn Parser.is(self, tok: Tok) -> Bool { self.peek() == tok }
+
+fn Parser.eat(self, tok: Tok) -> Bool {
+    let found = self.is(tok)
+    if found {
+        self.at += 1
+    }
+    found
+}
+
+/// Whether the next token is the name `word`, which means something only
+/// where it is asked for.
+fn Parser.is_word(self, word: Str) -> Bool {
+    match self.peek() { .Name(name) => name == word, _ => false }
+}
+
+/// Take the name `word` if it is next, or first on the lines after.
+fn Parser.eat_word(self, word: Str) -> Bool {
+    match self.peek_past_newlines() {
+        .Name(name) if name == word => {
+            self.skip_newlines()
+            self.at += 1
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The token after any newlines.
+fn Parser.peek_past_newlines(self) -> Tok {
+    // The lexer gives one at a time.
+    match self.peek() { .Newline => self.ahead(1), tok => tok }
+}
+
+fn Parser.skip_newlines(self) {
+    while self.eat(.Newline) {}
+}
+
+/// An error at the next token. At the end of the input it marks the source
+/// incomplete: more lines could make it right.
+fn Parser.error(self, message: Str) -> SyntaxError {
+    SyntaxError { at: self.pos(), message, incomplete: self.is(.Eof) }
+}
+
+/// An error that more lines cannot fix.
+fn Parser.wrong(self, message: Str) -> SyntaxError { wrong_at(self.pos(), message) }
+
+fn wrong_at(at: Pos, message: Str) -> SyntaxError { SyntaxError { at, message, incomplete: false } }
+
+fn Parser.unexpected(self, wanted: Str) -> SyntaxError {
+    self.error("expected {wanted}, found {self.peek().shown()}")
+}
+
+fn Parser.expect(self, tok: Tok) -> Result<Nil, SyntaxError> {
+    if self.is(tok) {
+        // There is nothing after an Eof.
+        let _ = self.next()
+        return Ok(nil)
+    }
+    Err(self.unexpected(tok.shown()))
+}
+
+fn Parser.name(self) -> Result<Str, SyntaxError> {
+    match self.peek() {
+        .Name(name) => {
+            self.at += 1
+            Ok(name)
+        }
+        _ => Err(self.unexpected("a name")),
+    }
+}
+
+/// The name of a value, which code has to be able to use: before a colon a
+/// keyword reads as a name, but that is for fields.
+fn Parser.value_name(self) -> Result<Str, SyntaxError> {
+    match self.peek() {
+        .Name(name) if is_keyword(name) => Err(self.error("{name} is a keyword, so only a field can have that name")),
+        _ => self.new_name(),
+    }
+}
+
+/// A name for something new, which does not stand for a case already.
+fn Parser.new_name(self) -> Result<Str, SyntaxError> {
+    let name = self.name()?
+    match BARE.get(name) {
+        Some(owner) => Err(self.wrong("{name} is {owner}.{name}: pick another name")),
+        None => Ok(name),
+    }
+}
+
+/// Whether the token `n` after the next is a dot, and a name with a capital
+/// letter comes after it: a case.
+fn Parser.is_dotted(self, n: Int) -> Bool {
+    match (self.ahead(n), self.ahead(n + 1)) {
+        (.Dot, .Name(name)) => is_capital(name),
+        _ => false,
+    }
+}
+
+/// The case that is here, if one is: `.Folder`, `Kind.Folder`, or a name that
+/// is one without its dot.
+fn Parser.case(self) -> Option<CaseName> {
+    if self.is_dotted(0) {
+        self.at += 1
+        return Some(self.case_of(None))
+    }
+    let .Name(name) = self.peek() else {
+        return None
+    }
+    if let Some(owner) = BARE.get(name) {
+        self.at += 1
+        return Some(CaseName { name, owner: Some(owner), bare: true })
+    }
+    if !is_capital(name) || !self.is_dotted(1) {
+        return None
+    }
+    self.at += 2
+    Some(self.case_of(Some(name)))
+}
+
+/// The case of `owner` whose name is next.
+fn Parser.case_of(self, owner: Option<Str>) -> CaseName {
+    CaseName { name: self.next().shown(), owner, bare: false }
+}
+
+fn Parser.nest(self) -> Result<Nil, SyntaxError> {
+    self.nesting += 1
+    if self.nesting > MAX_NESTING {
+        return Err(self.wrong("nested more than {MAX_NESTING} deep"))
+    }
+    Ok(nil)
+}
+
+// Items between brackets, separated by commas or newlines:
+//
+//     let outer = self.open()?
+//     while !self.at_close(RBrace) {
+//         ...
+//         self.separator(RBrace)?
+//     }
+//     self.close(outer)
+
+/// Go into brackets. What it gives is for `close`.
+fn Parser.open(self) -> Result<Bool, SyntaxError> {
+    self.nest()?
+    Ok(replace(self.no_record, false))
+}
+
+/// Whether there are no more items: `end` is next, which this takes.
+fn Parser.at_close(self, end: Tok) -> Bool {
+    self.skip_newlines()
+    self.eat(end)
+}
+
+fn Parser.separator(self, end: Tok) -> Result<Nil, SyntaxError> {
+    match self.peek() {
+        .Comma => { self.at += 1 }
+        .Newline => {}
+        tok => {
+            if tok != end {
+                return Err(self.unexpected(", or {end.shown()}"))
+            }
+        }
+    }
+    Ok(nil)
+}
+
+fn Parser.close(self, no_record: Bool) {
+    self.no_record = no_record
+    self.nesting -= 1
+}
+
+// Statements.
+
+/// Statements up to `end`, which is left for the caller.
+fn Parser.stmts(self, end: Tok) -> Result<List<Stmt>, SyntaxError> {
+    var stmts: List<Stmt> = []
+    while true {
+        while self.eat(.Newline) || self.eat(.Semi) {}
+        if self.is(end) || self.is(.Eof) {
+            return Ok(stmts)
+        }
+        if self.at_fake() {
+            self.fake()?
+        } else {
+            stmts.push(self.stmt()?)
+        }
+        match self.peek() {
+            .Newline | .Semi => {}
+            tok if tok == end => {}
+            _ => return Err(self.unexpected("the end of the line or ;")),
+        }
+    }
+}
+
+fn Parser.block(self) -> Result<List<Stmt>, SyntaxError> {
+    self.nest()?
+    self.expect(.LBrace)?
+    let no_record = replace(self.no_record, false)
+    let stmts = self.stmts(.RBrace)?
+    self.expect(.RBrace)?
+    self.close(no_record)
+    Ok(stmts)
+}
+
+/// A block whose code has the parameters or loop variables `names`.
+fn Parser.block_with(self, names: List<Str>) -> Result<List<Stmt>, SyntaxError> {
+    let outer = self.locals.len()
+    for name in names {
+        self.locals.push(name)
+    }
+    let stmts = self.block()?
+    while self.locals.len() > outer {
+        let _ = self.locals.pop()
+    }
+    Ok(stmts)
+}
+
+fn Parser.stmt(self) -> Result<Stmt, SyntaxError> {
+    let at = self.pos()
+    let public = self.is(.Pub)
+    if public {
+        self.public()?
+    }
+    let kind = self.stmt_kind()?
+    // The line of its last token.
+    let end = max(self.tokens[max(self.at - 1, 0)].at.line, at.line)
+    Ok(Stmt { at, end, public, kind })
+}
+
+/// `pub`, before what a module lets other files use.
+fn Parser.public(self) -> Result<Nil, SyntaxError> {
+    if !self.shared {
+        return Err(self.wrong("pub marks what other files can use, and none can use this one's: it is for the modules of a package, and a library's lib.sq"))
+    }
+    if self.nesting > 0 {
+        return Err(self.wrong("pub is for what is defined at the top level"))
+    }
+    self.at += 1
+    match self.peek() {
+        .Var => Err(self.wrong("a var is its module's to change: give others a pub function that reads or changes it")),
+        .Let if self.takes_apart(1) => Err(self.wrong("pub goes with one name: pub let x = ...")),
+        .Impl => Err(self.wrong("an impl's methods can be called wherever the type is: it takes no pub")),
+        .Let | .Fn | .Record | .Class | .Resource | .Enum | .Trait => Ok(nil),
+        _ => Err(self.unexpected("what pub marks: fn, let, record, class, resource, enum or trait")),
+    }
+}
+
+fn Parser.stmt_kind(self) -> Result<StmtKind, SyntaxError> {
+    match self.peek() {
+        .Let | .Var => self.let_stmt(),
+        .Record | .Class | .Resource | .Enum => Ok(.Type(self.type_def()?)),
+        .Trait => Ok(.Trait(self.trait_def()?)),
+        .Impl => Ok(.Impl(self.impl_def()?)),
+        .Provide | .Interface if self.shared => Err(self.error("what a package provides is in its main.sq: call this file's functions from a provide block there")),
+        .Provide | .Interface => Err(self.error("a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`")),
+        .Use => Err(self.error("a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)")),
+        .Pub => Err(self.wrong("pub is for what is defined at the top level")),
+        .Fn => match self.ahead(1) {
+            .Name(_) => Ok(.Fn(self.function()?)),
+            _ => self.expr_stmt(),
+        },
+        .Return => {
+            self.at += 1
+            match self.peek() {
+                .Newline | .Semi | .Comma | .RBrace | .Eof => Ok(.Return(None)),
+                _ => Ok(.Return(Some(self.expr()?))),
+            }
+        }
+        .Yield => {
+            self.at += 1
+            Ok(.Yield(self.expr()?))
+        }
+        .Break => {
+            self.at += 1
+            Ok(.Break)
+        }
+        .Continue => {
+            self.at += 1
+            Ok(.Continue)
+        }
+        .Name("test") => match self.ahead(1) {
+            .Str(_) | .Interp(_) => self.test(),
+            _ => self.expr_stmt(),
+        },
+        _ => self.expr_stmt(),
+    }
+}
+
+/// `let` or `var`, at the word.
+fn Parser.let_stmt(self) -> Result<StmtKind, SyntaxError> {
+    let mutable = self.next() == .Var
+    let at = self.pos()
+    if self.takes_apart(0) {
+        if mutable {
+            return Err(self.error("var takes nothing apart: let (a, b) = ... or let Point {{ x, y }} = ..., then var c = a"))
+        }
+        let pattern = self.pattern()?
+        // With an else, it can be any pattern.
+        let unpacks = self.unpacks(pattern)
+        self.expect(.Assign)?
+        self.skip_newlines()
+        let value = self.expr()?
+        if self.peek_past_newlines() == .Else {
+            return self.let_else(at, pattern, value)
+        }
+        unpacks?
+        return Ok(.Unpack { pattern, value })
+    }
+    let name = self.value_name()?
+    let ty = if self.eat(.Colon) { Some(self.ty()?) } else { None }
+    self.expect(.Assign)?
+    self.skip_newlines()
+    let value = self.expr()?
+    match (mutable, ty) {
+        // The checker says that a name always fits.
+        (false, None) if self.peek_past_newlines() == .Else => self.let_else(at, .Bind(name), value),
+        _ => Ok(.Let { name, ty, value, mutable }),
+    }
+}
+
+/// `let pattern = value else { ... }`, before the `else`.
+fn Parser.let_else(self, at: Pos, pattern: Pattern, value: Expr) -> Result<StmtKind, SyntaxError> {
+    self.skip_newlines()
+    if self.nesting == 0 {
+        return Err(self.wrong("let ... else goes in a function or a loop, which its else leaves: at the top level, match on the value"))
+    }
+    self.expect(.Else)?
+    Ok(.LetElse { at, pattern, value, otherwise: self.block()? })
+}
+
+/// An expression, or an assignment.
+fn Parser.expr_stmt(self) -> Result<StmtKind, SyntaxError> {
+    let target = self.expr()?
+    let op: Option<Op> = match self.peek() {
+        .Assign => None,
+        .PlusAssign => Some(.Add),
+        .MinusAssign => Some(.Sub),
+        .StarAssign => Some(.Mul),
+        .SlashAssign => Some(.Div),
+        .AmpAssign => Some(.BitAnd),
+        .PipeAssign => Some(.BitOr),
+        .CaretAssign => Some(.BitXor),
+        .ShlAssign => Some(.ShiftLeft),
+        .ShrAssign => Some(.ShiftRight),
+        _ => return Ok(.Expr(target)),
+    }
+    self.at += 1
+    self.skip_newlines()
+    match target.kind {
+        .Var(_) | .Index { .. } | .Field { .. } => {}
+        _ => return Err(wrong_at(target.at, "can only assign to a variable, an element or a field, like x, xs[i] or c.count")),
+    }
+    Ok(.Assign { target, op, value: self.expr()? })
+}
+
+/// `test "name" {{ ... }}`, at the word `test`.
+fn Parser.test(self) -> Result<StmtKind, SyntaxError> {
+    if self.nesting > 0 {
+        return Err(self.wrong("tests are defined at the top level, not inside a block"))
+    }
+    self.at += 1
+    let .Str(name) = self.peek() else {
+        return Err(self.wrong("a test's name is plain text, with no code in it"))
+    }
+    if self.tests.contains(name) {
+        return Err(self.wrong("the file has two tests named \"{name}\""))
+    }
+    self.tests.push(name)
+    self.at += 1
+    let at = self.pos()
+    Ok(.Test { name, at, body: self.block()? })
+}
+
+/// Whether a `fake Name {` starts here.
+fn Parser.at_fake(self) -> Bool {
+    match self.peek() {
+        .Name("fake") => match (self.ahead(1), self.ahead(2)) {
+            (.Name(_), .LBrace) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `fake Egress { ... }`, at the word `fake`: its functions come out as the
+/// static functions they stand in for (`fn Egress.connect`).
+fn Parser.fake(self) -> Result<Nil, SyntaxError> {
+    if self.nesting > 0 {
+        return Err(self.wrong("fakes are defined at the top level, not inside a block"))
+    }
+    let at = self.pos()
+    self.at += 1
+    let name = self.name()?
+    if let Some(other) = self.fakes.iter().find(fn(f) { f.name == name }) {
+        return Err(wrong_at(at, "the file has two fakes of {name}: one is on line {other.at.line}"))
+    }
+    var stmts: List<Stmt> = []
+    for stmt in self.block()? {
+        stmts.push(match stmt.kind {
+            .Let { .. } | .Unpack { .. } | .Type(_) | .Impl(_) => stmt,
+            .Fn(def) => Stmt { kind: .Fn(def.standing_in(name)), ..stmt },
+            _ => return Err(wrong_at(stmt.at, "a fake holds what stands in for the interface: functions, types, and the lets and vars they use")),
+        })
+    }
+    self.fakes.push(Fake { name, at, end: self.tokens[self.at - 1].at.line, stmts })
+    Ok(nil)
+}
+
+/// The function as one of the interface that its fake is of, unless it is a
+/// type's.
+fn Function.standing_in(self, interface_name: Str) -> Function {
+    match (self.receiver, self.name) {
+        (None, Some(name)) => Function { name: Some("{interface_name}.{name}"), receiver: Some(named_type(interface_name)), ..self },
+        _ => self,
+    }
+}
+
+// Definitions.
+
+/// `record NAME { ... }`, `class NAME { ... }`, `resource NAME { ... }` or
+/// `enum NAME { ... }`, at the keyword.
+fn Parser.type_def(self) -> Result<TypeDef, SyntaxError> {
+    let start = self.start()
+    let at = self.pos()
+    let keyword = self.next()
+    let name = self.new_name()?
+    // `record Map<K: Key, V> { ... }`: its type parameters, and the traits
+    // each must have.
+    let generics = self.type_params([])?
+    // `record Extent le { ... }`: its fields' places in Bytes.
+    let ordered = self.is_word("le") || self.is_word("be")
+    let big_endian = self.is_word("be")
+    if ordered {
+        if keyword != .Record || generics.len() > 0 {
+            return Err(self.wrong("only a plain record, with no type parameters, has a byte layout"))
+        }
+        self.at += 1
+    }
+    self.expect(.LBrace)?
+    var defaults: List<FieldValue> = []
+    let body: TypeBody = if keyword == .Enum {
+        .Enum(self.cases(name)?)
+    } else {
+        var fields: List<FieldDef> = []
+        var places: List<Place> = []
+        let outer = self.open()?
+        while !self.at_close(.RBrace) {
+            if keyword == .Record && self.is(.Var) {
+                return Err(self.error("a record's fields do not change: make {name} a class to give it var fields"))
+            }
+            // A class's fields can be `var`, or say `let` to be plain.
+            let mutable = keyword != .Record && self.eat(.Var)
+            if keyword != .Record && !mutable {
+                let _ = self.eat(.Let)
+            }
+            let field = self.field_name(name, fields)?
+            let ty = self.ty()?
+            if ordered {
+                places.push(self.place(field, ty, fields, places)?)
+            } else if self.is_word("at") {
+                return Err(self.wrong("say the order of the numbers' bytes, for its fields to have places: record {name} le {{ ... }}, or be"))
+            }
+            fields.push(FieldDef { name: field, ty, mutable })
+            if self.eat(.Assign) {
+                defaults.push(FieldValue { name: field, value: self.expr()? })
+            }
+            self.separator(.RBrace)?
+        }
+        self.close(outer)
+        if ordered && fields.len() == 0 {
+            return Err(self.wrong("{name} has no fields, so it has no byte layout"))
+        }
+        match keyword {
+            .Class => .Class(fields),
+            .Resource => .Resource(fields),
+            _ if ordered => .Layout { fields, places, big_endian },
+            _ => .Record(fields),
+        }
+    }
+    Ok(TypeDef { name, generics, body, defaults, at, start, end: self.end() })
+}
+
+/// The name of a field of `owner`, which has `fields` so far, and the colon
+/// after it.
+fn Parser.field_name(self, owner: Str, fields: List<FieldDef>) -> Result<Str, SyntaxError> {
+    let name = self.name()?
+    if fields.iter().any(fn(f) { f.name == name }) {
+        return Err(self.error("{owner} has two fields named {name}"))
+    }
+    self.expect(.Colon)?
+    Ok(name)
+}
+
+/// The cases of the enum `name`, after its `{`.
+fn Parser.cases(self, name: Str) -> Result<List<CaseDef>, SyntaxError> {
+    var cases: List<CaseDef> = []
+    let outer = self.open()?
+    while !self.at_close(.RBrace) {
+        let item = self.name()?
+        if cases.iter().any(fn(c) { c.name == item }) {
+            return Err(self.error("{name} has two cases named {item}"))
+        }
+        let holds: Holds = if self.eat(.LParen) {
+            let ty = self.ty()?
+            if self.is(.Comma) {
+                return Err(self.error("a case holds one value in ( ): name several, like {item} {{ a: Int, b: Str }}"))
+            }
+            self.expect(.RParen)?
+            .One(ty)
+        } else if self.eat(.LBrace) {
+            .Fields(self.case_fields(item)?)
+        } else {
+            .Nothing
+        }
+        cases.push(CaseDef { name: item, holds })
+        self.separator(.RBrace)?
+    }
+    self.close(outer)
+    Ok(cases)
+}
+
+/// The fields of the case `name`, after its `{`.
+fn Parser.case_fields(self, name: Str) -> Result<List<FieldDef>, SyntaxError> {
+    var fields: List<FieldDef> = []
+    let outer = self.open()?
+    while !self.at_close(.RBrace) {
+        let field = self.field_name(name, fields)?
+        fields.push(FieldDef { name: field, ty: self.ty()?, mutable: false })
+        self.separator(.RBrace)?
+    }
+    self.close(outer)
+    if fields.len() == 0 {
+        return Err(self.wrong("{name} has no fields: write just {name}"))
+    }
+    Ok(fields)
+}
+
+/// How many bytes a field of a byte layout has by its type: None for any
+/// number of them (Bytes), and an Err if it cannot be in one.
+fn Type.layout_size(self) -> Result<Option<U64>, Nil> {
+    match self {
+        .Named { name, args } if args.len() == 0 => match name {
+            "Bytes" => Ok(None),
+            "U8" | "S8" => Ok(Some(1)),
+            "U16" | "S16" => Ok(Some(2)),
+            "U32" | "S32" => Ok(Some(4)),
+            "U64" | "Int" => Ok(Some(8)),
+            _ => Err(nil),
+        },
+        _ => Err(nil),
+    }
+}
+
+/// Where the field `name` of a byte layout is, after its type `ty`: `at 4`,
+/// or `at 8..24` for Bytes. `places` are those of the fields before it.
+fn Parser.place(self, name: Str, ty: Type, fields: List<FieldDef>, places: List<Place>) -> Result<Place, SyntaxError> {
+    let Ok(size) = ty.layout_size() else {
+        return Err(self.wrong("a field of a byte layout is an integer or Bytes: {name} is neither"))
+    }
+    if !self.is_word("at") {
+        return Err(self.unexpected("at, and the byte {name} is at"))
+    }
+    self.at += 1
+    let start = self.offset()?
+    // More than any layout has, if the sum would be too big for a U64.
+    let end = match size {
+        Some(width) => min(start, MAX_LAYOUT) + width,
+        None => {
+            if !self.eat(.DotDot) {
+                return Err(self.unexpected("where {name} ends, like at {start}..{min(start, MAX_LAYOUT) + 16}"))
+            }
+            self.offset()?
+        }
+    }
+    if end > MAX_LAYOUT {
+        return Err(self.wrong("{name} ends past {MAX_LAYOUT}, the most Bytes can hold"))
+    }
+    if end <= start {
+        return Err(self.wrong("{name} has no bytes: its range is empty"))
+    }
+    for (i, other) in places.iter().enumerate() {
+        if start < other.end && other.start < end {
+            return Err(self.wrong("{name} (bytes {start}..{end}) overlaps {fields[i].name} (bytes {other.start}..{other.end})"))
+        }
+    }
+    Ok(Place { start, end })
+}
+
+/// A byte's number in a layout.
+fn Parser.offset(self) -> Result<U64, SyntaxError> {
+    let .Int(at) = self.peek() else {
+        return Err(self.unexpected("a byte's number"))
+    }
+    self.at += 1
+    Ok(at)
+}
+
+fn Parser.ty(self) -> Result<Type, SyntaxError> {
+    self.nest()?
+    let ty: Type = if self.eat(.Fn) {
+        self.expect(.LParen)?
+        var params: List<Type> = []
+        while !self.is(.RParen) {
+            params.push(self.ty()?)
+            if !self.eat(.Comma) {
+                break
+            }
+        }
+        self.expect(.RParen)?
+        .Fn { params, ret: self.ret()? }
+    } else if self.eat(.LParen) {
+        var parts: List<Type> = []
+        let outer = self.open()?
+        while !self.at_close(.RParen) {
+            parts.push(self.ty()?)
+            self.separator(.RParen)?
+        }
+        self.close(outer)
+        if parts.len() < 2 {
+            return Err(self.wrong("a tuple type has two or more parts, like (Int, Str)"))
+        }
+        .Tuple(parts)
+    } else {
+        let name = self.name()?
+        var args: List<Type> = []
+        if self.eat(.Lt) {
+            args.push(self.ty()?)
+            while self.eat(.Comma) {
+                args.push(self.ty()?)
+            }
+            self.close_angle()?
+        }
+        .Named { name, args }
+    }
+    self.nesting -= 1
+    Ok(ty)
+}
+
+/// `-> type`, if there.
+fn Parser.ret(self) -> Result<Option<Type>, SyntaxError> {
+    if self.eat(.Arrow) { Ok(Some(self.ty()?)) } else { Ok(None) }
+}
+
+/// `before`, and the type parameters `<T, U: Show + Eq>`, if there.
+fn Parser.type_params(self, before: List<Generic>) -> Result<List<Generic>, SyntaxError> {
+    var generics = list(before)
+    if !self.eat(.Lt) {
+        return Ok(generics)
+    }
+    while true {
+        let name = self.new_name()?
+        if generics.iter().any(fn(g) { g.name == name }) {
+            return Err(self.error("two type parameters named {name}"))
+        }
+        var traits: List<Str> = []
+        if self.eat(.Colon) {
+            while true {
+                let bound = self.name()?
+                if !traits.contains(bound) {
+                    traits.push(bound)
+                }
+                if !self.eat(.Plus) {
+                    break
+                }
+            }
+        }
+        generics.push(Generic { name, traits })
+        if !self.eat(.Comma) {
+            break
+        }
+    }
+    self.close_angle()?
+    Ok(generics)
+}
+
+/// The `>` that closes `<...>` in a type. In `List<List<U8>>` the lexer saw a
+/// `>>`: take its first half and leave the second.
+fn Parser.close_angle(self) -> Result<Nil, SyntaxError> {
+    if self.is(.Shr) {
+        let both = self.tokens[self.at]
+        self.tokens[self.at] = Token { tok: .Gt, start: both.start + 1, ..both }
+        return Ok(nil)
+    }
+    self.expect(.Gt)
+}
+
+/// `fn [NAME] (params) [-> type] block`, at `fn`.
+fn Parser.function(self) -> Result<Function, SyntaxError> {
+    let start = self.start()
+    let at = self.pos()
+    self.expect(.Fn)?
+    var name = match self.peek() {
+        .Name(_) => Some(self.name()?),
+        _ => None,
+    }
+    var generics: List<Generic> = []
+    // A method: `fn Type.name(self, ...)`, or `fn List<T>.name(self)`, where
+    // the type's parameters are the function's first ones.
+    var receiver: Option<Type> = None
+    var is_named = false
+    var is_method = false
+    if let Some(first) = name {
+        is_named = true
+        generics = self.type_params([])?
+        if self.eat(.Dot) {
+            is_method = true
+            receiver = Some(.Named { name: first, args: generics.iter().map(fn(g) { named_type(g.name) }).to_list() })
+            name = Some("{first}.{self.name()?}")
+            generics = self.type_params(generics)?
+        }
+    }
+    let params = self.params(method: is_method, need_self: false, named: is_named)?
+    let ret = self.ret()?
+    let symmetric = self.symmetric(params)?
+    let requires = self.requires()?
+    let body = self.block_with(params.iter().map(fn(p) { p.name }).to_list())?
+    Ok(Function { name, receiver, generics, params, ret, symmetric, requires, body, at, start, end: self.end() })
+}
+
+/// `(params)`. `self` may come first if `method`; it must if `need_self` (a
+/// trait's or impl's methods). Only `named` functions outside traits take
+/// `own` parameters.
+fn Parser.params(self, method: Bool, need_self: Bool, named: Bool) -> Result<List<Param>, SyntaxError> {
+    self.expect(.LParen)?
+    var params: List<Param> = []
+    while !self.is(.RParen) {
+        let owned = self.eat(.Own)
+        if owned && need_self {
+            return Err(self.error("a trait's methods lend their parameters: own is not for them yet"))
+        }
+        if owned && !named {
+            return Err(self.error("only named functions take own parameters"))
+        }
+        let name = self.value_name()?
+        if params.iter().any(fn(p) { p.name == name }) {
+            return Err(self.error("two parameters named {name}"))
+        }
+        if name == "self" && (!method || params.len() > 0) {
+            return Err(self.error("self is a method's first parameter: fn Point.norm(self) -> Int"))
+        }
+        let ty = if self.eat(.Colon) { Some(self.ty()?) } else { None }
+        let default = if self.eat(.Assign) {
+            if !named && !need_self {
+                return Err(self.error("only a named function's parameters can be optional: a call of a function value gives them all, {name} too"))
+            }
+            if let None = ty {
+                return Err(self.error("give {name} its type before its default, like {name}: Int = 0"))
+            }
+            Some(self.expr()?)
+        } else {
+            if let Some(Param { name: optional, default: Some(_), .. }) = params.last() {
+                return Err(self.error("{name} is required, so it goes before {optional}, which has a default"))
+            }
+            None
+        }
+        params.push(Param { name, ty, owned, default })
+        if !self.eat(.Comma) {
+            break
+        }
+    }
+    self.expect(.RParen)?
+    if need_self && (params.len() == 0 || params[0].name != "self") {
+        return Err(self.error("a method's first parameter is self: fn Point.norm(self) -> Int"))
+    }
+    Ok(params)
+}
+
+/// `symmetric(a, b)`, if there: neighbouring `params` of one type that the
+/// function treats alike.
+fn Parser.symmetric(self, params: List<Param>) -> Result<List<Str>, SyntaxError> {
+    var names: List<Str> = []
+    if !self.eat_word("symmetric") {
+        return Ok(names)
+    }
+    self.expect(.LParen)?
+    while !self.is(.RParen) {
+        let name = self.name()?
+        var at = 0
+        while at < params.len() && params[at].name != name {
+            at += 1
+        }
+        if at == params.len() || name == "self" {
+            return Err(self.error("symmetric names parameters, and {name} is not one"))
+        }
+        if let Some(_) = params[at].default {
+            return Err(self.error("{name} has a default, so a call names it anyway: leave it out of symmetric"))
+        }
+        if let Some(last) = names.last() {
+            if at == 0 || params[at - 1].name != last || params[at - 1].ty != params[at].ty {
+                return Err(self.error("symmetric is for parameters of one type side by side, in order: {last} and {name} are not"))
+            }
+        }
+        names.push(name)
+        if !self.eat(.Comma) {
+            break
+        }
+    }
+    self.expect(.RParen)?
+    if names.len() < 2 {
+        return Err(self.wrong("symmetric names two or more parameters that can be swapped, like symmetric(a, b)"))
+    }
+    Ok(names)
+}
+
+/// `requires Clock, Rng`, if there: the interfaces that have to be there to
+/// call the function.
+fn Parser.requires(self) -> Result<List<Named>, SyntaxError> {
+    var needed: List<Named> = []
+    if !self.eat_word("requires") {
+        return Ok(needed)
+    }
+    while true {
+        let at = self.pos()
+        let name = match self.peek() {
+            .Name(name) if is_capital(name) => name,
+            _ => return Err(self.wrong("requires names interfaces that a `use optional` line names, like requires Clock")),
+        }
+        if needed.iter().any(fn(n) { n.name == name }) {
+            return Err(self.wrong("requires names {name} twice"))
+        }
+        self.at += 1
+        needed.push(Named { at, name })
+        if !self.eat(.Comma) {
+            break
+        }
+        self.skip_newlines()
+    }
+    Ok(needed)
+}
+
+/// `trait NAME { fn ... }`, at `trait`.
+fn Parser.trait_def(self) -> Result<TraitDef, SyntaxError> {
+    let start = self.start()
+    let at = self.pos()
+    self.expect(.Trait)?
+    let name = self.new_name()?
+    self.expect(.LBrace)?
+    // In a trait, `Self` is the type that has it: a type parameter that has
+    // the trait.
+    let generics = [Generic { name: "Self", traits: [name] }]
+    var methods: List<Method> = []
+    let outer = self.open()?
+    while !self.at_close(.RBrace) {
+        if !self.is(.Fn) {
+            return Err(self.unexpected("fn: a trait holds methods"))
+        }
+        let (own_name, method) = self.method(name, named_type("Self"), generics, need_body: false)?
+        if methods.iter().any(fn(m) { m.def.name == method.def.name }) {
+            return Err(self.error("{name} has two methods named {own_name}"))
+        }
+        methods.push(method)
+        self.separator(.RBrace)?
+    }
+    self.close(outer)
+    Ok(TraitDef { name, methods, at, start, end: self.end() })
+}
+
+/// `impl [<T: Trait>] TRAIT for TYPE [<T>] { fn ... }`, at `impl`.
+fn Parser.impl_def(self) -> Result<ImplDef, SyntaxError> {
+    let start = self.start()
+    let at = self.pos()
+    self.expect(.Impl)?
+    let generics = self.type_params([])?
+    let trait_name = self.name()?
+    self.expect(.For)?
+    let target = self.name()?
+    var args: List<Str> = []
+    if self.eat(.Lt) {
+        while true {
+            let arg = self.name()?
+            if !generics.iter().any(fn(g) { g.name == arg }) {
+                return Err(self.error("an impl is for every {target}: write impl<T> {trait_name} for {target}<T> (one for {target}<{arg}> alone is not supported)"))
+            }
+            if args.contains(arg) {
+                return Err(self.error("{arg} is given twice: an impl is for every {target}"))
+            }
+            args.push(arg)
+            if !self.eat(.Comma) {
+                break
+            }
+        }
+        self.expect(.Gt)?
+    }
+    for Generic { name: unused, .. } in generics {
+        if !args.contains(unused) {
+            return Err(self.error("the type parameter {unused} is not in {target}'s type: give it as {target}<{unused}>"))
+        }
+    }
+    self.expect(.LBrace)?
+    let receiver = Type.Named { name: target, args: args.iter().map(named_type).to_list() }
+    var methods: List<Function> = []
+    let outer = self.open()?
+    while !self.at_close(.RBrace) {
+        if !self.is(.Fn) {
+            return Err(self.unexpected("fn: an impl holds methods"))
+        }
+        let (own_name, Method { def, .. }) = self.method(target, receiver, generics, need_body: true)?
+        if methods.iter().any(fn(m) { m.name == def.name }) {
+            return Err(self.error("two methods named {own_name}"))
+        }
+        methods.push(def)
+        self.separator(.RBrace)?
+    }
+    self.close(outer)
+    Ok(ImplDef { trait_name, generics, target, args, methods, at, start, end: self.end() })
+}
+
+/// `fn NAME [<generics>] (self, ...) [-> type] [block]`, at `fn`: a method of
+/// a trait or impl, and its own name. The function's is `owner.NAME`, and its
+/// type parameters are `outer` and then its own. An impl's methods need a
+/// body.
+fn Parser.method(self, owner: Str, receiver: Type, outer: List<Generic>, need_body: Bool) -> Result<(Str, Method), SyntaxError> {
+    let start = self.start()
+    let at = self.pos()
+    self.expect(.Fn)?
+    let name = self.name()?
+    let generics = self.type_params(outer)?
+    let params = self.params(method: true, need_self: true, named: false)?
+    // A trait's method can't leave its result to inference: no result is Nil.
+    let ret = match self.ret()? {
+        None => named_type("Nil"),
+        Some(ty) => ty,
+    }
+    let symmetric = self.symmetric(params)?
+    let requires = self.requires()?
+    if requires.len() > 0 {
+        return Err(self.wrong("{owner}.{name} is a trait's method, which any code can call, so it cannot have requires: ask inside it, with if available {requires[0].name} {{ ... }}"))
+    }
+    let has_body = need_body || self.is(.LBrace)
+    let body = if has_body { self.block_with(params.iter().map(fn(p) { p.name }).to_list())? } else { [] }
+    let def = Function {
+        name: Some("{owner}.{name}"),
+        receiver: Some(receiver),
+        generics,
+        params,
+        ret: Some(ret),
+        symmetric,
+        requires,
+        body,
+        at,
+        start,
+        end: self.end(),
+    }
+    Ok((name, Method { def, has_body }))
+}
+
+// Expressions.
+
+fn Parser.expr(self) -> Result<Expr, SyntaxError> {
+    self.nest()?
+    let expr = self.operation(1)?
+    self.nesting -= 1
+    Ok(expr)
+}
+
+/// An expression where `Name {` starts a block, not a record.
+fn Parser.head(self) -> Result<Expr, SyntaxError> {
+    let no_record = replace(self.no_record, true)
+    let expr = self.expr()?
+    self.no_record = no_record
+    Ok(expr)
+}
+
+/// The operator between two values that `tok` is, if it is one.
+fn operator(tok: Tok) -> Option<Op> {
+    match tok {
+        .OrOr => Some(.Or),
+        .AndAnd => Some(.And),
+        .Eq => Some(.Equal),
+        .Ne => Some(.NotEqual),
+        .Lt => Some(.Less),
+        .Le => Some(.LessOrEqual),
+        .Gt => Some(.Greater),
+        .Ge => Some(.GreaterOrEqual),
+        .DotDot => Some(.To),
+        .DotDotEq => Some(.Through),
+        .Pipe => Some(.BitOr),
+        .Caret => Some(.BitXor),
+        .Amp => Some(.BitAnd),
+        .Shl => Some(.ShiftLeft),
+        .Shr => Some(.ShiftRight),
+        .Plus => Some(.Add),
+        .Minus => Some(.Sub),
+        .Star => Some(.Mul),
+        .Slash => Some(.Div),
+        .Percent => Some(.Rem),
+        _ => None,
+    }
+}
+
+let COMPARES = 3
+let RANGES = 4
+
+/// How tightly it binds: more than those with a lower number. Bit operators
+/// bind tighter than comparisons, as in Rust: `flags & MASK == 0` is
+/// `(flags & MASK) == 0`.
+fn Op.level(self) -> Int {
+    match self {
+        .Or => 1,
+        .And => 2,
+        .Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual => COMPARES,
+        .To | .Through => RANGES,
+        .BitOr => 5,
+        .BitXor => 6,
+        .BitAnd => 7,
+        .ShiftLeft | .ShiftRight => 8,
+        .Add | .Sub => 9,
+        .Mul | .Div | .Rem => 10,
+    }
+}
+
+/// Values joined by the operators of `level` and up, left to right.
+fn Parser.operation(self, level: Int) -> Result<Expr, SyntaxError> {
+    var left = self.unary()?
+    // What can still join `left` binds no tighter than what did.
+    var most = 10
+    while let Some(op) = operator(self.peek()) {
+        let binds = op.level()
+        if binds < level || binds > most {
+            break
+        }
+        let at = self.pos()
+        self.at += 1
+        self.skip_newlines()
+        let right = self.operation(binds + 1)?
+        left = Expr { at, kind: .Binary { op, left, right } }
+        // `a < b < c` and `a..b..c` mean nothing.
+        most = if binds == COMPARES || binds == RANGES { binds - 1 } else { binds }
+        if binds == COMPARES {
+            if let Some(.Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual) = operator(self.peek()) {
+                return Err(self.error("comparisons do not chain: use && between them"))
+            }
+        }
+    }
+    Ok(left)
+}
+
+fn Parser.unary(self) -> Result<Expr, SyntaxError> {
+    let at = self.pos()
+    let operator = self.peek()
+    match operator {
+        .Minus | .Bang | .Await => {}
+        .Name("available") => match self.ahead(1) {
+            .Name(name) if is_capital(name) => {
+                self.at += 1
+                let interface_name = Named { at: self.pos(), name }
+                self.at += 1
+                return Ok(Expr { at, kind: .Available(interface_name) })
+            }
+            _ => return self.postfix(),
+        },
+        _ => return self.postfix(),
+    }
+    self.at += 1
+    self.nest()?
+    let operand = self.unary()?
+    self.nesting -= 1
+    let kind: ExprKind = match (operator, operand.kind) {
+        // `-128` is one number, so it can be an S8.
+        (.Minus, .Int(n)) => .Int(n.negated()),
+        (.Minus, _) => .Negative(operand),
+        (.Bang, _) => .Not(operand),
+        _ => .Await(operand),
+    }
+    Ok(Expr { at, kind })
+}
+
+fn Integer.negated(self) -> Integer { Integer { negative: !self.negative && self.size > 0, size: self.size } }
+
+/// A list's items, up to its `]`, which this takes.
+fn Parser.list_items(self) -> Result<List<Expr>, SyntaxError> {
+    let no_record = replace(self.no_record, false)
+    var items: List<Expr> = []
+    while !self.is(.RBracket) {
+        items.push(self.argument()?)
+        if !self.eat(.Comma) {
+            break
+        }
+    }
+    self.expect(.RBracket)?
+    self.no_record = no_record
+    Ok(items)
+}
+
+/// A call's arguments, after its `(`: `url, body, headers: hs)`.
+fn Parser.args(self) -> Result<List<Arg>, SyntaxError> {
+    let no_record = replace(self.no_record, false)
+    var args: List<Arg> = []
+    while !self.is(.RParen) {
+        let at = self.pos()
+        let name = match (self.peek(), self.ahead(1)) {
+            (.Name(name), .Colon) => {
+                self.at += 2
+                Some(Named { at, name })
+            }
+            _ => None,
+        }
+        args.push(Arg { name, value: self.argument()? })
+        if !self.eat(.Comma) {
+            break
+        }
+    }
+    self.expect(.RParen)?
+    self.no_record = no_record
+    Ok(args)
+}
+
+fn Parser.argument(self) -> Result<Expr, SyntaxError> {
+    let expr = self.expr()?
+    Ok(match expr.kind {
+        .Var(name) if !self.locals.contains(name) => Expr { at: expr.at, kind: .Argument(name) },
+        _ => expr,
+    })
+}
+
+fn Parser.postfix(self) -> Result<Expr, SyntaxError> {
+    var expr = self.primary()?
+    let nesting = self.nesting
+    while true {
+        // A method call may start the next line: `xs\n  .map(f)`. (`.Red`
+        // there is a case, which starts a match's next arm.)
+        if self.is(.Newline) && self.ahead(1) == .Dot && !self.is_dotted(1) {
+            self.at += 1
+        }
+        let start = self.pos()
+        expr = match self.peek() {
+            .LParen => {
+                self.at += 1
+                // A call is where what it calls is: `f` in `f(x)`.
+                Expr { at: expr.at, kind: .Call { callee: expr, args: self.args()? } }
+            }
+            .LBracket => {
+                self.at += 1
+                let index = self.expr()?
+                self.expect(.RBracket)?
+                Expr { at: start, kind: .Index { base: expr, index } }
+            }
+            .Dot => {
+                self.at += 1
+                // `x.f` and `x.f()` are where `f` is.
+                let at = self.pos()
+                Expr { at, kind: self.member(expr)? }
+            }
+            .Question => {
+                self.at += 1
+                Expr { at: start, kind: .Try(expr) }
+            }
+            _ => break,
+        }
+        // Each of these nests the expression before it one deeper.
+        self.nest()?
+    }
+    self.nesting = nesting
+    Ok(expr)
+}
+
+/// What is after `base.`: a field, a tuple's part (`pair.0`) or a method call.
+fn Parser.member(self, base: Expr) -> Result<ExprKind, SyntaxError> {
+    if let .Int(n) = self.peek() {
+        self.at += 1
+        return Ok(.Field { base, name: "{n}" })
+    }
+    let name = self.name()?
+    Ok(if self.eat(.LParen) { .Method { base, name, args: self.args()? } } else { .Field { base, name } })
+}
+
+fn Parser.primary(self) -> Result<Expr, SyntaxError> {
+    let at = self.pos()
+    if let Some(case) = self.case() {
+        let fields = !self.no_record && self.eat(.LBrace)
+        return Ok(Expr { at, kind: if fields { self.record(.Case(case))? } else { .Case(case) } })
+    }
+    let kind: ExprKind = match self.peek() {
+        .Int(n) => .Int(Integer { negative: false, size: n }),
+        .Float(x) => .Float(x),
+        .Char(c) => .Char(c),
+        .Str(s) => .Str(s),
+        .True => .Bool(true),
+        .False => .Bool(false),
+        .Nil => .Nil,
+        .Name(name) => {
+            self.at += 1
+            if !self.no_record && is_capital(name) && self.eat(.LBrace) {
+                return Ok(Expr { at, kind: self.record(.Record(name))? })
+            }
+            return Ok(Expr { at, kind: .Var(name) })
+        }
+        .Interp(pieces) => {
+            self.at += 1
+            return Ok(Expr { at, kind: self.interpolation(pieces)? })
+        }
+        .LParen => return self.parens(),
+        .LBracket => {
+            self.at += 1
+            return Ok(Expr { at, kind: .List(self.list_items()?) })
+        }
+        .LBrace => return Ok(Expr { at, kind: .Block(self.block()?) }),
+        .Fn => return Ok(Expr { at, kind: .Fn(self.function()?) }),
+        .If => return self.if_expr(),
+        .Match => return self.match_expr(),
+        .While => return self.while_expr(),
+        .For => return self.for_expr(),
+        _ => return Err(self.unexpected("an expression")),
+    }
+    self.at += 1
+    Ok(Expr { at, kind })
+}
+
+/// `(a)`, or a tuple: `(a, b)`.
+fn Parser.parens(self) -> Result<Expr, SyntaxError> {
+    let at = self.pos()
+    self.at += 1
+    let no_record = replace(self.no_record, false)
+    self.skip_newlines()
+    let first = self.expr()?
+    self.skip_newlines()
+    if !self.is(.Comma) {
+        self.no_record = no_record
+        self.expect(.RParen)?
+        return Ok(first)
+    }
+    self.nest()?
+    var parts = [first]
+    while self.eat(.Comma) {
+        self.skip_newlines()
+        if self.is(.RParen) {
+            break
+        }
+        parts.push(self.expr()?)
+        self.skip_newlines()
+    }
+    if parts.len() < 2 {
+        return Err(self.wrong("a tuple has two or more parts, like (1, \"a\")"))
+    }
+    self.expect(.RParen)?
+    self.close(no_record)
+    Ok(Expr { at, kind: .Tuple(parts) })
+}
+
+/// A record's fields, after `Name {`.
+fn Parser.record(self, maker: Maker) -> Result<ExprKind, SyntaxError> {
+    var fields: List<FieldValue> = []
+    var base: Option<Expr> = None
+    let outer = self.open()?
+    while !self.at_close(.RBrace) {
+        if let Some(_) = base {
+            return Err(self.error("..base comes last in a record"))
+        }
+        if self.eat(.DotDot) {
+            base = Some(self.expr()?)
+        } else {
+            let at = self.pos()
+            let field = self.name()?
+            if fields.iter().any(fn(f) { f.name == field }) {
+                return Err(self.error("{field} is given twice"))
+            }
+            // `Point { x, y }` is `Point { x: x, y: y }`.
+            let value = if self.eat(.Colon) {
+                self.skip_newlines()
+                self.expr()?
+            } else {
+                Expr { at, kind: .Var(field) }
+            }
+            fields.push(FieldValue { name: field, value })
+        }
+        self.separator(.RBrace)?
+    }
+    self.close(outer)
+    Ok(.Record { maker, fields, base })
+}
+
+/// The pieces of an interpolated string: its code parsed.
+fn Parser.interpolation(self, pieces: List<Piece>) -> Result<ExprKind, SyntaxError> {
+    var parts: List<Part> = []
+    for piece in pieces {
+        parts.push(match piece {
+            .Text(text) => .Text(text),
+            .Code { start, end, at } => .Code(self.code(start, end, at)?),
+        })
+    }
+    Ok(.Interp(parts))
+}
+
+/// The code in a string from byte `start` to byte `end`, which starts at `at`.
+fn Parser.code(self, start: U32, end: U32, at: Pos) -> Result<Expr, SyntaxError> {
+    let parser = Parser.new(self.source, lex_code(self.source, start, end, at)?, shared: false)
+    parser.nesting = self.nesting
+    parser.locals = list(self.locals)
+    match parser.expr() {
+        Ok(expr) if parser.is(.Eof) => Ok(expr),
+        Ok(_) => Err(parser.error("expected }} in the string, found {parser.peek().shown()}")),
+        // The string is closed: more lines cannot finish its code.
+        Err(e) => Err(wrong_at(e.at, e.message)),
+    }
+}
+
+/// `if cond { ... } [else ...]` or `if let pattern = value { ... } [else
+/// ...]`, at `if`.
+fn Parser.if_expr(self) -> Result<Expr, SyntaxError> {
+    let at = self.pos()
+    self.expect(.If)?
+    if self.eat(.Let) {
+        return Ok(Expr { at, kind: self.if_let(at)? })
+    }
+    let cond = self.head()?
+    let then = self.block()?
+    Ok(Expr { at, kind: .If { cond, then, otherwise: self.otherwise()? } })
+}
+
+/// `if let`, after the `let`: a match with an arm for the pattern and one for
+/// the rest. The `if` is at `start`.
+fn Parser.if_let(self, start: Pos) -> Result<ExprKind, SyntaxError> {
+    let at = self.pos()
+    let pattern = self.pattern()?
+    self.expect(.Assign)?
+    let subject = self.head()?
+    let then = Expr { at: self.pos(), kind: .Block(self.block_with(pattern.names())?) }
+    let (form, otherwise) = match self.otherwise()? {
+        Some(otherwise) => (Form.IfLetElse, otherwise),
+        None => (Form.IfLet, Expr { at: start, kind: .Nil }),
+    }
+    let fits = Arm { at, pattern, guard: None, body: then }
+    let rest = Arm { at: otherwise.at, pattern: .Any, guard: None, body: otherwise }
+    Ok(.Match { subject, arms: [fits, rest], form })
+}
+
+/// What comes after an `if`'s block: `else { ... }` or `else if ...`, if
+/// there is one.
+fn Parser.otherwise(self) -> Result<Option<Expr>, SyntaxError> {
+    if self.peek_past_newlines() != .Else {
+        return Ok(None)
+    }
+    self.skip_newlines()
+    self.at += 1
+    self.nest()?
+    let otherwise = if self.is(.If) {
+        self.if_expr()?
+    } else {
+        Expr { at: self.pos(), kind: .Block(self.block()?) }
+    }
+    self.nesting -= 1
+    Ok(Some(otherwise))
+}
+
+/// `while condition { ... }` or `while let pattern = value { ... }`, at
+/// `while`.
+fn Parser.while_expr(self) -> Result<Expr, SyntaxError> {
+    let start = self.pos()
+    self.expect(.While)?
+    if !self.eat(.Let) {
+        let cond = self.head()?
+        return Ok(Expr { at: start, kind: .While { cond, body: self.block()? } })
+    }
+    let at = self.pos()
+    let pattern = self.pattern()?
+    self.expect(.Assign)?
+    let value = self.head()?
+    let body = self.block_with(pattern.names())?
+    Ok(Expr { at: start, kind: .WhileLet { at, pattern, value, body } })
+}
+
+/// `for x in xs { ... }`, at `for`.
+fn Parser.for_expr(self) -> Result<Expr, SyntaxError> {
+    let at = self.pos()
+    self.expect(.For)?
+    // `for await x in it`: the loop can suspend as it asks for items (and its
+    // head, as `for x in await ...`).
+    let awaited = self.eat(.Await)
+    var unpack: Option<Pattern> = None
+    // A name no program can write, for a pattern's item.
+    var name = "(item)"
+    if self.takes_apart(0) {
+        let pattern = self.pattern()?
+        self.unpacks(pattern)?
+        unpack = Some(pattern)
+    } else {
+        name = self.name()?
+    }
+    self.expect(.In)?
+    let head = self.head()?
+    let items = if awaited { Expr { at: head.at, kind: .Await(head) } } else { head }
+    var body: List<Stmt> = []
+    if let Some(pattern) = unpack {
+        let kind = StmtKind.Unpack { pattern, value: Expr { at, kind: .Var(name) } }
+        body.push(Stmt { at, end: at.line, public: false, kind })
+    }
+    for stmt in self.block_with([name])? {
+        body.push(stmt)
+    }
+    Ok(Expr { at, kind: .For { name, items, body } })
+}
+
+/// `match x { pattern => value, ... }`, at `match`.
+fn Parser.match_expr(self) -> Result<Expr, SyntaxError> {
+    let start = self.pos()
+    self.expect(.Match)?
+    let subject = self.head()?
+    self.expect(.LBrace)?
+    var arms: List<Arm> = []
+    let outer = self.open()?
+    while !self.at_close(.RBrace) {
+        let at = self.pos()
+        let pattern = self.pattern()?
+        let guard = if self.eat(.If) { Some(self.expr()?) } else { None }
+        self.expect(.FatArrow)?
+        self.skip_newlines()
+        arms.push(Arm { at, pattern, guard, body: self.arm_body()? })
+        self.separator(.RBrace)?
+    }
+    self.close(outer)
+    if arms.len() == 0 {
+        return Err(self.error("a match needs at least one arm: pattern => value"))
+    }
+    Ok(Expr { at: start, kind: .Match { subject, arms, form: .Match } })
+}
+
+/// What a match's arm gives: a value, or a `return`, `break` or `continue`,
+/// which is short for a block of just that.
+fn Parser.arm_body(self) -> Result<Expr, SyntaxError> {
+    match self.peek() {
+        .Return | .Break | .Continue => {
+            let stmt = self.stmt()?
+            Ok(Expr { at: stmt.at, kind: .Block([stmt]) })
+        }
+        _ => self.expr(),
+    }
+}
+
+// Patterns.
+
+/// A pattern, or several between `|`s.
+fn Parser.pattern(self) -> Result<Pattern, SyntaxError> {
+    let first = self.one_pattern()?
+    if !self.is(.Pipe) {
+        return Ok(first)
+    }
+    var either = [first]
+    while self.eat(.Pipe) {
+        self.skip_newlines()
+        either.push(self.one_pattern()?)
+    }
+    Ok(.Or(either))
+}
+
+fn Parser.one_pattern(self) -> Result<Pattern, SyntaxError> {
+    self.nest()?
+    let pattern = if self.is_range() {
+        self.range_pattern()?
+    } else if let Some(case) = self.case() {
+        self.case_pattern(case)?
+    } else {
+        self.simple_pattern()?
+    }
+    self.nesting -= 1
+    Ok(pattern)
+}
+
+/// The pattern that starts with `case`.
+fn Parser.case_pattern(self, case: CaseName) -> Result<Pattern, SyntaxError> {
+    if self.eat(.LBrace) {
+        return self.fields_pattern(.Case(case))
+    }
+    if !self.eat(.LParen) {
+        return Ok(.Case { case, inner: None })
+    }
+    let inner = self.pattern()?
+    self.expect(.RParen)?
+    Ok(.Case { case, inner: Some(inner) })
+}
+
+fn Parser.simple_pattern(self) -> Result<Pattern, SyntaxError> {
+    let tok = self.peek()
+    self.at += 1
+    Ok(match tok {
+        .Name("_") => .Any,
+        .Name(name) if is_capital(name) => {
+            if !self.eat(.LBrace) {
+                self.at -= 1
+                return Err(self.wrong("in a pattern, a case has a dot before its name: .{name}"))
+            }
+            self.fields_pattern(.Record(name))?
+        }
+        .Name(name) => .Bind(name),
+        .Int(n) => .Int(Integer { negative: false, size: n }),
+        .Minus => {
+            let .Int(n) = self.next() else {
+                return Err(self.unexpected("a number after -"))
+            }
+            .Int(Integer { negative: false, size: n }.negated())
+        }
+        .Char(c) => .Char(c),
+        .Str(s) => .Str(s),
+        .True => .Bool(true),
+        .False => .Bool(false),
+        .LParen => {
+            var parts: List<Pattern> = []
+            let outer = self.open()?
+            while !self.at_close(.RParen) {
+                parts.push(self.pattern()?)
+                self.separator(.RParen)?
+            }
+            self.close(outer)
+            if parts.len() < 2 {
+                return Err(self.wrong("a tuple pattern has two or more parts, like (a, _)"))
+            }
+            .Tuple(parts)
+        }
+        _ => {
+            self.at -= 1
+            return Err(self.unexpected("a pattern (a case like .Red or Some(x), a record like Point {{ x, y }}, a value, a name, a tuple or _)"))
+        }
+    })
+}
+
+/// Whether the pattern here is a range.
+fn Parser.is_range(self) -> Bool {
+    let dots = match self.peek() {
+        .Minus => self.ahead(2),
+        .Int(_) | .Char(_) => self.ahead(1),
+        tok => tok,
+    }
+    match dots { .DotDot | .DotDotEq => true, _ => false }
+}
+
+fn Parser.range_pattern(self) -> Result<Pattern, SyntaxError> {
+    let start = self.range_end()?
+    let included = self.next() == .DotDotEq
+    let end = self.range_end()?
+    let (chars, first, last) = match (start, end) {
+        (Some((_, true)), Some((_, false))) | (Some((_, false)), Some((_, true))) => return Err(self.wrong("a range is between two numbers, or between two characters")),
+        (Some((first, chars)), Some((last, _))) => (chars, Some(first), Some(last)),
+        (Some((first, chars)), None) => (chars, Some(first), None),
+        (None, Some((last, chars))) => (chars, None, Some(last)),
+        (None, None) => return Err(self.unexpected("where the range starts or ends (.. alone is for a record's fields)")),
+    }
+    let from = match first { Some(n) => n.shown(chars), None => "" }
+    match last {
+        None if included => return Err(self.unexpected("the end of the range, after ..=")),
+        Some(n) if chars && !included => {
+            let to = n.shown(chars)
+            return Err(self.wrong("{from}..{to} leaves out its last character: write {from}..={to} (characters take only ..=)"))
+        }
+        _ => {}
+    }
+    if let (Some(low), Some(high)) = (first, last) {
+        if high.is_less(low) || (!included && high == low) {
+            let dots = if included { "..=" } else { ".." }
+            return Err(self.wrong("nothing is in {from}{dots}{high.shown(chars)}: a range goes from low to high"))
+        }
+    }
+    Ok(.Range { chars, start: first, end: last, included })
+}
+
+fn Integer.is_less(self, than: Integer) -> Bool {
+    match (self.negative, than.negative) {
+        (true, true) => self.size > than.size,
+        (false, false) => self.size < than.size,
+        (negative, _) => negative,
+    }
+}
+
+/// As it is written: a number, or a character if it is one's.
+fn Integer.shown(self, is_char: Bool) -> Str {
+    if is_char { "'{char(self.size)}'" } else if self.negative { "-{self.size}" } else { "{self.size}" }
+}
+
+/// An end of a range in a pattern, if it has one here, and whether it is a
+/// character.
+fn Parser.range_end(self) -> Result<Option<(Integer, Bool)>, SyntaxError> {
+    let negative = self.eat(.Minus)
+    let end = match self.peek() {
+        .Int(n) => (Integer { negative: negative && n > 0, size: n }, false),
+        .Char(c) if !negative => (Integer { negative: false, size: u64(c) }, true),
+        _ if negative => return Err(self.unexpected("a number after -")),
+        _ => return Ok(None),
+    }
+    self.at += 1
+    Ok(Some(end))
+}
+
+/// A pattern's fields, after `Name {`.
+fn Parser.fields_pattern(self, maker: Maker) -> Result<Pattern, SyntaxError> {
+    var fields: List<FieldPattern> = []
+    var rest = false
+    let outer = self.open()?
+    while !self.at_close(.RBrace) {
+        if rest {
+            return Err(self.error(".. comes last in a pattern"))
+        }
+        if self.eat(.DotDot) {
+            rest = true
+        } else {
+            let field = self.name()?
+            if fields.iter().any(fn(f) { f.name == field }) {
+                return Err(self.error("{field} is matched twice"))
+            }
+            // `Point { x, y }` is `Point { x: x, y: y }`.
+            let pattern: Pattern = if self.eat(.Colon) {
+                self.skip_newlines()
+                self.pattern()?
+            } else {
+                .Bind(field)
+            }
+            fields.push(FieldPattern { name: field, pattern })
+        }
+        self.separator(.RBrace)?
+    }
+    self.close(outer)
+    Ok(.Fields { maker, fields, rest })
+}
+
+/// Whether the token `n` after the next, after a `let` or `for`, starts a
+/// pattern, not a name.
+fn Parser.takes_apart(self, n: Int) -> Bool {
+    match self.ahead(n) {
+        .LParen | .Int(_) | .Minus | .Char(_) | .Str(_) | .True | .False => true,
+        .Dot => self.is_dotted(n),
+        .Name(name) => match self.ahead(n + 1) {
+            .Pipe => true,
+            .LBrace | .LParen | .Dot => is_capital(name),
+            _ => BARE.contains_key(name),
+        },
+        _ => false,
+    }
+}
+
+/// Fail unless `pattern`, just parsed, is what `let` and `for` take a tuple or
+/// a record apart into, like `(a, _, (b, c))` or `Point { x, y: _ }`. Only
+/// names and `_`, so it always fits (the checker sees that a name with fields
+/// is a record's, not a case's).
+fn Parser.unpacks(self, pattern: Pattern) -> Result<Nil, SyntaxError> {
+    let names = pattern.names()
+    for (i, name) in names.iter().enumerate() {
+        if names[0..i].contains(name) {
+            return Err(self.wrong("{name} is named twice"))
+        }
+    }
+    if !pattern.only_unpacks() {
+        return Err(self.wrong("let and for take a tuple or a record apart into names and _, like (a, _) or Point {{ x, y }}: match on it to look at its parts"))
+    }
+    if names.len() == 0 {
+        return Err(self.wrong("this takes a value apart into no names: use it as it is (drop(x) ends a resource)"))
+    }
+    Ok(nil)
+}

@@ -3,7 +3,7 @@
 
 // A value that may be missing, and one that may be an error. Every file
 // knows the prelude's enums, so their cases need no dot: Some(1), not
-// .Some(1). (Each on one line, as the parser reads them first.)
+// .Some(1). (The parser has a list of them: BARE in lang/parser/parser.sq.)
 
 enum Option<T> { Some(T), None }
 enum Result<T, E> { Ok(T), Err(E) }

@@ -13,7 +13,6 @@ use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 const ROOT: &[u8] = include_bytes!("testdata/root.der");
@@ -117,17 +116,8 @@ fn server(provider: CryptoProvider) -> ServerConnection {
 /// and answers "too much" but then takes no more.
 struct Pipe(Rc<RefCell<ServerConnection>>);
 
-/// What `future` gives: in memory, nothing has to wait.
-fn done<T>(future: impl Future<Output = T>) -> T {
-    match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(value) => value,
-        Poll::Pending => panic!("it waits"),
-    }
-}
-
 impl tls::Transport for Pipe {
-    fn send(&mut self, mut bytes: &[u8]) -> Result<usize, String> {
-        let len = bytes.len();
+    fn send(&mut self, mut bytes: &[u8]) -> Result<(), String> {
         let mut server = self.0.borrow_mut();
         let mut message = Vec::new();
         while !bytes.is_empty() {
@@ -145,14 +135,10 @@ impl tls::Transport for Pipe {
         if message == b"too much" {
             return Err("the connection is closed".into());
         }
-        Ok(len)
+        Ok(())
     }
 
-    async fn send_all(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.send(bytes).map(|_| ())
-    }
-
-    async fn receive(&mut self) -> Result<Option<Vec<u8>>, String> {
+    fn receive(&mut self) -> Result<Option<Vec<u8>>, String> {
         let mut server = self.0.borrow_mut();
         let mut bytes = Vec::new();
         while server.wants_write() {
@@ -162,8 +148,8 @@ impl tls::Transport for Pipe {
         Ok((!bytes.is_empty()).then_some(bytes))
     }
 
-    fn take(&mut self) -> Result<Option<Vec<u8>>, String> {
-        done(self.receive()).map(|bytes| Some(bytes.unwrap_or_default()))
+    fn arrived(&mut self) -> Result<bool, String> {
+        Ok(self.0.borrow().wants_write())
     }
 }
 
@@ -182,40 +168,36 @@ fn connect(
 ) -> Result<tls::Session<Pipe>, String> {
     let config = tls_config(roots, Arc::new(At(now)), random)?;
     let name = ServerName::try_from(name.to_string()).unwrap();
-    done(tls::Session::connect(
-        Arc::new(config),
-        name,
-        Pipe(Rc::new(RefCell::new(server))),
-    ))
+    tls::Session::connect(Arc::new(config), name, Pipe(Rc::new(RefCell::new(server))))
 }
 
 #[test]
 fn a_session_shakes_hands_carries_data_and_closes() {
     let mut session = connect(server(crypto::provider(random)), "squire.test", roots(), NOW).unwrap();
     assert_eq!(session.describe(), "TLS 1.3, TLS13_CHACHA20_POLY1305_SHA256");
-    done(session.write(b"hello")).unwrap();
-    assert_eq!(done(session.read()).unwrap().unwrap(), b"echo: hello");
-    done(session.write(&vec![b'x'; 40_000])).unwrap();
+    session.write(b"hello").unwrap();
+    assert_eq!(session.read().unwrap().unwrap(), b"echo: hello");
+    session.write(&vec![b'x'; 40_000]).unwrap();
     let mut echoed = Vec::new();
     while echoed.len() < 40_006 {
-        echoed.extend(done(session.read()).unwrap().unwrap());
+        echoed.extend(session.read().unwrap().unwrap());
     }
     assert!(echoed.starts_with(b"echo: xxx"));
     // The server ends TLS: the end, then no more.
-    done(session.write(b"bye")).unwrap();
-    assert_eq!(done(session.read()).unwrap(), None);
-    assert_eq!(done(session.read()).unwrap(), None);
+    session.write(b"bye").unwrap();
+    assert_eq!(session.read().unwrap(), None);
+    assert_eq!(session.read().unwrap(), None);
     session.close().unwrap();
-    assert!(done(session.write(b"more")).is_err());
+    assert!(session.write(b"more").is_err());
 }
 
 #[test]
 fn what_the_server_said_before_a_write_failed_can_be_read() {
     let mut session = connect(server(crypto::provider(random)), "squire.test", roots(), NOW).unwrap();
-    assert!(done(session.write(b"too much")).is_err());
-    assert_eq!(done(session.read()).unwrap().unwrap(), b"echo: too much");
+    assert!(session.write(b"too much").is_err());
+    assert_eq!(session.read().unwrap().unwrap(), b"echo: too much");
     // Nothing follows records that may be cut short.
-    assert!(done(session.write(b"more")).is_err());
+    assert!(session.write(b"more").is_err());
     session.close().unwrap();
 }
 
@@ -224,16 +206,16 @@ fn a_kept_session_says_whether_it_is_quiet() {
     let mut session = connect(server(crypto::provider(random)), "squire.test", roots(), NOW).unwrap();
     // The server's session tickets are nothing to read.
     assert!(session.is_quiet());
-    done(session.write(b"hello")).unwrap();
+    session.write(b"hello").unwrap();
     assert!(!session.is_quiet());
-    assert_eq!(done(session.read()).unwrap().unwrap(), b"echo: hello");
+    assert_eq!(session.read().unwrap().unwrap(), b"echo: hello");
     assert!(session.is_quiet());
-    done(session.write(b"again")).unwrap();
-    assert_eq!(done(session.read()).unwrap().unwrap(), b"echo: again");
+    session.write(b"again").unwrap();
+    assert_eq!(session.read().unwrap().unwrap(), b"echo: again");
     // The server ends TLS.
-    done(session.write(b"bye")).unwrap();
+    session.write(b"bye").unwrap();
     assert!(!session.is_quiet());
-    assert_eq!(done(session.read()).unwrap(), None);
+    assert_eq!(session.read().unwrap(), None);
 }
 
 #[test]
@@ -249,8 +231,8 @@ fn every_suite_and_group_works() {
             let mut session = connect(server(provider), "squire.test", roots(), NOW)
                 .unwrap_or_else(|e| panic!("{:?} with {:?}: {e}", suite.suite(), group.name()));
             assert_eq!(session.describe(), format!("TLS 1.3, {:?}", suite.suite()));
-            done(session.write(b"hi")).unwrap();
-            assert_eq!(done(session.read()).unwrap().unwrap(), b"echo: hi");
+            session.write(b"hi").unwrap();
+            assert_eq!(session.read().unwrap().unwrap(), b"echo: hi");
         }
     }
 }

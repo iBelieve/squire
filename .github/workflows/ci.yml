@@ -81,7 +81,7 @@ jobs:
         run: cargo nextest run --no-fail-fast --workspace --exclude squire-kernel
       - name: Squire code
         # Its `test` blocks, each interpreted and compiled.
-        run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/lexer lang/packages/geometry lang/packages/text
+        run: cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/parser lang/packages/geometry lang/packages/text
       - name: doc tests
         # nextest does not run them.
         run: cargo test --doc --workspace --exclude squire-kernel
