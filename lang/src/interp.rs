@@ -30,6 +30,15 @@ pub const MAX_STEPS: u64 = 10_000_000;
 /// under QEMU, Winch's code fit 1,500 levels and Cranelift's not 1,000.
 pub const MAX_DEPTH: u32 = 1_000;
 
+/// The prelude's methods that change a Map in several steps. The step and
+/// depth limits stop them before they start or not at all: one stopped
+/// halfway would leave a Map that does not hold together, and a session
+/// goes on after an error.
+const WHOLE: &[&str] = &["Map.insert", "Map.remove", "Map.clear"];
+
+/// How much deeper than its call one of [`WHOLE`] may nest.
+const WHOLE_DEPTH: u32 = 50;
+
 /// The most output one input may print, in bytes.
 pub const MAX_OUTPUT: usize = 64 * 1024;
 
@@ -183,6 +192,8 @@ pub struct Interp {
     pub max_steps: u64,
     /// The running task's: see [`Saved`].
     depth: Cell<u32>,
+    /// Whether a method that changes a Map runs ([`WHOLE`]).
+    whole: Cell<bool>,
     line: Cell<u32>,
     /// Where a module's imports go (see [`crate::module`]): the import's
     /// index and its arguments, to its result.
@@ -322,6 +333,7 @@ impl Default for Interp {
             steps: Cell::new(0),
             max_steps: MAX_STEPS,
             depth: Cell::new(0),
+            whole: Cell::new(false),
             line: Cell::new(1),
             host: None,
             print_to: None,
@@ -338,6 +350,7 @@ impl Interp {
     pub fn start(&self) {
         self.steps.set(0);
         self.depth.set(0);
+        self.whole.set(false);
         self.output.borrow_mut().clear();
         self.output_bytes.set(0);
         self.retired.borrow_mut().clear();
@@ -915,6 +928,15 @@ impl Interp {
                     bytes.borrow_mut()[i] = byte as u8;
                     return Ok(Value::Nil);
                 }
+                if let map @ Value::Object(_) = list {
+                    if let Some(op) = op {
+                        let old = self
+                            .call_method("Map.at", vec![map.clone(), index.clone()])
+                            .await?;
+                        value = self.binary(*op, old, value)?;
+                    }
+                    return self.call_method("Map.insert", vec![map, index, value]).await;
+                }
                 let Value::List(items) = list else {
                     return self.fail("only lists can be assigned into".into());
                 };
@@ -1105,7 +1127,7 @@ impl Interp {
 
     fn step(&self) -> Result<(), Flow> {
         self.steps.set(self.steps.get() + 1);
-        if self.steps.get() > self.max_steps {
+        if self.steps.get() > self.max_steps && !self.whole.get() {
             return self.fail(format!(
                 "stopped after {} steps: is there an endless loop?",
                 self.max_steps
@@ -1228,6 +1250,7 @@ impl Interp {
                         }
                         _ => return self.fail("indexes are Ints".into()),
                     },
+                    map @ Value::Object(_) => self.call_method("Map.at", vec![map, index]).await?,
                     _ => return self.fail("cannot index that".into()),
                 }
             }
@@ -1678,6 +1701,14 @@ impl Interp {
         })
     }
 
+    /// Call the method `name`, which the syntax being run stands for.
+    async fn call_method(&self, name: &str, args: Vec<Value>) -> Eval {
+        match self.global(name) {
+            Some(f) => Box::pin(self.apply(&f, args)).await,
+            None => self.fail(format!("no method {name}")),
+        }
+    }
+
     /// Call the global function `name`.
     async fn call_global(&self, name: &str, args: &[&Expr], env: &Option<Env>) -> Eval {
         match self.global(name) {
@@ -1803,11 +1834,18 @@ impl Interp {
         let caller_line = self.line.get();
         let deferred = self.deferred.borrow().len();
         self.depth.set(self.depth.get() + 1);
-        let mut result = if self.depth.get() > MAX_DEPTH {
+        let whole = def
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("Map.") && WHOLE.contains(&name));
+        let deepest = MAX_DEPTH - if whole { WHOLE_DEPTH } else { 0 };
+        let outer = self.whole.replace(whole || self.whole.get());
+        let mut result = if self.depth.get() > deepest {
             self.fail("nested too deeply: is there endless recursion?".into())
         } else {
             self.block_in(&def.body, &Some(scope)).await
         };
+        self.whole.set(outer);
         self.depth.set(self.depth.get() - 1);
         let replaced = self.deferred.borrow_mut().split_off(deferred);
         if !matches!(result, Err(Flow::Error(_)))
@@ -1943,7 +1981,7 @@ impl Interp {
     /// step that copies a big list costs as much as many small ones.
     pub fn charge(&self, work: usize) -> Result<(), Flow> {
         self.steps.set(self.steps.get() + (work / WORK_PER_STEP) as u64);
-        if self.steps.get() > self.max_steps {
+        if self.steps.get() > self.max_steps && !self.whole.get() {
             return self.fail(format!(
                 "stopped after {} steps: is there an endless loop?",
                 self.max_steps

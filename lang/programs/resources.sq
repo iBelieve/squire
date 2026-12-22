@@ -389,3 +389,33 @@ match Some(two("9")) {
     }
     None => {}
 }
+---
+// Moved just before a loop ends, by break or return: once.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn by_break(stop: Int) {
+    let f = File { name: "break {stop}" }
+    for i in 0..3 {
+        if i == stop {
+            drop(f)
+            break
+        }
+        print(i, f.name)
+    }
+    print("after")
+}
+fn by_return(stop: Int) -> Int {
+    let f = File { name: "return {stop}" }
+    var i = 0
+    while true {
+        if i == stop {
+            drop(f)
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+by_break(1)
+by_break(9)
+print(by_return(2))

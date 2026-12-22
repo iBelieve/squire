@@ -190,3 +190,14 @@ closing 8.0
 closing 9.b
 9.b
 closing 9.a
+---
+0 break 1
+closing break 1
+after
+0 break 9
+1 break 9
+2 break 9
+after
+closing break 9
+closing return 2
+2
