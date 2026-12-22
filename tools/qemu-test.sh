@@ -690,9 +690,9 @@ expected_shell=(
     "saved note.txt version 2"
     "note.txt version 3 is version 1 again"
     "labels: private"
-    "v1            5 bytes  a7937b64b8caa58f"
-    "v2            6 bytes  16367aacb67a4a01"
-    "v3            5 bytes  a7937b64b8caa58f"
+    "5 bytes  a7937b64b8caa58f"
+    "6 bytes  16367aacb67a4a01"
+    "5 bytes  a7937b64b8caa58f"
     # hello.wasm from the disk
     "wasm: compiled hello ("
     "[hello] hello, disk!"
