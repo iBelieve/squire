@@ -1,0 +1,129 @@
+// A small disk in memory with an empty file system, for the tests of this
+// library and of the programs that use it: two groups of 256 blocks of 1 KiB,
+// a journal and a root folder.
+use @/directory/first_block
+use @/disk/{Disk, SECTOR}
+use @/extents/leaf
+use @/inode/new_inode
+use @/superblock/START
+
+/// The size of its blocks, and how many it and each of its groups has.
+pub let BLOCK = 1024
+pub let BLOCKS = 500
+let PER_GROUP = 256
+
+/// The inodes of a group, and the size of each.
+pub let INODES = 32
+let INODE = 256
+
+/// Where things are in a group, from its first block on.
+let BLOCK_MAP = 2
+let INODE_MAP = 3
+let TABLE = 4
+let TABLE_SIZE = INODES * INODE / BLOCK
+
+/// The blocks of the root folder and of the journal, and those after them.
+let ROOT_AT = 1 + TABLE + TABLE_SIZE
+let JOURNAL_AT = ROOT_AT + 1
+pub let JOURNAL_SIZE = 80
+let USED = JOURNAL_AT + JOURNAL_SIZE
+
+/// The feature of having room for more than 2^32 blocks.
+let WIDE = u32(0x80)
+
+/// A disk in memory, which fails once it was written or flushed `left`
+/// times, unless that is less than 0.
+pub class Memory {
+    var data: Bytes,
+    var left: Int,
+}
+
+fn Memory.work(self) -> Result<Nil, Str> {
+    if self.left == 0 {
+        return Err("the disk failed")
+    }
+    self.left -= 1
+    Ok(nil)
+}
+
+impl Disk for Memory {
+    fn sectors(self) -> Result<Int, Str> { Ok(self.data.len() / SECTOR) }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        Ok(self.data[sector * SECTOR..(sector + count) * SECTOR])
+    }
+
+    fn write(self, sector: Int, data: Bytes) -> Result<Nil, Str> {
+        self.work()?
+        self.data.set_bytes(sector * SECTOR, data)
+        Ok(nil)
+    }
+
+    fn flush(self) -> Result<Nil, Str> { self.work() }
+}
+
+/// A disk with an empty file system. One that is `wide` has the feature for
+/// more than 2^32 blocks, and so larger descriptors.
+pub fn formatted(wide: Bool) -> Result<Memory, Str> {
+    var data = bytes(BLOCKS * BLOCK)
+    let descriptor = if wide { 64 } else { 32 }
+    let free = [PER_GROUP + 1 - USED, BLOCKS - 1 - PER_GROUP - TABLE - TABLE_SIZE]
+    for (at, value) in [
+        (0x0, 2 * INODES),
+        (0x4, BLOCKS),
+        (0xc, free[0] + free[1]),
+        (0x10, 2 * INODES - 10),
+        (0x14, 1),
+        (0x20, PER_GROUP),
+        (0x28, INODES),
+        (0x4c, 1),
+        // It has a journal, extents and types in folders, and files of 2 GiB.
+        (0x5c, 0x4),
+        (0x60, 0x42 | if wide { int(WIDE) } else { 0 }),
+        (0x64, 0x2 | 0x8),
+        (0xe0, 8),
+    ] {
+        data.set_le(START + at, u32(value))
+    }
+    data.set_le(START + 0x38, u16(0xef53))
+    data.set_le(START + 0x58, u16(INODE))
+    data.set_le(START + 0xfe, u16(descriptor))
+    data.set_bytes(START + 0x78, bytes("memory"))
+
+    for group in 0..2 {
+        let first = 1 + group * PER_GROUP
+        let at = 2 * BLOCK + group * descriptor
+        data.set_le(at, u32(first + BLOCK_MAP))
+        data.set_le(at + 0x4, u32(first + INODE_MAP))
+        data.set_le(at + 0x8, u32(first + TABLE))
+        data.set_le(at + 0xc, u16(free[group]))
+        let first_group = group == 0
+        data.set_le(at + 0xe, u16(if first_group { INODES - 10 } else { INODES }))
+        data.set_le(at + 0x10, u16(if first_group { 1 } else { 0 }))
+        for block in 0..if first_group { USED - 1 } else { TABLE + TABLE_SIZE } {
+            data[(first + BLOCK_MAP) * BLOCK + block / 8] |= u8(1) << (block % 8)
+        }
+    }
+    data[(1 + INODE_MAP) * BLOCK] = 0xff
+    data[(1 + INODE_MAP) * BLOCK + 1] = 0x3
+
+    data.set_bytes(inode_at(2), made(folder: true, leaf([(0, 1, ROOT_AT)]), BLOCK)?)
+    data.set_bytes(ROOT_AT * BLOCK, first_block(inode: 2, parent: 2, size: BLOCK))
+    data.set_bytes(inode_at(8), made(folder: false, leaf([(0, JOURNAL_SIZE, JOURNAL_AT)]), JOURNAL_SIZE * BLOCK)?)
+    for (at, value) in [(0, 0xc03b3998), (4, 4), (0xc, BLOCK), (0x10, JOURNAL_SIZE), (0x14, 1), (0x18, 1)] {
+        data.set_be(JOURNAL_AT * BLOCK + at, u32(value))
+    }
+    Ok(Memory { data: data, left: -1 })
+}
+
+/// The byte where inode `number`, one of the first group's, is.
+pub fn inode_at(number: Int) -> Int {
+    (1 + TABLE) * BLOCK + (number - 1) * INODE
+}
+
+/// An inode with the extents `map`, of a file or folder of `size` bytes.
+fn made(folder: Bool, map: Bytes, size: Int) -> Result<Bytes, Str> {
+    var raw = new_inode(folder, mode: 0x1ed, now: 0, size: INODE, map)?
+    raw.set_le(4, u32(size))
+    Ok(raw)
+}
