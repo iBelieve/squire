@@ -1,0 +1,427 @@
+// The composition graph: what init starts, and how it wires it.
+//
+// A graph is a text file, one step per line, run in order:
+//
+//     # A comment.
+//     component NAME = PATH                      compile the component in PATH
+//     component NAME = compose SOCKET PLUG...    fuse components (fused links)
+//     instance NAME = COMPONENT [restart]        start an instance of COMPONENT
+//         IMPORT <- kernel                       link one of its imports to the kernel
+//         IMPORT <- kernel DEVICE                or to the kernel with a device
+//         IMPORT <- INSTANCE                     or to an instance started above
+//         IMPORT <- nothing                      or to nothing, if it is optional
+//     run INSTANCE [ARG...]                      call the instance's run export
+//     spawn INSTANCE [ARG...]                    the same in a task of its own
+//     spawn-with INSTANCE PATH                   with the text of the file PATH as its argument
+//     keep-compiled INSTANCE                     keep compiled code on disk through it
+//
+// The indented lines after an `instance` line are its links: one for each
+// of its imports, nothing more and nothing less. `IMPORT` is the
+// interface's full name (`squire:console/console@0.1.0`) or just its own
+// name (`console`) when that is unambiguous. Names are defined before they
+// are used, so the graph has no cycles, and `kernel` is not an instance
+// name, nor are `init` and `nothing`.
+//
+// A component says which of its imports it can do without (`use optional`
+// in Squire, `squire_optional::imports!` in Rust). One that is linked to
+// nothing, or to an instance that was left out, is not there for it.
+//
+// An instance with `restart` is restarted when it traps: a fresh instance
+// of the same component, linked the same way, takes its place. Without it,
+// an instance that traps stays stopped. A link to the kernel with a device
+// gives a driver the device's registers and interrupt (`device <- kernel
+// uart`), or a virtio device with its queues (`device <- kernel
+// virtio-rng`). If the machine has no such device, the instance is left
+// out, and so is each that needs it.
+//
+// `run` waits for the instance's `run` export to return before the next
+// step; `spawn` does not wait, and the instance keeps running, alongside
+// the rest of the graph and after it, for as long as it likes.
+//
+// `spawn-with` is for what only some images configure, like the keys that
+// may log in over SSH: if the boot image has no file at PATH, the instance
+// does not run, and that is not a failure.
+//
+// `keep-compiled` has the kernel keep the components it compiles from then
+// on in the instance's compile cache export (a store's), and look for them
+// there first, so that the next boot need not compile them.
+
+/// A parsed graph: its steps in order.
+pub record Graph { steps: List<Step> }
+
+/// One step, and the line it is on (from 1).
+pub record Step { line: Int, action: Action }
+
+/// What a step does.
+pub enum Action {
+    /// Load the component `name` from a file in the boot image.
+    Load { name: Str, path: Str },
+    /// Make the component `name` of others.
+    Compose { name: Str, socket: Str, plugs: List<Str> },
+    /// Start the instance `name`.
+    Start { name: Str, component: Str, links: List<Wire>, restart: Bool },
+    Run { instance: Str, args: List<Str> },
+    Spawn { instance: Str, args: List<Str> },
+    /// Spawn it with the text of a file in the boot image as its argument.
+    SpawnWith { instance: Str, path: Str },
+    KeepCompiled(Str),
+}
+
+/// One import of an instance and who provides it.
+pub record Wire {
+    /// The interface, as written: a full name or a short one.
+    import_name: Str,
+    source: Source,
+}
+
+/// Who provides an import.
+pub enum Source {
+    FromKernel,
+    /// The kernel, with the device of this name.
+    FromDevice(Str),
+    /// The instance of this name.
+    FromInstance(Str),
+    FromNothing,
+}
+
+/// The link as the graph writes it.
+pub fn Wire.text(self) -> Str {
+    match self.source {
+        .FromKernel => "{self.import_name} <- kernel",
+        .FromDevice(device) => "{self.import_name} <- kernel {device}",
+        .FromInstance(name) => "{self.import_name} <- {name}",
+        .FromNothing => "{self.import_name} <- nothing",
+    }
+}
+
+/// Whether the graph starts an instance of the component it calls
+/// `component`.
+pub fn Graph.starts(self, component: Str) -> Bool {
+    self.steps.iter().any(fn(step) {
+        match step.action {
+            .Start { component: started, .. } => started == component,
+            _ => false,
+        }
+    })
+}
+
+/// Parse and check the graph `text`. An error says which line it is on.
+pub fn Graph.parse(text: Str) -> Result<Graph, Str> {
+    let reader = Reader { steps: [], components: Set(), instances: Set() }
+    for (i, line) in text.lines().iter().enumerate() {
+        match reader.read(i + 1, line) {
+            Ok(_) => {}
+            Err(e) => { return Err("line {i + 1}: {e}") }
+        }
+    }
+    Ok(Graph { steps: list(reader.steps) })
+}
+
+// What a graph is read into, line by line.
+class Reader {
+    var steps: List<Step>,
+    // The names defined so far.
+    var components: Set<Str>,
+    var instances: Set<Str>,
+}
+
+fn Reader.read(self, number: Int, line: Str) -> Result<Nil, Str> {
+    let code = line.split("#")[0].replace(from: "\t", to: " ")
+    let words = code.split(" ").iter().filter(fn(word) { word != "" }).to_list()
+    if words.len() == 0 {
+        return Ok(nil)
+    }
+    if code.starts_with(" ") {
+        return self.read_link(words)
+    }
+    let action = self.read_action(words)?
+    self.steps.push(Step { line: number, action: action })
+    Ok(nil)
+}
+
+// Add the link that `words` say to the instance that the last step starts.
+fn Reader.read_link(self, words: List<Str>) -> Result<Nil, Str> {
+    let stray = "an indented line is a link, which belongs under an instance"
+    let last = self.steps.len() - 1
+    if last < 0 {
+        return Err(stray)
+    }
+    let step = self.steps[last]
+    match step.action {
+        .Start { name, component, links, restart } => {
+            let link = self.link(name, words)?
+            if links.iter().any(fn(other) { other.import_name == link.import_name }) {
+                return Err("{link.import_name} is linked twice")
+            }
+            let start = Action.Start { name: name, component: component, links: links + [link], restart: restart }
+            self.steps[last] = Step { line: step.line, action: start }
+            Ok(nil)
+        }
+        _ => Err(stray),
+    }
+}
+
+// The link of the instance `name` that `words` say.
+fn Reader.link(self, name: Str, words: List<Str>) -> Result<Wire, Str> {
+    let to_device = words.len() == 4 && words[2] == "kernel"
+    if words.len() != 3 && !to_device || words[1] != "<-" {
+        return Err("a link is IMPORT <- kernel, IMPORT <- kernel DEVICE, IMPORT <- INSTANCE or IMPORT <- nothing")
+    }
+    if words[2] == name {
+        return Err("{name} cannot be linked to itself")
+    }
+    let source = if to_device {
+        Source.FromDevice(words[3])
+    } else if words[2] == "kernel" {
+        Source.FromKernel
+    } else if words[2] == "nothing" {
+        Source.FromNothing
+    } else {
+        Source.FromInstance(self.instance(words[2])?)
+    }
+    Ok(Wire { import_name: words[0], source: source })
+}
+
+fn Reader.read_action(self, words: List<Str>) -> Result<Action, Str> {
+    let n = words.len()
+    let defines = n >= 4 && words[2] == "="
+    match words[0] {
+        "component" => if defines && words[3] == "compose" {
+            return self.read_compose(words[1], words.slice(start: 4, end: n))
+        } else if defines && n == 4 {
+            self.define_component(words[1])?
+            return Ok(.Load { name: words[1], path: words[3] })
+        },
+        "instance" => if defines {
+            return self.read_instance(name: words[1], component: words[3], words.slice(start: 4, end: n))
+        },
+        "run" => if n >= 2 {
+            return Ok(.Run { instance: self.instance(words[1])?, args: words.slice(start: 2, end: n) })
+        },
+        "spawn" => if n >= 2 {
+            return Ok(.Spawn { instance: self.instance(words[1])?, args: words.slice(start: 2, end: n) })
+        },
+        "spawn-with" => if n == 3 {
+            return Ok(.SpawnWith { instance: self.instance(words[1])?, path: words[2] })
+        },
+        "keep-compiled" => if n == 2 {
+            return Ok(.KeepCompiled(self.instance(words[1])?))
+        },
+        _ => {}
+    }
+    Err("expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE, spawn-with INSTANCE PATH or keep-compiled INSTANCE")
+}
+
+fn Reader.read_compose(self, name: Str, parts: List<Str>) -> Result<Action, Str> {
+    if parts.len() < 2 {
+        return Err("compose needs a socket and at least one plug")
+    }
+    for part in parts {
+        self.component(part)?
+    }
+    self.define_component(name)?
+    Ok(.Compose { name: name, socket: parts[0], plugs: parts.slice(start: 1, end: parts.len()) })
+}
+
+fn Reader.read_instance(self, name: Str, component: Str, options: List<Str>) -> Result<Action, Str> {
+    let restart = options.len() > 0
+    if restart && options != ["restart"] {
+        return Err("an instance can only be followed by restart")
+    }
+    if ["kernel", "init", "nothing"].contains(name) {
+        return Err("{name} is not a name for an instance")
+    }
+    self.component(component)?
+    if self.instances.contains(name) {
+        return Err("there is already an instance called {name}")
+    }
+    self.instances.insert(name)
+    Ok(.Start { name: name, component: component, links: [], restart: restart })
+}
+
+// Fail unless the component `name` is defined above.
+fn Reader.component(self, name: Str) -> Result<Nil, Str> {
+    if !self.components.contains(name) {
+        return Err("no component {name} is defined above")
+    }
+    Ok(nil)
+}
+
+// `name`, if an instance of that name is started above.
+fn Reader.instance(self, name: Str) -> Result<Str, Str> {
+    if !self.instances.contains(name) {
+        return Err("no instance {name} is started above")
+    }
+    Ok(name)
+}
+
+fn Reader.define_component(self, name: Str) -> Result<Nil, Str> {
+    if self.components.contains(name) {
+        return Err("there is already a component called {name}")
+    }
+    self.components.insert(name)
+    Ok(nil)
+}
+
+/// The full name of the import this links, among a component's `imports`:
+/// the same full name, or the only one whose interface is called that
+/// (`console` for `squire:console/console@0.1.0`).
+pub fn Wire.find_import(self, imports: List<Str>) -> Result<Str, Str> {
+    let written = self.import_name
+    if imports.contains(written) {
+        return Ok(written)
+    }
+    let matches = imports.iter().filter(fn(name) { interface_name(name) == written }).to_list()
+    match matches.len() {
+        0 => Err("it does not import {written}"),
+        1 => Ok(matches[0]),
+        _ => Err("{written} could be {matches[0]} or {matches[1]}: use the full name"),
+    }
+}
+
+// `console` for `squire:console/console@0.1.0`.
+fn interface_name(import_name: Str) -> Str {
+    let parts = import_name.split("/")
+    parts[parts.len() - 1].split("@")[0]
+}
+
+// The actions of the graph with these `lines`, and the line each is on.
+fn parsed(lines: List<Str>) -> Result<List<(Int, Action)>, Str> {
+    let graph = Graph.parse(lines.join("\n"))?
+    Ok(graph.steps.iter().map(fn(step) { (step.line, step.action) }).to_list())
+}
+
+// Check that the graph with these `lines` does not parse, for the reason
+// `why`.
+fn assert_wrong(lines: List<Str>, why: Str) {
+    assert_eq(parsed(lines), Err(why))
+}
+
+test "every kind of step" {
+    let got = parsed([
+        "# services",
+        "component pong = apps/pong.wasm",
+        "component ping = apps/ping.wasm   # an app",
+        "component both = compose ping pong",
+        "",
+        "instance pong = pong",
+        "instance ping = ping",
+        "    console <- kernel",
+        "",
+        "\t# comments may sit between links",
+        "\tsquire:ping/pong@0.1.0 <- pong",
+        "\tentropy <- nothing",
+        "run ping 10 more",
+        "spawn pong forever",
+        "instance uart = pong restart",
+        "    device <- kernel uart0",
+        "keep-compiled pong",
+        "spawn-with pong system/keys",
+        "",
+    ])?
+    assert_eq(got, [
+        (2, .Load { name: "pong", path: "apps/pong.wasm" }),
+        (3, .Load { name: "ping", path: "apps/ping.wasm" }),
+        (4, .Compose { name: "both", socket: "ping", plugs: ["pong"] }),
+        (6, .Start { name: "pong", component: "pong", links: [], restart: false }),
+        (7, .Start {
+            name: "ping",
+            component: "ping",
+            links: [
+                Wire { import_name: "console", source: .FromKernel },
+                Wire { import_name: "squire:ping/pong@0.1.0", source: .FromInstance("pong") },
+                Wire { import_name: "entropy", source: .FromNothing },
+            ],
+            restart: false,
+        }),
+        (13, .Run { instance: "ping", args: ["10", "more"] }),
+        (14, .Spawn { instance: "pong", args: ["forever"] }),
+        (15, .Start {
+            name: "uart",
+            component: "pong",
+            links: [Wire { import_name: "device", source: .FromDevice("uart0") }],
+            restart: true,
+        }),
+        (17, .KeepCompiled("pong")),
+        (18, .SpawnWith { instance: "pong", path: "system/keys" }),
+    ])
+}
+
+test "an empty graph has no steps" {
+    assert_eq(parsed(["", "# nothing"]), Ok([]))
+}
+
+test "names are defined before use" {
+    assert_wrong(["instance a = b"], "line 1: no component b is defined above")
+    let x = ["component a = a.wasm", "instance x = a"]
+    assert_wrong(x + ["  i <- y"], "line 3: no instance y is started above")
+    assert_wrong(x + ["  i <- x"], "line 3: x cannot be linked to itself")
+    for verb in ["run", "spawn", "keep-compiled"] {
+        assert_wrong(["{verb} x"], "line 1: no instance x is started above")
+    }
+    assert_wrong(["spawn-with x keys"], "line 1: no instance x is started above")
+    assert_wrong(["component a = a.wasm", "component b = compose a c"], "line 2: no component c is defined above")
+}
+
+test "names are unique" {
+    let a = "component a = a.wasm"
+    assert_wrong([a, "component a = b.wasm"], "line 2: there is already a component called a")
+    assert_wrong([a, "component a = compose a a"], "line 2: there is already a component called a")
+    assert_wrong([a, "instance x = a", "instance x = a"], "line 3: there is already an instance called x")
+    for name in ["kernel", "init", "nothing"] {
+        assert_wrong([a, "instance {name} = a"], "line 2: {name} is not a name for an instance")
+    }
+}
+
+test "links belong under an instance" {
+    let x = ["component a = a.wasm", "instance x = a"]
+    let stray = "an indented line is a link, which belongs under an instance"
+    assert_wrong(["  console <- kernel"], "line 1: {stray}")
+    assert_wrong(x + ["run x", "  console <- kernel"], "line 4: {stray}")
+    let form = "a link is IMPORT <- kernel, IMPORT <- kernel DEVICE, IMPORT <- INSTANCE or IMPORT <- nothing"
+    for wrong in ["console kernel", "console", "console <-", "console = kernel", "d <- x uart", "d <- kernel uart extra"] {
+        assert_wrong(x + ["  {wrong}"], "line 3: {form}")
+    }
+    assert_wrong(x + ["  c <- kernel", "  c <- kernel"], "line 4: c is linked twice")
+}
+
+test "malformed steps are errors" {
+    let a = "component a = a.wasm"
+    let expected = "expected component NAME = ..., instance NAME = COMPONENT, run INSTANCE, spawn INSTANCE, spawn-with INSTANCE PATH or keep-compiled INSTANCE"
+    for wrong in ["start x", "run", "spawn", "spawn-with x", "component a a.wasm", "component a = a.wasm b", "instance x a", "instance x ="] {
+        assert_wrong([wrong], "line 1: {expected}")
+    }
+    assert_wrong([a, "instance x = a", "keep-compiled x extra"], "line 3: {expected}")
+    for parts in ["", " a"] {
+        assert_wrong([a, "component b = compose{parts}"], "line 2: compose needs a socket and at least one plug")
+    }
+    for options in ["forever", "restart restart"] {
+        assert_wrong([a, "instance x = a {options}"], "line 2: an instance can only be followed by restart")
+    }
+}
+
+test "a graph knows which components it starts" {
+    let graph = Graph.parse([
+        "component app = app.wasm",
+        "component wasi = wasi.wasm",
+        "component both = compose app wasi",
+        "instance both = both",
+    ].join("\n"))?
+    assert_eq(["both", "app", "wasi"].iter().map(fn(name) { graph.starts(name) }).to_list(), [true, false, false])
+}
+
+test "imports resolve by full or short name" {
+    let pong = "squire:ping/pong@0.1.0"
+    let imports = ["squire:console/console@0.1.0", pong, "other:ping/pong"]
+    let find = fn(written) { Wire { import_name: written, source: .FromKernel }.find_import(imports) }
+    assert_eq(find("console"), Ok(imports[0]))
+    assert_eq(find(pong), Ok(pong))
+    assert_eq(find("pong"), Err("pong could be {pong} or other:ping/pong: use the full name"))
+    assert_eq(find("clock"), Err("it does not import clock"))
+}
+
+test "links show as written" {
+    let sources = [Source.FromKernel, .FromDevice("uart"), .FromInstance("p"), .FromNothing]
+    let shown = sources.iter().map(fn(source) { Wire { import_name: "x", source: source }.text() }).to_list()
+    assert_eq(shown, ["x <- kernel", "x <- kernel uart", "x <- p", "x <- nothing"])
+}
