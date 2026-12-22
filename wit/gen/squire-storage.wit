@@ -66,7 +66,8 @@ interface files {
     name: func() -> result<string, string>;
     /// Its newest version's contents.
     read: func() -> result<list<u8>, string>;
-    /// Save `data` as its newest version, and return its number.
+    /// Save `data`, at most 1 MiB, as its newest version, and return its
+    /// number.
     write: func(data: list<u8>) -> result<u32, string>;
     /// Its versions, oldest first.
     versions: func() -> result<list<version>, string>;

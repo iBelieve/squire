@@ -3,7 +3,7 @@ use @/blobs/{keep, load}
 use @/place/Place
 use @/store/Store
 use @/versions/{Saved, no_versions, parse}
-use ext4/{Disk, Inode}
+use ext4/{Disk, Inode, MAX_READ}
 
 /// The extended attribute with a file's labels, one a line.
 let LABELS = "user.squire.labels"
@@ -27,9 +27,14 @@ fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
     if inode.is_folder() {
         return Ok(IsFolder)
     }
-    let versions = parse(store.contents(inode)?)?
+    let versions = listed(store, inode)?
     let size = if versions.len() == 0 { 0 } else { versions[versions.len() - 1].size }
     Ok(IsFile { size: size, versions: versions.len() })
+}
+
+/// The versions that `file` lists.
+fn listed<D: Disk>(store: Store<D>, file: Inode) -> Result<List<Saved>, Str> {
+    parse(fn(start, count) { store.volume.read(file, start: start, count: count) }, MAX_READ / 4)
 }
 
 /// What is in the folder `place`, by name.
@@ -98,7 +103,7 @@ pub fn labels<D: Disk>(store: Store<D>, place: Place) -> Result<List<Str>, Str> 
 
 /// The versions of the file `place`, oldest first.
 pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Saved>, Str> {
-    parse(store.contents(file(store, place)?)?)
+    listed(store, file(store, place)?)
 }
 
 /// The contents of the file `place`: version `number`, or the newest.
@@ -120,6 +125,10 @@ fn version(versions: List<Saved>, number: Int) -> Result<Saved, Str> {
 /// Save `data` as the newest version of the file `place`, which is made if
 /// it is not there. Gives the version's number.
 pub fn write<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<Int, Str> {
+    // Callers can send more than can be read back.
+    if data.len() > MAX_READ {
+        return Err("a file can have at most 1 MiB, not {data.len()} bytes")
+    }
     let saved = Saved.of(data)
     store.change(fn() {
         let there = match store.find(place.path())? {
@@ -136,12 +145,12 @@ pub fn write<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<Int,
 pub fn revert<D: Disk>(store: Store<D>, place: Place, number: Int) -> Result<Int, Str> {
     store.change(fn() {
         let there = file(store, place)?
-        add_version(store, there, version(parse(store.contents(there)?)?, number)?)
+        add_version(store, there, version(listed(store, there)?, number)?)
     })
 }
 
 fn add_version<D: Disk>(store: Store<D>, file: Inode, saved: Saved) -> Result<Int, Str> {
-    let count = parse(store.contents(file)?)?.len()
+    let count = listed(store, file)?.len()
     let _ = store.volume.write(file, file.size, bytes(saved.line()))?
     Ok(count + 1)
 }

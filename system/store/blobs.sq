@@ -1,7 +1,7 @@
 // Blobs: the contents of files, each in a file named by its hash.
 use @/store/Store
 use @/versions/Saved
-use ext4/Disk
+use ext4/{Disk, MAX_READ}
 
 /// The folder of the blobs, which are in folders by the first two digits of
 /// their hashes.
@@ -25,6 +25,9 @@ pub fn keep<D: Disk>(store: Store<D>, saved: Saved, data: Bytes) -> Result<Nil, 
 
 /// The contents of the blob `saved`, checked against its hash.
 pub fn load<D: Disk>(store: Store<D>, saved: Saved) -> Result<Bytes, Str> {
+    if saved.size > MAX_READ {
+        return Err("that version has {saved.size} bytes, and at most 1 MiB can be read")
+    }
     let data = match store.find("{folder_of(saved)}/{saved.hash}")? {
         Some(file) => store.contents(file)?,
         None => { return Err("a version of the file is missing its contents") }

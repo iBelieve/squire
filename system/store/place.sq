@@ -52,15 +52,22 @@ pub fn Place.is_zone(self) -> Bool {
 /// The place `path` inside it: names with `/` between, none of which can
 /// lead out of it.
 pub fn Place.join(self, path: Str) -> Result<Place, Str> {
+    if path.byte_len() > MAX_PATH {
+        return too_long()
+    }
     var place = self
     for name in path.split("/") {
         check_name(name)?
         place = Place { zone: self.zone, folder: place.path(), entry: name, name: name }
     }
     if place.path().byte_len() > MAX_PATH {
-        return Err("that path is too long")
+        return too_long()
     }
     Ok(place)
+}
+
+fn too_long<T>() -> Result<T, Str> {
+    Err("that path is too long")
 }
 
 /// The labels a new file in it gets.
@@ -117,6 +124,7 @@ test "places are inside their zone" {
         assert(fails(user.join(path)), "'{path}' leads out")
     }
     assert(fails(user.join(bytes(256).hex())), "a name that is too long")
+    assert_eq(user.join("a/a/a/a/" + bytes(500_000).hex()), Err("that path is too long"))
     assert_eq(user.join(".../naïve (draft).md")?.name, "naïve (draft).md")
 }
 

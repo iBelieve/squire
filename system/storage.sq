@@ -73,7 +73,8 @@ interface Files {
     /// Its newest version's contents.
     fn File.read(self) -> Result<Bytes, Str>
 
-    /// Save `data` as its newest version, and return its number.
+    /// Save `data`, at most 1 MiB, as its newest version, and return its
+    /// number.
     fn File.write(self, data: Bytes) -> Result<U32, Str>
 
     /// Its versions, oldest first.

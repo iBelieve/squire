@@ -464,3 +464,60 @@ fn the_compile_cache_stays_small() {
     drop(store);
     judges.check(&data.borrow(), false, "after pruning the cache");
 }
+
+/// What is saved can be read back: a file of the most bytes there can be,
+/// and one with a longer list of versions than one read gives.
+#[test]
+fn large_files_and_long_lists_read_back() {
+    let Some(judges) = judges("large") else { return };
+    let data = Rc::new(RefCell::new(judges.mkfs()));
+    let mut store = open(&data, &Rc::default());
+    let most = bytes(1 << 20, 7);
+    store.write(Zone::User, "large", &most).unwrap();
+    let e = store
+        .write(Zone::User, "large", &bytes((1 << 20) + 1, 7))
+        .unwrap_err();
+    assert!(e.contains("at most 1 MiB"), "{e}");
+    assert_eq!(store.read(Zone::User, "large", None).unwrap(), most);
+    assert_eq!(store.versions(Zone::User, "large").unwrap().len(), 1);
+    store.write(Zone::User, "often", b"saved").unwrap();
+    let hash = store.versions(Zone::User, "often").unwrap()[0].hash.clone();
+    drop(store);
+
+    // As if it had been saved 20,000 times.
+    let list = judges.dir.join("list");
+    let lines = format!("{hash} 5\n").repeat(20_000);
+    assert!(lines.len() > 1 << 20);
+    std::fs::write(&list, format!("squire-file 1\n{lines}")).unwrap();
+    let disk = judges.dir.join("disk.img");
+    std::fs::write(&disk, &*data.borrow()).unwrap();
+    judges.debugfs(
+        &disk,
+        &format!("write {} /squire/zones/user/listed", list.display()),
+    );
+    *data.borrow_mut() = std::fs::read(&disk).unwrap();
+    let mut store = open(&data, &Rc::default());
+    assert_eq!(store.write(Zone::User, "listed", b"more").unwrap(), 20_001);
+    assert_eq!(store.read(Zone::User, "listed", None).unwrap(), b"more");
+    assert_eq!(store.read(Zone::User, "listed", Some(20_000)).unwrap(), b"saved");
+    let listed = store.entries(Zone::User, "").unwrap();
+    assert_eq!(listed.len(), 3);
+    drop(store);
+    judges.check(&data.borrow(), false, "large files");
+}
+
+/// A disk that cannot be written can still be read, if no crash left
+/// anything to finish.
+#[test]
+fn a_read_only_disk_can_be_read() {
+    let Some(judges) = judges("read-only") else { return };
+    let data = Rc::new(RefCell::new(judges.mkfs()));
+    open(&data, &Rc::default())
+        .write(Zone::User, "note", b"text")
+        .unwrap();
+    let before = data.borrow().clone();
+    let mut store = open_failing(&data, &Rc::default(), &Rc::new(Cell::new(Some(0))));
+    assert!(store.write(Zone::User, "note", b"new").is_err());
+    assert_eq!(store.read(Zone::User, "note", None).unwrap(), b"text");
+    assert!(*data.borrow() == before);
+}
