@@ -8,5 +8,18 @@ instance todo-list = todo-service
     console <- kernel
 instance todo-client = todo-client
     console <- kernel
+    entropy <- nothing
     todos <- todo-list
 run todo-client milk eggs
+
+# A service whose calls overlap, and a client that makes several at once.
+# The service traps while two wait, and is not restarted.
+component alarm = system/tests/alarm.wasm
+component alarm-client = system/tests/alarm-client.wasm
+instance alarm = alarm
+    console <- kernel
+    timer <- kernel
+instance alarm-client = alarm-client
+    console <- kernel
+    alarm <- alarm
+run alarm-client

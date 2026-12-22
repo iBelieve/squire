@@ -21,7 +21,9 @@
 //! `squire health` lists the shorter repeats too, so a file's distance
 //! to the limit shows before it is reached.
 
-use crate::ast::{At, Block, Expr, FnDef, Node, Pattern, Piece, Stmt, StmtKind, Target, TypeExpr, walk};
+use crate::ast::{
+    Args, At, Block, Expr, FnDef, Node, Pattern, Piece, Stmt, StmtKind, Target, TypeExpr, walk,
+};
 use crate::diag::{Diagnostic, Kind};
 use crate::lexer::{Pos, Tok, lex};
 use std::collections::{HashMap, HashSet};
@@ -425,6 +427,9 @@ impl Names {
                 Node::Stmt(StmtKind::Unpack(pattern, _)) => {
                     locals.extend(pattern.names().into_iter().cloned())
                 }
+                Node::Stmt(StmtKind::LetElse(pattern, ..)) => {
+                    locals.extend(pattern.names().into_iter().cloned())
+                }
                 Node::Stmt(StmtKind::Fn(def)) => locals.extend(def.name.clone()),
                 Node::Expr(Expr::For(name, ..)) => {
                     locals.insert(name.clone());
@@ -432,7 +437,7 @@ impl Names {
                 Node::Expr(Expr::WhileLet(pattern, ..)) => {
                     locals.extend(pattern.names().into_iter().cloned());
                 }
-                Node::Expr(Expr::Match(_, arms)) => {
+                Node::Expr(Expr::Match(_, arms, _)) => {
                     for arm in arms {
                         locals.extend(arm.pattern.names().into_iter().cloned());
                     }
@@ -525,6 +530,10 @@ impl Items<'_> {
             self.label(format!("param own={}", param.own));
             self.bind(&param.name);
             self.ty(&param.ty);
+            if let Some(default) = &param.default {
+                self.label("default");
+                self.expr(default);
+            }
         }
         self.ty(&def.ret);
         self.block(&def.body);
@@ -542,6 +551,12 @@ impl Items<'_> {
                 self.label("unpack");
                 self.pattern(pattern);
                 self.expr(value);
+            }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                self.label("let else");
+                self.expr(value);
+                self.block(otherwise);
+                self.pattern(pattern);
             }
             StmtKind::Type(def) => self.label(format!("type {}", def.name)),
             StmtKind::Trait(def) => self.label(format!("trait {}", def.name)),
@@ -596,13 +611,23 @@ impl Items<'_> {
         }
     }
 
+    fn args(&mut self, args: &Args) {
+        for name in args.names.iter().flatten() {
+            self.label(format!("name {}", name.node));
+        }
+        self.exprs("args", &args.given);
+    }
+
     fn expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Nil => self.label("nil"),
             Expr::Bool(b) => self.literal("Bool", b.to_string()),
             Expr::Int(n, width) => self.literal(format!("{:?}", width.get()), n.to_string()),
             Expr::Float(x) => self.literal("Float", format!("{x:?}")),
-            Expr::Char(c) => self.literal("Char", format!("{c:?}")),
+            Expr::Char(c, byte) => {
+                let ty = if byte.get() { "U8" } else { "Char" };
+                self.literal(ty, format!("{c:?}"))
+            }
             Expr::Str(s) => self.literal("Str", format!("{s:?}")),
             Expr::List(items, _) => self.exprs("list", items),
             Expr::Tuple(items) => self.exprs("tuple", items),
@@ -657,12 +682,12 @@ impl Items<'_> {
                         self.expr(callee);
                     }
                 }
-                self.exprs("args", args);
+                self.args(args);
             }
             Expr::Method(base, name, args, callee) => {
                 self.label(format!("method {name} {:?}", callee.borrow()));
                 self.expr(base);
-                self.exprs("args", args);
+                self.args(args);
             }
             Expr::Block(block) => self.block(block),
             Expr::If(cond, then, otherwise) => {
@@ -710,11 +735,15 @@ impl Items<'_> {
                     self.expr(base);
                 }
             }
-            Expr::Match(scrutinee, arms) => {
-                self.label(format!("match {}", arms.len()));
+            Expr::Match(scrutinee, arms, form) => {
+                self.label(format!("{form:?} {}", arms.len()));
                 self.expr(scrutinee);
                 for arm in arms {
                     self.pattern(&arm.pattern);
+                    if let Some(guard) = &arm.guard {
+                        self.label("guard");
+                        self.expr(guard);
+                    }
                     self.expr(&arm.body);
                 }
             }
@@ -730,6 +759,7 @@ impl Items<'_> {
             }
             Pattern::Int(n) => self.literal("pattern Int", n.to_string()),
             Pattern::Char(c) => self.literal("pattern Char", format!("{c:?}")),
+            Pattern::Range(range) => self.literal("pattern range", range.to_string()),
             Pattern::Str(s) => self.literal("pattern Str", format!("{s:?}")),
             Pattern::Bool(b) => self.literal("pattern Bool", b.to_string()),
             Pattern::Case(case, inner) => {
@@ -749,6 +779,12 @@ impl Items<'_> {
                 self.label(format!("tuple pattern {}", parts.len()));
                 for part in parts {
                     self.pattern(part);
+                }
+            }
+            Pattern::Or(either) => {
+                self.label(format!("either pattern {}", either.len()));
+                for pattern in either {
+                    self.pattern(pattern);
                 }
             }
         }

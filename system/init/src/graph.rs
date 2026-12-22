@@ -10,6 +10,7 @@
 //!     IMPORT <- kernel                       link one of its imports to the kernel
 //!     IMPORT <- kernel DEVICE                or to the kernel with a device
 //!     IMPORT <- INSTANCE                     or to an instance started above
+//!     IMPORT <- nothing                      or to nothing, if it is optional
 //! run INSTANCE [ARG...]                      call the instance's run export
 //! spawn INSTANCE [ARG...]                    the same in a task of its own
 //! keep-compiled INSTANCE                     keep compiled code on disk through it
@@ -20,25 +21,27 @@
 //! interface's full name (`squire:console/console@0.1.0`) or just its own
 //! name (`console`) when that is unambiguous. Names are defined before they
 //! are used, so the graph has no cycles, and `kernel` is not an instance
-//! name, nor is `init`.
+//! name, nor are `init` and `nothing`.
 //!
-//! An instance with `restart` is restarted when it traps (milestone 8): a
-//! fresh instance of the same component, linked the same way, takes its
-//! place. Without it, an instance that traps stays stopped. A link to the
-//! kernel with a device gives a driver the device's registers and
-//! interrupt (`device <- kernel uart`), or a virtio device with its queues
-//! (`device <- kernel virtio-rng`). If the machine has no such device, the
-//! instance is left out, and calls to it return errors.
+//! A component says which of its imports it can do without (`use optional`
+//! in Squire, `squire_optional::imports!` in Rust). One that is linked to
+//! nothing, or to an instance that was left out, is not there for it.
+//!
+//! An instance with `restart` is restarted when it traps: a fresh instance
+//! of the same component, linked the same way, takes its place. Without it,
+//! an instance that traps stays stopped. A link to the kernel with a device
+//! gives a driver the device's registers and interrupt (`device <- kernel
+//! uart`), or a virtio device with its queues (`device <- kernel
+//! virtio-rng`). If the machine has no such device, the instance is left
+//! out, and so is each that needs it.
 //!
 //! `run` waits for the instance's `run` export to return before the next
 //! step; `spawn` does not wait, and the instance keeps running, alongside
-//! the rest of the graph and after it, for as long as it likes (milestone
-//! 6).
+//! the rest of the graph and after it, for as long as it likes.
 //!
-//! `keep-compiled` has the kernel keep the components it compiles from
-//! then on in the instance's compile cache export (a store's), and look
-//! for them there first, so that the next boot need not compile them (the
-//! storage milestone).
+//! `keep-compiled` has the kernel keep the components it compiles from then
+//! on in the instance's compile cache export (a store's), and look for them
+//! there first, so that the next boot need not compile them.
 
 use std::fmt;
 
@@ -114,6 +117,7 @@ pub enum Provider<'a> {
     /// The kernel, with the device of this name.
     Device(&'a str),
     Instance(&'a str),
+    Nothing,
 }
 
 impl fmt::Display for Link<'_> {
@@ -122,6 +126,7 @@ impl fmt::Display for Link<'_> {
             Provider::Kernel => write!(f, "{} <- kernel", self.import),
             Provider::Device(device) => write!(f, "{} <- kernel {device}", self.import),
             Provider::Instance(name) => write!(f, "{} <- {name}", self.import),
+            Provider::Nothing => write!(f, "{} <- nothing", self.import),
         }
     }
 }
@@ -169,7 +174,7 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                 [import, "<-", provider] => (import, Provider::Instance(provider)),
                 _ => {
                     return Err(error(
-                        "a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE".into(),
+                        "a link is IMPORT <- kernel, IMPORT <- kernel DEVICE, IMPORT <- INSTANCE or IMPORT <- nothing".into(),
                     ));
                 }
             };
@@ -178,6 +183,7 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
             }
             let provider = match provider {
                 Provider::Instance("kernel") => Provider::Kernel,
+                Provider::Instance("nothing") => Provider::Nothing,
                 Provider::Instance(provider) => provider_named(provider, name, &instances).map_err(error)?,
                 device => device,
             };
@@ -217,7 +223,7 @@ pub fn parse(text: &str) -> Result<Graph<'_>, Error> {
                     ["restart"] => true,
                     _ => return Err(error("an instance can only be followed by restart".into())),
                 };
-                if matches!(*name, "kernel" | "init") {
+                if matches!(*name, "kernel" | "init" | "nothing") {
                     return Err(error(format!("{name} is not a name for an instance")));
                 }
                 if !components.contains(component) {
@@ -351,6 +357,7 @@ mod tests {
              \n\
              \t# comments may sit between links\n\
              \tsquire:ping/pong@0.1.0 <- pong\n\
+             \tentropy <- nothing\n\
              run ping 10 more\n\
              spawn pong forever\n\
              instance uart = pong restart\n\
@@ -401,27 +408,31 @@ mod tests {
                         component: "ping",
                         links: vec![
                             link("console", None),
-                            link("squire:ping/pong@0.1.0", Some("pong"))
+                            link("squire:ping/pong@0.1.0", Some("pong")),
+                            Link {
+                                import: "entropy",
+                                provider: Provider::Nothing
+                            },
                         ],
                         restart: false,
                     }
                 ),
                 (
-                    12,
+                    13,
                     &StepKind::Run {
                         instance: "ping",
                         args: vec!["10", "more"]
                     }
                 ),
                 (
-                    13,
+                    14,
                     &StepKind::Spawn {
                         instance: "pong",
                         args: vec!["forever"]
                     }
                 ),
                 (
-                    14,
+                    15,
                     &StepKind::Instance {
                         name: "uart",
                         component: "pong",
@@ -478,6 +489,10 @@ mod tests {
             error("component a = a.wasm\ninstance init = a"),
             "line 2: init is not a name for an instance"
         );
+        assert_eq!(
+            error("component a = a.wasm\ninstance nothing = a"),
+            "line 2: nothing is not a name for an instance"
+        );
     }
 
     #[test]
@@ -492,7 +507,7 @@ mod tests {
         );
         assert_eq!(
             error("component a = a.wasm\ninstance x = a\n  console kernel"),
-            "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE"
+            "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE, IMPORT <- INSTANCE or IMPORT <- nothing"
         );
         assert_eq!(
             error("component a = a.wasm\ninstance x = a\n  c <- kernel\n  c <- kernel"),
@@ -516,7 +531,7 @@ mod tests {
         );
         assert_eq!(
             error("component a = a.wasm\ninstance x = a\n  d <- kernel uart extra"),
-            "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE or IMPORT <- INSTANCE"
+            "line 3: a link is IMPORT <- kernel, IMPORT <- kernel DEVICE, IMPORT <- INSTANCE or IMPORT <- nothing"
         );
     }
 

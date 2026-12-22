@@ -1,6 +1,6 @@
 // What is typed: at the other end of the serial port, or on a USB keyboard,
 // if the machine has a USB controller.
-use squire:input/Keyboard
+use optional squire:input/Keyboard
 use squire:serial/Port
 use terminal/Keys
 
@@ -17,19 +17,15 @@ let WAIT_NS = u64(3_600_000_000_000)
 let MAX_FAILURES = 3
 
 pub class Typing {
-    // None without a keyboard's driver.
+    // None without a keyboard's driver, or once it was given up.
     var keys: Option<Keys>,
     var failures: Int,
 }
 
-/// Finds out whether there can be a keyboard: its driver is there only with
-/// a USB controller. A keyboard can still be plugged in later.
+/// The keyboard's driver is there only with a USB controller. The keyboard
+/// itself can be plugged in later.
 pub fn Typing.new() -> Typing {
-    let keys = match Keyboard.read(u64(0)) {
-        Ok(_) => Some(Keys()),
-        Err(_) => None,
-    }
-    Typing { keys: keys, failures: 0 }
+    Typing { keys: if available Keyboard { Some(Keys()) } else { None }, failures: 0 }
 }
 
 /// Wait for what is typed next, as a terminal sends it: nothing, now and
@@ -46,10 +42,13 @@ pub fn Typing.read(self) -> Result<Bytes, Str> {
 
 // What the keys that were pressed since the last time send.
 fn Typing.pressed(self, keys: Keys) -> Str {
+    if !available Keyboard {
+        return ""
+    }
     match Keyboard.read(u64(0)) {
         Ok(events) => {
             self.failures = 0
-            events.iter().map(fn(e) { keys.key(int(e.code), int(e.value)) }).to_list().join("")
+            events.iter().map(fn(e) { keys.key(code: int(e.code), value: int(e.value)) }).to_list().join("")
         }
         Err(e) => {
             print("lost the keyboard, trying again: {e}")
@@ -75,6 +74,9 @@ fake Port {
 fake Keyboard {
     var pressed: List<Int> = []
     var fails = false
+    var is_there = true
+
+    fn available() -> Bool { is_there }
 
     fn read(_timeout_ns: U64) -> Result<List<KeyEvent>, Str> {
         if fails {
@@ -95,7 +97,7 @@ test "it reads both the serial port and the keyboard" {
 }
 
 test "without a keyboard it waits for the serial port alone" {
-    fails = true
+    is_there = false
     let typing = Typing()
     serial = "ls"
     assert_eq(typing.read()?, bytes("ls"))

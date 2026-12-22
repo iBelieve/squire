@@ -18,8 +18,8 @@
 //! | Bytes | a GC struct: its length, and a GC array of bytes with room for more |
 //! | `List<T>` | a GC struct: its length, and a GC array with room for more; small integers take only their own size in it (`List<U16>` has an array of i16) |
 //! | a function value | a GC struct with a typed function reference and how it prints, and a subtype per closure holding what it captured |
-//! | a record | a GC struct |
-//! | an enum, Option, Result | a GC struct holding a tag, and a subtype for each case that holds a value |
+//! | a record | a GC struct; small integers and Bools take only their own size in it, and the compiler orders its fields (`layout`) |
+//! | an enum, Option, Result | a GC struct holding a tag, and a subtype for each case that holds a value, its fields kept as a record's |
 //!
 //! References are all nullable, so locals need no initializer; the only
 //! null a program sees is a local a resource was moved out of.
@@ -54,8 +54,11 @@ mod coverage;
 mod func;
 mod helpers;
 mod ints;
+mod layout;
 mod link;
 mod module;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod plain;
 mod resolve;
 pub mod rt;
 mod suspend;
@@ -67,6 +70,7 @@ use crate::parser::parse;
 use crate::session::PRELUDE;
 use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
+use layout::{Field, Layout};
 use module::{FuncBody, ModuleBuilder, sub};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -219,19 +223,25 @@ pub fn world_module(
     for (func, name) in desc.exports.iter().zip(&names.exports) {
         let fn_name = Rc::from(desc.export_name(func).as_str());
         let target = c.instance(&fn_name, vec![], vec![])?;
-        // An async export that can suspend runs as tasks, to the end.
+        // An async export that can suspend runs as tasks.
         let target = match checker.globals()[&fn_name].scheme.suspends() {
             true => {
                 let params = func.params.iter().map(|t| c.val(&desc.squire_type(t))).collect();
                 let ret = func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t));
                 let ret = c.val(&ret);
-                wit::Target::Tasks(c.as_task(&func.name, target, params, ret))
+                let (module, method) = match name.split_once('#') {
+                    Some((interface, method)) => (interface, method),
+                    None => ("$root", name.as_str()),
+                };
+                import_names.push((format!("[export]{module}"), format!("[task-return]{method}")));
+                let result = glue.returned_signature(func);
+                let returned = wit::stub(&mut c, &result, &[]);
+                intrinsic_stubs.push(returned);
+                wit::Target::Tasks(c.as_task(&func.name, target, params, ret), returned)
             }
             false => wit::Target::Call(target),
         };
-        let (export, post) = glue.export(&mut c, func, target, start)?;
-        c.m.export_func(name, export);
-        c.m.export_func(&format!("cabi_post_{name}"), post);
+        glue.export(&mut c, func, name, target, start)?;
     }
     for resource in &names.resources {
         let dtor = glue.dtor(&mut c, resource.index)?;
@@ -243,15 +253,17 @@ pub fn world_module(
     let module = c.m.finish()?;
     let console = crate::module::console(desc);
     stubs.extend(intrinsic_stubs);
-    // What the runtime waits for async imports with.
-    if desc.imports.iter().any(|f| f.is_async) {
+    // What the runtime waits for async imports with, and runs async
+    // exports.
+    if desc.imports.iter().chain(&desc.exports).any(|f| f.is_async) {
         for (name, stub) in [
             ("[waitable-set-new]", rt::func::waitable_set_new),
-            ("[waitable-set-wait]", rt::func::waitable_set_wait),
             ("[waitable-set-poll]", rt::func::waitable_set_poll),
+            ("[waitable-set-drop]", rt::func::waitable_set_drop),
             ("[waitable-join]", rt::func::waitable_join),
             ("[subtask-drop]", rt::func::subtask_drop),
-            ("[thread-yield]", rt::func::thread_yield),
+            ("[context-get-0]", rt::func::context_get),
+            ("[context-set-0]", rt::func::context_set),
         ] {
             import_names.push(("$root".into(), name.into()));
             stubs.push(stub);
@@ -370,7 +382,7 @@ fn component_from(module: &[u8]) -> Vec<u8> {
 
 /// An export's function, run as tasks (see [`Compiler::as_task`]).
 pub struct AsTask {
-    /// The function `run_program` runs.
+    /// The function a call runs.
     pub run: u32,
     /// The globals for the arguments.
     pub args: Vec<u32>,
@@ -394,6 +406,16 @@ pub enum Lowered {
 
 /// An enum's case: its name, and what it holds, if it holds anything.
 pub type Case = (Rc<str>, Option<CaseBody>);
+
+/// What a constant case holds (see [`Compiler::constant_case`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Constant {
+    Nothing,
+    /// A nil, a Bool or a Char, as code has it.
+    Small(i32),
+    /// The constant case in this global.
+    Case(u32),
+}
 
 /// What a case holds: its subtype of the enum's struct has, after the
 /// tag, a field for each value.
@@ -485,9 +507,9 @@ pub struct Compiler<'a> {
     /// Each top-level function's value, made once, so that it equals
     /// itself (as in the interpreter): a global holding its closure.
     fn_values: HashMap<Inst, u32>,
-    /// The globals holding enum cases that never differ, by struct type
-    /// and tag (see [`Compiler::constant_case`]).
-    constant_cases: HashMap<(u32, i32), u32>,
+    /// The globals holding enum cases that never differ, by struct type,
+    /// tag and what they hold (see [`Compiler::constant_case`]).
+    constant_cases: HashMap<(u32, i32, Constant), u32>,
     pub helpers: HashMap<(&'static str, Ty), u32>,
     jobs: Vec<Job>,
     /// The globals printing writes text with (`helpers::repr`).
@@ -820,9 +842,10 @@ impl<'a> Compiler<'a> {
         Ok(index)
     }
 
-    /// A function of the runtime's type for `run_program` that calls
+    /// A function of the runtime's type for a call's `main` that calls
     /// `target` with the arguments in globals, and leaves its result in
-    /// another: for an export that can suspend.
+    /// another: for an export that can suspend. Every call of it uses them,
+    /// but only at once: as it starts, and as it is done.
     fn as_task(&mut self, name: &str, target: u32, params: Vec<ValType>, ret: ValType) -> AsTask {
         use wasm_encoder::Instruction as I;
         let global = |c: &mut Compiler, val: ValType| {
@@ -1055,16 +1078,18 @@ impl<'a> Compiler<'a> {
         Ok(global)
     }
 
-    /// The global holding the case `tag` of an enum, which holds nothing, or
-    /// a nil: every such value is the same, so the program makes it once,
+    /// The global holding the case `tag` of an enum, which holds a
+    /// constant: every such value is the same, so the program makes it once,
     /// as it starts. `base` is the enum's struct, and `ty` the case's.
-    pub fn constant_case(&mut self, base: u32, ty: u32, tag: i32, nil: bool) -> u32 {
-        if let Some(&global) = self.constant_cases.get(&(ty, tag)) {
+    pub fn constant_case(&mut self, base: u32, ty: u32, tag: i32, holds: Constant) -> u32 {
+        if let Some(&global) = self.constant_cases.get(&(ty, tag, holds)) {
             return global;
         }
         let mut init = vec![wasm_encoder::Instruction::I32Const(tag)];
-        if nil {
-            init.push(wasm_encoder::Instruction::I32Const(0));
+        match holds {
+            Constant::Nothing => {}
+            Constant::Small(n) => init.push(wasm_encoder::Instruction::I32Const(n)),
+            Constant::Case(global) => init.push(wasm_encoder::Instruction::GlobalGet(global)),
         }
         init.push(wasm_encoder::Instruction::StructNew(ty));
         let global = self.m.add_global(
@@ -1075,9 +1100,28 @@ impl<'a> Compiler<'a> {
             },
             ConstExpr::extended(init),
         );
-        self.m.name_global(global, format!("case.{ty}.{tag}"));
-        self.constant_cases.insert((ty, tag), global);
+        let holds_name = match holds {
+            Constant::Nothing => String::new(),
+            Constant::Small(n) => format!(".{n}"),
+            Constant::Case(global) => format!(".case.{global}"),
+        };
+        self.m.name_global(global, format!("case.{ty}.{tag}{holds_name}"));
+        self.constant_cases.insert((ty, tag, holds), global);
         global
+    }
+
+    /// The constant that the instruction `i` alone pushes, if a constant
+    /// case can hold it.
+    pub fn constant(&self, i: &wasm_encoder::Instruction) -> Option<Constant> {
+        match *i {
+            wasm_encoder::Instruction::I32Const(n) => Some(Constant::Small(n)),
+            wasm_encoder::Instruction::GlobalGet(global)
+                if self.constant_cases.values().any(|&case| case == global) =>
+            {
+                Some(Constant::Case(global))
+            }
+            _ => None,
+        }
     }
 
     /// A closure of the top-level function `name` (with type arguments
@@ -1222,15 +1266,8 @@ impl<'a> Compiler<'a> {
                     fields: fields.clone(),
                 };
                 self.types.insert(ty.clone(), lowered.clone());
-                let vals: Vec<FieldType> = parts.iter().map(|t| field(self.val(t), false)).collect();
-                self.m.define_type(
-                    index,
-                    sub(
-                        CompositeInnerType::Struct(StructType { fields: vals.into() }),
-                        true,
-                        None,
-                    ),
-                );
+                let fields = parts.iter().map(|t| Field::new(t, self.val(t), false)).collect();
+                self.m.define_struct(index, Layout::new(fields, 0), true, None);
                 return lowered;
             }
             Ty::Named(name, args) => {
@@ -1250,32 +1287,17 @@ impl<'a> Compiler<'a> {
                         self.m.name_type(index, ty.to_string(), &names);
                         self.types.insert(ty.clone(), lowered.clone());
                         // A class's `var` fields change.
-                        let vals: Vec<FieldType> = fields
+                        let fields = fields
                             .iter()
-                            .map(|(f, t)| field(self.val(t), info.class && info.vars.contains(f)))
+                            .map(|(f, t)| Field::new(t, self.val(t), info.class && info.vars.contains(f)))
                             .collect();
-                        self.m.define_type(
-                            index,
-                            sub(
-                                CompositeInnerType::Struct(StructType { fields: vals.into() }),
-                                true,
-                                None,
-                            ),
-                        );
+                        self.m.define_struct(index, Layout::new(fields, 0), true, None);
                         return lowered;
                     }
                     Body::Enum(cases) => {
                         let base = self.m.reserve_type();
-                        self.m.define_type(
-                            base,
-                            sub(
-                                CompositeInnerType::Struct(StructType {
-                                    fields: vec![field(ValType::I32, false)].into(),
-                                }),
-                                false,
-                                None,
-                            ),
-                        );
+                        let tag = Field::tag(cases.len());
+                        self.m.define_struct(base, Layout::new(vec![tag], 1), false, None);
                         // The cases' subtypes come right after, reserved
                         // before any type they hold is lowered.
                         let mut out = Vec::new();
@@ -1304,18 +1326,12 @@ impl<'a> Compiler<'a> {
                         self.types.insert(ty.clone(), lowered.clone());
                         for (_, body) in &out {
                             if let Some(body) = body {
-                                let mut vals = vec![field(ValType::I32, false)];
+                                let mut fields = vec![tag];
                                 for held in body.holds.types() {
-                                    vals.push(field(self.val(held), false));
+                                    fields.push(Field::new(held, self.val(held), false));
                                 }
-                                self.m.define_type(
-                                    body.ty,
-                                    sub(
-                                        CompositeInnerType::Struct(StructType { fields: vals.into() }),
-                                        true,
-                                        Some(base),
-                                    ),
-                                );
+                                self.m
+                                    .define_struct(body.ty, Layout::new(fields, 1), true, Some(base));
                             }
                         }
                         return lowered;

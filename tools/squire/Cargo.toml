@@ -12,6 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 # World files are checked against their WIT worlds.
-lang = { path = "../../lang", default-features = false, features = ["wit"] }
+lang = { path = "../../lang", default-features = false }
 # `squire test` runs each test compiled too.
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std"] }

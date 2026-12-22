@@ -74,7 +74,7 @@ interface sockets {
 }
 
 /// The one way out: TLS connections to the hosts a component was granted,
-/// by name (the network milestone).
+/// by name.
 ///
 /// Egress looks names up (DNS) and does TLS itself, so its clients never
 /// see an address or a key, and never send a byte in the clear. Each
@@ -183,6 +183,21 @@ interface http {
   /// too soon or takes more than a minute, sending the request included.
   send: func(request: request) -> result<response, string>;
 
-  /// GET the `https` address `url`: `send` with no headers of its own.
-  get: func(url: string) -> result<response, string>;
+  /// `send` with one method, for most requests: `Http.get(url)`, or with
+  /// headers, `Http.get(url, headers: [Header { name: "Accept", value: "text/html" }])`.
+  ///
+  /// @default headers = []
+  get: func(url: string, headers: list<header>) -> result<response, string>;
+
+  /// @default headers = []
+  post: func(url: string, body: list<u8>, headers: list<header>) -> result<response, string>;
+
+  /// @default headers = []
+  put: func(url: string, body: list<u8>, headers: list<header>) -> result<response, string>;
+
+  /// @default headers = []
+  patch: func(url: string, body: list<u8>, headers: list<header>) -> result<response, string>;
+
+  /// @default headers = []
+  delete: func(url: string, headers: list<header>) -> result<response, string>;
 }

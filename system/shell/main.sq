@@ -1,5 +1,5 @@
 // The shell: what typing at Squire's console reaches, the serial port or a
-// USB keyboard (milestone 8, and the storage milestone).
+// USB keyboard.
 //
 // A console app: besides the console, its `use` lines, and those of its
 // other files, name what it reaches, which the build links it to
@@ -125,9 +125,8 @@ fn Shell.take(self, editor: Editor, typed: Bytes) {
             Nothing => {}
             Echo(text) => out.push(text),
             Cancel => {
-                match self.repl {
-                    Some(repl) => repl.cancel(),
-                    None => {}
+                if let Some(repl) = self.repl {
+                    repl.cancel()
                 }
                 out.push("^C\r\n{self.prompt()}")
             }
@@ -182,7 +181,7 @@ fn Shell.command(self, words: List<Str>) -> List<Str> {
         return []
     }
     let verb = words[0]
-    match self.lines(verb, words.slice(1, words.len())) {
+    match self.lines(verb, words[1..words.len()]) {
         Ok(lines) => lines,
         Err(e) => {
             // A compile error can take more than one line.

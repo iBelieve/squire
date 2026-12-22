@@ -7,8 +7,8 @@
 //! stack bounded.
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, Stmt, StmtKind, Target,
-    TypeBody, UnOp,
+    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Form, Holds, Pattern, Piece, Stmt, StmtKind,
+    Target, TypeBody, UnOp,
 };
 use crate::builtins;
 use crate::check::built_in_case;
@@ -181,7 +181,7 @@ fn simple(expr: &Expr) -> bool {
         | Expr::Bool(_)
         | Expr::Int(..)
         | Expr::Float(_)
-        | Expr::Char(_)
+        | Expr::Char(..)
         | Expr::Str(_)
         | Expr::Var(_) => true,
         Expr::Binary(_, left, right) => simple(left) && simple(right),
@@ -252,8 +252,15 @@ pub struct Interp {
     /// module's console. Then there is no limit on output.
     pub print_to: Option<Rc<PrintFn>>,
     /// Resources that globals held before the input defined them again,
-    /// dropped once it finishes (or put back if it fails).
-    pub retired: RefCell<Vec<Value>>,
+    /// dropped once it finishes; and fields a call of a module's export
+    /// replaced while others waited. Each with how many calls had begun
+    /// ([`Interp::opened`]): it drops once those have ended, as one that
+    /// waits may be lending it.
+    retired: RefCell<Vec<(u64, Value)>>,
+    /// How many calls of a module's exports ever began ([`Interp::calls`]),
+    /// and the numbers of those that wait for their turn.
+    opened: Cell<u64>,
+    waiting: RefCell<Vec<u64>>,
     /// Resources replaced in fields, dropped when the function call (or
     /// top-level statement) that replaced them ends: until then, it may
     /// still be lending them. The running task's: see [`Saved`].
@@ -418,6 +425,8 @@ impl Default for Interp {
             host: None,
             print_to: None,
             retired: RefCell::default(),
+            opened: Cell::default(),
+            waiting: RefCell::default(),
             deferred: RefCell::default(),
             tasks: RefCell::default(),
             yielding: RefCell::default(),
@@ -435,14 +444,30 @@ impl Interp {
         self.output_bytes.set(0);
         self.retired.borrow_mut().clear();
         self.deferred.borrow_mut().clear();
+        self.waiting.borrow_mut().clear();
         *self.tasks.borrow_mut() = Tasks::default();
     }
 
-    /// Drop what globals held before this input replaced them.
+    /// Drop `old`, which a global held, once this input (or call) ends.
+    pub(crate) fn retire(&self, old: Value) {
+        self.retired.borrow_mut().push((self.opened.get(), old));
+    }
+
+    /// Drop what globals held before this input replaced them, but what
+    /// calls that wait may be lending.
     pub fn finish(&self) -> Result<(), String> {
-        let retired = self.retired.take();
+        let oldest = self.waiting.borrow().iter().min().copied();
+        let retired = {
+            let mut retired = self.retired.borrow_mut();
+            let unlent = match oldest {
+                Some(oldest) => retired.partition_point(|(opened, _)| *opened < oldest),
+                None => retired.len(),
+            };
+            let lent = retired.split_off(unlent);
+            std::mem::replace(&mut *retired, lent)
+        };
         let mut first = Ok(());
-        for value in retired {
+        for (_, value) in retired {
             let dropped = self.finish_value(Some(value));
             if first.is_ok() {
                 first = dropped;
@@ -480,8 +505,8 @@ impl Interp {
     /// Drop what the globals held before they were defined again, then
     /// what they hold, as a program ends.
     pub fn end_program(&self) -> Result<(), String> {
-        let mut values = self.retired.take();
-        values.extend(self.held_globals());
+        let retired = self.retired.take().into_iter().map(|(_, value)| value);
+        let values = retired.chain(self.held_globals());
         let mut first = Ok(());
         for value in values {
             let dropped = self.drop_value(value).map_err(message);
@@ -494,7 +519,10 @@ impl Interp {
 
     /// Drop every global's resources, as the session forgets them.
     pub fn drop_globals(&self) -> Result<(), String> {
-        *self.retired.borrow_mut() = self.held_globals();
+        self.retired.take();
+        self.held_globals()
+            .into_iter()
+            .for_each(|value| self.retire(value));
         self.finish()
     }
 
@@ -618,7 +646,7 @@ impl Interp {
                 if let Some(old) = self.globals.borrow_mut().insert(name, closure(def, None))
                     && old.holds_resource()
                 {
-                    self.retired.borrow_mut().push(old);
+                    self.retire(old);
                 }
             }
         }
@@ -950,7 +978,7 @@ impl Interp {
                 if env.is_none()
                     && let Some(old) = self.global(name).filter(|v| v.holds_resource())
                 {
-                    self.retired.borrow_mut().push(old);
+                    self.retire(old);
                 }
                 self.define(name, value, env);
                 Ok(Value::Nil)
@@ -981,8 +1009,28 @@ impl Interp {
                     if env.is_none()
                         && let Some(old) = self.global(&name).filter(|v| v.holds_resource())
                     {
-                        self.retired.borrow_mut().push(old);
+                        self.retire(old);
                     }
+                    self.define(&name, part, env);
+                    if lends && let Some(scope) = env {
+                        scope.lent.borrow_mut().push(name);
+                    }
+                }
+                Ok(Value::Nil)
+            }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                let (subject, lends) = self.subject(value, env).await?;
+                let Some((parts, unbound)) = self.fits(pattern, &subject, lends, env) else {
+                    // What does not fit ends here, before the else.
+                    if !lends {
+                        self.drop_value(subject)?;
+                    }
+                    Box::pin(self.block(otherwise, env)).await?;
+                    return self.fail("the else of this let did not leave".into());
+                };
+                drop(subject);
+                self.drop_all(unbound)?;
+                for (name, part) in std::mem::take(&mut *parts.vars.borrow_mut()) {
                     self.define(&name, part, env);
                     if lends && let Some(scope) = env {
                         scope.lent.borrow_mut().push(name);
@@ -1008,7 +1056,7 @@ impl Interp {
                 let global = !is_local(name, env);
                 self.set(name, value, env);
                 match old {
-                    Some(old) if global && old.holds_resource() => self.retired.borrow_mut().push(old),
+                    Some(old) if global && old.holds_resource() => self.retire(old),
                     Some(old) => self.drop_value(old)?,
                     None => {}
                 }
@@ -1206,7 +1254,10 @@ impl Interp {
                 None => return self.fail(format!("{n} does not fit in {}", width.get().name())),
             },
             Expr::Float(x) => Value::Float(*x),
-            Expr::Char(c) => Value::Char(*c),
+            Expr::Char(c, byte) => match byte.get() {
+                true => Value::Sized(Width::U8, u64::from(u32::from(*c))),
+                false => Value::Char(*c),
+            },
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Var(name) => match self.lookup(name, env) {
                 Some(value) => value,
@@ -1272,7 +1323,7 @@ impl Interp {
             | Expr::Bool(_)
             | Expr::Int(..)
             | Expr::Float(_)
-            | Expr::Char(_)
+            | Expr::Char(..)
             | Expr::Str(_)
             | Expr::Var(_)
             | Expr::Await(_) => {
@@ -1582,16 +1633,42 @@ impl Interp {
                     ));
                 }
             },
-            Expr::Match(subject_expr, arms) => {
+            Expr::Match(subject_expr, arms, form) => {
                 let (subject, lends) = self.subject(subject_expr, env).await?;
                 let line = self.line.get();
                 for arm in arms {
                     if let Some((scope, unbound)) = self.fits(&arm.pattern, &subject, lends, env) {
+                        if let Some(guard) = &arm.guard {
+                            self.line.set(arm.pos.line);
+                            // The guard only looks at what the pattern names.
+                            let names = scope.vars.borrow().iter().map(|(n, _)| n.clone()).collect();
+                            let lent = scope.lent.replace(names);
+                            let passes = self.truth(guard, &Some(scope.clone())).await;
+                            scope.lent.replace(lent);
+                            self.line.set(line);
+                            match passes {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                // Leaving ends the value matched.
+                                Err(flow) => {
+                                    return Err(match lends {
+                                        true => flow,
+                                        false => self.abandon(flow, vec![subject]),
+                                    });
+                                }
+                            }
+                        }
                         drop(subject);
                         self.drop_all(unbound)?;
                         self.line.set(arm.pos.line);
                         let scope = Some(scope);
                         let mut value = self.take(&arm.body, &scope).await;
+                        // Without an else, nothing takes the value.
+                        if *form == Form::IfLet
+                            && let Ok(made) = value
+                        {
+                            value = self.drop_value(made).map(|()| Value::Nil);
+                        }
                         if !matches!(value, Err(Flow::Error(_)))
                             && let Some(scope) = &scope
                             && let Err(e) = self.drop_scope(scope)
@@ -1616,7 +1693,7 @@ impl Interp {
     async fn eval_call(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
             Expr::Call(callee, args, new) => {
-                let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
+                let args: Vec<&Expr> = args.all().into_iter().map(|a| &a.node).collect();
                 let new = new.borrow().clone();
                 if let Some(f) = new {
                     return self.call_global(&f, &args, env).await;
@@ -1640,6 +1717,7 @@ impl Interp {
                 // What the checker chose: a later method of the same name
                 // does not change what this code calls.
                 let chosen = chosen.borrow().clone();
+                let args = args.all();
                 let mut all: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
                 if !matches!(chosen, Callee::Static(_)) {
                     all.push(receiver);
@@ -1731,6 +1809,45 @@ impl Interp {
                 value.int().is_some_and(|(_, m)| *n == m)
             }
             (Pattern::Char(c), Value::Char(d)) => c == d,
+            // One of a byte: the checker made sure it is ASCII.
+            (Pattern::Char(c), Value::Sized(..)) => {
+                value.int() == Some((Width::U8, i128::from(u32::from(*c))))
+            }
+            // What a pattern named, or left out, before it did not fit is
+            // forgotten.
+            (Pattern::Or(either), value) => {
+                let names = either[0].names();
+                if names.is_empty() {
+                    if !either
+                        .iter()
+                        .any(|p| self.matches(p, value, scope, &mut Vec::new()))
+                    {
+                        return false;
+                    }
+                    if value.holds_resource() {
+                        unbound.push(value.clone());
+                    }
+                    return true;
+                }
+                either.iter().any(|pattern| {
+                    let inner = Scope::new(None);
+                    let mut left_out = Vec::new();
+                    if !self.matches(pattern, value, &inner, &mut left_out) {
+                        return false;
+                    }
+                    unbound.append(&mut left_out);
+                    let vars = inner.vars.borrow();
+                    for name in &names {
+                        let (_, value) = vars.iter().find(|(n, _)| n == *name).expect("each names it");
+                        scope.define(name, value.clone());
+                    }
+                    true
+                })
+            }
+            (Pattern::Range(range), Value::Char(c)) => range.contains(u32::from(*c).into()),
+            (Pattern::Range(range), value @ (Value::Int(_) | Value::Sized(..))) => {
+                value.int().is_some_and(|(_, n)| range.contains(n))
+            }
             (Pattern::Str(s), Value::Str(t)) => s == t,
             (Pattern::Bool(b), Value::Bool(c)) => b == c,
             (Pattern::Case(name, inner), Value::Case(case, holds)) => {
@@ -1958,11 +2075,6 @@ impl Interp {
         }
     }
 
-    /// Call the function `f`, running every task until it is done.
-    pub fn call(&self, f: &Value, args: Vec<Value>) -> Eval {
-        self.drive(self.apply(f, args))
-    }
-
     /// Call the function `f`, which cannot suspend (the checker made
     /// sure): a `drop` method.
     fn call_once(&self, f: &Value, args: Vec<Value>) -> Eval {
@@ -2023,7 +2135,11 @@ impl Interp {
         };
         self.whole.set(outer);
         self.depth.set(self.depth.get() - 1);
-        let replaced = self.deferred.borrow_mut().split_off(deferred);
+        let mut replaced = self.deferred.borrow_mut().split_off(deferred);
+        if !self.waiting.borrow().is_empty() {
+            // Another call may be lending them too.
+            replaced.drain(..).rev().for_each(|old| self.retire(old));
+        }
         if !matches!(result, Err(Flow::Error(_)))
             && let Err(e) = self.drop_all(replaced)
         {
@@ -2360,7 +2476,9 @@ pub fn is_place(expr: &Expr) -> bool {
 // to the child it belongs to. A task suspends by returning `Pending`,
 // after it put itself in the run queue (`yield_now`) or while its
 // children run (`at_once`) or a call of the host's is under way
-// (`wait_host`); `drive` then runs the next one queued.
+// (`wait_host`); `drive` then runs the next one queued. Each call of a
+// module's export is a program of its own: `calls` runs several that
+// overlap.
 
 /// The scheduler: every task, which one runs, and which may run next.
 #[derive(Default)]
@@ -2375,14 +2493,31 @@ struct Tasks {
     /// What each task that is not running keeps of the interpreter.
     saved: HashMap<usize, Saved>,
     /// The task waiting for each call of the host's that is under way.
-    /// While there is any, [`HOST_TURN`] is in the queue.
     callers: HashMap<u32, usize>,
     /// The results of calls that are done, for the tasks that made them.
     results: HashMap<usize, Result<Value, String>>,
 }
 
-/// In the queue of tasks, the host's turn (see [`Interp::host_turn`]).
-const HOST_TURN: usize = usize::MAX;
+/// In the queue of tasks of a call of a module's export, once it first
+/// suspended: the turn of the host and the other calls (see
+/// [`Interp::calls`]).
+const OTHERS_TURN: usize = usize::MAX;
+
+/// Why [`Interp::drive`] fails.
+const STUCK: &str = "every task is waiting, and nothing will wake them";
+
+/// A call of a module's export that is not done.
+struct Open<'a> {
+    call: Fut<'a, Eval>,
+    /// Its number: how many had begun, it included.
+    number: u64,
+    started: bool,
+    /// Its tasks and what the running one keeps, while it has no turn.
+    tasks: Tasks,
+    saved: Saved,
+    /// Whether tasks of its can run, or all wait for the host.
+    can_run: bool,
+}
 
 /// What a task keeps of the interpreter while it does not run: as it
 /// suspends, its own [`Interp::depth`], [`Interp::line`] and
@@ -2419,44 +2554,123 @@ impl Interp {
             if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
                 return value;
             }
-            let Some(task) = self.next_task() else {
-                return self.fail("every task is waiting, and nothing will wake them".into());
+            let Some(task) = self.tasks.borrow_mut().queue.pop_front() else {
+                return self.fail(STUCK.into());
             };
             self.switch(task);
         }
     }
 
-    /// The next task to run, if any: the host gets its turns on the way.
-    fn next_task(&self) -> Option<usize> {
-        loop {
-            let next = self.tasks.borrow_mut().queue.pop_front()?;
-            if next != HOST_TURN {
-                return Some(next);
-            }
-            self.host_turn();
+    /// Call each function with its arguments, as a component does whose
+    /// callers don't wait for each other: each starts, in order, and has a
+    /// turn until it is done or all its tasks that can run did; then they
+    /// go on in turns, while the host finishes calls of theirs. As each is
+    /// done, `ended` gets its place in `calls` and what it gave. The first
+    /// error `ended` gives ends them all, as a component traps.
+    pub fn calls(
+        &self,
+        calls: Vec<(Value, Vec<Value>)>,
+        mut ended: impl FnMut(usize, Eval) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut open: Vec<Option<Open>> = Vec::new();
+        let mut turn = |open: &mut Vec<Option<Open>>, i: usize, done| {
+            let Some(result) = self.turn(open[i].as_mut().expect("an open call"), done) else {
+                return Ok(());
+            };
+            open[i] = None;
+            ended(i, result)
+        };
+        let count = calls.len();
+        for (i, (f, args)) in calls.iter().enumerate() {
+            self.opened.set(self.opened.get() + 1);
+            open.push(Some(Open {
+                number: self.opened.get(),
+                call: Box::pin(self.apply(f, args.clone())),
+                started: false,
+                tasks: Tasks::default(),
+                saved: Saved::default(),
+                can_run: true,
+            }));
+            turn(&mut open, i, None)?;
         }
+        let mut last = 0;
+        while let Some(any) = open.iter().position(Option::is_some) {
+            // The next that can run, after the last that did.
+            let next = (1..=count)
+                .map(|k| (last + k) % count)
+                .find(|&i| open[i].as_ref().is_some_and(|call| call.can_run));
+            let done = self.host.as_ref().and_then(|host| host.done(next.is_none()));
+            let i = match (&done, next) {
+                (Some((number, _)), _) => open
+                    .iter()
+                    .position(|call| {
+                        call.as_ref()
+                            .is_some_and(|c| c.tasks.callers.contains_key(number))
+                    })
+                    .expect("a call under way"),
+                (None, Some(i)) => i,
+                (None, None) => return ended(any, self.fail(STUCK.into())),
+            };
+            last = i;
+            turn(&mut open, i, done)?;
+        }
+        Ok(())
     }
 
-    /// The host's turn in the queue, while a call of its is under way: if
-    /// one is done, queue the task that made it; if no other task can run,
-    /// wait for one.
-    fn host_turn(&self) {
-        let idle = self.tasks.borrow().queue.is_empty();
-        let done = self.host.as_ref().and_then(|host| host.done(idle));
-        let mut tasks = self.tasks.borrow_mut();
-        match done {
-            Some((call, result)) => {
-                let task = tasks.callers.remove(&call).expect("a call under way");
+    /// Run the tasks of `open` that can, each once, after a call of the
+    /// host's it made is `done`, if one is: its result, if that ends it.
+    fn turn(&self, open: &mut Open, done: Option<(u32, Result<Value, String>)>) -> Option<Eval> {
+        self.swap(open);
+        self.waiting.borrow_mut().retain(|number| *number != open.number);
+        let mut start = !std::mem::replace(&mut open.started, true);
+        if !start {
+            let mut tasks = self.tasks.borrow_mut();
+            if let Some((number, result)) = done {
+                let task = tasks.callers.remove(&number).expect("a call under way");
                 tasks.results.insert(task, result);
                 tasks.queue.push_back(task);
             }
-            // Nothing will ever be done.
-            None if idle => return,
-            None => {}
+            tasks.queue.push_back(OTHERS_TURN);
         }
-        if !tasks.callers.is_empty() {
-            tasks.queue.push_back(HOST_TURN);
+        let mut cx = Context::from_waker(Waker::noop());
+        let result = loop {
+            if !start {
+                let next = self.tasks.borrow_mut().queue.pop_front();
+                let Some(task) = next else {
+                    break Some(self.fail(STUCK.into()));
+                };
+                if task == OTHERS_TURN {
+                    let tasks = self.tasks.borrow();
+                    open.can_run = !tasks.queue.is_empty();
+                    if open.can_run || !tasks.callers.is_empty() {
+                        break None;
+                    }
+                    drop(tasks);
+                    break Some(self.fail(STUCK.into()));
+                }
+                self.switch(task);
+            }
+            if let Poll::Ready(value) = open.call.as_mut().poll(&mut cx) {
+                break Some(value);
+            }
+            if start {
+                self.tasks.borrow_mut().queue.push_back(OTHERS_TURN);
+                start = false;
+            }
+        };
+        self.swap(open);
+        if result.is_none() {
+            self.waiting.borrow_mut().push(open.number);
         }
+        result
+    }
+
+    /// Put the tasks of `open` in the interpreter, or take them out.
+    fn swap(&self, open: &mut Open) {
+        std::mem::swap(&mut *self.tasks.borrow_mut(), &mut open.tasks);
+        std::mem::swap(&mut *self.deferred.borrow_mut(), &mut open.saved.deferred);
+        open.saved.depth = self.depth.replace(open.saved.depth);
+        open.saved.line = self.line.replace(open.saved.line);
     }
 
     /// Wait for the host's call number `call`, for its result: the other
@@ -2464,9 +2678,6 @@ impl Interp {
     async fn wait_host(&self, call: u32) -> Result<Value, String> {
         let task = {
             let mut tasks = self.tasks.borrow_mut();
-            if tasks.callers.is_empty() {
-                tasks.queue.push_back(HOST_TURN);
-            }
             let task = tasks.current;
             tasks.callers.insert(call, task);
             task

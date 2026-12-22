@@ -49,8 +49,8 @@ let CRASH = u8(0x1c)
 // The UART, with its receive interrupts turned on.
 let registers = Device.mmio()
 let interrupt = Device.interrupt()
-registers.write32(ICR, RXIM | RTIM | ERRORS_IM)
-registers.write32(IMSC, RXIM | RTIM)
+registers.write32(offset: ICR, value: RXIM | RTIM | ERRORS_IM)
+registers.write32(offset: IMSC, value: RXIM | RTIM)
 print("PL011 driver ready")
 
 provide squire:serial/Port {
@@ -80,7 +80,7 @@ provide squire:serial/Port {
 fn received() -> Bytes {
     // Clear the interrupt before emptying the FIFO: a byte that comes
     // after that raises it again, so it cannot sit unseen.
-    registers.write32(ICR, RXIM | RTIM | ERRORS_IM)
+    registers.write32(offset: ICR, value: RXIM | RTIM | ERRORS_IM)
     var out = bytes(0)
     while registers.read32(FR) & FR_RXFE == 0 {
         let data = registers.read32(DR)

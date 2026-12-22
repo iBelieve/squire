@@ -30,8 +30,9 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, Fields, FieldsPattern, FnDef, Holds, ImplDef, Pattern, Piece, Pos, Stmt,
-    StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr, UnOp, same_constants,
+    AVAILABLE, Args, Arm, At, BinOp, Block, Callee, Expr, Fields, FieldsPattern, FnDef, Form, Holds, ImplDef,
+    Pattern, Piece, Pos, RangePattern, Stmt, StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr, UnOp,
+    asks_about, same_constants,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
@@ -101,10 +102,52 @@ pub struct Global {
     /// For a function, which parameters are `own`: it takes those
     /// resources for good.
     pub owns: Rc<[bool]>,
+    /// For a function, its parameters as a call sees them.
+    pub slots: Slots,
     /// For a function, the parameter whose Bytes it changes, if any.
     pub changes: Option<usize>,
     /// Whether its type's byte layout gives it.
     pub layout: bool,
+    /// For a function, the interfaces that have to be there to call it:
+    /// `requires Clock`.
+    pub requires: Rc<[Rc<str>]>,
+}
+
+/// What a call can say about a function's arguments: a slot for each of its
+/// parameters but `self`. None for a function value, whose parameters have
+/// no names.
+pub type Slots = Option<Rc<[Slot]>>;
+
+/// A parameter, as a call sees it.
+#[derive(Debug, Clone)]
+pub struct Slot {
+    pub name: Rc<str>,
+    /// The one beside it that it could be swapped with ([`FnDef::twin`]):
+    /// then a call has to name it.
+    pub twin: Option<Rc<str>>,
+    /// What it is if a call leaves it out, if one can: a constant.
+    pub default: Option<Rc<At<Expr>>>,
+}
+
+impl Slot {
+    /// Whether a call has to name it.
+    pub fn named(&self) -> bool {
+        self.twin.is_some() || self.default.is_some()
+    }
+}
+
+/// Two slots are alike if the same calls are right for both and mean the
+/// same.
+impl PartialEq for Slot {
+    fn eq(&self, other: &Slot) -> bool {
+        self.named() == other.named()
+            && (!self.named() || self.name == other.name)
+            && match (&self.default, &other.default) {
+                (Some(a), Some(b)) => a.same_constant(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -191,6 +234,8 @@ pub struct TraitInfo {
 pub struct TraitMethodInfo {
     pub name: Rc<str>,
     pub scheme: Scheme,
+    /// Its parameters, as a call of any type's method sees them.
+    pub slots: Slots,
     /// Whether it has a default body.
     pub default: bool,
 }
@@ -242,9 +287,8 @@ fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
 /// The names of the records the constant `expr` makes.
 fn records_in(expr: &Expr, out: &mut Vec<Rc<str>>) {
     match expr {
-        Expr::List(items, _) | Expr::Tuple(items) | Expr::Call(_, items, _) => {
-            items.iter().for_each(|e| records_in(e, out));
-        }
+        Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| records_in(e, out)),
+        Expr::Call(_, args, _) => args.given.iter().for_each(|e| records_in(e, out)),
         Expr::Record(name, fields, ..) => {
             out.push(name.clone());
             fields.iter().for_each(|(_, e)| records_in(e, out));
@@ -405,6 +449,8 @@ struct Local {
     /// A function that uses a list lent to the function around it: the
     /// name of that list. It cannot be kept.
     uses_lent: Option<Rc<str>>,
+    /// The parameters of a function defined by `fn`.
+    slots: Slots,
 }
 
 /// What was moved: each variable, by its scope's depth and name.
@@ -442,6 +488,8 @@ struct LoopMoves {
     before: Moved,
     /// What was moved where it can end.
     at_breaks: Moved,
+    /// Whether it can end.
+    ends: bool,
 }
 
 /// Who lent a local its list: see [`Local::lends_list`].
@@ -467,19 +515,57 @@ impl Local {
             lends_list: None,
             captured: None,
             uses_lent: None,
+            slots: None,
         }
     }
 }
 
-/// An integer literal (or pattern), whose type is known only once the
+/// What an unsolved type variable can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanBe {
+    Anything,
+    /// An integer type: an integer literal's. Left unsolved, it is `Int`.
+    Integer,
+    /// A `Char` or a `U8`: a character literal's. Left unsolved, it is
+    /// `Char`.
+    Character,
+}
+
+impl CanBe {
+    /// What a variable is if nothing says.
+    fn default(self) -> Option<Ty> {
+        match self {
+            CanBe::Anything => None,
+            CanBe::Integer => Some(Ty::Int),
+            CanBe::Character => Some(Ty::Char),
+        }
+    }
+
+    /// Whether it can be `ty`, which is no variable.
+    fn takes(self, ty: &Ty) -> bool {
+        match self {
+            CanBe::Anything => true,
+            CanBe::Integer => ty.width().is_some(),
+            CanBe::Character => matches!(ty, Ty::Char | Ty::Sized(Width::U8)),
+        }
+    }
+}
+
+/// An integer or character literal (or pattern), whose type is known only once the
 /// whole input is checked: then it must fit that type, and the
 /// interpreter is told which it is.
 struct Literal {
     ty: Ty,
-    value: i128,
-    /// Where the interpreter learns its type; none for a pattern.
-    slot: Option<Rc<Cell<Width>>>,
+    value: LiteralValue,
     pos: Pos,
+}
+
+/// A literal, and where the interpreter learns its type (none for a
+/// pattern).
+enum LiteralValue {
+    Int(i128, Option<Rc<Cell<Width>>>),
+    /// A character, and whether it is a `U8`.
+    Char(char, Option<Rc<Cell<bool>>>),
 }
 
 /// The function being checked.
@@ -497,6 +583,8 @@ struct FnCtx {
     /// A list lent to a function around it that it uses (captures): the
     /// function cannot be kept, as it would keep the list.
     uses_lent: Option<Rc<str>>,
+    /// Whether a `return` in it gives a value.
+    returns: bool,
 }
 
 /// The types the compiler needs, which the checker notes as it checks
@@ -514,6 +602,8 @@ pub struct Recorded {
     /// For `x op= value`: the type of `x`, keyed by the value (a shift's
     /// may differ).
     pub targets: HashMap<*const Expr, Ty>,
+    /// Each `while true` with no `break`: nothing after it runs.
+    pub endless: HashSet<*const Expr>,
 }
 
 impl Recorded {
@@ -573,9 +663,8 @@ pub struct Checker {
     recording: Option<(Recorded, Recorded)>,
     /// What each type variable was solved as.
     subst: Vec<Option<Ty>>,
-    /// Which type variables must be integer types: an integer literal's
-    /// type. Left unsolved, they are `Int`.
-    ints: Vec<bool>,
+    /// What each type variable can be.
+    can_be: Vec<CanBe>,
     /// The list literals checked, and where the interpreter learns
     /// whether each one's items are resources.
     lists: Vec<(Ty, Rc<Cell<bool>>)>,
@@ -611,6 +700,23 @@ pub struct Checker {
     reads: BTreeSet<Rc<str>>,
     /// The methods only their own file can call, in a package.
     pub private: crate::package::Private,
+    /// The functions of interfaces that may be missing (`use optional`),
+    /// each with its interface, and whether that has to be there to call it,
+    /// or to be missing.
+    pub optional: BTreeMap<Rc<str>, (Rc<str>, bool)>,
+    /// The functions of the file's fakes, by their full names.
+    pub faked: BTreeSet<Rc<str>>,
+    /// Which of those interfaces are there, and which are missing, wherever
+    /// the code being checked runs: an `if available Clock` or a `requires
+    /// Clock` around it says so.
+    /// It never changes while a component runs, so it is as true in a
+    /// closure, which may run later.
+    available: Known,
+    /// Those that were there as the block being checked started: its
+    /// functions can be called before the line they are on.
+    available_at_start: Known,
+    /// Those that some code checked so far needed.
+    relied_on: BTreeSet<Rc<str>>,
     /// Whether `?` on a `Result<_, Str>` works in the top-level code: a
     /// module's, whose `Err` fails its start with the message.
     pub top_fails: bool,
@@ -813,6 +919,12 @@ impl Checker {
         }
     }
 
+    fn note_endless(&mut self, expr: &Expr) {
+        if let Some((_, now)) = &mut self.recording {
+            now.endless.insert(expr);
+        }
+    }
+
     /// Solve what this input recorded, and keep it.
     fn keep_recorded(&mut self) {
         let Some((mut done, now)) = self.recording.take() else {
@@ -826,6 +938,7 @@ impl Checker {
             .extend(now.fns.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
         done.targets
             .extend(now.targets.into_iter().map(|(k, ty)| (k, self.zonk(&ty))));
+        done.endless.extend(now.endless);
         self.recording = Some((done, Recorded::default()));
     }
 
@@ -937,6 +1050,8 @@ impl Checker {
         self.obligations.clear();
         self.removed.clear();
         self.moved.clear();
+        self.available.clear();
+        self.relied_on.clear();
         self.diverges = false;
         self.instances.clear();
         self.class_args.clear();
@@ -955,7 +1070,7 @@ impl Checker {
             // would only find more of the same.
             Ok(_) if self.collected.as_ref().is_some_and(|c| !c.is_empty()) => Err(String::new()),
             Ok((shown, used_at)) => self
-                .settle_ints()
+                .settle_literals()
                 .and_then(|()| self.solve_effects())
                 .and_then(|()| self.iters_do_not_recurse(program))
                 .and_then(|()| self.check_awaits())
@@ -1230,7 +1345,12 @@ impl Checker {
         let own = self.effects.fresh();
         let top = std::mem::replace(&mut self.top_own, own);
         self.in_test = true;
+        // A test calls the file's functions as code that has asked does, so
+        // it has to have fakes of what they call.
+        let interfaces = self.optional.values().map(|(interface, _)| interface);
+        self.available = interfaces.map(|i| (i.clone(), true)).collect();
         let ty = self.expr(body);
+        self.available.clear();
         self.in_test = false;
         self.top_own = top;
         let Expr::Block(block) = &body.node else {
@@ -1257,6 +1377,8 @@ impl Checker {
         self.under.clear();
         self.top_loops = 0;
         self.moved.clear();
+        self.available.clear();
+        self.relied_on.clear();
         self.diverges = false;
         self.lent_moves.clear();
         self.unsure_uses.clear();
@@ -1284,8 +1406,10 @@ impl Checker {
                             uses: BTreeSet::new(),
                             static_fn: false,
                             owns: Rc::new([]),
+                            slots: None,
                             changes: None,
                             layout: false,
+                            requires: Rc::new([]),
                         },
                     );
                 }
@@ -1391,6 +1515,7 @@ impl Checker {
             if let Some(old) = saved.globals.get(name)
                 && (old.scheme != scheme
                     || old.owns != global.owns
+                    || old.slots != global.slots
                     || (global.changes.is_some() && old.changes.is_none()))
             {
                 let def = program
@@ -1426,6 +1551,8 @@ impl Checker {
                         format!("would change type from {} to {scheme}", old.scheme)
                     } else if old.owns != global.owns {
                         "would take its own parameters differently".to_string()
+                    } else if old.slots != global.slots {
+                        "would change the names or defaults its calls rely on".to_string()
                     } else {
                         "would change the Bytes it is given".to_string()
                     };
@@ -1670,7 +1797,7 @@ impl Checker {
         self.fns.clear();
         let result = self
             .expr(expr)
-            .and_then(|ty| self.settle_ints().map(|()| self.zonk(&ty).to_string()));
+            .and_then(|ty| self.settle_literals().map(|()| self.zonk(&ty).to_string()));
         self.restore(saved);
         result.map_err(|message| TypeError::new(self.pos, message))
     }
@@ -1679,7 +1806,7 @@ impl Checker {
 
     fn clear_vars(&mut self) {
         self.subst.clear();
-        self.ints.clear();
+        self.can_be.clear();
         self.todo_types.clear();
         self.lists.clear();
         self.literals.clear();
@@ -1950,9 +2077,21 @@ impl Checker {
     }
 
     pub fn fresh(&mut self) -> Ty {
+        self.fresh_of(CanBe::Anything)
+    }
+
+    fn fresh_of(&mut self, can_be: CanBe) -> Ty {
         self.subst.push(None);
-        self.ints.push(false);
+        self.can_be.push(can_be);
         Ty::Var(self.subst.len() as u32 - 1)
+    }
+
+    /// What `ty` can be, if it is an unknown.
+    fn can_be(&self, ty: &Ty) -> Option<CanBe> {
+        match self.resolve(ty) {
+            Ty::Var(v) => Some(self.can_be[v as usize]),
+            _ => None,
+        }
     }
 
     /// A function type of unknown effect.
@@ -1962,36 +2101,33 @@ impl Checker {
 
     /// An unknown that must be an integer type.
     pub fn fresh_int(&mut self) -> Ty {
-        let ty = self.fresh();
-        if let Ty::Var(v) = ty {
-            self.ints[v as usize] = true;
-        }
-        ty
+        self.fresh_of(CanBe::Integer)
     }
 
     /// Whether `ty` is an integer type, or an unknown that must be one.
     pub fn is_integer(&self, ty: &Ty) -> bool {
-        match self.resolve(ty) {
-            Ty::Int | Ty::Sized(_) => true,
-            Ty::Var(v) => self.ints[v as usize],
-            _ => false,
-        }
+        self.is_int_var(ty) || self.resolve(ty).width().is_some()
     }
 
-    /// `ty` with its outermost variable solved, where an integer unknown
-    /// must be decided now (for its methods, say): it is `Int`.
+    /// Whether `ty` is `Char`, or a character literal's type.
+    pub fn is_char(&self, ty: &Ty) -> bool {
+        self.can_be(ty) == Some(CanBe::Character) || self.resolve(ty) == Ty::Char
+    }
+
+    /// `ty` with its outermost variable solved, where a literal's type
+    /// must be decided now (for its methods, say): it is `Int` or `Char`.
     pub fn concrete(&mut self, ty: &Ty) -> Ty {
         if let Ty::Var(v) = self.resolve(ty)
-            && self.ints[v as usize]
+            && let Some(ty) = self.can_be[v as usize].default()
         {
-            self.subst[v as usize] = Some(Ty::Int);
+            self.subst[v as usize] = Some(ty);
         }
         self.resolve(ty)
     }
 
     /// Whether `ty` is an unknown that must be an integer type.
     pub fn is_int_var(&self, ty: &Ty) -> bool {
-        matches!(self.resolve(ty), Ty::Var(v) if self.ints[v as usize])
+        self.can_be(ty) == Some(CanBe::Integer)
     }
 
     /// An integer literal `value`, of a type to be inferred.
@@ -1999,19 +2135,30 @@ impl Checker {
         let ty = self.fresh_int();
         self.literals.push(Literal {
             ty: ty.clone(),
-            value,
-            slot: slot.cloned(),
+            value: LiteralValue::Int(value, slot.cloned()),
             pos: self.pos,
         });
         ty
     }
 
-    /// Once everything is checked: integer unknowns left unsolved are
-    /// `Int`, `todo()`'s are `Nil`, and each literal must fit its type.
-    fn settle_ints(&mut self) -> Checked<()> {
+    /// The character literal `c`, of a type to be inferred: `slot` learns
+    /// whether it is a `U8`.
+    fn char_literal(&mut self, c: char, slot: Option<&Rc<Cell<bool>>>) -> Ty {
+        let ty = self.fresh_of(CanBe::Character);
+        self.literals.push(Literal {
+            ty: ty.clone(),
+            value: LiteralValue::Char(c, slot.cloned()),
+            pos: self.pos,
+        });
+        ty
+    }
+
+    /// Once everything is checked: literals' types left unsolved are `Int`
+    /// or `Char`, `todo()`'s are `Nil`, and each literal must fit its type.
+    fn settle_literals(&mut self) -> Checked<()> {
         for v in 0..self.subst.len() {
-            if self.ints[v] && self.subst[v].is_none() {
-                self.subst[v] = Some(Ty::Int);
+            if self.subst[v].is_none() {
+                self.subst[v] = self.can_be[v].default();
             }
         }
         for ty in std::mem::take(&mut self.todo_types) {
@@ -2023,21 +2170,36 @@ impl Checker {
             let Some(width) = self.resolve(&literal.ty).width() else {
                 continue;
             };
-            if !width.fits(literal.value) {
+            let (value, slot) = match &literal.value {
+                LiteralValue::Int(value, slot) => (*value, slot),
+                LiteralValue::Char(c, slot) => {
+                    if !c.is_ascii() {
+                        self.pos = literal.pos;
+                        return Err(format!(
+                            "{c:?} is more than one byte, so it is not a U8: only an ASCII character can be one"
+                        ));
+                    }
+                    if let Some(slot) = slot {
+                        slot.set(true);
+                    }
+                    continue;
+                }
+            };
+            if !width.fits(value) {
                 self.pos = literal.pos;
-                let hint = match Width::ALL.into_iter().find(|w| w.fits(literal.value)) {
+                let hint = match Width::ALL.into_iter().find(|w| w.fits(value)) {
                     Some(w) if width == Width::S64 => format!(": a {} holds it", w.name()),
                     _ => String::new(),
                 };
                 return Err(format!(
                     "{} does not fit in {} ({} to {}){hint}",
-                    literal.value,
+                    value,
                     width.a_name(),
                     width.min(),
                     width.max()
                 ));
             }
-            if let Some(slot) = &literal.slot {
+            if let Some(slot) = slot {
                 slot.set(width);
             }
         }
@@ -2099,7 +2261,7 @@ impl Checker {
     /// shown as the `Int` they will be if nothing says otherwise.
     pub fn zonk(&self, ty: &Ty) -> Ty {
         match self.resolve(ty) {
-            Ty::Var(v) if self.ints[v as usize] => Ty::Int,
+            Ty::Var(v) => self.can_be[v as usize].default().unwrap_or(Ty::Var(v)),
             Ty::List(item) => Ty::list(self.zonk(&item)),
             Ty::Iter(item, eff) => Ty::iter_eff(
                 self.zonk(&item),
@@ -2126,7 +2288,7 @@ impl Checker {
     /// parameters' nodes as those parameters and its own effect's as `own`.
     fn generalize(&self, ty: &Ty, g: &Generalizing) -> Ty {
         match self.resolve(ty) {
-            Ty::Var(v) if self.ints[v as usize] => Ty::Int,
+            Ty::Var(v) => self.can_be[v as usize].default().unwrap_or(Ty::Var(v)),
             Ty::List(item) => Ty::list(self.generalize(&item, g)),
             Ty::Iter(item, eff) => Ty::iter_eff(self.generalize(&item, g), self.generalize_eff(eff, g)),
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|p| self.generalize(p, g)).collect()),
@@ -2177,13 +2339,17 @@ impl Checker {
                 if self.occurs(*v, ty) {
                     return false;
                 }
-                if self.ints[*v as usize] {
-                    match ty {
-                        // The other unknown must be an integer too.
-                        Ty::Var(w) => self.ints[*w as usize] = true,
-                        Ty::Int | Ty::Sized(_) => {}
+                let can_be = self.can_be[*v as usize];
+                match ty {
+                    // The other unknown can be only what both can.
+                    Ty::Var(w) => match (can_be, self.can_be[*w as usize]) {
+                        (CanBe::Anything, _) => {}
+                        (_, CanBe::Anything) => self.can_be[*w as usize] = can_be,
+                        (a, b) if a == b => {}
                         _ => return false,
-                    }
+                    },
+                    ty if !can_be.takes(ty) => return false,
+                    _ => {}
                 }
                 self.subst[*v as usize] = Some(ty.clone());
                 true
@@ -2572,6 +2738,7 @@ impl Checker {
         if self.local_at(name).is_none()
             && let Some(scheme) = self.scheme_of(name)
         {
+            self.can_be_called(name)?;
             return Ok(self.instantiate(&scheme, name));
         }
         if let Some(scheme) = self.scheme_of(name) {
@@ -2672,8 +2839,10 @@ impl Checker {
                         uses: BTreeSet::new(),
                         static_fn: false,
                         owns: Rc::new([]),
+                        slots: None,
                         changes: None,
                         layout: false,
+                        requires: Rc::new([]),
                     },
                 );
             }
@@ -2813,7 +2982,9 @@ impl Checker {
         for stmt in &block.stmts {
             let defined: Vec<&Rc<str>> = match &stmt.kind {
                 StmtKind::Let(name, ..) => vec![name],
-                StmtKind::Unpack(pattern, _) => pattern.names(),
+                StmtKind::Unpack(pattern, _) | StmtKind::LetElse(At { node: pattern, .. }, ..) => {
+                    pattern.names()
+                }
                 StmtKind::Fn(def) => vec![def.name.as_ref().expect("named")],
                 StmtKind::Type(def) => vec![&def.name],
                 StmtKind::Trait(def) => vec![&def.name],
@@ -2883,11 +3054,16 @@ impl Checker {
                 } else {
                     self.signature(def)
                 };
-                let ty = ty.and_then(|ty| self.define(name, ty, Kind::Fn));
+                let slots = ty.and_then(|ty| {
+                    let slots = self.slots(def, &ty)?;
+                    self.define(name, ty, Kind::Fn)?;
+                    Ok(slots)
+                });
                 if top {
                     self.clear_generics();
                 }
-                ty?;
+                let slots = slots?;
+                self.requires_fit(name, def, top)?;
                 if top {
                     self.drop_method(name, def)?;
                     if let Some((key, "drop")) = name.split_once('.')
@@ -2904,11 +3080,39 @@ impl Checker {
                     let global = self.globals.get_mut(name).expect("defined");
                     global.static_fn = def.is_static();
                     global.owns = def.params.iter().map(|p| p.own).collect();
+                    global.slots = slots;
                     global.changes = def.params.iter().position(|p| p.changes);
                     global.layout = def.layout;
+                    global.requires = def.requires.iter().map(|r| r.node.clone()).collect();
                 } else if def.params.iter().any(|p| p.own) {
                     return Err("only top-level functions take own parameters".into());
+                } else if let Some(local) = self.scopes.last_mut().and_then(|scope| scope.get_mut(name)) {
+                    local.slots = slots;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail if the function `name` cannot have the `requires` that `def` does.
+    fn requires_fit(&mut self, name: &str, def: &FnDef, top: bool) -> Checked<()> {
+        for one in &def.requires {
+            let interface = &one.node;
+            self.pos = one.pos;
+            if !top {
+                return Err(format!(
+                    "only top-level functions have requires: {name} can call {interface} if the block it is in is one where that is there"
+                ));
+            }
+            if name.ends_with(".drop") {
+                return Err(format!(
+                    "{name} runs by itself, so it cannot have requires: ask inside it, with if available {interface} {{ ... }}"
+                ));
+            }
+            if !self.may_be_missing(interface) {
+                return Err(format!(
+                    "requires is for an interface that a use optional line names, and {interface} is not one"
+                ));
             }
         }
         Ok(())
@@ -3112,21 +3316,25 @@ impl Checker {
                 self.pos = method.def.pos;
                 let scheme = self.set_generics(&method.def).and_then(|()| {
                     let ty = self.signature_as(&method.def, Sig::Trait)?;
+                    let slots = self.slots(&method.def, &ty)?;
                     let effects = match ty.eff() {
                         Some(Eff::Params(ps)) => ps.len() as u32,
                         _ => 0,
                     };
-                    Ok(Scheme {
+                    let scheme = Scheme {
                         params: self.generics.clone(),
                         bounds: self.bounds.clone(),
                         ty,
                         effects,
-                    })
+                    };
+                    Ok((scheme, slots))
                 });
                 self.clear_generics();
+                let (scheme, slots) = scheme?;
                 methods.push(TraitMethodInfo {
                     name: method.def.method_name().into(),
-                    scheme: scheme?,
+                    scheme,
+                    slots,
                     default: method.default,
                 });
             }
@@ -3394,7 +3602,29 @@ impl Checker {
                     "{name} should be {expected}, as trait {trait_name} says, not {found}"
                 ));
             }
+            // Calls go by the trait, whichever type's method they reach.
+            let optional = method.params.iter().find(|p| p.default.is_some());
+            if let Some(what) = optional.map(|p| &p.name).or(method.symmetric.first()) {
+                return Err(format!(
+                    "{name} takes its arguments as trait {trait_name} says: leave out what it says of {what}, its {}",
+                    if optional.is_some() {
+                        "default"
+                    } else {
+                        "symmetric"
+                    }
+                ));
+            }
+            let own = method.params.iter().filter(|p| &*p.name != "self");
+            for (slot, own) in m.slots.as_ref().into_iter().flat_map(|s| s.iter()).zip(own) {
+                if slot.named() && !same_param(&slot.name, &own.name) {
+                    return Err(format!(
+                        "{name} has {} where trait {trait_name} has {}: calls go by the trait's names, so use them here too",
+                        own.name, slot.name
+                    ));
+                }
+            }
             self.define(name, ty, Kind::Fn)?;
+            self.globals.get_mut(name).expect("defined").slots = m.slots.clone();
             self.clear_generics();
         }
         // The defaults it leaves to the trait.
@@ -3427,8 +3657,10 @@ impl Checker {
                     uses,
                     static_fn: false,
                     owns: Rc::new([]),
+                    slots: m.slots.clone(),
                     changes: None,
                     layout: false,
+                    requires: Rc::new([]),
                 },
             );
         }
@@ -3750,9 +3982,7 @@ impl Checker {
             for (field, value) in &def.defaults {
                 self.pos = value.pos;
                 let Some(constant) = value.constant(&|name| self.case_type(name).is_some()) else {
-                    return Err(format!(
-                        "the default of {field} is not a constant: a literal, an enum's case, or a list, tuple or record of them"
-                    ));
+                    return Err(not_constant(field));
                 };
                 let (_, ty) = fields.iter().find(|(f, _)| f == field).expect("its own field");
                 self.expect(value, ty, &format!("the default of {field}"))?;
@@ -3761,6 +3991,154 @@ impl Checker {
             self.generics = saved;
             self.bounds = saved_bounds;
             self.types.get_mut(&def.name).expect("defined").defaults = Rc::new(defaults);
+        }
+        Ok(())
+    }
+
+    /// The parameters of `def`, a function of type `ty`, as its calls see
+    /// them. Their defaults have to be constants of their types.
+    fn slots(&mut self, def: &FnDef, ty: &Ty) -> Checked<Slots> {
+        let Ty::Fn(types, ..) = ty else {
+            unreachable!("a function's type");
+        };
+        let mut slots = Vec::new();
+        for (i, (param, ty)) in def.params.iter().zip(types.iter()).enumerate() {
+            if &*param.name == "self" {
+                continue;
+            }
+            let default = match &param.default {
+                Some(value) => {
+                    let outer = std::mem::replace(&mut self.pos, value.pos);
+                    let Some(constant) = value.constant(&|name| self.case_type(name).is_some()) else {
+                        return Err(not_constant(&param.name));
+                    };
+                    self.expect(value, ty, &format!("the default of {}", param.name))?;
+                    self.pos = outer;
+                    Some(Rc::new(At::new(value.pos, constant)))
+                }
+                None => None,
+            };
+            slots.push(Slot {
+                name: called(&param.name),
+                twin: def.twin(i).map(called),
+                default,
+            });
+        }
+        Ok(Some(slots.into()))
+    }
+
+    /// The parameters of the function `f`, a local or a global, if calls
+    /// can name them.
+    fn slots_of(&self, f: &str) -> Slots {
+        match self.local_at(f) {
+            Some((_, local)) => local.slots.clone(),
+            None => self.globals.get(f)?.slots.clone(),
+        }
+    }
+
+    /// Match the arguments of a call of `f` with its parameters `slots`:
+    /// the names they give are right, those that have to have one do, and
+    /// each parameter left out gets its default. As in a record, a variable
+    /// with the parameter's own name says which it is: `move(from, to)`.
+    fn arrange(&mut self, f: &str, slots: &Slots, args: &Args) -> Checked<()> {
+        let names = || args.names.iter().flatten();
+        let Some(slots) = slots else {
+            return match names().next() {
+                Some(name) => {
+                    self.pos = name.pos;
+                    Err(format!(
+                        "{f} has no names for its arguments: leave out {}:",
+                        name.node
+                    ))
+                }
+                None => Ok(()),
+            };
+        };
+        // Then the call says how many it takes.
+        let all_required = slots.iter().all(|s| s.default.is_none());
+        if all_required && names().next().is_none() && args.given.len() != slots.len() {
+            return Ok(());
+        }
+        let call = self.pos;
+        let mut defaults = Vec::new();
+        let mut next = 0;
+        for ((name, value), variable) in args.names.iter().zip(&args.given).zip(&args.variables) {
+            let at = match name {
+                Some(name) => {
+                    self.pos = name.pos;
+                    let Some(at) = slots.iter().position(|s| s.name == name.node) else {
+                        let has: Vec<&str> = slots.iter().map(|s| &*s.name).collect();
+                        return Err(match has.is_empty() {
+                            true => format!("{f} has no parameter {}: it takes none", name.node),
+                            false => format!("{f} has no parameter {}, only {}", name.node, has.join(", ")),
+                        });
+                    };
+                    if at < next {
+                        let given = !defaults.iter().any(|(i, _)| *i == at);
+                        return Err(match given {
+                            true => format!("{f} gets its argument {} twice", name.node),
+                            false => format!(
+                                "{} goes before {}: arguments are in the order of {f}'s parameters",
+                                name.node,
+                                slots[next - 1].name
+                            ),
+                        });
+                    }
+                    at
+                }
+                None => {
+                    self.pos = value.pos;
+                    let Some(slot) = slots.get(next) else {
+                        let n = slots.len();
+                        return Err(format!(
+                            "{f} takes {n} argument{} at most, not {}",
+                            if n == 1 { "" } else { "s" },
+                            args.given.len()
+                        ));
+                    };
+                    let name = &slot.name;
+                    if slot.default.is_some() {
+                        let named = slots[next..]
+                            .iter()
+                            .position(|s| Some(&s.name) == variable.as_ref());
+                        next + named
+                            .ok_or_else(|| format!("{name} is optional in {f}, so name it: {name}: ..."))?
+                    } else if Some(name) == variable.as_ref() {
+                        next
+                    } else if let Some(twin) = &slot.twin {
+                        return Err(format!(
+                            "name this argument of {f}, as {name}: ... ({name} and {twin} are of one type, so nothing would tell if they were swapped)"
+                        ));
+                    } else {
+                        next
+                    }
+                }
+            };
+            self.pos = call;
+            self.left_out(f, slots, next..at, &mut defaults)?;
+            next = at + 1;
+        }
+        self.left_out(f, slots, next..slots.len(), &mut defaults)?;
+        args.defaults.get_or_init(|| defaults);
+        Ok(())
+    }
+
+    /// Give the parameters of `f` in `range`, which a call leaves out, their
+    /// defaults, or fail if one has none.
+    fn left_out(
+        &self,
+        f: &str,
+        slots: &[Slot],
+        range: std::ops::Range<usize>,
+        defaults: &mut Vec<(usize, At<Expr>)>,
+    ) -> Checked<()> {
+        for at in range {
+            let Some(value) = &slots[at].default else {
+                return Err(format!("{f} needs its argument {} too", slots[at].name));
+            };
+            let constant = value.constant(&|_| true).expect("checked where it is defined");
+            // An error about it is the call's.
+            defaults.push((at, At::new(self.pos, constant)));
         }
         Ok(())
     }
@@ -4346,7 +4724,7 @@ impl Checker {
         for i in 0..count {
             self.moved = before.clone();
             self.diverges = false;
-            out.push(branch(self, i)?);
+            out.push(self.knowing(&Known::new(), |c| branch(c, i))?);
             if self.diverges {
                 continue;
             }
@@ -4380,21 +4758,25 @@ impl Checker {
             outside: self.scopes.len(),
             before,
             at_breaks: Moved::new(),
+            ends: false,
         });
         let result = body(self, head);
         let LoopMoves {
             outside,
             before,
             at_breaks,
+            ends,
         } = self.loops_moved.pop().expect("pushed");
         result?;
         // A body that always leaves does not go round again.
         if !self.diverges {
             self.not_moved_again(outside, &before)?;
         }
-        // What follows runs from where the loop ended.
-        self.moved = at_breaks;
-        self.diverges = false;
+        // What follows runs from where the loop ended. After one that does
+        // not end, only code that did not run it (what comes after a closure
+        // holding it, say): what was moved before it still is.
+        self.moved = if ends { at_breaks } else { before };
+        self.diverges = !ends;
         Ok(())
     }
 
@@ -4403,6 +4785,7 @@ impl Checker {
     fn loop_can_end(&mut self) {
         let moved = self.moved.clone();
         if let Some(this) = self.loops_moved.last_mut() {
+            this.ends = true;
             let outside = this.outside;
             add_moves(
                 &mut this.at_breaks,
@@ -4619,12 +5002,19 @@ impl Checker {
 
     fn block(&mut self, block: &Block) -> Checked<Ty> {
         self.scopes.push(HashMap::new());
-        let ty = self.block_in_scope(block);
+        let ty = self.knowing(&Known::new(), |c| c.block_in_scope(block));
         self.pop_scope(ty.is_ok());
         ty
     }
 
     fn block_in_scope(&mut self, block: &Block) -> Checked<Ty> {
+        let outer = std::mem::replace(&mut self.available_at_start, self.available.clone());
+        let ty = self.statements(block);
+        self.available_at_start = outer;
+        ty
+    }
+
+    fn statements(&mut self, block: &Block) -> Checked<Ty> {
         self.hoist(block)?;
         let mut ty = Ty::Nil;
         let mut ended: Option<u32> = None;
@@ -4678,10 +5068,10 @@ impl Checker {
     /// takes, is not `Nil`: a result dropped by mistake (an error from a
     /// save, say). `let _ = f()` drops one on purpose.
     fn not_dropped(&mut self, expr: &Expr, ty: &Ty) -> Checked<()> {
-        let ty = match self.is_int_var(ty) {
-            true => Ty::Int,
-            false => self.resolve_deep(ty),
-        };
+        let ty = self
+            .can_be(ty)
+            .and_then(CanBe::default)
+            .unwrap_or_else(|| self.resolve_deep(ty));
         if holds_nothing(&ty) {
             return Ok(());
         }
@@ -4900,42 +5290,28 @@ impl Checker {
                 Ok(Ty::Nil)
             }
             StmtKind::Unpack(pattern, value) => {
-                let ty = self.expr(value)?;
-                // Taking apart a lent variable lends its parts, as a
-                // match on it does. A global's or a field's resources
-                // would be lent for the rest of the block: match on it.
-                let lends = match &value.node {
-                    Expr::Var(name) => match self.local_at(name) {
-                        Some((_, local)) => local.lent,
-                        None => !self.scopes.is_empty(),
-                    },
-                    value => is_place(value),
-                };
-                if lends
-                    && self.affine(&ty)
-                    && !matches!(&value.node, Expr::Var(name) if self.local_at(name).is_some())
-                {
-                    return Err(format!(
-                        "this would lend the resources in a {} for the rest of the block: match on it to look at its parts",
-                        if matches!(&value.node, Expr::Var(_)) {
-                            "global"
-                        } else {
-                            "field"
-                        }
-                    ));
-                }
-                if !lends {
-                    self.consume(value, &ty)?;
-                }
+                let (ty, lends) = self.unpacked(value)?;
                 self.always_fits(pattern)?;
-                self.pattern(pattern, &ty)?;
-                if lends && let Some(scope) = self.scopes.last_mut() {
-                    for name in pattern.names() {
-                        if let Some(local) = scope.get_mut(name) {
-                            local.lent = true;
-                        }
-                    }
+                self.names_of(pattern, &ty, lends)?;
+                Ok(Ty::Nil)
+            }
+            StmtKind::LetElse(pattern, value, otherwise) => {
+                let (ty, lends) = self.unpacked(value)?;
+                // It leaves, so what it moves does not count after it.
+                let moved = self.moved.clone();
+                self.diverges = false;
+                self.block(otherwise)?;
+                if !self.diverges && !ends_in_todo(otherwise) {
+                    self.pos = pattern.pos;
+                    return Err(
+                        "the else of this let goes on, with no value for its names: end it with return, break or continue".into(),
+                    );
                 }
+                self.diverges = false;
+                self.moved = moved;
+                self.pos = pattern.pos;
+                self.names_of(pattern, &ty, lends)?;
+                self.may_not_fit(pattern, &ty)?;
                 Ok(Ty::Nil)
             }
             // Defined before the program's statements; checked by `top`.
@@ -4952,7 +5328,11 @@ impl Checker {
                 let result = if top {
                     self.set_generics(def).and_then(|()| self.function(def, &ty))
                 } else {
-                    self.function(def, &ty)
+                    let start = self.available_at_start.clone();
+                    let here = std::mem::replace(&mut self.available, start);
+                    let result = self.function(def, &ty);
+                    self.available = here;
+                    result
                 };
                 if top {
                     self.clear_generics();
@@ -5106,6 +5486,9 @@ impl Checker {
                 }
                 match value {
                     Some(value) => {
+                        if let Some(f) = self.fns.last_mut() {
+                            f.returns = true;
+                        }
                         self.expect(value, &ret, "the returned value")?;
                         self.consume(value, &ret)?;
                     }
@@ -5182,8 +5565,34 @@ impl Checker {
         }
     }
 
-    /// Check a function's body against its type `ty`.
+    /// Check a function's body against its type `ty`, where the interfaces
+    /// it requires are there: each of which it has to need.
     fn function(&mut self, def: &FnDef, ty: &Ty) -> Checked<()> {
+        let mut known: Known = def.requires.iter().map(|r| (r.node.clone(), true)).collect();
+        // A fake's functions are the interface's own.
+        if let Some(name) = &def.name
+            && self.faked.contains(name)
+            && let Some((interface, _)) = name.split_once('.')
+        {
+            known.insert((interface.into(), true));
+        }
+        let relied_on = std::mem::take(&mut self.relied_on);
+        let result = self.knowing(&known, |c| c.function_body(def, ty));
+        let relied_on = std::mem::replace(&mut self.relied_on, relied_on);
+        result?;
+        if let Some(needless) = def.requires.iter().find(|r| !relied_on.contains(&r.node)) {
+            self.pos = needless.pos;
+            return Err(format!(
+                "{} requires {interface}, but nothing in it needs that: leave requires {interface} out",
+                def.name.as_deref().unwrap_or("this function"),
+                interface = needless.node
+            ));
+        }
+        self.relied_on.extend(relied_on);
+        Ok(())
+    }
+
+    fn function_body(&mut self, def: &FnDef, ty: &Ty) -> Checked<()> {
         let Ty::Fn(params, ret, eff) = self.resolve(ty) else {
             return Err(format!(
                 "{} is not a function here",
@@ -5227,6 +5636,7 @@ impl Checker {
             base: self.scopes.len(),
             yields: yields.clone(),
             uses_lent: None,
+            returns: false,
         });
         // An `await` around a function does not reach into its body.
         let under = std::mem::take(&mut self.under);
@@ -5253,9 +5663,11 @@ impl Checker {
             .block_in_scope(&def.body)
             .and_then(|ty| self.list_returned(&def.body, &ty).map(|()| ty));
         self.walked = walked;
-        self.diverges = diverges;
+        let endless = std::mem::replace(&mut self.diverges, diverges);
         self.pop_scope(body.is_ok());
-        self.last_fn_lent = self.fns.pop().and_then(|f| f.uses_lent);
+        let ctx = self.fns.pop();
+        let returns = ctx.as_ref().is_some_and(|f| f.returns);
+        self.last_fn_lent = ctx.and_then(|f| f.uses_lent);
         self.under = under;
         let body = body?;
         if yields.is_some() {
@@ -5286,6 +5698,10 @@ impl Checker {
                 Eff::Params(_) => self.effects.flag(own, why)?,
             }
             return Ok(());
+        }
+        // It never gives a value, and nothing says what it would be.
+        if endless && !returns && matches!(self.resolve(&ret), Ty::Var(_)) {
+            self.unify(&ret, &Ty::Nil);
         }
         if !self.unify(&body, &ret) {
             self.pos = def.body.stmts.last().map_or(line, |s| s.pos);
@@ -5426,7 +5842,7 @@ impl Checker {
             Expr::Bool(_) => Ty::Bool,
             Expr::Int(n, slot) => self.literal(*n, Some(slot)),
             Expr::Float(_) => Ty::Float,
-            Expr::Char(_) => Ty::Char,
+            Expr::Char(c, byte) => self.char_literal(*c, Some(byte)),
             Expr::Str(_) => Ty::Str,
             Expr::List(items, owns) => {
                 let item = self.fresh();
@@ -5462,7 +5878,7 @@ impl Checker {
                     }
                     return Ok(ty);
                 }
-                match (op, self.resolve(&ty)) {
+                match (op, self.concrete(&ty)) {
                     (UnOp::Neg, ty @ (Ty::Int | Ty::Float)) => ty,
                     (UnOp::Neg, ty @ Ty::Sized(w)) if w.signed() => ty,
                     (UnOp::Neg, Ty::Sized(w)) => {
@@ -5497,10 +5913,10 @@ impl Checker {
                         self.same(*op, &l, &r)?;
                         match self.resolve(&l) {
                             _ if self.is_integer(&l) => Ty::Bool,
+                            ty if self.is_ordered(&ty) => Ty::Bool,
                             Ty::Var(_) => {
                                 return Err("cannot tell the type of the operands: add a type".into());
                             }
-                            ty if self.is_ordered(&ty) => Ty::Bool,
                             ty @ Ty::Param(_) => return self.require(&ty, Auto::Ord).map(|()| Ty::Bool),
                             ty => return Err(format!("cannot order {}s with {op}", self.display(&ty))),
                         }
@@ -5511,7 +5927,19 @@ impl Checker {
             Expr::And(left, right) | Expr::Or(left, right) => {
                 let op = if matches!(expr, Expr::And(..)) { "&&" } else { "||" };
                 self.expect(left, &Ty::Bool, &format!("the left of {op}"))?;
-                self.expect(right, &Ty::Bool, &format!("the right of {op}"))?;
+                // The right may not run: if it leaves, what follows ran only
+                // the left.
+                let (diverges, moved) = (self.diverges, self.moved.clone());
+                self.diverges = false;
+                let [holds, fails] = known_after(left);
+                let known = if op == "&&" { holds } else { fails };
+                self.knowing(&known, |c| {
+                    c.expect(right, &Ty::Bool, &format!("the right of {op}"))
+                })?;
+                if self.diverges {
+                    self.moved = moved;
+                }
+                self.diverges = diverges;
                 Ty::Bool
             }
             Expr::Range(start, end) => {
@@ -5542,15 +5970,15 @@ impl Checker {
                     }
                     return Ok(ty);
                 }
-                let args: Vec<&At<Expr>> = args.iter().collect();
                 match &callee.node {
                     Expr::Var(name) => {
                         self.note_read(name);
-                        self.call_named(expr, name, &args)?
+                        self.call_named(expr, name, args)?
                     }
                     _ => {
+                        self.arrange("this function", &None, args)?;
                         let ty = self.expr(callee)?;
-                        self.call(None, &ty, &args, &[])?
+                        self.call(None, &ty, &args.all(), &[], &None)?
                     }
                 }
             }
@@ -5566,7 +5994,7 @@ impl Checker {
                     return Ok(value);
                 }
                 self.expect(index, &Ty::Int, "the index")?;
-                match self.resolve(&base_ty) {
+                match self.concrete(&base_ty) {
                     // A list made just for this would end, with its
                     // resources, as soon as one is read.
                     Ty::List(item) if !is_place(base) && self.affine(&item) => {
@@ -5590,18 +6018,32 @@ impl Checker {
             }
             Expr::Block(block) => self.block(block)?,
             Expr::If(cond, then, otherwise) => {
-                self.expect(cond, &Ty::Bool, "the condition")?;
-                let mut tys = self.branches(2, |c, i| match (i, otherwise) {
-                    (0, Some(_)) => c.block(then),
-                    // Without an else, nothing takes the value.
-                    (0, None) => {
-                        let ty = c.block(then)?;
-                        c.block_value_unused(then, &ty)?;
-                        Ok(ty)
-                    }
-                    (_, Some(otherwise)) => c.expr(otherwise),
-                    (_, None) => Ok(Ty::Nil),
+                let known = self.condition(cond)?;
+                let mut leaves = [false; 2];
+                let mut tys = self.branches(2, |c, i| {
+                    let ty = c.knowing(&known[i], |c| match (i, otherwise) {
+                        (0, Some(_)) => c.block(then),
+                        // Without an else, nothing takes the value.
+                        (0, None) => {
+                            let ty = c.block(then)?;
+                            c.block_value_unused(then, &ty)?;
+                            Ok(ty)
+                        }
+                        (_, Some(otherwise)) => c.expr(otherwise),
+                        (_, None) => Ok(Ty::Nil),
+                    });
+                    leaves[i] = c.diverges;
+                    ty
                 })?;
+                // `if !available Clock { return }`: what follows ran the
+                // other branch.
+                let [holds, fails] = known;
+                if leaves[0] {
+                    self.available.extend(fails);
+                }
+                if leaves[1] {
+                    self.available.extend(holds);
+                }
                 let else_ty = tys.pop().expect("two");
                 let then_ty = tys.pop().expect("two");
                 match otherwise {
@@ -5622,16 +6064,23 @@ impl Checker {
                 // The condition runs again each time round, like the body.
                 let endless = matches!(cond.node, Expr::Bool(true));
                 self.loop_body(
-                    |c| c.expect(cond, &Ty::Bool, "the condition"),
-                    |c, _| {
+                    |c| c.condition(cond),
+                    |c, [holds, _]| {
                         if !endless {
                             c.loop_can_end();
                         }
-                        let ty = c.in_loop(|c| c.block(body))?;
+                        let ty = c.knowing(&holds, |c| c.in_loop(|c| c.block(body)))?;
                         c.block_value_unused(body, &ty)
                     },
                 )?;
-                Ty::Nil
+                match self.diverges {
+                    // Nothing after it runs: it fits any type.
+                    true => {
+                        self.note_endless(expr);
+                        self.fresh()
+                    }
+                    false => Ty::Nil,
+                }
             }
             Expr::WhileLet(pattern, value, body) => {
                 self.loop_body(|c| c.subject(value), |c, (ty, lends)| {
@@ -5655,7 +6104,7 @@ impl Checker {
                 let iter_ty = self.loop_head(iter)?;
                 // `for await x in ...`: what the loop walks is inside.
                 let iter = crate::ast::loop_head(iter);
-                let item = match self.resolve(&iter_ty) {
+                let item = match self.concrete(&iter_ty) {
                     Ty::List(item) | Ty::Iter(item, _) => (*item).clone(),
                     Ty::Bytes => Ty::Sized(Width::U8),
                     Ty::Range => Ty::Int,
@@ -5773,14 +6222,31 @@ impl Checker {
                 Ty::tuple(tys)
             }
             Expr::Field(base, field) => self.field(base, field)?,
-            Expr::Match(subject, arms) => {
+            Expr::Match(subject, arms, form) => {
                 let (subject_ty, lends) = self.subject(subject)?;
                 let result = self.fresh();
+                // What the guards so far moved: they ran before a later arm.
+                let mut guards = Moved::new();
                 let tys = self.branches(arms.len(), |c, i| {
                     let arm = &arms[i];
-                    let what = "this match's arm";
+                    add_moves(&mut c.moved, guards.clone());
+                    let what = match form {
+                        Form::Match => "this match's arm",
+                        Form::IfLet | Form::IfLetElse => "this if let",
+                    };
                     c.matched(&arm.pattern, arm.pos, subject, &subject_ty, lends, what, |c| {
+                        if let Some(guard) = &arm.guard {
+                            c.guard(guard, lends)?;
+                            let [holds, _] = known_after(guard);
+                            c.available.extend(holds);
+                            guards = c.moved.clone();
+                        }
                         let ty = c.expr(&arm.body)?;
+                        // Without an else, nothing takes the value.
+                        if let (Form::IfLet, Expr::Block(body)) = (form, &arm.body.node) {
+                            c.block_value_unused(body, &ty)?;
+                            return Ok(Ty::Nil);
+                        }
                         c.consume(&arm.body, &ty)?;
                         Ok(ty)
                     })
@@ -5788,16 +6254,28 @@ impl Checker {
                 for (arm, ty) in arms.iter().zip(tys) {
                     self.pos = arm.pos;
                     if !self.unify(&ty, &result) {
-                        return Err(format!(
-                            "the arms of this match give different types, {} and {}: end them all with the same type",
-                            self.display(&result),
-                            self.display(&ty)
-                        ));
+                        let (first, second) = (self.display(&result), self.display(&ty));
+                        return Err(match form {
+                            Form::Match => format!(
+                                "the arms of this match give different types, {first} and {second}: end them all with the same type"
+                            ),
+                            Form::IfLet | Form::IfLetElse => format!(
+                                "the branches of this if give different types, {first} and {second}: end both with the same type"
+                            ),
+                        });
                     }
                 }
-                let patterns: Vec<&Pattern> = arms.iter().map(|a| &a.pattern).collect();
+                if *form != Form::Match {
+                    self.pos = arms[0].pos;
+                    self.may_not_fit(&arms[0].pattern, &subject_ty)?;
+                }
+                let patterns: Vec<&Pattern> = arms
+                    .iter()
+                    .filter(|a| a.guard.is_none())
+                    .map(|a| &a.pattern)
+                    .collect();
                 match self.missing(&patterns, &subject_ty).as_deref() {
-                    None => {}
+                    None => self.no_gaps(arms)?,
                     Some("_") => {
                         return Err(format!(
                             "this match does not cover every {}: add an arm _ => ...",
@@ -6097,7 +6575,23 @@ impl Checker {
                 let int = self.literal(*n, None);
                 literal(self, int, n.to_string())
             }
-            Pattern::Char(c) => literal(self, Ty::Char, format!("{c:?}")),
+            Pattern::Char(c) => {
+                let char = self.char_literal(*c, None);
+                literal(self, char, format!("{c:?}"))
+            }
+            Pattern::Range(range) if range.chars => {
+                let ends = [range.start, range.end].into_iter().flatten();
+                for c in ends.filter_map(|n| char::from_u32(n as u32)) {
+                    self.pattern(&Pattern::Char(c), ty)?;
+                }
+                Ok(())
+            }
+            Pattern::Range(range) => {
+                for n in [range.start, range.end].into_iter().flatten() {
+                    self.pattern(&Pattern::Int(n), ty)?;
+                }
+                Ok(())
+            }
             Pattern::Str(s) => literal(self, Ty::Str, format!("{s:?}")),
             Pattern::Bool(b) => literal(self, Ty::Bool, b.to_string()),
             Pattern::Case(name, inner) => {
@@ -6141,7 +6635,112 @@ impl Checker {
                 }
                 Ok(())
             }
+            Pattern::Or(either) => self.either(either, ty),
         }
+    }
+
+    /// Check the guard of an arm, whose pattern's names are defined: they
+    /// are lent to it, and then to the arm if `lends`.
+    fn guard(&mut self, guard: &At<Expr>, lends: bool) -> Checked<()> {
+        let depth = self.scopes.len() - 1;
+        for local in self.scopes[depth].values_mut() {
+            local.lent = true;
+        }
+        self.expect(guard, &Ty::Bool, "the condition of this arm")?;
+        if let Some(((_, name), moved)) = self.moved.iter().find(|((d, _), _)| *d == depth) {
+            let error = format!(
+                "this arm's condition only looks at {name}, so it cannot move it: the next arm is tried with it if the condition is false"
+            );
+            self.pos = moved.pos;
+            return Err(error);
+        }
+        for local in self.scopes[depth].values_mut() {
+            local.lent = lends;
+        }
+        Ok(())
+    }
+
+    /// Fail if a range written with `..` in a pattern of `arms` leaves out
+    /// just the one value before where another starts, `0..9` and then
+    /// `10..=20`, and no arm has it: `..=` was meant.
+    fn no_gaps(&mut self, arms: &[Arm]) -> Checked<()> {
+        // Where one ends just before the next, if both can be asked of one
+        // value: `(0..9, true)` and `(10.., false)` cannot.
+        let mut gaps = Vec::new();
+        for arm in arms.iter().filter(|arm| leaves_out(&arm.pattern)) {
+            for other in arms {
+                adjacent(&arm.pattern, &other.pattern, "", &mut |place, range, end| {
+                    gaps.push((arm.pos, place, range, end));
+                });
+            }
+        }
+        if gaps.is_empty() {
+            return Ok(());
+        }
+        // An arm may have the number, or ask for it in its condition.
+        for arm in arms {
+            taken(&arm.pattern, "", arm.guard.is_some(), &mut |place, range| {
+                gaps.retain(|(_, at, _, end)| {
+                    let inside = at
+                        .strip_prefix(place)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+                    !(inside && range.is_none_or(|range| range.contains(*end)))
+                });
+            });
+        }
+        // The first in the code.
+        let Some((pos, _, range, end)) = gaps
+            .into_iter()
+            .min_by_key(|(pos, _, _, end)| (pos.line, pos.col, *end))
+        else {
+            return Ok(());
+        };
+        self.pos = pos;
+        let with = RangePattern {
+            included: true,
+            ..range
+        };
+        Err(format!(
+            "{range} leaves out {end}, and no arm has it, though one starts at {}: write {with}, or give {end} an arm",
+            end + 1
+        ))
+    }
+
+    /// Check the patterns `either` of a [`Pattern::Or`] as
+    /// [`Self::pattern`]: whichever fits, the same names are defined.
+    fn either(&mut self, either: &[Pattern], ty: &Ty) -> Checked<()> {
+        let mut scopes = Vec::with_capacity(either.len());
+        for pattern in either {
+            self.scopes.push(HashMap::new());
+            let checked = self.pattern(pattern, ty);
+            let scope = self.scopes.pop().expect("the pattern's");
+            checked?;
+            scopes.push(scope);
+        }
+        for name in either.iter().flat_map(Pattern::names) {
+            if !scopes.iter().all(|scope| scope.contains_key(name)) {
+                return Err(format!(
+                    "only some of the patterns between | name {name}: name it in each, or write _ for it"
+                ));
+            }
+        }
+        let mut scopes = scopes.into_iter();
+        let first = scopes.next().expect("two or more patterns");
+        for scope in scopes {
+            for name in either[0].names() {
+                if !self.unify(&first[name].ty, &scope[name].ty) {
+                    return Err(format!(
+                        "{name} is a different type in the patterns between |, {} and {}: use another name in an arm of its own",
+                        self.display(&first[name].ty),
+                        self.display(&scope[name].ty)
+                    ));
+                }
+            }
+        }
+        for name in either[0].names() {
+            self.define(name, first[name].ty.clone(), Kind::Let)?;
+        }
+        Ok(())
     }
 
     /// Fail if the pattern of a `let` or a `for` names a case: a value may be
@@ -6160,6 +6759,18 @@ impl Checker {
                 fields.iter().try_for_each(|(_, p)| self.always_fits(p))
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Fail if `pattern`, an `if let`'s or a `let ... else`'s, fits every
+    /// value of `ty`.
+    fn may_not_fit(&self, pattern: &Pattern, ty: &Ty) -> Checked<()> {
+        match self.missing(&[pattern], ty) {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "this pattern fits every {}, so there is no else to go to: use a plain let",
+                self.display(ty)
+            )),
         }
     }
 
@@ -6250,6 +6861,14 @@ impl Checker {
         let Some((ty, rest)) = tys.split_first() else {
             return rows.is_empty().then(Vec::new);
         };
+        // A row for each pattern between |s.
+        let mut either = Vec::with_capacity(rows.len());
+        for row in rows {
+            each_of(row[0], &mut |head| {
+                either.push(std::iter::once(head).chain(row[1..].iter().copied()).collect());
+            });
+        }
+        let rows: &[Vec<&Pattern>] = &either;
         if rows.is_empty() {
             return Some(vec!["_".into(); tys.len()]);
         }
@@ -6335,11 +6954,89 @@ impl Checker {
                     Some(with(value, after))
                 })
             }
-            _ => {
+            ty => {
+                // Numbers, by the stretches that every pattern takes whole
+                // or not at all.
+                // A type not known yet can turn out to be any of them.
+                let ends = match ty.width() {
+                    Some(width) => Some((width.min(), width.max())),
+                    None => self.is_int_var(&ty).then(|| (Width::S64.min(), Width::U64.max())),
+                };
+                if let Some((min, max)) = ends {
+                    let mut starts = vec![min];
+                    for row in rows {
+                        if let Some(range) = numbers(row[0]) {
+                            starts.extend(range.start);
+                            starts.extend(range.last().map(|last| last + 1));
+                        }
+                    }
+                    starts.retain(|n| (min..=max).contains(n));
+                    starts.sort_unstable();
+                    starts.dedup();
+                    return starts.iter().enumerate().find_map(|(i, &first)| {
+                        let last = starts.get(i + 1).map_or(max, |next| next - 1);
+                        let rows = specialize(0, &|p| numbers(p)?.contains(first).then(Vec::new));
+                        let found = self.missing_in(&rows, rest)?;
+                        // One that goes on to the type's end is any other.
+                        let value = match (first == min || last == max, first == last) {
+                            (true, _) => "_".into(),
+                            (_, true) => first.to_string(),
+                            _ => format!("{first}..={last}"),
+                        };
+                        Some(with(value, found))
+                    });
+                }
                 let rows = specialize(0, &|_| None);
                 self.missing_in(&rows, rest).map(|found| with("_".into(), found))
             }
         }
+    }
+
+    /// The type of what a `let` takes apart, and whether it only looks at
+    /// it.
+    fn unpacked(&mut self, value: &At<Expr>) -> Checked<(Ty, bool)> {
+        let ty = self.expr(value)?;
+        // Taking apart a lent variable lends its parts, as a
+        // match on it does. A global's or a field's resources
+        // would be lent for the rest of the block: match on it.
+        let lends = match &value.node {
+            Expr::Var(name) => match self.local_at(name) {
+                Some((_, local)) => local.lent,
+                None => !self.scopes.is_empty(),
+            },
+            value => is_place(value),
+        };
+        if lends
+            && self.affine(&ty)
+            && !matches!(&value.node, Expr::Var(name) if self.local_at(name).is_some())
+        {
+            return Err(format!(
+                "this would lend the resources in a {} for the rest of the block: match on it to look at its parts",
+                if matches!(&value.node, Expr::Var(_)) {
+                    "global"
+                } else {
+                    "field"
+                }
+            ));
+        }
+        if !lends {
+            self.consume(value, &ty)?;
+        }
+        Ok((ty, lends))
+    }
+
+    /// Define the names of a `let`'s `pattern`, taking apart a value of
+    /// type `ty`, lent if `lends`.
+    fn names_of(&mut self, pattern: &Pattern, ty: &Ty, lends: bool) -> Checked<()> {
+        self.pattern(pattern, ty)?;
+        if lends && let Some(scope) = self.scopes.last_mut() {
+            for name in pattern.names() {
+                if let Some(local) = scope.get_mut(name) {
+                    local.lent = true;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn in_loop(&mut self, f: impl FnOnce(&mut Self) -> Checked<Ty>) -> Checked<Ty> {
@@ -6439,18 +7136,17 @@ impl Checker {
         );
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             // How far to shift can be any integer.
-            if !self.is_integer(r) && !matches!(self.resolve(r), Ty::Var(_)) {
+            let int = self.fresh_int();
+            if !self.unify(r, &int) {
                 return Err(format!("{op} shifts by an integer, not a {}", self.display(r)));
             }
-            let int = self.fresh_int();
-            self.unify(r, &int);
         } else {
             self.same(op, l, r)?;
         }
         if self.is_integer(l) {
             return Ok(self.resolve(l));
         }
-        match (op, self.resolve(l)) {
+        match (op, self.concrete(l)) {
             (_, Ty::Var(_)) => Err("cannot tell the type of the operands: add a type".into()),
             (_, ty) if bits => Err(format!("{op} works on integers, not {}", self.display(&ty))),
             (_, ty @ Ty::Float) => Ok(ty),
@@ -6471,9 +7167,16 @@ impl Checker {
         call: &Expr,
         receiver: &At<Expr>,
         name: &Rc<str>,
-        args: &[At<Expr>],
+        args: &Args,
         chosen: &RefCell<Callee>,
     ) -> Checked<Ty> {
+        if let Some(interface) = asks_about(call)
+            && !self.may_be_missing(interface)
+        {
+            return Err(format!(
+                "available asks about an interface that a use optional line names, and {interface} is not one"
+            ));
+        }
         // `Counter.new(...)`: a type's name, not a value's.
         if let Expr::Var(ty_name) = &receiver.node
             && !self.is_value_name(ty_name)
@@ -6504,10 +7207,14 @@ impl Checker {
             }
             if !static_fn && let Some(scheme) = self.scheme_of(&method) {
                 self.visible(&method)?;
+                self.can_be_called(&method)?;
                 let ty = self.instantiate(&scheme, &method);
                 self.note_callee(call, &ty);
                 let owns = self.owns_of(&method);
-                let ret = self.apply_method(&method, &ty, receiver, &receiver_ty, args, &owns)?;
+                let slots = self.globals[&method].slots.clone();
+                self.arrange(&method, &slots, args)?;
+                let args = args.all();
+                let ret = self.apply_method(&method, &ty, receiver, &receiver_ty, &args, &owns, &slots)?;
                 *chosen.borrow_mut() = Callee::Method(method);
                 return Ok(ret);
             }
@@ -6518,31 +7225,27 @@ impl Checker {
                 .get(i as usize)
                 .cloned()
                 .unwrap_or_else(|| Rc::from([]));
-            let found: Vec<(Rc<str>, Scheme)> = traits
+            let found: Vec<(Rc<str>, Scheme, Slots)> = traits
                 .iter()
                 .filter_map(|t| {
                     let m = self.traits.get(t)?.methods.iter().find(|m| m.name == *name)?;
-                    Some((t.clone(), m.scheme.clone()))
+                    Some((t.clone(), m.scheme.clone(), m.slots.clone()))
                 })
                 .collect();
             match &found[..] {
                 [] => {}
-                [(trait_name, scheme)] => {
+                [(trait_name, scheme, slots)] => {
                     self.use_type(trait_name);
-                    let ty = self.instantiate_trait_method(scheme, &format!("{trait_name}.{name}"));
+                    let method = format!("{trait_name}.{name}");
+                    let ty = self.instantiate_trait_method(scheme, &method);
                     self.note_callee(call, &ty);
-                    let ret = self.apply_method(
-                        &format!("{trait_name}.{name}"),
-                        &ty,
-                        receiver,
-                        &receiver_ty,
-                        args,
-                        &[],
-                    )?;
+                    self.arrange(&method, slots, args)?;
+                    let ret =
+                        self.apply_method(&method, &ty, receiver, &receiver_ty, &args.all(), &[], slots)?;
                     *chosen.borrow_mut() = Callee::Trait(name.clone());
                     return Ok(ret);
                 }
-                [(a, _), (b, _), ..] => {
+                [(a, ..), (b, ..), ..] => {
                     return Err(format!(
                         "{name} is a method of both {a} and {b}: which one {} means is unclear",
                         self.display(&resolved)
@@ -6557,6 +7260,8 @@ impl Checker {
                     builtin.usage()
                 ));
             }
+            self.arrange(name, &builtins::slots(name), args)?;
+            let args = &args.given;
             *chosen.borrow_mut() = Callee::Builtin;
             let mut tys = vec![receiver_ty];
             for arg in args {
@@ -6607,14 +7312,16 @@ impl Checker {
 
     /// Check a call of the method `method`, of type `ty`, on a
     /// `receiver_ty`, for its result.
+    #[allow(clippy::too_many_arguments)]
     fn apply_method(
         &mut self,
         method: &str,
         ty: &Ty,
         receiver: &At<Expr>,
         receiver_ty: &Ty,
-        args: &[At<Expr>],
+        args: &[&At<Expr>],
         owns: &[bool],
+        slots: &Slots,
     ) -> Checked<Ty> {
         let Ty::Fn(params, ret, _) = ty else {
             return Err(format!("{method} is not a function"));
@@ -6636,12 +7343,12 @@ impl Checker {
             ));
         }
         let mut all = vec![receiver];
-        all.extend(args.iter());
+        all.extend(args);
         if owns.first() == Some(&true) {
             self.give(method, 0, &all, params)?;
         }
         for (i, (arg, param)) in args.iter().zip(params[1..].iter()).enumerate() {
-            self.expect(arg, param, &format!("argument {} of {method}", i + 1))?;
+            self.expect(arg, param, &argument(method, i, slots))?;
             if owns.get(i + 1) == Some(&true) {
                 self.give(method, i + 1, &all, params)?;
             }
@@ -6667,13 +7374,64 @@ impl Checker {
         }
     }
 
+    /// Fail if the function `name` calls an interface that may be missing
+    /// here: it is one of its functions, or it `requires` it.
+    fn can_be_called(&mut self, name: &str) -> Checked<()> {
+        let own = match self.optional.get(name).cloned() {
+            Some((interface, false)) => {
+                if self.available.contains(&(interface.clone(), false)) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "{name} says why {interface} is missing, so it is for where that is known: put this in if !available {interface} {{ ... }}, or in the else of an if available {interface}"
+                ));
+            }
+            own => own.map(|(interface, _)| interface),
+        };
+        let requires = self.globals.get(name).map(|g| g.requires.clone());
+        for interface in own.iter().chain(requires.iter().flat_map(|r| r.iter())) {
+            self.relied_on.insert(interface.clone());
+            if !self.available.contains(&(interface.clone(), true)) {
+                let why = match own {
+                    Some(_) => "which may be missing (its use line says optional)",
+                    None => "which it requires and which may be missing",
+                };
+                return Err(format!(
+                    "{name} needs {interface}, {why}: put this in if available {interface} {{ ... }}, or in a function that requires {interface}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a `use optional` line names `interface`.
+    fn may_be_missing(&self, interface: &str) -> bool {
+        self.globals.contains_key(&*format!("{interface}.{AVAILABLE}"))
+    }
+
+    /// Check a condition, for what is known of interfaces if it holds, and
+    /// what if it does not.
+    fn condition(&mut self, cond: &At<Expr>) -> Checked<[Known; 2]> {
+        self.expect(cond, &Ty::Bool, "the condition")?;
+        Ok(known_after(cond))
+    }
+
+    /// Run `f` where `known` is known too.
+    fn knowing<T>(&mut self, known: &Known, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.available.clone();
+        self.available.extend(known.iter().cloned());
+        let result = f(self);
+        self.available = outer;
+        result
+    }
+
     /// `ty_name.name(args)`: the static function `fn Type.name(...)`.
     fn static_call(
         &mut self,
         call: &Expr,
         ty_name: &Rc<str>,
         name: &Rc<str>,
-        args: &[At<Expr>],
+        args: &Args,
         chosen: &RefCell<Callee>,
     ) -> Checked<Ty> {
         let f: Rc<str> = format!("{ty_name}.{name}").into();
@@ -6691,12 +7449,14 @@ impl Checker {
             }
         }
         self.visible(&f)?;
+        self.can_be_called(&f)?;
         let scheme = self.scheme_of(&f).expect("defined");
         let ty = self.instantiate(&scheme, &f);
         self.note_callee(call, &ty);
-        let args: Vec<&At<Expr>> = args.iter().collect();
         let owns = self.owns_of(&f);
-        let ret = self.call(Some(&f), &ty, &args, &owns)?;
+        let slots = self.globals[&f].slots.clone();
+        self.arrange(&f, &slots, args)?;
+        let ret = self.call(Some(&f), &ty, &args.all(), &owns, &slots)?;
         *chosen.borrow_mut() = Callee::Static(f);
         Ok(ret)
     }
@@ -6708,8 +7468,20 @@ impl Checker {
 
     /// A call of the function named `name`: a variable, a global or a
     /// built-in.
-    fn call_named(&mut self, call: &Expr, name: &Rc<str>, args: &[&At<Expr>]) -> Checked<Ty> {
+    fn call_named(&mut self, call: &Expr, name: &Rc<str>, args: &Args) -> Checked<Ty> {
         let defined = self.scheme_of(name).is_some();
+        let slots = match defined {
+            true => self.slots_of(name),
+            false => builtins::slots(name),
+        };
+        let known = defined
+            || self.case_type(name).is_some()
+            || builtins::find(name).is_some()
+            || builtins::is_place_form(name, args.given.len());
+        if known {
+            self.arrange(name, &slots, args)?;
+        }
+        let args = &args.all()[..];
         if !defined && let Some((ty, holds)) = self.case(name) {
             let holds = match holds {
                 Holds::One(holds) => holds,
@@ -6813,7 +7585,7 @@ impl Checker {
         })?;
         self.note_callee(call, &ty);
         let owns = self.owns_of(name);
-        self.call(Some(name), &ty, args, &owns)
+        self.call(Some(name), &ty, args, &owns, &slots)
     }
 
     /// Fail if a resource is passed to a built-in that would keep or copy
@@ -6853,7 +7625,7 @@ impl Checker {
     ) -> Checked<()> {
         if matches!(
             name,
-            "push" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le"
+            "push" | "pop" | "push_str" | "push_bytes" | "set_be" | "set_le" | "set_bytes"
         ) {
             self.list_may_change(list)?;
         }
@@ -6999,8 +7771,15 @@ impl Checker {
         }
     }
 
-    fn call(&mut self, name: Option<&str>, ty: &Ty, args: &[&At<Expr>], owns: &[bool]) -> Checked<Ty> {
-        let ty = match self.resolve(ty) {
+    fn call(
+        &mut self,
+        name: Option<&str>,
+        ty: &Ty,
+        args: &[&At<Expr>],
+        owns: &[bool],
+        slots: &Slots,
+    ) -> Checked<Ty> {
+        let ty = match self.concrete(ty) {
             Ty::Var(v) => {
                 let params: Vec<Ty> = args.iter().map(|_| self.fresh()).collect();
                 let ret = self.fresh();
@@ -7025,7 +7804,7 @@ impl Checker {
             ));
         }
         for (i, (arg, param)) in args.iter().zip(params.iter()).enumerate() {
-            self.expect(arg, param, &format!("argument {} of {name}", i + 1))?;
+            self.expect(arg, param, &argument(name, i, slots))?;
             if owns.get(i) == Some(&true) {
                 self.give(name, i, args, &params)?;
             }
@@ -7113,6 +7892,37 @@ fn names_of<T>(fields: &[(Rc<str>, T)]) -> String {
     names.join(", ")
 }
 
+/// What calls name the parameter `name`: `_x` is an `x` the function does
+/// not use, which is not theirs to know.
+fn called(name: &Rc<str>) -> Rc<str> {
+    match name.strip_prefix('_') {
+        Some(used) if !used.is_empty() => used.into(),
+        _ => name.clone(),
+    }
+}
+
+/// Whether a function's parameter `own` has the name `wanted` that its
+/// trait or contract gives it.
+pub(crate) fn same_param(wanted: &str, own: &str) -> bool {
+    own == wanted || own.strip_prefix('_') == Some(wanted)
+}
+
+/// That the default of `name` is no constant.
+fn not_constant(name: &str) -> String {
+    format!(
+        "the default of {name} is not a constant: a literal, an enum's case, or a list, tuple or record of them"
+    )
+}
+
+/// What to call argument `i` of `f` in an error: by its name if calls have
+/// to give it, or else by its place.
+fn argument(f: &str, i: usize, slots: &Slots) -> String {
+    match slots.as_ref().and_then(|slots| slots.get(i)) {
+        Some(slot) if slot.named() => format!("the argument {} of {f}", slot.name),
+        _ => format!("argument {} of {f}", i + 1),
+    }
+}
+
 /// Those of the fields `def` that are not in `given`, if any: `x, y`.
 fn left_out<'a, T: 'a>(
     def: &[(Rc<str>, Ty)],
@@ -7167,13 +7977,51 @@ fn capitalize(name: &str) -> String {
     }
 }
 
-/// The globals a `let` or `fn` statement defines.
+/// Whether `block` ends by calling `todo`, which stops the program.
+fn ends_in_todo(block: &Block) -> bool {
+    matches!(
+        block.stmts.last().map(|stmt| &stmt.kind),
+        Some(StmtKind::Expr(At { node: Expr::Call(f, ..), .. })) if matches!(&f.node, Expr::Var(name) if &**name == "todo")
+    )
+}
+
+/// The names a `let` or `fn` statement defines.
 fn defined_names(stmt: &StmtKind) -> Vec<&Rc<str>> {
     match stmt {
         StmtKind::Let(name, ..) => vec![name],
-        StmtKind::Unpack(pattern, _) => pattern.names(),
+        StmtKind::Unpack(pattern, _) | StmtKind::LetElse(At { node: pattern, .. }, ..) => pattern.names(),
         StmtKind::Fn(def) => def.name.iter().collect(),
         _ => Vec::new(),
+    }
+}
+
+/// What is known of interfaces: that one is there, or (false) that it is
+/// missing.
+type Known = BTreeSet<(Rc<str>, bool)>;
+
+/// What is known of interfaces if the condition `cond` holds, and what if it
+/// does not.
+fn known_after(cond: &Expr) -> [Known; 2] {
+    if let Some(interface) = asks_about(cond) {
+        return [true, false].map(|there| Known::from([(interface.clone(), there)]));
+    }
+    match cond {
+        Expr::Unary(UnOp::Not, cond) => {
+            let [holds, fails] = known_after(cond);
+            [fails, holds]
+        }
+        // Both hold, or it is not known which failed; and the reverse.
+        Expr::And(left, right) => {
+            let ([mut holds, left], [right, fails]) = (known_after(left), known_after(right));
+            holds.extend(right);
+            [holds, &left & &fails]
+        }
+        Expr::Or(left, right) => {
+            let ([left, mut fails], [holds, right]) = (known_after(left), known_after(right));
+            fails.extend(right);
+            [&left & &holds, fails]
+        }
+        _ => [Known::new(), Known::new()],
     }
 }
 
@@ -7241,11 +8089,141 @@ fn tails(expr: &Expr) -> Vec<&Expr> {
             }
             all
         }
-        Expr::Match(_, arms) => arms
+        Expr::Match(_, arms, _) => arms
             .iter()
             .flat_map(|arm| outside(tails(&arm.body), &arm.pattern.names()))
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// What a pattern of integers takes, as a range.
+fn numbers(pattern: &Pattern) -> Option<RangePattern> {
+    match pattern {
+        Pattern::Int(n) => Some(RangePattern {
+            chars: false,
+            start: Some(*n),
+            end: Some(*n),
+            included: true,
+        }),
+        // An ASCII character, of a U8.
+        Pattern::Char(c) => numbers(&Pattern::Int(u32::from(*c).into())),
+        Pattern::Range(range) => Some(*range),
+        _ => None,
+    }
+}
+
+/// Whether `pattern` has a range written with `..` that has an end.
+fn leaves_out(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Range(range) => !range.included && range.end.is_some(),
+        Pattern::Or(parts) | Pattern::Tuple(parts) => parts.iter().any(leaves_out),
+        Pattern::Case(_, Some(inner)) => leaves_out(inner),
+        Pattern::Fields(pattern) => pattern.fields.iter().any(|(_, p)| leaves_out(p)),
+        _ => false,
+    }
+}
+
+/// Whether one value can fit both `a` and `b`, of one type.
+fn overlap(a: &Pattern, b: &Pattern) -> bool {
+    match (a, b) {
+        (Pattern::Or(either), other) | (other, Pattern::Or(either)) => {
+            either.iter().any(|p| overlap(p, other))
+        }
+        (Pattern::Any | Pattern::Bind(_), _) | (_, Pattern::Any | Pattern::Bind(_)) => true,
+        (Pattern::Tuple(a), Pattern::Tuple(b)) => a.iter().zip(b).all(|(a, b)| overlap(a, b)),
+        (Pattern::Case(a, None), Pattern::Case(b, None)) => a == b,
+        (Pattern::Case(a, Some(p)), Pattern::Case(b, Some(q))) => a == b && overlap(p, q),
+        (Pattern::Fields(a), Pattern::Fields(b)) => {
+            a.name == b.name && a.fields.iter().all(|(field, p)| overlap(p, b.field(field)))
+        }
+        (Pattern::Str(a), Pattern::Str(b)) => a == b,
+        (Pattern::Bool(a), Pattern::Bool(b)) => a == b,
+        (a, b) => match (numbers(a), numbers(b)) {
+            (Some(a), Some(b)) => {
+                let before = |a: RangePattern, b: RangePattern| {
+                    a.last().zip(b.start).is_some_and(|(last, start)| last < start)
+                };
+                !before(a, b) && !before(b, a)
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Call `f` with each range in `a` that is written with `..` and ends just
+/// before where a number or a range in `b` starts, and with the one number
+/// between them. They are for the same part of the value (`place`, and in
+/// it), and its other parts can fit both.
+fn adjacent(a: &Pattern, b: &Pattern, place: &str, f: &mut impl FnMut(String, RangePattern, i128)) {
+    match (a, b) {
+        (Pattern::Or(either), b) => either.iter().for_each(|a| adjacent(a, b, place, f)),
+        (a, Pattern::Or(either)) => either.iter().for_each(|b| adjacent(a, b, place, f)),
+        (Pattern::Tuple(a), Pattern::Tuple(b)) => {
+            let fits = |i: usize| overlap(&a[i], &b[i]);
+            for i in 0..a.len() {
+                if (0..a.len()).all(|other| other == i || fits(other)) {
+                    adjacent(&a[i], &b[i], &format!("{place}.{i}"), f);
+                }
+            }
+        }
+        (Pattern::Case(case, Some(a)), Pattern::Case(other, Some(b))) if case == other => {
+            adjacent(a, b, &format!("{place}.{case}"), f);
+        }
+        (Pattern::Fields(a), Pattern::Fields(b)) if a.name == b.name => {
+            for (field, p) in &a.fields {
+                let mut others = a.fields.iter().filter(|(other, _)| other != field);
+                if others.all(|(other, p)| overlap(p, b.field(other))) {
+                    adjacent(p, b.field(field), &format!("{place}.{}.{field}", a.name), f);
+                }
+            }
+        }
+        (Pattern::Range(range), b) if !range.included => {
+            if let (Some(end), Some(next)) = (range.end, numbers(b))
+                && next.start == Some(end + 1)
+            {
+                f(place.into(), *range, end);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Call `f` with each number and range of numbers in `pattern`, and which
+/// part of the value matched it is for (`place`, or in it). With `any`,
+/// also with the parts where it takes anything, and no range.
+fn taken(pattern: &Pattern, place: &str, any: bool, f: &mut impl FnMut(&str, Option<RangePattern>)) {
+    match pattern {
+        Pattern::Or(either) => either.iter().for_each(|p| taken(p, place, any, f)),
+        Pattern::Tuple(parts) => {
+            for (i, part) in parts.iter().enumerate() {
+                taken(part, &format!("{place}.{i}"), any, f);
+            }
+        }
+        Pattern::Case(case, Some(inner)) => taken(inner, &format!("{place}.{case}"), any, f),
+        Pattern::Fields(FieldsPattern { name, fields, rest }) => {
+            for (field, inner) in fields {
+                taken(inner, &format!("{place}.{name}.{field}"), any, f);
+            }
+            if any && *rest {
+                f(&format!("{place}.{name}"), None);
+            }
+        }
+        Pattern::Any | Pattern::Bind(_) if any => f(place, None),
+        pattern => {
+            if let Some(range) = numbers(pattern) {
+                f(place, Some(range));
+            }
+        }
+    }
+}
+
+/// Call `f` with each pattern between `|`s in `pattern`, or with
+/// `pattern` itself.
+fn each_of<'a>(pattern: &'a Pattern, f: &mut impl FnMut(&'a Pattern)) {
+    match pattern {
+        Pattern::Or(either) => either.iter().for_each(|p| each_of(p, f)),
+        pattern => f(pattern),
     }
 }
 

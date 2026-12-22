@@ -1,11 +1,10 @@
-# TypeScript on Squire (the TypeScript milestone, step 1): apps/ts-hello,
-# written in TypeScript and componentized with StarlingMonkey (SpiderMonkey)
-# by tools/js/build.mjs. StarlingMonkey imports some of WASI 0.3 (clocks,
-# random, the environment, exit), so the app is composed with the WASI
-# adapter (system/wasi.wasm), which serves them from what the app's links
-# give it: the clock, the timer, the wall clock, and entropy from a
-# driver of its own, on a fourth entropy device. The app itself imports
-# only the console, the timer and pong.
+# TypeScript on Squire: apps/ts-hello, written in TypeScript and
+# componentized with StarlingMonkey (SpiderMonkey) by tools/js/build.mjs.
+# StarlingMonkey imports some of WASI 0.3 (clocks, random, the environment,
+# exit), so the app is composed with the WASI adapter (system/wasi.wasm),
+# which serves them from what the app's links give it: the clock, the timer,
+# the wall clock, and entropy from a driver of its own, on a fourth entropy
+# device. The app itself imports only the console, the timer and pong.
 #
 # The app is only ever composed, so the kernel never compiles it by
 # itself: it compiles the composition. SpiderMonkey is not in it: the app

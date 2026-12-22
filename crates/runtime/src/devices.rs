@@ -1,9 +1,9 @@
 //! Devices that drivers get: a device's registers and its interrupt line,
-//! as `squire:hw/device` (`wit/hw.wit`) hands them to the one component
-//! the composition graph links to the device (milestone 8), or a virtio
-//! device, as `squire:virtio/device` (`wit/virtio.wit`) hands it out, with
-//! the kernel in charge of its queues and memory (see [`crate::virtio`]).
-//! Or a USB host controller, as `squire:usb/host` (see [`crate::usb`]).
+//! as `squire:hw/device` (`wit/hw.wit`) hands them to the one component the
+//! composition graph links to the device, or a virtio device, as
+//! `squire:virtio/device` (`wit/virtio.wit`) hands it out, with the kernel
+//! in charge of its queues and memory (see [`crate::virtio`]). Or a USB
+//! host controller, as `squire:usb/host` (see [`crate::usb`]).
 //!
 //! The platform says which devices there are ([`Platform::devices`]) and
 //! does the actual register access and interrupt masking ([`DeviceIo`],
@@ -297,6 +297,12 @@ fn check_write(device: &Device, register: &Register, value: u32) -> Result<()> {
 /// device's registers or line has it as its representation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot(pub(crate) u32);
+
+impl Slot {
+    /// That of a device the machine does not have, which its driver can do
+    /// without: every use of it traps.
+    pub(crate) const NONE: Slot = Slot(u32::MAX);
+}
 
 /// What `mmio.registers` handles stand for (in the guest's store data).
 pub struct Registers;

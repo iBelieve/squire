@@ -91,7 +91,7 @@ pub fn functions(name: &str, order: Order, fields: &[Field]) -> String {
     {
         let (start, end) = (bytes.start, bytes.end);
         let read = match holds {
-            Holds::Bytes => format!("raw.slice(at + {start}, at + {end})"),
+            Holds::Bytes => format!("raw[at + {start}..at + {end}]"),
             Holds::Number(width) => {
                 let bits = width.bits();
                 let unsigned = match bits {
@@ -110,7 +110,7 @@ pub fn functions(name: &str, order: Order, fields: &[Field]) -> String {
                 let len = end - start;
                 format!(
                     "assert(self.{field}.len() == {len}, \"{name}.{field} takes {len} bytes, not {{self.{field}.len()}}\"); \
-                     for i in 0..{len} {{ raw[at + {start} + i] = self.{field}[i] }}"
+                     raw.set_bytes(at + {start}, self.{field})"
                 )
             }
             Holds::Number(_) => format!("raw.set_{order}(at + {start}, self.{field})"),

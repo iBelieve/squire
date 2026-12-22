@@ -1,19 +1,17 @@
 //! The devices that init can give drivers.
 //!
-//! The PL011 UART's input (milestone 8): the kernel keeps the UART's
-//! output and setup for its own console (`uart.rs`), and a driver
-//! component gets the registers it needs to read what is typed and echo
-//! it, and the UART's interrupt. What it sends goes through the kernel's
-//! console, so the two take turns line by line rather than byte by byte.
-//! `squire-runtime` checks every register access against
-//! [`PL011_REGISTERS`]; this module only does the volatile reads and
-//! writes, and routes the interrupt.
+//! The PL011 UART's input: the kernel keeps the UART's output and setup for
+//! its own console (`uart.rs`), and a driver component gets the registers
+//! it needs to read what is typed and echo it, and the UART's interrupt.
+//! What it sends goes through the kernel's console, so the two take turns
+//! line by line rather than byte by byte. `squire-runtime` checks every
+//! register access against [`PL011_REGISTERS`]; this module only does the
+//! volatile reads and writes, and routes the interrupt.
 //!
-//! And the virtio devices in the device tree (the virtio foundation
-//! milestone), named by type: `virtio-rng`, then `virtio-rng-2` and so on.
-//! Their drivers get no registers: the kernel drives the transport and
-//! owns their queues (`squire-virtio`), with DMA memory from the frame
-//! allocator ([`FrameDma`]).
+//! And the virtio devices in the device tree, named by type: `virtio-rng`,
+//! then `virtio-rng-2` and so on. Their drivers get no registers: the kernel
+//! drives the transport and owns their queues (`squire-virtio`), with DMA
+//! memory from the frame allocator ([`FrameDma`]).
 //!
 //! And a Raspberry Pi 4's USB controller, `usb` (`pcie.rs` finds it), which
 //! the kernel drives too (`squire-usb`).
