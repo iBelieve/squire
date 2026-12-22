@@ -67,6 +67,8 @@ pub struct Machine {
     /// The PL031 real-time clock's registers, if there is one.
     pub rtc: Option<Range<usize>>,
     pub power_button: Option<PowerButton>,
+    /// The registers of the mailbox to a Raspberry Pi's firmware.
+    pub firmware_mailbox: Option<Range<usize>>,
     tree: Tree<'static>,
 }
 
@@ -159,6 +161,9 @@ impl Machine {
             gic,
             rtc,
             power_button: power_button(&tree),
+            firmware_mailbox: tree
+                .find_compatible(&["brcm,bcm2835-mbox"])
+                .and_then(|node| registers(&tree, node, 0)),
             tree,
         }
     }
@@ -188,6 +193,7 @@ impl Machine {
         for registers in gic
             .chain(self.uart.iter().map(|u| u.registers.clone()))
             .chain(self.rtc.clone())
+            .chain(self.firmware_mailbox.clone())
             .chain(self.power_button.iter().map(|b| b.registers.clone()))
             .chain(self.virtio_slots().map(|s| s.registers))
         {
@@ -395,6 +401,10 @@ mod tests {
                         0x80_0000,
                     ],
                 );
+                t.node("mailbox@7e00b880", |t| {
+                    t.text("compatible", "brcm,bcm2835-mbox");
+                    t.cells("reg", &[0x7e00_b880, 0x40]);
+                });
                 t.node("serial@7e215040", |t| {
                     t.text("compatible", "brcm,bcm2835-aux-uart");
                     t.cells("reg", &[0x7e21_5040, 0x40]);
@@ -459,10 +469,11 @@ mod tests {
         );
         assert_eq!((machine.psci, machine.rtc.clone()), (None, None));
         assert_eq!(machine.power_button, None);
+        assert_eq!(machine.firmware_mailbox, Some(0xfe00_b880..0xfe00_b8c0));
         assert_eq!(machine.virtio_slots().count(), 0);
         assert_eq!(
             machine.device_memory(0x20_0000).as_slice(),
-            [0xfe20_0000..0xfe40_0000, 0xff80_0000..0xffa0_0000]
+            [0xfe00_0000..0xfe40_0000, 0xff80_0000..0xffa0_0000]
         );
     }
 

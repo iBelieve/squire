@@ -509,7 +509,6 @@ check_disk
 # Lines (or the start of them) that must appear, in this order.
 expected=(
     "hello from squire"
-    "mmu: on"
     "heap: ok"
     "timer: 100 Hz"
     "wasm: loaded the compiler component"

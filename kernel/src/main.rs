@@ -44,12 +44,13 @@
 extern crate alloc;
 
 #[macro_use]
-mod uart;
+mod output;
 
 mod arch;
 mod devices;
 mod exceptions;
 mod frame;
+mod framebuffer;
 mod gic;
 mod heap;
 mod mmu;
@@ -58,6 +59,7 @@ mod power_button;
 mod psci;
 mod rtc;
 mod timer;
+mod uart;
 mod wasm;
 
 use alloc::{boxed::Box, vec::Vec};
@@ -76,13 +78,13 @@ const TICK_HZ: u64 = 100;
 /// and interrupts masked, with the device tree's address.
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
-    // Nothing shows before the device tree says where the UART is.
     // SAFETY: `boot.s` passes what the boot loader passed it, and the frame
     // allocator keeps that memory reserved forever.
     let machine = unsafe { Machine::probe(dtb_ptr) };
-    if let Some(uart) = &machine.uart {
-        uart::init(uart);
-    }
+    // Nothing can print, or take a lock, before the MMU is on (`output.rs`).
+    let framebuffer = framebuffer::init(&machine);
+    mmu::init(&machine, framebuffer.as_ref().map(|f| f.memory()));
+    output::init(&machine, framebuffer);
     println!();
     println!("hello from squire");
 
@@ -99,6 +101,9 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             ram.len() >> 20
         );
     }
+    if let Some((columns, rows)) = output::screen_size() {
+        println!("screen: {columns} columns, {rows} rows");
+    }
     println!("device tree at {:#x}", machine.dtb.start);
     if !machine.bootargs.is_empty() {
         println!("command line: {}", machine.bootargs);
@@ -114,7 +119,6 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
 
     frame::init(&machine);
     frame::self_test();
-    mmu::init(&machine);
     heap::init();
     {
         let v: Vec<u64> = (1..=10).collect();

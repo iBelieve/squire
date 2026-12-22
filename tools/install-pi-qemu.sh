@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# Get what tools/pi-test.sh needs to boot Squire on an emulated Raspberry
-# Pi 4: QEMU, built from source at the version pinned below (Ubuntu 24.04's
-# 8.2 has no Raspberry Pi 4), as target/pi/qemu-system-aarch64, and the
-# board's device tree from the Raspberry Pi firmware, which the firmware
-# passes to the kernel on a real board, as target/pi/bcm2711-rpi-4-b.dtb.
-# Does nothing if both are there already.
+# Get the QEMU that tools/pi-test.sh boots Squire on an emulated Raspberry
+# Pi 4 with, as target/pi/qemu-system-aarch64: built from source at the
+# version pinned below (Ubuntu 24.04's 8.2 has no Raspberry Pi 4). Does
+# nothing if it is there already.
 #
 #   tools/install-pi-qemu.sh
 #
@@ -20,25 +18,14 @@ set -euo pipefail
 QEMU_REPO=https://gitlab.com/qemu-project/qemu.git
 QEMU_TAG=v11.2.0
 QEMU_COMMIT=88504569ca0b866453260fbc01f7990bbbf40b47
-DTB_URL=https://raw.githubusercontent.com/raspberrypi/firmware/1.20260915/boot/bcm2711-rpi-4-b.dtb
-DTB_SHA256=75761b73c284e26623e4d1624bff13e67bce2ae620880efd81d6571a3739fcfb
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dir="$root/target/pi"
 stamp="$dir/installed"
-if [[ "$(cat "$stamp" 2>/dev/null)" == "$QEMU_COMMIT $DTB_SHA256" ]]; then
+if [[ "$(cat "$stamp" 2>/dev/null)" == "$QEMU_COMMIT" ]]; then
     exit 0
 fi
 mkdir -p "$dir"
-
-dtb="$dir/bcm2711-rpi-4-b.dtb"
-curl -fsSL "$DTB_URL" -o "$dtb"
-python3 - "$dtb" "$DTB_SHA256" <<'PY'
-import hashlib, sys
-
-if hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() != sys.argv[2]:
-    sys.exit(f"{sys.argv[1]} is not the file this script expects")
-PY
 
 echo "building QEMU $QEMU_TAG for its Raspberry Pi 4 (once per version, about 5 minutes)" >&2
 src="$dir/qemu"
@@ -58,4 +45,4 @@ mkdir "$src/build"
 strip -o "$dir/qemu-system-aarch64" "$src/build/qemu-system-aarch64"
 rm -rf "$src"
 "$dir/qemu-system-aarch64" --version >&2
-echo "$QEMU_COMMIT $DTB_SHA256" >"$stamp"
+echo "$QEMU_COMMIT" >"$stamp"

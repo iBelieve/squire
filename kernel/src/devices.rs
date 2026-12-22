@@ -15,7 +15,7 @@
 //! owns their queues (`squire-virtio`), with DMA memory from the frame
 //! allocator ([`FrameDma`]).
 
-use crate::{frame, gic, uart};
+use crate::{frame, gic, output};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
@@ -88,7 +88,7 @@ impl DeviceIo for Pl011 {
         // Output goes through the kernel's console, which waits for room in
         // the FIFO and keeps the kernel's lines whole.
         if offset == DR {
-            uart::send_for_driver(terminal_safe(value as u8));
+            output::send_for_driver(terminal_safe(value as u8));
             return;
         }
         // SAFETY: as in `read32`, and `value` only has bits that

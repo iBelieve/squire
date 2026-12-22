@@ -19,7 +19,6 @@
 //! access explicitly.
 
 use crate::arch::read_sysreg;
-use crate::frame;
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::ops::Range;
@@ -150,9 +149,10 @@ fn invalidate_dcache(range: Range<usize>) {
     }
 }
 
-/// Build the identity map and turn on the MMU and caches. Call once, early,
-/// after the frame allocator is up.
-pub fn init(machine: &Machine) {
+/// Build the identity map, of `framebuffer` too, and turn on the MMU and
+/// caches. Call once, before anything takes a lock or uses other memory than
+/// the kernel's own.
+pub fn init(machine: &Machine, framebuffer: Option<Range<usize>>) {
     // SAFETY: only the addresses of these linker symbols are taken.
     let (kernel_start, text_end, rodata_start, rodata_end, data_start, guard, stack, stack_top) = unsafe {
         (
@@ -196,7 +196,13 @@ pub fn init(machine: &Machine) {
         .as_slice()
         .iter()
         .map(|r| (r.start, r.end, Permissions::DEVICE));
-    for (start, end, perms) in regions.into_iter().chain(other_ram).chain(devices) {
+    let framebuffer = framebuffer.map(|r| (r.start, r.end, Permissions::FRAMEBUFFER));
+    for (start, end, perms) in regions
+        .into_iter()
+        .chain(other_ram)
+        .chain(devices)
+        .chain(framebuffer)
+    {
         if let Err(e) = space.map(start, start, end - start, perms) {
             panic!("cannot map {start:#x}..{end:#x}: {e}");
         }
@@ -215,12 +221,11 @@ pub fn init(machine: &Machine) {
     // Everything the kernel wrote so far went straight to memory (the caches
     // are off). Make sure no stale cache line from before the kernel started
     // (the boot loader's, say) can shadow it once the table walker and the
-    // CPU read through the caches: the tables, the kernel's data (boot.s
-    // relocates pointers in the read-only data too) and stacks and the
-    // frame bitmap. This is what Linux does for its early tables.
+    // CPU read through the caches: the tables, and the kernel's data (boot.s
+    // relocates pointers in the read-only data too) and stacks. This is what
+    // Linux does for its early tables.
     invalidate_dcache(pool_range());
     invalidate_dcache(rodata_start..kernel_end);
-    invalidate_dcache(frame::bitmap_range());
     // SAFETY: the tables identity map all of RAM, including this code, its
     // stack and its data, with the permissions they need, and the devices
     // the kernel uses, so execution carries on unchanged once the MMU is on.
@@ -250,11 +255,6 @@ pub fn init(machine: &Machine) {
         );
     }
     *SPACE.lock() = Some(space);
-    println!(
-        "mmu: on, {} MiB of RAM identity mapped, kernel code read-only, {} KiB pages",
-        ram.iter().map(|r| r.len()).sum::<usize>() >> 20,
-        paging::PAGE_SIZE >> 10
-    );
 }
 
 /// TLB maintenance on this core, for [`AddressSpace::protect`].

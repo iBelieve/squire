@@ -151,7 +151,7 @@ jobs:
       - name: Install QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-arm
+          sudo apt-get install -y --no-install-recommends qemu-system-arm mtools
           qemu-system-aarch64 --version
       - uses: Swatinem/rust-cache@v2
         with:
@@ -201,12 +201,15 @@ jobs:
       # kernel is enough: what differs from the `virt` machine is small.
       - name: Cache the Raspberry Pi 4 emulator
         if: matrix.profile == 'release'
+        id: pi-qemu
         uses: actions/cache@v5
         with:
-          path: target/pi
+          path: |
+            target/pi/qemu-system-aarch64
+            target/pi/installed
           key: pi-qemu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/install-pi-qemu.sh') }}
-      - name: Install what the emulator needs
-        if: matrix.profile == 'release'
+      - name: Install what building the emulator needs
+        if: matrix.profile == 'release' && steps.pi-qemu.outputs.cache-hit != 'true'
         run: |
           sudo apt-get install -y --no-install-recommends ninja-build python3-venv pkg-config \
             flex bison libglib2.0-dev libpixman-1-dev libfdt-dev

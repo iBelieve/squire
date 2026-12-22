@@ -14,3 +14,4 @@ pub mod devicetree;
 pub mod machine;
 pub mod paging;
 pub mod ranges;
+pub mod terminal;

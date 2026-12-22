@@ -1,30 +1,25 @@
 #!/usr/bin/env bash
-# Boot the kernel and the boot image that run in QEMU's `virt` machine on
-# its Raspberry Pi 4 too, with the device tree of the real board, and check
-# the serial output. The Raspberry Pi has its RAM, UART and interrupt
-# controller elsewhere, no virtio devices, and firmware that cannot power
-# it off. Init must follow system/boot.graph to its end, with the serial
-# driver and the services that need no device running, and the timer must
-# tick. The shell needs a disk and a network card so far, so it does not
-# start.
+# Make an SD card for a Raspberry Pi 4 (tools/make-pi-card.sh) and boot
+# what is on it in QEMU's Raspberry Pi 4, with the device tree of the real
+# board. It is the same kernel and boot image that run in QEMU's `virt`
+# machine, but the Raspberry Pi has its RAM, UART and interrupt controller
+# elsewhere, no virtio devices, a screen, and firmware that cannot power it
+# off. (QEMU does not run the real firmware: it loads the files itself and
+# answers the kernel's requests for a framebuffer.) Init must follow
+# system/boot.graph to its end, with the serial driver and the services
+# that need no device running, and the timer must tick; and the screen must
+# show the same lines as the serial console. The shell needs a disk and a
+# network card so far, so it does not start.
 #
-#   tools/pi-test.sh [--debug]
+#   tools/pi-test.sh
 #
 # Environment:
-#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 120;
-#                        600 with --debug)
+#   SQUIRE_TEST_TIMEOUT  seconds before giving up on QEMU (default: 120)
 #   SQUIRE_TEST_LOG      where to keep the serial log (default: a temp file)
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-profile=release
-cargo_args=(build --release)
 timeout_s="${SQUIRE_TEST_TIMEOUT:-120}"
-if [[ "${1:-}" == "--debug" ]]; then
-    profile=debug
-    cargo_args=(build)
-    timeout_s="${SQUIRE_TEST_TIMEOUT:-600}"
-fi
 log="${SQUIRE_TEST_LOG:-$(mktemp -t squire-pi.XXXXXX)}"
 
 fail() {
@@ -35,20 +30,24 @@ fail() {
 }
 
 "$root/tools/install-pi-qemu.sh"
-(cd "$root/kernel" && cargo "${cargo_args[@]}")
-target_dir=$(cd "$root/kernel" && cargo metadata --format-version 1 --no-deps |
-    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-kernel="$target_dir/aarch64-unknown-none/$profile/squire-kernel"
-host="$(rustc -vV | sed -n 's/^host: //p')"
-"$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy" -O binary "$kernel" "$kernel.bin"
-boot_image=$("$root/tools/build-image.sh")
+card=$("$root/tools/make-pi-card.sh" | tail -n 1)
+
+work="$(mktemp -d -t squire-pi.XXXXXX)"
+qemu=
+cleanup() {
+    [[ -n "$qemu" ]] && kill "$qemu" 2>/dev/null
+    rm -rf "$work"
+}
+trap cleanup EXIT
+mcopy -i "$card@@1M" ::/kernel8.img ::/squire.img ::/bcm2711-rpi-4-b.dtb "$work/"
 
 : >"$log"
 "$root/target/pi/qemu-system-aarch64" -machine raspi4b -display none -monitor none \
-    -dtb "$root/target/pi/bcm2711-rpi-4-b.dtb" -kernel "$kernel.bin" -initrd "$boot_image" \
-    -append "test-exit-after=2" -serial "file:$log" </dev/null &
+    -global bcm2835-fb.xres=1920 -global bcm2835-fb.yres=1080 \
+    -dtb "$work/bcm2711-rpi-4-b.dtb" -kernel "$work/kernel8.img" -initrd "$work/squire.img" \
+    -append "test-exit-after=2" -serial "file:$log" \
+    -qmp "unix:$work/qmp.sock,server=on,wait=off" </dev/null &
 qemu=$!
-trap 'kill "$qemu" 2>/dev/null || true' EXIT
 
 # The kernel cannot power the machine off, so it halts, and this stops QEMU.
 finished="test run complete, powering off"
@@ -65,10 +64,19 @@ grep -qF "$finished" "$log" || fail "not done after $timeout_s seconds"
 for line in \
     "memory: 0x0\.\.0x3c000000 \(960 MiB\)" \
     "memory: 0x40000000\.\.0x80000000 \(1024 MiB\)" \
+    "screen: 120 columns, 33 rows" \
     "\[pl011\] PL011 driver ready" \
     "\[init\] started todo .*" \
     "ran 2s after init \((1[0-9]|20)[0-9] timer interrupts, [0-9]+ preemptions\)"; do
     # A busy host can make QEMU skip some of the 100 interrupts a second.
     grep -qxE -- "$line"$'\r?' "$log" || fail "missing from the log: $line"
 done
+
+# The end of the log, in lines of the screen's width; its last line is empty.
+tr -d '\r' <"$log" | fold -w 120 | sed 's/ *$//' | tail -n 32 >"$work/expected"
+echo >>"$work/expected"
+# The kernel prints to the serial console first, so give it a moment.
+sleep 1
+"$root/tools/read-screen.py" "$work/qmp.sock" >"$work/screen" || fail "could not read the screen"
+diff "$work/expected" "$work/screen" >&2 || fail "the screen (>) does not show the end of the log (<)"
 echo "PASS: booted on an emulated Raspberry Pi 4 (serial log: $log)"

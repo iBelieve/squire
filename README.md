@@ -260,6 +260,7 @@ SQUIRE_CMDLINE="-- system/demos.graph system/boot.graph" cargo run --release   #
 tools/check.sh            # everything CI runs: fmt, clippy, unit tests, Miri, cargo-deny, ShellCheck, QEMU boot test
 tools/qemu-test.sh        # just the QEMU end-to-end boot test
 tools/pi-test.sh          # just the boot test on an emulated Raspberry Pi 4
+tools/make-pi-card.sh     # an SD card image for a real Raspberry Pi 4
 tools/build-image.sh      # just the boot image (target/squire/boot.img) and a fresh disk
 tools/build-image.sh --wire   # the same, writing system/boot.graph again after a change to a service
 ```
