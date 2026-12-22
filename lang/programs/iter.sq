@@ -247,8 +247,9 @@ print(await early())
 // A list cannot change while an Iter walks it.
 var xs = [1, 2, 3]
 print(xs.iter().map(fn(x) { x + 1 }).to_list())
+fn grow(x: Int) { xs.push(x) }
 for x in xs.iter() {
-    xs.push(x)
+    grow(x)
 }
 ---
 // An error in a closure of a chain stops it.
@@ -268,9 +269,10 @@ for (i, s) in (1..10).rev().zip(["x", "y"]) {
 ---
 // rev walks a list where it is: it cannot change meanwhile.
 var xs = [1, 2, 3]
+fn shrink() { let _ = xs.pop() }
 for x in xs.rev() {
     print(x)
-    let _ = xs.pop()
+    shrink()
 }
 ---
 // The prelude's functions can be redefined: count uses this iter.
@@ -330,3 +332,89 @@ fn work(tag: Str) -> Int {
     named + [1, 2].iter().map(fn(x) { x * 2 }).sum()
 }
 print(await at_once([fn() { await work("a") }, fn() { await work("b") }]))
+---
+// Bytes, one at a time.
+let b = bytes("héllo")
+print(b.iter().to_list(), b.iter().count(), bytes(0).iter().count())
+print(b.iter().map(fn(x) { u32(x) }).to_list(), b.iter().filter(fn(x) { x > 127 }).count())
+// A loop goes through the bytes as they were when it started.
+var grows = bytes([u8(1), 2])
+for x in grows.iter() {
+    grows.push(x)
+}
+print(grows)
+for part in grows.chunks(3) {
+    print(part)
+    grows[1] = 9
+    let _ = grows.pop()
+}
+print(grows)
+---
+// Chunks: of Bytes as Bytes, of any Iter as lists; the last may be short.
+let b = bytes("abcdefg")
+for part in b.chunks(3) {
+    print(part, part.utf8())
+}
+print(b.chunks(7).count(), b.chunks(100).to_list(), bytes(0).chunks(4).count())
+print((0..7).iter().chunks(3).to_list(), (0..6).iter().chunks(3).to_list())
+print([].iter().chunks(2).map(fn(c) { c.len() }).sum())
+for part in b.iter().map(fn(x) { u32(x) }).chunks(2) {
+    print(part)
+}
+// Many chunks of many bytes: each costs what it copies.
+print(bytes(262144).chunks(16).count())
+// Each chunk is new: what is done to one stays there.
+var kept = []
+for part in ["a", "b", "c"].iter().chunks(2) {
+    kept.push(part)
+}
+print(kept)
+// Leaving early.
+for (i, part) in (0..1000000).iter().chunks(2).enumerate() {
+    if i == 2 {
+        print(part)
+        break
+    }
+}
+---
+// A chunk's items may come from code that suspends.
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n * 10
+}
+print(await (0..5).iter().map(fn(x) { await slow(x) }).chunks(2).to_list())
+---
+print(bytes(3).chunks(0).count())
+---
+let size = -2
+print([1].iter().chunks(size).to_list())
+---
+// A built-in function passed by its name, as a function of the program is.
+print(bytes("ab").iter().map(u32).to_list(), [1, 2].iter().map(str).to_list())
+print([97, 98].iter().map(char).to_list(), "héy".chars().map(int).to_list())
+print([3, 9, 4].iter().reduce(0, max), [3, 9, 4].iter().reduce(100, min))
+[1, 2].iter().map(print).count()
+fn twice<T>(x: T, f: fn(T) -> T) -> T {
+    await f(await f(x))
+}
+fn show(f: fn(Int) -> Str) {
+    print(await f(7))
+    print(f)
+}
+print(twice(-3, int))
+show(str)
+for values in bytes([u8(1), 2, 3]).iter().map(u32).chunks(2) {
+    print(values)
+}
+// A parameter or a loop's variable may have such a name: then it is that.
+fn total(int: Int, u32: fn(Int) -> Int) -> Int {
+    print("{max(int, await [1].iter().map(u32).sum())}")
+    await [int].iter().map(u32).sum() + min(int, 100)
+}
+print(total(5, fn(str) { max(str, 3) + 1 }))
+for str in 0..2 {
+    print(max(str, 1), [str].iter().map(fn(x) { max(x, str) }).to_list())
+}
+print([4].iter().map(str).to_list())
+---
+print([1, 300].iter().map(u8).to_list())

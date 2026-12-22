@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! program  = { stmt (NEWLINE | ";") }
-//! stmt     = ("let" | "var") NAME [":" type] "=" expr
+//! stmt     = ["pub"] item | ...                       (pub: in a package's modules)
+//! item     = ("let" | "var") NAME [":" type] "=" expr
 //!          | "let" tuple "=" expr                      (tuple: "(" unpack "," unpack {"," unpack} ")",
 //!                                                       unpack: NAME | "_" | tuple)
 //!          | "fn" [TYPE [tparams] "."] NAME [tparams]
@@ -10,7 +11,7 @@
 //!                                                     first, else a static function)
 //!          | "record" NAME "{" {NAME ":" type ","} "}"
 //!          | ("class" | "resource") NAME "{" {["let" | "var"] NAME ":" type ","} "}"
-//!          | "enum" NAME "{" {NAME ["(" type ")"] ","} "}"
+//!          | "enum" NAME "{" {NAME ["(" type ")" | "{" {NAME ":" type ","} "}"] ","} "}"
 //!          | "trait" NAME "{" {method [block] ","} "}"
 //!          | "impl" [tparams] NAME "for" TYPE ["<" NAME {"," NAME} ">"] "{" {method block ","} "}"
 //!          | "return" [expr] | "yield" expr | "break" | "continue"
@@ -29,6 +30,7 @@
 //!          | "match" expr "{" {pattern "=>" expr ","} "}"
 //! pattern  = "_" | NAME | ["-"] INT | STRING | "true" | "false" | CASE ["(" pattern ")"]
 //!          | "(" pattern "," pattern {"," pattern} ")"
+//!          | NAME "{" {NAME [":" pattern] ","} [".."] "}"
 //! tparams  = "<" NAME [":" NAME {"+" NAME}] {"," NAME [":" NAME {"+" NAME}]} ">"
 //! method   = "fn" NAME [tparams] "(" "self" {"," NAME ":" type} ")" ["->" type]
 //! ```
@@ -47,10 +49,11 @@
 //! `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`.
 
 use crate::ast::{
-    Arm, At, BinOp, Block, Expr, FnDef, ImplDef, Mutable, Param, Pattern, Piece, Stmt, StmtKind, Target,
-    TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
+    Arm, At, BinOp, Block, Expr, FieldsPattern, FnDef, Holds, ImplDef, Mutable, Param, Pattern, Piece, Stmt,
+    StmtKind, Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
-use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex};
+use crate::lexer::{self, Pos, SyntaxError, Tok, Token, lex, lex_from};
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 /// How deeply expressions and blocks may nest, so that parsing (and
@@ -59,13 +62,21 @@ pub const MAX_NESTING: u32 = 64;
 
 /// Parse `source` as a program: a block without the braces.
 pub fn parse(source: &str) -> Result<Block, SyntaxError> {
-    let tokens = lex(source)?;
+    parse_file(source, 1, false)
+}
+
+/// Parse a file of a package, its first line being number `line` in the
+/// whole program. If others can use what it defines (`shared`), it marks
+/// that `pub`.
+pub fn parse_file(source: &str, line: u32, shared: bool) -> Result<Block, SyntaxError> {
     let mut parser = Parser {
         source,
-        tokens,
+        tokens: lex_from(source, line)?,
         at: 0,
         nesting: 0,
         no_record: false,
+        locals: Vec::new(),
+        shared,
     };
     let block = parser.stmts(&Tok::Eof)?;
     parser.expect(&Tok::Eof)?;
@@ -80,6 +91,11 @@ struct Parser<'a> {
     /// Whether `Name {` starts a block, not a record: in the condition of
     /// an `if` or `while`, what a `for` loops over, what a `match` matches.
     no_record: bool,
+    /// The parameters and loop variables whose code this is: the only
+    /// names that may hide a built-in function's (see [`builtin_value`]).
+    locals: Vec<Rc<str>>,
+    /// Whether other files can use what this one marks `pub`.
+    shared: bool,
 }
 
 type Parsed<T> = Result<T, SyntaxError>;
@@ -170,6 +186,17 @@ impl Parser<'_> {
         }
     }
 
+    /// The name of a value, which code has to be able to use: before a
+    /// colon a keyword reads as a name, but that is for fields.
+    fn value_name(&mut self) -> Parsed<Rc<str>> {
+        match self.peek() {
+            Tok::Ident(name) if lexer::keyword(name).is_some() => {
+                Err(self.error(format!("{name} is a keyword, so only a field can have that name")))
+            }
+            _ => self.name(),
+        }
+    }
+
     fn nest(&mut self) -> Parsed<()> {
         self.nesting += 1;
         if self.nesting > MAX_NESTING {
@@ -206,20 +233,56 @@ impl Parser<'_> {
 
     fn stmt(&mut self) -> Parsed<Stmt> {
         let pos = self.pos();
+        let public = *self.peek() == Tok::Pub;
+        if public {
+            self.public()?;
+        }
         let kind = self.stmt_kind()?;
         // The line of its last token.
         let end = self.tokens[self.at.saturating_sub(1)].line.max(pos.line);
-        Ok(Stmt { pos, end, kind })
+        Ok(Stmt {
+            pos,
+            end,
+            public,
+            kind,
+        })
+    }
+
+    /// `pub`, before what a module lets other files use.
+    fn public(&mut self) -> Parsed<()> {
+        if !self.shared {
+            return Err(self.wrong(
+                "pub marks what other files can use, and none can use this one's: it is for the modules of a package, and a library's lib.sq".into(),
+            ));
+        }
+        if self.nesting > 0 {
+            return Err(self.wrong("pub is for what is defined at the top level".into()));
+        }
+        self.next();
+        match self.peek() {
+            Tok::Var => Err(self.wrong(
+                "a var is its module's to change: give others a pub function that reads or changes it".into(),
+            )),
+            Tok::Let if self.takes_apart(self.at + 1) => {
+                Err(self.wrong("pub goes with one name: pub let x = ...".into()))
+            }
+            Tok::Impl => {
+                Err(self
+                    .wrong("an impl's methods can be called wherever the type is: it takes no pub".into()))
+            }
+            Tok::Let | Tok::Fn | Tok::Record | Tok::Class | Tok::Resource | Tok::Enum | Tok::Trait => Ok(()),
+            _ => Err(self.unexpected("what pub marks: fn, let, record, class, resource, enum or trait")),
+        }
     }
 
     fn stmt_kind(&mut self) -> Parsed<StmtKind> {
         match self.peek() {
             Tok::Let | Tok::Var => {
                 let mutable = Mutable(self.next() == Tok::Var);
-                if *self.peek() == Tok::LParen {
+                if self.takes_apart(self.at) {
                     if mutable.0 {
                         return Err(self.error(
-                            "var cannot take a tuple apart: let (a, b) = ..., then var x = a".into(),
+                            "var takes nothing apart: let (a, b) = ... or let Point { x, y } = ..., then var c = a".into(),
                         ));
                     }
                     let pattern = self.unpack()?;
@@ -227,7 +290,7 @@ impl Parser<'_> {
                     self.skip_newlines();
                     return Ok(StmtKind::Unpack(pattern, self.expr()?));
                 }
-                let name = self.name()?;
+                let name = self.value_name()?;
                 let ty = if self.eat(&Tok::Colon) {
                     Some(self.ty()?)
                 } else {
@@ -240,12 +303,16 @@ impl Parser<'_> {
             Tok::Record | Tok::Class | Tok::Resource | Tok::Enum => Ok(StmtKind::Type(self.type_def()?)),
             Tok::Trait => Ok(StmtKind::Trait(self.trait_def()?)),
             Tok::Impl => Ok(StmtKind::Impl(self.impl_def()?)),
+            Tok::Provide | Tok::Interface if self.shared => Err(self.error(
+                "what a package provides is in its main.sq: call this file's functions from a provide block there".into(),
+            )),
             Tok::Provide | Tok::Interface => Err(self.error(
                 "a provide or interface block goes at the top level of a file that starts with a package line, like `package squire:todo@0.1.0`".into(),
             )),
             Tok::Use => Err(self.error(
                 "a use line goes at the top of a file, before any code, and only in a file built as a component (squire-mkimage builds it; the REPL cannot use a service yet)".into(),
             )),
+            Tok::Pub => Err(self.wrong("pub is for what is defined at the top level".into())),
             Tok::Fn if matches!(self.tokens[self.at + 1].tok, Tok::Ident(_)) => {
                 Ok(StmtKind::Fn(self.function()?))
             }
@@ -324,6 +391,7 @@ impl Parser<'_> {
         let mut names: Vec<Rc<str>> = Vec::new();
         let mut fields = Vec::new();
         let mut cases = Vec::new();
+        let mut defaults = Vec::new();
         self.items(&Tok::RBrace, |p| {
             if record && !class && *p.peek() == Tok::Var {
                 return Err(p.error(format!(
@@ -342,18 +410,36 @@ impl Parser<'_> {
             names.push(item.clone());
             if record {
                 p.expect(&Tok::Colon)?;
-                fields.push((item, p.ty()?, Mutable(mutable)));
+                fields.push((item.clone(), p.ty()?, Mutable(mutable)));
+                if p.eat(&Tok::Assign) {
+                    defaults.push((item, p.expr()?));
+                }
             } else if p.eat(&Tok::LParen) {
                 let ty = p.ty()?;
                 if *p.peek() == Tok::Comma {
                     return Err(p.error(format!(
-                        "a case holds one value: give {item} a record, like {item}({item}Info)"
+                        "a case holds one value in ( ): name several, like {item} {{ a: Int, b: Str }}"
                     )));
                 }
                 p.expect(&Tok::RParen)?;
-                cases.push((item, Some(ty)));
+                cases.push((item, Holds::One(ty)));
+            } else if p.eat(&Tok::LBrace) {
+                let mut fields: Vec<(Rc<str>, TypeExpr)> = Vec::new();
+                p.items(&Tok::RBrace, |p| {
+                    let field = p.name()?;
+                    if fields.iter().any(|(f, _)| *f == field) {
+                        return Err(p.error(format!("{item} has two fields named {field}")));
+                    }
+                    p.expect(&Tok::Colon)?;
+                    fields.push((field, p.ty()?));
+                    Ok(())
+                })?;
+                if fields.is_empty() {
+                    return Err(p.wrong(format!("{item} has no fields: write just {item}")));
+                }
+                cases.push((item, Holds::Fields(fields)));
             } else {
-                cases.push((item, None));
+                cases.push((item, Holds::Nothing));
             }
             Ok(())
         })?;
@@ -371,6 +457,7 @@ impl Parser<'_> {
             } else {
                 TypeBody::Enum(cases)
             },
+            defaults,
             source: self.source[start..end].into(),
             pos,
         }))
@@ -474,7 +561,7 @@ impl Parser<'_> {
         }
         let params = self.params(receiver.is_some(), false, name.is_some())?;
         let ret = self.ret()?;
-        let body = self.block()?;
+        let body = self.block_with(params.iter().map(|p| &p.name))?;
         // The closing brace is one byte.
         let end = self.tokens[self.at - 1].pos + 1;
         Ok(Rc::new(FnDef {
@@ -487,6 +574,7 @@ impl Parser<'_> {
             body,
             source: self.source[start..end].into(),
             pos,
+            builtin: None,
         }))
     }
 
@@ -506,7 +594,7 @@ impl Parser<'_> {
             if own && !named {
                 return Err(self.error("only named functions take own parameters".into()));
             }
-            let name = self.name()?;
+            let name = self.value_name()?;
             if params.iter().any(|p| p.name == name) {
                 return Err(self.error(format!("two parameters named {name}")));
             }
@@ -708,7 +796,7 @@ impl Parser<'_> {
         // is Nil.
         let ret = self.ret()?.or(Some(TypeExpr::Named("Nil".into(), Vec::new())));
         let body = if need_body || *self.peek() == Tok::LBrace {
-            Some(self.block()?)
+            Some(self.block_with(params.iter().map(|p| &p.name))?)
         } else {
             None
         };
@@ -728,6 +816,7 @@ impl Parser<'_> {
                 body: body.unwrap_or_default(),
                 source: self.source[start..end].trim_end().into(),
                 pos,
+                builtin: None,
             }),
             has_body,
         ))
@@ -895,7 +984,11 @@ impl Parser<'_> {
         let no_record = std::mem::replace(&mut self.no_record, false);
         let mut args = Vec::new();
         while self.peek() != end {
-            args.push(self.expr()?);
+            let arg = self.expr()?;
+            args.push(match &arg.node {
+                Expr::Var(name) if !self.locals.contains(name) => builtin_value(arg),
+                _ => arg,
+            });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -903,6 +996,15 @@ impl Parser<'_> {
         self.expect(end)?;
         self.no_record = no_record;
         Ok(args)
+    }
+
+    /// A block whose code has the parameters or loop variable `names`.
+    fn block_with<'n>(&mut self, names: impl IntoIterator<Item = &'n Rc<str>>) -> Parsed<Block> {
+        let outer = self.locals.len();
+        self.locals.extend(names.into_iter().cloned());
+        let block = self.block();
+        self.locals.truncate(outer);
+        block
     }
 
     /// An expression where `Name {` starts a block, not a record.
@@ -1044,9 +1146,9 @@ impl Parser<'_> {
                 if awaited {
                     self.next();
                 }
-                let unpack = match self.peek() {
-                    Tok::LParen => Some(self.unpack()?),
-                    _ => None,
+                let unpack = match self.takes_apart(self.at) {
+                    true => Some(self.unpack()?),
+                    false => None,
                 };
                 let name: Rc<str> = match unpack {
                     // A name no program can write.
@@ -1058,13 +1160,14 @@ impl Parser<'_> {
                 if awaited {
                     iter = At::new(iter.pos, Expr::Await(Box::new(iter)));
                 }
-                let mut body = self.block()?;
+                let mut body = self.block_with([&name])?;
                 if let Some(pattern) = unpack {
                     body.stmts.insert(
                         0,
                         Stmt {
                             pos,
                             end: pos.line,
+                            public: false,
                             kind: StmtKind::Unpack(pattern, At::new(pos, Expr::Var(name.clone()))),
                         },
                     );
@@ -1104,7 +1207,7 @@ impl Parser<'_> {
             fields.push((field, value));
             Ok(())
         })?;
-        Ok(At::new(pos, Expr::Record(name, fields, base)))
+        Ok(At::new(pos, Expr::Record(name, fields, base, OnceCell::new())))
     }
 
     /// `match x { pattern => value, ... }`, at `match`.
@@ -1134,19 +1237,15 @@ impl Parser<'_> {
         let pattern = match self.next() {
             Tok::Ident(name) if &*name == "_" => Pattern::Any,
             Tok::Ident(name) if name.starts_with(|c: char| c.is_ascii_uppercase()) => {
-                if *self.peek() == Tok::LBrace {
-                    return Err(self.error(
-                        "patterns cannot look into records yet: name it instead, like Some(c), and use c.field".into(),
-                    ));
-                }
-                let inner = if self.eat(&Tok::LParen) {
+                if self.eat(&Tok::LBrace) {
+                    Pattern::Fields(self.fields_pattern(name)?)
+                } else if self.eat(&Tok::LParen) {
                     let inner = self.pattern()?;
                     self.expect(&Tok::RParen)?;
-                    Some(Box::new(inner))
+                    Pattern::Case(name, Some(Box::new(inner)))
                 } else {
-                    None
-                };
-                Pattern::Case(name, inner)
+                    Pattern::Case(name, None)
+                }
             }
             Tok::Ident(name) => Pattern::Bind(name),
             Tok::Int(n) => Pattern::Int(n.into()),
@@ -1173,21 +1272,64 @@ impl Parser<'_> {
                 if tok != Tok::Eof {
                     self.at -= 1;
                 }
-                return Err(self.unexpected("a pattern (a case like Some(x), a value, a name, a tuple or _)"));
+                return Err(self.unexpected("a pattern (a case like Some(x), a record like Point { x, y }, a value, a name, a tuple or _)"));
             }
         };
         self.nesting -= 1;
         Ok(pattern)
     }
 
-    /// `(a, _, (b, c))`, at `(`: what `let` and `for` take a tuple apart
-    /// into. Only names and `_`, so it fits any tuple of its shape.
+    /// A pattern's fields, after `Name {`.
+    fn fields_pattern(&mut self, name: Rc<str>) -> Parsed<FieldsPattern> {
+        let mut fields: Vec<(Rc<str>, Pattern)> = Vec::new();
+        let mut rest = false;
+        self.items(&Tok::RBrace, |p| {
+            if rest {
+                return Err(p.error(".. comes last in a pattern".into()));
+            }
+            if p.eat(&Tok::DotDot) {
+                rest = true;
+                return Ok(());
+            }
+            let field = p.name()?;
+            if fields.iter().any(|(f, _)| *f == field) {
+                return Err(p.error(format!("{field} is matched twice")));
+            }
+            // `Point { x, y }` is `Point { x: x, y: y }`.
+            let pattern = if p.eat(&Tok::Colon) {
+                p.skip_newlines();
+                p.pattern()?
+            } else {
+                Pattern::Bind(field.clone())
+            };
+            fields.push((field, pattern));
+            Ok(())
+        })?;
+        Ok(FieldsPattern { name, fields, rest })
+    }
+
+    /// Whether the token at `at`, after a `let` or `for`, starts a pattern,
+    /// not a name.
+    fn takes_apart(&self, at: usize) -> bool {
+        match &self.tokens[at].tok {
+            Tok::LParen => true,
+            Tok::Ident(name) if name.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                matches!(self.tokens[at + 1].tok, Tok::LBrace | Tok::LParen)
+            }
+            _ => false,
+        }
+    }
+
+    /// `(a, _, (b, c))` or `Point { x, y: _ }`: what `let` and `for` take a
+    /// tuple or a record apart into. Only names and `_`, so it always fits
+    /// (the checker sees that a name with fields is a record's, not a case's).
     fn unpack(&mut self) -> Parsed<Pattern> {
         let pattern = self.pattern()?;
         fn check(p: &Pattern) -> bool {
             match p {
                 Pattern::Any | Pattern::Bind(_) => true,
                 Pattern::Tuple(parts) => parts.iter().all(check),
+                Pattern::Fields(pattern) => pattern.fields.iter().all(|(_, p)| check(p)),
                 _ => false,
             }
         }
@@ -1196,15 +1338,14 @@ impl Parser<'_> {
         if let Some(twice) = names.windows(2).find(|w| w[0] == w[1]) {
             return Err(self.wrong(format!("{} is named twice", twice[0])));
         }
-        if names.is_empty() {
+        if !check(&pattern) {
             return Err(self.wrong(
-                "this takes a tuple apart into no names: use the value as it is (drop(x) ends a resource)"
-                    .into(),
+                "let and for take a tuple or a record apart into names and _, like (a, _) or Point { x, y }: match on it to look at its parts".into(),
             ));
         }
-        if !matches!(pattern, Pattern::Tuple(_)) || !check(&pattern) {
+        if names.is_empty() {
             return Err(self.wrong(
-                "let and for take a tuple apart into names and _, like (a, _); match on it to look at its parts".into(),
+                "this takes a value apart into no names: use it as it is (drop(x) ends a resource)".into(),
             ));
         }
         Ok(pattern)
@@ -1248,6 +1389,8 @@ impl Parser<'_> {
                         at: 0,
                         nesting: self.nesting,
                         no_record: false,
+                        locals: self.locals.clone(),
+                        shared: false,
                     };
                     // The string is closed: more lines cannot finish its code.
                     let complete = |e: SyntaxError| SyntaxError {
@@ -1289,6 +1432,55 @@ impl Parser<'_> {
             Expr::If(Box::new(cond), then, Some(Box::new(otherwise))),
         ))
     }
+}
+
+/// The argument `expr`, where the name of a built-in function is a
+/// function that calls it: `u32` in `xs.iter().map(u32)` is
+/// `fn(x) { u32(x) }`, which the checker, the interpreter and the compiler
+/// then take as any other. Only a parameter or a loop's variable can have
+/// a built-in function's name too ([`Parser::locals`]), and `expr` is not
+/// one.
+fn builtin_value(expr: At<Expr>) -> At<Expr> {
+    let Expr::Var(name) = &expr.node else {
+        return expr;
+    };
+    let Some(arity) = crate::builtins::arity_as_value(name) else {
+        return expr;
+    };
+    let (pos, name) = (expr.pos, name.clone());
+    // Names no program can write, so they hide none of its own.
+    let params: Vec<Rc<str>> = (0..arity).map(|i| format!("{name} {i}").into()).collect();
+    let var = |name: &Rc<str>| At::new(pos, Expr::Var(name.clone()));
+    let call = Expr::Call(
+        Box::new(var(&name)),
+        params.iter().map(var).collect(),
+        Default::default(),
+    );
+    let params = params.into_iter().map(|name| Param {
+        name,
+        ty: None,
+        own: false,
+    });
+    let def = FnDef {
+        name: None,
+        receiver: None,
+        generics: Vec::new(),
+        bounds: Vec::new(),
+        params: params.collect(),
+        ret: None,
+        body: Block {
+            stmts: vec![Stmt {
+                pos,
+                end: pos.line,
+                public: false,
+                kind: StmtKind::Expr(At::new(pos, call)),
+            }],
+        },
+        source: name.clone(),
+        pos,
+        builtin: Some(name),
+    };
+    At::new(pos, Expr::Fn(Rc::new(def)))
 }
 
 #[cfg(test)]
@@ -1373,7 +1565,7 @@ mod tests {
         );
         assert_eq!(
             error("enum V { A(Int, Int) }"),
-            "line 1: a case holds one value: give A a record, like A(AInfo)"
+            "line 1: a case holds one value in ( ): name several, like A { a: Int, b: Str }"
         );
         assert_eq!(error("\"{1 2}\""), "line 1: expected } in the string, found 2");
     }

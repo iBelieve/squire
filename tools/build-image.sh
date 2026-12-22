@@ -10,8 +10,8 @@
 #   tools/build-image.sh [--wire] [out.img [PATH=FILE...]]
 #
 # The image's services are wired here: tools/mkimage works out each link of
-# system/boot.graph, which init follows at boot, from system/init.graph,
-# services/*/service and what the components import and export. That file
+# system/boot.graph, which init follows at boot, from system/init.sqd,
+# services/*/service.sqd and what the components import and export. That file
 # is checked in, so that a change shows every link it changes; the build
 # fails if it is out of date, and with --wire writes it again.
 #
@@ -49,15 +49,12 @@ mkdir -p "$(dirname "$out")"
 # the folder decides what a component may use (tools/mkimage/src/wiring.rs).
 components=(
     init=system/init.wasm
-    pl011=services/shell/drivers/pl011.wasm
-    virtio-net=services/network/drivers/virtio-net.wasm
     netstack=services/network/netstack.wasm
     egress=services/network/egress.wasm
     fetch=apps/fetch.wasm
     lang=services/language/lang.wasm
     shell=services/shell/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
-    virtio-blk=services/storage/drivers/virtio-blk.wasm
     store=services/storage/store.wasm
     wasi-adapter=system/wasi.wasm
 )
@@ -115,11 +112,14 @@ squire_files=(
     apps/ping.wasm=apps/ping.sq
     apps/pong.wasm=components/pong.sq
     services/random/drivers/virtio-rng.wasm=drivers/virtio-rng.sq
+    services/network/drivers/virtio-net.wasm=drivers/virtio-net.sq
+    services/storage/drivers/virtio-blk.wasm=drivers/virtio-blk.sq
+    services/shell/drivers/pl011.wasm=drivers/pl011.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
-"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.graph" \
+"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.sqd" \
     "$root/services" "$root/system/boot.graph" "${files[@]}" >&2
 if [[ ! -d tools/js/node_modules ]]; then
     npm ci --prefix tools/js --ignore-scripts --no-audit --no-fund >&2

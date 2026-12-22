@@ -44,8 +44,9 @@
 //! The caller imports an interface; [`Links::link`] defines each function in
 //! it, in the caller's [`Linker`], as a call to the function of the same
 //! name that the callee exports. Values are passed through as they are (the
-//! canonical ABI copies them out of the caller and into the callee), except
-//! resources: a resource handle belongs to one store, so the callee's
+//! canonical ABI copies them out of the caller and into the callee; a list
+//! of numbers is copied as one block of memory each time, as strings are),
+//! except resources: a resource handle belongs to one store, so the callee's
 //! resources are held here, and the caller gets a handle of a host resource
 //! type standing in for each.
 //!
@@ -802,7 +803,9 @@ async fn call_with_resources<T: 'static, U: Send + 'static>(
             Ok(())
         })
     })?;
-    results.clone_from_slice(&returned);
+    for (result, returned) in results.iter_mut().zip(returned) {
+        *result = returned;
+    }
     Ok(())
 }
 
@@ -960,6 +963,7 @@ fn for_each_resource(values: &mut [Val], f: &mut dyn FnMut(&mut ResourceAny) -> 
             | Val::Float64(_)
             | Val::Char(_)
             | Val::String(_)
+            | Val::PackedList(_)
             | Val::Variant(_, None)
             | Val::Enum(_)
             | Val::Option(None)

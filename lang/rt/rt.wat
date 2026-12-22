@@ -158,10 +158,29 @@
 
   ;; Strings and linear memory.
 
+  ;; WebAssembly has no instruction that copies between an array and linear
+  ;; memory, so these two loop. They go eight bytes at a time, which halves
+  ;; the time: one memory access, one bounds check of it and one epoch
+  ;; check for eight.
+
   ;; A string of the `len` bytes at `ptr`.
   (func $from_mem (param $ptr i32) (param $len i32) (result (ref null $bytes))
-    (local $s (ref null $bytes)) (local $i i32)
+    (local $s (ref null $bytes)) (local $i i32) (local $word i64)
     (local.set $s (array.new_default $bytes (local.get $len)))
+    (block $rest
+      (loop $next
+        (br_if $rest (i32.lt_u (i32.sub (local.get $len) (local.get $i)) (i32.const 8)))
+        (local.set $word (i64.load align=1 (i32.add (local.get $ptr) (local.get $i))))
+        (array.set $bytes (local.get $s) (local.get $i) (i32.wrap_i64 (local.get $word)))
+        (array.set $bytes (local.get $s) (i32.add (local.get $i) (i32.const 1)) (i32.wrap_i64 (i64.shr_u (local.get $word) (i64.const 8))))
+        (array.set $bytes (local.get $s) (i32.add (local.get $i) (i32.const 2)) (i32.wrap_i64 (i64.shr_u (local.get $word) (i64.const 16))))
+        (array.set $bytes (local.get $s) (i32.add (local.get $i) (i32.const 3)) (i32.wrap_i64 (i64.shr_u (local.get $word) (i64.const 24))))
+        (array.set $bytes (local.get $s) (i32.add (local.get $i) (i32.const 4)) (i32.wrap_i64 (i64.shr_u (local.get $word) (i64.const 32))))
+        (array.set $bytes (local.get $s) (i32.add (local.get $i) (i32.const 5)) (i32.wrap_i64 (i64.shr_u (local.get $word) (i64.const 40))))
+        (array.set $bytes (local.get $s) (i32.add (local.get $i) (i32.const 6)) (i32.wrap_i64 (i64.shr_u (local.get $word) (i64.const 48))))
+        (array.set $bytes (local.get $s) (i32.add (local.get $i) (i32.const 7)) (i32.wrap_i64 (i64.shr_u (local.get $word) (i64.const 56))))
+        (local.set $i (i32.add (local.get $i) (i32.const 8)))
+        (br $next)))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
@@ -173,8 +192,31 @@
 
   ;; Copy the bytes of `s` to `ptr`.
   (func $to_mem (param $s (ref null $bytes)) (param $ptr i32)
-    (local $i i32) (local $len i32)
-    (local.set $len (array.len (local.get $s)))
+    (call $start_to_mem (local.get $s) (array.len (local.get $s)) (local.get $ptr)))
+
+  ;; Copy the first `len` bytes of `s` to `ptr`.
+  (func $start_to_mem (param $s (ref null $bytes)) (param $len i32) (param $ptr i32)
+    (local $i i32)
+    (block $rest
+      (loop $next
+        (br_if $rest (i32.lt_u (i32.sub (local.get $len) (local.get $i)) (i32.const 8)))
+        (i64.store align=1 (i32.add (local.get $ptr) (local.get $i)) (i64.or
+          (i64.or
+            (i64.or
+              (i64.extend_i32_u (array.get_u $bytes (local.get $s) (local.get $i)))
+              (i64.shl (i64.extend_i32_u (array.get_u $bytes (local.get $s) (i32.add (local.get $i) (i32.const 1)))) (i64.const 8)))
+            (i64.or
+              (i64.shl (i64.extend_i32_u (array.get_u $bytes (local.get $s) (i32.add (local.get $i) (i32.const 2)))) (i64.const 16))
+              (i64.shl (i64.extend_i32_u (array.get_u $bytes (local.get $s) (i32.add (local.get $i) (i32.const 3)))) (i64.const 24))))
+          (i64.or
+            (i64.or
+              (i64.shl (i64.extend_i32_u (array.get_u $bytes (local.get $s) (i32.add (local.get $i) (i32.const 4)))) (i64.const 32))
+              (i64.shl (i64.extend_i32_u (array.get_u $bytes (local.get $s) (i32.add (local.get $i) (i32.const 5)))) (i64.const 40)))
+            (i64.or
+              (i64.shl (i64.extend_i32_u (array.get_u $bytes (local.get $s) (i32.add (local.get $i) (i32.const 6)))) (i64.const 48))
+              (i64.shl (i64.extend_i32_u (array.get_u $bytes (local.get $s) (i32.add (local.get $i) (i32.const 7)))) (i64.const 56))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 8)))
+        (br $next)))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
@@ -257,17 +299,9 @@
 
   ;; A copy of `b` in memory, for its address (its length is its own).
   (func $bytes_to_mem (param $b (ref null $buf)) (result i32)
-    (local $ptr i32) (local $i i32) (local $len i32) (local $items (ref null $bytes))
-    (local.set $len (struct.get $buf $len (local.get $b)))
-    (local.set $items (struct.get $buf $items (local.get $b)))
-    (local.set $ptr (call $alloc (local.get $len)))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
-        (i32.store8 (i32.add (local.get $ptr) (local.get $i))
-          (array.get_u $bytes (local.get $items) (local.get $i)))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $next)))
+    (local $ptr i32)
+    (local.set $ptr (call $alloc (struct.get $buf $len (local.get $b))))
+    (call $start_to_mem (struct.get $buf $items (local.get $b)) (struct.get $buf $len (local.get $b)) (local.get $ptr))
     (local.get $ptr))
 
   ;; A WIT `char` lifted: `c`, if it is a character; or fail, as the
@@ -982,6 +1016,14 @@
         (br $next)))
     (local.get $out))
 
+  ;; A copy of the bytes, as an array of just their length.
+  (func $bytes_items (param $b (ref null $buf)) (result (ref null $bytes))
+    (local $out (ref null $bytes))
+    (local.set $out (array.new_default $bytes (struct.get $buf $len (local.get $b))))
+    (array.copy $bytes $bytes (local.get $out) (i32.const 0)
+      (struct.get $buf $items (local.get $b)) (i32.const 0) (struct.get $buf $len (local.get $b)))
+    (local.get $out))
+
   ;; `list(b)`: a List<U8>.
   (func $bytes_list (param $b (ref null $buf)) (result (ref null $list_int))
     (local $items (ref null $arr_int)) (local $i i32) (local $len i32)
@@ -1096,6 +1138,35 @@
     (array.copy $bytes $bytes (struct.get $buf $items (local.get $out)) (local.get $la)
       (struct.get $buf $items (local.get $b)) (i32.const 0) (local.get $lb))
     (local.get $out))
+
+  ;; Hashing, as the interpreter's `value::hash`: mix `x` into the hash
+  ;; `h`.
+  (func $hash_mix (param $h i64) (param $x i64) (result i64)
+    (local.set $h (i64.xor (local.get $h) (local.get $x)))
+    (local.set $h
+      (i64.mul
+        (i64.xor (local.get $h) (i64.shr_u (local.get $h) (i64.const 33)))
+        (i64.const 0xff51afd7ed558ccd)))
+    (local.set $h
+      (i64.mul
+        (i64.xor (local.get $h) (i64.shr_u (local.get $h) (i64.const 33)))
+        (i64.const 0xc4ceb9fe1a85ec53)))
+    (i64.xor (local.get $h) (i64.shr_u (local.get $h) (i64.const 33))))
+
+  ;; Mix the bytes of `s` into the hash `h`, and how many there are.
+  (func $hash_str (param $h i64) (param $s (ref null $bytes)) (result i64)
+    (local $i i32)
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (array.len (local.get $s))))
+        (local.set $h
+          (i64.mul
+            (i64.xor (local.get $h)
+              (i64.extend_i32_u (array.get_u $bytes (local.get $s) (local.get $i))))
+            (i64.const 0x100000001b3)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (call $hash_mix (local.get $h) (i64.extend_i32_u (array.len (local.get $s)))))
 
   ;; `a == b`: the same bytes.
   (func $bytes_eq (param $a (ref null $buf)) (param $b (ref null $buf)) (result i32)

@@ -1,5 +1,0 @@
-# The one way out to the network: TLS connections to the hosts a client was
-# allowed, by name. Each client has its own hosts, so it gets an egress
-# instance of its own. The network card's driver and the TCP/IP stack are
-# private: nothing but egress reaches them.
-provides egress per app

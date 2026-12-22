@@ -6,7 +6,10 @@
 //! too long and nesting too deep, which keep the REPL responsive and its
 //! stack bounded.
 
-use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp};
+use crate::ast::{
+    BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, Stmt, StmtKind, Target,
+    TypeBody, UnOp,
+};
 use crate::builtins;
 use crate::check::built_in_case;
 use crate::types::Width;
@@ -29,6 +32,15 @@ pub const MAX_STEPS: u64 = 10_000_000;
 /// frames take (1 MiB in Squire's engines, `crates/engine`). With 512 KiB,
 /// under QEMU, Winch's code fit 1,500 levels and Cranelift's not 1,000.
 pub const MAX_DEPTH: u32 = 1_000;
+
+/// The prelude's methods that change a Map in several steps. The step and
+/// depth limits stop them before they start or not at all: one stopped
+/// halfway would leave a Map that does not hold together, and a session
+/// goes on after an error.
+const WHOLE: &[&str] = &["Map.insert", "Map.remove", "Map.clear"];
+
+/// How much deeper than its call one of [`WHOLE`] may nest.
+const WHOLE_DEPTH: u32 = 50;
 
 /// The most output one input may print, in bytes.
 pub const MAX_OUTPUT: usize = 64 * 1024;
@@ -159,6 +171,8 @@ pub struct Types {
     /// The classes above that are resources.
     resources: HashSet<Rc<str>>,
     cases: HashMap<Rc<str>, Rc<str>>,
+    /// The named fields of the cases that have them.
+    case_fields: HashMap<Rc<str>, Rc<[Rc<str>]>>,
     traits: HashMap<Rc<str>, TraitDefaults>,
 }
 
@@ -183,6 +197,8 @@ pub struct Interp {
     pub max_steps: u64,
     /// The running task's: see [`Saved`].
     depth: Cell<u32>,
+    /// Whether a method that changes a Map runs ([`WHOLE`]).
+    whole: Cell<bool>,
     line: Cell<u32>,
     /// Where a module's imports go (see [`crate::module`]).
     pub host: Option<Rc<dyn Host>>,
@@ -351,6 +367,7 @@ impl Default for Interp {
             steps: Cell::new(0),
             max_steps: MAX_STEPS,
             depth: Cell::new(0),
+            whole: Cell::new(false),
             line: Cell::new(1),
             host: None,
             print_to: None,
@@ -367,6 +384,7 @@ impl Interp {
     pub fn start(&self) {
         self.steps.set(0);
         self.depth.set(0);
+        self.whole.set(false);
         self.output.borrow_mut().clear();
         self.output_bytes.set(0);
         self.retired.borrow_mut().clear();
@@ -454,6 +472,7 @@ impl Interp {
             let StmtKind::Type(def) = &stmt.kind else {
                 continue;
             };
+            self.types.case_fields.remove(&def.name);
             match &def.body {
                 TypeBody::Record(fields) => {
                     let names = fields.iter().map(|(f, _)| f.clone()).collect();
@@ -472,8 +491,13 @@ impl Interp {
                     }
                 }
                 TypeBody::Enum(cases) => {
-                    for (case, _) in cases {
+                    for (case, holds) in cases {
                         self.types.cases.insert(case.clone(), def.name.clone());
+                        if let Holds::Fields(fields) = holds {
+                            let names = fields.iter().map(|(f, _)| f.clone()).collect();
+                            self.types.case_fields.insert(case.clone(), names);
+                            self.types.records.remove(case);
+                        }
                     }
                 }
             }
@@ -792,8 +816,18 @@ impl Interp {
 
     /// `expr`'s value, moved out of the variable that holds it if it is a
     /// resource: the variable will not be read again (the checker made
-    /// sure), and is not dropped when its scope ends.
+    /// sure), and is not dropped when its scope ends. If it is a field of
+    /// the variable, what else that holds still is.
     async fn take(&self, expr: &Expr, env: &Option<Env>) -> Eval {
+        if let Expr::Field(..) = expr {
+            let value = self.expr(expr, env).await?;
+            if value.holds_resource()
+                && let Some((name, path)) = field_path(expr)
+            {
+                change_local(name, env, |slot| *slot = without(slot, &path));
+            }
+            return Ok(value);
+        }
         let Expr::Var(name) = expr else {
             return self.expr(expr, env).await;
         };
@@ -876,7 +910,7 @@ impl Interp {
                 let parts = Scope::new(None);
                 let mut unbound = Vec::new();
                 if !self.matches(pattern, &value, &parts, &mut unbound) {
-                    return self.fail(format!("{} does not fit this tuple's shape", value.repr()));
+                    return self.fail(format!("{} does not fit this pattern", value.repr()));
                 }
                 // What the pattern does not name ends here.
                 if !lends {
@@ -933,6 +967,15 @@ impl Interp {
                     };
                     bytes.borrow_mut()[i] = byte as u8;
                     return Ok(Value::Nil);
+                }
+                if let map @ Value::Object(_) = list {
+                    if let Some(op) = op {
+                        let old = self
+                            .call_method("Map.at", vec![map.clone(), index.clone()])
+                            .await?;
+                        value = self.binary(*op, old, value)?;
+                    }
+                    return self.call_method("Map.insert", vec![map, index, value]).await;
                 }
                 let Value::List(items) = list else {
                     return self.fail("only lists can be assigned into".into());
@@ -1124,7 +1167,7 @@ impl Interp {
 
     fn step(&self) -> Result<(), Flow> {
         self.steps.set(self.steps.get() + 1);
-        if self.steps.get() > self.max_steps {
+        if self.steps.get() > self.max_steps && !self.whole.get() {
             return self.fail(format!(
                 "stopped after {} steps: is there an endless loop?",
                 self.max_steps
@@ -1247,6 +1290,7 @@ impl Interp {
                         }
                         _ => return self.fail("indexes are Ints".into()),
                     },
+                    map @ Value::Object(_) => self.call_method("Map.at", vec![map, index]).await?,
                     _ => return self.fail("cannot index that".into()),
                 }
             }
@@ -1355,15 +1399,14 @@ impl Interp {
                 }
                 Value::str(&text)
             }
-            Expr::Record(name, fields, base) => {
-                let order = self
-                    .types
-                    .records
-                    .get(name)
+            Expr::Record(name, fields, base, defaults) => {
+                let case_fields = self.types.case_fields.get(name);
+                let order = case_fields
+                    .or_else(|| self.types.records.get(name))
                     .cloned()
                     .unwrap_or_else(|| Rc::new([]));
                 let mut values: Vec<Option<Value>> = vec![None; order.len()];
-                for (field, expr) in fields {
+                for (field, expr) in fields.iter().chain(defaults.get().into_iter().flatten()) {
                     let value = match self.take(expr, env).await {
                         Ok(value) => value,
                         Err(flow) => {
@@ -1395,19 +1438,16 @@ impl Interp {
                     };
                     out.push((field.clone(), value));
                 }
-                if self.types.classes.contains(name) {
+                if let Some(owner) = self.types.cases.get(name).filter(|_| case_fields.is_some()) {
+                    Value::Case(name.clone(), Some(Held::with_fields(owner, name, out.into())))
+                } else if self.types.classes.contains(name) {
                     Value::Object(Rc::new(Object {
                         name: name.clone(),
                         fields: RefCell::new(out.into()),
                         resource: self.types.resources.contains(name),
                     }))
                 } else {
-                    let owns = out.iter().any(|(_, value)| value.holds_resource());
-                    Value::Record(Rc::new(Record {
-                        name: name.clone(),
-                        fields: out.into(),
-                        owns,
-                    }))
+                    Value::record(name.clone(), out.into())
                 }
             }
             Expr::Field(base, field) => match self.expr(base, env).await? {
@@ -1588,6 +1628,15 @@ impl Interp {
                         (Some(_), None) => false,
                     }
             }
+            (Pattern::Fields(pattern), Value::Record(record)) => {
+                self.matches_fields(pattern, record, scope, unbound)
+            }
+            (Pattern::Fields(pattern), Value::Case(case, Some(held))) => {
+                pattern.name == *case
+                    && held
+                        .fields()
+                        .is_some_and(|record| self.matches_fields(pattern, record, scope, unbound))
+            }
             (Pattern::Tuple(patterns), Value::Tuple(tuple)) => {
                 patterns.len() == tuple.parts.len()
                     && patterns
@@ -1597,6 +1646,22 @@ impl Interp {
             }
             _ => false,
         }
+    }
+
+    /// Whether the fields of `record` fit those of `pattern`, as
+    /// [`Self::matches`]. In the order the type defines them, whatever
+    /// order the pattern has: what a match drops, it drops in that order.
+    fn matches_fields(
+        &self,
+        pattern: &FieldsPattern,
+        record: &Record,
+        scope: &Env,
+        unbound: &mut Vec<Value>,
+    ) -> bool {
+        record
+            .fields
+            .iter()
+            .all(|(field, value)| self.matches(pattern.field(field), value, scope, unbound))
     }
 
     async fn truth(&self, expr: &Expr, env: &Option<Env>) -> Result<bool, Flow> {
@@ -1695,6 +1760,14 @@ impl Interp {
                 Ok(value)
             }
         })
+    }
+
+    /// Call the method `name`, which the syntax being run stands for.
+    async fn call_method(&self, name: &str, args: Vec<Value>) -> Eval {
+        match self.global(name) {
+            Some(f) => Box::pin(self.apply(&f, args)).await,
+            None => self.fail(format!("no method {name}")),
+        }
     }
 
     /// Call the global function `name`.
@@ -1824,11 +1897,18 @@ impl Interp {
         let caller_line = self.line.get();
         let deferred = self.deferred.borrow().len();
         self.depth.set(self.depth.get() + 1);
-        let mut result = if self.depth.get() > MAX_DEPTH {
+        let whole = def
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("Map.") && WHOLE.contains(&name));
+        let deepest = MAX_DEPTH - if whole { WHOLE_DEPTH } else { 0 };
+        let outer = self.whole.replace(whole || self.whole.get());
+        let mut result = if self.depth.get() > deepest {
             self.fail("nested too deeply: is there endless recursion?".into())
         } else {
             self.block_in(&def.body, &Some(scope)).await
         };
+        self.whole.set(outer);
         self.depth.set(self.depth.get() - 1);
         let replaced = self.deferred.borrow_mut().split_off(deferred);
         if !matches!(result, Err(Flow::Error(_)))
@@ -1964,7 +2044,7 @@ impl Interp {
     /// step that copies a big list costs as much as many small ones.
     pub fn charge(&self, work: usize) -> Result<(), Flow> {
         self.steps.set(self.steps.get() + (work / WORK_PER_STEP) as u64);
-        if self.steps.get() > self.max_steps {
+        if self.steps.get() > self.max_steps && !self.whole.get() {
             return self.fail(format!(
                 "stopped after {} steps: is there an endless loop?",
                 self.max_steps
@@ -2070,6 +2150,74 @@ fn is_owned(name: &str, env: &Option<Env>) -> bool {
         scope = s.parent.as_deref();
     }
     false
+}
+
+/// The variable that the field `expr` is in, and the way to it from there:
+/// `x` and `a`, `b` for `x.a.b`.
+fn field_path(expr: &Expr) -> Option<(&str, Vec<&str>)> {
+    match expr {
+        Expr::Var(name) => Some((name, Vec::new())),
+        Expr::Field(base, field) => {
+            let (name, mut path) = field_path(base)?;
+            path.push(field);
+            Some((name, path))
+        }
+        _ => None,
+    }
+}
+
+/// Run `change` on the local variable `name` in `env`.
+fn change_local(name: &str, env: &Option<Env>, change: impl FnOnce(&mut Value)) {
+    let mut scope = env.as_deref();
+    while let Some(s) = scope {
+        if let Some((_, slot)) = s.vars.borrow_mut().iter_mut().find(|(n, _)| &**n == name) {
+            return change(slot);
+        }
+        scope = s.parent.as_deref();
+    }
+}
+
+/// The record or tuple `value` with nothing in the field at `path`.
+fn without(value: &Value, path: &[&str]) -> Value {
+    let Some((field, rest)) = path.split_first() else {
+        return Value::Nil;
+    };
+    match value {
+        Value::Record(record) => Value::Record(Rc::new(Record {
+            name: record.name.clone(),
+            fields: record
+                .fields
+                .iter()
+                .map(|(f, v)| {
+                    (
+                        f.clone(),
+                        if **f == **field {
+                            without(v, rest)
+                        } else {
+                            v.clone()
+                        },
+                    )
+                })
+                .collect(),
+            owns: record.owns,
+        })),
+        Value::Tuple(tuple) => Value::Tuple(Rc::new(crate::value::Tuple {
+            parts: tuple
+                .parts
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    if i.to_string() == **field {
+                        without(v, rest)
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect(),
+            owns: tuple.owns,
+        })),
+        value => value.clone(),
+    }
 }
 
 /// Whether `name` is a local variable in `env`, not a global.

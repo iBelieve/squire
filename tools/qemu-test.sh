@@ -517,17 +517,24 @@ expected=(
     "wasm: starting init"
     "[init] following system/boot.graph"
     "wasm: virtio-blk ("
+    # The block driver, written in Squire, sets its device up as it starts,
+    # as the entropy driver below does.
+    "[virtio-blk] virtio-blk driver ready: 256 MiB"
     "[init] started virtio-blk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
     "wasm: store ("
     "[init] started store (restarts if it traps): block-device <- virtio-blk, console <- kernel"
     "wasm: keeping compiled components on disk, through store"
-    # The entropy driver, written in Squire, sets its device up as it
-    # starts: its top-level code, which the kernel runs before init's step
-    # is done.
+    # The serial driver, written in Squire, sets the UART up as it starts:
+    # its top-level code, which the kernel runs before init's step is done.
+    "wasm: pl011 ("
+    "[pl011] PL011 driver ready"
+    "[init] started pl011 (restarts if it traps): console <- kernel, device <- kernel uart"
+    # The entropy driver, written in Squire, does the same.
     "[virtio-rng] virtio-rng driver ready (a queue of 4)"
     "[init] started virtio-rng (restarts if it traps): console <- kernel, device <- kernel virtio-rng"
     # The network: driver, stack, and the shell's egress, configured.
     "wasm: virtio-net ("
+    "[virtio-net] virtio-net driver ready: MAC "
     "[init] started virtio-net (restarts if it traps): console <- kernel, device <- kernel virtio-net"
     "wasm: netstack ("
     "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, link <- virtio-net"
@@ -539,8 +546,6 @@ expected=(
     # The to-do service, written in Squire.
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
-    "wasm: pl011 ("
-    "[init] started pl011 (restarts if it traps): console <- kernel, device <- kernel uart"
     "wasm: shell ("
     "[init] started shell: clock <- kernel, compiler <- lang, console <- kernel, egress <- shell-egress, entropy <- virtio-rng, files <- store, launcher <- kernel, port <- pl011, repl <- lang, todos <- todo, zones <- store"
     "[init] spawned shell"
@@ -641,13 +646,13 @@ expected=(
     "[init] following system/tests/net.graph"
     "[rng-3] virtio-rng driver ready (a queue of 4)"
     "[init] started rng-3 (restarts if it traps): console <- kernel, device <- kernel virtio-rng-3"
+    "[nic-2] virtio-net driver ready: MAC "
     "[init] started nic-2 (restarts if it traps): console <- kernel, device <- kernel virtio-net-2"
     "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2"
     "[init] started test-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2"
     "[test-egress] configured: 2 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
     "wasm: compiled fetch ("
     "[init] started fetch: console <- kernel, egress <- test-egress"
-    "[nic-2] virtio-net driver ready: MAC "
     "[net-2] address 10.0.2.15/24 from DHCP, gateway 10.0.2.2, DNS 10.0.2.3"
     "[test-egress] connected to squire.test (10.0.2.2:$https_port) with TLS 1.3, TLS13_"
     "[fetch] 200 OK (57 bytes)"
@@ -737,11 +742,11 @@ expected=(
     '"hi Ada, hi Al" : Str'
     "back in the shell"
     # Ctrl-\: the driver traps, the kernel restarts it, the shell carries on
-    "[pl011] Ctrl-\\ typed: trapping on purpose"
+    "[pl011] read: error: assert: Ctrl-\\ typed"
     "wasm: pl011 trapped: "
+    "[pl011] PL011 driver ready"
     "wasm: restarted pl011 (1 of at most 5 restarts a minute), running "
     "[shell] lost the serial port, trying again: pl011 trapped: "
-    "[pl011] PL011 driver ready"
     "still here"
     # storage
     "This is Squire's disk: an ext4 file system with Squire's store on it."
@@ -860,11 +865,9 @@ after_init=$(sed -n '/^wasm: init failed: 14 steps failed$/,$p' <<<"$serial")
 # spinners, the background compiler) may log between the two lines.
 sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
     fail "expected 40 random bytes from the shell's random command"
-# The block driver and the store opened the disk (with nothing to
-# compile, init may start everything before either says so).
-for line in "[virtio-blk] virtio-blk driver ready: 256 MiB" "[store] opened the disk (256 MiB)"; do
-    has_line "$line" || fail "expected \"$line\""
-done
+# The store opened the disk (with nothing to compile, init may start
+# everything before it says so).
+has_line "[store] opened the disk (256 MiB)" || fail "expected the store to open the disk"
 # The driver started (and once more after its restart), and the shell
 # greeted.
 has_line "[pl011] PL011 driver ready" 2 || fail "expected the driver to start twice"
@@ -925,8 +928,8 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
 [init] line 43: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
 [init] line 47: fetch failed: elsewhere.test is not granted
-wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131112 bytes
-[init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131112 bytes
+wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
+[init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
 wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 17: unreachable failed: trapped: wasm trap: wasm \`unreachable\` instruction executed
 wasm: memory trapped: wasm trap: out of bounds memory access
@@ -981,9 +984,9 @@ expected=(
     "wasm: virtio-blk ("
     "wasm: store ("
     "wasm: keeping compiled components on disk, through store"
+    "wasm: pl011 ("
     "wasm: virtio-rng ("
     "wasm: lang ("
-    "wasm: pl011 ("
     "wasm: shell ("
     "first"
     "wasm: hello ("

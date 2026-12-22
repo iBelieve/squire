@@ -161,7 +161,7 @@ impl FnGen {
                 Piece::Code(e) => self.has_sites(c, e),
                 Piece::Text(_) => false,
             }),
-            Expr::Record(_, fields, base) => {
+            Expr::Record(_, fields, base, _) => {
                 fields.iter().any(|(_, value)| self.has_sites(c, value))
                     | base.as_ref().is_some_and(|b| self.has_sites(c, b))
             }
