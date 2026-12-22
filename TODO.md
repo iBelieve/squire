@@ -31,7 +31,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## System
 
-- HTTP: take response bodies over 256 KiB.
 - Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
