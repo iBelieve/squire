@@ -708,7 +708,7 @@ print(s.byte_len(), s.byte_slice(start: 290, end: 300))
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 4096, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 4352, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
@@ -1354,6 +1354,7 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
             "echo-f32",
             "echo-s8",
             "echo-names",
+            "echo-numbers",
             "maybe",
             "nothing",
         ] {

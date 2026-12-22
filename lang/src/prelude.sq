@@ -57,7 +57,7 @@ fn Bytes.iter(self) -> Iter<U8> {
 
 // The bytes n at a time, each chunk new Bytes; the last has what is left.
 fn Bytes.chunks(self, n: Int) -> Iter<Bytes> {
-    assert(n > 0, "chunks of {n} bytes: ask for at least 1")
+    assert(n > 0, "chunks of {n}: ask for at least 1")
     // As iter does, go through the bytes as they are now.
     let all = bytes(self)
     var at = 0
@@ -129,7 +129,7 @@ fn Iter<T>.skip(self, n: Int) -> Iter<T> {
 
 // The items n at a time, as lists; the last has what is left.
 fn Iter<T>.chunks(self, n: Int) -> Iter<List<T>> {
-    assert(n > 0, "chunks of {n} items: ask for at least 1")
+    assert(n > 0, "chunks of {n}: ask for at least 1")
     var chunk = []
     for await x in self {
         chunk.push(x)

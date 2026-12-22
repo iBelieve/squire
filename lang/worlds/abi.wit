@@ -59,11 +59,24 @@ interface types {
     deep: option<option<u8>>,
     unit: result,
   }
+
+  /// Lists of every kind of number, which cross many items at a time.
+  record numbers {
+    s8s: list<s8>,
+    u16s: list<u16>,
+    s16s: list<s16>,
+    u32s: list<u32>,
+    s32s: list<s32>,
+    u64s: list<u64>,
+    s64s: list<s64>,
+    f64s: list<f64>,
+    chars: list<char>,
+  }
 }
 
 /// What the test's host gives: mostly its arguments back.
 interface host {
-  use types.{all, shape, color};
+  use types.{all, shape, color, numbers};
 
   echo-all: func(x: all) -> all;
   echo-shape: func(x: shape) -> shape;
@@ -77,6 +90,7 @@ interface host {
   echo-f32: func(x: f32) -> f32;
   echo-s8: func(x: s8) -> s8;
   echo-names: func(x: list<string>) -> list<string>;
+  echo-numbers: func(x: numbers) -> numbers;
   maybe: func(x: option<u16>) -> option<u16>;
   nothing: func();
 }

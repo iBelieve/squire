@@ -1489,6 +1489,7 @@ impl FnGen {
                     result?;
                     for local in locals {
                         self.emit(I::LocalGet(local));
+                        self.stored(item_ty);
                     }
                     self.emit(I::ArrayNewFixed {
                         array_type_index: array,
@@ -1606,8 +1607,8 @@ impl FnGen {
                         let Lowered::List { list, array } = c.lower(&ty) else {
                             return Err("not a list".into());
                         };
-                        let Ty::List(item) = &ty else { unreachable!() };
-                        let item = c.val(item);
+                        let Ty::List(item_ty) = &ty else { unreachable!() };
+                        let item = c.val(item_ty);
                         // Base and index are on the stack already.
                         let (l, i) = (self.scratch(reference(list), 0), self.scratch(ValType::I64, 0));
                         self.emit(I::LocalSet(i));
@@ -1628,7 +1629,7 @@ impl FnGen {
                         });
                         self.emit(I::LocalGet(i));
                         self.emit(I::I32WrapI64);
-                        self.emit(I::ArrayGet(array));
+                        self.array_get(array, item_ty);
                         self.emit(I::Else);
                         self.emit(I::LocalGet(l));
                         self.emit(I::LocalGet(i));
@@ -2451,6 +2452,43 @@ impl FnGen {
         Ok(())
     }
 
+    /// The item at the array and index on the stack, of a list of `item`s.
+    /// Small integers take only their own size there (see
+    /// [`super::Lowered::List`]).
+    pub(super) fn array_get(&mut self, array: u32, item: &Ty) {
+        let width = match item {
+            Ty::Sized(width) => width.bits(),
+            _ => 64,
+        };
+        let signed = item.width().is_some_and(Width::signed);
+        self.emit(match (width, signed) {
+            (8 | 16, true) => I::ArrayGetS(array),
+            (8 | 16, false) => I::ArrayGetU(array),
+            _ => I::ArrayGet(array),
+        });
+        match (width, signed) {
+            (64, _) => {}
+            (_, true) => self.emit(I::I64ExtendI32S),
+            (_, false) => self.emit(I::I64ExtendI32U),
+        }
+    }
+
+    /// Set the item at the array and index on the stack to the value after
+    /// them.
+    pub(super) fn array_set(&mut self, array: u32, item: &Ty) {
+        self.stored(item);
+        self.emit(I::ArraySet(array));
+    }
+
+    /// The `item` on the stack as a list's array takes it.
+    fn stored(&mut self, item: &Ty) {
+        if let Ty::Sized(width) = item
+            && width.bits() < 64
+        {
+            self.emit(I::I32WrapI64);
+        }
+    }
+
     fn for_loop(&mut self, c: &mut Compiler, e: &Expr, name: &Rc<str>, iter: &Expr, body: &Rc<Block>) -> Gen {
         let ty = self.ty(c, iter);
         if let Ty::Iter(..) = ty {
@@ -2581,12 +2619,7 @@ impl FnGen {
                     f.emit(I::LocalGet(a));
                     f.emit(I::LocalGet(i));
                     f.emit(I::I32WrapI64);
-                    if array == rt::ty::bytes {
-                        f.emit(I::ArrayGetU(array));
-                        f.emit(I::I64ExtendI32U);
-                    } else {
-                        f.emit(I::ArrayGet(array));
-                    }
+                    f.array_get(array, &item_ty);
                 }
                 None => f.emit(I::LocalGet(i)),
             }

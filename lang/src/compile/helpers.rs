@@ -51,6 +51,14 @@ fn list_parts(c: &mut Compiler, list_ty: &Ty) -> (u32, u32, ValType) {
     (list, array, item)
 }
 
+/// The type of a list's items.
+fn item_of(list_ty: &Ty) -> &Ty {
+    match list_ty {
+        Ty::List(item) => item,
+        _ => unreachable!("not a list type"),
+    }
+}
+
 fn len(f: &mut FnGen, list: u32, local: u32) {
     f.emit(I::LocalGet(local));
     f.emit(I::StructGet {
@@ -99,7 +107,7 @@ pub fn list_get(c: &mut Compiler, ty: &Ty) -> u32 {
             items(f, list, 0);
             f.emit(I::LocalGet(1));
             f.emit(I::I32WrapI64);
-            f.emit(I::ArrayGet(array));
+            f.array_get(array, item_of(ty));
             Ok(())
         },
     )
@@ -138,7 +146,7 @@ pub fn list_set(c: &mut Compiler, ty: &Ty) -> u32 {
             f.emit(I::LocalGet(1));
             f.emit(I::I32WrapI64);
             f.emit(I::LocalGet(2));
-            f.emit(I::ArraySet(array));
+            f.array_set(array, item_of(ty));
             Ok(())
         },
     )
@@ -191,7 +199,7 @@ pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
         items(f, list, 0);
         f.emit(I::LocalGet(n));
         f.emit(I::LocalGet(1));
-        f.emit(I::ArraySet(array));
+        f.array_set(array, item_of(ty));
         f.emit(I::LocalGet(0));
         f.emit(I::LocalGet(n));
         f.emit(I::I32Const(1));
@@ -227,7 +235,7 @@ pub fn list_pop(c: &mut Compiler, ty: &Ty) -> u32 {
         });
         items(f, list, 0);
         f.emit(I::LocalGet(n));
-        f.emit(I::ArrayGet(array));
+        f.array_get(array, item_of(ty));
         Ok(())
     })
     .expect("list helpers do not fail")
@@ -393,7 +401,7 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 for side in 0..2 {
                     items(f, list, side);
                     f.emit(I::LocalGet(i));
-                    f.emit(I::ArrayGet(array));
+                    f.array_get(array, item);
                 }
                 f.equal(c, item)?;
                 f.emit(I::I32Eqz);
@@ -987,7 +995,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.close();
                 items(f, list, 0);
                 f.emit(I::LocalGet(i));
-                f.emit(I::ArrayGet(array));
+                f.array_get(array, item);
                 f.emit(I::Call(write_item));
                 stop_if_full(c, f);
                 f.emit(I::LocalGet(i));
@@ -1048,10 +1056,10 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 let (hashes, keys, values) = (hashes?, keys?, values?);
                 let i = f.local(ValType::I32);
                 let shown = f.local(ValType::I32);
-                let item = |f: &mut FnGen, (_, list, array, local): &(Ty, u32, u32, u32)| {
+                let item = |f: &mut FnGen, (ty, list, array, local): &(Ty, u32, u32, u32)| {
                     items(f, *list, *local);
                     f.emit(I::LocalGet(i));
-                    f.emit(I::ArrayGet(*array));
+                    f.array_get(*array, item_of(ty));
                 };
                 let done = f.open(I::Block(BlockType::Empty));
                 let top = f.open(I::Loop(BlockType::Empty));
@@ -1197,51 +1205,79 @@ fn write_fields(
     Ok(())
 }
 
-/// `xs.sort()` for a `List<U64>`: as Ints with the top bit flipped, which
-/// orders them as U64s.
-pub fn sort_u64(c: &mut Compiler) -> u32 {
-    let ty = Ty::list(Ty::Sized(Width::U64));
-    let list = reference(rt::ty::list_int);
-    let flip = helper(c, "flip", &ty, vec![list], Some(list), |_, f| {
-        let i = f.local(ValType::I32);
-        let done = f.open(I::Block(BlockType::Empty));
-        let top = f.open(I::Loop(BlockType::Empty));
-        f.emit(I::LocalGet(i));
-        len(f, rt::ty::list_int, 0);
-        f.emit(I::I32GeU);
-        f.br_if(done);
-        items(f, rt::ty::list_int, 0);
-        f.emit(I::LocalGet(i));
-        items(f, rt::ty::list_int, 0);
-        f.emit(I::LocalGet(i));
-        f.emit(I::ArrayGet(rt::ty::arr_int));
-        f.emit(I::I64Const(i64::MIN));
-        f.emit(I::I64Xor);
-        f.emit(I::ArraySet(rt::ty::arr_int));
-        f.emit(I::LocalGet(i));
-        f.emit(I::I32Const(1));
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(i));
-        f.br(top);
-        f.close();
-        f.close();
-        f.emit(I::LocalGet(0));
-        Ok(())
-    })
-    .expect("a small helper compiles");
-    let slice = list_slice(c, &ty);
-    helper(c, "sort", &ty, vec![list], Some(list), |_, f| {
-        // A copy, flipped; sorted (a new list); flipped back.
-        f.emit(I::LocalGet(0));
-        f.emit(I::I64Const(0));
-        len(f, rt::ty::list_int, 0);
-        f.emit(I::I64ExtendI32U);
-        f.emit(I::Call(slice));
-        f.emit(I::Call(flip));
-        f.emit(I::Call(rt::func::sort_int));
-        f.emit(I::Call(flip));
-        Ok(())
-    })
+/// `xs.sort()` for a list of sized integers: as Ints. U64s have their top
+/// bit flipped meanwhile, which orders them as Ints.
+pub fn sort_sized(c: &mut Compiler, ty: &Ty) -> u32 {
+    let (list, array, _) = list_parts(c, ty);
+    let item = item_of(ty);
+    let flips = *item == Ty::Sized(Width::U64);
+    let ints = (rt::ty::list_int, rt::ty::arr_int);
+    helper(
+        c,
+        "sort",
+        ty,
+        vec![reference(list)],
+        Some(reference(list)),
+        |_, f| {
+            let n = f.local(ValType::I32);
+            let i = f.local(ValType::I32);
+            let own = f.local(reference(array));
+            let int = f.local(reference(ints.1));
+            // Copy the items to a new array, as Ints or back.
+            let copy =
+                |f: &mut FnGen, (from, from_array, from_item): (u32, u32, &Ty), to: (u32, u32, &Ty)| {
+                    f.emit(I::LocalGet(n));
+                    f.emit(I::ArrayNewDefault(to.1));
+                    f.emit(I::LocalSet(to.0));
+                    f.emit(I::I32Const(0));
+                    f.emit(I::LocalSet(i));
+                    let done = f.open(I::Block(BlockType::Empty));
+                    let top = f.open(I::Loop(BlockType::Empty));
+                    f.emit(I::LocalGet(i));
+                    f.emit(I::LocalGet(n));
+                    f.emit(I::I32GeU);
+                    f.br_if(done);
+                    f.emit(I::LocalGet(to.0));
+                    f.emit(I::LocalGet(i));
+                    f.emit(I::LocalGet(from));
+                    f.emit(I::LocalGet(i));
+                    f.array_get(from_array, from_item);
+                    if flips {
+                        f.emit(I::I64Const(i64::MIN));
+                        f.emit(I::I64Xor);
+                    }
+                    f.array_set(to.1, to.2);
+                    f.emit(I::LocalGet(i));
+                    f.emit(I::I32Const(1));
+                    f.emit(I::I32Add);
+                    f.emit(I::LocalSet(i));
+                    f.br(top);
+                    f.close();
+                    f.close();
+                };
+            len(f, list, 0);
+            f.emit(I::LocalSet(n));
+            items(f, list, 0);
+            f.emit(I::LocalSet(own));
+            copy(f, (own, array, item), (int, ints.1, &Ty::Int));
+            f.emit(I::LocalGet(n));
+            f.emit(I::LocalGet(int));
+            f.emit(I::I32Const(0));
+            f.emit(I::StructNew(ints.0));
+            f.emit(I::Call(rt::func::sort_int));
+            f.emit(I::StructGet {
+                struct_type_index: ints.0,
+                field_index: 1,
+            });
+            f.emit(I::LocalSet(int));
+            copy(f, (int, ints.1, &Ty::Int), (own, array, item));
+            f.emit(I::LocalGet(n));
+            f.emit(I::LocalGet(own));
+            f.emit(I::I32Const(0));
+            f.emit(I::StructNew(list));
+            Ok(())
+        },
+    )
     .expect("a small helper compiles")
 }
 

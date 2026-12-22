@@ -191,3 +191,15 @@ fn feed(a: fn(fn()), b: fn()) { await a(b) }
 fn slow() { await yield_now(); print("slow done") }
 await at_once([fn() { await twice(user) }, fn() { print("other") }])
 await at_once([fn() { await feed(user, slow) }, fn() { print("other 2") }])
+---
+// A loop over chunks made whole, resumed within one: each is the same list.
+fn send(b: Bytes, name: Str) {
+    for chunk in b.iter().map(u32).chunks(3) {
+        for x in chunk {
+            await yield_now()
+            print(name, x, chunk)
+        }
+    }
+}
+let both = await at_once([fn() { await send(bytes("abcd"), "one") }, fn() { await send(bytes("xy"), "two") }])
+print(both.len())
