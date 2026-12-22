@@ -34,7 +34,7 @@ pub fn Volume<D>.open(disk: D) -> Result<Volume<D>, Str> {
 }
 
 pub fn volume<D: Disk>(disk: D, superblock: Superblock, journal: Option<Journal>) -> Volume<D> {
-    let blocks = Blocks(disk, superblock.block_size, superblock.blocks)
+    let blocks = Blocks(disk, size: superblock.block_size, count: superblock.blocks)
     Volume { superblock: superblock, blocks: blocks, journal: journal, failed: None, now: 0 }
 }
 
@@ -64,7 +64,7 @@ pub fn Volume<D>.inode(self, number: Int) -> Result<Inode, Str> {
         return Err("the file system is damaged: it has no inode {number}")
     }
     let (block, at) = self.place_of(number)?
-    Inode.parse(number, self.blocks.block(block)?.slice(at, at + layout.inode_size), layout.block_size)
+    Inode.parse(number, self.blocks.block(block)?[at..at + layout.inode_size], layout.block_size)
 }
 
 /// The block with inode `number`, one of the disk's, and where in it.
@@ -99,7 +99,7 @@ pub fn Volume<D>.lookup(self, folder: Inode, name: Str) -> Result<Option<Inode>,
     let wanted = bytes(name)
     var next = 0
     while let Some((i, block)) = self.folder_block(folder, next)? {
-        match inode_of(block, wanted)? {
+        match inode_of(block, name: wanted)? {
             Some(number) => { return Ok(Some(self.inode(number)?)) }
             None => {}
         }
@@ -151,7 +151,7 @@ fn Volume<D>.run(self, file: Inode, block: Int) -> Result<Run, Str> {
     if !file.has_extents {
         return Err("inode {file.number} has no extents, as files of ext2 and ext3 do not: it cannot be read")
     }
-    find_run(self.blocks, file.map, block, self.blocks_of(file))
+    find_run(self.blocks, file.map, block, end: self.blocks_of(file))
 }
 
 /// The `count` bytes from byte `start` of `file`, or fewer where it ends:
@@ -173,8 +173,8 @@ pub fn Volume<D>.read(self, file: Inode, start: Int, count: Int) -> Result<Bytes
         let taken = min(missing, min(run.count * size, MAX_READ) - skipped)
         data.push_bytes(match run.start {
             Some(from) => {
-                let read = self.blocks.read(from, (skipped + taken + size - 1) / size)?
-                if skipped == 0 && read.len() == taken { read } else { read.slice(skipped, skipped + taken) }
+                let read = self.blocks.read(start: from, count: (skipped + taken + size - 1) / size)?
+                if skipped == 0 && read.len() == taken { read } else { read[skipped..skipped + taken] }
             }
             None => bytes(taken),
         })
@@ -189,10 +189,10 @@ pub fn Volume<D>.link_target(self, link: Inode) -> Result<Str, Str> {
         return Err("inode {link.number} is not a link")
     }
     let target = if link.has_extents {
-        self.read(link, 0, min(link.size, self.superblock.block_size))?
+        self.read(link, start: 0, count: min(link.size, self.superblock.block_size))?
     } else if link.size < link.map.len() {
         // A short one is where the extents would be.
-        link.map.slice(0, link.size)
+        link.map[0..link.size]
     } else {
         return Err("the file system is damaged: a link makes no sense")
     }

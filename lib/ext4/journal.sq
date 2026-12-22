@@ -102,7 +102,7 @@ pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<Int>) -> Result
     let journal = Journal {
         places: places.iter().take(length).to_list(),
         first: first,
-        uuid: raw.slice(0x30, 0x40),
+        uuid: raw[0x30..0x40],
         log: bytes(raw),
         sequence: log.sequence,
         broken: false,
@@ -116,7 +116,7 @@ fn damaged<T>() -> Result<T, Str> {
 }
 
 fn read_block<D: Disk>(blocks: Blocks<D>, number: Int) -> Result<Bytes, Str> {
-    read_bytes(blocks.disk, number * blocks.size, blocks.size)
+    read_bytes(blocks.disk, start: number * blocks.size, count: blocks.size)
 }
 
 /// How many tags fit in a block: the first has a UUID after it.
@@ -162,7 +162,7 @@ pub fn Journal.commit<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
     }
     self.broken = true
     let size = blocks.size
-    let superblock = read_bytes(blocks.disk, START, SIZE)?
+    let superblock = read_bytes(blocks.disk, start: START, count: SIZE)?
 
     // 1. The blocks go to the journal, and the superblock says to look in
     // it. The journal still says that it has nothing.
@@ -193,7 +193,7 @@ pub fn Journal.commit<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
     // 4. The journal is empty again.
     self.write_log(blocks, 0)?
     let after = if blocks.changed.contains_key(home) {
-        blocks.changed[home].slice(at, at + SIZE)
+        blocks.changed[home][at..at + SIZE]
     } else {
         superblock
     }
@@ -284,7 +284,7 @@ fn Journal.replay<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
     self.sequence = self.sequence.wrapping_add(1)
     self.write_log(blocks, 0)?
     blocks.flush()?
-    let superblock = read_bytes(blocks.disk, START, SIZE)?
+    let superblock = read_bytes(blocks.disk, start: START, count: SIZE)?
     if recovering(bytes(superblock), 0, false) != superblock {
         write_superblock(blocks, bytes(superblock), false)?
         blocks.flush()?
@@ -323,7 +323,7 @@ fn Journal.ended<D: Disk>(self, blocks: Blocks<D>, start: Int) -> Result<List<Co
         if header.kind == TAGS {
             for tag in tags_in(raw)? {
                 let to = int(tag.block)
-                if !blocks.has(to, 1) && to != START / blocks.size {
+                if !blocks.has(start: to, count: 1) && to != START / blocks.size {
                     return damaged()
                 }
                 under_way.push(Copy { from: at, to: to, escaped: tag.flags & ESCAPED != 0 })

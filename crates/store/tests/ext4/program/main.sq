@@ -43,12 +43,12 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     }
     let volume = Volume.open(Device {})?
     match args.get(1).unwrap_or("") {
-        "walk" => walk(volume, volume.root()?, "", args[2].parse_int()?, 0),
+        "walk" => walk(volume, volume.root()?, "", most: args[2].parse_int()?, depth: 0),
         "read" => {
             let path = args[4]
             match volume.find(path)? {
                 Some(file) => {
-                    let data = volume.read(file, args[2].parse_int()?, args[3].parse_int()?)?
+                    let data = volume.read(file, start: args[2].parse_int()?, count: args[3].parse_int()?)?
                     print(data.len(), sum(SUM, data).hex())
                     Ok(nil)
                 }
@@ -69,7 +69,7 @@ fn walk(volume: Volume<Device>, folder: Inode, path: Str, most: Int, depth: Int)
                 if inode.kind != entry.kind {
                     print("{name} error: its folder says it is a {entry.kind}")
                 } else if inode.kind == Folder && depth < MAX_DEPTH {
-                    match walk(volume, inode, name, most, depth + 1) {
+                    match walk(volume, inode, name, most, depth: depth + 1) {
                         Ok(_) => {}
                         Err(e) => print("{name} error: {e}"),
                     }
@@ -99,7 +99,7 @@ fn sum_of(volume: Volume<Device>, file: Inode, most: Int) -> Result<Str, Str> {
     var all = SUM
     var at = 0
     while at < end {
-        let data = volume.read(file, at, min(end - at, MAX_READ))?
+        let data = volume.read(file, start: at, count: min(end - at, MAX_READ))?
         all = sum(all, data)
         at += data.len()
     }

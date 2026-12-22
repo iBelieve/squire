@@ -50,7 +50,7 @@ pub fn in_inode(rest: Bytes) -> Result<List<Attribute>, Str> {
         return Ok([])
     }
     // The values' places are counted from the first entry.
-    parse(rest.slice(INODE_HEADER, rest.len()), 0)
+    parse(rest[INODE_HEADER..rest.len()], 0)
 }
 
 /// The attributes in `block`, a block of them.
@@ -78,10 +78,10 @@ fn parse(area: Bytes, first: Int) -> Result<List<Attribute>, Str> {
         if name_end > area.len() || value_end > area.len() || head.value_inode != 0 {
             return damaged()
         }
-        match (PREFIXES.get(int(head.prefix)), area.slice(name_at, name_end).utf8()) {
+        match (PREFIXES.get(int(head.prefix)), area[name_at..name_end].utf8()) {
             (Some(start), Some(rest)) => found.push(Attribute {
                 name: start + rest,
-                value: area.slice(value_at, value_end),
+                value: area[value_at..value_end],
             }),
             _ => { return damaged() }
         }
@@ -121,7 +121,7 @@ fn parted(name: Str) -> (Int, Str) {
             best = i
         }
     }
-    (best, name.byte_slice(PREFIXES[best].byte_len(), name.byte_len()))
+    (best, name.byte_slice(start: PREFIXES[best].byte_len(), end: name.byte_len()))
 }
 
 /// The bytes for `all` in an inode, where there are `room` bytes, and in a
@@ -152,12 +152,12 @@ fn inode_area(all: List<Attribute>, room: Int) -> Bytes {
     var made = bytes(room)
     made.set_le(0, MAGIC)
     // Values' places are counted from the first entry.
-    made.set_bytes(INODE_HEADER, area(all, 0, room - INODE_HEADER))
+    made.set_bytes(INODE_HEADER, area(all, first: 0, size: room - INODE_HEADER))
     made
 }
 
 fn block_area(all: List<Attribute>, size: Int) -> Bytes {
-    var made = area(all, BLOCK_HEADER, size)
+    var made = area(all, first: BLOCK_HEADER, size)
     BlockHeader { magic: MAGIC, files: 1, blocks: 1 }.write_to(made, 0)
     made
 }
@@ -192,12 +192,12 @@ fn area(all: List<Attribute>, first: Int, size: Int) -> Bytes {
 fn hash_of(name: Str, value: Bytes) -> U32 {
     var sum = 0
     for byte in bytes(name) {
-        sum = rotated(sum, 5) ^ int(byte)
+        sum = rotated(n: sum, by: 5) ^ int(byte)
     }
     var words = bytes(padded(value.len()))
     words.set_bytes(0, value)
     for i in 0..words.len() / 4 {
-        sum = rotated(sum, 16) ^ int(words.u32_le(i * 4))
+        sum = rotated(n: sum, by: 16) ^ int(words.u32_le(i * 4))
     }
     u32(sum)
 }
@@ -228,7 +228,7 @@ fn sorted(all: List<Attribute>) -> List<Attribute> {
     while left.len() > 0 {
         var first = 0
         for i in 1..left.len() {
-            if comes_before(left[i].0, left[first].0) {
+            if comes_before(a: left[i].0, b: left[first].0) {
                 first = i
             }
         }
@@ -279,7 +279,7 @@ fn inode_part(area: Bytes) -> Bytes {
 
 test "attributes have the name their prefix gives, and their value" {
     // Entries of 20 and 24 bytes, four zeros, and the values.
-    let area = entry(1, "tag", 48, 4) + entry(6, "capable", 52, 2) + bytes(4) + bytes("blue") + bytes("ok")
+    let area = entry(1, "tag", value_at: 48, size: 4) + entry(6, "capable", value_at: 52, size: 2) + bytes(4) + bytes("blue") + bytes("ok")
     assert_eq(area.len(), 54)
     assert_eq(in_inode(inode_part(area))?, [
         Attribute { name: "user.tag", value: bytes("blue") },
@@ -294,7 +294,7 @@ test "an inode need not have attributes, but a block of them does" {
 }
 
 test "an attribute that is not where it says is damage" {
-    for wrong in [entry(1, "tag", 48, 100), entry(1, "tag", 200, 1), entry(9, "tag", 0, 1)] {
+    for wrong in [entry(1, "tag", value_at: 48, size: 100), entry(1, "tag", value_at: 200, size: 1), entry(9, "tag", value_at: 0, size: 1)] {
         assert_eq(in_inode(inode_part(wrong + bytes(40))), damaged())
     }
 }
@@ -304,14 +304,14 @@ test "attributes go in the inode, and in a block if they do not fit" {
     let empty = Attribute { name: "trusted.x", value: bytes(0) }
     let large = Attribute { name: "user.a", value: bytes(100) }
     let access = Attribute { name: "system.posix_acl_access", value: bytes("abc") }
-    let (inode, none) = laid_out([small, empty], 96, 1024)?
+    let (inode, none) = laid_out([small, empty], room: 96, size: 1024)?
     assert_eq(in_inode(inode)?, [small, empty])
     assert_eq(none, None)
-    let (rest, block) = laid_out([small, large, access, empty], 64, 1024)?
+    let (rest, block) = laid_out([small, large, access, empty], room: 64, size: 1024)?
     assert_eq(in_inode(rest)?, [small, access])
     assert_eq(in_block(block.unwrap_or(bytes(0)))?, [large, empty])
-    assert_eq(laid_out([large], 0, 128), Err("the file has more attributes than fit in a block"))
-    assert_eq(laid_out([], 96, 1024)?, (bytes(96), None))
+    assert_eq(laid_out([large], room: 0, size: 128), Err("the file has more attributes than fit in a block"))
+    assert_eq(laid_out([], room: 96, size: 1024)?, (bytes(96), None))
 }
 
 test "what cannot be an attribute's name" {

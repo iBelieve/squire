@@ -124,7 +124,7 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, St
         modified: int(base.modified) + later,
         map: base.map,
         has_extents: base.flags & HAS_EXTENTS != 0,
-        attributes: raw.slice(attributes, raw.len()),
+        attributes: raw[attributes..raw.len()],
         attribute_block: int(base.attribute_block_low) | int(base.attribute_block_high) << 32,
     })
 }
@@ -137,14 +137,14 @@ pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Re
         mode: u16((if folder { FOLDER } else { FILE }) | mode & 0xfff),
         // A folder has an entry for itself too.
         links: if folder { 2 } else { 1 },
-        accessed: low_time(clamped(now, size)),
+        accessed: low_time(clamped(seconds: now, size)),
         flags: HAS_EXTENTS,
         map: bytes(map),
         ..Base.from_bytes(raw, 0)?
     }.write_to(raw, 0)
     if size >= BASE + EXTRA {
         raw.set_le(BASE, u16(EXTRA))
-        let time = clamped(now, size)
+        let time = clamped(seconds: now, size)
         let high = high_time(time)
         let made = Times { changed: high, modified: high, accessed: high, made_low: low_time(time), made: high }
         made.write_to(raw, 0)
@@ -160,7 +160,7 @@ pub fn stamp(own raw: Bytes, now: Int, contents: Bool) -> Result<Bytes, Str> {
         raw.set_le(BASE, u16(EXTRA))
     }
     let has_times = raw.len() > BASE && BASE + int(raw.u16_le(BASE)) >= Times.size()
-    let time = clamped(now, if has_times { raw.len() } else { BASE })
+    let time = clamped(seconds: now, size: if has_times { raw.len() } else { BASE })
     let base = Base.from_bytes(raw, 0)?
     let modified = if contents { low_time(time) } else { base.modified }
     Base { changed: low_time(time), modified: modified, ..base }.write_to(raw, 0)
@@ -202,7 +202,7 @@ pub fn Base.check_changeable(self) -> Result<Nil, Str> {
 }
 
 test "times go on after 2038, and before 1970" {
-    let raw = new_inode(false, 0x1a4, 5_000_000_000, 256, bytes(60))?
+    let raw = new_inode(false, mode: 0x1a4, now: 5_000_000_000, size: 256, bytes(60))?
     let file = Inode.parse(12, raw, 4096)?
     assert_eq(file.modified, 5_000_000_000)
     assert_eq(file.kind, File)
@@ -212,13 +212,13 @@ test "times go on after 2038, and before 1970" {
     // One that is not about the contents.
     assert_eq(Inode.parse(12, stamp(bytes(raw), 7, false)?, 4096)?.modified, 5_000_000_000)
     // An inode with no room for more has 32 bits.
-    let small = new_inode(true, 0, 1_000_000_000, 128, bytes(60))?
+    let small = new_inode(true, mode: 0, now: 1_000_000_000, size: 128, bytes(60))?
     assert_eq(Inode.parse(2, small, 4096)?.modified, 1_000_000_000)
     assert_eq(Inode.parse(2, stamp(bytes(small), 2_200_000_000, true)?, 4096)?.modified, 0x7fff_ffff)
 }
 
 test "an inode from before there were more fields gets them as it changes" {
-    var old = new_inode(false, 0x1a4, 5, 256, bytes(60))?
+    var old = new_inode(false, mode: 0x1a4, now: 5, size: 256, bytes(60))?
     old.set_bytes(BASE, bytes(128))
     assert_eq(Inode.parse(12, old, 4096)?.attributes.len(), 256 - BASE - EXTRA)
     let new = Inode.parse(12, stamp(old, 5_000_000_000, true)?, 4096)?

@@ -91,7 +91,7 @@ pub fn functions(name: &str, order: Order, fields: &[Field]) -> String {
     {
         let (start, end) = (bytes.start, bytes.end);
         let read = match holds {
-            Holds::Bytes => format!("raw.slice(at + {start}, at + {end})"),
+            Holds::Bytes => format!("raw[at + {start}..at + {end}]"),
             Holds::Number(width) => {
                 let bits = width.bits();
                 let unsigned = match bits {

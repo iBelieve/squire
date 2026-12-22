@@ -70,7 +70,7 @@ pub fn Blocks<D>.block(self, number: Int) -> Result<Bytes, Str> {
                 None => {}
             }
         }
-        self.kept.insert(number, self.read(number, 1)?)
+        self.kept.insert(number, self.read(start: number, count: 1)?)
     }
     Ok(bytes(self.kept[number]))
 }
@@ -82,7 +82,7 @@ pub fn Blocks<D>.superblock(self) -> Result<Bytes, Str> {
     if self.changed.contains_key(number) {
         return Ok(bytes(self.changed[number]))
     }
-    read_bytes(self.disk, number * self.size, self.size)
+    read_bytes(self.disk, start: number * self.size, count: self.size)
 }
 
 /// The `count` blocks from block `start`, not kept.
@@ -92,14 +92,14 @@ pub fn Blocks<D>.read(self, start: Int, count: Int) -> Result<Bytes, Str> {
     }
     let numbers = start..start + count
     if self.changed.len() == 0 || !numbers.iter().any(fn(n) { self.changed.contains_key(n) }) {
-        return read_bytes(self.disk, start * self.size, count * self.size)
+        return read_bytes(self.disk, start: start * self.size, count: count * self.size)
     }
     var data = bytes(0)
     for number in numbers {
         if self.changed.contains_key(number) {
             data.push_bytes(self.changed[number])
         } else {
-            data.push_bytes(read_bytes(self.disk, number * self.size, self.size)?)
+            data.push_bytes(read_bytes(self.disk, start: number * self.size, count: self.size)?)
         }
     }
     Ok(data)
@@ -152,7 +152,7 @@ pub fn read_bytes<D: Disk>(disk: D, start: Int, count: Int) -> Result<Bytes, Str
     var data = bytes(0)
     while data.len() < count {
         let more = min(count - data.len(), MAX_REQUEST)
-        let part = disk.read((start + data.len()) / SECTOR, more / SECTOR)?
+        let part = disk.read(sector: (start + data.len()) / SECTOR, count: more / SECTOR)?
         if part.len() != more {
             return Err("the disk gave {part.len()} bytes, not {more}")
         }

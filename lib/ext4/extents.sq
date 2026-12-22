@@ -200,7 +200,7 @@ fn Tree.gather<D: Disk>(self, blocks: Blocks<D>, node: Bytes, depth: Int) -> Res
             count: if written { length } else { length - UNWRITTEN },
             written: written,
         }
-        if piece.count == 0 || piece.block < self.end() || !blocks.has(piece.start, piece.count) {
+        if piece.count == 0 || piece.block < self.end() || !blocks.has(start: piece.start, count: piece.count) {
             return damaged()
         }
         if self.pieces.len() >= MAX_READ {
@@ -238,7 +238,7 @@ pub fn Tree.find(self, block: Int, end: Int) -> Piece {
     let next = self.up_to(block)
     if next > 0 && self.pieces[next - 1].end() > block {
         let piece = self.pieces[next - 1]
-        return piece.part(block, min(end, piece.end()))
+        return piece.part(from: block, to: min(end, piece.end()))
     }
     let until = if next < self.pieces.len() { min(end, self.pieces[next].block) } else { end }
     Piece { block: block, start: 0, count: until - block, written: false }
@@ -265,14 +265,14 @@ pub fn Tree.put(self, piece: Piece) -> Nil {
     var waits = true
     for old in before {
         if old.block < piece.block {
-            self.add(old.part(old.block, min(old.end(), piece.block)))
+            self.add(old.part(from: old.block, to: min(old.end(), piece.block)))
         }
         if waits && old.end() > piece.block {
             self.add(piece)
             waits = false
         }
         if old.end() > piece.end() {
-            self.add(old.part(max(old.block, piece.end()), old.end()))
+            self.add(old.part(from: max(old.block, piece.end()), to: old.end()))
         }
     }
 }
@@ -298,10 +298,10 @@ pub fn Tree.cut(self, end: Int) -> List<Piece> {
     var gone = []
     for old in replace(self.pieces, []) {
         if old.block < end {
-            self.pieces.push(old.part(old.block, min(old.end(), end)))
+            self.pieces.push(old.part(from: old.block, to: min(old.end(), end)))
         }
         if old.end() > end {
-            gone.push(old.part(max(old.block, end), old.end()))
+            gone.push(old.part(from: max(old.block, end), to: old.end()))
         }
     }
     gone
@@ -352,10 +352,10 @@ pub fn Tree.write<D: Disk>(self, blocks: Blocks<D>) -> Result<Bytes, Str> {
         var above = bytes(0)
         var at = 0
         while at < entries.len() {
-            let part = entries.slice(at, min(at + full, entries.len()))
+            let part = entries[at..min(at + full, entries.len())]
             let number = self.nodes[used]
             used += 1
-            blocks.put(number, node(part, depth, blocks.size))
+            blocks.put(number, node(part, depth, size: blocks.size))
             above.push_bytes(Branch {
                 block: part.u32_le(0),
                 node_low: u32(number & 0xffff_ffff),
@@ -368,7 +368,7 @@ pub fn Tree.write<D: Disk>(self, blocks: Blocks<D>) -> Result<Bytes, Str> {
         entries = above
         depth += 1
     }
-    Ok(node(entries, depth, ROOT_SIZE))
+    Ok(node(entries, depth, size: ROOT_SIZE))
 }
 
 /// The node with `entries`, `depth` levels above the leaves.
@@ -385,7 +385,7 @@ fn node(entries: Bytes, depth: Int, size: Int) -> Bytes {
 }
 
 /// The root of a tree with no extents.
-pub fn empty_root() -> Bytes { node(bytes(0), 0, ROOT_SIZE) }
+pub fn empty_root() -> Bytes { node(bytes(0), depth: 0, size: ROOT_SIZE) }
 
 /// For the tests: a disk of zeros.
 record Zeros { sectors: Int }
@@ -411,7 +411,7 @@ fn leaf(extents: List<(Int, Int, Int)>) -> Bytes {
 }
 
 test "blocks are found in extents, and between them are holes" {
-    let blocks = Blocks(Zeros { sectors: 2000 }, 1024, 1000)
+    let blocks = Blocks(Zeros { sectors: 2000 }, size: 1024, count: 1000)
     // Blocks 2 to 4, and 10 and 11, which were never written.
     let root = leaf([(2, 3, 100), (10, UNWRITTEN + 2, 200)])
     for (block, start, count) in [
@@ -423,20 +423,20 @@ test "blocks are found in extents, and between them are holes" {
         (11, None, 1),
         (12, None, 8),
     ] {
-        assert_eq(find_run(blocks, root, block, 20)?, Run { start: start, count: count })
+        assert_eq(find_run(blocks, root, block, end: 20)?, Run { start: start, count: count })
     }
     // The file may end in the middle of an extent.
-    assert_eq(find_run(blocks, root, 2, 4)?.count, 2)
-    assert_eq(find_run(blocks, leaf([]), 0, 7)?, Run { start: None, count: 7 })
+    assert_eq(find_run(blocks, root, block: 2, end: 4)?.count, 2)
+    assert_eq(find_run(blocks, leaf([]), block: 0, end: 7)?, Run { start: None, count: 7 })
 }
 
 test "an extent past the end of the disk, or a node that is none, is damage" {
-    let blocks = Blocks(Zeros { sectors: 2000 }, 1024, 1000)
+    let blocks = Blocks(Zeros { sectors: 2000 }, size: 1024, count: 1000)
     var crowded = leaf([])
     crowded.set_le(2, u16(5))
     var deep = leaf([])
     deep.set_le(6, u16(MAX_DEPTH + 1))
     for root in [leaf([(0, 2, 999)]), leaf([(0, 1, 0)]), bytes(60), crowded, deep] {
-        assert_eq(find_run(blocks, root, 0, 10), damaged())
+        assert_eq(find_run(blocks, root, block: 0, end: 10), damaged())
     }
 }

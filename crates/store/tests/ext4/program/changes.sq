@@ -9,7 +9,7 @@ pub fn change<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
     if !line.starts_with("!") {
         return make(volume, line)
     }
-    let refused = line.byte_slice(1, line.byte_len())
+    let refused = line.byte_slice(start: 1, end: line.byte_len())
     match make(volume, refused) {
         Ok(_) => { return Err("this did not fail: {refused}") }
         Err(why) => {
@@ -50,7 +50,7 @@ fn make<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
             }
         }
         "write" => {
-            let data = made_up(parts[3].parse_int()?, parts[4].parse_int()?)
+            let data = made_up(count: parts[3].parse_int()?, seed: parts[4].parse_int()?)
             let _ = volume.write(at(volume, path)?, parts[2].parse_int()?, data)?
         }
         // Single bytes, each so far from the others that it has a block of
@@ -86,7 +86,7 @@ fn make<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
         "remove" => volume.remove(at(volume, folder)?, name)?,
         "link" => {
             let (to, new_name) = parted(parts[2])
-            volume.link(at(volume, path)?, at(volume, to)?, new_name)?
+            volume.link(file: at(volume, path)?, folder: at(volume, to)?, new_name)?
         }
         "rename" => {
             let (to, new_name) = parted(parts[2])

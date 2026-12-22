@@ -30,8 +30,8 @@
 //! (each case holds at most one).
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Expr, Fields, FieldsPattern, FnDef, Holds, ImplDef, Pattern, Piece, Pos, Stmt,
-    StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr, UnOp, same_constants,
+    Args, At, BinOp, Block, Callee, Expr, Fields, FieldsPattern, FnDef, Holds, ImplDef, Pattern, Piece, Pos,
+    Stmt, StmtKind, Target, TraitDef, TypeBody, TypeDef, TypeExpr, UnOp, same_constants,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
@@ -101,10 +101,49 @@ pub struct Global {
     /// For a function, which parameters are `own`: it takes those
     /// resources for good.
     pub owns: Rc<[bool]>,
+    /// For a function, its parameters as a call sees them.
+    pub slots: Slots,
     /// For a function, the parameter whose Bytes it changes, if any.
     pub changes: Option<usize>,
     /// Whether its type's byte layout gives it.
     pub layout: bool,
+}
+
+/// What a call can say about a function's arguments: a slot for each of its
+/// parameters but `self`. None for a function value, whose parameters have
+/// no names.
+pub type Slots = Option<Rc<[Slot]>>;
+
+/// A parameter, as a call sees it.
+#[derive(Debug, Clone)]
+pub struct Slot {
+    pub name: Rc<str>,
+    /// The one beside it that it could be swapped with ([`FnDef::twin`]):
+    /// then a call has to name it.
+    pub twin: Option<Rc<str>>,
+    /// What it is if a call leaves it out, if one can: a constant.
+    pub default: Option<Rc<At<Expr>>>,
+}
+
+impl Slot {
+    /// Whether a call has to name it.
+    pub fn named(&self) -> bool {
+        self.twin.is_some() || self.default.is_some()
+    }
+}
+
+/// Two slots are alike if the same calls are right for both and mean the
+/// same.
+impl PartialEq for Slot {
+    fn eq(&self, other: &Slot) -> bool {
+        self.named() == other.named()
+            && (!self.named() || self.name == other.name)
+            && match (&self.default, &other.default) {
+                (Some(a), Some(b)) => a.same_constant(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -191,6 +230,8 @@ pub struct TraitInfo {
 pub struct TraitMethodInfo {
     pub name: Rc<str>,
     pub scheme: Scheme,
+    /// Its parameters, as a call of any type's method sees them.
+    pub slots: Slots,
     /// Whether it has a default body.
     pub default: bool,
 }
@@ -242,9 +283,8 @@ fn impl_tag(trait_name: &str, key: &str) -> Rc<str> {
 /// The names of the records the constant `expr` makes.
 fn records_in(expr: &Expr, out: &mut Vec<Rc<str>>) {
     match expr {
-        Expr::List(items, _) | Expr::Tuple(items) | Expr::Call(_, items, _) => {
-            items.iter().for_each(|e| records_in(e, out));
-        }
+        Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| records_in(e, out)),
+        Expr::Call(_, args, _) => args.given.iter().for_each(|e| records_in(e, out)),
         Expr::Record(name, fields, ..) => {
             out.push(name.clone());
             fields.iter().for_each(|(_, e)| records_in(e, out));
@@ -405,6 +445,8 @@ struct Local {
     /// A function that uses a list lent to the function around it: the
     /// name of that list. It cannot be kept.
     uses_lent: Option<Rc<str>>,
+    /// The parameters of a function defined by `fn`.
+    slots: Slots,
 }
 
 /// What was moved: each variable, by its scope's depth and name.
@@ -467,6 +509,7 @@ impl Local {
             lends_list: None,
             captured: None,
             uses_lent: None,
+            slots: None,
         }
     }
 }
@@ -1284,6 +1327,7 @@ impl Checker {
                             uses: BTreeSet::new(),
                             static_fn: false,
                             owns: Rc::new([]),
+                            slots: None,
                             changes: None,
                             layout: false,
                         },
@@ -1391,6 +1435,7 @@ impl Checker {
             if let Some(old) = saved.globals.get(name)
                 && (old.scheme != scheme
                     || old.owns != global.owns
+                    || old.slots != global.slots
                     || (global.changes.is_some() && old.changes.is_none()))
             {
                 let def = program
@@ -1426,6 +1471,8 @@ impl Checker {
                         format!("would change type from {} to {scheme}", old.scheme)
                     } else if old.owns != global.owns {
                         "would take its own parameters differently".to_string()
+                    } else if old.slots != global.slots {
+                        "would change the names or defaults its calls rely on".to_string()
                     } else {
                         "would change the Bytes it is given".to_string()
                     };
@@ -2672,6 +2719,7 @@ impl Checker {
                         uses: BTreeSet::new(),
                         static_fn: false,
                         owns: Rc::new([]),
+                        slots: None,
                         changes: None,
                         layout: false,
                     },
@@ -2883,11 +2931,15 @@ impl Checker {
                 } else {
                     self.signature(def)
                 };
-                let ty = ty.and_then(|ty| self.define(name, ty, Kind::Fn));
+                let slots = ty.and_then(|ty| {
+                    let slots = self.slots(def, &ty)?;
+                    self.define(name, ty, Kind::Fn)?;
+                    Ok(slots)
+                });
                 if top {
                     self.clear_generics();
                 }
-                ty?;
+                let slots = slots?;
                 if top {
                     self.drop_method(name, def)?;
                     if let Some((key, "drop")) = name.split_once('.')
@@ -2904,10 +2956,13 @@ impl Checker {
                     let global = self.globals.get_mut(name).expect("defined");
                     global.static_fn = def.is_static();
                     global.owns = def.params.iter().map(|p| p.own).collect();
+                    global.slots = slots;
                     global.changes = def.params.iter().position(|p| p.changes);
                     global.layout = def.layout;
                 } else if def.params.iter().any(|p| p.own) {
                     return Err("only top-level functions take own parameters".into());
+                } else if let Some(local) = self.scopes.last_mut().and_then(|scope| scope.get_mut(name)) {
+                    local.slots = slots;
                 }
             }
         }
@@ -3112,21 +3167,25 @@ impl Checker {
                 self.pos = method.def.pos;
                 let scheme = self.set_generics(&method.def).and_then(|()| {
                     let ty = self.signature_as(&method.def, Sig::Trait)?;
+                    let slots = self.slots(&method.def, &ty)?;
                     let effects = match ty.eff() {
                         Some(Eff::Params(ps)) => ps.len() as u32,
                         _ => 0,
                     };
-                    Ok(Scheme {
+                    let scheme = Scheme {
                         params: self.generics.clone(),
                         bounds: self.bounds.clone(),
                         ty,
                         effects,
-                    })
+                    };
+                    Ok((scheme, slots))
                 });
                 self.clear_generics();
+                let (scheme, slots) = scheme?;
                 methods.push(TraitMethodInfo {
                     name: method.def.method_name().into(),
-                    scheme: scheme?,
+                    scheme,
+                    slots,
                     default: method.default,
                 });
             }
@@ -3394,7 +3453,29 @@ impl Checker {
                     "{name} should be {expected}, as trait {trait_name} says, not {found}"
                 ));
             }
+            // Calls go by the trait, whichever type's method they reach.
+            let optional = method.params.iter().find(|p| p.default.is_some());
+            if let Some(what) = optional.map(|p| &p.name).or(method.symmetric.first()) {
+                return Err(format!(
+                    "{name} takes its arguments as trait {trait_name} says: leave out what it says of {what}, its {}",
+                    if optional.is_some() {
+                        "default"
+                    } else {
+                        "symmetric"
+                    }
+                ));
+            }
+            let own = method.params.iter().filter(|p| &*p.name != "self");
+            for (slot, own) in m.slots.as_ref().into_iter().flat_map(|s| s.iter()).zip(own) {
+                if slot.named() && !same_param(&slot.name, &own.name) {
+                    return Err(format!(
+                        "{name} has {} where trait {trait_name} has {}: calls go by the trait's names, so use them here too",
+                        own.name, slot.name
+                    ));
+                }
+            }
             self.define(name, ty, Kind::Fn)?;
+            self.globals.get_mut(name).expect("defined").slots = m.slots.clone();
             self.clear_generics();
         }
         // The defaults it leaves to the trait.
@@ -3427,6 +3508,7 @@ impl Checker {
                     uses,
                     static_fn: false,
                     owns: Rc::new([]),
+                    slots: m.slots.clone(),
                     changes: None,
                     layout: false,
                 },
@@ -3750,9 +3832,7 @@ impl Checker {
             for (field, value) in &def.defaults {
                 self.pos = value.pos;
                 let Some(constant) = value.constant(&|name| self.case_type(name).is_some()) else {
-                    return Err(format!(
-                        "the default of {field} is not a constant: a literal, an enum's case, or a list, tuple or record of them"
-                    ));
+                    return Err(not_constant(field));
                 };
                 let (_, ty) = fields.iter().find(|(f, _)| f == field).expect("its own field");
                 self.expect(value, ty, &format!("the default of {field}"))?;
@@ -3761,6 +3841,154 @@ impl Checker {
             self.generics = saved;
             self.bounds = saved_bounds;
             self.types.get_mut(&def.name).expect("defined").defaults = Rc::new(defaults);
+        }
+        Ok(())
+    }
+
+    /// The parameters of `def`, a function of type `ty`, as its calls see
+    /// them. Their defaults have to be constants of their types.
+    fn slots(&mut self, def: &FnDef, ty: &Ty) -> Checked<Slots> {
+        let Ty::Fn(types, ..) = ty else {
+            unreachable!("a function's type");
+        };
+        let mut slots = Vec::new();
+        for (i, (param, ty)) in def.params.iter().zip(types.iter()).enumerate() {
+            if &*param.name == "self" {
+                continue;
+            }
+            let default = match &param.default {
+                Some(value) => {
+                    let outer = std::mem::replace(&mut self.pos, value.pos);
+                    let Some(constant) = value.constant(&|name| self.case_type(name).is_some()) else {
+                        return Err(not_constant(&param.name));
+                    };
+                    self.expect(value, ty, &format!("the default of {}", param.name))?;
+                    self.pos = outer;
+                    Some(Rc::new(At::new(value.pos, constant)))
+                }
+                None => None,
+            };
+            slots.push(Slot {
+                name: called(&param.name),
+                twin: def.twin(i).map(called),
+                default,
+            });
+        }
+        Ok(Some(slots.into()))
+    }
+
+    /// The parameters of the function `f`, a local or a global, if calls
+    /// can name them.
+    fn slots_of(&self, f: &str) -> Slots {
+        match self.local_at(f) {
+            Some((_, local)) => local.slots.clone(),
+            None => self.globals.get(f)?.slots.clone(),
+        }
+    }
+
+    /// Match the arguments of a call of `f` with its parameters `slots`:
+    /// the names they give are right, those that have to have one do, and
+    /// each parameter left out gets its default. As in a record, a variable
+    /// with the parameter's own name says which it is: `move(from, to)`.
+    fn arrange(&mut self, f: &str, slots: &Slots, args: &Args) -> Checked<()> {
+        let names = || args.names.iter().flatten();
+        let Some(slots) = slots else {
+            return match names().next() {
+                Some(name) => {
+                    self.pos = name.pos;
+                    Err(format!(
+                        "{f} has no names for its arguments: leave out {}:",
+                        name.node
+                    ))
+                }
+                None => Ok(()),
+            };
+        };
+        // Then the call says how many it takes.
+        let all_required = slots.iter().all(|s| s.default.is_none());
+        if all_required && names().next().is_none() && args.given.len() != slots.len() {
+            return Ok(());
+        }
+        let call = self.pos;
+        let mut defaults = Vec::new();
+        let mut next = 0;
+        for ((name, value), variable) in args.names.iter().zip(&args.given).zip(&args.variables) {
+            let at = match name {
+                Some(name) => {
+                    self.pos = name.pos;
+                    let Some(at) = slots.iter().position(|s| s.name == name.node) else {
+                        let has: Vec<&str> = slots.iter().map(|s| &*s.name).collect();
+                        return Err(match has.is_empty() {
+                            true => format!("{f} has no parameter {}: it takes none", name.node),
+                            false => format!("{f} has no parameter {}, only {}", name.node, has.join(", ")),
+                        });
+                    };
+                    if at < next {
+                        let given = !defaults.iter().any(|(i, _)| *i == at);
+                        return Err(match given {
+                            true => format!("{f} gets its argument {} twice", name.node),
+                            false => format!(
+                                "{} goes before {}: arguments are in the order of {f}'s parameters",
+                                name.node,
+                                slots[next - 1].name
+                            ),
+                        });
+                    }
+                    at
+                }
+                None => {
+                    self.pos = value.pos;
+                    let Some(slot) = slots.get(next) else {
+                        let n = slots.len();
+                        return Err(format!(
+                            "{f} takes {n} argument{} at most, not {}",
+                            if n == 1 { "" } else { "s" },
+                            args.given.len()
+                        ));
+                    };
+                    let name = &slot.name;
+                    if slot.default.is_some() {
+                        let named = slots[next..]
+                            .iter()
+                            .position(|s| Some(&s.name) == variable.as_ref());
+                        next + named
+                            .ok_or_else(|| format!("{name} is optional in {f}, so name it: {name}: ..."))?
+                    } else if Some(name) == variable.as_ref() {
+                        next
+                    } else if let Some(twin) = &slot.twin {
+                        return Err(format!(
+                            "name this argument of {f}, as {name}: ... ({name} and {twin} are of one type, so nothing would tell if they were swapped)"
+                        ));
+                    } else {
+                        next
+                    }
+                }
+            };
+            self.pos = call;
+            self.left_out(f, slots, next..at, &mut defaults)?;
+            next = at + 1;
+        }
+        self.left_out(f, slots, next..slots.len(), &mut defaults)?;
+        args.defaults.get_or_init(|| defaults);
+        Ok(())
+    }
+
+    /// Give the parameters of `f` in `range`, which a call leaves out, their
+    /// defaults, or fail if one has none.
+    fn left_out(
+        &self,
+        f: &str,
+        slots: &[Slot],
+        range: std::ops::Range<usize>,
+        defaults: &mut Vec<(usize, At<Expr>)>,
+    ) -> Checked<()> {
+        for at in range {
+            let Some(value) = &slots[at].default else {
+                return Err(format!("{f} needs its argument {} too", slots[at].name));
+            };
+            let constant = value.constant(&|_| true).expect("checked where it is defined");
+            // An error about it is the call's.
+            defaults.push((at, At::new(self.pos, constant)));
         }
         Ok(())
     }
@@ -5542,15 +5770,15 @@ impl Checker {
                     }
                     return Ok(ty);
                 }
-                let args: Vec<&At<Expr>> = args.iter().collect();
                 match &callee.node {
                     Expr::Var(name) => {
                         self.note_read(name);
-                        self.call_named(expr, name, &args)?
+                        self.call_named(expr, name, args)?
                     }
                     _ => {
+                        self.arrange("this function", &None, args)?;
                         let ty = self.expr(callee)?;
-                        self.call(None, &ty, &args, &[])?
+                        self.call(None, &ty, &args.all(), &[], &None)?
                     }
                 }
             }
@@ -6471,7 +6699,7 @@ impl Checker {
         call: &Expr,
         receiver: &At<Expr>,
         name: &Rc<str>,
-        args: &[At<Expr>],
+        args: &Args,
         chosen: &RefCell<Callee>,
     ) -> Checked<Ty> {
         // `Counter.new(...)`: a type's name, not a value's.
@@ -6507,7 +6735,10 @@ impl Checker {
                 let ty = self.instantiate(&scheme, &method);
                 self.note_callee(call, &ty);
                 let owns = self.owns_of(&method);
-                let ret = self.apply_method(&method, &ty, receiver, &receiver_ty, args, &owns)?;
+                let slots = self.globals[&method].slots.clone();
+                self.arrange(&method, &slots, args)?;
+                let args = args.all();
+                let ret = self.apply_method(&method, &ty, receiver, &receiver_ty, &args, &owns, &slots)?;
                 *chosen.borrow_mut() = Callee::Method(method);
                 return Ok(ret);
             }
@@ -6518,31 +6749,27 @@ impl Checker {
                 .get(i as usize)
                 .cloned()
                 .unwrap_or_else(|| Rc::from([]));
-            let found: Vec<(Rc<str>, Scheme)> = traits
+            let found: Vec<(Rc<str>, Scheme, Slots)> = traits
                 .iter()
                 .filter_map(|t| {
                     let m = self.traits.get(t)?.methods.iter().find(|m| m.name == *name)?;
-                    Some((t.clone(), m.scheme.clone()))
+                    Some((t.clone(), m.scheme.clone(), m.slots.clone()))
                 })
                 .collect();
             match &found[..] {
                 [] => {}
-                [(trait_name, scheme)] => {
+                [(trait_name, scheme, slots)] => {
                     self.use_type(trait_name);
-                    let ty = self.instantiate_trait_method(scheme, &format!("{trait_name}.{name}"));
+                    let method = format!("{trait_name}.{name}");
+                    let ty = self.instantiate_trait_method(scheme, &method);
                     self.note_callee(call, &ty);
-                    let ret = self.apply_method(
-                        &format!("{trait_name}.{name}"),
-                        &ty,
-                        receiver,
-                        &receiver_ty,
-                        args,
-                        &[],
-                    )?;
+                    self.arrange(&method, slots, args)?;
+                    let ret =
+                        self.apply_method(&method, &ty, receiver, &receiver_ty, &args.all(), &[], slots)?;
                     *chosen.borrow_mut() = Callee::Trait(name.clone());
                     return Ok(ret);
                 }
-                [(a, _), (b, _), ..] => {
+                [(a, ..), (b, ..), ..] => {
                     return Err(format!(
                         "{name} is a method of both {a} and {b}: which one {} means is unclear",
                         self.display(&resolved)
@@ -6557,6 +6784,8 @@ impl Checker {
                     builtin.usage()
                 ));
             }
+            self.arrange(name, &builtins::slots(name), args)?;
+            let args = &args.given;
             *chosen.borrow_mut() = Callee::Builtin;
             let mut tys = vec![receiver_ty];
             for arg in args {
@@ -6607,14 +6836,16 @@ impl Checker {
 
     /// Check a call of the method `method`, of type `ty`, on a
     /// `receiver_ty`, for its result.
+    #[allow(clippy::too_many_arguments)]
     fn apply_method(
         &mut self,
         method: &str,
         ty: &Ty,
         receiver: &At<Expr>,
         receiver_ty: &Ty,
-        args: &[At<Expr>],
+        args: &[&At<Expr>],
         owns: &[bool],
+        slots: &Slots,
     ) -> Checked<Ty> {
         let Ty::Fn(params, ret, _) = ty else {
             return Err(format!("{method} is not a function"));
@@ -6636,12 +6867,12 @@ impl Checker {
             ));
         }
         let mut all = vec![receiver];
-        all.extend(args.iter());
+        all.extend(args);
         if owns.first() == Some(&true) {
             self.give(method, 0, &all, params)?;
         }
         for (i, (arg, param)) in args.iter().zip(params[1..].iter()).enumerate() {
-            self.expect(arg, param, &format!("argument {} of {method}", i + 1))?;
+            self.expect(arg, param, &argument(method, i, slots))?;
             if owns.get(i + 1) == Some(&true) {
                 self.give(method, i + 1, &all, params)?;
             }
@@ -6673,7 +6904,7 @@ impl Checker {
         call: &Expr,
         ty_name: &Rc<str>,
         name: &Rc<str>,
-        args: &[At<Expr>],
+        args: &Args,
         chosen: &RefCell<Callee>,
     ) -> Checked<Ty> {
         let f: Rc<str> = format!("{ty_name}.{name}").into();
@@ -6694,9 +6925,10 @@ impl Checker {
         let scheme = self.scheme_of(&f).expect("defined");
         let ty = self.instantiate(&scheme, &f);
         self.note_callee(call, &ty);
-        let args: Vec<&At<Expr>> = args.iter().collect();
         let owns = self.owns_of(&f);
-        let ret = self.call(Some(&f), &ty, &args, &owns)?;
+        let slots = self.globals[&f].slots.clone();
+        self.arrange(&f, &slots, args)?;
+        let ret = self.call(Some(&f), &ty, &args.all(), &owns, &slots)?;
         *chosen.borrow_mut() = Callee::Static(f);
         Ok(ret)
     }
@@ -6708,8 +6940,20 @@ impl Checker {
 
     /// A call of the function named `name`: a variable, a global or a
     /// built-in.
-    fn call_named(&mut self, call: &Expr, name: &Rc<str>, args: &[&At<Expr>]) -> Checked<Ty> {
+    fn call_named(&mut self, call: &Expr, name: &Rc<str>, args: &Args) -> Checked<Ty> {
         let defined = self.scheme_of(name).is_some();
+        let slots = match defined {
+            true => self.slots_of(name),
+            false => builtins::slots(name),
+        };
+        let known = defined
+            || self.case_type(name).is_some()
+            || builtins::find(name).is_some()
+            || builtins::is_place_form(name, args.given.len());
+        if known {
+            self.arrange(name, &slots, args)?;
+        }
+        let args = &args.all()[..];
         if !defined && let Some((ty, holds)) = self.case(name) {
             let holds = match holds {
                 Holds::One(holds) => holds,
@@ -6813,7 +7057,7 @@ impl Checker {
         })?;
         self.note_callee(call, &ty);
         let owns = self.owns_of(name);
-        self.call(Some(name), &ty, args, &owns)
+        self.call(Some(name), &ty, args, &owns, &slots)
     }
 
     /// Fail if a resource is passed to a built-in that would keep or copy
@@ -6999,7 +7243,14 @@ impl Checker {
         }
     }
 
-    fn call(&mut self, name: Option<&str>, ty: &Ty, args: &[&At<Expr>], owns: &[bool]) -> Checked<Ty> {
+    fn call(
+        &mut self,
+        name: Option<&str>,
+        ty: &Ty,
+        args: &[&At<Expr>],
+        owns: &[bool],
+        slots: &Slots,
+    ) -> Checked<Ty> {
         let ty = match self.resolve(ty) {
             Ty::Var(v) => {
                 let params: Vec<Ty> = args.iter().map(|_| self.fresh()).collect();
@@ -7025,7 +7276,7 @@ impl Checker {
             ));
         }
         for (i, (arg, param)) in args.iter().zip(params.iter()).enumerate() {
-            self.expect(arg, param, &format!("argument {} of {name}", i + 1))?;
+            self.expect(arg, param, &argument(name, i, slots))?;
             if owns.get(i) == Some(&true) {
                 self.give(name, i, args, &params)?;
             }
@@ -7111,6 +7362,37 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
 fn names_of<T>(fields: &[(Rc<str>, T)]) -> String {
     let names: Vec<&str> = fields.iter().map(|(f, _)| &**f).collect();
     names.join(", ")
+}
+
+/// What calls name the parameter `name`: `_x` is an `x` the function does
+/// not use, which is not theirs to know.
+fn called(name: &Rc<str>) -> Rc<str> {
+    match name.strip_prefix('_') {
+        Some(used) if !used.is_empty() => used.into(),
+        _ => name.clone(),
+    }
+}
+
+/// Whether a function's parameter `own` has the name `wanted` that its
+/// trait or contract gives it.
+pub(crate) fn same_param(wanted: &str, own: &str) -> bool {
+    own == wanted || own.strip_prefix('_') == Some(wanted)
+}
+
+/// That the default of `name` is no constant.
+fn not_constant(name: &str) -> String {
+    format!(
+        "the default of {name} is not a constant: a literal, an enum's case, or a list, tuple or record of them"
+    )
+}
+
+/// What to call argument `i` of `f` in an error: by its name if calls have
+/// to give it, or else by its place.
+fn argument(f: &str, i: usize, slots: &Slots) -> String {
+    match slots.as_ref().and_then(|slots| slots.get(i)) {
+        Some(slot) if slot.named() => format!("the argument {} of {f}", slot.name),
+        _ => format!("argument {} of {f}", i + 1),
+    }
 }
 
 /// Those of the fields `def` that are not in `given`, if any: `x, y`.

@@ -6,7 +6,7 @@ provide Points {
     record Point { x: S32, y: S32 }
 
     fn make(x: S32, y: S32) -> Point {
-        keep(Place.at(int(x), int(y)))
+        keep(Place.at(x: int(x), y: int(y)))
         print("made {kept()}")
         Point { x: x, y: y }
     }

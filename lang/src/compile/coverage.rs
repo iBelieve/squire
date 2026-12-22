@@ -7,7 +7,7 @@
 //! The compiler notes each thing it compiles here; outside tests that
 //! does nothing.
 
-use crate::ast::{Callee, Expr, Pattern, Piece, StmtKind, Target};
+use crate::ast::{Args, Callee, Expr, Pattern, Piece, StmtKind, Target};
 use crate::check::{Body, Checker};
 use crate::types::Ty;
 
@@ -72,6 +72,21 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
             None => format!("unknown type {name}"),
         },
         Ty::Var(_) | Ty::Param(_) => "unknown".into(),
+    }
+}
+
+/// Note how a call gives its arguments.
+pub fn args(args: &Args) {
+    for name in &args.names {
+        let form = if name.is_some() {
+            "argument with a name"
+        } else {
+            "argument"
+        };
+        note(|| form.into());
+    }
+    if args.all().len() > args.given.len() {
+        note(|| "argument left out".into());
     }
 }
 
@@ -145,6 +160,9 @@ pub const FORMS: &[&str] = &[
     "pattern tuple",
     "pattern record",
     "pattern case with fields",
+    "argument",
+    "argument with a name",
+    "argument left out",
     "callee built-in",
     "callee method",
     "callee static",

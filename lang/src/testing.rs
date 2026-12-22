@@ -2,7 +2,7 @@
 //! beside the code they test.
 //!
 //! ```text
-//! fn gcd(a: Int, b: Int) -> Int { if b == 0 { a } else { gcd(b, a % b) } }
+//! fn gcd(a: Int, b: Int) -> Int symmetric(a, b) { if b == 0 { a } else { gcd(b, a % b) } }
 //!
 //! test "gcd of a multiple is the smaller number" {
 //!     for n in [1, 7, 12] { assert_eq(gcd(n, n * 3), n) }
@@ -49,7 +49,8 @@
 //! It has what a `provide` block for the interface would: its functions,
 //! and a `resource` of its own for each one the interface hands out, or
 //! that comes along with it (`Buffer`, with a device whose queues take
-//! them). Each function must be as the interface has it. It can leave
+//! them). Each function must be as the interface has it, with the names
+//! calls give; the interface's defaults are its own. It can leave
 //! some out, and calling one of those fails the test. Its `let`s and
 //! `var`s are the file's, for tests to set and look at, and start anew for
 //! each test, before the file's own `let`s, which can call the fake. A

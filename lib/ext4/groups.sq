@@ -72,7 +72,7 @@ pub fn Volume<D>.group(self, number: Int) -> Result<Group, Str> {
         folders: int(low.folders) | int(high.folders) << 16,
         flags: low.flags,
     }
-    if !self.blocks.has(group.inode_table, 1) {
+    if !self.blocks.has(start: group.inode_table, count: 1) {
         return Err("the file system is damaged: a block group's inodes are not on the disk")
     }
     Ok(group)
@@ -229,7 +229,7 @@ pub fn Volume<D>.take_inode(self, home: Int, folder: Bool) -> Result<Int, Str> {
             continue
         }
         var map = self.blocks.block(group.inode_map)?
-        match find_free(map, 0, per_group, 1) {
+        match find_free(map, from: 0, end: per_group, most: 1) {
             Some((at, _)) => {
                 map[at / 8] |= bit_of(at)
                 self.blocks.put(group.inode_map, map)
