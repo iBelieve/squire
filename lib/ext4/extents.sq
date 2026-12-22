@@ -1,0 +1,110 @@
+// Where a file's blocks are on the disk: a tree of extents, each a run of
+// the file's blocks that are next to each other on the disk too. A node
+// starts with a header; a leaf's entries are extents, and any other node's
+// lead to the nodes below it. All entries are sorted by the file's block
+// they start at. The root is in the inode, the other nodes have a block
+// each.
+use @/disk/{Blocks, Disk}
+
+/// A run of a file's blocks: where it starts on the disk, or None if it is
+/// all zeros, with nothing on the disk to read; and how many there are.
+pub record Run {
+    start: Option<Int>,
+    count: Int,
+}
+
+let MAGIC = 0xf30a
+
+/// The size of the header, and of each entry.
+let ENTRY = 12
+
+/// The deepest a tree gets.
+let MAX_DEPTH = 5
+
+/// An extent longer than this is one that was set aside but not written: it
+/// is this much shorter, and reads as zeros.
+let UNWRITTEN = 32768
+
+fn damaged<T>() -> Result<T, Str> {
+    Err("the file system is damaged: a file's extents make no sense")
+}
+
+/// The run of a file's blocks from its block `block` on, of the file whose
+/// extents' root is `root`, and which has `end` blocks.
+pub fn find_run<D: Disk>(blocks: Blocks<D>, root: Bytes, block: Int, end: Int) -> Result<Run, Str> {
+    var node = bytes(root)
+    var depth = check_node(node)?
+    // The first block after those the node is about.
+    var node_end = end
+    while depth > 0 {
+        let at = last_entry(node, block)
+        node_end = min(node_end, next_start(node, at))
+        if at == 0 {
+            return Ok(Run { start: None, count: node_end - block })
+        }
+        let below = int(node.u32_le(at + 4)) | int(node.u16_le(at + 8)) << 32
+        node = blocks.block(below)?
+        if check_node(node)? != depth - 1 {
+            return damaged()
+        }
+        depth -= 1
+    }
+
+    let at = last_entry(node, block)
+    let hole_end = min(node_end, next_start(node, at))
+    if at == 0 {
+        return Ok(Run { start: None, count: hole_end - block })
+    }
+    let length = int(node.u16_le(at + 4))
+    let written = length <= UNWRITTEN
+    let count = if written { length } else { length - UNWRITTEN }
+    let skipped = block - int(node.u32_le(at))
+    if skipped >= count {
+        return Ok(Run { start: None, count: hole_end - block })
+    }
+    let start = int(node.u32_le(at + 8)) | int(node.u16_le(at + 6)) << 32
+    if !blocks.has(start, count) {
+        return damaged()
+    }
+    Ok(Run {
+        start: if written { Some(start + skipped) } else { None },
+        count: min(count - skipped, end - block),
+    })
+}
+
+/// Fail unless `node` is one whose entries fit in it: how many levels there
+/// are below it.
+fn check_node(node: Bytes) -> Result<Int, Str> {
+    let entries = int(node.u16_le(2))
+    let depth = int(node.u16_le(6))
+    if int(node.u16_le(0)) != MAGIC || (entries + 1) * ENTRY > node.len() || depth > MAX_DEPTH {
+        return damaged()
+    }
+    Ok(depth)
+}
+
+/// Where in `node` the last entry is that starts at the file's block `block`
+/// or before; 0 if they all start after it.
+fn last_entry(node: Bytes, block: Int) -> Int {
+    // Entry `low` starts at `block` or before (0 is the header, which stands
+    // for none), and entry `high` after it (or is past the last).
+    var low = 0
+    var high = int(node.u16_le(2)) + 1
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if int(node.u32_le(middle * ENTRY)) <= block {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    low * ENTRY
+}
+
+/// The file's block that the entry after the one at `at` starts at.
+fn next_start(node: Bytes, at: Int) -> Int {
+    if at / ENTRY < int(node.u16_le(2)) { int(node.u32_le(at + ENTRY)) } else { NO_BLOCK }
+}
+
+/// More than the number of any block of a file.
+let NO_BLOCK = 1 << 32
