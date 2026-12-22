@@ -1,5 +1,4 @@
-// fetch: get an `https` URL, or post to one, and print the response (the
-// network milestone).
+// fetch: get an `https` URL, or post to one, and print the response.
 //
 // A console app: all it can reach of the network is HTTP, which init's
 // graph links it to, and through it only the hosts it was granted. It never

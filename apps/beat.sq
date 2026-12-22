@@ -1,5 +1,4 @@
-// Beat, written in Squire: two timers at once in one component (milestone
-// 6).
+// Beat, written in Squire: two timers at once in one component.
 //
 // It waits on the kernel's timer with `wait_for`, an async function of the
 // component model, as in WASI 0.3. It runs two loops at once inside the

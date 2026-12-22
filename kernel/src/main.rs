@@ -1,20 +1,18 @@
 //! The Squire kernel.
 //!
 //! Boots on aarch64, in QEMU's `virt` machine and on the Raspberry Pi 4 (what
-//! differs is in the device tree), prints to the PL011 UART, sets
-//! up a frame allocator, the MMU and a heap, takes a periodic interrupt from
-//! the ARM generic timer through the GIC (milestone 1), then has the
-//! on-device compiler component compile init, the root component, and
-//! starts it on Wasmtime. Init follows the composition graph in the boot
-//! image to compile, link and run everything else (milestones 2 to 5).
-//! Everything runs as tasks on the scheduler (`squire-sched`), and the timer
-//! preempts guests that run for longer than a tick (milestone 6). The
-//! compiler runs as native code, and compiles each component once per boot
-//! (milestone 7), to native code: Winch's first, Cranelift's once it is
-//! worth it. Drivers are components too: init can give one a device's
-//! registers and interrupt, such as the UART's input (milestone 8), or a
-//! virtio device, whose queues and DMA memory the kernel keeps (the virtio
-//! foundation).
+//! differs is in the device tree), prints to the PL011 UART, sets up a frame
+//! allocator, the MMU and a heap, takes a periodic interrupt from the ARM
+//! generic timer through the GIC, then has the on-device compiler component
+//! compile init, the root component, and starts it on Wasmtime. Init follows
+//! the composition graph in the boot image to compile, link and run
+//! everything else. Everything runs as tasks on the scheduler
+//! (`squire-sched`), and the timer preempts guests that run for longer than a
+//! tick. The compiler runs as native code, and compiles each component once
+//! per boot, to native code: Winch's first, Cranelift's once it is worth it.
+//! Drivers are components too: init can give one a device's registers and
+//! interrupt, such as the UART's input, or a virtio device, whose queues and
+//! DMA memory the kernel keeps.
 //!
 //! Kernel command line options (QEMU `-append`):
 //!

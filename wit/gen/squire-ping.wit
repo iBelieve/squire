@@ -4,7 +4,7 @@ package squire:ping@0.1.0;
 
 /// The pong service's interface. The `ping` app imports it and the `pong`
 /// component exports it, so ping can measure what a call from one component
-/// to another costs (milestone 4).
+/// to another costs.
 interface pong {
   /// A counter living in the pong component, so calls on a resource can
   /// be measured too ("everything is a resource"). A class, so ping's
