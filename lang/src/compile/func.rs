@@ -1920,6 +1920,11 @@ impl FnGen {
         self.emit(I::GlobalGet(c.global_set[name]));
         self.emit(I::I32Eqz);
         self.open(I::If(BlockType::Empty));
+        // Unset for want of an import: so is what this sets.
+        if let (Some(missing), Some(&unset)) = (c.missing, c.unset.get(name)) {
+            self.emit(I::GlobalGet(unset));
+            self.emit(I::GlobalSet(missing));
+        }
         self.text(c, message);
         self.emit(I::Call(rt::func::fail));
         self.close();
@@ -2202,8 +2207,9 @@ impl FnGen {
         });
         self.open(I::If(BlockType::Empty));
         let ret = self.ret.clone();
-        // A module's top-level code: an Err fails its start, with its
-        // message (the checker allows only a Str).
+        // Top-level code: an Err fails a module's start, or a test, with
+        // its message (the checker allows only a Str), once what the code
+        // holds is dropped.
         if self.top && !matches!(&ret, Ty::Named(name, _) if matches!(&**name, "Option" | "Result")) {
             let Some(CaseBody { ty: st, .. }) = &cases[1].1 else {
                 return Err("? on a Result whose Err holds nothing".into());
@@ -2214,6 +2220,11 @@ impl FnGen {
                 struct_type_index: *st,
                 field_index: 1,
             });
+            let message = self.local(reference(rt::ty::bytes));
+            self.emit(I::LocalSet(message));
+            self.unwind(c, 0)?;
+            self.settle_deferred(c);
+            self.emit(I::LocalGet(message));
             self.emit(I::Call(rt::func::fail));
             self.emit(I::Unreachable);
         } else {

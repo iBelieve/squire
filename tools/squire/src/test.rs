@@ -18,8 +18,13 @@ use lang::package::{MANIFEST, Source, sources};
 use lang::testing::{Failure, Ran, Suite};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
 use wasmtime::{Caller, Config, Engine, Instance, Linker, Module, Store};
+
+/// How much a compiled test may do, in WebAssembly instructions, and
+/// print, in bytes: far more than one that the interpreter's limits let
+/// end, so only a wrongly compiled one runs into them.
+const FUEL: u64 = 50_000_000_000;
+const MAX_PRINTED: usize = 16 << 20;
 
 /// The stack tests run on: the interpreter recurses deeply.
 const STACK: usize = 256 << 20;
@@ -242,6 +247,7 @@ impl Compiled {
         config.wasm_function_references(true);
         config.wasm_exceptions(true);
         config.wasm_multibyte_array_access(true);
+        config.consume_fuel(true);
         let engine = Engine::new(&config).map_err(|e| format!("{e:?}"))?;
         let module = Module::new(&engine, &wasm).map_err(|e| format!("compiling the tests: {e:?}"))?;
         Ok(Compiled { engine, module })
@@ -250,40 +256,53 @@ impl Compiled {
     /// Run test `i` in an instance of its own: what it printed, and its
     /// error.
     fn run(&self, i: usize) -> (Vec<String>, Option<String>) {
-        let printed = Arc::new(Mutex::new(Vec::new()));
-        let result = self.call(i, printed.clone());
+        let mut store = Store::new(&self.engine, Printed::default());
+        let result = self.call(i, &mut store);
         let error = result.unwrap_or_else(|trap| Some(format!("trap: {trap:?}")));
-        let printed = std::mem::take(&mut *printed.lock().expect("no panic"));
-        (printed, error)
+        (store.into_data().lines, error)
     }
 
-    fn call(&self, i: usize, printed: Arc<Mutex<Vec<String>>>) -> wasmtime::Result<Option<String>> {
+    fn call(&self, i: usize, store: &mut Store<Printed>) -> wasmtime::Result<Option<String>> {
         let mut linker = Linker::new(&self.engine);
-        linker.func_wrap(
-            "squire:console/console@0.1.0",
-            "print",
-            move |mut caller: Caller<'_, ()>, ptr: u32, len: u32| -> wasmtime::Result<()> {
-                let memory = caller.get_export("memory").and_then(|m| m.into_memory());
-                let memory = memory.expect("its memory");
-                let mut bytes = vec![0; len as usize];
-                memory.read(&caller, ptr as usize, &mut bytes)?;
-                let text = String::from_utf8_lossy(&bytes);
-                let mut printed = printed.lock().expect("no panic");
-                printed.extend(text.split('\n').map(String::from));
-                Ok(())
-            },
-        )?;
-        let mut store = Store::new(&self.engine, ());
-        let instance = linker.instantiate(&mut store, &self.module)?;
+        linker.func_wrap("squire:console/console@0.1.0", "print", print)?;
+        store.set_fuel(FUEL)?;
+        let instance = linker.instantiate(&mut *store, &self.module)?;
         let name = lang::compile::test_export(i);
-        let test = instance.get_typed_func::<(u32, u32), u32>(&mut store, &name)?;
-        let result = test.call(&mut store, (0, 0))?;
-        read_result(&mut store, &instance, result)
+        let test = instance.get_typed_func::<(u32, u32), u32>(&mut *store, &name)?;
+        let result = test.call(&mut *store, (0, 0))?;
+        read_result(store, &instance, result)
     }
 }
 
+/// What a compiled test printed.
+#[derive(Default)]
+struct Printed {
+    lines: Vec<String>,
+    bytes: usize,
+}
+
+/// The console's `print`.
+fn print(mut caller: Caller<'_, Printed>, ptr: u32, len: u32) -> wasmtime::Result<()> {
+    let memory = caller.get_export("memory").and_then(|m| m.into_memory());
+    let memory = memory.expect("its memory");
+    let mut bytes = vec![0; len as usize];
+    memory.read(&caller, ptr as usize, &mut bytes)?;
+    let printed = caller.data_mut();
+    printed.bytes += bytes.len() + 1;
+    if printed.bytes > MAX_PRINTED {
+        return Err(wasmtime::Error::msg("the compiled test prints without end"));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    printed.lines.extend(text.split('\n').map(String::from));
+    Ok(())
+}
+
 /// The error in the `result<_, string>` at `ptr`, if it is one.
-fn read_result(store: &mut Store<()>, instance: &Instance, ptr: u32) -> wasmtime::Result<Option<String>> {
+fn read_result(
+    store: &mut Store<Printed>,
+    instance: &Instance,
+    ptr: u32,
+) -> wasmtime::Result<Option<String>> {
     let memory = instance.get_memory(&mut *store, "memory").expect("its memory");
     let mut result = [0; 12];
     memory.read(&*store, ptr as usize, &mut result)?;
@@ -376,6 +395,17 @@ mod tests {
         let shown = one("fn f(x: Int) -> Int { f(x + 1) + 1 }", "print(f(0))");
         assert!(shown.contains("is there endless recursion?"), "{shown}");
         assert!(!shown.contains("differ"), "{shown}");
+        let shown = one("", "while true { print(\"still going\") }");
+        assert!(shown.contains("printed more than 64 KiB"), "{shown}");
+        assert!(!shown.contains("differ"), "{shown}");
+    }
+
+    #[test]
+    fn a_limit_on_comparing_is_no_difference() {
+        let code = "enum L { End, More(List<L>) }\nfn deep(n: Int) -> L { if n == 0 { End } else { More([deep(n - 1)]) } }";
+        let shown = one(code, "assert(deep(150) == deep(150), \"not equal\")");
+        assert!(shown.contains("nested too deeply to compare"), "{shown}");
+        assert!(!shown.contains("differ"), "{shown}");
     }
 
     #[test]
@@ -388,11 +418,43 @@ mod tests {
             [
                 format!("FAIL  :8: beside it\n      {refused}\n      in since, :3\n      in run, :5"),
                 format!(
-                    "FAIL  :9: uses it\n      start has no value yet (its definition has not run)\n      the let that sets start could not run: {refused}"
+                    "FAIL  :9: uses it\n      start has no value yet (its definition has not run)\n      the let that sets it could not run: {refused}"
                 ),
                 "ok    : needs none".into(),
             ]
         );
+    }
+
+    /// A `let` that needs one that is unset for want of an import is
+    /// unset too, and fails no test beside it; one that fails for another
+    /// reason does.
+    #[test]
+    fn lets_that_need_an_import_stay_unset() {
+        let file = |lets: &str| {
+            let source = format!(
+                "use squire:clock/Clock\nlet start = Clock.now()\nfn after(n: Int) -> U64 {{ start + u64(n) }}\n{lets}\nfn run(_args: List<Str>) -> Result<Nil, Str> {{\n    print(later)\n    Ok(nil)\n}}\ntest \"uses it\" {{ print(later) }}\ntest \"needs none\" {{ assert_eq(1 + 1, 2) }}\n"
+            );
+            run(Source::from(source.as_str()))
+        };
+        let refused = "a test cannot call Clock.now: it is another component's";
+        for lets in [
+            "let (later, last) = (after(1), 2)\nlet _both = u64(last) + later",
+            "let first = after(1)\nlet later = first + 1",
+        ] {
+            let shown = file(lets);
+            assert!(shown[0].contains("later has no value yet"), "{shown:?}");
+            assert!(
+                shown[0].contains(&format!("the let that sets it could not run: {refused}")),
+                "{shown:?}"
+            );
+            assert!(!shown[0].contains("differ"), "{shown:?}");
+            assert_eq!(shown[1], "ok    : needs none");
+        }
+        let shown = file("let xs = [1]\nlet later = xs[3]");
+        for shown in shown {
+            assert!(shown.contains("index 3 is out of range"), "{shown}");
+            assert!(!shown.contains("differ"), "{shown}");
+        }
     }
 
     #[test]
@@ -459,6 +521,16 @@ mod tests {
         assert!(!shown.contains("differ"), "{shown}");
         let shown = one(code, "let _r = R { name: \"local\" }\nprint(global.name)");
         assert_eq!(shown, "ok    : t");
+        // `?` leaves the test as `return` does: what it holds is dropped.
+        let code = format!("{code}\nfn bad() -> Result<Int, Str> {{ Err(\"bad\") }}");
+        for body in [
+            "let _r = R { name: \"local\" }\nlet _ = bad()?",
+            "for i in 0..3 {\n    let _r = R { name: \"{i}\" }\n    print(bad()?)\n}",
+        ] {
+            let shown = one(&code, body);
+            assert!(shown.contains("bad\n") && shown.contains("drop "), "{shown}");
+            assert!(!shown.contains("differ"), "{shown}");
+        }
     }
 
     #[test]
