@@ -108,7 +108,10 @@ fi
 # Cranelift took 36 more), and CI runners can be 2.5 times slower: a
 # release run on CI stopped the spinner from the disk 112 seconds after
 # init, and a debug one reached `revert` only after 117 seconds once the
-# two Squire components were compiled, optimized and saved too. A debug
+# two Squire components (each with its own interpreter, then) were compiled,
+# optimized and saved too. Compiling 22 components on the device takes
+# about 35 seconds with Winch (several minutes with the compiler on
+# Pulley), and CI runners can be 2.5 times slower than that; a debug
 # kernel took 12 minutes to finish init on CI. The two TypeScript apps add
 # about 30 seconds of compiling (their shared engine comes precompiled). The compiled code that init
 # keeps on disk is saved in the background behind the typing: with 120
@@ -395,6 +398,27 @@ typist() {
     wait_for_line "note.txt version 3 is version 1 again" || return 0
     printf 'versions note.txt\r'
     wait_for_line "labels: private" || return 0
+    printf 'revert note.txt x\r'
+    wait_for_line "revert: not a version number: x" || return 0
+    # Folders: a file moved into one, and both removed.
+    printf 'mkdir box\r'
+    printf 'write draft.txt a draft\r'
+    printf 'mv draft.txt box/moved.txt\r'
+    printf 'cd box\r'
+    printf 'ls\r'
+    wait_for_match "^moved\\.txt +7 bytes  v1\$" || return 0
+    printf 'rm moved.txt\r'
+    printf 'cd ..\r'
+    printf 'rm box\r'
+    printf 'cd box\r'
+    wait_for_match "^cd: .*box" || return 0
+    printf 'zone system\r'
+    printf 'cd ..\r'
+    wait_for_line "cd: this is the top of the zone" || return 0
+    printf 'zone user\r'
+    # Ctrl-C cancels the line, and uptime counts hours, minutes and seconds.
+    printf 'cancelled\x03uptime\r'
+    wait_for_match "^up 0:[0-9]{2}:[0-9]{2}\$" || return 0
     # Components from the disk, while the system runs.
     printf 'cd apps\r'
     printf 'run hello.wasm disk\r'
@@ -527,6 +551,8 @@ expected=(
     "wasm: pl011 ("
     "[pl011] PL011 driver ready"
     "[init] started pl011 (restarts if it traps): console <- kernel, device <- kernel uart"
+    "wasm: lang ("
+    "[init] started lang (restarts if it traps), with no links"
     # The entropy driver, written in Squire, does the same.
     "[virtio-rng] virtio-rng driver ready (a queue of 4)"
     "[init] started virtio-rng (restarts if it traps): console <- kernel, device <- kernel virtio-rng"
@@ -541,8 +567,6 @@ expected=(
     "[shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
     "wasm: http ("
     "[init] started shell-http (restarts if it traps): clock <- kernel, egress <- shell-egress"
-    "wasm: lang ("
-    "[init] started lang (restarts if it traps), with no links"
     # The to-do service, written in Squire.
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
@@ -660,13 +684,13 @@ expected=(
     "[fetch] hello from the Squire test server"
     "[fetch] third line"
     "[init] fetch finished"
-    # A certificate for another name, and a name never granted.
-    "[init] line 48: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
-    "[init] line 52: fetch failed: elsewhere.test is not granted"
     # A request with a body and headers of its own.
     "[fetch] 5 bytes of text/plain, X-Test squire: hello"
     # One that is sent in pieces.
     "[fetch] 40000 bytes of text/plain, X-Test long: xxx"
+    # A certificate for another name, and a name never granted.
+    "[init] line 55: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
+    "[init] line 59: fetch failed: elsewhere.test is not granted"
     # A component that uses the GC proposal: Winch cannot compile it, so
     # Cranelift does. Its objects outlive collections and moves, and a
     # second instance that keeps everything alive traps when its GC heap
@@ -899,6 +923,9 @@ dns_asked=$(sort -u "$net/dns.log" 2>/dev/null | tr '\n' ' ')
 for request_line in "GET /hello HTTP/1.1" "Host: squire.test:$https_port" "User-Agent: Squire"; do
     grep -qxF "$request_line" "$net/http.log" 2>/dev/null || fail "expected \"$request_line\" in the HTTPS server's log"
 done
+# All of fetch's requests went over one connection.
+connections=$(grep -cxF connected "$net/http.log" 2>/dev/null || true)
+[[ "$connections" == 1 ]] || fail "expected one connection to the HTTPS server, got ${connections:-none}"
 # How long the kernel ran after init: until the test pressed the power
 # button and the work in the background was done. The kernel counted
 # preemptions while it ran.
@@ -931,8 +958,8 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] line 22: cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
 [init] line 27: cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
 [init] line 36: cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
-[init] line 48: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
-[init] line 52: fetch failed: elsewhere.test is not granted
+[init] line 55: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
+[init] line 59: fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
 [init] line 15: gc-hog failed: trapped: GC heap out of memory: no capacity for allocation of 131168 bytes
 wasm: unreachable trapped: wasm trap: wasm \`unreachable\` instruction executed
@@ -990,8 +1017,8 @@ expected=(
     "wasm: store ("
     "wasm: keeping compiled components on disk, through store"
     "wasm: pl011 ("
-    "wasm: virtio-rng ("
     "wasm: lang ("
+    "wasm: virtio-rng ("
     "wasm: shell ("
     "first"
     "wasm: hello ("
@@ -1042,4 +1069,4 @@ failures=$(grep -E "^(wasm: |\[init\] ).*(cannot|failed|trapped|did not)" <<<"$s
 $failures"
 log=$first_log
 
-echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, written in Squire, linked ping to pong both ways and timed the calls, ran beat's two timers at once, ran two TypeScript apps on one SpiderMonkey engine precompiled in the boot image, one holding pong's counter with \`using\` and awaiting the timer, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; a driver was refused a device it is not for; typing reached the shell through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners, written in Squire, both made progress for the ${ran}s after init until the test pressed the power button, and the kernel powered off once its work in the background was done. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm and the TypeScript apps came from the compile cache on the disk"
+echo "PASS: kernel booted; init and the services boot.graph starts came precompiled in the boot image, and the native compiler compiled each other component once to Winch's code (ping+pong the second time came from the compile cache) and the driver again to Cranelift's in the background; init ran hello, written in Squire, linked ping to pong both ways and timed the calls, ran beat's two timers at once, ran two TypeScript apps on one SpiderMonkey engine precompiled in the boot image, one holding pong's counter with \`using\` and awaiting the timer, could not start hello without its console link; a rogue virtio driver was refused every way it tried to misuse DMA, and the device was reset under a buffer it had; a driver was refused a device it is not for; typing reached the shell, written in Squire, through the driver component, which trapped on Ctrl-\\ and was restarted while the shell carried on, and the shell read entropy through the virtio-rng driver and was refused a host its egress was not granted, and ran Squire code in the language component, which type-checked it, stopped endless recursion and decoded a binary packet into a record; fetch got a page over TLS through the virtio-net driver, the TCP/IP stack and egress, which refused a wrong certificate and never looked up a name it was not granted; a component using WebAssembly GC ran on Cranelift's code, its objects outliving collections, and one that filled its GC heap trapped at its memory limit; a component trapped three ways in Winch's code, each fault reaching Wasmtime as its trap; a to-do service written in Squire, a component of its own, served the shell and an app written in Squire; two endless spinners, written in Squire, both made progress for the ${ran}s after init until the test pressed the power button, and the kernel powered off once its work in the background was done. The shell read and wrote files with versions on the virtio disk through the store, and compiled and ran hello.wasm and spinner.wasm from it without a reboot, stopping the spinner, and compiled fib.sq to a WebAssembly GC component and ran it; e2fsck found the disk whole$mounted; a second boot compiled nothing to boot, the saved file was there, and hello.wasm and the TypeScript apps came from the compile cache on the disk"

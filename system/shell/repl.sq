@@ -1,0 +1,81 @@
+// The `squire` command: lines typed go to the Squire language's REPL
+// component (`lang/`), through a session it opens, until `:quit`.
+//
+// The session keeps the definitions. Lines that leave the code unfinished
+// (an open brace) are gathered until it is, or until an empty line. If the
+// language component traps, its sessions are gone: the kernel restarts it
+// and the shell opens a new session.
+use squire:lang/Repl
+
+/// A REPL session, and what has been typed of unfinished code.
+pub resource Conversation {
+    var session: Session,
+    var pending: Str,
+}
+
+/// What a line did.
+pub enum Entered {
+    /// Show these lines, and stay.
+    Show(List<Str>),
+    /// Leave the REPL, after showing these lines.
+    Quit(List<Str>),
+}
+
+pub fn Conversation.open() -> Result<Conversation, Str> {
+    Ok(Conversation { session: Repl.open()?, pending: "" })
+}
+
+/// `sq> `, or for more lines of unfinished code, `..> `.
+pub fn Conversation.prompt(self) -> Str {
+    if self.pending == "" { "sq> " } else { "..> " }
+}
+
+/// Forget unfinished code (Ctrl-C).
+pub fn Conversation.cancel(self) {
+    self.pending = ""
+}
+
+/// Take a typed `line`.
+pub fn Conversation.enter(self, line: Str) -> Entered {
+    let command = line.trim()
+    if self.pending == "" && (command == ":quit" || command == ":q") {
+        return Quit([])
+    }
+    if self.pending == "" && command == "" {
+        return Show([])
+    }
+    let source = gathered(self.pending, line)
+    self.pending = ""
+    match self.session.eval(source) {
+        Ok(Incomplete) => {
+            self.pending = source
+            Show([])
+        }
+        Ok(Done(lines)) => Show(lines),
+        Err(e) => self.start_again(e),
+    }
+}
+
+// The language component failed, for the reason `why`: open a new session.
+fn Conversation.start_again(self, why: Str) -> Entered {
+    let gone = "the language component failed ({why}); your definitions are gone"
+    match Repl.open() {
+        Ok(session) => {
+            self.session = session
+            Show([gone, "started a new session"])
+        }
+        Err(e) => Quit([gone, "cannot start a new session: {e}"]),
+    }
+}
+
+// The unfinished code `pending` with `line` after it.
+fn gathered(pending: Str, line: Str) -> Str {
+    if pending == "" { line } else { "{pending}\n{line}" }
+}
+
+test "lines gather with newlines" {
+    assert_eq(gathered("", "[1,"), "[1,")
+    assert_eq(gathered("[1,", "2]"), "[1,\n2]")
+    // An empty line ends unfinished code: the source ends in a newline.
+    assert_eq(gathered("[1,", ""), "[1,\n")
+}
