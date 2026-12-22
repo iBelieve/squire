@@ -26,8 +26,7 @@
 //!   another boot image, for another engine) is compiled again. A new
 //!   compiler or engine has a new fingerprint, so its keys miss.
 //! - Native code is mapped read-only and executable by the kernel, never
-//!   writable (see the kernel's `wasm.rs`); Pulley bytecode is data to the
-//!   CPU, never executable pages.
+//!   writable (see the kernel's `wasm.rs`).
 //! - Labels and zones do not exist yet. Once they do, the key also takes
 //!   the zone of the component's source, so a component the user or an
 //!   agent wrote never shares an entry with a system one.
@@ -228,8 +227,8 @@ mod tests {
 
     #[test]
     fn another_engine_never_shares_entries() {
-        let a = Cache::<()>::with_fingerprint("wasmtime 1 pulley", 100);
-        let b = Cache::<()>::with_fingerprint("wasmtime 2 pulley", 100);
+        let a = Cache::<()>::with_fingerprint("wasmtime 1", 100);
+        let b = Cache::<()>::with_fingerprint("wasmtime 2", 100);
         assert!(a.key(b"hello") != b.key(b"hello"));
         assert!(a.key(b"hello") == a.key(b"hello"));
     }
