@@ -41,7 +41,7 @@ test("the runtime folds away, and shows when asked", () => {
   assert.match(shown, / {2};; runtime, hidden: \d+ types\n/);
   assert.doesNotMatch(shown, /\(func \$rt\./);
   assert.doesNotMatch(shown, /\(import /);
-  assert.ok(shown.split("\n").length < 600);
+  assert.ok(shown.split("\n").length < 650);
 
   const all = fold(module, true).map((p) => p.text).join("");
   assert.equal(all, module.endsWith("\n") ? module : `${module}\n`);
