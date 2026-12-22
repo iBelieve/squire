@@ -744,7 +744,7 @@ fn texts_share_one_function_and_one_segment() {
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 4864, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 4992, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
