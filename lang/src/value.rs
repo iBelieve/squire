@@ -629,11 +629,15 @@ impl Entries {
     }
 }
 
-/// Mix `part` into the hash `hash`. Compiled programs hash the same way
-/// (`$hash_mix` and `$hash_bytes` in rt.wat, `compile::helpers::hash`).
+/// Mix `part` into the hash `hash`, so that each bit of it changes about
+/// half of the bits (MurmurHash3's finalizer): a Map uses the low bits.
+/// Compiled programs hash the same way
+/// (`$hash_mix` and `$hash_str` in rt.wat, `compile::helpers::hash`).
 fn hash_mix(hash: u64, part: u64) -> u64 {
-    let hash = (hash ^ part).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    hash ^ (hash >> 32)
+    let mut hash = hash ^ part;
+    hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash = (hash ^ (hash >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    hash ^ (hash >> 33)
 }
 
 /// Mix `bytes` into the hash `hash`, and how many there are.
@@ -675,16 +679,7 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
             *work += s.len() / 16;
             hash_bytes(hash, s.as_bytes())
         }
-        Value::Bytes(bytes) => {
-            let bytes = bytes.borrow();
-            *work += bytes.len() / 16;
-            hash_bytes(hash, &bytes)
-        }
         Value::Range(start, end) => hash_mix(hash_mix(hash, *start as u64), *end as u64),
-        Value::List(items) => {
-            let items = items.borrow();
-            hash_mix(each(&mut items.iter(), hash)?, items.len() as u64)
-        }
         Value::Tuple(tuple) => each(&mut tuple.parts.iter(), hash)?,
         Value::Record(record) => each(&mut record.fields.iter().map(|(_, value)| value), hash)?,
         // A case's name stands for it.
@@ -692,7 +687,12 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
             let hash = hash_mix(hash, hash_bytes(0, name.as_bytes()));
             each(&mut held.iter().map(|held| held.value()), hash)?
         }
-        Value::Float(_) | Value::Fn(_) | Value::Object(_) | Value::Iter(_) => {
+        Value::Float(_)
+        | Value::Fn(_)
+        | Value::Object(_)
+        | Value::Iter(_)
+        | Value::List(_)
+        | Value::Bytes(_) => {
             return Err("this value cannot be hashed".into());
         }
     })

@@ -2288,10 +2288,7 @@ fn a_moved_resource_cannot_be_used() {
         [again]
     );
     assert_eq!(
-        eval(&[
-            FILE,
-            "{ let f = File { name: \"x\" }; while true { drop(f); break } }"
-        ]),
+        eval(&[FILE, "{ let f = File { name: \"x\" }; while true { drop(f) } }"]),
         [again]
     );
     // One resource cannot be given away and lent in the same call.
@@ -4307,5 +4304,166 @@ fn a_key_type_stays_one_while_code_needs_it() {
             "record Inner { n: Float }\nrecord Id { inner: Inner }"
         ]),
         ["type error: line 1: Inner would change, but count uses it: redefine it too, in the same input"]
+    );
+}
+
+#[test]
+fn a_list_moves_out_of_the_block_or_arm_that_names_it() {
+    // A name the arm or the block defines ends with it, whatever a global
+    // of that name is.
+    assert_eq!(
+        eval(&[
+            "var xs = [9]",
+            "fn f(o: Option<List<Int>>) -> List<Int> { let ys = match o { Some(xs) => xs, None => [] }; ys }",
+            "fn g(c: Bool) -> List<Int> { if c { let xs = [1]; xs } else { [] } }",
+            "record Foo { xs: List<Int> }",
+            "fn h(o: Option<Foo>) -> List<Int> { match o { Some(foo) => foo.xs, None => [] } }",
+            "(f(Some([1])), g(true), h(Some(Foo { xs: [2] })))"
+        ]),
+        ["([1], [1], [2]) : (List<Int>, List<Int>, List<Int>)"]
+    );
+    assert_eq!(
+        one("fn f(c: Bool, xs: List<Int>) -> List<Int> { if c { let n = 1; print(n); xs } else { [] } }"),
+        "type error: xs is lent to this function, which cannot keep the list or give it a second name: take it with own xs, or keep a copy: list(xs)"
+    );
+    assert_eq!(
+        one("{ var row = [1]; let out = if true { row } else { [] }; row.push(1); out }"),
+        "type error: row was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(row)"
+    );
+}
+
+#[test]
+fn a_loop_that_leaves_after_a_move_moves_once() {
+    assert_eq!(
+        eval(&[
+            "fn upto(xs: List<Int>) -> List<List<Int>> { var out = []; var row = []; for x in xs { row.push(x); if x > 2 { out.push(row); break } }; out }",
+            "fn first(xs: List<Int>) -> List<Int> { var row = []; while true { row.push(xs.len()); return row }; [] }",
+            "(upto([1, 3, 5]), first([1]))"
+        ]),
+        ["([[1, 3]], [1]) : (List<List<Int>>, List<Int>)"]
+    );
+    // It is moved after a loop that may have left by the break.
+    let moved = "row was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(row)";
+    assert_eq!(
+        one(
+            "{ var out = []; var row = [1]; for x in 0..3 { if x == 1 { out.push(row); break } }; row.push(1); out }"
+        ),
+        format!("type error: {moved}")
+    );
+    // A loop that may not run gives nothing back.
+    assert_eq!(
+        one(
+            "{ var out = []; var row = [1]; out.push(row); for x in 0..out.len() { row = [x]; row.push(x) }; row.push(1); out }"
+        ),
+        format!("type error: {moved}")
+    );
+    assert_eq!(
+        one(
+            "{ var out = []; var row = [1]; out.push(row); while true { row = [2]; break }; row.push(1); (out, row) }"
+        ),
+        "([[1]], [2, 1]) : (List<List<Int>>, List<Int>)"
+    );
+    assert_eq!(
+        one(
+            "{ var out = []; var row = [1]; for x in 0..3 { if x == 1 { out.push(row); continue }; row.push(x) }; out }"
+        ),
+        "type error: row is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
+    );
+}
+
+#[test]
+fn an_error_does_not_leave_a_map_half_changed() {
+    // Stopped by the step limit, or by nesting too deeply, anywhere: the
+    // session goes on, and the map must hold together.
+    for start in 0..40 {
+        let fill = format!(
+            "fn fill() {{ var n = 0; while n < {start} {{ n += 1 }}; var i = 0; while true {{ m[i % 50] = i; if i % 70 == 0 {{ m.clear() }}; if i % 3 == 0 {{ let _ = m.remove(i % 7) }}; i += 1 }} }}"
+        );
+        let mut session = Session::default();
+        for input in ["var m: Map<Int, Int> = Map()", &fill] {
+            session.eval(input);
+        }
+        session.interp.max_steps = 20_000;
+        let Outcome::Done(lines) = session.eval("fill()") else {
+            panic!("it is complete")
+        };
+        assert!(lines[0].contains("stopped after"), "{lines:?}");
+        assert_eq!(
+            session.eval("{ var same = m.copy(); for k in m.keys() { same[k] += 0 }; same == m && same.len() == m.iter().count() }"),
+            Outcome::Done(vec!["true : Bool".into()])
+        );
+    }
+    // A debug build's frames are bigger.
+    let thread = std::thread::Builder::new()
+        .stack_size(8 * crate::STACK_SIZE)
+        .spawn(|| {
+            let define = [
+                "var m: Map<Int, Int> = Map()",
+                "fn deep(n: Int) -> Nil { m[n] = n; deep(n + 1) }",
+            ];
+            for extra in ["deep(0)", "[deep(0)]", "[[deep(0)]]", "{ { [deep(0)] } }"] {
+                let lines = eval(&[define[0], define[1], extra]);
+                assert!(lines[0].contains("nested too deeply"), "{lines:?}");
+                let check = "m.keys().all(fn(k) { m[k] == k }) && m.len() == m.keys().count()";
+                assert_eq!(eval(&[define[0], define[1], extra, check]), ["true : Bool"]);
+            }
+        });
+    thread.expect("a thread").join().expect("no panic");
+}
+
+#[test]
+fn nothing_else_changes_how_a_map_works() {
+    assert_eq!(
+        one("fn Map<K, V>.at(self, key: K) -> Option<V> { self.get(key) }"),
+        "type error: Map.at is built in: pick another name"
+    );
+    assert_eq!(
+        one("{ var m = Map(); m[1] = 1; m.place(2, 100) }"),
+        "type error: Map's method place is its own: use its others, like x.len()"
+    );
+    assert_eq!(
+        one("fn Map<K, V>.lose(self) -> Nil { self.count = 0 }"),
+        "type error: Map's fields are its own: use its methods, like x.len()"
+    );
+    // New methods can be added, out of the others.
+    assert_eq!(
+        eval(&[
+            "fn Map<K, V>.has_all(self, keys: List<K>) -> Bool { keys.iter().all(fn(k) { self.contains_key(k) }) }",
+            "Map.from([(1, 2)].iter()).has_all([1, 2])"
+        ]),
+        ["false : Bool"]
+    );
+    // What can change is no key.
+    assert_eq!(
+        one("{ var m = Map(); m[[1]] = 1; m.len() }"),
+        "type error: List<Int> does not implement Hash: a list or Bytes can change, so it cannot be a key: use a tuple, or a Str made from it"
+    );
+    // A frozen list does not change through a map or a list it is put in.
+    assert_eq!(
+        one("{ let xs = [1]; var m = Map(); m[1] = xs; m[1].push(2); xs }"),
+        "type error: m[_] would share its list with xs, so changing one would change both: copy it with list(xs)"
+    );
+    assert_eq!(
+        one("{ let xs = [1]; var ys = [[0]]; ys[0] = xs; ys[0].push(2); xs }"),
+        "type error: ys[_] would share its list with xs, so changing one would change both: copy it with list(xs)"
+    );
+    assert_eq!(
+        eval(&["resource File { n: Int }", "var m = Map()\nm[1] = File { n: 1 }"]),
+        ["type error: line 2: a class cannot hold a resource (File), so a Map cannot either"]
+    );
+    assert_eq!(
+        one("trait Same { fn same(self, o: Self) -> Bool { self == o } }"),
+        "type error: Self does not implement Eq, as a trait cannot ask for it (not yet): leave this method without a body, and write it in each impl"
+    );
+    // A type that holds a Map needs its key type to stay one.
+    assert_eq!(
+        eval(&[
+            "record Id { n: Int }",
+            "record Idx { m: Map<Id, Int> }",
+            "record Id { n: Float }"
+        ]),
+        [
+            "type error: Id does not implement Hash: it holds a Float, and Floats cannot be keys: NaN is not even equal to itself (Idx needs it)"
+        ]
     );
 }

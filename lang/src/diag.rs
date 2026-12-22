@@ -605,7 +605,7 @@ static CODES: &[Code] = &[
         title: "a type that cannot be compared, ordered or used as a key",
         explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. Nothing\n\
                   implements them by hand: a type has Eq or Hash when everything it holds does, so the two\n\
-                  always agree. Functions have neither, and Floats and classes are no keys; only integers,\n\
+                  always agree. Functions have neither, and Floats, classes and what can change (a list, say) are no keys; only integers,\n\
                   Floats, Chars and Strs have Ord. A generic function asks for the one it uses.\n\n\
                   fn same<T: Eq>(a: T, b: T) -> Bool { a == b }",
         patterns: &[
@@ -709,6 +709,7 @@ static CODES: &[Code] = &[
             "is not a function",
             "is static",
             "calls the function",
+            "is its own",
             "fields are its own",
             "is an enum, not a record",
             "takes own parameters, so it is only called",

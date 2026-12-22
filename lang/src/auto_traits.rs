@@ -1,8 +1,9 @@
 //! `Eq`, `Hash` and `Ord`: the traits a type has by what it is made of.
 //!
-//! Nothing implements them: a record, enum, tuple or list has `Eq` or
-//! `Hash` if everything it holds does, so `==` and `hash` always agree,
-//! and no type can get them wrong. `==` needs `Eq`, `<` and `sort` need
+//! Nothing implements them: a record, enum or tuple has `Eq` or `Hash` if
+//! everything it holds does, so `==` and `hash` always agree, and no type
+//! can get them wrong. What can change (a list, Bytes, a Map, a Set) has no
+//! `Hash`: a Map could not find a key that changed. `==` needs `Eq`, `<` and `sort` need
 //! `Ord`, and the keys of a `Map` and the items of a `Set` need `Hash`.
 //! A type parameter has one if its bounds say so: `fn f<T: Hash>(x: T)`.
 
@@ -69,7 +70,12 @@ impl Auto {
         let name = self.name();
         let shown = ty.show(generics);
         if let Ty::Param(_) = part {
-            let param = part.show(generics);
+            let param = part.show(generics).to_string();
+            if param == "Self" {
+                return Err(format!(
+                    "Self does not implement {name}, as a trait cannot ask for it (not yet): leave this method without a body, and write it in each impl"
+                ));
+            }
             return Err(format!(
                 "{param} does not implement {name}: require it, like <{param}: {name}>"
             ));
@@ -104,19 +110,14 @@ impl Search<'_> {
             };
         }
         match ty {
-            Ty::Nil
-            | Ty::Bool
-            | Ty::Int
-            | Ty::Sized(_)
-            | Ty::Char
-            | Ty::Str
-            | Ty::Bytes
-            | Ty::Range
-            | Ty::Var(_) => None,
+            Ty::Nil | Ty::Bool | Ty::Int | Ty::Sized(_) | Ty::Char | Ty::Str | Ty::Range | Ty::Var(_) => None,
             Ty::Float if self.which == Auto::Hash => {
                 no("Floats cannot be keys: NaN is not even equal to itself")
             }
-            Ty::Float => None,
+            Ty::List(_) | Ty::Bytes if self.which == Auto::Hash => {
+                no("a list or Bytes can change, so it cannot be a key: use a tuple, or a Str made from it")
+            }
+            Ty::Float | Ty::Bytes => None,
             Ty::Param(i) if self.bound(*i) => None,
             Ty::Param(_) => no(""),
             Ty::Fn(..) => no("functions cannot be compared"),
@@ -133,7 +134,7 @@ impl Search<'_> {
                 let info = self.checker.type_info(name)?;
                 if collection(ty).is_some() {
                     return match self.which {
-                        Auto::Hash => no("Maps and Sets cannot be keys: use a list of what it holds"),
+                        Auto::Hash => no("a Map or a Set can change, so it cannot be a key"),
                         _ => args.iter().find_map(|arg| self.lacking(arg)),
                     };
                 }

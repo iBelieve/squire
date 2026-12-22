@@ -2571,7 +2571,6 @@ impl FnGen {
                 self.emit(I::Call(rt::func::hash_mix));
             }
             Ty::Str => self.emit(I::Call(rt::func::hash_str)),
-            Ty::Bytes => self.emit(I::Call(rt::func::hash_buf)),
             ty => {
                 let hash = helpers::hash(c, ty)?;
                 self.emit(I::Call(hash));

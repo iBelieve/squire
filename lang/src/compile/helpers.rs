@@ -513,33 +513,6 @@ pub fn hash(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     f.emit(I::Call(rt::func::hash_mix));
                 }
             }
-            Ty::List(item) => {
-                let (list, array, _) = list_parts(c, ty);
-                let i = f.local(ValType::I32);
-                let done = f.open(I::Block(BlockType::Empty));
-                let top = f.open(I::Loop(BlockType::Empty));
-                f.emit(I::LocalGet(i));
-                len(f, list, 1);
-                f.emit(I::I32GeU);
-                f.br_if(done);
-                f.emit(I::LocalGet(0));
-                items(f, list, 1);
-                f.emit(I::LocalGet(i));
-                f.emit(I::ArrayGet(array));
-                f.hash(c, item)?;
-                f.emit(I::LocalSet(0));
-                f.emit(I::LocalGet(i));
-                f.emit(I::I32Const(1));
-                f.emit(I::I32Add);
-                f.emit(I::LocalSet(i));
-                f.br(top);
-                f.close();
-                f.close();
-                f.emit(I::LocalGet(0));
-                len(f, list, 1);
-                f.emit(I::I64ExtendI32U);
-                f.emit(I::Call(rt::func::hash_mix));
-            }
             Ty::Named(..) | Ty::Tuple(_) => match c.lower(ty) {
                 Lowered::Record { ty: st, fields } => {
                     f.emit(I::LocalGet(0));

@@ -23,7 +23,7 @@ pub enum Outcome {
 
 pub struct Session {
     checker: Checker,
-    interp: Interp,
+    pub(crate) interp: Interp,
     /// The globals and types the prelude defined.
     prelude: BTreeSet<Rc<str>>,
     /// The last syntax or type error shown, for `:explain`.
