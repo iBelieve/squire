@@ -1,10 +1,11 @@
 use @/attributes/{Attribute, in_block, in_inode}
+use @/blocks/Blocks
 use @/directory/{Entry, entries, inode_of}
-use @/disk/{Blocks, Disk}
 use @/extents/{Run, find_run}
 use @/inode/{Inode, Kind}
 use @/journal/Journal
 use @/superblock/Superblock
+use disk/Disk
 
 /// The most bytes `Volume.read` reads at a time: the most Bytes can hold.
 pub let MAX_READ = 1048576
