@@ -40,7 +40,7 @@ pub fn fetch(url: Str) -> Result<List<Str>, Str> {
     if !available Http {
         return Err("no HTTP service: {Http.why_missing().message()}")
     }
-    Ok(page(Http.get(url)?))
+    Ok(page(await Http.get(url)?))
 }
 
 fn page(response: Response) -> List<Str> {
@@ -124,7 +124,7 @@ test "a command says why its service is missing" {
     // A test has none of them, as it has no fakes.
     for (made, why) in [
         (random([]), "no random numbers: nothing provides it"),
-        (fetch("https://example.com/"), "no HTTP service: nothing provides it"),
+        (await fetch("https://example.com/"), "no HTTP service: nothing provides it"),
         (todo_list([]), "no to-do list: nothing provides it"),
     ] {
         assert_eq(made, Err(why))
