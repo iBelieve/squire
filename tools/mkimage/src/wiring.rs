@@ -195,6 +195,19 @@ fn parse_init(text: &str) -> Result<Vec<Start>, Vec<Diagnostic>> {
     let start = file.field("start").list();
     let mut errors = Vec::new();
     let names = once(start.iter().map(|s| s.field("name")), "started", &mut errors);
+    for host in start.iter().flat_map(|s| s.field("allow").list()) {
+        if !is_host(host.str()) {
+            errors.push(Diagnostic::coded(
+                Kind::Type,
+                &DATA_FILE,
+                host.pos,
+                format!(
+                    "{:?} is not a host, like \"example.com\" or \"*.example.com\"",
+                    host.str()
+                ),
+            ));
+        }
+    }
     let starts = start
         .iter()
         .zip(names)
@@ -205,6 +218,18 @@ fn parse_init(text: &str) -> Result<Vec<Start>, Vec<Diagnostic>> {
         })
         .collect();
     errors.is_empty().then_some(starts).ok_or(errors)
+}
+
+/// Whether `text` could be a host, or `*.` and a domain: one word of the
+/// graph's `run` line, and not one that means something else to egress,
+/// which checks the rest.
+fn is_host(text: &str) -> bool {
+    let name = text.strip_prefix("*.").unwrap_or(text);
+    !name.is_empty()
+        && !matches!(name, "allow" | "trust" | "dns")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
 
 /// The errors in the data file `file`, a line each.
@@ -1278,6 +1303,26 @@ spawn chat
             "a.sqd:2:7: type error[data-file]: shell is started twice\n\
              a.sqd:1:36: type error[data-file]: A is given twice"
         );
+    }
+
+    /// Each is one word in the graph, so it can add nothing else to it.
+    #[test]
+    fn allowed_hosts_are_hosts() {
+        let allow = |host: &str| parse_init(&format!("start shell {{ allow \"{host}\" }}"));
+        for host in ["example.com", "*.example.com", "10.0.2.2", "my-host"] {
+            assert!(allow(host).is_ok(), "{host}");
+        }
+        for host in [
+            "",
+            "*.",
+            "a.com b.com",
+            "a.com # x",
+            "a.com\\nrun shell-egress dns 1.2.3.4",
+            "dns",
+        ] {
+            let errors = allow(host).unwrap_err();
+            assert!(errors[0].message.contains("is not a host"), "{host}");
+        }
     }
 
     #[test]

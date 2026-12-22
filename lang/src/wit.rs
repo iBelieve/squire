@@ -5,7 +5,7 @@
 
 use crate::abi::{AbiType, TypeDef};
 use crate::module::{
-    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, Use, type_name, value_name,
+    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, Use, field_name, type_name, value_name,
 };
 use crate::package::{Calls, Source, Wrong};
 use std::collections::{HashMap, HashSet};
@@ -1046,7 +1046,7 @@ impl Types<'_> {
                         fields: r
                             .fields
                             .iter()
-                            .map(|f| Ok((value_name(&f.name)?, self.abi(&f.ty)?)))
+                            .map(|f| Ok((field_name(&f.name), self.abi(&f.ty)?)))
                             .collect::<Result<_, String>>()?,
                     },
                     TypeDefKind::Variant(v) => TypeDef::Enum {

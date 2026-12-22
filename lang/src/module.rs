@@ -181,13 +181,18 @@ fn is_keyword(name: &str) -> bool {
 /// A WIT name (`wall-clock`) as a Squire value or function name
 /// (`wall_clock`).
 pub fn value_name(wit: &str) -> Result<String, String> {
-    let name = wit.replace('-', "_");
+    let name = field_name(wit);
     if is_keyword(&name) {
         return Err(format!(
             "{wit} is a Squire keyword, so it cannot name a function or value"
         ));
     }
     Ok(name)
+}
+
+/// A WIT name as a Squire field's, which can be any word.
+pub fn field_name(wit: &str) -> String {
+    wit.replace('-', "_")
 }
 
 /// A WIT name (`wall-clock`), or the value name made of one

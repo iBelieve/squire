@@ -31,7 +31,7 @@
 
 use crate::ast::{
     At, BinOp, Block, Callee, Expr, Fields, FnDef, ImplDef, Pattern, Piece, Pos, Stmt, StmtKind, Target,
-    TraitDef, TypeBody, TypeDef, TypeExpr, UnOp,
+    TraitDef, TypeBody, TypeDef, TypeExpr, UnOp, same_constants,
 };
 use crate::auto_traits::Auto;
 use crate::builtins;
@@ -1413,6 +1413,7 @@ impl Checker {
                 && old.class == new.class
                 && old.resource == new.resource
                 && old.vars == new.vars
+                && same_constants(&old.defaults, &new.defaults)
             {
                 continue;
             }

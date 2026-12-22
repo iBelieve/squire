@@ -263,6 +263,10 @@ fn a_field_s_default_is_a_constant_of_its_type() {
             "the default of x is not a constant: a literal, an enum's case, or a list, tuple or record of them",
         ),
         (
+            "record P { x: Bool = !true }",
+            "the default of x is not a constant",
+        ),
+        (
             "record P { x: Int = \"a\" }",
             "the default of x should be Int, not Str",
         ),
@@ -281,6 +285,21 @@ fn a_field_s_default_is_a_constant_of_its_type() {
         "type error: P needs y too (or ..other to copy the rest from another P)"
     );
     assert!(one("enum E { A = 1 }").starts_with("syntax error"));
+}
+
+/// Code that leaves a field out was checked with its default.
+#[test]
+fn a_default_that_changes_takes_its_users_along() {
+    let (one, make) = ("record P { x: Int = 1 }", "fn f() -> P { P {} }");
+    for new in ["record P { x: Int = 2 }", "record P { x: Int }"] {
+        let lines = eval(&[one, make, new]);
+        assert!(
+            lines[0].contains("P would change, but f uses it: redefine it too"),
+            "{lines:?}"
+        );
+        assert_eq!(eval(&[one, make, new, "f()"]), ["P { x: 1 } : P"]);
+    }
+    assert_eq!(eval(&[one, make, "\n\nrecord P { x: Int = 1 }"]), ["record P"]);
 }
 
 #[test]

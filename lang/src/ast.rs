@@ -186,7 +186,9 @@ impl Expr {
             Expr::Str(s) => Expr::Str(s.clone()),
             Expr::List(items, _) => Expr::List(all(items)?, Rc::default()),
             Expr::Tuple(items) => Expr::Tuple(all(items)?),
-            Expr::Unary(op, e) => Expr::Unary(*op, Box::new(at(e)?)),
+            Expr::Unary(UnOp::Neg, e) if matches!(e.node, Expr::Float(_)) => {
+                Expr::Unary(UnOp::Neg, Box::new(at(e)?))
+            }
             Expr::Var(name) if is_case(name) => Expr::Var(name.clone()),
             Expr::Call(callee, args, _) if matches!(callee.node, Expr::Var(_)) => {
                 Expr::Call(Box::new(at(callee)?), all(args)?, RefCell::default())
@@ -203,6 +205,35 @@ impl Expr {
             _ => return None,
         })
     }
+
+    /// Whether this [`Expr::constant`] is the same as `other`, wherever
+    /// each is.
+    pub fn same_constant(&self, other: &Expr) -> bool {
+        let all = |a: &[At<Expr>], b: &[At<Expr>]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_constant(b))
+        };
+        match (self, other) {
+            (Expr::Nil, Expr::Nil) => true,
+            (Expr::Bool(a), Expr::Bool(b)) => a == b,
+            (Expr::Int(a, _), Expr::Int(b, _)) => a == b,
+            (Expr::Float(a), Expr::Float(b)) => a.to_bits() == b.to_bits(),
+            (Expr::Char(a), Expr::Char(b)) => a == b,
+            (Expr::Str(a), Expr::Str(b)) | (Expr::Var(a), Expr::Var(b)) => a == b,
+            (Expr::List(a, _), Expr::List(b, _)) | (Expr::Tuple(a), Expr::Tuple(b)) => all(a, b),
+            (Expr::Unary(a, x), Expr::Unary(b, y)) => a == b && x.same_constant(y),
+            (Expr::Call(f, a, _), Expr::Call(g, b, _)) => f.same_constant(g) && all(a, b),
+            (Expr::Record(a, x, ..), Expr::Record(b, y, ..)) => a == b && same_constants(x, y),
+            _ => false,
+        }
+    }
+}
+
+/// Whether two records' constant fields are the same, in the same order.
+pub fn same_constants(a: &Fields, b: &Fields) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((f, x), (g, y))| f == g && x.same_constant(y))
 }
 
 impl fmt::Display for BinOp {
