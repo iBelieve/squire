@@ -1222,6 +1222,6 @@ cat <<'PASS'
 PASS: on four machines at once, the kernel booted, with init and the services precompiled in the boot image.
 - shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing and found the saved file.
 - demos: ping called pong over both kinds of link, and two endless spinners made progress while the shell answered.
-- tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, and traps in Winch's code reached Wasmtime.
+- tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, and traps in Winch's and Cranelift's code reached Wasmtime.
 - bare: with no network card and no disk, the shell started, and said what was missing.
 PASS

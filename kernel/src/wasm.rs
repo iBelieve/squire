@@ -25,6 +25,7 @@
 //! [`redirect_fault`] does that from the exception handler.
 
 use crate::exceptions::TrapFrame;
+use crate::gc_heap::Memories;
 use crate::{arch, mmu, timer};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -112,6 +113,7 @@ pub fn init() {
     let engine = |tier: Tier| {
         let config = tier.config(Some(DEVICE_TARGET)).map(|mut config| {
             config.with_custom_code_memory(Some(Arc::new(CodeMemory)));
+            config.with_host_memory(Arc::new(Memories));
             config
         });
         match config.and_then(|c| Engine::new(&c)) {
