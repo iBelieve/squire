@@ -9,7 +9,7 @@
 
 extern crate alloc;
 
-use alloc::{borrow::Cow, vec};
+use alloc::{borrow::Cow, vec::Vec};
 use core::fmt;
 use miniz_oxide::inflate::decompress_slice_iter_to_slice;
 
@@ -40,7 +40,7 @@ impl fmt::Display for Error {
             Error::Truncated => write!(f, "boot image is truncated"),
             Error::BadChecksum { offset } => write!(f, "bad header checksum at offset {offset}"),
             Error::BadHeader { offset } => write!(f, "bad header at offset {offset}"),
-            Error::BadGzip => write!(f, "boot image is damaged: it cannot be unpacked"),
+            Error::BadGzip => write!(f, "the boot image is damaged, or was not loaded whole"),
         }
     }
 }
@@ -64,12 +64,15 @@ pub fn unpack(image: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
         return Err(Error::BadGzip);
     };
     let length = u32::from_le_bytes(*length) as usize;
-    // Deflate never does better than this, so a damaged length cannot ask
-    // for more memory than there is.
+    // Deflate never does better than this. An image that the boot loader did
+    // not load whole ends with other bytes, which can still be a length that
+    // there is no memory for.
     if length / 1032 > data.len() {
         return Err(Error::BadGzip);
     }
-    let mut archive = vec![0; length];
+    let mut archive = Vec::new();
+    archive.try_reserve_exact(length).map_err(|_| Error::BadGzip)?;
+    archive.resize(length, 0);
     let unpacked = decompress_slice_iter_to_slice(&mut archive, core::iter::once(data), false, true);
     if unpacked != Ok(length) || crc32fast::hash(&archive) != u32::from_le_bytes(*checksum) {
         return Err(Error::BadGzip);
@@ -211,7 +214,6 @@ mod tests {
     use super::*;
     use flate2::{Compression, GzBuilder};
     use std::io::Write;
-    use std::vec::Vec;
 
     /// Build a ustar archive like `tools/mkimage` does.
     fn archive(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
