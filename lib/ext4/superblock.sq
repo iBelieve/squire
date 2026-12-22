@@ -109,13 +109,21 @@ fn Superblock.check(self, disk_size: Int) -> Result<Nil, Str> {
     let counts_fit = self.first_block == first_block && self.blocks > first_block &&
         in_group(self.blocks_per_group, most_per_group) &&
         in_group(self.inodes_per_group, most_per_group)
-    if !sizes_fit || !counts_fit || self.inodes != self.groups() * self.inodes_per_group {
-        return Err("the file system's superblock is damaged")
+    if !sizes_fit || !counts_fit {
+        return damaged()
     }
+    // First, as the sums below are only sure to fit for a disk there can be.
     if self.blocks > disk_size / self.block_size {
         return Err("the file system is larger than its disk")
     }
+    if self.inodes != self.groups() * self.inodes_per_group {
+        return damaged()
+    }
     Ok(nil)
+}
+
+fn damaged() -> Result<Nil, Str> {
+    Err("the file system's superblock is damaged")
 }
 
 /// How many block groups there are: the last may be smaller.

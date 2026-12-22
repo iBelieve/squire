@@ -330,6 +330,8 @@ fn it_reads_what_e2fsprogs_writes() {
             ("a/b/c/big.bin", 0, 1),
             ("a/b/c/big.bin", 4095, 4098),
             ("a/b/c/big.bin", 1_234_567, 1_000_000),
+            // The most at a time, from inside a block.
+            ("a/b/c/big.bin", 1, 1 << 20),
             ("a/odd size.bin", 99_999, 1000),
             ("holes.bin", 4000, 100),
             ("holes.bin", 5_555_555, 1 << 20),
@@ -463,6 +465,45 @@ fn it_refuses_what_it_cannot_read() {
     refuse("the file system's superblock is damaged", &|d| {
         d[1024 + 0x28] ^= 1
     });
+}
+
+/// Numbers so large that sums of them would overflow, or loops over them
+/// never end.
+#[test]
+fn it_gives_errors_for_impossible_sizes() {
+    let Some(judges) = judges("ext4-sizes") else {
+        return;
+    };
+    let tree = judges.dir.join("tree");
+    let _ = fs::remove_dir_all(&tree);
+    fs::create_dir(&tree).unwrap();
+    // Squire's options give 32-byte group descriptors; these 64-byte ones.
+    let path = judges.disk_of(&tree, &["-q", "-F", "-t", "ext4", "-b", "4096"]);
+    let good = fs::read(&path).unwrap();
+    let number = |at: usize| u32::from_le_bytes(good[at..at + 4].try_into().unwrap()) as usize;
+    assert_eq!(good[1024 + 0xfe], 64, "the size of a descriptor");
+    let table = number(4096 + 0x8) * 4096;
+    let inode_size = number(1024 + 0x58) & 0xffff;
+    let refuse = |why: &str, at: usize, bytes: &[u8]| {
+        let mut disk = good.clone();
+        disk[at..at + bytes.len()].copy_from_slice(bytes);
+        let (_, result) = read(&Arc::new(disk), &["read", "0", "1", "no"], why);
+        assert_eq!(result, Err(why.to_string()));
+    };
+    let larger = "the file system is larger than its disk";
+    refuse(larger, 1024 + 0x150, &[0xff, 0xff, 0xff, 0x7f]);
+    let outside = "the file system is damaged: a block group's inodes are not on the disk";
+    refuse(outside, 4096 + 0x28, &[0xff, 0xff, 0xff, 0x7f]);
+    refuse(outside, 4096 + 0x28, &[0xff, 0xff, 0xff, 0xff]);
+    // The root folder's inode is the second. One more block than extents
+    // can count, and as many: 2^32, nearly all a hole.
+    let size_high = table + inode_size + 0x6c;
+    refuse(
+        "the file system is damaged: inode 2 makes no sense",
+        size_high,
+        &[1, 0x10],
+    );
+    refuse("no no", size_high, &[0xff, 0x0f]);
 }
 
 /// Damaged disks: with bytes changed in what the library reads to find the

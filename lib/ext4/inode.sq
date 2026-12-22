@@ -37,13 +37,13 @@ pub record Inode {
 /// The size of an inode's part that all of them have.
 let BASE = 128
 
-/// The most bytes a file can have: 2^32 blocks of 32 KiB.
-let MAX_SIZE = u64(1) << 47
+/// The most blocks a file can have: extents count them in 32 bits.
+let MAX_BLOCKS = 1 << 32
 
 let HAS_EXTENTS = u32(0x80000)
 
-/// Inode `number`, which `raw` holds.
-pub fn Inode.parse(number: Int, raw: Bytes) -> Result<Inode, Str> {
+/// Inode `number`, which `raw` holds, on a disk with blocks of `block_size`.
+pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, Str> {
     let mode = int(raw.u16_le(0x0))
     let links = int(raw.u16_le(0x1a))
     if links == 0 || mode == 0 {
@@ -52,7 +52,7 @@ pub fn Inode.parse(number: Int, raw: Bytes) -> Result<Inode, Str> {
     let size = u64(raw.u32_le(0x4)) | u64(raw.u32_le(0x6c)) << 32
     // Inodes larger than the base say how much of the rest is fields.
     let fields = if raw.len() > BASE { BASE + int(raw.u16_le(0x80)) } else { BASE }
-    if size > MAX_SIZE || fields > raw.len() || fields % 4 != 0 {
+    if size > u64(MAX_BLOCKS * block_size) || fields > raw.len() || fields % 4 != 0 {
         return Err("the file system is damaged: inode {number} makes no sense")
     }
     // Two bits of the extra field at 0x88 carry the seconds past 2038.

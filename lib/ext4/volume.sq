@@ -60,11 +60,14 @@ pub fn Volume<D>.inode(self, number: Int) -> Result<Inode, Str> {
     let at = group % per_block * layout.descriptor_size
     let table_high = if layout.descriptor_size >= 64 { int(descriptors.u32_le(at + 0x28)) << 32 } else { 0 }
     let table = int(descriptors.u32_le(at + 0x8)) | table_high
+    if !self.blocks.has(table, 1) {
+        return Err("the file system is damaged: a block group's inodes are not on the disk")
+    }
 
     let offset = index * layout.inode_size
     let block = self.blocks.block(table + offset / layout.block_size)?
     let start = offset % layout.block_size
-    Inode.parse(number, block.slice(start, start + layout.inode_size))
+    Inode.parse(number, block.slice(start, start + layout.inode_size), layout.block_size)
 }
 
 /// What is at `path`, names with `/` between, from the root folder; None if
@@ -171,7 +174,8 @@ pub fn Volume<D>.read(self, file: Inode, start: Int, count: Int) -> Result<Bytes
         let run = self.run(file, at / size)?
         // Of this run: some of the first block may be before `at`.
         let skipped = at % size
-        let taken = min(missing, run.count * size - skipped)
+        // The whole blocks read for it have to fit in Bytes.
+        let taken = min(missing, min(run.count * size, MAX_READ) - skipped)
         data.push_bytes(match run.start {
             Some(from) => {
                 let read = self.blocks.read(from, (skipped + taken + size - 1) / size)?
