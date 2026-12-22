@@ -103,3 +103,128 @@ fn read(connection: Connection, method: Str, end: U64) -> Result<Answer, Str> {
 fn in_time(end: U64) -> Result<Nil, Str> {
     if Clock.now() > end { Err("the server took more than {MAX_SECONDS} seconds") } else { Ok(nil) }
 }
+
+// A server that takes every request and gives `answers`, a piece a read.
+fake Egress {
+    var answers: List<Str> = []
+    // What it was sent, and where it was called.
+    var requests = ""
+    var called: List<(Str, U16)> = []
+    var open = 0
+    // How many more writes it takes.
+    var takes = 1000
+
+    resource Connection {}
+
+    fn connect(host: Str, port: U16) -> Result<Connection, Str> {
+        if host != "example.com" { return Err("{host} is not granted") }
+        called.push((host, port))
+        open += 1
+        Ok(Connection {})
+    }
+
+    fn Connection.write(self, data: Bytes) -> Result<Nil, Str> {
+        if takes == 0 { return Err("the server closed the connection") }
+        takes -= 1
+        requests += data.utf8().unwrap_or("(not UTF-8)")
+        Ok(nil)
+    }
+
+    fn Connection.read(self) -> Result<Option<Bytes>, Str> {
+        if answers.len() == 0 { return Ok(None) }
+        let first = answers[0]
+        answers = answers.slice(1, answers.len())
+        Ok(Some(bytes(first)))
+    }
+
+    fn Connection.drop(self) { open -= 1 }
+}
+
+// A clock that moves on `tick` each time it is read.
+fake Clock {
+    var time = u64(5)
+    var tick = u64(0)
+
+    fn now() -> U64 {
+        time += tick
+        time
+    }
+}
+
+test "get asks for the page and gives the response" {
+    answers = ["HTTP/1.1 200 OK\r\nContent-Le", "ngth: 5\r\nX-One: 1\r\n\r\nhel", "lo"]
+    let response = Http.get("https://example.com/a?b")?
+    assert_eq(response.status, u16(200))
+    assert_eq(response.reason, "OK")
+    assert_eq(response.body, bytes("hello"))
+    assert(!response.truncated, "all of it came")
+    assert_eq(response.headers.iter().map(fn(h) { "{h.name}={h.value}" }).to_list(), ["content-length=5", "x-one=1"])
+    assert_eq(called, [("example.com", u16(443))])
+    assert(requests.starts_with("GET /a?b HTTP/1.1\r\n"), requests)
+    assert_eq(open, 0)
+}
+
+test "a bad request goes nowhere" {
+    for url in ["http://example.com/", "example.com", "https://"] {
+        match Http.get(url) {
+            Ok(_) => assert(false, "{url} is no https address"),
+            Err(_) => {}
+        }
+    }
+    assert_eq(called.len(), 0)
+}
+
+test "a host that is not granted is an error" {
+    match Http.get("https://other.com/") {
+        Ok(_) => assert(false, "it has no grant"),
+        Err(e) => assert_eq(e, "other.com is not granted"),
+    }
+}
+
+/// A POST of `size` bytes, no piece of which is like another.
+fn posted(size: Int) -> Request {
+    var body = bytes(size)
+    for i in 0..size { body[i] = u8(i % 127) }
+    Request {
+        method: Post,
+        url: "https://example.com/",
+        headers: [Header { name: "X-Two", value: "2" }],
+        body: body,
+    }
+}
+
+test "a long body goes in pieces, whole" {
+    answers = ["HTTP/1.1 204 No Content\r\n\r\n"]
+    let request = posted(PIECE * 2 + 1)
+    assert_eq(Http.send(request)?.status, u16(204))
+    assert_eq(takes, 1000 - 3)
+    assert(requests.contains("X-Two: 2\r\n"), "it has the header")
+    assert(requests.ends_with("\r\n\r\n" + request.body.utf8().unwrap_or("?")), "it has the body")
+}
+
+test "a server's answer says more than the write that failed" {
+    answers = ["HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n"]
+    takes = 1
+    assert_eq(Http.send(posted(PIECE * 2))?.status, u16(413))
+}
+
+test "with no answer, the error is the write's" {
+    takes = 1
+    match Http.send(posted(PIECE * 2)) {
+        Ok(_) => assert(false, "nothing answered"),
+        Err(e) => assert_eq(e, "the server closed the connection"),
+    }
+    assert_eq(open, 0)
+}
+
+test "a server that never finishes is cut off" {
+    answers = ["HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"]
+    for _ in 0..100 { answers.push("x") }
+    tick = u64(1_000_000_000)
+    match Http.get("https://example.com/") {
+        Ok(_) => assert(false, "it never finished"),
+        Err(e) => assert_eq(e, "the server took more than 60 seconds"),
+    }
+    // It took the head, and then one piece a second.
+    assert_eq(101 - answers.len(), 1 + 60)
+}
