@@ -4,8 +4,9 @@
 //! network driver's `squire:ethernet/link` (Ethernet frames, which init's graph
 //! links to the virtio-net driver), the clock, and entropy (smoltcp picks
 //! TCP sequence numbers from it, and the stack its local ports); it exports
-//! `squire:net/sockets` (`system/net.sq`): TCP connections and UDP sockets over IPv4. It gets
-//! its address from DHCP the first time it is used. The driver and entropy
+//! `squire:net/sockets` (`system/net.sq`), TCP connections and UDP sockets
+//! over IPv4, and `squire:net/listen`, connections from outside. It gets its
+//! address from DHCP the first time it is used. The driver and entropy
 //! are optional: on a machine without their devices, the stack is there, and
 //! its calls return errors that say what is missing.
 //!
@@ -17,7 +18,8 @@
 //! call.
 //!
 //! The stack has no notion of who may reach what: that is egress's job
-//! (`components/egress`), and egress is all that init links to the stack.
+//! (`components/egress`), and egress is all that init links `sockets` to.
+//! What gets `listen`, `system/init.sqd` says.
 
 mod net;
 mod stack;
@@ -32,6 +34,7 @@ wit_bindgen::generate!({
           import squire:random/entropy@0.1.0;
           import squire:ethernet/link@0.1.0;
           export squire:net/sockets@0.1.0;
+          export squire:net/listen@0.1.0;
         }
     ",
     path: [
@@ -47,6 +50,7 @@ wit_bindgen::generate!({
 
 squire_optional::imports!("squire:random/entropy@0.1.0", "squire:ethernet/link@0.1.0");
 
+use exports::squire::net::listen::{self, GuestAccepted, GuestListener};
 use exports::squire::net::sockets::{
     self, Datagram, Guest, GuestTcpConnection, GuestUdpSocket, Ipv4Address, TcpConnection, UdpSocket,
 };
@@ -57,7 +61,7 @@ use squire::clock::clock;
 use squire::console::console::print;
 use squire::ethernet::link;
 use squire::random::entropy;
-use stack::Stack;
+use stack::{Listener, Stack};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -188,6 +192,62 @@ impl Drop for Connection {
             stack.tcp_drop(self.0);
             Ok(())
         });
+    }
+}
+
+impl listen::Guest for Sockets {
+    type Listener = Port;
+    type Accepted = Accepted;
+
+    fn tcp_listen(port: u16) -> Result<listen::Listener, String> {
+        let listener = with_stack(|stack| stack.tcp_listen(port))?;
+        Ok(listen::Listener::new(Port(RefCell::new(listener))))
+    }
+}
+
+/// A port that takes connections.
+struct Port(RefCell<Listener>);
+
+impl GuestListener for Port {
+    async fn accept(&self) -> Result<Option<listen::Accepted>, String> {
+        let handle = net()?.tcp_accept(&self.0).await?;
+        Ok(handle.map(|handle| listen::Accepted::new(Accepted(Connection(handle)))))
+    }
+}
+
+impl Drop for Port {
+    fn drop(&mut self) {
+        let _ = with_stack(|stack| {
+            stack.tcp_unlisten(&self.0.borrow());
+            Ok(())
+        });
+    }
+}
+
+/// A TCP connection from outside, which works as one to outside does.
+struct Accepted(Connection);
+
+impl GuestAccepted for Accepted {
+    fn peer(&self) -> Result<String, String> {
+        let peer = with_stack(|stack| Ok(stack.tcp_peer(self.0.0)))?;
+        peer.map(|(address, port)| format!("{address}:{port}"))
+            .ok_or_else(|| "the connection is closed".into())
+    }
+
+    async fn has_room(&self) -> Result<bool, String> {
+        self.0.has_room().await
+    }
+
+    fn send(&self, bytes: Vec<u8>) -> Result<u32, String> {
+        self.0.send(bytes)
+    }
+
+    async fn receive(&self, max: u32) -> Result<Option<Vec<u8>>, String> {
+        self.0.receive(max).await
+    }
+
+    fn close(&self) -> Result<(), String> {
+        self.0.close()
     }
 }
 

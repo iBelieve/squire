@@ -8,9 +8,17 @@ clippy-wasm = [
     "--package=squire-compiler",
     "--package=netstack",
     "--package=egress",
+    "--package=ssh",
     "--package=lang",
     "--package=test-upper",
     "--package=web-printer",
     "--package=rogue-driver",
     "--package=wasi-adapter",
 ]
+
+# Random numbers for the crates in the SSH server (components/ssh) that get
+# them from `getrandom`: from the component's own function, which asks the
+# entropy driver. The crate has no other way for this target, and takes this
+# one only by a flag.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", 'getrandom_backend="custom"']
