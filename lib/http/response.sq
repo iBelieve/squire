@@ -47,6 +47,8 @@ enum Next {
 /// Puts a response together from the bytes a connection gives, however
 /// they are cut.
 pub class ResponseReader {
+    /// The request's.
+    method: Str,
     max_body: Int,
     var next: Next,
     /// What came, and how many bytes of it are read.
@@ -61,9 +63,11 @@ pub class ResponseReader {
     var truncated: Bool,
 }
 
-/// A reader that keeps `max_body` bytes of the body at most.
-pub fn ResponseReader.new(max_body: Int) -> ResponseReader {
+/// A reader of the response to a `method` request, that keeps `max_body`
+/// bytes of the body at most.
+pub fn ResponseReader.new(method: Str, max_body: Int) -> ResponseReader {
     ResponseReader {
+        method: method,
         max_body: max_body,
         next: Status,
         pending: bytes(0),
@@ -226,6 +230,7 @@ fn line_end(data: Bytes, start: Int) -> Option<Int> {
 }
 
 fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
+    self.count(sent)?
     let line = printable(sent)
     if !line.starts_with("HTTP/1.") {
         return Err("not an HTTP response: {line}")
@@ -245,13 +250,9 @@ fn ResponseReader.read_status(self, sent: Str) -> Result<Nil, Str> {
 }
 
 fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str> {
-    self.head += line.byte_len()
-    if self.head > MAX_HEADERS {
-        return Err("the response's headers are too long")
-    }
+    self.count(line)?
     if line == "" {
-        self.next = self.body_kind()?
-        return Ok(nil)
+        return self.end_headers()
     }
     match line.byte_find(":") {
         Some(colon) => {
@@ -260,6 +261,29 @@ fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str> {
             self.headers.push((name, value))
         }
         None => {}
+    }
+    Ok(nil)
+}
+
+/// Count `line` as part of the status and headers, which have a limit.
+fn ResponseReader.count(self, line: Str) -> Result<Nil, Str> {
+    self.head += line.byte_len()
+    if self.head > MAX_HEADERS { Err("the response's headers are too long") } else { Ok(nil) }
+}
+
+fn ResponseReader.end_headers(self) -> Result<Nil, Str> {
+    if self.status == 101 {
+        return Err("the server switched to another protocol")
+    }
+    self.next = if self.status < 200 {
+        // Not the response yet, only a word that it is coming.
+        self.headers = []
+        Status
+    } else if self.method == "HEAD" || self.status == 204 || self.status == 304 {
+        // These have no body, whatever the headers say of one.
+        Finished
+    } else {
+        self.body_kind()?
     }
     Ok(nil)
 }

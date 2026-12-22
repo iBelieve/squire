@@ -103,8 +103,22 @@ interface Egress {
 /// instance of its own, which reaches the hosts its egress was granted, over
 /// TLS only (components/http).
 interface Http {
-    /// A header of a response: its name in lower case.
+    /// A header. A response's have their names in lower case; in a request
+    /// the case does not matter.
     record Header { name: Str, value: Str }
+
+    enum Method { Get, Head, Post, Put, Patch, Delete, Options }
+
+    record Request {
+        method: Method,
+        /// An `https` address.
+        url: Str,
+        /// Printable ASCII. Those that say where the request goes and how
+        /// long it is, such as `Host`, are not the app's to set.
+        headers: List<Header>,
+        /// Empty for none, as it has to be with `Get` and `Head`.
+        body: Bytes,
+    }
 
     /// What a server answered. The reason and the headers are printable
     /// ASCII, whatever the server sent.
@@ -118,9 +132,12 @@ interface Http {
         truncated: Bool,
     }
 
-    /// GET the `https` address `url`. A response with an error's status is
-    /// a response; an error is a bad address, a host that is not granted or
+    /// Send `request`, once. A response with an error's status is a
+    /// response; an error is a bad request, a host that is not granted or
     /// not reached, or an answer that is not HTTP, stops too soon or takes
     /// more than a minute.
+    fn send(request: Request) -> Result<Response, Str>
+
+    /// GET the `https` address `url`: `send` with no headers of its own.
     fn get(url: Str) -> Result<Response, Str>
 }

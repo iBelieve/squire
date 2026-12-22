@@ -65,18 +65,3 @@ pub fn lower(text: Str) -> Str {
     }
     out.to_str()
 }
-
-/// The GET request for it. The connection closes after the response.
-pub fn Url.request(self) -> Bytes {
-    let host = if self.port == u16(443) { self.host } else { "{self.host}:{self.port}" }
-    let lines = [
-        "GET {self.path} HTTP/1.1",
-        "Host: {host}",
-        "User-Agent: Squire",
-        "Accept: */*",
-        "Connection: close",
-        "",
-        "",
-    ]
-    bytes(lines.join("\r\n"))
-}

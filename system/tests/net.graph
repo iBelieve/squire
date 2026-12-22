@@ -49,3 +49,6 @@ run fetch https://wrong-name.test:@HTTPS_PORT@/hello
 # A name that was never granted: refused before it is looked up, so the
 # DNS server never hears of it (tools/qemu-test.sh checks).
 run fetch https://elsewhere.test:@HTTPS_PORT@/hello
+
+# A body and headers of its own: the server answers with what it got.
+run fetch --post hello --header Content-Type:text/plain --header X-Test:squire https://squire.test:@HTTPS_PORT@/echo

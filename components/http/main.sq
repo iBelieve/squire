@@ -8,7 +8,7 @@
 // a server that breaks it breaks no more than this one app's HTTP.
 use squire:clock/Clock
 use squire:net/Egress
-use http/{ResponseReader, Url}
+use http/{Request as Sent, ResponseReader, Url}
 
 // The most bytes of a body it keeps (system/net.sq says so too).
 let MAX_BODY = 256 * 1024
@@ -18,25 +18,54 @@ let MAX_BODY = 256 * 1024
 let MAX_SECONDS = 60
 
 provide squire:net/Http {
-    fn get(url: Str) -> Result<Response, Str> {
-        let address = Url.parse(url)?
-        let end = Clock.now() + u64(MAX_SECONDS) * u64(1_000_000_000)
-        let connection = Egress.connect(address.host, address.port)?
-        connection.write(address.request())?
-        let reader = ResponseReader(MAX_BODY)
-        while !reader.is_done() {
-            reader.add(connection.read()?)?
-            if !reader.is_done() && Clock.now() > end {
-                return Err("{address.host} took more than {MAX_SECONDS} seconds to answer")
-            }
-        }
-        let response = reader.response()
-        Ok(Response {
-            status: u16(response.status),
-            reason: response.reason,
-            headers: response.headers.iter().map(fn(h) { Header { name: h.0, value: h.1 } }).to_list(),
-            body: response.body,
-            truncated: response.truncated,
+    fn send(request: Request) -> Result<Response, Str> {
+        let headers = request.headers.iter().map(fn(h) { (h.name, h.value) }).to_list()
+        exchange(Sent {
+            method: method_name(request.method),
+            url: Url.parse(request.url)?,
+            headers: headers,
+            body: request.body,
         })
     }
+
+    fn get(url: Str) -> Result<Response, Str> {
+        exchange(Sent { method: "GET", url: Url.parse(url)?, headers: [], body: bytes(0) })
+    }
+}
+
+fn method_name(method: Method) -> Str {
+    match method {
+        Get => "GET",
+        Head => "HEAD",
+        Post => "POST",
+        Put => "PUT",
+        Patch => "PATCH",
+        Delete => "DELETE",
+        Options => "OPTIONS",
+    }
+}
+
+/// Send `request` on a connection of its own, and read the response.
+fn exchange(request: Sent) -> Result<Response, Str> {
+    // First, so that a bad request goes nowhere.
+    let data = request.write()?
+    let host = request.url.host
+    let end = Clock.now() + u64(MAX_SECONDS) * u64(1_000_000_000)
+    let connection = Egress.connect(host, request.url.port)?
+    connection.write(data)?
+    let reader = ResponseReader(request.method, MAX_BODY)
+    while !reader.is_done() {
+        reader.add(connection.read()?)?
+        if !reader.is_done() && Clock.now() > end {
+            return Err("{host} took more than {MAX_SECONDS} seconds to answer")
+        }
+    }
+    let response = reader.response()
+    Ok(Response {
+        status: u16(response.status),
+        reason: response.reason,
+        headers: response.headers.iter().map(fn(h) { Header { name: h.0, value: h.1 } }).to_list(),
+        body: response.body,
+        truncated: response.truncated,
+    })
 }

@@ -665,6 +665,8 @@ expected=(
     # A certificate for another name, and a name never granted.
     "[init] line 47: fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host"
     "[init] line 51: fetch failed: elsewhere.test is not granted"
+    # A request with a body and headers of its own.
+    "[fetch] 5 bytes of text/plain, X-Test squire: hello"
     # A component that uses the GC proposal: Winch cannot compile it, so
     # Cranelift does. Its objects outlive collections and moves, and a
     # second instance that keeps everything alive traps when its GC heap
