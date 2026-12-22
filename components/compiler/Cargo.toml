@@ -14,7 +14,7 @@ squire-engine = { workspace = true, features = ["compiler"] }
 # squire-engine turns on concurrency support, which brings Wasmtime's runtime
 # along; on wasm32 that runtime only links with the platform hooks in
 # src/runtime_hooks.rs, which need `custom-virtual-memory`.
-wasmtime = { workspace = true, features = ["cranelift", "winch", "custom-virtual-memory"] }
+wasmtime = { workspace = true, features = ["cranelift", "winch", "pulley", "custom-virtual-memory"] }
 wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
 # To switch off Cranelift's pass timing, which reads a clock that
 # wasm32-unknown-unknown does not have, and to build both compilers' aarch64
