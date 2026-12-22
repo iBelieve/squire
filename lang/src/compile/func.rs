@@ -1873,13 +1873,10 @@ impl FnGen {
 
     /// A string constant.
     pub(super) fn text(&mut self, c: &mut Compiler, s: &str) {
-        let data = c.m.data(s.as_bytes());
-        self.emit(I::I32Const(0));
+        let (at, make) = c.m.text(s.as_bytes());
+        self.emit(I::I32Const(at as i32));
         self.emit(I::I32Const(s.len() as i32));
-        self.emit(I::ArrayNewData {
-            array_type_index: rt::ty::bytes,
-            array_data_index: data,
-        });
+        self.emit(I::Call(make));
     }
 
     /// The value of the name `name`, of type `ty`.
