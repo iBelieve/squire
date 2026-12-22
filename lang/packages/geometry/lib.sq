@@ -1,0 +1,21 @@
+// A library's root: all that other packages can use of it is what this file
+// marks `pub` or passes on.
+use text/digits
+pub use @/point/{Point, Corner, Stored}
+pub use @/point/half_way as middle
+
+pub let origin = Point { x: 0, y: 0 }
+
+/// The point `text` writes, `4,5`; the origin if it is none.
+pub fn Point.parse(text: Str) -> Point {
+    let parts = text.split(",")
+    match (digits(parts[0]), digits(parts[1])) {
+        (Some(x), Some(y)) => Point { x: x, y: y },
+        _ => origin,
+    }
+}
+
+test "a point is parsed, and what is none is the origin" {
+    assert_eq(Point.parse("4,5"), Point { x: 4, y: 5 })
+    assert_eq(Point.parse("4,x"), origin)
+}

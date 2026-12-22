@@ -1,0 +1,97 @@
+/// What a file is.
+pub enum Kind {
+    File,
+    Folder,
+    /// A symbolic link: `Volume.link_target` says where to.
+    Link,
+    /// A device, pipe or socket, which means nothing outside the system
+    /// that made it.
+    Special,
+}
+
+/// A file, folder or link, by whatever names folders give it.
+pub record Inode {
+    number: Int,
+    kind: Kind,
+    /// Who may do what: the nine bits `ls -l` shows, and setuid, setgid and
+    /// sticky above them.
+    mode: Int,
+    owner: Int,
+    group: Int,
+    /// How many folder entries lead to it.
+    links: Int,
+    size: Int,
+    /// When its contents last changed, in seconds since 1970.
+    modified: Int,
+    /// Where its contents are: the root of its extents (extents.sq), or a
+    /// short link's target.
+    map: Bytes,
+    /// Whether `map` is that root.
+    has_extents: Bool,
+    /// Its extended attributes: those that fit in the inode, and the block
+    /// with the others, or 0.
+    attributes: Bytes,
+    attribute_block: Int,
+}
+
+/// The part of an inode on the disk that all of them have: the fields this
+/// uses.
+record Base le {
+    mode: U16 at 0x0
+    owner_low: U16 at 0x2
+    size_low: U32 at 0x4
+    modified: S32 at 0x10
+    group_low: U16 at 0x18
+    links: U16 at 0x1a
+    flags: U32 at 0x20
+    map: Bytes at 0x28..0x64
+    attribute_block_low: U32 at 0x68
+    size_high: U32 at 0x6c
+    attribute_block_high: U16 at 0x76
+    owner_high: U16 at 0x78
+    group_high: U16 at 0x7a
+}
+
+/// The size of that part.
+let BASE = 128
+
+/// The most blocks a file can have: extents count them in 32 bits.
+let MAX_BLOCKS = 1 << 32
+
+let HAS_EXTENTS = u32(0x80000)
+
+/// Inode `number`, which `raw` holds, on a disk with blocks of `block_size`.
+pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, Str> {
+    let base = Base.from_bytes(raw, 0)?
+    let mode = int(base.mode)
+    if base.links == 0 || mode == 0 {
+        return Err("the file system is damaged: inode {number} is used, but is free")
+    }
+    let size = u64(base.size_low) | u64(base.size_high) << 32
+    // Inodes larger than the base say how much of the rest is fields.
+    let fields = if raw.len() > BASE { BASE + int(raw.u16_le(0x80)) } else { BASE }
+    if size > u64(MAX_BLOCKS * block_size) || fields > raw.len() || fields % 4 != 0 {
+        return Err("the file system is damaged: inode {number} makes no sense")
+    }
+    // Two bits of the extra field at 0x88 carry the seconds past 2038.
+    let later = if fields >= 0x8c { int(raw.u32_le(0x88) & 3) << 32 } else { 0 }
+    Ok(Inode {
+        number: number,
+        kind: match mode >> 12 {
+            0x8 => File,
+            0x4 => Folder,
+            0xa => Link,
+            _ => Special,
+        },
+        mode: mode & 0xfff,
+        owner: int(base.owner_low) | int(base.owner_high) << 16,
+        group: int(base.group_low) | int(base.group_high) << 16,
+        links: int(base.links),
+        size: int(size),
+        modified: int(base.modified) + later,
+        map: base.map,
+        has_extents: base.flags & HAS_EXTENTS != 0,
+        attributes: raw.slice(fields, raw.len()),
+        attribute_block: int(base.attribute_block_low) | int(base.attribute_block_high) << 32,
+    })
+}

@@ -6,7 +6,10 @@
 //!   which the preamble's `__host(i, ...)` calls: it copies the arguments
 //!   to core values and linear memory, calls the import, and copies its
 //!   result back into GC values. The import itself is a stand-in function
-//!   until [`super::link`] makes it a real import.
+//!   until [`super::link`] makes it a real import. An async import is
+//!   called with the component model's async ABI: if the call is not done
+//!   at once, the Squire task that made it suspends and the others run
+//!   (`rt.wat`'s `wait_host`), so only they wait whose call it is.
 //! - Each export is a function of the core signature the component model
 //!   lifts, named as `wit-component` expects (`squire:todo/todos@0.1.0#add`):
 //!   it copies its arguments into GC values, runs the file's top-level
@@ -23,8 +26,9 @@
 //! Flat values pass through `i64` locals holding their bits, as the
 //! interpreter's glue passes them through `u64` slots (`crate::abi`): an
 //! `i32` or `f32` zero-extended, so a variant's cases can share a slot
-//! with no conversion. Linear memory is scratch: what a call took is
-//! released when it ends (`rt.wat`'s `heap_mark` and `heap_release`).
+//! with no conversion. Nothing stays in linear memory: what the glue puts
+//! there for a call is a region, freed when the call is over, and what the
+//! host puts there is freed as it is lifted (`rt/fmt.rs`).
 //!
 //! The top-level code runs as the instance starts: the kernel calls the
 //! [`crate::module::LIFECYCLE`] export, whose error (the top-level code's)
@@ -34,8 +38,9 @@
 //! graph says so.
 
 use super::func::{FnGen, emit_zero};
-use super::{Compiler, Lowered, reference, rt};
+use super::{CaseBody, Compiler, Lowered, reference, rt};
 use crate::abi::{Abi, AbiType, Core, TypeDef};
+use crate::ast::Holds;
 use crate::module::{Descriptor, Func};
 use crate::types::Ty;
 use std::collections::HashMap;
@@ -132,6 +137,40 @@ pub(super) struct Glue<'d> {
     pub intrinsics: HashMap<u32, [u32; 3]>,
 }
 
+/// A struct with a record's fields, in a local: a record, or a case with
+/// named fields, whose tag comes before them.
+#[derive(Clone, Copy)]
+struct Struct {
+    ty: u32,
+    local: u32,
+    /// Where its first field is.
+    first: u32,
+}
+
+impl Struct {
+    fn record(ty: u32, local: u32) -> Struct {
+        Struct { ty, local, first: 0 }
+    }
+
+    /// Push its field `index`.
+    fn get(self, f: &mut FnGen, index: usize) {
+        f.emit(I::LocalGet(self.local));
+        f.emit(I::StructGet {
+            struct_type_index: self.ty,
+            field_index: self.first + index as u32,
+        });
+    }
+}
+
+/// What a case being lowered holds.
+enum Payload<'a> {
+    None,
+    /// A value of this type, in this local.
+    One(&'a AbiType, u32),
+    /// Named fields: those of this record type, in this struct.
+    Fields(&'a AbiType, Struct),
+}
+
 /// A resource type's table's functions (see [`Glue::table`]).
 #[derive(Clone, Copy)]
 struct Table {
@@ -158,18 +197,33 @@ impl<'d> Glue<'d> {
         func.result.as_ref().map_or(Ty::Nil, |t| self.squire(t))
     }
 
-    /// The core signature a function has, lowered (an import: a result in
-    /// memory is written where its last parameter points) or lifted (an
-    /// export: it returns where its result is).
-    pub fn core_signature(&self, func: &Func, lowered: bool) -> (Vec<Core>, Vec<Core>) {
+    /// The core signature of an import: a result in memory is written
+    /// where its last parameter points. An async one's result always is,
+    /// and the call returns its status.
+    pub fn lowered_signature(&self, func: &Func) -> (Vec<Core>, Vec<Core>) {
         let abi = self.abi();
-        let (mut params, _) = abi.flat_params(&func.params);
         let (results, in_memory) = abi.flat_results(func.result.as_ref());
-        if lowered && in_memory {
+        if func.is_async {
+            let (mut params, _) = abi.flat_async_params(&func.params);
+            params.extend(func.result.as_ref().map(|_| Core::I32));
+            return (params, vec![Core::I32]);
+        }
+        let (mut params, _) = abi.flat_params(&func.params);
+        if in_memory {
             params.push(Core::I32);
             return (params, Vec::new());
         }
         (params, results)
+    }
+
+    /// The core signature of an export: a result in memory is where it
+    /// returns.
+    fn lifted_signature(&self, func: &Func) -> (Vec<Core>, Vec<Core>) {
+        let abi = self.abi();
+        (
+            abi.flat_params(&func.params).0,
+            abi.flat_results(func.result.as_ref()).0,
+        )
     }
 
     // Lifting: flat values and memory to GC values.
@@ -220,13 +274,7 @@ impl<'d> Glue<'d> {
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
                     unreachable!("a record is a Squire record")
                 };
-                let abi = self.abi();
-                let mut at = 0;
-                for (_, t) in fields {
-                    let n = abi.flat(t).len();
-                    self.lift_flat(c, f, t, &slots[at..at + n])?;
-                    at += n;
-                }
+                self.lift_fields(c, f, fields, slots)?;
                 f.emit(I::StructNew(st));
             }
             _ => {
@@ -235,25 +283,55 @@ impl<'d> Glue<'d> {
                 f.emit(I::I32WrapI64);
                 f.emit(I::LocalSet(tag));
                 let abi = self.abi();
-                self.lift_case(c, f, ty, tag, &mut |glue, c, f, payload| {
-                    let n = abi.flat(payload).len();
-                    glue.lift_flat(c, f, payload, &slots[1..1 + n])
+                self.lift_case(c, f, ty, tag, &mut |glue, c, f, payload, named| {
+                    let slots = &slots[1..1 + abi.flat(payload).len()];
+                    match named {
+                        true => glue.lift_fields(c, f, glue.fields(payload), slots),
+                        false => glue.lift_flat(c, f, payload, slots),
+                    }
                 })?;
             }
         }
         Ok(())
     }
 
+    /// Push the value of each of a record's `fields`, which the slots hold.
+    fn lift_fields(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        fields: &[(String, AbiType)],
+        slots: &[u32],
+    ) -> Gen {
+        let abi = self.abi();
+        let mut at = 0;
+        for (_, t) in fields {
+            let n = abi.flat(t).len();
+            self.lift_flat(c, f, t, &slots[at..at + n])?;
+            at += n;
+        }
+        Ok(())
+    }
+
+    /// The fields of the record `ty`.
+    fn fields(&self, ty: &AbiType) -> &'d [(String, AbiType)] {
+        match ty {
+            AbiType::Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => fields,
+            _ => unreachable!("a record holds a case's named fields"),
+        }
+    }
+
     /// Push the case of the variant `ty` whose ABI tag is in the local
-    /// `tag`, its payload pushed by `payload`; fail on a tag out of range,
-    /// as the interpreter: "case 7 is out of range".
+    /// `tag`, its payload pushed by `payload` (the fields of the record it
+    /// is, if told that the case has named fields); fail on a tag out of
+    /// range, as the interpreter: "case 7 is out of range".
     fn lift_case(
         &self,
         c: &mut Compiler,
         f: &mut FnGen,
         ty: &AbiType,
         tag: u32,
-        payload: &mut dyn FnMut(&Self, &mut Compiler, &mut FnGen, &AbiType) -> Gen,
+        payload: &mut dyn FnMut(&Self, &mut Compiler, &mut FnGen, &AbiType, bool) -> Gen,
     ) -> Gen {
         let (base, squire, abi_cases) = self.variant_parts(c, ty);
         let out = f.open(I::Block(BlockType::Result(reference(base))));
@@ -270,15 +348,15 @@ impl<'d> Glue<'d> {
             f.close();
             f.emit(I::I32Const(*squire_tag as i32));
             match (&squire[*squire_tag].1, held) {
-                (Some((st, _)), Some(t)) => {
-                    payload(self, c, f, t)?;
-                    f.emit(I::StructNew(*st));
+                (Some(body), Some(t)) => {
+                    payload(self, c, f, t, matches!(body.holds, Holds::Fields(_)))?;
+                    f.emit(I::StructNew(body.ty));
                 }
                 // `Ok` and `Err` always hold a value in Squire: nil if
                 // WIT's has none.
-                (Some((st, _)), None) => {
+                (Some(body), None) => {
                     f.emit(I::I32Const(0));
-                    f.emit(I::StructNew(*st));
+                    f.emit(I::StructNew(body.ty));
                 }
                 (None, _) => f.emit(I::StructNew(base)),
             }
@@ -322,11 +400,12 @@ impl<'d> Glue<'d> {
         (base, squire, abi_cases)
     }
 
-    /// With a string or list's address and length pushed, push its value.
+    /// With a string or list's address and length pushed, push its value,
+    /// its memory then free.
     fn lift_buffer(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType) -> Gen {
         match ty {
-            AbiType::String => f.emit(I::Call(rt::func::from_mem)),
-            AbiType::List(item) if **item == AbiType::U8 => f.emit(I::Call(rt::func::bytes_from_mem)),
+            AbiType::String => f.emit(I::Call(rt::func::str_given)),
+            AbiType::List(item) if **item == AbiType::U8 => f.emit(I::Call(rt::func::bytes_given)),
             AbiType::List(item) => {
                 let lift = self.lift_list(c, item)?;
                 f.emit(I::Call(lift));
@@ -337,13 +416,14 @@ impl<'d> Glue<'d> {
     }
 
     /// The function lifting a list of `item`s: (address, length) to a
-    /// Squire list.
+    /// Squire list, its memory then free.
     fn lift_list(&self, c: &mut Compiler, item: &AbiType) -> Result<u32, String> {
         let key = ("lift list", format!("{item:?}"));
         if let Some(&index) = c.wit_helpers.get(&key) {
             return Ok(index);
         }
-        let list_ty = Ty::list(self.squire(item));
+        let item_ty = self.squire(item);
+        let list_ty = Ty::list(item_ty.clone());
         let Lowered::List { list, array } = c.lower(&list_ty) else {
             unreachable!("a list")
         };
@@ -356,32 +436,44 @@ impl<'d> Glue<'d> {
         let items = f.local(reference(array));
         let i = f.local(ValType::I32);
         let at = f.local(ValType::I32);
-        f.emit(I::LocalGet(1));
-        f.emit(I::ArrayNewDefault(array));
-        f.emit(I::LocalSet(items));
-        let done = f.open(I::Block(BlockType::Empty));
-        let next = f.open(I::Loop(BlockType::Empty));
-        f.emit(I::LocalGet(i));
-        f.emit(I::LocalGet(1));
-        f.emit(I::I32GeU);
-        f.br_if(done);
+        if let Some((from_mem, _)) = held_alike(item).filter(|_| *item != AbiType::Char) {
+            f.emit(I::LocalGet(0));
+            f.emit(I::LocalGet(1));
+            f.emit(I::Call(from_mem));
+            f.emit(I::LocalSet(items));
+        } else {
+            f.emit(I::LocalGet(1));
+            f.emit(I::ArrayNewDefault(array));
+            f.emit(I::LocalSet(items));
+            let done = f.open(I::Block(BlockType::Empty));
+            let next = f.open(I::Loop(BlockType::Empty));
+            f.emit(I::LocalGet(i));
+            f.emit(I::LocalGet(1));
+            f.emit(I::I32GeU);
+            f.br_if(done);
+            f.emit(I::LocalGet(0));
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(size as i32));
+            f.emit(I::I32Mul);
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(at));
+            f.emit(I::LocalGet(items));
+            f.emit(I::LocalGet(i));
+            self.load(c, &mut f, item, at, 0)?;
+            f.array_set(array, &item_ty);
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(1));
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(i));
+            f.br(next);
+            f.close();
+            f.close();
+        }
         f.emit(I::LocalGet(0));
-        f.emit(I::LocalGet(i));
+        f.emit(I::LocalGet(1));
         f.emit(I::I32Const(size as i32));
         f.emit(I::I32Mul);
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(at));
-        f.emit(I::LocalGet(items));
-        f.emit(I::LocalGet(i));
-        self.load(c, &mut f, item, at, 0)?;
-        f.emit(I::ArraySet(array));
-        f.emit(I::LocalGet(i));
-        f.emit(I::I32Const(1));
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(i));
-        f.br(next);
-        f.close();
-        f.close();
+        f.emit(I::Call(rt::func::free));
         f.emit(I::LocalGet(1));
         f.emit(I::LocalGet(items));
         f.emit(I::I32Const(0));
@@ -394,7 +486,6 @@ impl<'d> Glue<'d> {
     /// plus `offset`.
     fn load(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, ptr: u32, offset: u32) -> Gen {
         use AbiType::*;
-        let abi = self.abi();
         f.emit(I::LocalGet(ptr));
         match ty {
             Bool => {
@@ -433,13 +524,7 @@ impl<'d> Glue<'d> {
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
                     unreachable!("a record is a Squire record")
                 };
-                let mut at = 0;
-                for (_, t) in fields {
-                    let (size, align) = abi.layout(t);
-                    at = align_to(at, align);
-                    self.load(c, f, t, ptr, offset + at)?;
-                    at += size;
-                }
+                self.load_fields(c, f, fields, ptr, offset)?;
                 f.emit(I::StructNew(st));
             }
             _ => {
@@ -452,10 +537,32 @@ impl<'d> Glue<'d> {
                 }
                 f.emit(I::LocalSet(tag));
                 let payload_at = offset + self.payload_offset(ty);
-                self.lift_case(c, f, ty, tag, &mut |glue, c, f, payload| {
-                    glue.load(c, f, payload, ptr, payload_at)
+                self.lift_case(c, f, ty, tag, &mut |glue, c, f, payload, named| match named {
+                    true => glue.load_fields(c, f, glue.fields(payload), ptr, payload_at),
+                    false => glue.load(c, f, payload, ptr, payload_at),
                 })?;
             }
+        }
+        Ok(())
+    }
+
+    /// Push the value of each of a record's `fields`, in memory at the
+    /// address in the local `ptr` plus `offset`.
+    fn load_fields(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        fields: &[(String, AbiType)],
+        ptr: u32,
+        offset: u32,
+    ) -> Gen {
+        let abi = self.abi();
+        let mut at = 0;
+        for (_, t) in fields {
+            let (size, align) = abi.layout(t);
+            at = align_to(at, align);
+            self.load(c, f, t, ptr, offset + at)?;
+            at += size;
         }
         Ok(())
     }
@@ -478,7 +585,6 @@ impl<'d> Glue<'d> {
     /// `ty` in the local `value`.
     fn lower_flat(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, value: u32, slots: &[u32]) -> Gen {
         use AbiType::*;
-        let abi = self.abi();
         f.emit(I::LocalGet(value));
         match ty {
             Bool => f.emit(I::I64ExtendI32U),
@@ -510,20 +616,7 @@ impl<'d> Glue<'d> {
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
                     unreachable!("a record is a Squire record")
                 };
-                let mut at = 0;
-                for (index, (_, t)) in fields.iter().enumerate() {
-                    let n = abi.flat(t).len();
-                    let field = f.local(c.val(&self.squire(t)));
-                    f.emit(I::LocalGet(value));
-                    f.emit(I::StructGet {
-                        struct_type_index: st,
-                        field_index: index as u32,
-                    });
-                    f.emit(I::LocalSet(field));
-                    self.lower_flat(c, f, t, field, &slots[at..at + n])?;
-                    at += n;
-                }
-                return Ok(());
+                return self.lower_fields(c, f, fields, Struct::record(st, value), slots);
             }
             _ => {
                 f.emit(I::Drop);
@@ -531,15 +624,14 @@ impl<'d> Glue<'d> {
                     f.emit(I::I64Const(0));
                     f.emit(I::LocalSet(s));
                 }
-                self.lower_case(c, f, ty, value, &mut |glue, c, f, case, payload, held| {
+                self.lower_case(c, f, ty, value, &mut |glue, c, f, case, payload| {
                     f.emit(I::I64Const(case as i64));
                     f.emit(I::LocalSet(slots[0]));
+                    let slots = |t| &slots[1..1 + glue.abi().flat(t).len()];
                     match payload {
-                        Some(t) => {
-                            let n = glue.abi().flat(t).len();
-                            glue.lower_flat(c, f, t, held, &slots[1..1 + n])
-                        }
-                        None => Ok(()),
+                        Payload::None => Ok(()),
+                        Payload::One(t, held) => glue.lower_flat(c, f, t, held, slots(t)),
+                        Payload::Fields(t, from) => glue.lower_fields(c, f, glue.fields(t), from, slots(t)),
                     }
                 })?;
                 return Ok(());
@@ -549,9 +641,31 @@ impl<'d> Glue<'d> {
         Ok(())
     }
 
+    /// Set the slots to the flat values of a record's `fields`, in the
+    /// struct `from`.
+    fn lower_fields(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        fields: &[(String, AbiType)],
+        from: Struct,
+        slots: &[u32],
+    ) -> Gen {
+        let abi = self.abi();
+        let mut at = 0;
+        for (index, (_, t)) in fields.iter().enumerate() {
+            let n = abi.flat(t).len();
+            let field = f.local(c.val(&self.squire(t)));
+            from.get(f, index);
+            f.emit(I::LocalSet(field));
+            self.lower_flat(c, f, t, field, &slots[at..at + n])?;
+            at += n;
+        }
+        Ok(())
+    }
+
     /// Branch on the case of the variant `ty` in the local `value`: for
-    /// each, `case` gets the ABI's tag, its payload type and a local
-    /// holding its payload (if it has one).
+    /// each, `case` gets the ABI's tag and its payload.
     #[allow(clippy::type_complexity)]
     fn lower_case(
         &self,
@@ -559,7 +673,7 @@ impl<'d> Glue<'d> {
         f: &mut FnGen,
         ty: &AbiType,
         value: u32,
-        case: &mut dyn FnMut(&Self, &mut Compiler, &mut FnGen, usize, Option<&AbiType>, u32) -> Gen,
+        case: &mut dyn FnMut(&Self, &mut Compiler, &mut FnGen, usize, Payload) -> Gen,
     ) -> Gen {
         let (base, squire, abi_cases) = self.variant_parts(c, ty);
         // Squire's tag to the ABI's case.
@@ -581,22 +695,32 @@ impl<'d> Glue<'d> {
         for tag in 0..squire.len() {
             f.close();
             let abi_case = by_tag[tag].expect("every Squire case is the world's");
-            let payload = abi_cases[abi_case].1.clone();
-            let held = match (&squire[tag].1, &payload) {
-                (Some((st, held_ty)), Some(_)) => {
-                    let local = f.local(c.val(held_ty));
+            let payload = match (&squire[tag].1, &abi_cases[abi_case].1) {
+                (Some(CaseBody { ty: st, holds }), Some(t)) => {
                     f.emit(I::LocalGet(value));
                     f.emit(I::RefCastNullable(HeapType::Concrete(*st)));
-                    f.emit(I::StructGet {
-                        struct_type_index: *st,
-                        field_index: 1,
-                    });
-                    f.emit(I::LocalSet(local));
-                    local
+                    if let Holds::One(held) = holds {
+                        let local = f.local(c.val(held));
+                        f.emit(I::StructGet {
+                            struct_type_index: *st,
+                            field_index: 1,
+                        });
+                        f.emit(I::LocalSet(local));
+                        Payload::One(t, local)
+                    } else {
+                        let local = f.local(reference(*st));
+                        f.emit(I::LocalSet(local));
+                        let from = Struct {
+                            ty: *st,
+                            local,
+                            first: 1,
+                        };
+                        Payload::Fields(t, from)
+                    }
                 }
-                _ => 0,
+                _ => Payload::None,
             };
-            case(self, c, f, abi_case, payload.as_ref(), held)?;
+            case(self, c, f, abi_case, payload)?;
             f.br(out);
         }
         f.close();
@@ -642,7 +766,8 @@ impl<'d> Glue<'d> {
         if let Some(&index) = c.wit_helpers.get(&key) {
             return Ok(index);
         }
-        let list_ty = Ty::list(self.squire(item));
+        let item_ty = self.squire(item);
+        let list_ty = Ty::list(item_ty.clone());
         let Lowered::List { list, array } = c.lower(&list_ty) else {
             unreachable!("a list")
         };
@@ -650,11 +775,12 @@ impl<'d> Glue<'d> {
         let index = c.m.add_func(func_ty);
         c.wit_helpers.insert(key, index);
         let mut f = FnGen::new(Rc::new([]), vec![reference(list)], Ty::Nil, false);
-        let (size, align) = self.abi().layout(item);
+        let (size, _) = self.abi().layout(item);
         let len = f.local(ValType::I32);
         let ptr = f.local(ValType::I32);
         let i = f.local(ValType::I32);
         let at = f.local(ValType::I32);
+        let items = f.local(reference(array));
         let value = f.local(c.val(&self.squire(item)));
         f.emit(I::LocalGet(0));
         f.emit(I::StructGet {
@@ -677,37 +803,45 @@ impl<'d> Glue<'d> {
         f.emit(I::LocalGet(len));
         f.emit(I::I32Const(size as i32));
         f.emit(I::I32Mul);
-        f.emit(I::I32Const(align as i32));
         f.emit(I::Call(rt::func::alloc));
         f.emit(I::LocalSet(ptr));
-        let done = f.open(I::Block(BlockType::Empty));
-        let next = f.open(I::Loop(BlockType::Empty));
-        f.emit(I::LocalGet(i));
-        f.emit(I::LocalGet(len));
-        f.emit(I::I32GeU);
-        f.br_if(done);
-        f.emit(I::LocalGet(ptr));
-        f.emit(I::LocalGet(i));
-        f.emit(I::I32Const(size as i32));
-        f.emit(I::I32Mul);
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(at));
         f.emit(I::LocalGet(0));
         f.emit(I::StructGet {
             struct_type_index: list,
             field_index: 1,
         });
-        f.emit(I::LocalGet(i));
-        f.emit(I::ArrayGet(array));
-        f.emit(I::LocalSet(value));
-        self.store(c, &mut f, item, value, at, 0)?;
-        f.emit(I::LocalGet(i));
-        f.emit(I::I32Const(1));
-        f.emit(I::I32Add);
-        f.emit(I::LocalSet(i));
-        f.br(next);
-        f.close();
-        f.close();
+        f.emit(I::LocalSet(items));
+        if let Some((_, to_mem)) = held_alike(item) {
+            f.emit(I::LocalGet(items));
+            f.emit(I::LocalGet(len));
+            f.emit(I::LocalGet(ptr));
+            f.emit(I::Call(to_mem));
+        } else {
+            let done = f.open(I::Block(BlockType::Empty));
+            let next = f.open(I::Loop(BlockType::Empty));
+            f.emit(I::LocalGet(i));
+            f.emit(I::LocalGet(len));
+            f.emit(I::I32GeU);
+            f.br_if(done);
+            f.emit(I::LocalGet(ptr));
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(size as i32));
+            f.emit(I::I32Mul);
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(at));
+            f.emit(I::LocalGet(items));
+            f.emit(I::LocalGet(i));
+            f.array_get(array, &item_ty);
+            f.emit(I::LocalSet(value));
+            self.store(c, &mut f, item, value, at, 0)?;
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(1));
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(i));
+            f.br(next);
+            f.close();
+            f.close();
+        }
         f.emit(I::LocalGet(ptr));
         c.m.define_func(index, f.finish()?);
         Ok(index)
@@ -717,32 +851,17 @@ impl<'d> Glue<'d> {
     /// address in the local `ptr` plus `offset`.
     fn store(&self, c: &mut Compiler, f: &mut FnGen, ty: &AbiType, value: u32, ptr: u32, offset: u32) -> Gen {
         use AbiType::*;
-        let abi = self.abi();
         match ty {
             Named(i) if let TypeDef::Record { fields, .. } = &self.desc.types[*i as usize] => {
                 let Lowered::Record { ty: st, .. } = c.lower(&self.squire(ty)) else {
                     unreachable!("a record is a Squire record")
                 };
-                let mut at = 0;
-                for (index, (_, t)) in fields.iter().enumerate() {
-                    let (size, align) = abi.layout(t);
-                    at = align_to(at, align);
-                    let field = f.local(c.val(&self.squire(t)));
-                    f.emit(I::LocalGet(value));
-                    f.emit(I::StructGet {
-                        struct_type_index: st,
-                        field_index: index as u32,
-                    });
-                    f.emit(I::LocalSet(field));
-                    self.store(c, f, t, field, ptr, offset + at)?;
-                    at += size;
-                }
-                return Ok(());
+                return self.store_fields(c, f, fields, Struct::record(st, value), ptr, offset);
             }
             Option(_) | Result(..) | Named(_) => {
                 let disc = discriminant_size(cases(self.desc, ty).len());
                 let payload_at = offset + self.payload_offset(ty);
-                return self.lower_case(c, f, ty, value, &mut |glue, c, f, case, payload, held| {
+                return self.lower_case(c, f, ty, value, &mut |glue, c, f, case, payload| {
                     f.emit(I::LocalGet(ptr));
                     f.emit(I::I32Const(case as i32));
                     match disc {
@@ -751,8 +870,11 @@ impl<'d> Glue<'d> {
                         _ => f.emit(I::I32Store(mem(offset, 2))),
                     }
                     match payload {
-                        Some(t) => glue.store(c, f, t, held, ptr, payload_at),
-                        None => Ok(()),
+                        Payload::None => Ok(()),
+                        Payload::One(t, held) => glue.store(c, f, t, held, ptr, payload_at),
+                        Payload::Fields(t, from) => {
+                            glue.store_fields(c, f, glue.fields(t), from, ptr, payload_at)
+                        }
                     }
                 });
             }
@@ -788,6 +910,31 @@ impl<'d> Glue<'d> {
                 f.emit(I::I32Store(mem(offset + 4, 2)));
             }
             _ => unreachable!("handled above"),
+        }
+        Ok(())
+    }
+
+    /// Store a record's `fields`, in the struct `from`, in memory at the
+    /// address in the local `ptr` plus `offset`.
+    fn store_fields(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        fields: &[(String, AbiType)],
+        from: Struct,
+        ptr: u32,
+        offset: u32,
+    ) -> Gen {
+        let abi = self.abi();
+        let mut at = 0;
+        for (index, (_, t)) in fields.iter().enumerate() {
+            let (size, align) = abi.layout(t);
+            at = align_to(at, align);
+            let field = f.local(c.val(&self.squire(t)));
+            from.get(f, index);
+            f.emit(I::LocalSet(field));
+            self.store(c, f, t, field, ptr, offset + at)?;
+            at += size;
         }
         Ok(())
     }
@@ -1075,19 +1222,15 @@ impl<'d> Glue<'d> {
 
     // The functions.
 
-    /// The function the preamble's `__host(import, ...)` calls: Squire
-    /// values in, the import's result as a Squire value out.
-    pub fn import(&self, c: &mut Compiler, func: &Func, stub: u32, index: u32) -> Gen {
-        let abi = self.abi();
-        let params: Vec<ValType> = func.params.iter().map(|t| c.val(&self.squire(t))).collect();
-        let mut f = FnGen::new(Rc::new([]), params, Ty::Nil, false);
-        let mark = f.local(ValType::I32);
-        f.emit(I::Call(rt::func::heap_mark));
-        f.emit(I::LocalSet(mark));
-        let ret = self.ret(func);
-        let value = f.local(c.val(&ret));
-        // What fails here (an argument that does not fit its WIT type)
-        // fails naming the import, as in the interpreter.
+    /// Fail naming the import `name`, as the interpreter does, if what
+    /// `code` does fails (an argument that does not fit its WIT type).
+    fn naming(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        name: &str,
+        code: impl FnOnce(&mut Compiler, &mut FnGen) -> Gen,
+    ) -> Gen {
         let bytes = reference(rt::ty::bytes);
         let ok = f.open(I::Block(BlockType::Empty));
         f.open(I::Block(BlockType::Result(bytes)));
@@ -1099,86 +1242,188 @@ impl<'d> Glue<'d> {
             }]
             .into(),
         ));
-        let (flat, in_memory) = abi.flat_params(&func.params);
-        let mut args: Vec<(u32, Core)> = Vec::new();
+        code(c, f)?;
+        f.close();
+        f.br(ok);
+        f.close();
+        let message = f.local(bytes);
+        f.emit(I::LocalSet(message));
+        f.text(c, &format!("{name}: "));
+        f.emit(I::LocalGet(message));
+        f.emit(I::Call(rt::func::concat));
+        f.emit(I::Call(rt::func::fail));
+        f.close();
+        Ok(())
+    }
+
+    /// Allocate room for a value of `layout` in the open region: a local
+    /// holding its address.
+    fn room(&self, f: &mut FnGen, (size, _): (u32, u32)) -> u32 {
+        let ptr = f.local(ValType::I32);
+        f.emit(I::I32Const(size as i32));
+        f.emit(I::Call(rt::func::alloc));
+        f.emit(I::LocalSet(ptr));
+        ptr
+    }
+
+    /// Lower the import `func`'s arguments, its first parameters, as
+    /// `flat` values or, if there are too many, `in_memory`: slots holding
+    /// what to call it with.
+    fn lower_args(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        func: &Func,
+        (flat, in_memory): (Vec<Core>, bool),
+    ) -> Result<Vec<(u32, Core)>, String> {
+        let abi = self.abi();
         if in_memory {
-            let (size, align) = abi.params_layout(&func.params);
-            let ptr = f.local(ValType::I32);
-            f.emit(I::I32Const(size as i32));
-            f.emit(I::I32Const(align as i32));
-            f.emit(I::Call(rt::func::alloc));
-            f.emit(I::LocalSet(ptr));
+            let ptr = self.room(f, abi.params_layout(&func.params));
             let mut at = 0;
             for (i, t) in func.params.iter().enumerate() {
                 let (size, align) = abi.layout(t);
                 at = align_to(at, align);
-                self.store(c, &mut f, t, i as u32, ptr, at)?;
+                self.store(c, f, t, i as u32, ptr, at)?;
                 at += size;
             }
             let slot = f.local(ValType::I64);
             f.emit(I::LocalGet(ptr));
             f.emit(I::I64ExtendI32U);
             f.emit(I::LocalSet(slot));
-            args.push((slot, Core::I32));
-        } else {
-            let slots: Vec<u32> = flat.iter().map(|_| f.local(ValType::I64)).collect();
-            let mut at = 0;
-            for (i, t) in func.params.iter().enumerate() {
-                let n = abi.flat(t).len();
-                self.lower_flat(c, &mut f, t, i as u32, &slots[at..at + n])?;
-                at += n;
-            }
-            args.extend(slots.into_iter().zip(flat));
+            return Ok(vec![(slot, Core::I32)]);
         }
-        let (results, ret_in_memory) = abi.flat_results(func.result.as_ref());
-        let ret_area = match (&func.result, ret_in_memory) {
-            (Some(t), true) => {
-                let (size, align) = abi.layout(t);
-                let ptr = f.local(ValType::I32);
-                f.emit(I::I32Const(size as i32));
-                f.emit(I::I32Const(align as i32));
-                f.emit(I::Call(rt::func::alloc));
-                f.emit(I::LocalSet(ptr));
-                Some(ptr)
-            }
-            _ => None,
-        };
-        for (slot, core) in &args {
-            f.emit(I::LocalGet(*slot));
-            from_slot(&mut f, *core);
+        let slots: Vec<u32> = flat.iter().map(|_| f.local(ValType::I64)).collect();
+        let mut at = 0;
+        for (i, t) in func.params.iter().enumerate() {
+            let n = abi.flat(t).len();
+            self.lower_flat(c, f, t, i as u32, &slots[at..at + n])?;
+            at += n;
         }
-        if let Some(ptr) = ret_area {
-            f.emit(I::LocalGet(ptr));
+        Ok(slots.into_iter().zip(flat).collect())
+    }
+
+    /// The function the preamble's `__host(import, ...)` calls: Squire
+    /// values in, the import's result as a Squire value out.
+    pub fn import(&self, c: &mut Compiler, func: &Func, stub: u32, index: u32) -> Gen {
+        let params: Vec<ValType> = func.params.iter().map(|t| c.val(&self.squire(t))).collect();
+        let mut f = FnGen::new(Rc::new([]), params, Ty::Nil, false);
+        let value = f.local(c.val(&self.ret(func)));
+        let region = f.local(ValType::I32);
+        match func.is_async {
+            true => self.call_async(c, &mut f, func, stub, value, region)?,
+            false => self.call_sync(c, &mut f, func, stub, value, region)?,
         }
-        f.emit(I::Call(stub));
-        match (&func.result, ret_area) {
-            (None, _) => emit_zero(&mut f, ValType::I32),
-            (Some(t), Some(ptr)) => self.load(c, &mut f, t, ptr, 0)?,
-            (Some(t), None) => {
-                let slot = f.local(ValType::I64);
-                to_slot(&mut f, results[0]);
-                f.emit(I::LocalSet(slot));
-                self.lift_flat(c, &mut f, t, &[slot])?;
-            }
-        }
-        f.emit(I::LocalSet(value));
-        f.close();
-        f.br(ok);
-        f.close();
-        let message = f.local(bytes);
-        f.emit(I::LocalSet(message));
-        f.emit(I::LocalGet(mark));
-        f.emit(I::Call(rt::func::heap_release));
-        f.text(c, &format!("{}: ", func.name));
-        f.emit(I::LocalGet(message));
-        f.emit(I::Call(rt::func::concat));
-        f.emit(I::Call(rt::func::fail));
-        f.close();
-        // What the arguments and result took, now copied.
-        f.emit(I::LocalGet(mark));
-        f.emit(I::Call(rt::func::heap_release));
+        f.emit(I::LocalGet(region));
+        f.emit(I::Call(rt::func::region_free));
         f.emit(I::LocalGet(value));
         c.m.define_func(index, f.finish()?);
+        Ok(())
+    }
+
+    /// Call the import `func`, setting the local `value` to its result,
+    /// and `region` to what the call used of linear memory.
+    fn call_sync(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        func: &Func,
+        stub: u32,
+        value: u32,
+        region: u32,
+    ) -> Gen {
+        let abi = self.abi();
+        f.emit(I::Call(rt::func::region));
+        f.emit(I::LocalSet(region));
+        self.naming(c, f, &func.name, |c, f| {
+            let args = self.lower_args(c, f, func, abi.flat_params(&func.params))?;
+            let (results, in_memory) = abi.flat_results(func.result.as_ref());
+            let out = match &func.result {
+                Some(t) if in_memory => Some(self.room(f, abi.layout(t))),
+                _ => None,
+            };
+            push_args(f, &args, out);
+            f.emit(I::Call(stub));
+            match (&func.result, out) {
+                (None, _) => emit_zero(f, ValType::I32),
+                (Some(t), Some(out)) => self.load(c, f, t, out, 0)?,
+                (Some(t), None) => {
+                    let slot = f.local(ValType::I64);
+                    to_slot(f, results[0]);
+                    f.emit(I::LocalSet(slot));
+                    self.lift_flat(c, f, t, &[slot])?;
+                }
+            }
+            f.emit(I::LocalSet(value));
+            Ok(())
+        })?;
+        f.emit(I::LocalGet(region));
+        f.emit(I::Call(rt::func::region_end));
+        f.emit(I::LocalSet(region));
+        Ok(())
+    }
+
+    /// [`call_sync`](Self::call_sync) for an async import: if the call is
+    /// not done at once, the running task suspends here (as `rt.wat`'s
+    /// `yield_now` does), and the function runs again as the task resumes,
+    /// the call done.
+    fn call_async(
+        &self,
+        c: &mut Compiler,
+        f: &mut FnGen,
+        func: &Func,
+        stub: u32,
+        value: u32,
+        region: u32,
+    ) -> Gen {
+        let abi = self.abi();
+        f.emit(I::GlobalGet(rt::global::mode));
+        f.emit(I::I32Const(super::suspend::REWINDING));
+        f.emit(I::I32Eq);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::Call(rt::func::resumed));
+        f.emit(I::GlobalGet(rt::global::current));
+        f.emit(I::StructGet {
+            struct_type_index: rt::ty::task,
+            field_index: super::suspend::TASK_MEMORY,
+        });
+        f.emit(I::LocalSet(region));
+        f.emit(I::Else);
+        f.emit(I::Call(rt::func::region));
+        f.emit(I::LocalSet(region));
+        let status = f.local(ValType::I32);
+        self.naming(c, f, &func.name, |c, f| {
+            let args = self.lower_args(c, f, func, abi.flat_async_params(&func.params))?;
+            // The last buffer of the region, which names it: as the task
+            // resumes, the result is there.
+            let out = func.result.as_ref().map(|t| self.room(f, abi.layout(t)));
+            f.emit(I::LocalGet(region));
+            f.emit(I::Call(rt::func::region_end));
+            f.emit(I::LocalSet(region));
+            push_args(f, &args, out);
+            f.emit(I::Call(stub));
+            f.emit(I::LocalSet(status));
+            Ok(())
+        })?;
+        f.emit(I::LocalGet(status));
+        f.emit(I::I32Const(RETURNED));
+        f.emit(I::I32Ne);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::LocalGet(status));
+        f.emit(I::LocalGet(region));
+        f.emit(I::RefFunc(rt::func::host_turn));
+        c.m.declare(rt::func::host_turn);
+        f.emit(I::Call(rt::func::wait_host));
+        f.emit(I::LocalGet(value));
+        f.emit(I::Return);
+        f.close();
+        f.close();
+        if let Some(t) = &func.result {
+            self.naming(c, f, &func.name, |c, f| {
+                self.load(c, f, t, region, 0)?;
+                f.emit(I::LocalSet(value));
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -1192,7 +1437,7 @@ impl<'d> Glue<'d> {
         start: u32,
     ) -> Result<(u32, u32), String> {
         let abi = self.abi();
-        let (params, results) = self.core_signature(func, false);
+        let (params, results) = self.lifted_signature(func);
         let vals = |cores: &[Core]| cores.iter().map(|c| core_val(*c)).collect::<Vec<_>>();
         let ty = c.m.plain_func_type(vals(&params), vals(&results));
         let index = c.m.add_func(ty);
@@ -1218,6 +1463,9 @@ impl<'d> Glue<'d> {
                 f.emit(I::LocalSet(*arg));
                 at += size;
             }
+            f.emit(I::LocalGet(0));
+            f.emit(I::I32Const(abi.params_layout(&func.params).0 as i32));
+            f.emit(I::Call(rt::func::free));
         } else {
             let slots: Vec<u32> = params
                 .iter()
@@ -1238,9 +1486,6 @@ impl<'d> Glue<'d> {
                 at += n;
             }
         }
-        // What the arguments took, now copied.
-        f.emit(I::I32Const(0));
-        f.emit(I::Call(rt::func::heap_release));
         f.emit(I::Call(start));
         // The call, reporting what it fails with.
         let ret = self.ret(func);
@@ -1317,12 +1562,12 @@ impl<'d> Glue<'d> {
                 .into(),
             ));
             if in_memory {
-                let (size, align) = abi.layout(t);
-                f.emit(I::I32Const(size as i32));
-                f.emit(I::I32Const(align as i32));
-                f.emit(I::Call(rt::func::alloc));
+                let region = open_region(&mut f);
+                let ptr = self.room(&mut f, abi.layout(t));
+                f.emit(I::LocalGet(ptr));
                 f.emit(I::LocalSet(out));
-                self.store(c, &mut f, t, value, out, 0)?;
+                self.store(c, &mut f, t, value, ptr, 0)?;
+                return_region(&mut f, region);
             } else {
                 let slot = f.local(ValType::I64);
                 self.lower_flat(c, &mut f, t, value, &[slot])?;
@@ -1341,11 +1586,42 @@ impl<'d> Glue<'d> {
 
         // Post-return: what the result took is the caller's no more.
         let mut f = FnGen::new(Rc::new([]), vals(&results), Ty::Nil, false);
-        f.emit(I::I32Const(0));
-        f.emit(I::Call(rt::func::heap_release));
+        f.emit(I::Call(rt::func::post_return));
         c.m.define_func(post, f.finish()?);
         Ok((index, post))
     }
+}
+
+/// The state of an async call that is done, as its status says (with no
+/// handle).
+const RETURNED: i32 = 2;
+
+/// Push what an import is called with: the slots of its arguments, and
+/// where its result goes, if in memory.
+fn push_args(f: &mut FnGen, args: &[(u32, Core)], out: Option<u32>) {
+    for (slot, core) in args {
+        f.emit(I::LocalGet(*slot));
+        from_slot(f, *core);
+    }
+    if let Some(ptr) = out {
+        f.emit(I::LocalGet(ptr));
+    }
+}
+
+/// Open the region of an export's result: a local for
+/// [`return_region`] to end it with.
+fn open_region(f: &mut FnGen) -> u32 {
+    let before = f.local(ValType::I32);
+    f.emit(I::Call(rt::func::region));
+    f.emit(I::LocalSet(before));
+    before
+}
+
+/// End the region of an export's result, for its post-return to free.
+fn return_region(f: &mut FnGen, before: u32) {
+    f.emit(I::LocalGet(before));
+    f.emit(I::Call(rt::func::region_end));
+    f.emit(I::GlobalSet(rt::global::returned));
 }
 
 /// With a message on the stack, print `prefix` and it on the console and
@@ -1451,14 +1727,11 @@ impl Glue<'_> {
             heap_type: HeapType::Concrete(rt::ty::bytes),
         }));
         let text = f.local(reference(rt::ty::bytes));
-        let out = f.local(ValType::I32);
         f.emit(I::Call(try_start));
         f.emit(I::LocalSet(message));
         // The result's room: its case, then the error's string.
-        f.emit(I::I32Const(12));
-        f.emit(I::I32Const(4));
-        f.emit(I::Call(rt::func::alloc));
-        f.emit(I::LocalSet(out));
+        let region = open_region(&mut f);
+        let out = self.room(&mut f, (12, 4));
         f.emit(I::LocalGet(message));
         f.emit(I::RefIsNull);
         f.open(I::If(BlockType::Empty));
@@ -1474,13 +1747,13 @@ impl Glue<'_> {
         f.emit(I::LocalSet(text));
         self.store(c, &mut f, &AbiType::String, text, out, 4)?;
         f.close();
+        return_region(&mut f, region);
         f.emit(I::LocalGet(out));
         c.m.define_func(index, f.finish()?);
 
         // Post-return: what the result took is the caller's no more.
         let mut f = FnGen::new(Rc::new([]), vec![ValType::I32], Ty::Nil, false);
-        f.emit(I::I32Const(0));
-        f.emit(I::Call(rt::func::heap_release));
+        f.emit(I::Call(rt::func::post_return));
         c.m.define_func(post, f.finish()?);
         Ok((index, post))
     }
@@ -1546,4 +1819,18 @@ fn int_from_bits(f: &mut FnGen, ty: &AbiType) {
         }
         _ => {}
     }
+}
+
+/// For `item`s that a list's array holds as linear memory does: the
+/// functions copying many at once from there and to there.
+fn held_alike(item: &AbiType) -> Option<(u32, u32)> {
+    use rt::func::*;
+    Some(match item {
+        AbiType::U8 | AbiType::S8 => (from_mem, start_to_mem),
+        AbiType::U16 | AbiType::S16 => (from_mem_16, to_mem_16),
+        AbiType::U32 | AbiType::S32 | AbiType::Char => (from_mem_32, to_mem_32),
+        AbiType::U64 | AbiType::S64 => (from_mem_int, to_mem_int),
+        AbiType::F64 => (from_mem_float, to_mem_float),
+        _ => return None,
+    })
 }

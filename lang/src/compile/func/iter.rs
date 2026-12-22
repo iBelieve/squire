@@ -69,6 +69,9 @@ pub(super) struct Consumer {
     frames: usize,
     /// How many Iters were being compiled where the loop is.
     level: usize,
+    /// What the Iter's Bytes become a list of first (see
+    /// [`FnGen::chunks_at_once`]).
+    list_of: Option<Width>,
 }
 
 /// What names mean in the code being compiled, and where `break`,
@@ -332,6 +335,7 @@ impl FnGen {
             done,
             frames: self.frames.len(),
             level: self.expansions.len(),
+            list_of: None,
         };
         self.expand(c, &call, consumer)?;
         self.close();
@@ -341,7 +345,15 @@ impl FnGen {
     }
 
     /// Compile the code of the Iter `call` for `consumer`.
-    fn expand(&mut self, c: &mut Compiler, call: &IterCall, consumer: Consumer) -> Gen {
+    fn expand(&mut self, c: &mut Compiler, call: &IterCall, mut consumer: Consumer) -> Gen {
+        let at_once = self.chunks_at_once(c, call);
+        let call = match &at_once {
+            Some((chunks, width)) => {
+                consumer.list_of = Some(*width);
+                chunks
+            }
+            None => call,
+        };
         self.inlining(&call.name)?;
         let def = call.def.clone();
         self.begin_expansion(c, &consumer.body);
@@ -413,10 +425,26 @@ impl FnGen {
             return Err("yield outside an Iter's code".into());
         };
         let consumer = expansion.consumer.clone();
-        let item_ty = self.ty(c, value);
+        let value_ty = self.ty(c, value);
         self.take(c, value)?;
-        let item = self.local(c.val(&item_ty));
+        let mut item = self.local(c.val(&value_ty));
         self.emit(I::LocalSet(item));
+        if let Some(width) = consumer.list_of {
+            let list = self.local(c.val(&Ty::list(width.ty())));
+            let from = Source {
+                of: value_ty,
+                item: Width::U8,
+                to: Some(width),
+            };
+            // As the loop's body resumes, it has its list.
+            self.resumable(c, false, None, |f, c| {
+                f.emit(I::LocalGet(item));
+                f.list_at_once(c, &from)?;
+                f.emit(I::LocalSet(list));
+                Ok(())
+            })?;
+            item = list;
+        }
         let inner = self.swap_ctx(expansion.outer);
         let consumed = self.enter_consumer(consumer.level);
         let others = self.expansions.split_off(consumer.level);
@@ -469,7 +497,7 @@ impl FnGen {
         let mut all: Vec<&Expr> = receiver.into_iter().collect();
         all.extend(args.iter().map(|a| &a.node));
         let bound = self.bind_args(c, &all, &params)?;
-        if self.count_at_once(c, name, &bound)? {
+        if self.count_at_once(c, name, &bound)? || self.collect_at_once(c, name, &bound)? {
             return Ok(());
         }
         self.inlining(name)?;
@@ -502,31 +530,18 @@ impl FnGen {
         Ok(())
     }
 
-    /// `count` of the items of a list, a range or a string, as their
+    /// `count` of the items of a list, a range, a string or Bytes, as their
     /// length, without walking them (nothing else happens as they are
     /// walked, so it is the same). Whether it was one.
     fn count_at_once(&mut self, c: &mut Compiler, name: &str, bound: &[Binding]) -> Result<bool, String> {
         let [Binding::Iter(call)] = bound else {
             return Ok(false);
         };
-        // Only the prelude's own count and sources: a program may define
-        // its own.
-        let prelude = |name: &str| {
-            c.fns
-                .get(name)
-                .is_some_and(|def| c.prelude.contains(&Rc::as_ptr(def)))
-        };
-        if name != "Iter.count" || call.args.len() != 1 || !prelude(name) || !prelude(&call.name) {
+        if name != "Iter.count" || !in_prelude(c, name) {
             return Ok(false);
         }
-        let source = match &*call.name {
-            "List.iter" => match call.subst.first() {
-                Some(item) => Ty::list(item.clone()),
-                None => return Ok(false),
-            },
-            "Range.iter" => Ty::Range,
-            "Str.chars" => Ty::Str,
-            _ => return Ok(false),
+        let Some(source) = source_of(c, call) else {
+            return Ok(false);
         };
         self.get(&call.args[0]);
         if source == Ty::Str {
@@ -535,6 +550,102 @@ impl FnGen {
             crate::compile::builtins::len(self, c, &[source], &Ty::Int)?;
         }
         Ok(true)
+    }
+
+    /// `to_list` of the integers of a list or Bytes, or of all of them
+    /// made bigger (`bytes.iter().map(u32)`): the whole array at once.
+    /// Whether it was one.
+    fn collect_at_once(&mut self, c: &mut Compiler, name: &str, bound: &[Binding]) -> Result<bool, String> {
+        let [Binding::Iter(call)] = bound else {
+            return Ok(false);
+        };
+        if name != "Iter.to_list" || !in_prelude(c, name) {
+            return Ok(false);
+        }
+        let Some((binding, source)) = widened(c, call) else {
+            return Ok(false);
+        };
+        self.get(&binding);
+        self.list_at_once(c, &source)?;
+        Ok(true)
+    }
+
+    /// If `call` is `chunks` of the integers of Bytes, or of all of them
+    /// made bigger: the call of `Bytes.chunks` whose items, as lists of the
+    /// integers returned, are the same.
+    fn chunks_at_once(&self, c: &Compiler, call: &IterCall) -> Option<(IterCall, Width)> {
+        let ("Iter.chunks", [Binding::Iter(items), n]) = (&*call.name, &*call.args) else {
+            return None;
+        };
+        let (bytes, source) = widened(c, items).filter(|_| in_prelude(c, &call.name))?;
+        if source.of != Ty::Bytes {
+            return None;
+        }
+        let name = "Bytes.chunks";
+        let def = c.fns.get(name).filter(|_| in_prelude(c, name))?;
+        let chunks = IterCall {
+            name: name.into(),
+            def: def.clone(),
+            subst: Rc::new([]),
+            effs: Rc::new([]),
+            args: vec![bytes, n.clone()],
+        };
+        Some((chunks, source.to.unwrap_or(source.item)))
+    }
+
+    /// The integers of the list or Bytes on the stack, as `source` has
+    /// them, in a new list.
+    fn list_at_once(&mut self, c: &mut Compiler, source: &Source) -> Gen {
+        use rt::func::*;
+        let Some(to) = source.to.filter(|to| *to != source.item) else {
+            return crate::compile::builtins::list(
+                self,
+                c,
+                std::slice::from_ref(&source.of),
+                &Ty::list(source.item.ty()),
+            );
+        };
+        let from = source.item;
+        let widen = match (from.signed(), from.bits(), to.bits()) {
+            (false, 8, 16) => widen_u8_16,
+            (false, 8, 32) => widen_u8_32,
+            (false, 8, 64) => widen_u8_64,
+            (false, 16, 32) => widen_u16_32,
+            (false, 16, 64) => widen_u16_64,
+            (false, 32, 64) => widen_u32_64,
+            (true, 8, 16) => widen_s8_16,
+            (true, 8, 32) => widen_s8_32,
+            (true, 8, 64) => widen_s8_64,
+            (true, 16, 32) => widen_s16_32,
+            (true, 16, 64) => widen_s16_64,
+            (true, 32, 64) => widen_s32_64,
+            _ => return Err(format!("{} does not widen to {}", from.name(), to.name())),
+        };
+        let st = match &source.of {
+            Ty::Bytes => rt::ty::buf,
+            ty => match c.lower(ty) {
+                Lowered::List { list, .. } => list,
+                _ => return Err(format!("a {ty} is not a list")),
+            },
+        };
+        let Lowered::List { list, .. } = c.lower(&Ty::list(to.ty())) else {
+            return Err("not a list".into());
+        };
+        let xs = self.scratch(reference(st), 0);
+        self.emit(I::LocalSet(xs));
+        // The length twice: the new list's, and how many to widen.
+        for field_index in [0, 1, 0] {
+            self.emit(I::LocalGet(xs));
+            self.emit(I::StructGet {
+                struct_type_index: st,
+                field_index,
+            });
+        }
+        self.emit(I::Call(widen));
+        // No loop is walking it yet.
+        self.emit(I::I32Const(0));
+        self.emit(I::StructNew(list));
+        Ok(())
     }
 
     /// `return`, with its value on the stack, in a function compiled into
@@ -551,6 +662,84 @@ impl FnGen {
         self.br(inline.label);
         Ok(true)
     }
+}
+
+/// Integers walked in order: those of a list or Bytes.
+struct Source {
+    /// The type of what holds them.
+    of: Ty,
+    item: Width,
+    /// What `map` makes each of them, if it does: a type holding them all.
+    to: Option<Width>,
+}
+
+/// Whether `name` is the prelude's own function: a program may define its
+/// own.
+fn in_prelude(c: &Compiler, name: &str) -> bool {
+    c.fns
+        .get(name)
+        .is_some_and(|def| c.prelude.contains(&Rc::as_ptr(def)))
+}
+
+/// What `call` walks from end to end, if it is the prelude's Iter of all
+/// the items of a list, a range, a string or Bytes: the type of its one
+/// argument.
+fn source_of(c: &Compiler, call: &IterCall) -> Option<Ty> {
+    if !in_prelude(c, &call.name) {
+        return None;
+    }
+    match &*call.name {
+        "List.iter" => call.subst.first().map(|item| Ty::list(item.clone())),
+        "Range.iter" => Some(Ty::Range),
+        "Str.chars" => Some(Ty::Str),
+        "Bytes.iter" => Some(Ty::Bytes),
+        _ => None,
+    }
+}
+
+/// If `call` walks all the integers of a list or Bytes, each perhaps made
+/// a bigger one by `map(u32)` or the like: what it walks, and how.
+/// A conversion that can fail does so at its item, so it is not one.
+fn widened(c: &Compiler, call: &IterCall) -> Option<(Binding, Source)> {
+    if let ("Iter.map", [Binding::Iter(inner), Binding::Closure(f)]) = (&*call.name, &*call.args) {
+        let to = converts_to(&f.def, &f.captured).filter(|_| in_prelude(c, &call.name))?;
+        let (binding, mut source) = widened(c, inner)?;
+        let from = source.to.unwrap_or(source.item);
+        if to.min() > from.min() || to.max() < from.max() {
+            return None;
+        }
+        source.to = Some(to);
+        return Some((binding, source));
+    }
+    let of = source_of(c, call)?;
+    let item = match &of {
+        Ty::Bytes => Width::U8,
+        Ty::List(item) => item.width()?,
+        _ => return None,
+    };
+    Some((call.args.first()?.clone(), Source { of, item, to: None }))
+}
+
+/// The integers `f` converts its argument to, if that is all it does:
+/// `u32` as a function, or `fn(x) { u32(x) }`.
+fn converts_to(f: &FnDef, captured: &[(Rc<str>, Binding)]) -> Option<Width> {
+    let ([param], [stmt]) = (&*f.params, &*f.body.stmts) else {
+        return None;
+    };
+    let StmtKind::Expr(e) = &stmt.kind else {
+        return None;
+    };
+    let Expr::Call(callee, args, _) = &**e else {
+        return None;
+    };
+    let (Expr::Var(name), [arg]) = (&callee.node, &**args) else {
+        return None;
+    };
+    let is_param = matches!(&arg.node, Expr::Var(x) if *x == param.name);
+    if !is_param || *name == param.name || captured.iter().any(|(n, _)| n == name) {
+        return None;
+    }
+    Width::ALL.into_iter().find(|w| w.name().to_lowercase() == **name)
 }
 
 /// Whether a call of `def` is compiled into its caller: it takes or makes

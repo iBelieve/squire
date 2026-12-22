@@ -103,11 +103,13 @@ pub const FORMS: &[&str] = &[
     "expr if",
     "expr if else",
     "expr while",
+    "expr while let",
     "expr for",
     "expr fn",
     "expr interpolation",
     "expr record",
     "expr record with base",
+    "expr case with fields",
     "expr field",
     "expr tuple",
     "expr tuple part",
@@ -115,6 +117,7 @@ pub const FORMS: &[&str] = &[
     "expr ?",
     "stmt let",
     "stmt let tuple",
+    "stmt let record",
     "stmt var",
     "stmt type",
     "stmt trait",
@@ -140,6 +143,8 @@ pub const FORMS: &[&str] = &[
     "pattern case",
     "pattern case holding",
     "pattern tuple",
+    "pattern record",
+    "pattern case with fields",
     "callee built-in",
     "callee method",
     "callee static",
@@ -172,11 +177,12 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::If(_, _, None) => "expr if",
         Expr::If(_, _, Some(_)) => "expr if else",
         Expr::While(..) => "expr while",
+        Expr::WhileLet(..) => "expr while let",
         Expr::For(..) => "expr for",
         Expr::Fn(_) => "expr fn",
         Expr::Interp(_) => "expr interpolation",
-        Expr::Record(_, _, None) => "expr record",
-        Expr::Record(_, _, Some(_)) => "expr record with base",
+        Expr::Record(_, _, None, _) => "expr record",
+        Expr::Record(_, _, Some(_), _) => "expr record with base",
         Expr::Field(_, field) if field.starts_with(|c: char| c.is_ascii_digit()) => "expr tuple part",
         Expr::Field(..) => "expr field",
         Expr::Tuple(_) => "expr tuple",
@@ -189,7 +195,8 @@ pub fn stmt(kind: &StmtKind) -> &'static str {
     match kind {
         StmtKind::Let(_, _, _, mutable) if mutable.0 => "stmt var",
         StmtKind::Let(..) => "stmt let",
-        StmtKind::Unpack(..) => "stmt let tuple",
+        StmtKind::Unpack(Pattern::Tuple(_), _) => "stmt let tuple",
+        StmtKind::Unpack(..) => "stmt let record",
         StmtKind::Type(_) => "stmt type",
         StmtKind::Trait(_) => "stmt trait",
         StmtKind::Impl(_) => "stmt impl",
@@ -208,6 +215,7 @@ pub fn stmt(kind: &StmtKind) -> &'static str {
         StmtKind::Break => "stmt break",
         StmtKind::Continue => "stmt continue",
         StmtKind::Expr(_) => "stmt expr",
+        StmtKind::Test(..) => "stmt test",
     }
 }
 
@@ -222,6 +230,8 @@ pub fn pattern(p: &Pattern) -> &'static str {
         Pattern::Case(_, None) => "pattern case",
         Pattern::Case(_, Some(_)) => "pattern case holding",
         Pattern::Tuple(_) => "pattern tuple",
+        // The compiler notes a case with fields too, by the type matched.
+        Pattern::Fields(_) => "pattern record",
     }
 }
 

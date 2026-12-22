@@ -10,6 +10,23 @@ interface types {
     square(u64),
     named(string),
     dot,
+    /// In Squire a case with named fields, `Slab { wide: ..., ... }`: the
+    /// record's name says so (its enum's and its case's).
+    slab(shape-slab),
+    /// These have the names of a type here and a built-in one, so in
+    /// Squire they just hold their records.
+    small(shape-small),
+    %list(shape-list),
+  }
+
+  record shape-small { side: u16 }
+  record shape-list { sides: list<u8> }
+
+  record shape-slab {
+    wide: u32,
+    tall: u8,
+    note: option<string>,
+    area: f64,
   }
 
   record small {
@@ -42,11 +59,24 @@ interface types {
     deep: option<option<u8>>,
     unit: result,
   }
+
+  /// Lists of every kind of number, which cross many items at a time.
+  record numbers {
+    s8s: list<s8>,
+    u16s: list<u16>,
+    s16s: list<s16>,
+    u32s: list<u32>,
+    s32s: list<s32>,
+    u64s: list<u64>,
+    s64s: list<s64>,
+    f64s: list<f64>,
+    chars: list<char>,
+  }
 }
 
 /// What the test's host gives: mostly its arguments back.
 interface host {
-  use types.{all, shape, color};
+  use types.{all, shape, color, numbers};
 
   echo-all: func(x: all) -> all;
   echo-shape: func(x: shape) -> shape;
@@ -57,6 +87,7 @@ interface host {
   echo-f32: func(x: f32) -> f32;
   echo-s8: func(x: s8) -> s8;
   echo-names: func(x: list<string>) -> list<string>;
+  echo-numbers: func(x: numbers) -> numbers;
   maybe: func(x: option<u16>) -> option<u16>;
   nothing: func();
 }
@@ -123,14 +154,34 @@ world with-id {
   import gadget;
 }
 
+/// Something outside to wait for, on a clock of the tests' own: it moves
+/// only when nothing else can happen.
 interface waiter {
-  /// Gives `n` back, after waiting (or not) for something outside.
+  use types.{shape};
+
+  /// Gives `n` back `n` ticks later: at once, if that is 0.
   wait: async func(n: u32) -> u32;
+  /// Gives `names` back `after` ticks later.
+  fetch: async func(names: list<string>, after: u32) -> list<string>;
+  /// Gives `s` back `after` ticks later: more parameters than an async
+  /// call passes outside memory.
+  reshape: async func(after: u32, s: shape, note: string) -> shape;
+  /// Gives nothing back, `n` ticks later.
+  rest: async func(n: u32);
+  /// Done soon, whatever the clock says.
+  soon: async func();
 }
 
 interface tasker {
   /// Runs tasks, which wait on `waiter` and yield to each other.
   both: async func(n: u32) -> u32;
+  /// Waits for several calls at once, of each kind.
+  overlaps: async func() -> u32;
+  /// Keeps yielding until another task's call is done.
+  spins: async func() -> bool;
+  /// Fetches `rounds` times in each of two tasks, a call of one always
+  /// under way as the other's ends.
+  churns: async func(rounds: u32) -> u32;
   /// Fails in one of its tasks.
   fails: async func() -> u32;
 }

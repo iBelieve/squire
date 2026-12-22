@@ -163,7 +163,7 @@ impl Resolver {
                     self.expr(value);
                 }
             }
-            StmtKind::Expr(e) => self.expr(e),
+            StmtKind::Expr(e) | StmtKind::Test(_, e) => self.expr(e),
         }
     }
 
@@ -172,6 +172,7 @@ impl Resolver {
             Pattern::Bind(name) => self.bind(name, key(pattern), false),
             Pattern::Case(_, Some(inner)) => self.pattern(inner),
             Pattern::Tuple(parts) => parts.iter().for_each(|p| self.pattern(p)),
+            Pattern::Fields(p) => p.fields.iter().for_each(|(_, p)| self.pattern(p)),
             _ => {}
         }
     }
@@ -210,6 +211,13 @@ impl Resolver {
                 self.expr(cond);
                 self.block(body);
             }
+            Expr::WhileLet(pattern, value, body) => {
+                self.expr(value);
+                self.scopes.push(Vec::new());
+                self.pattern(pattern);
+                self.block(body);
+                self.scopes.pop();
+            }
             Expr::For(name, iter, body) => {
                 self.expr(iter);
                 self.scopes.push(Vec::new());
@@ -225,7 +233,7 @@ impl Resolver {
                     }
                 }
             }
-            Expr::Record(_, fields, base) => {
+            Expr::Record(_, fields, base, _) => {
                 fields.iter().for_each(|(_, e)| self.expr(e));
                 if let Some(base) = base {
                     self.expr(base);
@@ -308,7 +316,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
                 walk(otherwise, add);
             }
         }
-        Expr::While(cond, body) => {
+        Expr::While(cond, body) | Expr::WhileLet(_, cond, body) => {
             walk(cond, add);
             walk_block(body, add);
         }
@@ -324,7 +332,7 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
                 }
             }
         }
-        Expr::Record(_, fields, base) => {
+        Expr::Record(_, fields, base, _) => {
             fields.iter().for_each(|(_, e)| walk(e, add));
             if let Some(base) = base {
                 walk(base, add);

@@ -66,7 +66,7 @@ pub const DEVICE_TARGET: &str = "aarch64-unknown-none";
 
 /// The Wasmtime version that the workspace pins (`Cargo.toml`). Part of
 /// [`Tier::fingerprint`]; a unit test in `tools/mkimage` keeps it in step.
-pub const WASMTIME_VERSION: &str = "51.0.1";
+pub const WASMTIME_VERSION: &str = "52.0.0";
 
 /// What kind of code a component is compiled to. See the crate docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +99,12 @@ impl Tier {
     /// nothing from the kernel.
     pub fn config(self, target: Option<&str>) -> wasmtime::Result<Config> {
         let mut config = shared();
+        // Loads and stores of many of a GC array's bytes at once: what a
+        // compiled Squire program copies its `Bytes` and strings with
+        // (`lang/rt/rt.wat`). Only Cranelift compiles them, for native code
+        // and for Pulley, and only in Squire's Wasmtime fork. Winch refuses
+        // the option, as it refuses the arrays themselves.
+        config.wasm_multibyte_array_access(self != Tier::Baseline);
         match self {
             Tier::Pulley => {
                 config.target(PULLEY_TARGET)?;

@@ -47,6 +47,31 @@ provide Todos {
 
     /// Every item, in the order they were added.
     fn all() -> Result<List<Item>, Str> {
-        Ok(items)
+        Ok(list(items))
     }
+}
+
+test "items are numbered from 1, in order" {
+    assert_eq(Todos.add("buy milk")?, Item { id: 1, text: "buy milk", done: false })
+    assert_eq(Todos.add("walk the dog")?.id, 2)
+    assert_eq(Todos.all()?.iter().map(fn(item) { item.text }).to_list(), ["buy milk", "walk the dog"])
+}
+
+test "an empty item is refused" {
+    assert_eq(Todos.add(""), Err("say what to do: todo add TEXT"))
+    assert_eq(Todos.all()?, [])
+}
+
+test "finishing an item marks only that one done" {
+    for text in ["a", "b", "c"] {
+        let _ = Todos.add(text)?
+    }
+    assert(Todos.finish(2)?.done, "the result is not done")
+    assert_eq(Todos.all()?.iter().map(fn(item) { item.done }).to_list(), [false, true, false])
+}
+
+test "there is no item 0, or one past the last" {
+    let _ = Todos.add("the only one")?
+    assert_eq(Todos.finish(0), Err("there is no item 0"))
+    assert_eq(Todos.finish(2), Err("there is no item 2"))
 }

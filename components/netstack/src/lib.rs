@@ -1,11 +1,11 @@
 //! The network stack: TCP/IP for Squire, as an ordinary component (the
 //! network milestone).
 //!
-//! It is in the `squire:net/stack` world (`wit/net.wit`). It imports a
-//! network driver's `squire:net/link` (Ethernet frames, which init's graph
+//! It imports a
+//! network driver's `squire:ethernet/link` (Ethernet frames, which init's graph
 //! links to the virtio-net driver), the clock, and entropy (smoltcp picks
 //! TCP sequence numbers from it, and the stack its local ports); it exports
-//! `squire:net/sockets`: TCP connections and UDP sockets over IPv4. It gets
+//! `squire:net/sockets` (`system/net.sq`): TCP connections and UDP sockets over IPv4. It gets
 //! its address from DHCP the first time it is used.
 //!
 //! The TCP/IP itself is [smoltcp](https://github.com/smoltcp-rs/smoltcp),
@@ -21,14 +21,25 @@
 mod stack;
 
 wit_bindgen::generate!({
+    inline: "
+        package squire:netstack;
+
+        world netstack {
+          import squire:console/console@0.1.0;
+          import squire:clock/clock@0.1.0;
+          import squire:random/entropy@0.1.0;
+          import squire:ethernet/link@0.1.0;
+          export squire:net/sockets@0.1.0;
+        }
+    ",
     path: [
         "../../wit/console.wit",
         "../../wit/clock.wit",
-        "../../wit/virtio.wit",
         "../../wit/gen/squire-random.wit",
-        "../../wit/net.wit",
+        "../../wit/gen/squire-ethernet.wit",
+        "../../wit/gen/squire-net.wit",
     ],
-    world: "squire:net/stack",
+    world: "squire:netstack/netstack",
     generate_all,
 });
 
@@ -39,7 +50,7 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::wire::Ipv4Address as Address;
 use squire::clock::clock;
 use squire::console::console::print;
-use squire::net::link;
+use squire::ethernet::link;
 use squire::random::entropy;
 use stack::Stack;
 use std::cell::RefCell;
@@ -85,13 +96,13 @@ fn with_stack<T>(f: impl FnOnce(&mut Stack<DriverLink>) -> Result<T, String>) ->
     })
 }
 
-fn to_address((a, b, c, d): Ipv4Address) -> Address {
+fn to_address(Ipv4Address { a, b, c, d }: Ipv4Address) -> Address {
     Address::new(a, b, c, d)
 }
 
 fn from_address(address: Address) -> Ipv4Address {
     let [a, b, c, d] = address.octets();
-    (a, b, c, d)
+    Ipv4Address { a, b, c, d }
 }
 
 struct Sockets;
@@ -132,6 +143,10 @@ impl GuestTcpConnection for Connection {
 
     fn send(&self, bytes: Vec<u8>) -> Result<u32, String> {
         with_stack(|stack| stack.tcp_send(self.0, &bytes)).map(|sent| sent as u32)
+    }
+
+    fn arrived(&self) -> Result<bool, String> {
+        with_stack(|stack| stack.tcp_arrived(self.0))
     }
 
     fn receive(&self, max: u32) -> Result<Option<Vec<u8>>, String> {

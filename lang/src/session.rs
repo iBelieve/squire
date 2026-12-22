@@ -23,7 +23,7 @@ pub enum Outcome {
 
 pub struct Session {
     checker: Checker,
-    interp: Interp,
+    pub(crate) interp: Interp,
     /// The globals and types the prelude defined.
     prelude: BTreeSet<Rc<str>>,
     /// The last syntax or type error shown, for `:explain`.
@@ -72,6 +72,10 @@ const HELP: &[&str] = &[
     "  take(x.f)   replace(x.f, v)     x.f's value, leaving None there (or putting v)",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
     "  match s { Circle(r) => r * r, Empty => 0.0 }    must cover every case",
+    "  enum Expr { Num(Int), Add { left: Expr, right: Expr } }    a case can have named fields",
+    "  match e { Num(n) => n, Add { left, .. } => 0 }    a pattern names fields (records' too);",
+    "                                  x: 0 matches one's value, and .. ignores the rest",
+    "  let Point { x, y } = p          and for Point { x, .. } in ps take a record apart",
     "  Option<T>: Some(x) or None    Result<T, E>: Ok(x) or Err(e)",
     "  f()?                            in a function: the value in a Some or Ok,",
     "                                  or return the None or Err",
@@ -79,6 +83,8 @@ const HELP: &[&str] = &[
     "                                  u8(x), int(x) and the like convert, overflow is an error",
     "  a & b  a | b  a ^ b  !a  a << n  a >> n    bits; a.wrapping_add(b) wraps around",
     "  var p = bytes(8)  p[0]  p.u16_be(2)  p.set_le(4, u32(x))    Bytes, for binary data",
+    "  record Head le { kind: U16 at 0, id: Bytes at 2..8 }    where its fields are in Bytes (le or be):",
+    "                                  Head.from_bytes(p, at)?  h.write_to(p, at)  h.to_bytes()  Head.size()",
     "  'a'  '\\n'  for c in s { ... }  c.is_ascii_digit()    Char: one character (a code point)",
     "  s.byte_len()  s.byte_at(i)  s.byte_slice(i, j)  s.byte_find(t)    a Str's UTF-8 bytes (fast)",
     "  s.char_len()  s.char_at(i)  s.substring(i, j)  s.find(t)    its characters (walk it)",
@@ -90,11 +96,21 @@ const HELP: &[&str] = &[
     "  fn evens(n: Int) -> Iter<Int> { for i in 0..n { if i % 2 == 0 { yield i } } }",
     "                                  a function making an Iter yields its items",
     "  for await row in rows() { ... }    a loop over an Iter whose code can suspend",
+    "  var m = Map(); m[key] = 1; m[key] += 1; m.get(key); m.remove(key)    a Map, in the order keys went in",
+    "                                  (m.len() m.contains_key(k) m.keys() m.values() m.copy();",
+    "                                  Map.from(pairs); for (key, value) in m.iter() { ... })",
+    "  var s = Set(); s.insert(x); s.contains(x); a.union(b)    a Set (remove iter intersection",
+    "                                  difference is_subset; Set.from(xs.iter()))",
     "  trait Show { fn show(self) -> Str }    methods a type can have (a body is a default)",
     "  impl Show for Point { fn show(self) -> Str { ... } }    gives Point the trait",
     "  impl<T: Show> Show for List<T> { ... }    for every List whose items have Show",
     "  fn show_all<T: Show>(xs: List<T>) -> Str { ... }    T must have Show: x.show()",
-    "  types: Nil Bool Int U8..S32 Float Char Str Bytes Range List<T> Iter<T> Option<T> Result<T, E> fn(T) -> U",
+    "  fn f<T: Hash>(x: T)             built-in traits, which a type has if all it holds does:",
+    "                                  Eq (a == b), Hash (keys of a Map, items of a Set), Ord (a < b, sort)",
+    "  test \"sums\" { assert_eq([1, 2].iter().sum(), 3) }    a unit test: runs here at once, and in a",
+    "                                  file with squire test (builds leave it out)",
+    "  types: Nil Bool Int U8..S32 Float Char Str Bytes Range List<T> Map<K, V> Set<T> Iter<T>",
+    "         Option<T> Result<T, E> fn(T) -> U",
     "Redefine a function and every caller uses the new one; a global may change",
     "its type only while nothing else uses it.",
     "Built in:",
@@ -158,7 +174,10 @@ impl Session {
         self.interp.hoist_globals(program);
         let mut out = Vec::new();
         for (stmt, shown) in program.stmts.iter().zip(shown) {
-            let result = self.interp.run_top(stmt);
+            let result = match &stmt.kind {
+                StmtKind::Test(_, body) => self.interp.run_test(body).map(|()| Value::Nil),
+                _ => self.interp.run_top(stmt),
+            };
             // A resource made and not kept ends after it is shown.
             let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr));
             // What a statement shows counts against the output limit too.
@@ -177,6 +196,7 @@ impl Session {
                         .collect();
                     self.interp.print(&lines.join("\n"))
                 }
+                (Ok(_), Shown::Test(name)) => self.interp.print(&format!("test {name:?} passed")),
                 (Ok(_), Shown::Note(note)) => self.interp.print(&note),
                 (Ok(value), Shown::Nothing) => self.interp.finish_value(made.then_some(value)),
             };

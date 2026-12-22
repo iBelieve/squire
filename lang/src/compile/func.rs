@@ -14,9 +14,11 @@ use super::ints;
 use super::module::FuncBody;
 use super::resolve::{self, key};
 use super::suspend::{Suspending, suspends};
-use super::{Compiler, Lowered, concrete_in, reference, rt};
-use crate::ast::{At, BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, StmtKind, Target, UnOp};
-use crate::check::{built_in_case, type_key};
+use super::{CaseBody, Compiler, Lowered, concrete_in, reference, rt};
+use crate::ast::{
+    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, StmtKind, Target, UnOp,
+};
+use crate::check::{built_in_case, map_types, type_key};
 use crate::interp::is_place;
 use crate::types::{Ty, Width};
 use std::collections::BTreeMap;
@@ -519,7 +521,7 @@ impl FnGen {
         Ok(())
     }
 
-    /// Take apart the tuple in the local `s` (of type `ty`) for a top-level
+    /// Take apart the tuple or record in the local `s` (of type `ty`) for a top-level
     /// `let`: the parts `pattern` names, in locals, go in `named`, and
     /// those holding resources that it does not name in `unbound`.
     fn unpack_top<'p>(
@@ -536,22 +538,17 @@ impl FnGen {
             Pattern::Bind(name) => named.push((name, s, ty.clone())),
             Pattern::Any if c.checker.affine(ty) => unbound.push((s, ty.clone())),
             Pattern::Any => {}
-            Pattern::Tuple(parts) => {
+            pattern => {
                 let Lowered::Record { ty: st, fields } = c.lower(ty) else {
-                    return Err(format!("a {ty} is not a tuple"));
+                    return Err(format!("a {ty} does not come apart"));
                 };
-                for (i, (part, (_, part_ty))) in parts.iter().zip(fields).enumerate() {
-                    let local = self.local(c.val(&part_ty));
-                    self.emit(I::LocalGet(s));
-                    self.emit(I::StructGet {
-                        struct_type_index: st,
-                        field_index: i as u32,
-                    });
+                for (i, (part, (_, part_ty))) in inner_patterns(pattern, &fields).zip(&fields).enumerate() {
+                    let local = self.local(c.val(part_ty));
+                    self.get_field(s, st, i);
                     self.emit(I::LocalSet(local));
-                    self.unpack_top(c, part, local, &part_ty, named, unbound)?;
+                    self.unpack_top(c, part, local, part_ty, named, unbound)?;
                 }
             }
-            _ => return Err("a let takes a tuple apart only into names and _".into()),
         }
         Ok(())
     }
@@ -737,7 +734,7 @@ impl FnGen {
 
         // The closure itself.
         self.emit(I::RefFunc(func));
-        self.text(c, &super::fn_text(def));
+        self.text(c, &def.shown());
         for (_, binding) in &captured {
             match *binding {
                 Binding::Local(local) => self.emit(I::LocalGet(local)),
@@ -991,7 +988,76 @@ impl FnGen {
             self.emit(I::RefNull(r.heap_type));
             self.emit(I::LocalSet(local));
         }
+        if let Expr::Field(..) = e
+            && c.checker.affine(&self.ty(c, e))
+        {
+            self.leave_field(c, e)?;
+        }
         Ok(())
+    }
+
+    /// The field `e` of a local was moved out: leave the local a copy of
+    /// its record with nothing there, so what else it holds drops when its
+    /// block ends.
+    fn leave_field(&mut self, c: &mut Compiler, e: &Expr) -> Gen {
+        let mut path = Vec::new();
+        let mut place = e;
+        while let Expr::Field(base, field) = place {
+            path.push((&**base, field));
+            place = base;
+        }
+        let Expr::Var(name) = place else {
+            return Err("a resource moved out of a field of no variable".into());
+        };
+        let Some(Binding::Local(root)) = self.lookup(name) else {
+            return Err(format!("a resource moved out of {name}, which is not a local"));
+        };
+        // From the variable in, the fields before the moved one are left
+        // on the stack, and those after it follow once it is replaced.
+        let mut record = root;
+        let mut open = Vec::new();
+        for (base, field) in path.into_iter().rev() {
+            let ty = self.ty(c, base);
+            let Lowered::Record { ty: st, fields } = c.lower(&ty) else {
+                return Err(format!("a {ty} has no fields"));
+            };
+            let index = fields
+                .iter()
+                .position(|(f, _)| f == field)
+                .ok_or_else(|| format!("{ty} has no field {field}"))?;
+            for i in 0..index {
+                self.get_field(record, st, i);
+            }
+            open.push((record, st, index, fields.len()));
+            let ValType::Ref(r) = c.val(&fields[index].1) else {
+                return Err("a resource that is not a reference".into());
+            };
+            let inner = self.local(ValType::Ref(r));
+            self.get_field(record, st, index);
+            self.emit(I::LocalSet(inner));
+            record = inner;
+        }
+        let ValType::Ref(r) = self.local_type(record) else {
+            return Err("a resource that is not a reference".into());
+        };
+        self.emit(I::RefNull(r.heap_type));
+        for (record, st, index, len) in open.into_iter().rev() {
+            for i in index + 1..len {
+                self.get_field(record, st, i);
+            }
+            self.emit(I::StructNew(st));
+        }
+        self.emit(I::LocalSet(root));
+        Ok(())
+    }
+
+    /// Field `index` of the record (of the struct type `st`) in `local`.
+    fn get_field(&mut self, local: u32, st: u32, index: usize) {
+        self.emit(I::LocalGet(local));
+        self.emit(I::StructGet {
+            struct_type_index: st,
+            field_index: index as u32,
+        });
     }
 
     /// Note that the local `local` (of type `ty`) owns its value, if it
@@ -1024,7 +1090,10 @@ impl FnGen {
                 }
                 kind => {
                     let sites = self.can_suspend() && self.stmt_has_sites(c, kind);
-                    let result = last.then_some(ValType::I32);
+                    // Code that leaves here gives no value, and nothing after
+                    // it runs: the block's can be of any type.
+                    let leaves = matches!(kind, StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue);
+                    let result = (last && !leaves).then_some(ValType::I32);
                     self.resumable(c, sites, result, |f, c| match kind {
                         // A resource made and not kept ends here.
                         StmtKind::Expr(e) if !is_place(e) => {
@@ -1035,12 +1104,15 @@ impl FnGen {
                         }
                         kind => {
                             f.stmt(c, kind, stmt)?;
-                            if !last {
+                            if !last && !leaves {
                                 f.emit(I::Drop);
                             }
                             Ok(())
                         }
                     })?;
+                    if leaves {
+                        self.emit(I::Unreachable);
+                    }
                 }
             }
         }
@@ -1065,7 +1137,7 @@ impl FnGen {
                 }
                 StmtKind::Unpack(pattern, value) => {
                     let ty = self.ty(c, value);
-                    for (name, site, ty) in parts_of(pattern, &ty) {
+                    for (name, site, ty) in parts_of(c, pattern, &ty) {
                         if c.boxed.contains(&site) {
                             self.new_box(c, name, &ty, Some(site));
                         }
@@ -1118,7 +1190,7 @@ impl FnGen {
         let _ = stmt;
         note(|| coverage::stmt(kind).into());
         match kind {
-            StmtKind::Expr(e) => self.expr(c, e)?,
+            StmtKind::Expr(e) | StmtKind::Test(_, e) => self.expr(c, e)?,
             StmtKind::Yield(value) => self.yield_item(c, value)?,
             StmtKind::Let(name, _, value, _) if matches!(self.ty(c, value), Ty::Iter(..)) => {
                 let call = self.iter_of(c, value)?;
@@ -1270,9 +1342,11 @@ impl FnGen {
             StmtKind::Assign(Target::Index(list, index), op, value) => {
                 let list_ty = self.ty(c, list);
                 note(|| format!("index= {}", coverage::kind(c.checker, &list_ty)));
-                let item_ty = match &list_ty {
-                    Ty::List(item) => (**item).clone(),
-                    _ => Ty::Sized(Width::U8),
+                let map = map_types(&list_ty);
+                let (index_ty, item_ty) = match (&map, &list_ty) {
+                    (Some((key, value)), _) => (key.clone(), value.clone()),
+                    (None, Ty::List(item)) => (Ty::Int, (**item).clone()),
+                    _ => (Ty::Int, Ty::Sized(Width::U8)),
                 };
                 let value_ty = self.ty(c, value);
                 let list_val = c.val(&list_ty);
@@ -1281,12 +1355,16 @@ impl FnGen {
                 let l = self.local(list_val);
                 self.emit(I::LocalSet(l));
                 self.expr(c, index)?;
-                let i = self.local(ValType::I64);
+                let i = self.local(c.val(&index_ty));
                 self.emit(I::LocalSet(i));
                 self.take(c, value)?;
                 let v = self.local(c.val(&value_ty));
                 self.emit(I::LocalSet(v));
                 let (get, set) = match list_ty {
+                    _ if map.is_some() => (
+                        helpers::map_method(c, "Map.at", &list_ty)?,
+                        helpers::map_method(c, "Map.insert", &list_ty)?,
+                    ),
                     Ty::Bytes => (rt::func::bytes_get, rt::func::bytes_set),
                     _ => {
                         let Lowered::List { list, .. } = c.lower(&list_ty) else {
@@ -1324,7 +1402,10 @@ impl FnGen {
                 self.emit(I::LocalGet(i));
                 self.emit(I::LocalGet(v));
                 self.emit(I::Call(set));
-                self.emit(I::I32Const(0));
+                // Map.insert, a function like any other, gives a Nil itself.
+                if map.is_none() {
+                    self.emit(I::I32Const(0));
+                }
             }
             StmtKind::Return(value) => {
                 match value {
@@ -1414,6 +1495,7 @@ impl FnGen {
                     result?;
                     for local in locals {
                         self.emit(I::LocalGet(local));
+                        self.stored(item_ty);
                     }
                     self.emit(I::ArrayNewFixed {
                         array_type_index: array,
@@ -1514,6 +1596,11 @@ impl FnGen {
                 note(|| format!("index {}", kind(c.checker, &ty)));
                 self.expr(c, base)?;
                 self.expr(c, index)?;
+                if map_types(&ty).is_some() {
+                    let at = helpers::map_method(c, "Map.at", &ty)?;
+                    self.emit(I::Call(at));
+                    return Ok(());
+                }
                 match ty {
                     Ty::List(_) => {
                         // Within the list, the item; otherwise the helper,
@@ -1522,8 +1609,8 @@ impl FnGen {
                         let Lowered::List { list, array } = c.lower(&ty) else {
                             return Err("not a list".into());
                         };
-                        let Ty::List(item) = &ty else { unreachable!() };
-                        let item = c.val(item);
+                        let Ty::List(item_ty) = &ty else { unreachable!() };
+                        let item = c.val(item_ty);
                         // Base and index are on the stack already.
                         let (l, i) = (self.scratch(reference(list), 0), self.scratch(ValType::I64, 0));
                         self.emit(I::LocalSet(i));
@@ -1544,7 +1631,7 @@ impl FnGen {
                         });
                         self.emit(I::LocalGet(i));
                         self.emit(I::I32WrapI64);
-                        self.emit(I::ArrayGet(array));
+                        self.array_get(array, item_ty);
                         self.emit(I::Else);
                         self.emit(I::LocalGet(l));
                         self.emit(I::LocalGet(i));
@@ -1602,6 +1689,32 @@ impl FnGen {
                 self.close();
                 self.emit(I::I32Const(0));
             }
+            Expr::WhileLet(pattern, value, body) => {
+                let ty = self.ty(c, value);
+                let s = self.local(c.val(&ty));
+                let done = self.open(I::Block(BlockType::Empty));
+                let top = self.open(I::Loop(BlockType::Empty));
+                let lends = self.subject(c, value)?;
+                self.emit(I::LocalSet(s));
+                let misfit = self.open(I::Block(BlockType::Empty));
+                self.loops.push((done, top, self.frames.len()));
+                self.scopes.push(Vec::new());
+                self.frames.push(Vec::new());
+                let result = self.while_let_body(c, pattern, s, &ty, lends, misfit, body);
+                self.scopes.pop();
+                self.loops.pop();
+                result?;
+                self.close_frame(c)?;
+                self.br(top);
+                self.close();
+                // What does not fit ends here, and so does the loop.
+                if !lends && c.checker.affine(&ty) {
+                    self.drop_all(c, &[(s, ty)], true)?;
+                }
+                self.close();
+                self.close();
+                self.emit(I::I32Const(0));
+            }
             Expr::For(name, iter, body) => self.for_loop(c, e, name, iter, body)?,
             Expr::Fn(def) => {
                 let ty = self.ty(c, e);
@@ -1632,21 +1745,24 @@ impl FnGen {
                     self.emit(I::Call(rt::func::concat));
                 }
             }
-            Expr::Record(name, fields, base) => {
+            Expr::Record(name, fields, base, defaults) => {
                 let ty = self.ty(c, e);
-                let Lowered::Record {
-                    ty: st,
-                    fields: order,
-                } = c.lower(&ty)
-                else {
-                    return Err(format!("{name} is not a record"));
+                // A case's fields come after its tag.
+                let (st, order, tag) = match c.lower(&ty) {
+                    Lowered::Record { ty, fields } => (ty, fields, None),
+                    Lowered::Enum { cases, .. } => {
+                        note(|| "expr case with fields".into());
+                        let (tag, st, fields) = case_fields(&ty, cases, name)?;
+                        (st, fields, Some(tag))
+                    }
+                    _ => return Err(format!("{name} is not a record")),
                 };
                 // The fields as written, in order (moved in), then the
-                // base. What is taken drops if a later field leaves.
+                // defaults or the base. What is taken drops if a later field leaves.
                 let mut values = Vec::new();
                 self.frames.push(Vec::new());
                 let mut result = Ok(());
-                for (field, value) in fields {
+                for (field, value) in fields.iter().chain(defaults.get().into_iter().flatten()) {
                     let fty = self.ty(c, value);
                     let val = c.val(&fty);
                     result = self.take(c, value);
@@ -1671,6 +1787,9 @@ impl FnGen {
                     }
                     None => None,
                 };
+                if let Some(tag) = tag {
+                    self.emit(I::I32Const(tag));
+                }
                 for (i, (field, _)) in order.iter().enumerate() {
                     match values.iter().find(|(f, _)| f == field) {
                         Some((_, local)) => self.emit(I::LocalGet(*local)),
@@ -1748,26 +1867,22 @@ impl FnGen {
                 let sval = c.val(&subject_ty);
                 let ty = self.ty(c, e);
                 let val = c.val(&ty);
-                // A match on a field, a global or a lent variable only
-                // looks: what it names is lent to the arm. Otherwise it
-                // takes the value.
-                let lends = self.lends(subject);
-                match lends {
-                    true => self.expr(c, subject)?,
-                    false => self.take(c, subject)?,
-                }
+                let lends = self.subject(c, subject)?;
                 let s = self.local(sval);
                 self.emit(I::LocalSet(s));
                 let done = self.open(I::Block(BlockType::Result(val)));
-                for arm in arms {
+                let taken = self.local(ValType::I32);
+                for (i, arm) in arms.iter().enumerate() {
                     let next = self.open(I::Block(BlockType::Empty));
                     self.scopes.push(Vec::new());
                     self.frames.push(Vec::new());
-                    let unbound =
-                        self.match_pattern(c, &arm.pattern, s, &subject_ty, lends, false, Some(next))?;
-                    // Resources the pattern does not name end here; those
-                    // it names are the arm's.
-                    self.drop_all(c, &unbound, true)?;
+                    self.chosen(c, taken, i, next, |f, c| {
+                        let unbound =
+                            f.match_pattern(c, &arm.pattern, s, &subject_ty, lends, false, Some(next))?;
+                        // Resources the pattern does not name end here;
+                        // those it names are the arm's.
+                        f.drop_all(c, &unbound, true)
+                    })?;
                     let body = self.take(c, &arm.body);
                     self.scopes.pop();
                     body?;
@@ -1784,15 +1899,48 @@ impl FnGen {
         Ok(())
     }
 
+    /// The value a match or a `while let` matches, and whether it only
+    /// looks at it: what it names in a field, a global or a lent variable
+    /// is lent to its body. Otherwise it takes the value.
+    fn subject(&mut self, c: &mut Compiler, subject: &Expr) -> Result<bool, String> {
+        let lends = self.lends(subject);
+        match lends {
+            true => self.expr(c, subject)?,
+            false => self.take(c, subject)?,
+        }
+        Ok(lends)
+    }
+
+    /// One round of a `while let`, in a scope and a frame of its own: match
+    /// the value in the local `s`, going to `misfit` if it does not fit,
+    /// and run `body`.
+    #[allow(clippy::too_many_arguments)]
+    fn while_let_body(
+        &mut self,
+        c: &mut Compiler,
+        pattern: &Pattern,
+        s: u32,
+        ty: &Ty,
+        lends: bool,
+        misfit: u32,
+        body: &Block,
+    ) -> Gen {
+        // Resuming in the body, its names have their values already.
+        self.resumable(c, false, None, |f, c| {
+            let unbound = f.match_pattern(c, pattern, s, ty, lends, false, Some(misfit))?;
+            f.drop_all(c, &unbound, true)
+        })?;
+        self.block(c, body)?;
+        let ty = self.block_ty(c, body);
+        self.discard(c, &ty)
+    }
+
     /// A string constant.
     pub(super) fn text(&mut self, c: &mut Compiler, s: &str) {
-        let data = c.m.data(s.as_bytes());
-        self.emit(I::I32Const(0));
+        let (at, make) = c.m.text(s.as_bytes());
+        self.emit(I::I32Const(at as i32));
         self.emit(I::I32Const(s.len() as i32));
-        self.emit(I::ArrayNewData {
-            array_type_index: rt::ty::bytes,
-            array_data_index: data,
-        });
+        self.emit(I::Call(make));
     }
 
     /// The value of the name `name`, of type `ty`.
@@ -1834,6 +1982,11 @@ impl FnGen {
         self.emit(I::GlobalGet(c.global_set[name]));
         self.emit(I::I32Eqz);
         self.open(I::If(BlockType::Empty));
+        // Unset for want of an import: so is what this sets.
+        if let (Some(missing), Some(&unset)) = (c.missing, c.unset.get(name)) {
+            self.emit(I::GlobalGet(unset));
+            self.emit(I::GlobalSet(missing));
+        }
         self.text(c, message);
         self.emit(I::Call(rt::func::fail));
         self.close();
@@ -1859,9 +2012,9 @@ impl FnGen {
             .ok_or_else(|| format!("{ty} has no case {name}"))?;
         self.emit(I::I32Const(tag as i32));
         match (&cases[tag].1, holds) {
-            (Some((st, _)), Some(value)) => {
+            (Some(body), Some(value)) => {
                 self.take(c, value)?;
-                self.emit(I::StructNew(*st));
+                self.emit(I::StructNew(body.ty));
             }
             (None, None) => self.emit(I::StructNew(base)),
             _ => return Err(format!("{name} holds the wrong number of values")),
@@ -2032,7 +2185,7 @@ impl FnGen {
                     return Ok(());
                 }
                 if **name == *crate::module::HOST {
-                    return self.host(c, args);
+                    return self.host(c, e, args);
                 }
                 let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
                 return self.builtin(c, e, name, &args);
@@ -2068,9 +2221,9 @@ impl FnGen {
         self.drop_all(c, &temps, true)
     }
 
-    /// `__host(i, args...)`, in the preamble of a world's file: call
-    /// import `i` (see `wit`).
-    fn host(&mut self, c: &mut Compiler, args: &[At<Expr>]) -> Gen {
+    /// `__host(i, args...)`, in the preamble of a world's file (the call
+    /// `e`): call import `i` (see `wit`).
+    fn host(&mut self, c: &mut Compiler, e: &Expr, args: &[At<Expr>]) -> Gen {
         let [
             At {
                 node: Expr::Int(i, _),
@@ -2095,6 +2248,7 @@ impl FnGen {
         let args: Vec<&Expr> = args.iter().map(|a| &a.node).collect();
         let temps = self.args(c, &args, &owns)?;
         self.emit(I::Call(glue));
+        self.site(c, e)?;
         self.drop_all(c, &temps, true)
     }
 
@@ -2116,10 +2270,11 @@ impl FnGen {
         });
         self.open(I::If(BlockType::Empty));
         let ret = self.ret.clone();
-        // A module's top-level code: an Err fails its start, with its
-        // message (the checker allows only a Str).
+        // Top-level code: an Err fails a module's start, or a test, with
+        // its message (the checker allows only a Str), once what the code
+        // holds is dropped.
         if self.top && !matches!(&ret, Ty::Named(name, _) if matches!(&**name, "Option" | "Result")) {
-            let Some((st, _)) = &cases[1].1 else {
+            let Some(CaseBody { ty: st, .. }) = &cases[1].1 else {
                 return Err("? on a Result whose Err holds nothing".into());
             };
             self.emit(I::LocalGet(v));
@@ -2128,13 +2283,18 @@ impl FnGen {
                 struct_type_index: *st,
                 field_index: 1,
             });
+            let message = self.local(reference(rt::ty::bytes));
+            self.emit(I::LocalSet(message));
+            self.unwind(c, 0)?;
+            self.settle_deferred(c);
+            self.emit(I::LocalGet(message));
             self.emit(I::Call(rt::func::fail));
             self.emit(I::Unreachable);
         } else {
             self.try_return(c, &cases, v)?;
         }
         self.close();
-        let Some((st, _)) = &cases[0].1 else {
+        let Some(CaseBody { ty: st, .. }) = &cases[0].1 else {
             return Err("? on a type whose first case holds nothing".into());
         };
         self.emit(I::LocalGet(v));
@@ -2158,7 +2318,7 @@ impl FnGen {
         };
         self.emit(I::I32Const(1));
         match (&cases[1].1, &rcases[1].1) {
-            (Some((st, _)), Some((rst, _))) => {
+            (Some(CaseBody { ty: st, .. }), Some(CaseBody { ty: rst, .. })) => {
                 self.emit(I::LocalGet(v));
                 self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
                 self.emit(I::StructGet {
@@ -2288,7 +2448,8 @@ impl FnGen {
                 self.emit(I::I32Const(tag as i32));
                 self.emit(I::I32Ne);
                 self.br_if(fail);
-                if let (Some(inner), Some((st, held))) = (inner, &cases[tag].1) {
+                if let (Some(inner), Some(body)) = (inner, &cases[tag].1) {
+                    let (st, held) = (&body.ty, body.one()?);
                     let val = c.val(held);
                     self.emit(I::LocalGet(s));
                     self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
@@ -2301,8 +2462,100 @@ impl FnGen {
                     self.pattern(c, inner, h, held, fail)?;
                 }
             }
+            Pattern::Fields(pattern) => match c.lower(ty) {
+                Lowered::Record { ty: st, fields } => {
+                    self.fields_pattern(c, pattern, s, st, 0, &fields, fail)?;
+                }
+                Lowered::Enum { base, cases } => {
+                    note(|| "pattern case with fields".into());
+                    let (tag, st, fields) = case_fields(ty, cases, &pattern.name)?;
+                    self.emit(I::LocalGet(s));
+                    self.emit(I::StructGet {
+                        struct_type_index: base,
+                        field_index: 0,
+                    });
+                    self.emit(I::I32Const(tag));
+                    self.emit(I::I32Ne);
+                    self.br_if(fail);
+                    let v = self.local(reference(st));
+                    self.emit(I::LocalGet(s));
+                    self.emit(I::RefCastNullable(HeapType::Concrete(st)));
+                    self.emit(I::LocalSet(v));
+                    self.fields_pattern(c, pattern, v, st, 1, &fields, fail)?;
+                }
+                _ => return Err(format!("a {ty} has no fields")),
+            },
         }
         Ok(())
+    }
+
+    /// Match the `fields` of the struct in the local `s`, of the type `st`,
+    /// whose first is its field `first`, against `pattern`'s: in the
+    /// type's order, as the interpreter.
+    #[allow(clippy::too_many_arguments)]
+    fn fields_pattern(
+        &mut self,
+        c: &mut Compiler,
+        pattern: &FieldsPattern,
+        s: u32,
+        st: u32,
+        first: u32,
+        fields: &[(Rc<str>, Ty)],
+        fail: u32,
+    ) -> Gen {
+        for (i, (field, ty)) in fields.iter().enumerate() {
+            let inner = pattern.field(field);
+            // Nothing to look at, or to drop.
+            if matches!(inner, Pattern::Any) && (self.lending || !c.checker.affine(ty)) {
+                continue;
+            }
+            let local = self.local(c.val(ty));
+            self.emit(I::LocalGet(s));
+            self.emit(I::StructGet {
+                struct_type_index: st,
+                field_index: first + i as u32,
+            });
+            self.emit(I::LocalSet(local));
+            self.pattern(c, inner, local, ty, fail)?;
+        }
+        Ok(())
+    }
+
+    /// The item at the array and index on the stack, of a list of `item`s.
+    /// Small integers take only their own size there (see
+    /// [`super::Lowered::List`]).
+    pub(super) fn array_get(&mut self, array: u32, item: &Ty) {
+        let width = match item {
+            Ty::Sized(width) => width.bits(),
+            _ => 64,
+        };
+        let signed = item.width().is_some_and(Width::signed);
+        self.emit(match (width, signed) {
+            (8 | 16, true) => I::ArrayGetS(array),
+            (8 | 16, false) => I::ArrayGetU(array),
+            _ => I::ArrayGet(array),
+        });
+        match (width, signed) {
+            (64, _) => {}
+            (_, true) => self.emit(I::I64ExtendI32S),
+            (_, false) => self.emit(I::I64ExtendI32U),
+        }
+    }
+
+    /// Set the item at the array and index on the stack to the value after
+    /// them.
+    pub(super) fn array_set(&mut self, array: u32, item: &Ty) {
+        self.stored(item);
+        self.emit(I::ArraySet(array));
+    }
+
+    /// The `item` on the stack as a list's array takes it.
+    fn stored(&mut self, item: &Ty) {
+        if let Ty::Sized(width) = item
+            && width.bits() < 64
+        {
+            self.emit(I::I32WrapI64);
+        }
     }
 
     fn for_loop(&mut self, c: &mut Compiler, e: &Expr, name: &Rc<str>, iter: &Expr, body: &Rc<Block>) -> Gen {
@@ -2316,7 +2569,7 @@ impl FnGen {
         let (list_ty, item_ty) = match &ty {
             Ty::List(item) => (ty.clone(), (**item).clone()),
             Ty::Str => (Ty::list(Ty::Char), Ty::Char),
-            Ty::Bytes => (Ty::list(Ty::Sized(Width::U8)), Ty::Sized(Width::U8)),
+            Ty::Bytes => (Ty::Bytes, Ty::Sized(Width::U8)),
             Ty::Range => (Ty::Range, Ty::Int),
             ty => return Err(format!("cannot loop over a {ty}")),
         };
@@ -2330,12 +2583,8 @@ impl FnGen {
         let sites = self.can_suspend() && self.has_sites(c, iter);
         self.resumable(c, sites, None, |f, c| {
             f.expr(c, iter)?;
-            // A string's characters and Bytes' U8s are a new list already.
-            let fresh = matches!(ty, Ty::Str | Ty::Bytes);
-            match ty {
-                Ty::Str => f.emit(I::Call(rt::func::chars)),
-                Ty::Bytes => f.emit(I::Call(rt::func::bytes_list)),
-                _ => {}
+            if ty == Ty::Str {
+                f.emit(I::Call(rt::func::chars));
             }
             if list_ty == Ty::Range {
                 let r = f.local(reference(rt::ty::range));
@@ -2351,6 +2600,18 @@ impl FnGen {
                     field_index: 1,
                 });
                 f.emit(I::LocalSet(end));
+            } else if list_ty == Ty::Bytes {
+                // The bytes as they are now, in an array of their own: the
+                // loop may change the Bytes.
+                let a = f.local(reference(rt::ty::bytes));
+                f.emit(I::Call(rt::func::bytes_items));
+                f.emit(I::LocalTee(a));
+                f.emit(I::ArrayLen);
+                f.emit(I::I64ExtendI32U);
+                f.emit(I::LocalSet(end));
+                f.emit(I::I64Const(0));
+                f.emit(I::LocalSet(i));
+                items = Some((a, rt::ty::bytes));
             } else {
                 // The list's items, walked by index.
                 let Lowered::List { list, array } = c.lower(&list_ty) else {
@@ -2376,15 +2637,15 @@ impl FnGen {
                 f.emit(I::I64Const(0));
                 f.emit(I::LocalSet(i));
                 // The list is walked where it is: it cannot change until
-                // the loop ends (a string's or Bytes' new list cannot
-                // change at all). Resuming, the walk is under way already.
+                // the loop ends (a string's characters are a new list, which
+                // cannot change at all). Resuming, the walk is under way already.
                 f.emit(I::LocalGet(l));
                 f.emit(I::StructGet {
                     struct_type_index: list,
                     field_index: 1,
                 });
                 f.emit(I::LocalSet(a));
-                if !fresh {
+                if ty != Ty::Str {
                     f.walk(l, list, 1);
                     let on = f.local(ValType::I32);
                     f.emit(I::I32Const(1));
@@ -2427,7 +2688,7 @@ impl FnGen {
                     f.emit(I::LocalGet(a));
                     f.emit(I::LocalGet(i));
                     f.emit(I::I32WrapI64);
-                    f.emit(I::ArrayGet(array));
+                    f.array_get(array, &item_ty);
                 }
                 None => f.emit(I::LocalGet(i)),
             }
@@ -2548,6 +2809,23 @@ impl FnGen {
     }
 
     /// Whether the two values of type `ty` on the stack are equal, as an i32.
+    /// Mix the value of `ty` on the stack into the hash under it.
+    pub(super) fn hash(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
+        match ty {
+            Ty::Int | Ty::Sized(_) => self.emit(I::Call(rt::func::hash_mix)),
+            Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => {
+                self.emit(I::I64ExtendI32U);
+                self.emit(I::Call(rt::func::hash_mix));
+            }
+            Ty::Str => self.emit(I::Call(rt::func::hash_str)),
+            ty => {
+                let hash = helpers::hash(c, ty)?;
+                self.emit(I::Call(hash));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn equal(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
         match ty {
             Ty::Int | Ty::Sized(_) => self.emit(I::I64Eq),
@@ -2667,16 +2945,56 @@ fn owns(def: &FnDef) -> Vec<bool> {
     def.params.iter().map(|p| p.own).collect()
 }
 
-/// The names a `let`'s tuple pattern binds, each with its site and the
-/// type of the part it names, in a tuple of type `ty`.
-fn parts_of<'p>(pattern: &'p Pattern, ty: &Ty) -> Vec<(&'p Rc<str>, usize, Ty)> {
-    match (pattern, ty) {
-        (Pattern::Bind(name), ty) => vec![(name, key(pattern), ty.clone())],
-        (Pattern::Tuple(parts), Ty::Tuple(tys)) => parts
-            .iter()
-            .zip(tys.iter())
-            .flat_map(|(p, t)| parts_of(p, t))
+/// The case `name` of the enum `ty`, one with named fields: its tag, its
+/// struct and its fields.
+#[allow(clippy::type_complexity)]
+fn case_fields(
+    ty: &Ty,
+    cases: Vec<super::Case>,
+    name: &str,
+) -> Result<(i32, u32, Vec<(Rc<str>, Ty)>), String> {
+    for (tag, (case, body)) in cases.into_iter().enumerate() {
+        if *case == *name
+            && let Some(CaseBody {
+                ty,
+                holds: Holds::Fields(fields),
+            }) = body
+        {
+            return Ok((tag as i32, ty, fields));
+        }
+    }
+    Err(format!("{ty} has no case {name} with named fields"))
+}
+
+/// The names the pattern of a `let` binds, each with its site and the type
+/// of the part it names, in a value of type `ty`.
+fn parts_of<'p>(c: &mut Compiler, pattern: &'p Pattern, ty: &Ty) -> Vec<(&'p Rc<str>, usize, Ty)> {
+    match pattern {
+        Pattern::Bind(name) => return vec![(name, key(pattern), ty.clone())],
+        Pattern::Any => return Vec::new(),
+        _ => {}
+    }
+    match c.lower(ty) {
+        Lowered::Record { fields, .. } => inner_patterns(pattern, &fields)
+            .zip(&fields)
+            .flat_map(|(p, (_, ty))| parts_of(c, p, ty))
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The pattern within a `let`'s `pattern` for each of `fields`, those of the
+/// tuple or record it takes apart.
+fn inner_patterns<'p>(
+    pattern: &'p Pattern,
+    fields: &[(Rc<str>, Ty)],
+) -> Box<dyn Iterator<Item = &'p Pattern> + 'p> {
+    match pattern {
+        Pattern::Tuple(parts) => Box::new(parts.iter()),
+        Pattern::Fields(pattern) => {
+            let fields: Vec<Rc<str>> = fields.iter().map(|(f, _)| f.clone()).collect();
+            Box::new(fields.into_iter().map(|f| pattern.field(&f)))
+        }
+        _ => Box::new(std::iter::empty()),
     }
 }

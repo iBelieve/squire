@@ -7,6 +7,10 @@
 //! /// A contract only: signatures, for others to implement.
 //! interface Archive {
 //!     fn keep(item: Item)
+//!
+//!     /// A box of items: a WIT resource, with no fields here.
+//!     resource Box
+//!     fn Box.add(self, item: Item) -> Result<Nil, Str>
 //! }
 //!
 //! /// A contract the file defines and serves: its types and its code.
@@ -23,9 +27,13 @@
 //!     fn List.add(self, text: Str) -> Item { ... }
 //! }
 //!
-//! /// A contract defined elsewhere, served here: only code.
+//! /// A contract defined elsewhere, served here: only code, and what the
+//! /// resources it hands out are made of.
 //! provide squire:hw/Rng {
 //!     fn read(n: U32) -> Bytes { ... }
+//!
+//!     class Stream { var left: U32 }
+//!     fn Stream.next(self) -> Option<U8> { ... }
 //! }
 //! ```
 //!
@@ -39,14 +47,15 @@
 //! name (`record Todos {}`), its types top-level types, and its functions
 //! static functions of that type (`fn Todos.add`), so the file calls them
 //! as its clients do, `Todos.add(text)`. A class or resource in a
-//! `provide` block is a WIT resource, its functions (`fn List.add`, which
-//! keep their names) the resource's: `new` its constructor, one with
-//! `self` a method, any other a static function; a resource's own `drop`
-//! is not the contract's. A signature in an `interface`
-//! gets a body that is never run, so the checker reads its types. Line
-//! numbers stay the same.
+//! `provide` block, or a resource in an `interface`, is a WIT resource, its
+//! functions (`fn List.add`, which keep their names) the resource's: `new`
+//! its constructor, one with `self` a method, any other a static function;
+//! a resource's own `drop` is not the contract's. A signature in an
+//! `interface` gets a body that is never run, so the checker reads its
+//! types, and a resource there gets no fields: whoever serves it has them.
+//! Line numbers stay the same.
 
-use crate::ast::{Block, FnDef, StmtKind, TypeBody, TypeDef, TypeExpr};
+use crate::ast::{Block, FnDef, Holds, StmtKind, TypeBody, TypeDef, TypeExpr};
 use crate::lexer::{Tok, Token, lex};
 use crate::module::{Package, Use};
 use std::collections::{BTreeSet, HashMap};
@@ -62,8 +71,8 @@ pub struct Exports {
     /// index of its block in `interfaces`.
     pub types: Vec<(String, usize)>,
     /// Each `///` comment's text, by what it documents: a block
-    /// (`Todos`), a function (`Todos.add`), a type (`Item`) or a field or
-    /// case (`Item.id`).
+    /// (`Todos`), a function (`Todos.add`), a type (`Item`), a field or
+    /// case (`Item.id`) or a case's field (`Shape.Rect.width`).
     docs: HashMap<String, String>,
     /// The line of each block's type and each block.
     lines: HashMap<String, u32>,
@@ -104,6 +113,14 @@ impl Exports {
     /// world's, though the world has them.
     pub fn type_names(&self) -> Vec<String> {
         self.types.iter().map(|(t, _)| t.clone()).collect()
+    }
+
+    /// The types defined in the block named `block`, with their lines.
+    pub fn types_of(&self, block: &str) -> impl Iterator<Item = (&str, u32)> {
+        let types = self.types.iter();
+        types
+            .filter(move |(_, i)| self.interfaces[*i].name == block)
+            .map(|(t, _)| (t.as_str(), self.lines[t]))
     }
 }
 
@@ -189,6 +206,36 @@ pub(crate) fn code_tokens(body: &str) -> Option<Vec<Token>> {
     Some(out)
 }
 
+/// [`code_tokens`] without those of `test` and `fake` blocks, which are
+/// not in what the file builds to: what the program itself calls.
+pub(crate) fn program_tokens(body: &str) -> Option<Vec<Token>> {
+    let tokens = code_tokens(body)?;
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i].tok {
+            Tok::LBrace | Tok::LParen | Tok::LBracket => depth += 1,
+            Tok::RBrace | Tok::RParen | Tok::RBracket => depth -= 1,
+            Tok::Ident(word)
+                if depth == 0
+                    && matches!(
+                        (&**word, tokens.get(i + 1).map(|t| &t.tok)),
+                        ("test", Some(Tok::Str(_))) | ("fake", Some(Tok::Ident(_)))
+                    )
+                    && matches!(tokens.get(i + 2).map(|t| &t.tok), Some(Tok::LBrace)) =>
+            {
+                i = closing(&tokens, i + 2).map_or(tokens.len(), |end| end + 1);
+                continue;
+            }
+            _ => {}
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    Some(out)
+}
+
 /// The index of the token that closes the bracket opening at `open`.
 fn closing(tokens: &[Token], open: usize) -> Option<usize> {
     let mut depth = 0;
@@ -205,6 +252,76 @@ fn closing(tokens: &[Token], open: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// The index of the token that ends a function's signature, whose
+/// parameters close at `params_end`: past the result type, its body's `{`,
+/// the line's end, or the block's `close`.
+fn signature_end(tokens: &[Token], params_end: usize, close: usize) -> usize {
+    let mut k = params_end + 1;
+    while k < close {
+        match tokens[k].tok {
+            Tok::LParen | Tok::LBracket => k = closing(tokens, k).unwrap_or(close),
+            Tok::LBrace | Tok::Newline | Tok::Semi => break,
+            _ => {}
+        }
+        k += 1;
+    }
+    k.min(close)
+}
+
+/// Where the signature whose end is token `k` ([`signature_end`]) stops
+/// in `body`: after its last token, before any comment.
+fn after_signature(body: &str, tokens: &[Token], k: usize) -> usize {
+    let last = tokens[k - 1].pos;
+    let text = &body[last..tokens[k].pos];
+    let code = &text[..text.find("//").unwrap_or(text.len())];
+    last + code.trim_end().len()
+}
+
+/// The names of the cases of the enums in `tokens`.
+fn case_names(tokens: &[Token]) -> BTreeSet<&str> {
+    let mut names = BTreeSet::new();
+    for (i, _) in tokens.iter().enumerate().filter(|(_, t)| t.tok == Tok::Enum) {
+        let Some(open) = (i..tokens.len()).find(|&k| tokens[k].tok == Tok::LBrace) else {
+            continue;
+        };
+        let mut k = open + 1;
+        while k < closing(tokens, open).unwrap_or(tokens.len()) {
+            match &tokens[k].tok {
+                Tok::LBrace | Tok::LParen | Tok::LBracket => k = closing(tokens, k).unwrap_or(tokens.len()),
+                Tok::Ident(name) => _ = names.insert(&**name),
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    names
+}
+
+/// What goes at the end of a contract's signature (its parameters from
+/// `open` to `end`, all of it to `k`), so that the checker reads its types:
+/// a body, never run, that calls the function itself, as `call`.
+fn stand_in(tokens: &[Token], open: usize, end: usize, k: usize, call: &str) -> String {
+    let mut args = Vec::new();
+    for p in open + 1..end {
+        if let (Tok::Ident(a), Some(Tok::Colon)) = (&tokens[p].tok, tokens.get(p + 1).map(|t| &t.tok))
+            && &**a != "self"
+            && matches!(
+                tokens[p - 1].tok,
+                Tok::LParen | Tok::Comma | Tok::Newline | Tok::Own
+            )
+        {
+            args.push(a.to_string());
+        }
+    }
+    // With no result, it returns Nil, not what the call of itself would
+    // make it.
+    let result = match (end..k).any(|p| tokens[p].tok == Tok::Arrow) {
+        true => "",
+        false => " -> Nil",
+    };
+    format!("{result} {{ {call}({}) }}", args.join(", "))
 }
 
 /// Take a package file's blocks out of `body` (the file, its header
@@ -227,6 +344,9 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
     };
     // The functions of `interface` blocks, which nothing here serves.
     let mut contracts: Vec<(String, String)> = Vec::new();
+    // Their resources, each with its block's name, and the blocks' lines.
+    let mut contract_resources: Vec<(String, String)> = Vec::new();
+    let mut contract_lines = Vec::new();
     let mut depth = 0;
     let mut i = 0;
     while i < tokens.len() {
@@ -326,6 +446,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
         // in it, and the closing brace goes.
         let span = &body[tokens[i].pos..=tokens[open].pos];
         let breaks = "\n".repeat(span.matches('\n').count());
+        let marker = edits.len();
         edits.push((
             tokens[i].pos,
             tokens[open].pos + 1,
@@ -363,14 +484,6 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     let (Tok::Ident(ty), Tok::Ident(f)) = (&tokens[j + 1].tok, &tokens[j + 3].tok) else {
                         unreachable!("matched above")
                     };
-                    if !matches!(block.kind, Kind::Provide) {
-                        return err(
-                            token.line,
-                            &format!(
-                                "{ty}.{f}: only a provide block defines and serves a class or resource (a WIT resource) yet"
-                            ),
-                        );
-                    }
                     if block.methods.iter().any(|(t, g, _)| t == &**ty && g == &**f) {
                         return err(token.line, &format!("{name} has two functions named {ty}.{f}"));
                     }
@@ -382,14 +495,48 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     let Some(params_end) = closing(&tokens, params_open) else {
                         return err(token.line, "the parameters have no closing )");
                     };
-                    let Some(body_open) = (params_end + 1..close).find(|&k| tokens[k].tok == Tok::LBrace)
-                    else {
-                        return err(
-                            token.line,
-                            &format!("{ty}.{f} has no body: a provide block serves its functions"),
-                        );
-                    };
-                    j = closing(&tokens, body_open).unwrap_or(close) + 1;
+                    let k = signature_end(&tokens, params_end, close);
+                    let has_body = k < close && tokens[k].tok == Tok::LBrace;
+                    match (&block.kind, has_body) {
+                        (Kind::Contract, true) => {
+                            return err(
+                                token.line,
+                                &format!(
+                                    "an interface is a contract, so {ty}.{f} has no body here: to define and serve it, write provide {name} {{ ... }}"
+                                ),
+                            );
+                        }
+                        (Kind::Contract, false) => {
+                            if &**f == "drop" {
+                                return err(
+                                    token.line,
+                                    &format!(
+                                        "{ty}.drop is not the contract's: a {ty} drops when its handle goes, and whoever serves it says what that does"
+                                    ),
+                                );
+                            }
+                            let first = match tokens[params_open + 1].tok {
+                                Tok::Own => params_open + 2,
+                                _ => params_open + 1,
+                            };
+                            let method = matches!(&tokens[first].tok, Tok::Ident(p) if &**p == "self");
+                            let call = match method {
+                                true => format!("self.{f}"),
+                                false => format!("{ty}.{f}"),
+                            };
+                            let stand_in = stand_in(&tokens, params_open, params_end, k, &call);
+                            let end = after_signature(body, &tokens, k);
+                            edits.push((end, end, stand_in));
+                            j = k;
+                        }
+                        (_, false) => {
+                            return err(
+                                token.line,
+                                &format!("{ty}.{f} has no body: a provide block serves its functions"),
+                            );
+                        }
+                        (_, true) => j = closing(&tokens, k).unwrap_or(close) + 1,
+                    }
                     continue;
                 }
                 Tok::Fn => {
@@ -416,17 +563,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     let Some(params_end) = closing(&tokens, params_open) else {
                         return err(token.line, "the parameters have no closing )");
                     };
-                    // Past the result type, to the body's `{` or the
-                    // line's end.
-                    let mut k = params_end + 1;
-                    while k < close {
-                        match tokens[k].tok {
-                            Tok::LParen | Tok::LBracket => k = closing(&tokens, k).unwrap_or(close),
-                            Tok::LBrace | Tok::Newline | Tok::Semi => break,
-                            _ => {}
-                        }
-                        k += 1;
-                    }
+                    let k = signature_end(&tokens, params_end, close);
                     let has_body = k < close && tokens[k].tok == Tok::LBrace;
                     match (&block.kind, has_body) {
                         (Kind::Contract, true) => {
@@ -438,31 +575,10 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                             );
                         }
                         (Kind::Contract, false) => {
-                            // A body the checker reads, never run: a call
-                            // of itself.
-                            let mut args = Vec::new();
-                            for p in params_open + 1..params_end {
-                                if let (Tok::Ident(a), Some(Tok::Colon)) =
-                                    (&tokens[p].tok, tokens.get(p + 1).map(|t| &t.tok))
-                                    && matches!(
-                                        tokens[p - 1].tok,
-                                        Tok::LParen | Tok::Comma | Tok::Newline | Tok::Own
-                                    )
-                                {
-                                    args.push(a.to_string());
-                                }
-                            }
-                            // With no result, it returns Nil, not what the
-                            // call of itself would make it.
-                            let result = match (params_end..k).any(|p| tokens[p].tok == Tok::Arrow) {
-                                true => "",
-                                false => " -> Nil",
-                            };
-                            edits.push((
-                                tokens[k].pos,
-                                tokens[k].pos,
-                                format!("{result} {{ {name}.{f}({}) }}", args.join(", ")),
-                            ));
+                            let call = format!("{name}.{f}");
+                            let stand_in = stand_in(&tokens, params_open, params_end, k, &call);
+                            let end = after_signature(body, &tokens, k);
+                            edits.push((end, end, stand_in));
                             contracts.push((name.clone(), f.to_string()));
                             j = k;
                         }
@@ -482,7 +598,7 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     return err(
                         token.line,
                         &format!(
-                            "{name}'s types come with its contract: a provide block for another package's interface holds only functions"
+                            "{name}'s types come with its contract: a provide block for another package's interface holds only functions, and the classes and resources it hands out"
                         ),
                     );
                 }
@@ -501,6 +617,8 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     };
                     let type_close = closing(&tokens, type_open).unwrap_or(close);
                     let mut inner = 0;
+                    // The case whose named fields it is in.
+                    let mut case = None;
                     for k in type_open + 1..type_close {
                         match &tokens[k].tok {
                             Tok::LBrace | Tok::LParen => inner += 1,
@@ -515,7 +633,15 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                                 };
                                 if is_member {
                                     doc(&mut exports, format!("{ty}.{member}"), tokens[k].line);
+                                    case = (next == Some(&Tok::LBrace)).then_some(member);
                                 }
+                            }
+                            Tok::Ident(field)
+                                if inner == 1
+                                    && let Some(case) = case
+                                    && tokens.get(k + 1).is_some_and(|t| t.tok == Tok::Colon) =>
+                            {
+                                doc(&mut exports, format!("{ty}.{case}.{field}"), tokens[k].line);
                             }
                             _ => {}
                         }
@@ -524,12 +650,6 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     continue;
                 }
                 Tok::Class | Tok::Resource => {
-                    if !matches!(block.kind, Kind::Provide) {
-                        return err(
-                            token.line,
-                            "only a provide block defines and serves a class or resource (a WIT resource) yet: an interface block holds records and enums",
-                        );
-                    }
                     let Some(Tok::Ident(ty)) = tokens.get(j + 1).map(|t| &t.tok) else {
                         return err(token.line, "expected the type's name");
                     };
@@ -537,6 +657,29 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
                     exports.types.push((ty.clone(), index));
                     exports.lines.insert(ty.clone(), token.line);
                     doc(&mut exports, ty.clone(), token.line);
+                    if matches!(block.kind, Kind::Contract) {
+                        if token.tok == Tok::Class {
+                            return err(
+                                token.line,
+                                &format!(
+                                    "an interface hands out a {ty} as a handle, so write resource {ty}: whoever serves it can make it a class"
+                                ),
+                            );
+                        }
+                        if !matches!(tokens[j + 2].tok, Tok::Newline | Tok::Semi | Tok::RBrace) {
+                            return err(
+                                token.line,
+                                &format!(
+                                    "an interface is a contract, so its resource is only a name, resource {ty}, and its functions, like fn {ty}.close(self): its fields are for whoever serves it"
+                                ),
+                            );
+                        }
+                        let end = tokens[j + 1].pos + ty.len();
+                        edits.push((end, end, " {}".into()));
+                        contract_resources.push((ty, name.clone()));
+                        j += 2;
+                        continue;
+                    }
                     // Its fields are its own: a WIT resource has none.
                     let Some(type_open) = (j + 2..close).find(|&k| tokens[k].tok == Tok::LBrace) else {
                         return err(token.line, &format!("expected {{ after {ty}"));
@@ -555,16 +698,51 @@ pub fn rewrite(body: &str) -> Result<(String, Exports), String> {
             }
         }
         edits.push((tokens[close].pos, tokens[close].pos + 1, " ".into()));
-        if block.fns.is_empty() && block.methods.is_empty() && block.served() {
+        let mut its_types = exports
+            .types
+            .iter()
+            .filter(|(_, b)| *b == index)
+            .map(|(t, _)| t)
+            .peekable();
+        let serves = matches!(block.kind, Kind::Serves(_));
+        // Another package's interface can hand out a resource with no
+        // functions, or one with the interface's own name, which is then
+        // the type its functions are static functions of.
+        let only_resources = serves && its_types.peek().is_some();
+        if serves && its_types.any(|t| *t == name) {
+            edits[marker].2 = breaks;
+        }
+        if block.fns.is_empty() && block.methods.is_empty() && block.served() && !only_resources {
             return err(line, &format!("provide {head} has no functions to serve"));
+        }
+        if matches!(block.kind, Kind::Contract) {
+            contract_lines.push(line..=tokens[close].line);
         }
         exports.interfaces.push(block);
         i = close + 1;
     }
     // A contract's function has no code here, so the file cannot call it.
-    if !contracts.is_empty()
+    if !(contracts.is_empty() && contract_resources.is_empty())
         && let Some(all) = code_tokens(body)
     {
+        // Nor has it any of a contract's resources: only contracts name
+        // them. (A case may have the name too: `wit` checks the types of
+        // what the file serves.)
+        let cases = case_names(&tokens);
+        for t in &all {
+            if let Tok::Ident(ty) = &t.tok
+                && !cases.contains(&**ty)
+                && let Some((_, iface)) = contract_resources.iter().find(|(r, _)| **r == **ty)
+                && !contract_lines.iter().any(|lines| lines.contains(&t.line))
+            {
+                return err(
+                    t.line,
+                    &format!(
+                        "{ty} is a resource of a contract only (interface {iface}): nothing here serves it, so only an interface block can name it"
+                    ),
+                );
+            }
+        }
         for w in all.windows(3) {
             if let (Tok::Ident(ty), Tok::Dot, Tok::Ident(f)) = (&w[0].tok, &w[1].tok, &w[2].tok)
                 && contracts.iter().any(|(c, g)| **c == **ty && **g == **f)
@@ -743,7 +921,10 @@ impl<'a> Contract<'a> {
         let mut out = Vec::new();
         match &def.body {
             TypeBody::Record(fields) => fields.iter().for_each(|(_, t)| self.named(t, &mut out)),
-            TypeBody::Enum(cases) => cases.iter().flatten_types().for_each(|t| self.named(t, &mut out)),
+            TypeBody::Enum(cases) => cases
+                .iter()
+                .flat_map(|(_, holds)| holds.types())
+                .for_each(|t| self.named(t, &mut out)),
             TypeBody::Class(_) | TypeBody::Resource(_) => {}
         }
         out
@@ -816,6 +997,23 @@ impl<'a> Contract<'a> {
         }
     }
 
+    /// The `fields` of `of` (a record, or a case with named fields) in WIT.
+    fn fields(
+        &self,
+        out: &mut String,
+        of: &str,
+        fields: &[(Rc<str>, TypeExpr)],
+        indent: &str,
+    ) -> Result<(), String> {
+        for (field, ty) in fields {
+            let member = format!("{of}.{field}");
+            self.doc(out, &member, indent);
+            let ty = self.wit_type(ty, &member)?;
+            _ = writeln!(out, "{indent}{}: {ty},", wit_name(field)?);
+        }
+        Ok(())
+    }
+
     /// An exported type's WIT definition: for a class or resource, a WIT
     /// resource with its functions (`methods`, as [`Interface::methods`]),
     /// each async if `suspends` says it can suspend.
@@ -838,30 +1036,63 @@ impl<'a> Contract<'a> {
         self.doc(out, name, indent);
         let member = |m: &str| format!("{name}.{m}");
         let inner = format!("{indent}  ");
+        // The records of an enum's cases with named fields, after it.
+        let mut records = String::new();
         match &def.body {
             TypeBody::Record(fields) => {
                 if fields.is_empty() {
                     return Err(format!("record {name}: a WIT record needs a field"));
                 }
                 _ = writeln!(out, "{indent}record {} {{", wit_name(name)?);
-                for (field, ty) in fields {
-                    self.doc(out, &member(field), &inner);
-                    let ty = self.wit_type(ty, &format!("{name}.{field}"))?;
-                    _ = writeln!(out, "{inner}{}: {ty},", wit_name(field)?);
-                }
+                self.fields(out, name, fields, &inner)?;
             }
             TypeBody::Enum(cases) => {
-                let plain = cases.iter().all(|(_, t)| t.is_none());
+                // WIT's cases have no named fields: a record holds them,
+                // named after the enum and the case (crate::abi::note_case_fields).
+                for (case, holds) in cases {
+                    let record = format!("{name}{case}");
+                    match holds {
+                        Holds::Fields(fields) => {
+                            if self.types.contains_key(&*record) {
+                                return Err(format!(
+                                    "line {}: {record} is the name in WIT of the fields of {name}'s case {case}: name the type something else",
+                                    self.types[&*record].pos.line
+                                ));
+                            }
+                            _ = writeln!(
+                                records,
+                                "\n{indent}/// The fields of `{}`'s `{}`.",
+                                wit_name(name)?,
+                                wit_name(case)?
+                            );
+                            _ = writeln!(records, "{indent}record {} {{", wit_name(&record)?);
+                            self.fields(&mut records, &member(case), fields, &inner)?;
+                            _ = writeln!(records, "{indent}}}");
+                        }
+                        Holds::One(TypeExpr::Named(held, _)) if **held == *record => {
+                            return Err(format!(
+                                "line {}: {name}'s case {case} holds a {record}, which in WIT is how a case with named fields looks: write {case} {{ ... }} with its fields, or name the record something else",
+                                def.pos.line
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let plain = cases.iter().all(|(_, holds)| *holds == Holds::Nothing);
                 let kind = if plain { "enum" } else { "variant" };
                 _ = writeln!(out, "{indent}{kind} {} {{", wit_name(name)?);
-                for (case, ty) in cases {
+                for (case, holds) in cases {
                     self.doc(out, &member(case), &inner);
-                    match ty {
-                        Some(ty) => {
+                    match holds {
+                        Holds::One(ty) => {
                             let ty = self.wit_type(ty, &format!("{name}.{case}"))?;
                             _ = writeln!(out, "{inner}{}({ty}),", wit_name(case)?);
                         }
-                        None => _ = writeln!(out, "{inner}{},", wit_name(case)?),
+                        Holds::Fields(_) => {
+                            let record = wit_name(&format!("{name}{case}"))?;
+                            _ = writeln!(out, "{inner}{}({record}),", wit_name(case)?);
+                        }
+                        Holds::Nothing => _ = writeln!(out, "{inner}{},", wit_name(case)?),
                     }
                 }
             }
@@ -909,6 +1140,7 @@ impl<'a> Contract<'a> {
             }
         }
         _ = writeln!(out, "{indent}}}");
+        out.push_str(&records);
         Ok(())
     }
 
@@ -925,19 +1157,38 @@ impl<'a> Contract<'a> {
         }
     }
 
+    /// The exported types `ty` names, and those their fields and cases
+    /// hold, and so on.
+    fn reaches(&self, ty: &TypeExpr) -> BTreeSet<String> {
+        let mut all = BTreeSet::new();
+        let mut next = Vec::new();
+        self.named(ty, &mut next);
+        while let Some(name) = next.pop() {
+            if all.insert(name.clone()) {
+                next.extend(self.holds(self.types[name.as_str()]));
+            }
+        }
+        all
+    }
+
     /// Whether `ty` is or holds a resource (not a class) of the
     /// package's: what a call takes for good.
     fn holds_resource(&self, ty: &TypeExpr) -> bool {
-        match ty {
-            TypeExpr::Named(name, args) => {
-                self.types
-                    .get(&**name)
-                    .is_some_and(|def| matches!(def.body, TypeBody::Resource(_)))
-                    || args.iter().any(|a| self.holds_resource(a))
-            }
-            TypeExpr::Tuple(parts) => parts.iter().any(|p| self.holds_resource(p)),
-            TypeExpr::Fn(..) => false,
-        }
+        self.reaches(ty)
+            .iter()
+            .any(|name| matches!(self.types[name.as_str()].body, TypeBody::Resource(_)))
+    }
+
+    /// The first resource the exported type `name` is or holds that is a
+    /// contract's only, and its block's name.
+    fn unserved(&self, name: &str) -> Option<(String, &str)> {
+        let ty = TypeExpr::Named(name.into(), Vec::new());
+        self.reaches(&ty).into_iter().find_map(|name| {
+            let (_, block) = self.exports.types.iter().find(|(t, _)| *t == name)?;
+            let block = &self.exports.interfaces[*block];
+            let resource = matches!(self.types[name.as_str()].body, TypeBody::Resource(_));
+            (resource && !block.served()).then_some((name, block.name.as_str()))
+        })
     }
 
     /// A function's WIT parameters (but `self`) and result (` -> ...`, or
@@ -947,6 +1198,11 @@ impl<'a> Contract<'a> {
         let at = |why: String| format!("line {line}: {full}: {why}");
         if !def.generics.is_empty() {
             return Err(at("an exported function cannot be generic".into()));
+        }
+        if def.params.iter().any(|p| &*p.name == "self" && p.own) {
+            return Err(at(
+                "self is own, but a WIT method only borrows it: make it a function of the interface that takes one".into(),
+            ));
         }
         let mut params = Vec::new();
         for p in def.params.iter().filter(|p| &*p.name != "self") {
@@ -975,7 +1231,7 @@ impl<'a> Contract<'a> {
                                 format!("{name} is own, so it holds resources of this package's contracts")
                             }
                             false => format!(
-                                "{name} holds resources, which a call cannot lend inside a list or option: mark it own"
+                                "{name} holds resources, which a call cannot lend inside another value: mark it own"
                             ),
                         }));
                     }
@@ -1014,17 +1270,6 @@ impl<'a> Contract<'a> {
         let kind = if suspends { "async func" } else { "func" };
         _ = writeln!(out, "  {}: {kind}({params}){result};", wit_name(name)?);
         Ok(())
-    }
-}
-
-/// Iterate the types an enum's cases hold.
-trait CaseTypes<'a> {
-    fn flatten_types(self) -> impl Iterator<Item = &'a TypeExpr>;
-}
-
-impl<'a, I: Iterator<Item = &'a (Rc<str>, Option<TypeExpr>)>> CaseTypes<'a> for I {
-    fn flatten_types(self) -> impl Iterator<Item = &'a TypeExpr> {
-        self.filter_map(|(_, t)| t.as_ref())
     }
 }
 
@@ -1078,8 +1323,14 @@ pub fn wit(
                     .is_some();
             if !ours {
                 return Err(format!(
-                    "line {line}: {ty}.{f}: a function of a type in provide {} is one of its own classes or resources (a WIT resource)",
-                    iface.name
+                    "line {line}: {ty}.{f}: a function of a type in {} {} is one of its own {} (a WIT resource)",
+                    if iface.served() { "provide" } else { "interface" },
+                    iface.name,
+                    if iface.served() {
+                        "classes or resources"
+                    } else {
+                        "resources"
+                    },
                 ));
             }
         }
@@ -1112,6 +1363,20 @@ pub fn wit(
         for ty in &own {
             needed.extend(contract.holds(contract.types[ty.as_str()]));
         }
+        if iface.served() {
+            for ty in &needed {
+                if let Some((resource, block)) = contract.unserved(ty) {
+                    let holds = match *ty == resource {
+                        true => String::new(),
+                        false => format!("{ty} holds {resource}, and "),
+                    };
+                    return Err(format!(
+                        "line {}: {}: {holds}{resource} is a resource of a contract only (interface {block}): nothing here serves it, so only an interface block can use it",
+                        iface.line, iface.name
+                    ));
+                }
+            }
+        }
         // Another block's types, by that block.
         let mut uses: std::collections::BTreeMap<usize, BTreeSet<String>> = Default::default();
         for ty in &needed {
@@ -1119,7 +1384,10 @@ pub fn wit(
                 && o != index
             {
                 if !exports.interfaces[o].generated() {
-                    return Err(format!("{ty} belongs to no contract of this package"));
+                    return Err(format!(
+                        "line {}: {} uses {ty}, which is in a contract of another package: a contract cannot use those yet",
+                        iface.line, iface.name
+                    ));
                 }
                 uses.entry(o).or_default().insert(wit_name(ty)?);
             }
@@ -1149,6 +1417,13 @@ pub fn wit(
         }
         // WIT names an interface's types and functions alike.
         let mut types: Vec<String> = own.iter().map(|t| wit_name(t)).collect::<Result<_, _>>()?;
+        for ty in &own {
+            if let TypeBody::Enum(cases) = &contract.types[ty.as_str()].body {
+                for (case, _) in cases.iter().filter(|(_, h)| matches!(h, Holds::Fields(_))) {
+                    types.push(wit_name(&format!("{ty}{case}"))?);
+                }
+            }
+        }
         types.extend(uses.values().flatten().cloned());
         for (f, line) in &iface.fns {
             if let Some(ty) = types.iter().find(|t| **t == wit_name(f).unwrap_or_default()) {

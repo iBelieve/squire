@@ -10,8 +10,8 @@
 #   tools/build-image.sh [--wire] [out.img [PATH=FILE...]]
 #
 # The image's services are wired here: tools/mkimage works out each link of
-# system/boot.graph, which init follows at boot, from system/init.graph,
-# services/*/service and what the components import and export. That file
+# system/boot.graph, which init follows at boot, from system/init.sqd,
+# services/*/service.sqd and what the components import and export. That file
 # is checked in, so that a change shows every link it changes; the build
 # fails if it is out of date, and with --wire writes it again.
 #
@@ -49,16 +49,10 @@ mkdir -p "$(dirname "$out")"
 # the folder decides what a component may use (tools/mkimage/src/wiring.rs).
 components=(
     init=system/init.wasm
-    beat=apps/beat.wasm
-    pl011=services/shell/drivers/pl011.wasm
-    virtio-net=services/network/drivers/virtio-net.wasm
     netstack=services/network/netstack.wasm
     egress=services/network/egress.wasm
-    fetch=apps/fetch.wasm
     lang=services/language/lang.wasm
-    shell=services/shell/shell.wasm
     rogue-driver=system/tests/rogue-driver.wasm
-    virtio-blk=services/storage/drivers/virtio-blk.wasm
     store=services/storage/store.wasm
     wasi-adapter=system/wasi.wasm
 )
@@ -105,22 +99,36 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
-# Components written in Squire: mkimage checks each file against its WIT
+# Components written in Squire: mkimage checks each file (or package, a
+# folder of files) against its WIT
 # world (or the one its use lines and exports make) and compiles it to
 # WebAssembly GC code.
 squire_files=(
     services/todo/todo.wasm=components/todo.sq
+    services/network/http.wasm=components/http
     apps/hello.wasm=apps/hello.sq
     apps/spinner.wasm=apps/spinner.sq
+    apps/beat.wasm=apps/beat.sq
     apps/ping.wasm=apps/ping.sq
+    apps/fetch.wasm=apps/fetch
     apps/pong.wasm=components/pong.sq
     services/random/drivers/virtio-rng.wasm=drivers/virtio-rng.sq
+    services/network/drivers/virtio-net.wasm=drivers/virtio-net.sq
+    services/storage/drivers/virtio-blk.wasm=drivers/virtio-blk.sq
+    services/shell/drivers/pl011.wasm=drivers/pl011.sq
+    services/shell/shell.wasm=system/shell
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
-"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.graph" \
+"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.sqd" \
     "$root/services" "$root/system/boot.graph" "${files[@]}" >&2
+# StarlingMonkey's componentizer, built from source the first time (and
+# again when tools/js/install-starling.sh pins a newer commit), unless
+# STARLING_COMPONENTIZE names one.
+if [[ -z "${STARLING_COMPONENTIZE:-}" ]]; then
+    tools/js/install-starling.sh >&2
+fi
 if [[ ! -d tools/js/node_modules ]]; then
     npm ci --prefix tools/js --ignore-scripts --no-audit --no-fund >&2
 fi

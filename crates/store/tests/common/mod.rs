@@ -1,0 +1,130 @@
+//! What the tests that use e2fsprogs share.
+
+// Each test file uses some of it.
+#![allow(dead_code)]
+
+use squire_store::layout::MKE2FS_ARGS;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The disks the tests make: small, so that `e2fsck` is quick.
+pub const DISK_MIB: usize = 64;
+
+/// e2fsprogs, and a folder for a test's files.
+pub struct Judges {
+    pub mke2fs: PathBuf,
+    pub e2fsck: PathBuf,
+    pub debugfs: PathBuf,
+    pub dir: PathBuf,
+}
+
+/// Write `image` to `path` as a sparse file: only its blocks that are not
+/// all zeros. The disks are mostly empty, and the crash test checks
+/// hundreds of them: writing each whole made the test I/O-bound (8 minutes
+/// on a CI runner, rather than one).
+pub fn write_sparse(path: &Path, image: &[u8]) {
+    const BLOCK: usize = 4096;
+    let mut file = std::fs::File::create(path).unwrap();
+    file.set_len(image.len() as u64).unwrap();
+    for (i, block) in image.chunks(BLOCK).enumerate() {
+        if block.iter().any(|&b| b != 0) {
+            file.seek(SeekFrom::Start((i * BLOCK) as u64)).unwrap();
+            file.write_all(block).unwrap();
+        }
+    }
+}
+
+/// Find e2fsprogs, or skip (`None`).
+pub fn judges(test: &str) -> Option<Judges> {
+    let find = |name: &str| {
+        let path = std::env::var("PATH").unwrap_or_default();
+        std::env::split_paths(&path)
+            .chain(
+                [
+                    "/sbin",
+                    "/usr/sbin",
+                    "/opt/homebrew/opt/e2fsprogs/sbin",
+                    "/usr/local/opt/e2fsprogs/sbin",
+                ]
+                .map(PathBuf::from),
+            )
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
+    };
+    match (find("mke2fs"), find("e2fsck"), find("debugfs")) {
+        (Some(mke2fs), Some(e2fsck), Some(debugfs)) => {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+            std::fs::create_dir_all(&dir).unwrap();
+            Some(Judges {
+                mke2fs,
+                e2fsck,
+                debugfs,
+                dir,
+            })
+        }
+        _ if std::env::var("SQUIRE_REQUIRE_JUDGES").as_deref() == Ok("1") => {
+            panic!("mke2fs, e2fsck and debugfs are needed (e2fsprogs)")
+        }
+        _ => {
+            eprintln!("skipping: mke2fs, e2fsck and debugfs not found (install e2fsprogs)");
+            None
+        }
+    }
+}
+
+impl Judges {
+    /// A fresh disk, as `squire-mkimage` makes them (but empty).
+    pub fn mkfs(&self) -> Vec<u8> {
+        let path = self.dir.join("fresh.img");
+        let _ = std::fs::remove_file(&path);
+        let status = Command::new(&self.mke2fs)
+            .args(MKE2FS_ARGS)
+            .arg(&path)
+            .arg(format!("{DISK_MIB}M"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read(&path).unwrap()
+    }
+
+    /// Run `e2fsck -fn` on `image`, and fail with its output unless it
+    /// finds nothing wrong. First, if `recover`, let it recover the journal
+    /// as Linux would on mount.
+    pub fn check(&self, image: &[u8], recover: bool, what: &str) {
+        let path = self.dir.join("check.img");
+        write_sparse(&path, image);
+        if recover {
+            let out = Command::new(&self.e2fsck)
+                .args(["-y", "-E", "journal_only"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.code().is_some_and(|c| c <= 1),
+                "{what}: e2fsck could not recover the journal:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let out = Command::new(&self.e2fsck).arg("-fn").arg(&path).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{what}: e2fsck -fn found problems:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// FNV-1a of `data`.
+pub fn sum(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// Bytes that are not all alike, `len` of them, different for each `seed`.
+pub fn bytes(len: usize, seed: u8) -> Vec<u8> {
+    (0..len).map(|i| ((i * 31 + i / 4096) as u8) ^ seed).collect()
+}

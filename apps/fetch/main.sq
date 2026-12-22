@@ -1,0 +1,72 @@
+// fetch: get an `https` URL, or post to one, and print the response (the
+// network milestone).
+//
+// A console app: all it can reach of the network is HTTP, which init's
+// graph links it to, and through it only the hosts it was granted. It never
+// sees an address, a connection or a key.
+//
+//     run fetch https://example.com/
+//     run fetch --post {} --header Content-Type:application/json https://example.com/
+use squire:net/Http
+use terminal/text_lines
+
+// The lines it prints, and how much of each.
+let MAX_LINES = 40
+let WIDTH = 120
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let response = Http.send(read_args(args)?)?
+    let cut = if response.truncated { ", cut short" } else { "" }
+    print("{response.status} {response.reason} ({response.body.len()} bytes{cut})")
+    let lines = text_lines(response.body, WIDTH)
+    for line in lines.iter().take(MAX_LINES) {
+        print(line)
+    }
+    if lines.len() > MAX_LINES {
+        print("({lines.len() - MAX_LINES} more lines)")
+    }
+    Ok(nil)
+}
+
+/// The request that the words `args` ask for.
+fn read_args(args: List<Str>) -> Result<Request, Str> {
+    let usage = "usage: fetch [--post TEXT] [--header NAME:VALUE]... URL"
+    var method = Get
+    var body = bytes(0)
+    var headers: List<Header> = []
+    var url: Option<Str> = None
+    var at = 1
+    while at < args.len() {
+        let word = args[at]
+        at += 1
+        if !word.starts_with("--") {
+            if url != None {
+                return Err(usage)
+            }
+            url = Some(word)
+            continue
+        }
+        let value = needed(args.get(at), "{word} needs a value: {usage}")?
+        at += 1
+        match word {
+            "--post" => {
+                method = Post
+                body = bytes(value)
+            }
+            "--header" => {
+                let colon = needed(value.byte_find(":"), "{value} is no header: {usage}")?
+                let rest = value.byte_slice(colon + 1, value.byte_len())
+                headers.push(Header { name: value.byte_slice(0, colon), value: rest.trim() })
+            }
+            _ => { return Err(usage) }
+        }
+    }
+    Ok(Request { method: method, url: needed(url, usage)?, headers: headers, body: body })
+}
+
+fn needed<T>(x: Option<T>, error: Str) -> Result<T, Str> {
+    match x {
+        Some(found) => Ok(found),
+        None => Err(error),
+    }
+}

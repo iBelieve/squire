@@ -31,8 +31,8 @@
 //! squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
 //! squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
 //! squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
-//! squire-mkimage wit [--check] <wit-dir> <file.sq>...
-//! squire-mkimage wire [--check] <wit-dir> <init.graph> <services-dir> <boot.graph> [PATH=FILE...]
+//! squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
+//! squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]
 //! ```
 //!
 //! `wit` writes the WIT package of each Squire package file among the files
@@ -44,8 +44,8 @@
 //!
 //! `wire` works out how the services in the image are linked, from what
 //! their components (the `FILE`s at `services/...`, made into components
-//! as `build` does) import and export, the `service` files in
-//! `<services-dir>` and the init graph, and writes the graph init follows
+//! as `build` does) import and export, the `service.sqd` files in
+//! `<services-dir>` and the init file, and writes the graph init follows
 //! at boot to `<boot.graph>`. An import that nothing may provide is an
 //! error. With `--check` it changes nothing and fails if `<boot.graph>` is
 //! not what it would write (`wiring.rs`).
@@ -115,8 +115,8 @@ use wasmtime::{Error, Result, bail};
 const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
        squire-mkimage disk [--size MIB] [--squire <wit-dir>] <disk.img> [PLACE=FILE...]
        squire-mkimage run [--compiler native|pulley] [--code tiered|optimized|pulley] <boot.img> [arg...]
-       squire-mkimage wit [--check] <wit-dir> <file.sq>...
-       squire-mkimage wire [--check] <wit-dir> <init.graph> <services-dir> <boot.graph> [PATH=FILE...]";
+       squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
+       squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]";
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -239,19 +239,45 @@ fn manifest(
     extra: &[PathBuf],
 ) -> Result<Option<String>> {
     let mut manifest = format!("{first}\n");
+    let mut timestamps: Vec<PathBuf> = extra.to_vec();
     for (path, file) in inputs {
         manifest += &format!("{path}={}\n", file.display());
+        if is_squire(file) {
+            // Every file of a package, and of the libraries it uses.
+            let source = squire::load(file)?;
+            // Cargo knows what each Rust crate is made of. The module's hash
+            // and not its time, as Cargo can put back an older one.
+            for folder in source.crates() {
+                let module = fs::read(squire::build_crate(&folder)?)?;
+                let hash: String = Sha256::digest(&module)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                manifest += &format!("  {} {hash}\n", folder.display());
+            }
+            for part in source.paths() {
+                if part != *file {
+                    manifest += &format!("  {}\n", part.display());
+                }
+                timestamps.push(part);
+            }
+        } else {
+            timestamps.push(file.clone());
+        }
     }
     // The argument list, so adding or removing a file forces a rebuild.
     let same_inputs = fs::read_to_string(manifest_path(out)).is_ok_and(|m| m == manifest);
-    let mut timestamps: Vec<PathBuf> = extra.to_vec();
-    timestamps.extend(inputs.iter().map(|(_, file)| file.clone()));
     timestamps.push(std::env::current_exe()?);
     if same_inputs && is_up_to_date(out, &timestamps)? {
         eprintln!("{} is up to date", out.display());
         return Ok(None);
     }
     Ok(Some(manifest))
+}
+
+/// Whether an input is Squire: a file, or a package's folder.
+fn is_squire(file: &Path) -> bool {
+    file.is_dir() || file.extension().is_some_and(|e| e == "sq")
 }
 
 /// Where `out`'s manifest is kept.
@@ -326,10 +352,7 @@ fn build(
         let Some((_, file)) = inputs.iter().find(|(p, _)| p == path) else {
             bail!("--precompile {path}: the image has no {path}");
         };
-        if !file
-            .extension()
-            .is_some_and(|e| e == "wasm" || e == "wat" || e == "sq")
-        {
+        if !is_squire(file) && !file.extension().is_some_and(|e| e == "wasm" || e == "wat") {
             bail!("--precompile {path}: {} is not a component", file.display());
         }
         let (_, data) = files
@@ -395,9 +418,10 @@ fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)], wit: Option<&Pa
         let extension = |p: &Path, e: &str| p.extension().is_some_and(|x| x == e);
         let data = if extension(file, "wasm") {
             componentize(file)?
-        } else if extension(file, "sq") && extension(Path::new(place), "wasm") {
-            // A Squire file placed as a component is compiled; placed as a
-            // `.sq` file, it is source for the shell's `squire build`.
+        } else if file.is_dir() || extension(file, "sq") && extension(Path::new(place), "wasm") {
+            // A Squire file placed as a component is compiled, as a package
+            // is; placed as a `.sq` file, it is source for the shell's
+            // `squire build`.
             let Some(wit) = wit else {
                 bail!(
                     "{}: compiling a Squire file needs --squire\n{USAGE}",
@@ -604,12 +628,13 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// What goes in the image for `file`: a component for a `.wasm`, `.wat` or
-/// `.sq` file (with the WIT files in `wit`), anything else as it is.
+/// `.sq` file or a Squire package's folder (with the WIT files in `wit`),
+/// anything else as it is.
 fn load(file: &Path, wit: Option<&Path>) -> Result<Vec<u8>> {
     match file.extension().and_then(|e| e.to_str()) {
         Some("wasm") => componentize(file),
         Some("wat") => wat::parse_file(file).map_err(|e| Error::msg(format!("{e:#}"))),
-        Some("sq") => match wit {
+        _ if is_squire(file) => match wit {
             Some(wit) => squire::compile(file, wit),
             None => bail!("{}: a Squire file needs --squire\n{USAGE}", file.display()),
         },

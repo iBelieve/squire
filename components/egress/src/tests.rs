@@ -112,8 +112,8 @@ fn server(provider: CryptoProvider) -> ServerConnection {
 }
 
 /// The client's end of an in-memory connection to the server, which
-/// answers each message with "echo: " and the message, and ends TLS on
-/// "bye".
+/// answers each message with "echo: " and the message, ends TLS on "bye",
+/// and answers "too much" but then takes no more.
 struct Pipe(Rc<RefCell<ServerConnection>>);
 
 impl tls::Transport for Pipe {
@@ -132,6 +132,9 @@ impl tls::Transport for Pipe {
             reply.extend_from_slice(&message);
             server.writer().write_all(&reply).unwrap();
         }
+        if message == b"too much" {
+            return Err("the connection is closed".into());
+        }
         Ok(())
     }
 
@@ -143,6 +146,10 @@ impl tls::Transport for Pipe {
         }
         // Nothing to send: in memory, that is the end of the stream.
         Ok((!bytes.is_empty()).then_some(bytes))
+    }
+
+    fn arrived(&mut self) -> Result<bool, String> {
+        Ok(self.0.borrow().wants_write())
     }
 }
 
@@ -182,6 +189,33 @@ fn a_session_shakes_hands_carries_data_and_closes() {
     assert_eq!(session.read().unwrap(), None);
     session.close().unwrap();
     assert!(session.write(b"more").is_err());
+}
+
+#[test]
+fn what_the_server_said_before_a_write_failed_can_be_read() {
+    let mut session = connect(server(crypto::provider(random)), "squire.test", roots(), NOW).unwrap();
+    assert!(session.write(b"too much").is_err());
+    assert_eq!(session.read().unwrap().unwrap(), b"echo: too much");
+    // Nothing follows records that may be cut short.
+    assert!(session.write(b"more").is_err());
+    session.close().unwrap();
+}
+
+#[test]
+fn a_kept_session_says_whether_it_is_quiet() {
+    let mut session = connect(server(crypto::provider(random)), "squire.test", roots(), NOW).unwrap();
+    // The server's session tickets are nothing to read.
+    assert!(session.is_quiet());
+    session.write(b"hello").unwrap();
+    assert!(!session.is_quiet());
+    assert_eq!(session.read().unwrap().unwrap(), b"echo: hello");
+    assert!(session.is_quiet());
+    session.write(b"again").unwrap();
+    assert_eq!(session.read().unwrap().unwrap(), b"echo: again");
+    // The server ends TLS.
+    session.write(b"bye").unwrap();
+    assert!(!session.is_quiet());
+    assert_eq!(session.read().unwrap(), None);
 }
 
 #[test]

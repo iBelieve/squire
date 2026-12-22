@@ -78,7 +78,8 @@ interface kernel {
     /// It has nothing to run for on this machine as it is, for this reason:
     /// the machine lacks its device; or a provider it is linked to is not
     /// there, and either it said it cannot start or one of the functions it
-    /// imports from that provider could not report the error.
+    /// imports from that provider (other than a resource's methods) could
+    /// not report the error.
     absent(string),
     /// It should be running, and is not, for this reason: its
     /// `squire:lifecycle/lifecycle` `start` failed, or it trapped.

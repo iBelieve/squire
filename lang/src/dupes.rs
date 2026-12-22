@@ -336,7 +336,7 @@ impl CodeLines {
 fn is_definition(kind: &StmtKind) -> bool {
     matches!(
         kind,
-        StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_)
+        StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) | StmtKind::Test(..)
     )
 }
 
@@ -358,7 +358,7 @@ fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a
         }
         Node::Expr(Expr::Block(inner)) => out.push(inner),
         Node::Expr(Expr::If(_, then, _)) => out.push(then),
-        Node::Expr(Expr::While(_, body)) => out.push(body),
+        Node::Expr(Expr::While(_, body) | Expr::WhileLet(_, _, body)) => out.push(body),
         Node::Expr(Expr::For(_, _, body)) => out.push(body),
         _ => {}
     });
@@ -428,6 +428,9 @@ impl Names {
                 Node::Stmt(StmtKind::Fn(def)) => locals.extend(def.name.clone()),
                 Node::Expr(Expr::For(name, ..)) => {
                     locals.insert(name.clone());
+                }
+                Node::Expr(Expr::WhileLet(pattern, ..)) => {
+                    locals.extend(pattern.names().into_iter().cloned());
                 }
                 Node::Expr(Expr::Match(_, arms)) => {
                     for arm in arms {
@@ -578,6 +581,7 @@ impl Items<'_> {
             }
             StmtKind::Break => self.label("break"),
             StmtKind::Continue => self.label("continue"),
+            StmtKind::Test(name, _) => self.label(format!("test {name}")),
             StmtKind::Expr(expr) => {
                 self.label("expr");
                 self.expr(expr);
@@ -674,6 +678,12 @@ impl Items<'_> {
                 self.expr(cond);
                 self.block(body);
             }
+            Expr::WhileLet(pattern, value, body) => {
+                self.label("while let");
+                self.expr(value);
+                self.pattern(pattern);
+                self.block(body);
+            }
             Expr::For(name, iter, body) => {
                 self.label("for");
                 self.bind(name);
@@ -690,7 +700,7 @@ impl Items<'_> {
                     }
                 }
             }
-            Expr::Record(name, fields, base) => {
+            Expr::Record(name, fields, base, _) => {
                 self.label(format!("record {name} {} {}", fields.len(), base.is_some()));
                 for (field, value) in fields {
                     self.label(format!("field {field}"));
@@ -726,6 +736,13 @@ impl Items<'_> {
                 self.label(format!("case {case} {}", inner.is_some()));
                 if let Some(inner) = inner {
                     self.pattern(inner);
+                }
+            }
+            Pattern::Fields(p) => {
+                self.label(format!("fields pattern {} {} {}", p.name, p.fields.len(), p.rest));
+                for (field, pattern) in &p.fields {
+                    self.label(format!("field {field}"));
+                    self.pattern(pattern);
                 }
             }
             Pattern::Tuple(parts) => {
@@ -850,7 +867,7 @@ fn b(xs: List<Int>) -> Int {
 print(a([1]) + b([2]))
 ";
         assert!(check_program(other).is_empty());
-        assert!(check_program(&other.replace("n += triple(x)", "n -= double(x)")).is_empty());
+        assert!(check_program(other.replace("n += triple(x)", "n -= double(x)")).is_empty());
         // The same call: a copy.
         assert_eq!(
             errors(&other.replace("triple(x)\n    }", "double(x)\n    }")).len(),

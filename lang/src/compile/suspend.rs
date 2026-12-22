@@ -18,8 +18,8 @@
 //!   runs) is skipped, and each value it made is taken from the local
 //!   that kept it ([`FnGen::resumable`]); at the site, the call is made
 //!   again, rewinding the callee, until the place that suspended
-//!   (`yield_now`, `at_once`) sees mode 2, goes back to running, and
-//!   carries on.
+//!   (`yield_now`, `at_once`, the call of an async import) sees mode 2,
+//!   goes back to running, and carries on.
 //!
 //! Only code that can suspend pays: a function with no site is compiled as
 //! before, and a site-free piece of a function that can suspend runs as
@@ -41,7 +41,7 @@ const MAX_FRAME: usize = 10_000;
 
 /// The modes, as in `rt.wat`.
 const UNWINDING: i32 = 1;
-const REWINDING: i32 = 2;
+pub(super) const REWINDING: i32 = 2;
 
 /// The state of a function that can suspend, as it is compiled.
 pub(super) struct Susp {
@@ -149,7 +149,9 @@ impl FnGen {
                     | self.block_has_sites(c, then)
                     | otherwise.as_ref().is_some_and(|o| self.has_sites(c, o))
             }
-            Expr::While(cond, body) => self.has_sites(c, cond) | self.block_has_sites(c, body),
+            Expr::While(cond, body) | Expr::WhileLet(_, cond, body) => {
+                self.has_sites(c, cond) | self.block_has_sites(c, body)
+            }
             // A loop asking an Iter that suspends for items: its code is
             // compiled in the loop.
             Expr::For(_, iter, body) => {
@@ -161,7 +163,7 @@ impl FnGen {
                 Piece::Code(e) => self.has_sites(c, e),
                 Piece::Text(_) => false,
             }),
-            Expr::Record(_, fields, base) => {
+            Expr::Record(_, fields, base, _) => {
                 fields.iter().any(|(_, value)| self.has_sites(c, value))
                     | base.as_ref().is_some_and(|b| self.has_sites(c, b))
             }
@@ -177,9 +179,10 @@ impl FnGen {
 
     pub(super) fn stmt_has_sites(&mut self, c: &mut Compiler, kind: &StmtKind) -> bool {
         match kind {
-            StmtKind::Let(_, _, value, _) | StmtKind::Unpack(_, value) | StmtKind::Expr(value) => {
-                self.has_sites(c, value)
-            }
+            StmtKind::Let(_, _, value, _)
+            | StmtKind::Unpack(_, value)
+            | StmtKind::Expr(value)
+            | StmtKind::Test(_, value) => self.has_sites(c, value),
             StmtKind::Assign(target, _, value) => {
                 self.has_sites(c, value)
                     | match target {
@@ -273,6 +276,10 @@ impl FnGen {
         };
         match &*name {
             "yield_now" => true,
+            crate::module::HOST => match first.map(|a| &a.node) {
+                Some(Expr::Int(i, _)) => c.checker.host_async.get(*i as usize) == Some(&true),
+                _ => false,
+            },
             "at_once" => match first.map(|fs| self.ty(c, fs)) {
                 Some(Ty::List(f)) => suspends(&f),
                 _ => false,
@@ -394,6 +401,38 @@ impl FnGen {
         Ok(())
     }
 
+    /// `matching`, which goes to `next` unless arm `i` of a match fits, and
+    /// otherwise names what the arm has. As the function resumes, in the
+    /// arm that ran before (kept in the local `taken`), its names have
+    /// their values already: matching again would bring back what the arm
+    /// gave away.
+    pub(super) fn chosen(
+        &mut self,
+        c: &mut Compiler,
+        taken: u32,
+        i: usize,
+        next: u32,
+        matching: impl FnOnce(&mut FnGen, &mut Compiler) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.guarding() {
+            return matching(self, c);
+        }
+        self.emit(I::GlobalGet(rt::global::mode));
+        self.emit(I::I32Const(REWINDING));
+        self.emit(I::I32Eq);
+        self.open(I::If(BlockType::Empty));
+        self.emit(I::LocalGet(taken));
+        self.emit(I::I32Const(i as i32));
+        self.emit(I::I32Ne);
+        self.br_if(next);
+        self.emit(I::Else);
+        matching(self, c)?;
+        self.emit(I::I32Const(i as i32));
+        self.emit(I::LocalSet(taken));
+        self.close();
+        Ok(())
+    }
+
     /// After the call `e`: if it can suspend, and did, unwind.
     pub(super) fn site(&mut self, c: &mut Compiler, e: &Expr) -> Result<(), String> {
         if !self.call_site(c, e) {
@@ -511,10 +550,10 @@ fn call_item(f: &mut FnGen, p: &Parts, fs: u32, i: u32) {
 /// `at_once` for functions that never suspend: call each in turn.
 fn at_once_in_turn(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
     let p = parts(c, f, ret)?;
-    let item = match ret {
-        Ty::List(item) => c.val(item),
-        _ => return Err("not a list".into()),
+    let Ty::List(item_ty) = ret else {
+        return Err("not a list".into());
     };
+    let item = c.val(item_ty);
     helper(
         c,
         "at_once in turn",
@@ -547,7 +586,7 @@ fn at_once_in_turn(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::LocalGet(results));
             g.emit(I::LocalGet(i));
             g.emit(I::LocalGet(value));
-            g.emit(I::ArraySet(p.out.1));
+            g.array_set(p.out.1, item_ty);
             g.emit(I::LocalGet(i));
             g.emit(I::I32Const(1));
             g.emit(I::I32Add);
@@ -572,11 +611,11 @@ fn at_once_in_turn(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
 /// fails ends the rest (`dead`), and the caller fails with its error.
 fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
     let p = parts(c, f, ret)?;
-    let item = match ret {
-        Ty::List(item) => c.val(item),
-        _ => return Err("not a list".into()),
+    let Ty::List(item_ty) = ret else {
+        return Err("not a list".into());
     };
-    let run = run_task(c, f, &p, item)?;
+    let item = c.val(item_ty);
+    let run = run_task(c, f, &p, item_ty)?;
     let task = reference(rt::ty::task);
     let bytes = reference(rt::ty::bytes);
     helper(
@@ -681,7 +720,7 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::LocalGet(results));
             g.emit(I::LocalGet(i));
             g.emit(I::LocalGet(value));
-            g.emit(I::ArraySet(p.out.1));
+            g.array_set(p.out.1, item_ty);
             g.close();
             g.emit(I::LocalGet(parent));
             g.emit(I::Call(rt::func::switch_to));
@@ -728,7 +767,8 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
 /// How the run loop runs (or resumes) a task `at_once` started, for
 /// functions of type `f`: call it, and if it is done, put its result in
 /// place.
-fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item: ValType) -> Result<u32, String> {
+fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item_ty: &Ty) -> Result<u32, String> {
+    let item = c.val(item_ty);
     let index = c.helpers.get(&("run task", f.clone())).copied();
     if let Some(index) = index {
         return Ok(index);
@@ -781,7 +821,7 @@ fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item: ValType) -> Result<u32, S
         field_index: TASK_INDEX,
     });
     g.emit(I::LocalGet(value));
-    g.emit(I::ArraySet(p.out.1));
+    g.array_set(p.out.1, item_ty);
     g.emit(I::LocalGet(0));
     g.emit(I::Call(rt::func::child_done));
     g.define(c, index)?;
@@ -795,6 +835,7 @@ const TASK_F: u32 = 5;
 const TASK_LEFT: u32 = 7;
 const TASK_RESULTS: u32 = 8;
 const TASK_FAILED: u32 = 9;
+pub(super) const TASK_MEMORY: u32 = 12;
 
 /// Set the field `field` of the task in local `task` to what `value` pushes.
 fn set_field(g: &mut FnGen, task: u32, field: u32, value: impl FnOnce(&mut FnGen)) {

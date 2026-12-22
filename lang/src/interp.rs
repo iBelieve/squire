@@ -6,7 +6,10 @@
 //! too long and nesting too deep, which keep the REPL responsive and its
 //! stack bounded.
 
-use crate::ast::{BinOp, Block, Callee, Expr, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeBody, UnOp};
+use crate::ast::{
+    At, BinOp, Block, Callee, Expr, FieldsPattern, FnDef, Holds, Pattern, Piece, Stmt, StmtKind, Target,
+    TypeBody, UnOp,
+};
 use crate::builtins;
 use crate::check::built_in_case;
 use crate::types::Width;
@@ -29,6 +32,15 @@ pub const MAX_STEPS: u64 = 10_000_000;
 /// frames take (1 MiB in Squire's engines, `crates/engine`). With 512 KiB,
 /// under QEMU, Winch's code fit 1,500 levels and Cranelift's not 1,000.
 pub const MAX_DEPTH: u32 = 1_000;
+
+/// The prelude's methods that change a Map in several steps. The step and
+/// depth limits stop them before they start or not at all: one stopped
+/// halfway would leave a Map that does not hold together, and a session
+/// goes on after an error.
+const WHOLE: &[&str] = &["Map.insert", "Map.remove", "Map.clear"];
+
+/// How much deeper than its call one of [`WHOLE`] may nest.
+const WHOLE_DEPTH: u32 = 50;
 
 /// The most output one input may print, in bytes.
 pub const MAX_OUTPUT: usize = 64 * 1024;
@@ -80,8 +92,29 @@ pub struct Error {
     pub message: String,
     /// The line it stopped on, in the source of the function it was in.
     pub line: u32,
-    /// Where it was: the functions it was in, innermost first, with lines.
-    pub frames: Vec<String>,
+    /// Where it was: the functions it was in, innermost first.
+    pub frames: Vec<Frame>,
+}
+
+/// A call an error happened in.
+#[derive(Debug)]
+pub struct Frame {
+    pub def: Rc<FnDef>,
+    /// The line it was on, in the source the function is in.
+    pub line: u32,
+}
+
+impl Frame {
+    pub fn name(&self) -> &str {
+        self.def.name.as_deref().unwrap_or("fn")
+    }
+
+    /// The function, and its line counted from its first: in the REPL,
+    /// where a line of the source says little.
+    fn report(&self) -> String {
+        let line = self.line.saturating_sub(self.def.pos.line) + 1;
+        format!("{} line {line}", self.name())
+    }
 }
 
 impl Error {
@@ -89,7 +122,8 @@ impl Error {
     pub fn report(&self, multiline: bool) -> String {
         let mut text = format!("error: {}", self.message);
         if !self.frames.is_empty() {
-            text.push_str(&format!(" (in {}", self.frames.join(", called from ")));
+            let frames: Vec<String> = self.frames.iter().map(Frame::report).collect();
+            text.push_str(&format!(" (in {}", frames.join(", called from ")));
             if multiline {
                 text.push_str(&format!(", called from line {}", self.line));
             }
@@ -99,6 +133,30 @@ impl Error {
         }
         text
     }
+}
+
+/// What leaving top-level code by `flow` says.
+fn message(flow: Flow) -> String {
+    match flow {
+        Flow::Error(e) => e.message,
+        _ => "return, break or continue outside where it belongs".into(),
+    }
+}
+
+/// Whether `message` is the error of running into one of the
+/// interpreter's limits, which compiled code does not have: on steps,
+/// output and nesting, and on comparing and hashing (`crate::value`). A
+/// program's own error may read the same.
+pub fn is_limit(message: &str) -> bool {
+    [
+        "stopped after ",
+        "printed more than ",
+        "nested too deeply",
+        "too big to compare",
+        "too big to hash",
+    ]
+    .iter()
+    .any(|limit| message.contains(limit))
 }
 
 /// How evaluation leaves an expression early.
@@ -159,6 +217,8 @@ pub struct Types {
     /// The classes above that are resources.
     resources: HashSet<Rc<str>>,
     cases: HashMap<Rc<str>, Rc<str>>,
+    /// The named fields of the cases that have them.
+    case_fields: HashMap<Rc<str>, Rc<[Rc<str>]>>,
     traits: HashMap<Rc<str>, TraitDefaults>,
 }
 
@@ -183,10 +243,11 @@ pub struct Interp {
     pub max_steps: u64,
     /// The running task's: see [`Saved`].
     depth: Cell<u32>,
+    /// Whether a method that changes a Map runs ([`WHOLE`]).
+    whole: Cell<bool>,
     line: Cell<u32>,
-    /// Where a module's imports go (see [`crate::module`]): the import's
-    /// index and its arguments, to its result.
-    pub host: Option<Rc<HostFn>>,
+    /// Where a module's imports go (see [`crate::module`]).
+    pub host: Option<Rc<dyn Host>>,
     /// Where printed lines go, if not to [`output`](Self::output): a
     /// module's console. Then there is no limit on output.
     pub print_to: Option<Rc<PrintFn>>,
@@ -306,8 +367,38 @@ impl Future for Yield {
     }
 }
 
-/// A module's way out: see [`Interp::host`].
-pub type HostFn = dyn Fn(u32, Vec<Value>) -> Result<Value, String>;
+/// A module's way out: what its imports do (see [`Interp::host`]). A
+/// function from an import's index and arguments to its result is one
+/// where no call waits.
+pub trait Host {
+    /// Call `import` with `args`.
+    fn call(&self, import: u32, args: Vec<Value>) -> Result<Called, String>;
+
+    /// A call that [`call`](Self::call) said is under way and is now done,
+    /// if any: its number, and its result. With `wait`, no task can run
+    /// until there is one, so wait for it (none: no call will ever be
+    /// done).
+    fn done(&self, wait: bool) -> Option<(u32, Result<Value, String>)>;
+}
+
+/// What calling an import gives.
+pub enum Called {
+    /// Its result.
+    Done(Value),
+    /// The number the host gave the call of an async import, whose result
+    /// comes later ([`Host::done`]): the task that made it waits.
+    UnderWay(u32),
+}
+
+impl<F: Fn(u32, Vec<Value>) -> Result<Value, String>> Host for F {
+    fn call(&self, import: u32, args: Vec<Value>) -> Result<Called, String> {
+        self(import, args).map(Called::Done)
+    }
+
+    fn done(&self, _: bool) -> Option<(u32, Result<Value, String>)> {
+        None
+    }
+}
 
 /// Where a module's printed lines go: see [`Interp::print_to`].
 pub type PrintFn = dyn Fn(&str);
@@ -322,6 +413,7 @@ impl Default for Interp {
             steps: Cell::new(0),
             max_steps: MAX_STEPS,
             depth: Cell::new(0),
+            whole: Cell::new(false),
             line: Cell::new(1),
             host: None,
             print_to: None,
@@ -338,6 +430,7 @@ impl Interp {
     pub fn start(&self) {
         self.steps.set(0);
         self.depth.set(0);
+        self.whole.set(false);
         self.output.borrow_mut().clear();
         self.output_bytes.set(0);
         self.retired.borrow_mut().clear();
@@ -375,16 +468,18 @@ impl Interp {
     pub fn run_program(&mut self, program: &Block) -> Result<(), String> {
         self.start();
         self.hoist_globals(program);
-        let message = |flow: Flow| match flow {
-            Flow::Error(e) => e.message,
-            _ => "return, break or continue outside where it belongs".into(),
-        };
         for stmt in &program.stmts {
             let value = self.run_top(stmt).map_err(|e| e.message)?;
             if matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr)) {
                 self.drop_value(value).map_err(message)?;
             }
         }
+        self.end_program()
+    }
+
+    /// Drop what the globals held before they were defined again, then
+    /// what they hold, as a program ends.
+    pub fn end_program(&self) -> Result<(), String> {
         let mut values = self.retired.take();
         values.extend(self.held_globals());
         let mut first = Ok(());
@@ -425,6 +520,7 @@ impl Interp {
             let StmtKind::Type(def) = &stmt.kind else {
                 continue;
             };
+            self.types.case_fields.remove(&def.name);
             match &def.body {
                 TypeBody::Record(fields) => {
                     let names = fields.iter().map(|(f, _)| f.clone()).collect();
@@ -443,8 +539,13 @@ impl Interp {
                     }
                 }
                 TypeBody::Enum(cases) => {
-                    for (case, _) in cases {
+                    for (case, holds) in cases {
                         self.types.cases.insert(case.clone(), def.name.clone());
+                        if let Holds::Fields(fields) = holds {
+                            let names = fields.iter().map(|(f, _)| f.clone()).collect();
+                            self.types.case_fields.insert(case.clone(), names);
+                            self.types.records.remove(case);
+                        }
                     }
                 }
             }
@@ -554,7 +655,18 @@ impl Interp {
 
     /// Run one top-level statement, for its value.
     pub fn run_top(&self, stmt: &Stmt) -> Result<Value, Box<Error>> {
-        let mut result = self.drive(self.stmt(stmt, None));
+        self.settle_top(self.drive(self.stmt(stmt, None)))
+    }
+
+    /// Run a test's body, as [`run_top`](Self::run_top) does a statement.
+    pub fn run_test(&self, body: &At<Expr>) -> Result<(), Box<Error>> {
+        self.line.set(body.pos.line);
+        self.settle_top(self.drive(async { self.expr(body, &None).await }))
+            .map(|_| ())
+    }
+
+    /// End a top-level statement that gave `result`.
+    fn settle_top(&self, mut result: Eval) -> Result<Value, Box<Error>> {
         let replaced = self.deferred.take();
         if !matches!(result, Err(Flow::Error(_)))
             && let Err(e) = self.drop_all(replaced)
@@ -564,7 +676,8 @@ impl Interp {
         match result {
             Ok(value) => Ok(value),
             Err(Flow::Error(e)) => Err(e),
-            // A module's top-level `?` on an Err: its start fails.
+            // A module's top-level `?` on an Err: its start fails. A
+            // test's: it does.
             Err(Flow::Return(Value::Case(name, Some(e)))) if &*name == "Err" => {
                 Err(self.error(e.value().display()))
             }
@@ -763,8 +876,18 @@ impl Interp {
 
     /// `expr`'s value, moved out of the variable that holds it if it is a
     /// resource: the variable will not be read again (the checker made
-    /// sure), and is not dropped when its scope ends.
+    /// sure), and is not dropped when its scope ends. If it is a field of
+    /// the variable, what else that holds still is.
     async fn take(&self, expr: &Expr, env: &Option<Env>) -> Eval {
+        if let Expr::Field(..) = expr {
+            let value = self.expr(expr, env).await?;
+            if value.holds_resource()
+                && let Some((name, path)) = field_path(expr)
+            {
+                change_local(name, env, |slot| *slot = without(slot, &path));
+            }
+            return Ok(value);
+        }
         let Expr::Var(name) = expr else {
             return self.expr(expr, env).await;
         };
@@ -847,7 +970,7 @@ impl Interp {
                 let parts = Scope::new(None);
                 let mut unbound = Vec::new();
                 if !self.matches(pattern, &value, &parts, &mut unbound) {
-                    return self.fail(format!("{} does not fit this tuple's shape", value.repr()));
+                    return self.fail(format!("{} does not fit this pattern", value.repr()));
                 }
                 // What the pattern does not name ends here.
                 if !lends {
@@ -869,6 +992,8 @@ impl Interp {
             }
             // Defined when the block started.
             StmtKind::Fn(_) | StmtKind::Type(_) | StmtKind::Trait(_) | StmtKind::Impl(_) => Ok(Value::Nil),
+            // No part of the program: `run_test` runs it.
+            StmtKind::Test(..) => Ok(Value::Nil),
             StmtKind::Assign(Target::Var(name), op, value) => {
                 let mut value = self.take(value, env).await?;
                 let old = self.lookup(name, env);
@@ -904,6 +1029,15 @@ impl Interp {
                     };
                     bytes.borrow_mut()[i] = byte as u8;
                     return Ok(Value::Nil);
+                }
+                if let map @ Value::Object(_) = list {
+                    if let Some(op) = op {
+                        let old = self
+                            .call_method("Map.at", vec![map.clone(), index.clone()])
+                            .await?;
+                        value = self.binary(*op, old, value)?;
+                    }
+                    return self.call_method("Map.insert", vec![map, index, value]).await;
                 }
                 let Value::List(items) = list else {
                     return self.fail("only lists can be assigned into".into());
@@ -1095,7 +1229,7 @@ impl Interp {
 
     fn step(&self) -> Result<(), Flow> {
         self.steps.set(self.steps.get() + 1);
-        if self.steps.get() > self.max_steps {
+        if self.steps.get() > self.max_steps && !self.whole.get() {
             return self.fail(format!(
                 "stopped after {} steps: is there an endless loop?",
                 self.max_steps
@@ -1218,6 +1352,7 @@ impl Interp {
                         }
                         _ => return self.fail("indexes are Ints".into()),
                     },
+                    map @ Value::Object(_) => self.call_method("Map.at", vec![map, index]).await?,
                     _ => return self.fail("cannot index that".into()),
                 }
             }
@@ -1245,6 +1380,37 @@ impl Interp {
                     match self.block(body, env).await {
                         Ok(value) => self.drop_value(value)?,
                         Err(Flow::Continue) => {}
+                        Err(Flow::Break) => break,
+                        Err(flow) => return Err(flow),
+                    }
+                }
+                Value::Nil
+            }
+            Expr::WhileLet(pattern, value_expr, body) => {
+                loop {
+                    let (subject, lends) = self.subject(value_expr, env).await?;
+                    let Some((scope, unbound)) = self.fits(pattern, &subject, lends, env) else {
+                        // What does not fit ends here, and so does the loop.
+                        if !lends {
+                            self.drop_value(subject)?;
+                        }
+                        break;
+                    };
+                    drop(subject);
+                    self.drop_all(unbound)?;
+                    let scope = Some(scope);
+                    let mut ended = match self.block(body, &scope).await {
+                        Ok(value) => self.drop_value(value),
+                        Err(flow) => Err(flow),
+                    };
+                    if !matches!(ended, Err(Flow::Error(_)))
+                        && let Some(scope) = &scope
+                        && let Err(e) = self.drop_scope(scope)
+                    {
+                        ended = Err(e);
+                    }
+                    match ended {
+                        Ok(()) | Err(Flow::Continue) => {}
                         Err(Flow::Break) => break,
                         Err(flow) => return Err(flow),
                     }
@@ -1326,15 +1492,14 @@ impl Interp {
                 }
                 Value::str(&text)
             }
-            Expr::Record(name, fields, base) => {
-                let order = self
-                    .types
-                    .records
-                    .get(name)
+            Expr::Record(name, fields, base, defaults) => {
+                let case_fields = self.types.case_fields.get(name);
+                let order = case_fields
+                    .or_else(|| self.types.records.get(name))
                     .cloned()
                     .unwrap_or_else(|| Rc::new([]));
                 let mut values: Vec<Option<Value>> = vec![None; order.len()];
-                for (field, expr) in fields {
+                for (field, expr) in fields.iter().chain(defaults.get().into_iter().flatten()) {
                     let value = match self.take(expr, env).await {
                         Ok(value) => value,
                         Err(flow) => {
@@ -1366,19 +1531,16 @@ impl Interp {
                     };
                     out.push((field.clone(), value));
                 }
-                if self.types.classes.contains(name) {
+                if let Some(owner) = self.types.cases.get(name).filter(|_| case_fields.is_some()) {
+                    Value::Case(name.clone(), Some(Held::with_fields(owner, name, out.into())))
+                } else if self.types.classes.contains(name) {
                     Value::Object(Rc::new(Object {
                         name: name.clone(),
                         fields: RefCell::new(out.into()),
                         resource: self.types.resources.contains(name),
                     }))
                 } else {
-                    let owns = out.iter().any(|(_, value)| value.holds_resource());
-                    Value::Record(Rc::new(Record {
-                        name: name.clone(),
-                        fields: out.into(),
-                        owns,
-                    }))
+                    Value::record(name.clone(), out.into())
                 }
             }
             Expr::Field(base, field) => match self.expr(base, env).await? {
@@ -1421,30 +1583,12 @@ impl Interp {
                 }
             },
             Expr::Match(subject_expr, arms) => {
-                // A match on a field, a global or a lent variable only
-                // looks: what it names is lent to the arm.
-                let lends = match &subject_expr.node {
-                    Expr::Var(name) => !is_owned(name, env),
-                    expr => is_place(expr),
-                };
-                let subject = match lends {
-                    true => self.expr(subject_expr, env).await?,
-                    false => self.take(subject_expr, env).await?,
-                };
+                let (subject, lends) = self.subject(subject_expr, env).await?;
                 let line = self.line.get();
                 for arm in arms {
-                    let scope = Scope::new(env.clone());
-                    let mut unbound = Vec::new();
-                    if self.matches(&arm.pattern, &subject, &scope, &mut unbound) {
-                        if lends {
-                            let names = scope.vars.borrow().iter().map(|(n, _)| n.clone()).collect();
-                            *scope.lent.borrow_mut() = names;
-                        } else {
-                            // Resources the pattern does not name end here;
-                            // those it names are the arm's.
-                            drop(subject);
-                            self.drop_all(unbound)?;
-                        }
+                    if let Some((scope, unbound)) = self.fits(&arm.pattern, &subject, lends, env) {
+                        drop(subject);
+                        self.drop_all(unbound)?;
                         self.line.set(arm.pos.line);
                         let scope = Some(scope);
                         let mut value = self.take(&arm.body, &scope).await;
@@ -1468,9 +1612,6 @@ impl Interp {
         })
     }
 
-    /// Whether `value` fits `pattern`; if it does, its names are defined
-    /// in `scope`, and the parts holding resources that it does not name
-    /// are added to `unbound`, in order.
     /// Evaluate a call.
     async fn eval_call(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
@@ -1533,6 +1674,47 @@ impl Interp {
         })
     }
 
+    /// The value a match or a `while let` matches, and whether it only
+    /// looks at it: what it names in a field, a global or a lent variable
+    /// is lent to its body. Otherwise it takes the value.
+    async fn subject(&self, expr: &At<Expr>, env: &Option<Env>) -> Result<(Value, bool), Flow> {
+        let lends = match &expr.node {
+            Expr::Var(name) => !is_owned(name, env),
+            expr => is_place(expr),
+        };
+        let value = match lends {
+            true => self.expr(expr, env).await?,
+            false => self.take(expr, env).await?,
+        };
+        Ok((value, lends))
+    }
+
+    /// If `subject` fits `pattern`: a scope with the pattern's names (lent
+    /// if `lends`), and the resources it does not name, which end now
+    /// (none if it lends). Those it names are the scope's.
+    fn fits(
+        &self,
+        pattern: &Pattern,
+        subject: &Value,
+        lends: bool,
+        env: &Option<Env>,
+    ) -> Option<(Env, Vec<Value>)> {
+        let scope = Scope::new(env.clone());
+        let mut unbound = Vec::new();
+        if !self.matches(pattern, subject, &scope, &mut unbound) {
+            return None;
+        }
+        if lends {
+            let names = scope.vars.borrow().iter().map(|(n, _)| n.clone()).collect();
+            *scope.lent.borrow_mut() = names;
+            unbound.clear();
+        }
+        Some((scope, unbound))
+    }
+
+    /// Whether `value` fits `pattern`; if it does, its names are defined
+    /// in `scope`, and the parts holding resources that it does not name
+    /// are added to `unbound`, in order.
     fn matches(&self, pattern: &Pattern, value: &Value, scope: &Env, unbound: &mut Vec<Value>) -> bool {
         match (pattern, value) {
             (Pattern::Any, value) => {
@@ -1559,6 +1741,15 @@ impl Interp {
                         (Some(_), None) => false,
                     }
             }
+            (Pattern::Fields(pattern), Value::Record(record)) => {
+                self.matches_fields(pattern, record, scope, unbound)
+            }
+            (Pattern::Fields(pattern), Value::Case(case, Some(held))) => {
+                pattern.name == *case
+                    && held
+                        .fields()
+                        .is_some_and(|record| self.matches_fields(pattern, record, scope, unbound))
+            }
             (Pattern::Tuple(patterns), Value::Tuple(tuple)) => {
                 patterns.len() == tuple.parts.len()
                     && patterns
@@ -1568,6 +1759,22 @@ impl Interp {
             }
             _ => false,
         }
+    }
+
+    /// Whether the fields of `record` fit those of `pattern`, as
+    /// [`Self::matches`]. In the order the type defines them, whatever
+    /// order the pattern has: what a match drops, it drops in that order.
+    fn matches_fields(
+        &self,
+        pattern: &FieldsPattern,
+        record: &Record,
+        scope: &Env,
+        unbound: &mut Vec<Value>,
+    ) -> bool {
+        record
+            .fields
+            .iter()
+            .all(|(field, value)| self.matches(pattern.field(field), value, scope, unbound))
     }
 
     async fn truth(&self, expr: &Expr, env: &Option<Env>) -> Result<bool, Flow> {
@@ -1668,6 +1875,14 @@ impl Interp {
         })
     }
 
+    /// Call the method `name`, which the syntax being run stands for.
+    async fn call_method(&self, name: &str, args: Vec<Value>) -> Eval {
+        match self.global(name) {
+            Some(f) => Box::pin(self.apply(&f, args)).await,
+            None => self.fail(format!("no method {name}")),
+        }
+    }
+
     /// Call the global function `name`.
     async fn call_global(&self, name: &str, args: &[&Expr], env: &Option<Env>) -> Eval {
         match self.global(name) {
@@ -1713,10 +1928,12 @@ impl Interp {
             // The import's index, and which arguments it owns.
             args.drain(..2.min(args.len()));
             self.charge(args.iter().map(size).sum())?;
-            return match host(import, args) {
-                Ok(value) => Ok(value),
-                Err(message) => self.fail(message),
+            let result = match host.call(import, args) {
+                Ok(Called::Done(value)) => return Ok(value),
+                Ok(Called::UnderWay(call)) => self.wait_host(call).await,
+                Err(message) => Err(message),
             };
+            return result.or_else(|message| self.fail(message));
         }
         match name {
             "yield_now" => return self.yield_now().await,
@@ -1793,11 +2010,18 @@ impl Interp {
         let caller_line = self.line.get();
         let deferred = self.deferred.borrow().len();
         self.depth.set(self.depth.get() + 1);
-        let mut result = if self.depth.get() > MAX_DEPTH {
+        let whole = def
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("Map.") && WHOLE.contains(&name));
+        let deepest = MAX_DEPTH - if whole { WHOLE_DEPTH } else { 0 };
+        let outer = self.whole.replace(whole || self.whole.get());
+        let mut result = if self.depth.get() > deepest {
             self.fail("nested too deeply: is there endless recursion?".into())
         } else {
             self.block_in(&def.body, &Some(scope)).await
         };
+        self.whole.set(outer);
         self.depth.set(self.depth.get() - 1);
         let replaced = self.deferred.borrow_mut().split_off(deferred);
         if !matches!(result, Err(Flow::Error(_)))
@@ -1810,9 +2034,10 @@ impl Interp {
             Ok(value) | Err(Flow::Return(value)) => Ok(value),
             Err(Flow::Error(mut e)) => {
                 if e.frames.len() < 8 {
-                    let name = def.name.as_deref().unwrap_or("fn");
-                    e.frames
-                        .push(format!("{name} line {}", e.line.saturating_sub(def.pos.line) + 1));
+                    e.frames.push(Frame {
+                        def: def.clone(),
+                        line: e.line,
+                    });
                 }
                 e.line = caller_line;
                 Err(Flow::Error(e))
@@ -1933,7 +2158,7 @@ impl Interp {
     /// step that copies a big list costs as much as many small ones.
     pub fn charge(&self, work: usize) -> Result<(), Flow> {
         self.steps.set(self.steps.get() + (work / WORK_PER_STEP) as u64);
-        if self.steps.get() > self.max_steps {
+        if self.steps.get() > self.max_steps && !self.whole.get() {
             return self.fail(format!(
                 "stopped after {} steps: is there an endless loop?",
                 self.max_steps
@@ -2041,6 +2266,74 @@ fn is_owned(name: &str, env: &Option<Env>) -> bool {
     false
 }
 
+/// The variable that the field `expr` is in, and the way to it from there:
+/// `x` and `a`, `b` for `x.a.b`.
+fn field_path(expr: &Expr) -> Option<(&str, Vec<&str>)> {
+    match expr {
+        Expr::Var(name) => Some((name, Vec::new())),
+        Expr::Field(base, field) => {
+            let (name, mut path) = field_path(base)?;
+            path.push(field);
+            Some((name, path))
+        }
+        _ => None,
+    }
+}
+
+/// Run `change` on the local variable `name` in `env`.
+fn change_local(name: &str, env: &Option<Env>, change: impl FnOnce(&mut Value)) {
+    let mut scope = env.as_deref();
+    while let Some(s) = scope {
+        if let Some((_, slot)) = s.vars.borrow_mut().iter_mut().find(|(n, _)| &**n == name) {
+            return change(slot);
+        }
+        scope = s.parent.as_deref();
+    }
+}
+
+/// The record or tuple `value` with nothing in the field at `path`.
+fn without(value: &Value, path: &[&str]) -> Value {
+    let Some((field, rest)) = path.split_first() else {
+        return Value::Nil;
+    };
+    match value {
+        Value::Record(record) => Value::Record(Rc::new(Record {
+            name: record.name.clone(),
+            fields: record
+                .fields
+                .iter()
+                .map(|(f, v)| {
+                    (
+                        f.clone(),
+                        if **f == **field {
+                            without(v, rest)
+                        } else {
+                            v.clone()
+                        },
+                    )
+                })
+                .collect(),
+            owns: record.owns,
+        })),
+        Value::Tuple(tuple) => Value::Tuple(Rc::new(crate::value::Tuple {
+            parts: tuple
+                .parts
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    if i.to_string() == **field {
+                        without(v, rest)
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect(),
+            owns: tuple.owns,
+        })),
+        value => value.clone(),
+    }
+}
+
 /// Whether `name` is a local variable in `env`, not a global.
 fn is_local(name: &str, env: &Option<Env>) -> bool {
     let mut scope = env.as_deref();
@@ -2066,7 +2359,8 @@ pub fn is_place(expr: &Expr) -> bool {
 // `Tasks::current` names, which each `AtOnce` on the way down passes
 // to the child it belongs to. A task suspends by returning `Pending`,
 // after it put itself in the run queue (`yield_now`) or while its
-// children run (`at_once`); `drive` then runs the next one queued.
+// children run (`at_once`) or a call of the host's is under way
+// (`wait_host`); `drive` then runs the next one queued.
 
 /// The scheduler: every task, which one runs, and which may run next.
 #[derive(Default)]
@@ -2080,7 +2374,15 @@ struct Tasks {
     queue: VecDeque<usize>,
     /// What each task that is not running keeps of the interpreter.
     saved: HashMap<usize, Saved>,
+    /// The task waiting for each call of the host's that is under way.
+    /// While there is any, [`HOST_TURN`] is in the queue.
+    callers: HashMap<u32, usize>,
+    /// The results of calls that are done, for the tasks that made them.
+    results: HashMap<usize, Result<Value, String>>,
 }
+
+/// In the queue of tasks, the host's turn (see [`Interp::host_turn`]).
+const HOST_TURN: usize = usize::MAX;
 
 /// What a task keeps of the interpreter while it does not run: as it
 /// suspends, its own [`Interp::depth`], [`Interp::line`] and
@@ -2117,12 +2419,63 @@ impl Interp {
             if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
                 return value;
             }
-            let next = self.tasks.borrow_mut().queue.pop_front();
-            match next {
-                Some(task) => self.switch(task),
-                None => return self.fail("every task is waiting, and nothing will wake them".into()),
-            }
+            let Some(task) = self.next_task() else {
+                return self.fail("every task is waiting, and nothing will wake them".into());
+            };
+            self.switch(task);
         }
+    }
+
+    /// The next task to run, if any: the host gets its turns on the way.
+    fn next_task(&self) -> Option<usize> {
+        loop {
+            let next = self.tasks.borrow_mut().queue.pop_front()?;
+            if next != HOST_TURN {
+                return Some(next);
+            }
+            self.host_turn();
+        }
+    }
+
+    /// The host's turn in the queue, while a call of its is under way: if
+    /// one is done, queue the task that made it; if no other task can run,
+    /// wait for one.
+    fn host_turn(&self) {
+        let idle = self.tasks.borrow().queue.is_empty();
+        let done = self.host.as_ref().and_then(|host| host.done(idle));
+        let mut tasks = self.tasks.borrow_mut();
+        match done {
+            Some((call, result)) => {
+                let task = tasks.callers.remove(&call).expect("a call under way");
+                tasks.results.insert(task, result);
+                tasks.queue.push_back(task);
+            }
+            // Nothing will ever be done.
+            None if idle => return,
+            None => {}
+        }
+        if !tasks.callers.is_empty() {
+            tasks.queue.push_back(HOST_TURN);
+        }
+    }
+
+    /// Wait for the host's call number `call`, for its result: the other
+    /// tasks run meanwhile.
+    async fn wait_host(&self, call: u32) -> Result<Value, String> {
+        let task = {
+            let mut tasks = self.tasks.borrow_mut();
+            if tasks.callers.is_empty() {
+                tasks.queue.push_back(HOST_TURN);
+            }
+            let task = tasks.current;
+            tasks.callers.insert(call, task);
+            task
+        };
+        std::future::poll_fn(|_| match self.tasks.borrow_mut().results.remove(&task) {
+            Some(result) => Poll::Ready(result),
+            None => Poll::Pending,
+        })
+        .await
     }
 
     /// Make `task` the running one.

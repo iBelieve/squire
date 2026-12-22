@@ -2,12 +2,13 @@
 # QEMU a second network card, whose user networking puts the host at
 # 10.0.2.2, and runs a DNS server and an HTTPS server there
 # (tools/net-test-server.py), with a certificate from a root it makes for
-# the test. It fills in the @...@ words below: the servers' ports and the
-# root, which this egress trusts besides the built-in ones.
+# the test. It fills in the @...@ words below: the servers' ports, a body
+# of 40,000 letters, and the root, which this egress trusts besides the
+# built-in ones.
 #
 # A stack of its own on that card (with entropy from a third entropy
-# device), an egress instance for the test, and fetch, which gets egress
-# and nothing else of the network.
+# device), an egress instance for the test with HTTP on top, and fetch,
+# which gets HTTP and nothing else of the network.
 component virtio-rng = services/random/drivers/virtio-rng.wasm
 instance rng-3 = virtio-rng restart
     console <- kernel
@@ -30,14 +31,25 @@ instance test-egress = egress
     entropy <- rng-3
     sockets <- net-2
 run test-egress allow squire.test wrong-name.test dns 10.0.2.2:@DNS_PORT@ trust @TEST_ROOT@
+component http = services/network/http.wasm
+instance test-http = http restart
+    clock <- kernel
+    egress <- test-egress
 component fetch = apps/fetch.wasm
 instance fetch = fetch
     console <- kernel
-    egress <- test-egress
+    http <- test-http
 
 # A granted host: looked up, connected to, its certificate checked, and
 # the page fetched over TLS.
 run fetch https://squire.test:@HTTPS_PORT@/hello
+
+# A body and headers of its own, on the connection that HTTP kept from the
+# request before: the server answers with what it got.
+run fetch --post hello --header Content-Type:text/plain --header X-Test:squire https://squire.test:@HTTPS_PORT@/echo
+
+# A longer body, which goes in pieces, on the same connection.
+run fetch --post @LONG_BODY@ --header Content-Type:text/plain --header X-Test:long https://squire.test:@HTTPS_PORT@/echo
 
 # A granted name whose server has another's certificate: refused.
 run fetch https://wrong-name.test:@HTTPS_PORT@/hello

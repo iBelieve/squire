@@ -15,16 +15,19 @@ arguments back, and check that both print the same.
   options), and the file's counters (a class) and files (a resource),
   which it exports. What the host and the file print shows when each
   one drops.
-- `tasks.sq`: an async export that runs tasks, which wait on an async
-  import.
+  The tests also run `res.sq` as a package file that serves the same
+  interface in a `provide test:res/Api` block.
+- `tasks.sq`: an async export that runs tasks, which wait on async imports:
+  while one waits, the others run.
 - `uses.sq`: an app that names no world, only `use` lines: its world is
   `squire:console/app` (from `wit/console.wit`) plus what they name.
 - `twice.sq`: an app that imports one interface three times, under two
   names and as itself, and says what two of the imports are for.
 - `package.sq`: a package file that defines its contracts in Squire
   (`package`, `interface Forms`, `provide Points`, and `provide
-  test:abi/Swapper` serving another package's): the test checks the WIT
-  generated from it, then runs it both ways.
+  test:abi/Swapper` serving another package's; `interface Archive` is a
+  contract with a resource, which nothing here serves): the test checks
+  the WIT generated from it, then runs it both ways.
 - `respkg.sq`: a package file whose block defines a class and a resource,
   which become WIT resources (constructor, methods, a static function,
   lent and given): the test checks their WIT, then runs it both ways
