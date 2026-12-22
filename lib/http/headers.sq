@@ -1,0 +1,38 @@
+/// Headers ready to send, each a name and a value:
+/// `Http.post(url, body, headers: [Header.content_type(Json)])`. For one that
+/// is not here, write the pair: `("Accept", "text/html")`.
+pub record Header {}
+
+/// What a body is, for `Header.content_type`.
+pub enum ContentType {
+    Json,
+    /// A form's fields, as a browser sends them: `a=1&b=2`.
+    Form,
+    /// Plain text, in UTF-8.
+    Text,
+    /// In UTF-8.
+    Html,
+    /// Any bytes.
+    Binary,
+    /// Another, written out: `Other("image/png")`.
+    Other(Str),
+}
+
+/// The header that says what a request's body is.
+pub fn Header.content_type(kind: ContentType) -> (Str, Str) {
+    let value = match kind {
+        Json => "application/json",
+        Form => "application/x-www-form-urlencoded",
+        Text => "text/plain; charset=utf-8",
+        Html => "text/html; charset=utf-8",
+        Binary => "application/octet-stream",
+        Other(name) => name,
+    }
+    ("Content-Type", value)
+}
+
+test "a content type is a header" {
+    assert_eq(Header.content_type(Json), ("Content-Type", "application/json"))
+    assert_eq(Header.content_type(Text), ("Content-Type", "text/plain; charset=utf-8"))
+    assert_eq(Header.content_type(Other("image/png")), ("Content-Type", "image/png"))
+}

@@ -1,0 +1,32 @@
+package squire:link@0.1.0;
+
+/// What a component can ask about its own links. The kernel provides it to
+/// any component that imports it, with no link to say so: it tells nothing
+/// about anyone else.
+interface optional {
+  /// Whether something provided the component's import `name`, such as
+  /// `squire:random/entropy@0.1.0`, as this instance started. The answer is
+  /// the same for as long as it runs, so asking once is enough. If it is
+  /// false, calls of the import fail: ask before them. What is there can
+  /// still trap later, as any provider can. Always true for an import that
+  /// is not optional.
+  is-available: func(name: string) -> bool;
+
+  /// Why the component's import `name`, which `is-available` is false of, is
+  /// not there. Traps if it is.
+  why-missing: func(name: string) -> missing;
+
+  /// Why an import is not there, with a line for people.
+  variant missing {
+    /// Nothing provides it to the component: no part of the image does, or
+    /// whoever started the component gave it none.
+    no-provider,
+    /// Its provider cannot run on this machine: that lacks the device it
+    /// needs, say, or one that something it needs in turn does. Nothing is
+    /// wrong.
+    unsupported(string),
+    /// Its provider should be running, and is not: it did not start, or
+    /// trapped before the component started.
+    failed(string),
+  }
+}

@@ -733,6 +733,24 @@ pub enum Target {
     Field(At<Expr>, Rc<str>),
 }
 
+/// The static function of an interface that says whether it is there, which
+/// `available Clock` calls. No WIT name becomes it.
+pub const AVAILABLE: &str = "__available";
+
+/// The static function of an interface that says why it is not there.
+pub const WHY_MISSING: &str = "why_missing";
+
+/// The interface that `expr` asks about, if it is `available Clock`.
+pub fn asks_about(expr: &Expr) -> Option<&Rc<str>> {
+    match expr {
+        Expr::Method(receiver, name, ..) if &**name == AVAILABLE => match &receiver.node {
+            Expr::Var(interface) => Some(interface),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A function: named by a `fn` statement, or a value (`fn(x) { ... }`).
 #[derive(Debug)]
 pub struct FnDef {
@@ -750,6 +768,9 @@ pub struct FnDef {
     /// The parameters it treats alike, `symmetric(a, b)`: a call can give
     /// them in any order, so it need not name them.
     pub symmetric: Vec<Rc<str>>,
+    /// The interfaces that have to be there to call it, `requires Clock`,
+    /// each one that a `use optional` line names.
+    pub requires: Vec<At<Rc<str>>>,
     pub body: Block,
     /// The function's own source text, for `:show`.
     pub source: Rc<str>,

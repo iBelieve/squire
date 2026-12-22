@@ -6,10 +6,9 @@
 # elsewhere, no virtio devices, a screen, and firmware that cannot power it
 # off. (QEMU does not run the real firmware: it loads the files itself and
 # answers the kernel's requests for a framebuffer.) Init must follow
-# system/boot.graph to its end, with the serial driver and the services
-# that need no device running, and the timer must tick; and the screen must
-# show the same lines as the serial console. The shell needs a disk and a
-# network card so far, so it does not start.
+# system/boot.graph to its end, leaving out the drivers of the devices it
+# does not have, the shell must greet, and the timer must tick; and the
+# screen must show the same lines as the serial console.
 #
 #   tools/pi-test.sh
 #
@@ -65,7 +64,10 @@ for line in \
     "memory: 0x40000000\.\.0x80000000 \(1024 MiB\)" \
     "screen: 120 columns, 33 rows" \
     "\[pl011\] PL011 driver ready" \
-    "\[init\] started todo .*" \
+    "\[init\] left out virtio-blk: the machine has no virtio-blk" \
+    "\[init\] left out virtio-net: the machine has no virtio-net" \
+    "\[init\] left out virtio-rng: the machine has no virtio-rng" \
+    "Squire shell\. Type help for the commands\." \
     "ran [0-9]+s after init \([0-9]{3,} timer interrupts, [0-9]+ preemptions\)"; do
     # About 200 interrupts in 2 seconds; a busy host can make both more.
     grep -qxE -- "$line"$'\r?' "$log" || fail "missing from the log: $line"

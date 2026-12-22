@@ -89,7 +89,7 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
     let usage = "usage: fetch [--stream] [--post TEXT] [--header NAME:VALUE]... URL"
     var method = Get
     var body = bytes(0)
-    var headers: List<Header> = []
+    var headers: List<(Str, Str)> = []
     var url: Option<Str> = None
     var stream = false
     var at = 1
@@ -117,7 +117,7 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
             "--header" => {
                 let colon = needed(value.byte_find(":"), "{value} is no header: {usage}")?
                 let rest = value.byte_slice(start: colon + 1, end: value.byte_len())
-                headers.push(Header { name: value.byte_slice(start: 0, end: colon), value: rest.trim() })
+                headers.push((value.byte_slice(start: 0, end: colon), rest.trim()))
             }
             _ => return Err(usage)
         }

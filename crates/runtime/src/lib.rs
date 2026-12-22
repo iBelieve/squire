@@ -70,7 +70,7 @@ use core::future::Future;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use squire_link::Links;
 use squire_sched::Handle;
-use wasmtime::component::{Accessor, Component, HasSelf, Linker};
+use wasmtime::component::{Accessor, Component, ComponentType, HasSelf, Linker, Lower};
 use wasmtime::{
     Engine, ResourceLimiter, Result, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, bail,
 };
@@ -182,6 +182,10 @@ pub const WALL_CLOCK: &str = "squire:clock/wall-clock@0.1.0";
 
 /// The launcher interface, which the kernel provides.
 pub const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
+
+/// What a component can ask about its own links (`wit/link.wit`): the kernel
+/// gives it to each one that imports it.
+pub const LINK: &str = "squire:link/optional@0.1.0";
 
 /// The device interface, which the kernel provides with a device.
 pub const DEVICE: &str = "squire:hw/device@0.1.0";
@@ -370,6 +374,9 @@ struct Guest {
     /// Set when someone stops it: the next timer tick while it runs traps
     /// it.
     stop: Arc<core::sync::atomic::AtomicBool>,
+    /// Its optional imports, and why each was not there as it started, if it
+    /// was not.
+    optional: Vec<(String, Option<Missing>)>,
     /// Its launcher, if it is linked to one.
     launcher: Option<launch::Launcher>,
 }
@@ -391,6 +398,7 @@ impl Guest {
             scheduler: scheduler.clone(),
             timers: Arc::default(),
             stop: Arc::default(),
+            optional: Vec::new(),
             launcher: None,
         }
     }
@@ -477,24 +485,56 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
     }
 }
 
-/// Link the import `name` to `device`, which is in `slot` of the guest's, in
-/// `linker`: `squire:hw/device` or `squire:virtio/device`, whichever the
-/// device provides.
+/// Why an optional import is not there, as `wit/link.wit` has it.
+#[derive(Clone, Debug, PartialEq, Eq, ComponentType, Lower)]
+#[component(variant)]
+enum Missing {
+    #[component(name = "no-provider")]
+    NoProvider,
+    #[component(name = "unsupported")]
+    Unsupported(String),
+    #[component(name = "failed")]
+    Failed(String),
+}
+
+impl Guest {
+    /// Why its import `name` is not there, if it is not.
+    fn missing(&self, name: &str) -> Option<&Missing> {
+        let import = self.optional.iter().find(|(import, _)| *import == name);
+        import.and_then(|(_, missing)| missing.as_ref())
+    }
+}
+
+/// Link [`LINK`] in `linker`.
+fn link_optional(linker: &mut Linker<Guest>) -> Result<()> {
+    type Store<'a> = wasmtime::StoreContextMut<'a, Guest>;
+    let mut link = linker.instance(LINK)?;
+    link.func_wrap("is-available", |store: Store<'_>, (name,): (String,)| {
+        Ok((store.data().missing(&name).is_none(),))
+    })?;
+    link.func_wrap(
+        "why-missing",
+        |store: Store<'_>, (name,): (String,)| match store.data().missing(&name) {
+            Some(why) => Ok((why.clone(),)),
+            None => bail!("{name} is not missing"),
+        },
+    )
+}
+
+/// Link the import `name`, of `interface`, to the device in `slot` of the
+/// guest's, in `linker`: `squire:hw/device` or `squire:virtio/device`.
 fn link_to_device(
     linker: &mut Linker<Guest>,
     name: &str,
-    device: &devices::Device,
+    interface: &str,
     slot: devices::Slot,
 ) -> Result<()> {
     use capabilities::named_imports::squire::{hw, virtio};
     let linker = &mut linker.instance(name)?;
-    match device.kind {
-        devices::Kind::Registers { .. } => {
-            hw::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
-        }
-        devices::Kind::Virtio { .. } => {
-            virtio::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g)
-        }
+    match interface {
+        DEVICE => hw::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g),
+        VIRTIO_DEVICE => virtio::device::add_to_linker_instance::<_, HasSelf<_>>(linker, slot, |g| g),
+        _ => bail!("no device provides {interface}"),
     }
 }
 
