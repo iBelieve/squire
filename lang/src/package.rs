@@ -8,6 +8,7 @@
 //! package: "squire:fetch@0.1.0"
 //!
 //! library http { path: "../../lib/http" }
+//! rust "paint"
 //! ```
 //!
 //! Its files and folders are its modules, and the tree on disk is the
@@ -17,6 +18,12 @@
 //! service), and the whole package builds to one component. A library's
 //! root is `lib.sq`; it builds to nothing by itself, but is compiled into
 //! each package that uses it.
+//!
+//! A `rust` line names the folder of a Rust crate that serves an interface
+//! the package uses (`use squire:paint/Paint`), with `wit-bindgen`, and
+//! imports nothing. The image build joins the two into one component
+//! (`tools/mkimage/src/squire.rs`); nothing in the package's code says so,
+//! and without the line, the interface is an import like any other.
 //!
 //! A module's names are its own. What it marks `pub`, the other files of
 //! the package can use, by its path from the package's root:
@@ -84,6 +91,9 @@ pub struct Manifest {
     /// Each library's name in this package, its folder (from this
     /// package's) and where the manifest names it.
     pub libraries: Vec<(String, String, Pos)>,
+    /// The folder of each Rust crate joined with the package, from the
+    /// package's, and where the manifest names it.
+    pub crates: Vec<(String, Pos)>,
 }
 
 impl Manifest {
@@ -124,8 +134,26 @@ impl Manifest {
             }
             libraries.push((name.into(), path.into(), library.pos));
         }
+        let mut crates: Vec<(String, Pos)> = Vec::new();
+        for folder in file.field("rust").list() {
+            let path = folder.str();
+            if path.is_empty() || path.starts_with('/') {
+                wrong(
+                    folder.pos,
+                    "a Rust crate is a folder, by its path from this one, like \"paint\"".into(),
+                );
+            }
+            if crates.iter().any(|(known, _)| known == path) {
+                wrong(folder.pos, format!("the crate {path} is there twice"));
+            }
+            crates.push((path.into(), folder.pos));
+        }
         match package {
-            Some(package) if errors.is_empty() => Ok(Manifest { package, libraries }),
+            Some(package) if errors.is_empty() => Ok(Manifest {
+                package,
+                libraries,
+                crates,
+            }),
             _ => Err(errors),
         }
     }
@@ -1991,6 +2019,23 @@ mod load {
                 manifest: manifest.clone(),
                 libraries: BTreeMap::new(),
             });
+            for (path, pos) in &manifest.crates {
+                let folder = join(dir, path);
+                let wrong = match library {
+                    true => {
+                        "a library brings no Rust crate: one serves an interface, and a library uses none"
+                            .into()
+                    }
+                    false if !folder.join("Cargo.toml").is_file() => {
+                        format!(
+                            "there is no Rust crate in {}: it has no Cargo.toml",
+                            folder.display()
+                        )
+                    }
+                    false => continue,
+                };
+                return Err(manifest_error(*pos, wrong).show(&shown));
+            }
             self.open.push(index);
             for (name, path, pos) in &manifest.libraries {
                 let at = |why: String| Err(manifest_error(*pos, why).show(&shown));
@@ -2059,7 +2104,17 @@ mod load {
             })
         }
 
-        /// Every file it was read from.
+        /// The folder of each Rust crate that is joined with the package.
+        pub fn crates(&self) -> Vec<PathBuf> {
+            let Some(package) = self.packages.first() else {
+                return Vec::new();
+            };
+            let dir = Path::new(&self.files[0].path).parent().unwrap_or(Path::new(""));
+            let crates = package.manifest.crates.iter();
+            crates.map(|(path, _)| join(dir, path)).collect()
+        }
+
+        /// Every file it was read from (its Rust crates' are Cargo's to know).
         pub fn paths(&self) -> Vec<PathBuf> {
             let folders = self.files.iter().filter(|f| f.module.is_empty());
             let manifests = folders
@@ -2192,6 +2247,28 @@ mod tests {
             twice.contains("m:3:1: type error[data-file]: there are two libraries named a"),
             "{twice}"
         );
+    }
+
+    #[test]
+    fn rust_crates_are_folders_with_a_cargo_toml() {
+        let m = ("p/package.sqd", "package: \"test:p@0.1.0\"\nrust \"paint\"\n");
+        let cargo = ("p/paint/Cargo.toml", "");
+        let dir = folder(&[m, cargo, ("p/main.sq", "")]);
+        let crates = Source::load(&dir.0.join("p")).unwrap().crates();
+        assert_eq!(crates, [dir.0.join("p/paint")]);
+        let err = refused(&[m, ("p/main.sq", "")]);
+        assert!(
+            err.contains("p/package.sqd:2:6: type error[data-file]: there is no Rust crate in p/paint"),
+            "{err}"
+        );
+        assert!(refused(&[m, cargo, ("p/lib.sq", "")]).contains("a library brings no Rust crate"));
+        for (lines, why) in [
+            ("rust \"/paint\"", "by its path"),
+            ("rust \"a\"\nrust \"a\"", "is there twice"),
+        ] {
+            let errors = Manifest::parse(&format!("package: \"test:p@0.1.0\"\n{lines}\n"));
+            assert!(errors.unwrap_err()[0].message.contains(why), "{lines}");
+        }
     }
 
     #[test]
