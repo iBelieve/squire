@@ -877,10 +877,9 @@ first_boot() {
     has_line "[store] opened the disk (256 MiB)" || fail "expected the store to open the disk"
     has_line "Squire shell. Type help for the commands." || fail "expected the shell's greeting"
     # How long the kernel ran after init: until the test pressed the power
-    # button and the work in the background was done. The kernel counted
-    # preemptions while it ran.
-    ran=$(sed -nE 's/^ran ([0-9]+)s after init \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)$/\1/p' <<<"$serial")
-    [[ -n "$ran" ]] || fail "expected how long the kernel ran after init, with preemptions, in its last line"
+    # button and the work in the background was done.
+    ran=$(sed -nE 's/^ran ([0-9]+)s after init \([0-9]+ timer interrupts, [0-9]+ preemptions\)$/\1/p' <<<"$serial")
+    [[ -n "$ran" ]] || fail "expected how long the kernel ran after init in its last line"
     ((ran < seconds)) || fail "the kernel ran all ${seconds}s after init: the power button did not power it off"
 }
 
@@ -957,10 +956,10 @@ shell_machine() {
     # Cranelift's code, the second optimizes hello again in the background and
     # saves it through the store, and the shell waits its turn at the store: on
     # a slow CI runner, that can take more than 5 seconds. The typing presses
-    # the power button too; 60 seconds is the limit.
+    # the power button too.
     log="$log.second"
     # The same entropy devices: ts.graph's driver takes the fourth.
-    boot "test-exit-after=60 -- system/boot.graph system/tests/ts.graph" second_typist \
+    boot "test-exit-after=$seconds -- system/boot.graph system/tests/ts.graph" second_typist \
         -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device
     check_disk
     expect_in_order \
@@ -1037,6 +1036,8 @@ wasm: init failed: 2 steps failed"
     # The milestone 6 check: with init done, both spinners kept counting, each
     # printing a line about once a second, though neither ever waits. Their
     # counts only go up.
+    grep -qE "^ran [0-9]+s after init \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
+        fail "expected the kernel to count preemptions after init"
     after_init=$(sed -n '/^wasm: init failed: /,$p' <<<"$serial")
     for spinner in spinner-1 spinner-2; do
         rounds=$(sed -n "s/^\[$spinner\] [0-9]* s: \([0-9]*\) rounds\$/\1/p" <<<"$after_init")
