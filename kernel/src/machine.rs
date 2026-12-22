@@ -443,7 +443,11 @@ mod tests {
         let machine = raspberry_pi_4("serial0:115200n8");
         assert_eq!(
             machine.ram.as_slice(),
-            [0x1000..0x300_0000, 0x300_2000..0x3b40_0000, 0x4000_0000..0x8000_0000]
+            [
+                0x1000..0x300_0000,
+                0x300_2000..0x3b40_0000,
+                0x4000_0000..0x8000_0000
+            ]
         );
         assert_eq!(machine.dtb.start, 0x0800_0000);
         assert_eq!(
