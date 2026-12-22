@@ -90,3 +90,46 @@ fn parse(area: Bytes, first: Int) -> Result<List<Attribute>, Str> {
     }
     Ok(found)
 }
+
+/// For the tests: an entry for the value of `size` bytes at byte `value_at`.
+fn entry(prefix: Int, name: Str, value_at: Int, size: Int) -> Bytes {
+    let head = Head {
+        name_length: u8(name.byte_len()),
+        prefix: u8(prefix),
+        value_at: u16(value_at),
+        value_inode: 0,
+        value_length: u32(size),
+        hash: 0,
+    }
+    let made = head.to_bytes() + bytes(name)
+    made + bytes((4 - made.len() % 4) % 4)
+}
+
+/// For the tests: the part of an inode that holds `area`.
+fn inode_part(area: Bytes) -> Bytes {
+    var header = bytes(INODE_HEADER)
+    header.set_le(0, MAGIC)
+    header + area
+}
+
+test "attributes have the name their prefix gives, and their value" {
+    // Entries of 20 and 24 bytes, four zeros, and the values.
+    let area = entry(1, "tag", 48, 4) + entry(6, "capable", 52, 2) + bytes(4) + bytes("blue") + bytes("ok")
+    assert_eq(area.len(), 54)
+    assert_eq(in_inode(inode_part(area))?, [
+        Attribute { name: "user.tag", value: bytes("blue") },
+        Attribute { name: "security.capable", value: bytes("ok") },
+    ])
+}
+
+test "an inode need not have attributes, but a block of them does" {
+    assert_eq(in_inode(bytes(0))?, [])
+    assert_eq(in_inode(bytes(32))?, [])
+    assert_eq(in_block(bytes(1024)), damaged())
+}
+
+test "an attribute that is not where it says is damage" {
+    for wrong in [entry(1, "tag", 48, 100), entry(1, "tag", 200, 1), entry(9, "tag", 0, 1)] {
+        assert_eq(in_inode(inode_part(wrong + bytes(40))), damaged())
+    }
+}

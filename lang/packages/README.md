@@ -11,6 +11,4 @@ they use, and check that both print the same.
   state is in a module.
 - `geometry`: a library (`lib.sq`), which passes on what a module of its
   own defines, and uses the other one.
-- `http`: the tests of [`lib/http`](../../lib/http): what it makes of URLs
-  and of responses, whole, cut anywhere, and broken.
 - `text`: a library with a module in a folder.

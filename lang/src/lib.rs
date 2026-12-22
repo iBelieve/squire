@@ -40,6 +40,9 @@
 //! [`module`] runs it in the interpreter, the reference the compiled glue
 //! is tested against.
 //!
+//! `test "name" { ... }` blocks beside the code are its unit tests, which
+//! `squire test` runs both ways and builds leave out: see [`testing`].
+//!
 //! A program can be a folder of files, its modules, and use libraries:
 //! see [`package`]. Its records also say what a data file (`.sqd`) holds:
 //! see [`data`].
@@ -62,6 +65,7 @@ pub mod module;
 pub mod package;
 pub mod parser;
 pub mod session;
+pub mod testing;
 /// Numbers and strings as text, shared with compiled programs' runtime.
 #[path = "../rt/text.rs"]
 pub mod text;

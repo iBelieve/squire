@@ -14,3 +14,8 @@ pub fn Point.parse(text: Str) -> Point {
         _ => origin,
     }
 }
+
+test "a point is parsed, and what is none is the origin" {
+    assert_eq(Point.parse("4,5"), Point { x: 4, y: 5 })
+    assert_eq(Point.parse("4,x"), origin)
+}

@@ -5,3 +5,8 @@ pub fn digits(text: Str) -> Option<Int> {
         Err(_) => None,
     }
 }
+
+test "digits" {
+    assert_eq(digits("42"), Some(42))
+    assert_eq(digits("4x"), None)
+}
