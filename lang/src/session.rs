@@ -56,6 +56,9 @@ const HELP: &[&str] = &[
     "  var n = 0; n = 2; n += 1        a variable, which can change",
     "  fn add(a: Int, b: Int) -> Int { a + b }    a function; its last line is its result",
     "  fn first<T>(xs: List<T>) -> T { xs[0] }    a generic function",
+    "  fn wait(s: Int, tries: Int = 3) { ... }    an optional parameter: wait(5), wait(5, tries: 1)",
+    "  fn copy(from: Str, to: Str) { ... }    two of one type in a row: copy(from: a, to: b)",
+    "  fn mid(a: Int, b: Int) -> Int symmetric(a, b) { ... }    unless they can be swapped: mid(1, 2)",
     "  fn(x) { x * 2 }                 a function value",
     "  fn Point.norm(self) -> Int { self.x + self.y }    a method: p.norm()",
     "  if c { ... } else { ... }   while c { ... }   for x in xs { ... }   0..10",
@@ -86,9 +89,9 @@ const HELP: &[&str] = &[
     "  record Head le { kind: U16 at 0, id: Bytes at 2..8 }    where its fields are in Bytes (le or be):",
     "                                  Head.from_bytes(p, at)?  h.write_to(p, at)  h.to_bytes()  Head.size()",
     "  'a'  '\\n'  for c in s { ... }  c.is_ascii_digit()    Char: one character (a code point)",
-    "  s.byte_len()  s.byte_at(i)  s.byte_slice(i, j)  s.byte_find(t)    a Str's UTF-8 bytes (fast)",
-    "  s.char_len()  s.char_at(i)  s.substring(i, j)  s.find(t)    its characters (walk it)",
-    "  s.trim()  s.lines()  s.replace(a, b)  s.parse_int()  s.starts_with(t)  s.contains(t)",
+    "  s.byte_len()  s.byte_at(i)  s.byte_slice(start: i, end: j)  s.byte_find(t)    a Str's UTF-8 bytes (fast)",
+    "  s.char_len()  s.char_at(i)  s.substring(start: i, end: j)  s.find(t)    its characters (walk it)",
+    "  s.trim()  s.lines()  s.replace(from: a, to: b)  s.parse_int()  s.starts_with(t)  s.contains(t)",
     "  let b = StrBuilder(); b.push(s); b.push_char(c); b.to_str()    build a string in a loop",
     "  xs.iter().map(f).filter(g).sum()    an Iter: items one at a time, as a loop asks",
     "                                  (iter or rev on lists and ranges, s.chars(); map filter take skip",
@@ -219,7 +222,7 @@ impl Session {
                 self.checker.restore(saved_types);
                 (self.interp.globals, self.interp.types) = saved_values;
                 self.interp.start();
-                *self.interp.retired.get_mut() = doomed;
+                doomed.into_iter().for_each(|old| self.interp.retire(old));
                 let dropped = self.interp.finish();
                 out.append(self.interp.output.get_mut());
                 if let Err(e) = dropped {

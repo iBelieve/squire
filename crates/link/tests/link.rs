@@ -415,7 +415,7 @@ fn run<F: Future<Output = Result<()>> + Send + 'static>(test: impl FnOnce(Handle
 }
 
 fn engine() -> Engine {
-    Engine::new(&squire_engine::config()).unwrap()
+    Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap()
 }
 
 /// A store that lets guests run (the engine counts epochs).
@@ -429,7 +429,7 @@ fn store<T>(engine: &Engine, data: T) -> Store<T> {
 async fn provider(engine: &Engine) -> Result<Arc<Callee<()>>> {
     let component = Component::new(engine, PROVIDER)?;
     let (store, instance) = instantiate(engine, &component).await?;
-    Ok(Callee::new("provider", store, instance, &component, None))
+    Ok(Callee::new("provider", store, instance, &component, None, None))
 }
 
 /// A store with an instance of `component` in it.
@@ -481,6 +481,7 @@ async fn restarting(
         instance,
         &component,
         Some(Box::new(supervisor)),
+        None,
     );
     let (store, instance, id) = link_to(scheduler, &engine, callee, caller).await?;
     Ok((store, instance, id, restarts))
@@ -1228,7 +1229,7 @@ fn calls_of_async_functions_overlap() -> Result<()> {
         for interface in ["test:link/a", "test:link/b"] {
             let component = Component::new(&engine, async_provider(interface))?;
             let (store, instance) = instantiate(&engine, &component).await?;
-            let callee = Callee::new(interface, store, instance, &component, None);
+            let callee = Callee::new(interface, store, instance, &component, None, None);
             let id = links.add(callee.clone());
             links.link(&mut linker, &caller, interface, id, |caller: &mut Caller| {
                 &mut caller.links
@@ -1485,6 +1486,7 @@ async fn server(engine: &Engine) -> Result<Arc<Callee<()>>> {
         instance,
         &component,
         Some(Box::new(supervisor)),
+        None,
     ))
 }
 
@@ -1695,7 +1697,7 @@ fn a_callee_ends_with_its_last_holder() -> Result<()> {
         let instance = Linker::new(&engine)
             .instantiate_async(&mut provider, &component)
             .await?;
-        let server = Callee::new("server", provider, instance, &component, None);
+        let server = Callee::new("server", provider, instance, &component, None, None);
         let mut links = Links::new(scheduler.clone(), Cleanups::default());
         let id = links.add(server);
         let caller = Component::new(&engine, SERVER_CALLER)?;

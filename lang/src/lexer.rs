@@ -456,9 +456,9 @@ pub fn lex_from(source: &str, mut line: u32) -> Result<Vec<Token>, SyntaxError> 
                             i = end + 1;
                         }
                         '\\' => {
-                            let escaped =
-                                escape(bytes.get(i)).ok_or_else(|| error(at, UNKNOWN_ESCAPE.into()))?;
-                            i += 1;
+                            let (escaped, len) =
+                                escape(&source[i..]).ok_or_else(|| error(at, UNKNOWN_ESCAPE.into()))?;
+                            i += len;
                             s.push(escaped);
                         }
                         ch => s.push(ch),
@@ -485,8 +485,9 @@ pub fn lex_from(source: &str, mut line: u32) -> Result<Vec<Token>, SyntaxError> 
                 let ch = match source[i..].chars().next() {
                     Some('\\') => {
                         i += 1;
-                        let escaped = escape(bytes.get(i)).ok_or_else(|| error(at, UNKNOWN_ESCAPE.into()))?;
-                        i += 1;
+                        let (escaped, len) =
+                            escape(&source[i..]).ok_or_else(|| error(at, UNKNOWN_ESCAPE.into()))?;
+                        i += len;
                         escaped
                     }
                     Some(ch) if ch != '\'' && ch != '\n' => {
@@ -603,12 +604,12 @@ fn too_big(text: &str) -> String {
     format!("{text} is too big: integers go up to {} (a U64)", u64::MAX)
 }
 
-const UNKNOWN_ESCAPE: &str = "unknown escape (\\n, \\r, \\t, \\\", \\', \\\\ or \\0)";
+const UNKNOWN_ESCAPE: &str = "unknown escape (\\n, \\r, \\t, \\\", \\', \\\\, \\0 or \\u{200d})";
 
-/// The character an escape (the byte after a backslash) stands for, in a
-/// string or a character.
-fn escape(byte: Option<&u8>) -> Option<char> {
-    Some(match byte? {
+/// The character that an escape stands for, in a string or a character,
+/// given the text after its backslash, and the escape's length there.
+fn escape(text: &str) -> Option<(char, usize)> {
+    let ch = match text.as_bytes().first()? {
         b'n' => '\n',
         b'r' => '\r',
         b't' => '\t',
@@ -616,8 +617,18 @@ fn escape(byte: Option<&u8>) -> Option<char> {
         b'\'' => '\'',
         b'\\' => '\\',
         b'0' => '\0',
+        // `\u{200d}`: a character by its number, in hex.
+        b'u' => {
+            let (digits, _) = text.strip_prefix("u{")?.split_once('}')?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let ch = char::from_u32(u32::from_str_radix(digits, 16).ok()?)?;
+            return Some((ch, digits.len() + 3));
+        }
         _ => return None,
-    })
+    };
+    Some((ch, 1))
 }
 
 /// Where the code that starts at `start`, inside a string's braces, ends:
@@ -633,8 +644,16 @@ fn code_end(source: &str, start: usize) -> Option<usize> {
             b'{' => depth += 1,
             b'}' if depth == 0 => return Some(i),
             b'}' => depth -= 1,
-            // A character: `'}'` or `'\''`.
-            b'\'' if bytes.get(i + 1) == Some(&b'\\') => i += 3,
+            // A character: `'}'`, `'\''` or `'\u{7d}'`.
+            b'\'' if bytes.get(i + 1) == Some(&b'\\') => {
+                i += 3;
+                while !matches!(bytes.get(i), None | Some(b'\'' | b'\n')) {
+                    i += 1;
+                }
+                if bytes.get(i) != Some(&b'\'') {
+                    return None;
+                }
+            }
             b'\'' => i += source[i + 1..].chars().next().map_or(0, char::len_utf8) + 1,
             b'"' => {
                 i += 1;
@@ -663,6 +682,18 @@ mod tests {
 
     #[test]
     fn characters() {
+        assert_eq!(
+            toks("'\\u{7d}' \"\\u{1F600}\""),
+            [Tok::Char('}'), Tok::Str("😀".into()), Tok::Eof]
+        );
+        // The code in a string ends at its own brace.
+        assert!(matches!(&toks("\"{'\\u{7d}'}\"")[0], Tok::Interp(pieces) if pieces.len() == 1));
+        for bad in ["'\\u{}'", "'\\u{d800}'", "'\\u{+41}'", "'\\u41'"] {
+            assert!(
+                lex(bad).unwrap_err().to_string().contains("unknown escape"),
+                "{bad}"
+            );
+        }
         assert_eq!(
             toks("'a' '\\n' '\\'' 'é' \"{'}'}\""),
             [

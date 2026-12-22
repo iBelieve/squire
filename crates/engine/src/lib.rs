@@ -13,20 +13,16 @@
 //! Wasmtime version.
 //!
 //! What the compiler component compiles (init, drivers, services, apps) can
-//! be code of three kinds, its [`Tier`]:
+//! be code of two kinds, its [`Tier`]:
 //!
 //! - [`Tier::Baseline`]: native code from Winch, Wasmtime's single-pass
 //!   compiler. It compiles several times faster than Cranelift, and its
-//!   code runs slower than Cranelift's but far faster than Pulley. This is
-//!   what a component runs as first.
+//!   code runs slower than Cranelift's. This is what a component runs as
+//!   first.
 //! - [`Tier::Optimized`]: native code from Cranelift, Wasmtime's optimizing
 //!   compiler. The kernel recompiles components that start to this in the
 //!   background and swaps it in (the compile cache's tiers). The compiler
-//!   component itself is this too: [`compiler_config`].
-//! - [`Tier::Pulley`]: Pulley bytecode, which Wasmtime's interpreter runs.
-//!   It costs a full Cranelift compile and runs about ten times slower than
-//!   native code; it is there to compare with, and for hosts whose
-//!   architecture the compiler component has no backend for.
+//!   component itself is this too.
 //!
 //! Native code has no guard pages yet (the native code milestone): it checks
 //! the bounds of every memory access.
@@ -58,9 +54,6 @@ use wasmtime::{Collector, Config};
 /// collector out.
 pub const COLLECTOR: Collector = Collector::Copying;
 
-/// The target of Pulley bytecode.
-pub const PULLEY_TARGET: &str = "pulley64";
-
 /// The kernel's target: what native code for the device is compiled for.
 pub const DEVICE_TARGET: &str = "aarch64-unknown-none";
 
@@ -71,8 +64,6 @@ pub const WASMTIME_VERSION: &str = "52.0.0";
 /// What kind of code a component is compiled to. See the crate docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
-    /// Pulley bytecode, interpreted.
-    Pulley,
     /// Native code from Winch: quick to compile.
     Baseline,
     /// Native code from Cranelift: quick to run.
@@ -83,49 +74,38 @@ impl Tier {
     /// A name for the log.
     pub fn name(self) -> &'static str {
         match self {
-            Tier::Pulley => "Pulley",
             Tier::Baseline => "baseline (Winch)",
             Tier::Optimized => "optimized (Cranelift)",
         }
     }
 
     /// The engine configuration for code of this tier: native code for
-    /// `target`, or for the host if `None`. Pulley ignores the target.
+    /// `target`, or for the host if `None`.
     ///
     /// Winch's code reports traps by faulting (an undefined instruction
     /// where a trap is), so [`Tier::Baseline`] has signals-based traps:
-    /// the kernel hands such faults to Wasmtime. Cranelift's code and
-    /// Pulley check for traps and call into Wasmtime instead, and need
-    /// nothing from the kernel.
+    /// the kernel hands such faults to Wasmtime. Cranelift's code checks
+    /// for traps and calls into Wasmtime instead, and needs nothing from
+    /// the kernel.
     pub fn config(self, target: Option<&str>) -> wasmtime::Result<Config> {
         let mut config = shared();
         // Loads and stores of many of a GC array's bytes at once: what a
         // compiled Squire program copies its `Bytes` and strings with
-        // (`lang/rt/rt.wat`). Only Cranelift compiles them, for native code
-        // and for Pulley, and only in Squire's Wasmtime fork. Winch refuses
-        // the option, as it refuses the arrays themselves.
+        // (`lang/rt/rt.wat`). Only Cranelift compiles them, and only in
+        // Squire's Wasmtime fork. Winch refuses the option, as it refuses
+        // the arrays themselves.
         config.wasm_multibyte_array_access(self != Tier::Baseline);
-        match self {
-            Tier::Pulley => {
-                config.target(PULLEY_TARGET)?;
-            }
-            Tier::Optimized => {
-                if let Some(target) = target {
-                    config.target(target)?;
-                }
-            }
-            Tier::Baseline => {
-                if let Some(target) = target {
-                    config.target(target)?;
-                }
-                config.signals_based_traps(true);
-                // An engine with a compiler says it compiles with Winch; one
-                // without (the kernel's) says it loads Winch's code. The
-                // second needs Squire's Wasmtime fork (see the root Cargo.toml).
-                #[cfg(feature = "compiler")]
-                config.strategy(wasmtime::Strategy::Winch);
-                config.winch_callable(true);
-            }
+        if let Some(target) = target {
+            config.target(target)?;
+        }
+        if self == Tier::Baseline {
+            config.signals_based_traps(true);
+            // An engine with a compiler says it compiles with Winch; one
+            // without (the kernel's) says it loads Winch's code. The
+            // second needs Squire's Wasmtime fork (see the root Cargo.toml).
+            #[cfg(feature = "compiler")]
+            config.strategy(wasmtime::Strategy::Winch);
+            config.winch_callable(true);
         }
         Ok(config)
     }
@@ -152,21 +132,6 @@ impl Tier {
         }
         Fingerprint(self, self.config(target).ok())
     }
-}
-
-/// The engine configuration for Pulley bytecode: [`Tier::Pulley`].
-pub fn config() -> Config {
-    Tier::Pulley
-        .config(None)
-        .expect("Wasmtime was built without Pulley support")
-}
-
-/// The engine configuration that the compiler component itself runs in:
-/// native Cranelift code ([`Tier::Optimized`]) for `target`, or for the
-/// host if `None` (milestone 7: interpreting Cranelift was most of what
-/// compiling on the device cost).
-pub fn compiler_config(target: Option<&str>) -> wasmtime::Result<Config> {
-    Tier::Optimized.config(target)
 }
 
 /// The settings every tier shares.
@@ -205,9 +170,9 @@ fn shared() -> Config {
     // The kernel gives Wasmtime no virtual memory tricks yet, so linear
     // memories are plain heap allocations: no address space reservation, no
     // guard pages, explicit bounds checks, and memories that move when they
-    // grow. Pulley needs explicit bounds checks anyway. Without signals,
-    // Cranelift's native code raises traps by calling into Wasmtime rather
-    // than by faulting (Winch's cannot: see `Tier::config`).
+    // grow. Without signals, Cranelift's native code raises traps by
+    // calling into Wasmtime rather than by faulting (Winch's cannot: see
+    // `Tier::config`).
     config.signals_based_traps(false);
     config.memory_reservation(0);
     config.memory_guard_size(0);

@@ -293,7 +293,7 @@ pub fn list_concat(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
-/// `xs.slice(start, end)`: a new list (`list(xs)` copies it whole).
+/// `xs.slice(start: a, end: b)`: a new list (`list(xs)` copies it whole).
 pub fn list_slice(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, _) = list_parts(c, ty);
     helper(
@@ -1540,7 +1540,8 @@ fn helper_typed(
 
 /// The two lists of what a program owes a drop to later: fields a call
 /// replaced (dropped when it returns), and globals replaced (dropped when
-/// the program ends). Each is an array and a length, in globals.
+/// the program ends, or the call of a component's export; see `$unlent` in
+/// `rt.wat`). Each is an array and a length, in globals.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Owed {
     Deferred,
@@ -1621,6 +1622,7 @@ fn push_owed(c: &mut Compiler, kind: &'static str, arr: u32, len: u32) -> u32 {
         f.emit(I::GlobalGet(len));
         f.emit(I::LocalGet(0));
         f.emit(I::LocalGet(1));
+        f.emit(I::GlobalGet(rt::global::opened));
         f.emit(I::StructNew(rt::ty::owed));
         f.emit(I::ArraySet(rt::ty::owed_list));
         f.emit(I::GlobalGet(len));
@@ -1632,10 +1634,11 @@ fn push_owed(c: &mut Compiler, kind: &'static str, arr: u32, len: u32) -> u32 {
     .expect("a small helper compiles")
 }
 
-/// Drop what a list of what is owed holds past `mark` (an i32 parameter),
-/// cutting it back to `mark`: deferred ones the last first, retired ones
-/// in order, as the interpreter does. Returns the first failure's message
-/// (or null), for the caller to throw.
+/// Drop some of what a list of what is owed holds, as the interpreter does:
+/// of the deferred ones, those past `n` (an i32 parameter), the last first;
+/// of the retired ones, the first `n`, in order. The rest stays. Deferred
+/// ones retire instead if other calls wait, which may be lending them.
+/// Returns the first failure's message (or null), for the caller to throw.
 pub fn settle(c: &mut Compiler, which: Owed) -> u32 {
     let (arr, len) = owed_globals(c, which);
     let kind = match which {
@@ -1654,12 +1657,55 @@ pub fn settle(c: &mut Compiler, which: Owed) -> u32 {
             let end = f.local(ValType::I32);
             let owed = f.local(reference(rt::ty::owed));
             let items = f.local(reference(rt::ty::owed_list));
+            if which == Owed::Deferred {
+                f.emit(I::GlobalGet(rt::global::waiting));
+                f.open(I::If(BlockType::Empty));
+                let retire = owe(c, Owed::Retired);
+                let done = f.open(I::Block(BlockType::Empty));
+                let top = f.open(I::Loop(BlockType::Empty));
+                f.emit(I::GlobalGet(len));
+                f.emit(I::LocalGet(0));
+                f.emit(I::I32LeS);
+                f.br_if(done);
+                f.emit(I::GlobalGet(len));
+                f.emit(I::I32Const(1));
+                f.emit(I::I32Sub);
+                f.emit(I::GlobalSet(len));
+                f.emit(I::GlobalGet(arr));
+                f.emit(I::GlobalGet(len));
+                f.emit(I::ArrayGet(rt::ty::owed_list));
+                f.emit(I::LocalSet(owed));
+                for field_index in 0..2 {
+                    f.emit(I::LocalGet(owed));
+                    f.emit(I::StructGet {
+                        struct_type_index: rt::ty::owed,
+                        field_index,
+                    });
+                }
+                f.emit(I::Call(retire));
+                f.br(top);
+                f.close();
+                f.close();
+                f.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)));
+                f.emit(I::Return);
+                f.close();
+            }
             // Taken off the list first: a drop may owe more.
             f.emit(I::GlobalGet(len));
             f.emit(I::LocalSet(end));
             f.emit(I::GlobalGet(arr));
             f.emit(I::LocalSet(items));
-            f.emit(I::LocalGet(0));
+            // How many stay, from which.
+            let stay = |f: &mut FnGen| {
+                if which == Owed::Retired {
+                    f.emit(I::LocalGet(end));
+                }
+                f.emit(I::LocalGet(0));
+                if which == Owed::Retired {
+                    f.emit(I::I32Sub);
+                }
+            };
+            stay(f);
             f.emit(I::GlobalSet(len));
             // A new array for what the drops owe, holding what stays.
             f.emit(I::LocalGet(items));
@@ -1673,13 +1719,20 @@ pub fn settle(c: &mut Compiler, which: Owed) -> u32 {
             f.emit(I::GlobalGet(arr));
             f.emit(I::I32Const(0));
             f.emit(I::LocalGet(items));
-            f.emit(I::I32Const(0));
-            f.emit(I::LocalGet(0));
+            match which {
+                Owed::Deferred => f.emit(I::I32Const(0)),
+                Owed::Retired => f.emit(I::LocalGet(0)),
+            }
+            stay(f);
             f.emit(I::ArrayCopy {
                 array_type_index_dst: rt::ty::owed_list,
                 array_type_index_src: rt::ty::owed_list,
             });
             f.close();
+            if which == Owed::Retired {
+                f.emit(I::I32Const(0));
+                f.emit(I::LocalSet(end));
+            }
             let done = f.open(I::Block(BlockType::Empty));
             let top = f.open(I::Loop(BlockType::Empty));
             match which {
@@ -1696,17 +1749,16 @@ pub fn settle(c: &mut Compiler, which: Owed) -> u32 {
                     f.emit(I::LocalSet(i));
                 }
                 Owed::Retired => {
-                    // From the mark up.
-                    f.emit(I::LocalGet(0));
+                    // From the first up to the `n`th: `end` counts.
                     f.emit(I::LocalGet(end));
+                    f.emit(I::LocalGet(0));
                     f.emit(I::I32GeS);
                     f.br_if(done);
-                    f.emit(I::LocalGet(0));
-                    f.emit(I::LocalSet(i));
-                    f.emit(I::LocalGet(0));
+                    f.emit(I::LocalGet(end));
+                    f.emit(I::LocalTee(i));
                     f.emit(I::I32Const(1));
                     f.emit(I::I32Add);
-                    f.emit(I::LocalSet(0));
+                    f.emit(I::LocalSet(end));
                 }
             }
             f.emit(I::LocalGet(items));

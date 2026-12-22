@@ -1,17 +1,14 @@
 //! Runs a Squire boot image on Wasmtime.
 //!
-//! The kernel and `squire-mkimage run` (the same thing on a host, for
-//! debugging) both call [`boot`] and run the task it returns on their
-//! scheduler (`squire-sched`); only printing, the clock and idling differ,
-//! and those come from a [`Platform`].
+//! The kernel calls [`boot`] and runs the task it returns on its scheduler
+//! (`squire-sched`). It gives the runtime a console, a clock and its devices
+//! as a [`Platform`], so that this crate's tests run on a host.
 //!
 //! The boot image holds:
 //!
-//! - The compiler component, compiled on a host, twice:
-//!   [`NATIVE_COMPILER`], native aarch64 code for the kernel, and
-//!   [`PULLEY_COMPILER`], Pulley bytecode, to compare with (milestone 7).
-//!   Whichever the platform picks ([`CompilerCode`]) compiles the rest on
-//!   the device and composes components. Components run as native
+//! - The compiler component ([`COMPILER`]), compiled on a host to native
+//!   aarch64 code. It compiles the rest on the device and composes
+//!   components. Components run as native
 //!   code from Winch first, and from Cranelift once the compiler has
 //!   recompiled them in the background ([`compiler`]). What it compiles is
 //!   kept in a [`cache`] for the rest of the boot.
@@ -62,7 +59,7 @@ pub mod shared;
 mod table;
 pub mod virtio;
 
-pub use compiler::{Code, Engines};
+pub use compiler::Engines;
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -144,8 +141,7 @@ pub trait Platform: squire_sched::Clock {
     /// `squire:clock/wall-clock`.
     fn unix_time(&self) -> u64;
 
-    /// The devices that init can link drivers to. None by default (a host
-    /// has no devices to give).
+    /// The devices that init can link drivers to. None by default.
     fn devices(&self) -> &'static [&'static devices::Device] {
         &[]
     }
@@ -157,41 +153,18 @@ macro_rules! log {
 pub(crate) use log;
 
 /// Where the boot image has the compiler component as native aarch64 code.
-pub const NATIVE_COMPILER: &str = "compiler/aarch64.cwasm";
-
-/// Where the boot image has the compiler component as Pulley bytecode.
-pub const PULLEY_COMPILER: &str = "compiler/pulley.cwasm";
+pub const COMPILER: &str = "compiler/aarch64.cwasm";
 
 /// Where the boot image has the key that signs compiled components kept
 /// on disk (see [`cache::seal`]): 32 random bytes, new with every boot
 /// image. Like everything under `compiler/`, no component can read it.
 pub const CACHE_KEY: &str = "compiler/cache.key";
 
-/// The compiler component, compiled, and the engine to run it in.
-pub struct CompilerCode<'a> {
-    /// What the code is, for the log: "native aarch64", say.
-    pub kind: &'a str,
-    /// Wasmtime's output for `engine`: one of the compilers in the boot
-    /// image, say.
-    pub code: &'a [u8],
-    /// An engine for `squire_engine::compiler_config`, or for
-    /// `squire_engine::config` if `code` is Pulley bytecode.
-    pub engine: &'a Engine,
-}
-
 /// One file in the boot image.
 #[derive(Clone, Copy)]
 pub struct File<'a> {
     pub name: &'a str,
     pub data: &'a [u8],
-}
-
-/// How to run the boot image.
-pub struct Options<'a> {
-    /// Arguments for init, after its name.
-    pub args: &'a [&'a str],
-    /// What components are compiled to.
-    pub code: Code,
 }
 
 /// The console interface, which the kernel provides.
@@ -316,37 +289,36 @@ impl Drop for BackgroundTask {
     }
 }
 
-/// Load the boot image `files`, for a task that has `compiler` compile init
-/// and runs it with `options.args` after its name, on `scheduler`. Init
+/// Load the boot image `files`, for a task that has its compiler compile
+/// init and runs it with `args` after its name, on `scheduler`. Init
 /// failing or trapping is reported, and the instances it spawned keep
 /// running; only a broken boot image, or a compiler or init that will not
-/// start, is an error. Components are compiled to code of `options.code`
-/// and run in `engines`.
+/// start, is an error. Components run in `engines`.
 ///
 /// # Safety
 ///
-/// `compiler.code` is loaded as Wasmtime output for `compiler.engine`,
-/// which Wasmtime cannot fully check: it must have been made by
-/// `tools/mkimage` with this Wasmtime version and that engine's
-/// configuration. So are the components precompiled in the boot image
-/// ([`precompiled`]), for `engines.optimized`. The boot image is as
-/// trusted as the kernel.
+/// The compiler ([`COMPILER`]) and the components precompiled in the boot
+/// image ([`precompiled`]) are loaded as Wasmtime output for
+/// `engines.optimized`, which Wasmtime cannot fully check: they must have
+/// been made by `tools/mkimage` with this Wasmtime version and that
+/// engine's configuration. The boot image is as trusted as the kernel.
 pub unsafe fn boot(
     engines: Engines,
-    compiler: CompilerCode<'_>,
     platform: &'static dyn Platform,
     scheduler: Handle,
     files: &[File<'_>],
-    options: &Options<'_>,
+    args: &[&str],
 ) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
     let start = platform.now_ns();
+    let Some(compiler_file) = files.iter().find(|f| f.name == COMPILER) else {
+        bail!("the boot image has no {COMPILER}");
+    };
     // SAFETY: the caller vouches for the compiler's code (see above).
-    let compiler_component = unsafe { Component::deserialize(compiler.engine, compiler.code)? };
+    let compiler = unsafe { Component::deserialize(&engines.optimized, compiler_file.data)? };
     log!(
         platform,
-        "wasm: loaded the compiler component ({} KiB of {} code) in {} ms",
-        compiler.code.len() >> 10,
-        compiler.kind,
+        "wasm: loaded the compiler component ({} KiB of native aarch64 code) in {} ms",
+        compiler_file.data.len() >> 10,
         (platform.now_ns() - start) / 1_000_000
     );
 
@@ -363,17 +335,12 @@ pub unsafe fn boot(
         .and_then(|f| <[u8; 32]>::try_from(f.data).ok());
     let modules = shared::Modules::new(all_files);
     // SAFETY: the caller vouches for the boot image (see above).
-    let precompiled =
-        unsafe { precompiled::Precompiled::load(&engines, options.code, platform, all_files, &modules) };
-    let args: Vec<String> = options.args.iter().map(ToString::to_string).collect();
-    let code = options.code;
-    let compiler_engine = compiler.engine.clone();
+    let precompiled = unsafe { precompiled::Precompiled::load(&engines, platform, all_files, &modules) };
+    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
     Ok(async move {
         let compiler = compiler::Compiler::start(
             engines,
-            code,
-            &compiler_engine,
-            compiler_component,
+            compiler,
             platform,
             scheduler.clone(),
             compiler::FromImage {
@@ -748,7 +715,7 @@ mod tests {
         use wasmtime::{Engine, Instance, Module, Store};
 
         let budget = Budget::new(1 << 30);
-        let engine = Engine::new(&squire_engine::config()).unwrap();
+        let engine = Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         // Keeps 64 KiB arrays alive until allocating traps.
         let module = Module::new(
             &engine,

@@ -81,6 +81,9 @@ interface host {
   echo-all: func(x: all) -> all;
   echo-shape: func(x: shape) -> shape;
   /// `a + 1000` if `f`, else `a`.
+  ///
+  /// @default e = 'x'
+  /// @default f = false
   many: func(a: u8, b: f32, c: option<f64>, d: shape, e: char, f: bool) -> u32;
   echo-color: func(c: color) -> color;
   echo-char: func(c: char) -> char;
@@ -198,6 +201,18 @@ interface tasker {
   churns: async func(rounds: u32) -> u32;
   /// Fails in one of its tasks.
   fails: async func() -> u32;
+  /// Gives `names` back `after` ticks later.
+  later: async func(names: list<string>, after: u32) -> list<string>;
+  /// Lends the lamp to a task for `ticks` ticks: its name.
+  glow: async func(ticks: u32) -> string;
+  /// Puts another lamp in its place.
+  swap: func(name: string);
+  /// The same for a lamp in an object's field.
+  glow-held: async func(ticks: u32) -> string;
+  swap-held: func(name: string);
+  /// Done once `raise` is called.
+  until-raised: async func();
+  raise: func();
 }
 
 /// Async functions: tasks in an export call (`tasks.sq`).

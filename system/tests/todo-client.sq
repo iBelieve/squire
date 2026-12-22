@@ -16,7 +16,7 @@ fn show(item: Item) -> Str {
 }
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
-    for text in args.slice(1, args.len()) {
+    for text in args[1..args.len()] {
         let _ = Todos.add(text)?
     }
     let _ = Todos.finish(1)?

@@ -586,7 +586,14 @@ async fn start(recipe: Recipe, restart: bool) -> Result<(Arc<Callee<Guest>>, Out
         restart,
         restarts: Vec::new(),
     };
-    let callee = Callee::new(&name, store, instance, &component, Some(Box::new(supervisor)));
+    let callee = Callee::new(
+        &name,
+        store,
+        instance,
+        &component,
+        Some(Box::new(supervisor)),
+        Some(|guest| &mut guest.links),
+    );
     Ok((callee, Outcome::Running))
 }
 
@@ -916,7 +923,7 @@ mod tests {
 
     #[test]
     fn a_driver_can_have_two_devices() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
         let mut linker = Linker::new(&engine);
         link_to_device(&mut linker, "entropy", &RNG, Slot(0)).unwrap();
@@ -937,7 +944,7 @@ mod tests {
 
     #[test]
     fn a_device_links_only_to_an_import_for_it() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
         let imports = linkable_imports(&component);
         let link = |name: &str, device| (String::from(name), Provided::Device(device));
@@ -963,7 +970,7 @@ mod tests {
 
     #[test]
     fn a_driver_without_its_device_has_nothing_to_run_for() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
         let no_card = (String::from("card"), Provided::NoDevice("virtio-net".into()));
         let links = [(String::from("entropy"), Provided::Device(&RNG)), no_card];
@@ -995,7 +1002,7 @@ mod tests {
         optional: bool,
         provided: Provided,
     ) -> (Component, Vec<Import>, [(String, Provided); 1]) {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let id = if optional {
             r#"(external-id "optional")"#
         } else {
@@ -1013,7 +1020,7 @@ mod tests {
 
     /// The place of a driver without its device.
     fn no_driver() -> Provided {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let provider = Component::new(&engine, "(component)").unwrap();
         let why = "nic is not there: the machine has no virtio-net";
         Provided::Absent(Callee::empty("nic", &provider, why.into()))
@@ -1058,7 +1065,7 @@ mod tests {
     /// A component can ask whether an optional import is there.
     #[test]
     fn a_component_knows_what_it_can_use() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let asks = format!(
             r#"(component
                 (import "{LINK}" (instance $link
@@ -1104,7 +1111,7 @@ mod tests {
     /// start returns `start` (the body of a core function returning a
     /// pointer to its result), or of one without it.
     fn started(start: Option<&str>) -> Result<(), NotStarted> {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let wat = match start {
             Some(body) => alloc::format!(
                 r#"(component

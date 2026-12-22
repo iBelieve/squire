@@ -6,8 +6,8 @@
 use crate::abi::{AbiType, TypeDef, note_case_fields};
 use crate::ast::{Block, Holds, StmtKind, TypeBody};
 use crate::module::{
-    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, OPTIONAL, Use, field_name,
-    type_name, value_name,
+    CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, OPTIONAL, Use, field_name,
+    param_name, type_name, value_name,
 };
 use crate::package::{Calls, Source, Wrong};
 use std::collections::{HashMap, HashSet};
@@ -666,6 +666,8 @@ fn package_file_in(
         )?;
         let (mut desc, names) = describe_as(&resolve, world, source.clone(), &aliases, true)?;
         desc.defined = exports.type_names();
+        let contracts = exports.interfaces.iter().filter(|b| b.generated());
+        desc.contracts = contracts.map(|b| b.name.clone()).collect();
         cases_keep_their_fields(&program, &desc)?;
         // A provide block for another package's interface has its functions
         // and resources, no more.
@@ -878,14 +880,8 @@ pub fn componentize(
         .map_err(|e| format!("making a component: {e:#}"))
 }
 
-/// Every WIT file in `dir`, each a package, pushed once the packages it
-/// uses are in.
-pub fn load_wit(dir: &Path) -> Result<(Resolve, Vec<wit_parser::PackageId>), String> {
-    load_wits(&[dir])
-}
-
-/// Every WIT file in each of `paths`, each a folder (as [`load_wit`]) or
-/// a WIT file.
+/// Every WIT file in each of `paths`, each a folder of them or a WIT
+/// file: each is a package, pushed once the packages it uses are in.
 pub fn load_wits(paths: &[&Path]) -> Result<(Resolve, Vec<wit_parser::PackageId>), String> {
     load(paths, None)
 }
@@ -1058,6 +1054,8 @@ pub fn describe_as(
                     interface: Some(name.clone()),
                     name: "is_available".into(),
                     params: vec![AbiType::String],
+                    names: vec!["name".into()],
+                    notes: Notes::default(),
                     result: Some(AbiType::Bool),
                     kind: FuncKind::Available,
                     is_async: false,
@@ -1078,6 +1076,8 @@ pub fn describe_as(
                             interface: interface.clone(),
                             name: "drop".into(),
                             params: vec![AbiType::Borrow(t)],
+                            names: vec!["self".into()],
+                            notes: Notes::default(),
                             result: None,
                             kind: FuncKind::Drop(t),
                             is_async: false,
@@ -1123,14 +1123,29 @@ pub fn describe_as(
                         f.name
                     ));
                 }
+                let param_names: Vec<String> = f
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| match kind {
+                        FuncKind::Method(_) if i == 0 => "self".into(),
+                        _ => param_name(&p.name),
+                    })
+                    .collect();
+                let docs = f.docs.contents.as_deref().unwrap_or_default();
+                let params: Vec<AbiType> = f
+                    .params
+                    .iter()
+                    .map(|p| types.abi(&p.ty))
+                    .collect::<Result<_, _>>()?;
+                let notes =
+                    Notes::read(docs, &param_names, &params).map_err(|e| format!("{}: {e}", f.name))?;
                 let func = Func {
                     interface: interface.clone(),
                     name,
-                    params: f
-                        .params
-                        .iter()
-                        .map(|p| types.abi(&p.ty))
-                        .collect::<Result<_, _>>()?,
+                    params,
+                    names: param_names,
+                    notes,
                     result: f.result.as_ref().map(|t| types.abi(t)).transpose()?,
                     kind,
                     is_async: matches!(

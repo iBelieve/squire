@@ -170,7 +170,7 @@ fn strings() {
     agree(
         r#"
 let s = "héllo, wörld"
-print(s, s.byte_len(), s.char_at(1), s.byte_slice(1, 4), s + "!", "{s} has {s.char_len()} characters")
+print(s, s.byte_len(), s.char_at(1), s.byte_slice(start: 1, end: 4), s + "!", "{s} has {s.char_len()} characters")
 print("a,b,,c".split(","), ["x", "y", "z"].join("-"), list("añb"), str(42) + str(1.5))
 print(["quote\"d", "new\nline", "tab\t"], "a" == "a", "a" != "b", "b" > "a")
 for c in "hé!" { print(c) }
@@ -186,9 +186,9 @@ fn string_errors() {
         "print(\"abc\".byte_at(3))",
         "print(\"abc\".char_at(-1))",
         "print(\"é\".char_at(1))",
-        "print(\"é\".byte_slice(0, 1))",
+        "print(\"é\".byte_slice(start: 0, end: 1))",
         "print(\"é\".char_at_byte(1))",
-        "print(\"abc\".substring(2, 1))",
+        "print(\"abc\".substring(start: 2, end: 1))",
         "print(\"abc\".split(\"\"))",
     ] {
         let (_, error) = agree(program);
@@ -205,7 +205,7 @@ xs.push(5)
 print(xs, xs.len(), xs[0], xs.pop(), xs)
 xs[1] = 10
 xs[2] += 5
-print(xs, xs + [7], xs.sort(), xs.slice(1, 3), list(0..4), list(xs) == xs)
+print(xs, xs + [7], xs.sort(), xs.slice(start: 1, end: 3), list(0..4), list(xs) == xs)
 var ys: List<Float> = []
 ys.push(2.5)
 ys.push(-1.0)
@@ -227,7 +227,7 @@ fn list_errors() {
         "print([1, 2][2])",
         "var xs = [1]\nxs[-1] = 3",
         "var xs: List<Int> = []\nprint(xs.pop())",
-        "print([1, 2].slice(0, 3))",
+        "print([1, 2].slice(start: 0, end: 3))",
         "print((0..3)[3])",
         "assert(1 > 2, \"one is not more than two\")",
     ] {
@@ -398,10 +398,10 @@ fn both(a: Str, b: Str) -> Result<Int, Str> {
     let y = parse(b)?
     Ok(x + y)
 }
-print(both("ab", "c"), both("", "c"), both("a", ""))
+print(both(a: "ab", b: "c"), both(a: "", b: "c"), both(a: "a", b: ""))
 fn head(xs: List<Int>) -> Option<Int> { if xs.len() > 0 { Some(xs[0]) } else { None } }
 fn heads(a: List<Int>, b: List<Int>) -> Option<Int> { Some(head(a)? + head(b)?) }
-print(heads([1], [2]), heads([], [2]))
+print(heads(a: [1], b: [2]), heads(a: [], b: [2]))
 "#,
     );
 }
@@ -460,8 +460,8 @@ for op in ops {
     print(op.name, run(21))
 }
 fn fact(n: Int) -> Int {
-    fn go(k: Int, acc: Int) -> Int { if k <= 1 { acc } else { go(k - 1, acc * k) } }
-    go(n, 1)
+    fn go(k: Int, acc: Int) -> Int { if k <= 1 { acc } else { go(k: k - 1, acc: acc * k) } }
+    go(k: n, acc: 1)
 }
 print(fact(20))
 fn shadow() -> Int {
@@ -514,13 +514,15 @@ fn globals_before_their_definition_fail() {
 #[test]
 fn printing_has_the_interpreters_limits() {
     // Long text is cut at 64 KiB, quickly.
-    agree("let s = str(list(0..200000))\nprint(s.byte_len(), s.byte_slice(s.byte_len() - 10, s.byte_len()))");
     agree(
-        "let s = str((0..30000).iter().map(fn(_) { \"ü\" }).to_list())\nprint(s.char_len(), s.substring(s.char_len() - 5, s.char_len()))",
+        "let s = str(list(0..200000))\nprint(s.byte_len(), s.byte_slice(start: s.byte_len() - 10, end: s.byte_len()))",
+    );
+    agree(
+        "let s = str((0..30000).iter().map(fn(_) { \"ü\" }).to_list())\nprint(s.char_len(), s.substring(start: s.char_len() - 5, end: s.char_len()))",
     );
     // Deep records and cases are cut at depth 100.
     agree(
-        "record N { v: Int, next: Option<N> }\nvar n = N { v: 0, next: None }\nfor i in 1..150 { n = N { v: i, next: Some(n) } }\nlet s = str(n)\nprint(s.byte_len(), s.byte_slice(s.byte_len() - 40, s.byte_len()))",
+        "record N { v: Int, next: Option<N> }\nvar n = N { v: 0, next: None }\nfor i in 1..150 { n = N { v: i, next: Some(n) } }\nlet s = str(n)\nprint(s.byte_len(), s.byte_slice(start: s.byte_len() - 40, end: s.byte_len()))",
     );
 }
 
@@ -642,7 +644,7 @@ fn primes(n: Int) -> List<Int> {
     out
 }
 let ps = primes(2000)
-print(ps.len(), ps[ps.len() - 1], ps.slice(0, 10))
+print(ps.len(), ps[ps.len() - 1], ps.slice(start: 0, end: 10))
 
 // Words.
 let text = "the quick brown fox jumps over the lazy dog the end"
@@ -696,7 +698,7 @@ let sorted = xs.sort()
 print(xs.len(), sorted[0], sorted[99999], xs.iter().sum())
 var s = ""
 for i in 0..300 { s = s + str(i % 10) }
-print(s.byte_len(), s.byte_slice(290, 300))
+print(s.byte_len(), s.byte_slice(start: 290, end: 300))
 "#,
     );
 }
@@ -744,7 +746,7 @@ fn texts_share_one_function_and_one_segment() {
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 4864, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 4992, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
@@ -1118,7 +1120,7 @@ fn a_file_that_names_a_world_is_not_a_program() {
 // every WIT type both ways.
 
 /// An argument for an export: the same value for both.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Arg {
     Bool(bool),
     S8(i8),
@@ -1139,6 +1141,29 @@ enum Arg {
     Case(&'static str, Option<Box<Arg>>),
     /// What an earlier call returned.
     Prev(usize),
+    /// One of the calls of a [`TOGETHER`] step.
+    Call(&'static str, Vec<Arg>),
+}
+
+/// The step that makes calls that overlap: each starts, in order, before
+/// any that waits goes on.
+const TOGETHER: &str = "together";
+
+/// The calls a step makes.
+fn calls<'a>(name: &'static str, args: &'a [Arg]) -> Vec<(&'static str, &'a [Arg])> {
+    match name {
+        TOGETHER => {
+            let mut calls = Vec::new();
+            for arg in args {
+                let Arg::Call(name, args) = arg else {
+                    panic!("{arg:?} is no call");
+                };
+                calls.push((*name, &args[..]));
+            }
+            calls
+        }
+        name => vec![(name, args)],
+    }
 }
 
 impl Arg {
@@ -1164,6 +1189,7 @@ impl Arg {
                 held.as_ref().map(|a| Held::new(a.value(results))),
             ),
             Arg::Prev(i) => results[*i].clone(),
+            Arg::Call(..) => panic!("a call is no argument"),
         }
     }
 
@@ -1186,6 +1212,7 @@ impl Arg {
                 Val::Variant(name.to_string(), held.as_ref().map(|a| Box::new(a.val(results))))
             }
             Arg::Prev(i) => results[*i].clone(),
+            Arg::Call(..) => panic!("a call is no argument"),
         }
     }
 }
@@ -1460,24 +1487,38 @@ fn world_interpreted(source: &Source, steps: &[Step]) -> Vec<String> {
             lines.borrow_mut().push("trap".into());
             break;
         }
-        let index = desc
-            .exports
-            .iter()
-            .position(|f| f.name == name.replace('-', "_"))
-            .expect("an export");
-        let func = &desc.exports[index];
-        let args = func
-            .params
-            .iter()
-            .zip(args)
-            .map(|(ty, a)| through(&desc, ty, &a.value(&results)).expect("an argument of its type"))
-            .collect();
-        let outcome = module.call(index, args).and_then(|value| match &func.result {
-            Some(ty) => through(&desc, ty, &value).map_err(|e| format!("{}: its result: {e}", func.name)),
-            None => Ok(value),
+        let calls = calls(name, args)
+            .into_iter()
+            .map(|(name, args)| {
+                let index = desc
+                    .exports
+                    .iter()
+                    .position(|f| f.name == name.replace('-', "_"))
+                    .expect("an export");
+                let args = desc.exports[index]
+                    .params
+                    .iter()
+                    .zip(args)
+                    .map(|(ty, a)| through(&desc, ty, &a.value(&results)).expect("an argument of its type"))
+                    .collect();
+                (index, args)
+            })
+            .collect::<Vec<_>>();
+        let funcs: Vec<_> = calls.iter().map(|(index, _)| &desc.exports[*index]).collect();
+        let outcome = module.call_all(calls).and_then(|values| {
+            let lowered = values
+                .into_iter()
+                .zip(funcs)
+                .map(|(value, func)| match &func.result {
+                    Some(ty) => {
+                        through(&desc, ty, &value).map_err(|e| format!("{}: its result: {e}", func.name))
+                    }
+                    None => Ok(value),
+                });
+            lowered.collect::<Result<Vec<_>, _>>()
         });
         match outcome {
-            Ok(value) => results.push(value),
+            Ok(values) => results.extend(values),
             Err(e) => {
                 say(&e);
                 lines.borrow_mut().push("trap".into());
@@ -1665,14 +1706,29 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
             }
             break;
         }
-        let index = instance
-            .get_export_index(&mut store, api.as_ref(), name)
-            .expect("an export");
-        let func = instance.get_func(&mut store, index).expect("a function");
-        let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
-        let mut out = vec![Val::Bool(false); func.ty(&store).results().len()];
-        match ready_with(&wakers, func.call_async(&mut store, &args, &mut out)) {
-            Ok(()) => results.push(out.pop().unwrap_or(Val::Bool(false))),
+        let calls: Vec<_> = calls(name, args)
+            .into_iter()
+            .map(|(name, args)| {
+                let index = instance
+                    .get_export_index(&mut store, api.as_ref(), name)
+                    .expect("an export");
+                let func = instance.get_func(&mut store, index).expect("a function");
+                let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
+                let out = vec![Val::Bool(false); func.ty(&store).results().len()];
+                (func, args, out)
+            })
+            .collect();
+        let outcome = ready_with(&wakers, async {
+            let run = store
+                .run_concurrent(async |accessor| together(accessor, calls).await)
+                .await;
+            run.flatten()
+        });
+        match outcome {
+            Ok(outs) => results.extend(
+                outs.into_iter()
+                    .map(|mut out| out.pop().unwrap_or(Val::Bool(false))),
+            ),
             Err(_) => {
                 store.data_mut().0.push("trap".into());
                 break;
@@ -1680,6 +1736,44 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
         }
     }
     store.data().0.clone()
+}
+
+/// Make `calls`, each a function, its arguments and room for its results,
+/// so that they overlap: the results.
+async fn together<T: Send>(
+    accessor: &wasmtime::component::Accessor<T>,
+    calls: Vec<(
+        wasmtime::component::Func,
+        Vec<wasmtime::component::Val>,
+        Vec<wasmtime::component::Val>,
+    )>,
+) -> wasmtime::Result<Vec<Vec<wasmtime::component::Val>>> {
+    let mut open: Vec<_> = calls
+        .into_iter()
+        .map(|(func, args, mut out)| {
+            let call = async move { func.call_concurrent(accessor, &args, &mut out).await.map(|_| out) };
+            (Some(Box::pin(call)), Vec::new())
+        })
+        .collect();
+    std::future::poll_fn(|cx| {
+        for (call, out) in &mut open {
+            if let Some(running) = call
+                && let std::task::Poll::Ready(result) = running.as_mut().poll(cx)
+            {
+                *call = None;
+                match result {
+                    Ok(result) => *out = result,
+                    Err(e) => return std::task::Poll::Ready(Err(e)),
+                }
+            }
+        }
+        match open.iter().all(|(call, _)| call.is_none()) {
+            true => std::task::Poll::Ready(Ok(())),
+            false => std::task::Poll::Pending,
+        }
+    })
+    .await?;
+    Ok(open.into_iter().map(|(_, out)| out).collect())
 }
 
 /// What `future` gives, which waits for nothing outside but the clock of
@@ -2062,7 +2156,16 @@ interface points {
   /// A new point.
   make: func(x: s32, y: s32) -> point;
 
-  shift: func(p: point, by: s32) -> point;
+  /// Move `p` right.
+  ///
+  /// @default by = 1
+  /// @default label = Some(\"moved\")
+  shift: func(p: point, by: s32, label: option<string>) -> point;
+
+  /// How far apart.
+  ///
+  /// @symmetric p, q
+  apart: func(p: point, q: point) -> s32;
 
   names: func(xs: list<string>) -> list<string>;
 
@@ -2088,7 +2191,10 @@ interface archive {
   resource shelf {
     constructor(name: string);
     /// Put `p` on it.
-    put: func(p: point) -> result<_, string>;
+    ///
+    /// @default at = 0
+    /// @default why = \"{{new}}\"
+    put: func(p: point, at: u32, why: string) -> result<_, string>;
     /// Move what is on `other` here, and give both back as one.
     merge: func(other: borrow<shelf>, last: shelf) -> shelf;
     clear: func();
@@ -2096,9 +2202,12 @@ interface archive {
   }
 
   /// Keep `p`; whether there was room.
+  ///
+  /// @default why = None
   keep: func(p: point, why: option<string>) -> bool;
 
-  find: func(name: string) -> result<shelf, string>;
+  /// @symmetric name, or-name
+  find: func(name: string, or-name: string) -> result<shelf, string>;
 
   burn: func(shelves: list<shelf>);
 }
@@ -2118,7 +2227,7 @@ interface archive {
         &source,
         &[
             ("make", vec![S32(1), S32(2)]),
-            ("shift", vec![Prev(0), S32(5)]),
+            ("shift", vec![Prev(0), S32(5), Opt(None)]),
             ("names", vec![Strs(vec!["a", "b"])]),
             ("later", vec![U32(41)]),
             ("form-of", vec![U8(1)]),
@@ -2126,9 +2235,141 @@ interface archive {
             ("make", vec![S32(0), S32(0)]),
             ("form-of", vec![U8(2)]),
             ("area", vec![Prev(7)]),
+            ("apart", vec![Prev(1), Prev(6)]),
         ],
     );
-    assert_eq!(printed, ["made 1", "made 2"]);
+    assert_eq!(
+        printed,
+        [
+            "made 1",
+            "made 2",
+            "Point { x: 1, y: 0, label: Some(\"moved\"), use: Warm } Point { x: 1, y: 0, label: None, use: Warm } 1",
+        ]
+    );
+}
+
+/// A contract's importers know its defaults by the names WIT gives back,
+/// with every field of its records, and what its WIT says is right.
+#[test]
+fn defaults_cross_into_other_files() {
+    let (resolve, _) = world_wit();
+    let source = "package test:opts@0.1.0
+provide Opts {
+    record Deep { maxDepth: Int = 3, in: Str }
+    enum Mode { Fast, VerySlow(Deep) }
+    fn f(n: Int, maxSize: Int = 3, deep: Deep = Deep { in: \"a{{\\u{200d}\\u{202e}\" }, mode: Mode = VerySlow(Deep { in: \"b\" })) -> Str {
+        \"{n} {maxSize} {deep} {mode}\"
+    }
+    fn sub(x: U32, y: U32) -> U32 { x - y }
+}
+";
+    let file = crate::wit::package_file(source, "p.sq", resolve.clone()).unwrap();
+    crate::module::Module::check(&file.desc).unwrap();
+    let wit = file.wit.unwrap();
+    for line in [
+        "  /// @default max-size = 3\n",
+        "  /// @default deep = Deep { in: \"a{{\\u{200d}\\u{202e}\", max_depth: 3 }\n",
+        "  /// @default mode = VerySlow(Deep { in: \"b\", max_depth: 3 })\n",
+    ] {
+        assert!(wit.contains(line), "{wit}");
+    }
+    let mut resolve = resolve;
+    let package = resolve.push_str("opts.wit", &wit).unwrap();
+    let user = "use test:opts/Opts
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    print(Opts.f(1), Opts.f(2, max_size: 4), Opts.sub(x: 2, y: 1))
+    Ok(nil)
+}
+";
+    let (_, _, desc, _) = crate::wit::world_in(user, resolve.clone(), &[package]).unwrap();
+    crate::module::Module::check(&desc).unwrap();
+}
+
+/// What the documentation of a function in WIT says of its parameters, for
+/// those who call it and those who serve it.
+#[test]
+fn notes_in_wit_are_read() {
+    let check = |docs: &str, params: &str, serve: &str| {
+        let (mut resolve, _) = world_wit();
+        let wit =
+            format!("package test:far@0.1.0;\ninterface far {{\n{docs}\n  f: func({params}) -> u32;\n}}\n");
+        let package = resolve.push_str("far.wit", &wit).unwrap();
+        let source = format!("package test:pkg@0.1.0\nprovide test:far/Far {{\n    {serve}\n}}\n");
+        crate::wit::world_in(&source, resolve, &[package])
+            .and_then(|(_, _, desc, _)| crate::module::Module::check(&desc).map(|_| ()))
+            .err()
+            .unwrap_or_default()
+    };
+    let xs = "xs: list<s64>";
+    // Lines of another form are documentation, and a constant can be
+    // written in any way.
+    for (docs, params, serve) in [
+        (
+            "/// @default is described elsewhere",
+            xs,
+            "fn f(xs: List<Int>) -> U32 { u32(xs.len()) }",
+        ),
+        (
+            "/// @default the size = big",
+            xs,
+            "fn f(xs: List<Int>) -> U32 { u32(xs.len()) }",
+        ),
+        (
+            "/// @symmetric key",
+            xs,
+            "fn f(xs: List<Int>) -> U32 { u32(xs.len()) }",
+        ),
+        (
+            "/// @default xs=[1,2]",
+            xs,
+            "fn f(xs: List<Int> = [1,  2]) -> U32 { u32(xs.len()) }",
+        ),
+        ("", "x: u32, y: u32", "fn f(x: U32, _y: U32) -> U32 { x }"),
+        ("", "x: u32, y: string", "fn f(a: U32, _b: Str) -> U32 { a }"),
+        (
+            "/// @symmetric x, y",
+            "x: u32, y: u32",
+            "fn f(a: U32, b: U32) -> U32 { a + b }",
+        ),
+    ] {
+        assert_eq!(check(docs, params, serve), "", "{docs} {serve}");
+    }
+    let two = "fn f(x: U32, y: U32) -> U32 { x + y }";
+    for (docs, params, serve, error) in [
+        (
+            "",
+            "x: u32, y: u32",
+            "fn f(y: U32, x: U32) -> U32 { x - y }",
+            "the world exports Far.f with x where the file has y: calls go by the world's names",
+        ),
+        (
+            "/// @default x = 1",
+            "x: u32, y: u32",
+            two,
+            "f: y is required, so it goes before x, which has a default",
+        ),
+        (
+            "/// @default y = g()",
+            "x: u32, y: u32",
+            two,
+            "f: the default its documentation gives y is no constant",
+        ),
+        (
+            "/// @default z = 1",
+            "x: u32, y: u32",
+            two,
+            "f: its documentation names a parameter z, which it does not have",
+        ),
+        (
+            "/// @symmetric x, y",
+            "x: u32, y: string",
+            two,
+            "f: @symmetric is for parameters of one type side by side, in order: x, y are not",
+        ),
+    ] {
+        let found = check(docs, params, serve);
+        assert!(found.contains(error), "{docs} {serve}: {found}");
+    }
 }
 
 /// Contracts written in ways that are unusual, but right.
@@ -2329,6 +2570,14 @@ fn a_package_file_is_checked() {
         (
             "interface Archive {\n    fn keep(n: U32) -> Bool\n}\nprovide P {\n    fn f(n: U32) -> Str { \"{Archive.keep(n)}\" }\n}\n",
             "line 6: Archive.keep is a contract only (interface Archive): nothing here serves it",
+        ),
+        (
+            "provide test:abi/Waiter {\n    fn wait(n: U32 = 1) -> U32 { n }\n}\n",
+            "the world exports Waiter.wait, and its callers go by the world: n has no default 1 there, so leave it out",
+        ),
+        (
+            "provide P {\n    fn f(from: Str, to: Str) -> Str { from + to }\n    fn g() -> Str { P.f(\"a\", \"b\") }\n}\n",
+            "line 4: name this argument of P.f, as from: ...",
         ),
     ];
     for (body, want) in cases {
@@ -2601,7 +2850,7 @@ print(\"nowhere\")
 
 fn calls() -> U32 {
     print(\"still nowhere\")
-    u32(Host.many(u8(1), 0.0, None, Dot, 'x', true))
+    u32(Host.many(u8(1), 0.0, None, Dot, f: true))
 }
 ";
     // The world exports more: the file needs them all.
@@ -2680,10 +2929,58 @@ fn names(wasm: &[u8]) -> Vec<String> {
 }
 
 #[test]
+fn small_functions_are_compiled_in_place() {
+    let source = "class Reader { text: Str, var at: Int }\n\
+        fn Reader.peek(self, n: Int) -> U8 {\n\
+            let at = self.at + n\n\
+            if at < self.text.byte_len() { self.text.byte_at(at) } else { 0 }\n\
+        }\n\
+        fn Reader.word(self) -> Int {\n\
+            while self.peek(0).is_ascii_alphanumeric() { self.at += 1 }\n\
+            self.at\n\
+        }\n\
+        fn down(n: Int) -> Int { if n <= 0 { n } else { down(n - 1) } }\n\
+        fn value(n: Int) -> Int { n + 1 }\n\
+        print(Reader { text: \"ab1 c\", at: 0 }.word(), down(3), value(1), [1].iter().map(value).to_list())\n";
+    let wasm = super::module(source).unwrap();
+    let names = names(&wasm);
+    let has = |name: &str| {
+        names
+            .iter()
+            .any(|n| n.starts_with("func ") && n.ends_with(&format!(" {name}")))
+    };
+    // Only what has a loop, calls itself or is a value is a function.
+    assert!(has("Reader.word") && has("down") && has("value"), "{names:?}");
+    for name in ["Reader.peek", "U8.is_ascii_alphanumeric", "U8.is_ascii_digit"] {
+        assert!(!has(name), "{name} is a function: {names:?}");
+    }
+}
+
+#[test]
+fn a_function_with_big_defaults_is_not_small() {
+    let numbers = vec!["1"; 100].join(", ");
+    let source = format!(
+        "record Big {{ a: Int, xs: List<Int> = [{numbers}] }}\n\
+         record Little {{ a: Int, b: Int = 2 }}\n\
+         fn big(a: Int) -> Big {{ Big {{ a }} }}\n\
+         fn little(a: Int) -> Little {{ Little {{ a }} }}\n\
+         print(big(1).a, little(1).b)\n"
+    );
+    let names = names(&super::module(&source).unwrap());
+    let has = |name: &str| {
+        names
+            .iter()
+            .any(|n| n.starts_with("func ") && n.ends_with(&format!(" {name}")))
+    };
+    assert!(has("big") && !has("little"), "{names:?}");
+}
+
+#[test]
 fn the_module_names_what_it_defines() {
     let source = "record Point { x: Int, y: Int }
 fn norm<T>(p: Point, f: fn(Int) -> T) -> T {
-    let sum = p.x + p.y
+    var sum = p.x + p.y
+    while sum < 0 { sum += 1 }
     await f(sum)
 }
 let origin = Point { x: 0, y: 0 }
@@ -3254,7 +3551,7 @@ fn res_compiled(source: &str, steps: &[RStep]) -> Vec<String> {
             })
             .collect();
         let mut out = vec![Val::Bool(false); func.ty(&store).results().len()];
-        match func.call(&mut store, &args, &mut out) {
+        match ready_with(&Wakers::default(), func.call_async(&mut store, &args, &mut out)) {
             Ok(()) => {
                 let result = out.pop().unwrap_or(Val::Bool(false));
                 if !out.is_empty() || !matches!(result, Val::Resource(_) | Val::Bool(false)) {
@@ -3321,6 +3618,7 @@ fn res_steps() -> Vec<RStep> {
         ("drop", vec![Res(14)]),
         ("close", vec![Res(15)]),
         ("make-tally", vec![U32(1)]),
+        ("peek-later", vec![Res(19)]),
         ("drop", vec![Res(19)]),
     ]
 }
@@ -3497,6 +3795,9 @@ fn a_world_passes_resources_both_ways() {
         "close gave \"b.txt\"",
         // A tally the file made, given to the host.
         "host: tally 10 at 1",
+        // Lent for as long as the call takes.
+        "host: tally 10 + 0 = 1",
+        "peek-later gave 1",
         "host: tally 10 dropped",
     ];
     assert_eq!(printed, expected);
@@ -3639,6 +3940,138 @@ fn an_async_export_runs_its_tasks_to_the_end() {
             "soon came while the other ran",
             "churned [13107400, 13107400]",
             "ok starts",
+            "fails: error: index 0 is out of range (the length is 0)",
+            "trap",
+        ]
+    );
+}
+
+/// Calls of a component's exports run together: another goes on whenever
+/// one waits, or lets others run.
+#[test]
+fn calls_of_async_exports_overlap() {
+    use Arg::{Call, Prev, Strs, U32};
+    let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
+    let many: Vec<Arg> = [5, 2, 4, 1, 3]
+        .into_iter()
+        .map(|n| {
+            Call(
+                "later",
+                vec![Strs(["a", "b", "c", "d", "e"][..n as usize].to_vec()), U32(n)],
+            )
+        })
+        .collect();
+    let printed = worlds_agree(
+        &source,
+        &[
+            (
+                TOGETHER,
+                vec![
+                    Call("both", vec![U32(5)]),
+                    Call("both", vec![U32(10)]),
+                    // It waits for nothing, and is not held up.
+                    Call("both", vec![U32(0)]),
+                ],
+            ),
+            (
+                TOGETHER,
+                vec![Call("until-raised", vec![]), Call("raise", vec![])],
+            ),
+            (
+                TOGETHER,
+                vec![
+                    Call("glow", vec![U32(10)]),
+                    Call("swap", vec![Arg::Str("blue")]),
+                    Call("glow", vec![U32(5)]),
+                ],
+            ),
+            ("swap", vec![Arg::Str("green")]),
+            (
+                TOGETHER,
+                vec![
+                    Call("glow", vec![U32(5)]),
+                    Call("swap", vec![Arg::Str("white")]),
+                    Call("glow", vec![U32(10)]),
+                ],
+            ),
+            (
+                TOGETHER,
+                vec![
+                    Call("glow-held", vec![U32(10)]),
+                    Call("swap-held", vec![Arg::Str("new")]),
+                    Call("swap-held", vec![Arg::Str("newer")]),
+                ],
+            ),
+            ("swap-held", vec![Arg::Str("newest")]),
+            (TOGETHER, many),
+            // Each call got its own result.
+            ("later", vec![Prev(16), U32(1)]),
+            ("later", vec![Prev(17), U32(1)]),
+            (
+                TOGETHER,
+                vec![
+                    Call("both", vec![U32(20)]),
+                    Call("fails", vec![]),
+                    Call("both", vec![U32(30)]),
+                ],
+            ),
+        ],
+    );
+    assert_eq!(
+        printed,
+        [
+            "a starts",
+            "b starts",
+            "a starts",
+            "b starts",
+            "a starts",
+            "b starts",
+            "a got 0",
+            "a ends",
+            "b got 1",
+            "b ends",
+            "call 3: 0 and 1",
+            "a got 5",
+            "a ends",
+            "b got 6",
+            "b ends",
+            "call 3: 5 and 6",
+            "a got 10",
+            "a ends",
+            "b got 11",
+            "b ends",
+            "call 3: 10 and 11",
+            "raising",
+            "it is raised",
+            "red glows",
+            "blue glows",
+            "blue glowed",
+            "red glowed",
+            // Not before: until then a call lent it to a task.
+            "red is out",
+            "blue is out",
+            "green glows",
+            "white glows",
+            "green glowed",
+            // No call can lend it now, though another still waits.
+            "green is out",
+            "white glowed",
+            "old glows",
+            "old glowed",
+            "old is out",
+            "new is out",
+            "newer is out",
+            "later: [\"a\"]",
+            "later: [\"a\", \"b\"]",
+            "later: [\"a\", \"b\", \"c\"]",
+            "later: [\"a\", \"b\", \"c\", \"d\"]",
+            "later: [\"a\", \"b\", \"c\", \"d\", \"e\"]",
+            "later: [\"a\", \"b\", \"c\", \"d\", \"e\"]",
+            "later: [\"a\", \"b\"]",
+            "a starts",
+            "b starts",
+            "ok starts",
+            // It ends the calls that are not done too.
             "fails: error: index 0 is out of range (the length is 0)",
             "trap",
         ]

@@ -44,7 +44,7 @@ pub fn Conversation.enter(self, line: Str) -> Entered {
     if self.pending == "" && command == "" {
         return Show([])
     }
-    let source = gathered(self.pending, line)
+    let source = gathered(pending: self.pending, line)
     self.pending = ""
     match self.session.eval(source) {
         Ok(Incomplete) => {
@@ -74,8 +74,8 @@ fn gathered(pending: Str, line: Str) -> Str {
 }
 
 test "lines gather with newlines" {
-    assert_eq(gathered("", "[1,"), "[1,")
-    assert_eq(gathered("[1,", "2]"), "[1,\n2]")
+    assert_eq(gathered(pending: "", line: "[1,"), "[1,")
+    assert_eq(gathered(pending: "[1,", line: "2]"), "[1,\n2]")
     // An empty line ends unfinished code: the source ends in a newline.
-    assert_eq(gathered("[1,", ""), "[1,\n")
+    assert_eq(gathered(pending: "[1,", line: ""), "[1,\n")
 }

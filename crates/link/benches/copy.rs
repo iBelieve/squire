@@ -235,14 +235,14 @@ fn main() -> Result<()> {
 }
 
 async fn measure(mut links: Links<()>) -> Result<()> {
-    let engine = Engine::new(&squire_engine::config())?;
+    let engine = Engine::new(&squire_engine::Tier::Optimized.config(None)?)?;
     let provider = Component::new(&engine, provider())?;
     let mut store = Store::new(&engine, ());
     store.set_epoch_deadline(u64::MAX);
     let instance = Linker::new(&engine)
         .instantiate_async(&mut store, &provider)
         .await?;
-    let id = links.add(Callee::new("provider", store, instance, &provider, None));
+    let id = links.add(Callee::new("provider", store, instance, &provider, None, None));
 
     let caller = Component::new(&engine, caller())?;
     let mut linker = Linker::new(&engine);
