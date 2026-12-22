@@ -836,8 +836,8 @@ mod tests {
             message.ends_with("the || being true on its left on line 3 and 4 more"),
             "{message}"
         );
-        // 36 * 0.7^3 + 6: under the limit.
-        let test = "test \"t\" { assert_eq(sort_of(-1, big: false), \"less\") }\n";
+        // 36 * 0.6^3 + 6: under the limit.
+        let test = "test \"t\" {\n    assert_eq(sort_of(-1, big: false), \"less\")\n    assert_eq(sort_of(0, big: false), \"few\")\n}\n";
         assert_eq!(untested(&format!("{code}{test}")), []);
         // The code of a test is no function.
         let test = "test \"t\" { for n in 0..3 { if n == 1 || n == 2 { print(n) } else { if n == 0 && n < 1 { print(0) } } } }\n";
