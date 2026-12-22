@@ -248,7 +248,7 @@ fn with_flow(
         for (interface, names) in [
             (
                 "test:streams/flow@0.1.0",
-                &["parts", "total", "first", "more", "both", "leave"][..],
+                &["parts", "halves", "total", "first", "more", "both", "leave"][..],
             ),
             ("test:flow/answers@0.1.0", &["reply", "ask"]),
         ] {
@@ -321,6 +321,16 @@ fn a_component_writes_streams() {
     expected.extend(["part 0", "part 1", "parts is done"]);
     expected.extend(["part 0", "part 1", "parts is done", "parts is done"]);
     assert_eq!(lines, expected);
+}
+
+#[test]
+fn a_component_streams_what_it_was_passed() {
+    with_flow(async |accessor, func| {
+        let bytes = Val::List(b"hello".iter().map(|b| Val::U8(*b)).collect());
+        let stream = call(accessor, func("halves"), &[bytes]).await;
+        let (bytes, end) = take::<End>(accessor, &stream, 9, usize::MAX).await;
+        assert_eq!((&bytes[..], end), (&b"hello"[..], Some(Ok(()))));
+    });
 }
 
 #[test]

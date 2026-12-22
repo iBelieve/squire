@@ -1942,12 +1942,15 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
         return Some(Misfit::Type { want, found });
     };
     // What the world moves in, the function takes (`own`); what it lends, it
-    // borrows.
+    // borrows. What gives a Stream may keep plain values to write it from:
+    // the world passes copies.
+    let gives_stream = matches!(want.ty.erased(), Ty::Fn(_, ret, _) if matches!(&*ret, Ty::Named(n, _) if &**n == crate::check::STREAM));
     for (i, param) in func.params.iter().enumerate() {
-        let moves = !matches!(param, AbiType::Borrow(_)) && checker.affine(&desc.squire_type(param));
+        let is_borrow = matches!(param, AbiType::Borrow(_));
+        let moves = !is_borrow && checker.affine(&desc.squire_type(param));
         match (moves, global.owns.get(i).copied().unwrap_or(false)) {
             (true, false) => return Some(Misfit::Lends(i + 1)),
-            (false, true) => return Some(Misfit::Owns(i + 1)),
+            (false, true) if is_borrow || !gives_stream => return Some(Misfit::Owns(i + 1)),
             _ => {}
         }
     }

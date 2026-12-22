@@ -146,3 +146,12 @@ drop 0
 drop 100
 Ok(1)
 error: index 3 is out of range (the length is 0)
+---
+Some(Ok([0, 1]))
+error: this Stream is being read
+---
+Some(Ok(1))
+Some(Ok(2))
+---
+in
+error: this Stream is being read

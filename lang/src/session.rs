@@ -168,7 +168,10 @@ impl Session {
     /// inside lists, stay).
     fn run(&mut self, program: &Block, multiline: bool) -> Vec<String> {
         let saved_types = self.checker.save();
-        let saved_values = (self.interp.globals.borrow().clone(), self.interp.types.clone());
+        let saved_values = (
+            self.interp.globals.borrow().clone(),
+            self.interp.types.borrow().clone(),
+        );
         let shown = match self.checker.check_program(program) {
             Ok(shown) => shown,
             Err(e) if multiline => return vec![format!("type error: {e}")],
@@ -222,7 +225,7 @@ impl Session {
                 self.checker.restore(saved_types);
                 let (globals, types) = saved_values;
                 self.interp.globals.replace(globals);
-                self.interp.types = types;
+                self.interp.types.replace(types);
                 self.interp.start();
                 doomed.into_iter().for_each(|old| self.interp.retire(old));
                 let dropped = self.interp.finish();

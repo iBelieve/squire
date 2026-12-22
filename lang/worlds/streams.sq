@@ -17,6 +17,13 @@ provide Flow {
         }
     }
 
+    /// `b`, in two parts.
+    fn halves(own b: Bytes) -> Stream<Bytes, Str> {
+        let middle = b.len() / 2
+        yield b.slice(start: 0, end: middle)
+        yield b.slice(start: middle, end: b.len())
+    }
+
     /// How many bytes `s` has.
     fn total(own s: Stream<Bytes, Str>) -> Result<U32, Str> {
         var n = 0
