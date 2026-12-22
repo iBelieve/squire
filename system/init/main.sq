@@ -37,7 +37,7 @@
 // graph's last step has run, init lets go of its instances: those that were
 // spawned keep running in tasks of their own, and the rest stop.
 use squire:init/Kernel
-use @/graph/{Action, Graph, Source, Wire, parse, resolve}
+use @/graph/{Action, Graph, Source, Wire}
 
 // The graph to follow unless init's arguments name others.
 let DEFAULT_GRAPH = "system/boot.graph"
@@ -72,7 +72,7 @@ fn follow_file(path: Str, components: Components) -> Int {
 }
 
 fn read_graph(path: Str) -> Result<Graph, Str> {
-    parse(Kernel.read(path)?)
+    Graph.parse(Kernel.read(path)?)
 }
 
 // Run the steps of `graph` in order: how many failed.
@@ -206,7 +206,7 @@ fn System.start(self, name: Str, component: Component, links: List<Wire>, restar
     let imports = component.imports().map_err(fn(e) { "{why}: {e}" })?
     var linked = []
     for link in links {
-        let import_name = resolve(link.import_name, imports).map_err(fn(e) { "{why}: {e}" })?
+        let import_name = link.find_import(imports).map_err(fn(e) { "{why}: {e}" })?
         linked.push(Link { name: import_name, provider: self.provider(link)? })
     }
     let (instance, started) = match Instance.start(name, component, linked, if restart { Restart } else { Stop }) {

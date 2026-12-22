@@ -99,7 +99,7 @@ pub fn Graph.starts(self, component: Str) -> Bool {
 }
 
 /// Parse and check the graph `text`. An error says which line it is on.
-pub fn parse(text: Str) -> Result<Graph, Str> {
+pub fn Graph.parse(text: Str) -> Result<Graph, Str> {
     let reader = Reader { steps: [], components: Set(), instances: Set() }
     for (i, line) in text.lines().iter().enumerate() {
         match reader.read(i + 1, line) {
@@ -253,11 +253,11 @@ fn Reader.define_component(self, name: Str) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-/// The full name of the import `written` (as a link names it) among a
-/// component's `imports`: the same full name, or the only one whose
-/// interface is called `written` (`console` for
-/// `squire:console/console@0.1.0`).
-pub fn resolve(written: Str, imports: List<Str>) -> Result<Str, Str> {
+/// The full name of the import this links, among a component's `imports`:
+/// the same full name, or the only one whose interface is called that
+/// (`console` for `squire:console/console@0.1.0`).
+pub fn Wire.find_import(self, imports: List<Str>) -> Result<Str, Str> {
+    let written = self.import_name
     if imports.contains(written) {
         return Ok(written)
     }
@@ -277,7 +277,7 @@ fn interface_name(import_name: Str) -> Str {
 
 // The actions of the graph with these `lines`, and the line each is on.
 fn parsed(lines: List<Str>) -> Result<List<(Int, Action)>, Str> {
-    let graph = parse(lines.join("\n"))?
+    let graph = Graph.parse(lines.join("\n"))?
     Ok(graph.steps.iter().map(fn(step) { (step.line, step.action) }).to_list())
 }
 
@@ -388,7 +388,7 @@ test "malformed steps are errors" {
 }
 
 test "a graph knows which components it starts" {
-    let graph = parse([
+    let graph = Graph.parse([
         "component app = app.wasm",
         "component wasi = wasi.wasm",
         "component both = compose app wasi",
@@ -400,10 +400,11 @@ test "a graph knows which components it starts" {
 test "imports resolve by full or short name" {
     let pong = "squire:ping/pong@0.1.0"
     let imports = ["squire:console/console@0.1.0", pong, "other:ping/pong"]
-    assert_eq(resolve("console", imports), Ok(imports[0]))
-    assert_eq(resolve(pong, imports), Ok(pong))
-    assert_eq(resolve("pong", imports), Err("pong could be {pong} or other:ping/pong: use the full name"))
-    assert_eq(resolve("clock", imports), Err("it does not import clock"))
+    let find = fn(written) { Wire { import_name: written, source: FromKernel }.find_import(imports) }
+    assert_eq(find("console"), Ok(imports[0]))
+    assert_eq(find(pong), Ok(pong))
+    assert_eq(find("pong"), Err("pong could be {pong} or other:ping/pong: use the full name"))
+    assert_eq(find("clock"), Err("it does not import clock"))
 }
 
 test "links show as written" {
