@@ -27,7 +27,7 @@
 //! and the instance with it.
 
 use crate::stream::{self, Passing, Side, Streams};
-use crate::{Given, Live, Returned, Running, for_each_resource, size};
+use crate::{Cleanup, Cleanups, Given, Live, Returned, Running, for_each_resource, size};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -135,6 +135,9 @@ struct State<U: Send + 'static> {
     waiting: usize,
     /// Wakes the session, if it waits for requests.
     waker: Option<Waker>,
+    /// Counts the instance, from when nobody holds the callee until the
+    /// session has let go of it. (Dropped after `live`.)
+    closing: Option<Cleanup>,
 }
 
 enum Request<U: Send + 'static> {
@@ -219,6 +222,7 @@ impl<U: Send + 'static> Queue<U> {
                 closed: false,
                 waiting: 0,
                 waker: None,
+                closing: None,
             }),
         })
     }
@@ -316,10 +320,14 @@ impl<U: Send + 'static> Queue<U> {
         }
     }
 
-    /// Nobody holds the callee any more: end the session.
-    pub(crate) fn close(&self) {
+    /// Nobody holds the callee any more: end the session, counted in
+    /// `cleanups` until the instance is gone.
+    pub(crate) fn close(&self, cleanups: Option<&Cleanups>) {
         let mut state = self.state.lock();
         state.closed = true;
+        if state.session {
+            state.closing = cleanups.map(Cleanup::new);
+        }
         let waker = state.waker.take();
         let requests = take(&mut state.requests);
         drop(state);
@@ -374,6 +382,10 @@ async fn session<U: Send + 'static>(queue: Arc<Queue<U>>, scheduler: Handle) {
         if queue.end(streams) {
             return;
         }
+        // Whoever waits for the lock may be in a task that does not ask for
+        // it right now, and lose its turn to this one. It has to get the
+        // chance to ask, or this goes round forever.
+        squire_sched::yield_now().await;
     }
 }
 

@@ -11,7 +11,10 @@ use wasmtime::{Engine, Result, Store};
 
 /// The interface, but for `open` and `bare`, as an instance type's exports.
 const REST: &str = r#"
-    (export "take" (func async (param "s" (stream u8))))
+    (type $bytes (stream u8))
+    (export "take" (func async (param "s" (tuple (stream u8) (future (result (error string)))))))
+    (export "try" (func async (result (result $bytes (error string)))))
+    (export "long" (func async (result (tuple (stream u8) (future (result (error string)))))))
     (export "taken" (func (result u32)))
     (export "written" (func (result u32)))
     (export "words" (func async (result (stream u32))))
@@ -23,8 +26,10 @@ const PAIR: &str = "(result (tuple (stream u8) (future (result (error string))))
 /// `open` gives a stream of `total` sevens, which it writes `part` at a time
 /// after it returned, and a future that says how it went. With `how` 1, the
 /// stream fails after its first part, and with 2, the instance traps there.
-/// `bare` is the same without the future. `take` reads a stream after it
-/// returned, and `taken` says how much it got so far.
+/// `bare` is the same without the future, and `try` gives a stream that it
+/// drops at once. `take` reads a stream after it returned, and `taken` says
+/// how much it got so far, and a million more for each stream that failed.
+/// `long` gives an empty stream with a long message.
 const WRITER: &str = r#"
 (component
   (core module $libc (memory (export "mem") 3)
@@ -37,6 +42,7 @@ const WRITER: &str = r#"
   (core func $return-pair (canon task.return (result (tuple $s $f)) (memory $mem)))
   (core func $return-bare (canon task.return (result $s) (memory $mem)))
   (core func $return-words (canon task.return (result $w) (memory $mem)))
+  (core func $return-try (canon task.return (result (result $s (error string))) (memory $mem)))
   (core func $return-none (canon task.return))
   (core func $new (canon stream.new $s))
   (core func $new-words (canon stream.new $w))
@@ -44,14 +50,20 @@ const WRITER: &str = r#"
   (core func $write (canon stream.write $s (memory $mem)))
   (core func $read (canon stream.read $s (memory $mem)))
   (core func $write-end (canon future.write $f (memory $mem)))
+  (core module $alloc (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024)))
+  (core instance $alloc (instantiate $alloc))
+  (alias core export $alloc "realloc" (core func $realloc))
+  (core func $read-end (canon future.read $f (memory $mem) (realloc $realloc)))
   (core func $drop-writer (canon stream.drop-writable $s))
   (core func $drop-reader (canon stream.drop-readable $s))
   (core func $drop-end (canon future.drop-writable $f))
+  (core func $drop-read-end (canon future.drop-readable $f))
   (core module $m
     (import "" "mem" (memory 3))
     (import "" "return-pair" (func $return-pair (param i32 i32)))
     (import "" "return-bare" (func $return-bare (param i32)))
     (import "" "return-words" (func $return-words (param i32)))
+    (import "" "return-try" (func $return-try (param i32 i32 i32)))
     (import "" "return-none" (func $return-none))
     (import "" "new" (func $new (result i64)))
     (import "" "new-words" (func $new-words (result i64)))
@@ -61,7 +73,9 @@ const WRITER: &str = r#"
     (import "" "write-end" (func $write-end (param i32 i32) (result i32)))
     (import "" "drop-writer" (func $drop-writer (param i32)))
     (import "" "drop-reader" (func $drop-reader (param i32)))
+    (import "" "read-end" (func $read-end (param i32 i32) (result i32)))
     (import "" "drop-end" (func $drop-end (param i32)))
+    (import "" "drop-read-end" (func $drop-read-end (param i32)))
     (global $written (mut i32) (i32.const 0))
     (global $taken (mut i32) (i32.const 0))
     (func (export "written") (result i32) (global.get $written))
@@ -101,20 +115,44 @@ const WRITER: &str = r#"
       (call $return-bare (i32.wrap_i64 (local.get $s)))
       (call $send (call $second (local.get $s)) (local.get $total) (local.get $part) (local.get $how)))
     (func (export "words") (call $return-words (i32.wrap_i64 (call $new-words))))
-    (func (export "take") (param $s i32)
+    (func (export "try")
+      (local $s i64)
+      (local.set $s (call $new))
+      (call $return-try (i32.const 0) (i32.wrap_i64 (local.get $s)) (i32.const 0))
+      (call $drop-writer (call $second (local.get $s))))
+    (func (export "long")
+      (local $s i64) (local $f i64)
+      (local.set $s (call $new))
+      (local.set $f (call $new-end))
+      (call $return-pair (i32.wrap_i64 (local.get $s)) (i32.wrap_i64 (local.get $f)))
+      (call $drop-writer (call $second (local.get $s)))
+      (memory.fill (i32.const 65536) (i32.const 65) (i32.const 100000))
+      (i32.store8 (i32.const 0) (i32.const 1))
+      (i32.store (i32.const 4) (i32.const 65536))
+      (i32.store (i32.const 8) (i32.const 100000))
+      (drop (call $write-end (call $second (local.get $f)) (i32.const 0)))
+      (call $drop-end (call $second (local.get $f))))
+    (func (export "take") (param $s i32) (param $f i32)
       (local $r i32)
       (call $return-none)
       (loop $next
         (local.set $r (call $read (local.get $s) (i32.const 65536) (i32.const 300)))
         (global.set $taken (i32.add (global.get $taken) (i32.shr_u (local.get $r) (i32.const 4))))
         (br_if $next (i32.eqz (i32.and (local.get $r) (i32.const 15)))))
-      (call $drop-reader (local.get $s))))
+      (call $drop-reader (local.get $s))
+      (drop (call $read-end (local.get $f) (i32.const 16)))
+      (if (i32.load8_u (i32.const 16)) (then
+        (global.set $taken (i32.add (global.get $taken) (i32.const 1000000)))))
+      (call $drop-read-end (local.get $f))))
   (core instance $i (instantiate $m (with "" (instance
     (export "mem" (memory $mem))
     (export "return-pair" (func $return-pair))
     (export "return-bare" (func $return-bare))
     (export "return-words" (func $return-words))
+    (export "return-try" (func $return-try))
     (export "return-none" (func $return-none))
+    (export "read-end" (func $read-end))
+    (export "drop-read-end" (func $drop-read-end))
     (export "new" (func $new))
     (export "new-words" (func $new-words))
     (export "new-end" (func $new-end))
@@ -129,7 +167,9 @@ const WRITER: &str = r#"
   (func $bare async (param "total" u32) (param "part" u32) (param "how" u32) (result $s)
     (canon lift (core func $i "bare") async (memory $mem)))
   (func $words async (result $w) (canon lift (core func $i "words") async (memory $mem)))
-  (func $take async (param "s" $s) (canon lift (core func $i "take") async (memory $mem)))
+  (func $take async (param "s" (tuple $s $f)) (canon lift (core func $i "take") async (memory $mem)))
+  (func $try async (result (result $s (error string))) (canon lift (core func $i "try") async (memory $mem)))
+  (func $long async (result (tuple $s $f)) (canon lift (core func $i "long") async (memory $mem)))
   (func $taken (result u32) (canon lift (core func $i "taken")))
   (func $written (result u32) (canon lift (core func $i "written")))
   (instance (export "test:link/bytes")
@@ -137,6 +177,8 @@ const WRITER: &str = r#"
     (export "bare" (func $bare))
     (export "words" (func $words))
     (export "take" (func $take))
+    (export "try" (func $try))
+    (export "long" (func $long))
     (export "taken" (func $taken))
     (export "written" (func $written))))
 "#;
@@ -165,20 +207,26 @@ fn middle() -> String {
       (call $bare (local.get 0) (local.get 1) (local.get 2)))
     ;; The others are not for it to answer.
     (func (export "gives") (result i32) unreachable)
-    (func (export "takes") (param i32) unreachable))
+    (func (export "takes") (param i32 i32) unreachable))
   (core instance $i (instantiate $m (with "" (instance
     (export "open" (func $open))
     (export "bare" (func $bare))))))
   (func $open2 {OPEN} {PAIR} (canon lift (core func $i "open") (memory $mem)))
   (func $bare2 {OPEN} (result (stream u8)) (canon lift (core func $i "bare") (memory $mem)))
   (func $words async (result (stream u32)) (canon lift (core func $i "gives")))
-  (func $take async (param "s" (stream u8)) (canon lift (core func $i "takes")))
+  (func $take async (param "s" (tuple (stream u8) (future (result (error string)))))
+    (canon lift (core func $i "takes")))
+  (type $bytes (stream u8))
+  (func $try async (result (result $bytes (error string))) (canon lift (core func $i "gives") (memory $mem)))
+  (func $long async {PAIR} (canon lift (core func $i "gives") (memory $mem)))
   (func $count (result u32) (canon lift (core func $i "gives")))
   (instance (export "test:link/bytes")
     (export "open" (func $open2))
     (export "bare" (func $bare2))
     (export "words" (func $words))
     (export "take" (func $take))
+    (export "try" (func $try))
+    (export "long" (func $long))
     (export "taken" (func $count))
     (export "written" (func $count))))
 "#
@@ -189,8 +237,10 @@ fn middle() -> String {
 /// got `stop`: it returns how much. If it reached the end, `ending` is how
 /// the stream says that it went. `read-bare` is the same without that.
 /// `start` opens a stream and reads `stop` bytes, and `rest` the others.
-/// `send` writes a stream that the writer takes, `keep` opens as many as it
-/// is told, and `words` asks for a stream of words.
+/// `send` writes a stream that the writer takes, and traps before the end if
+/// `fails`. `keep` opens as many as it is told, `try` says whether it got a
+/// stream, `long` leaves how its stream ended for `ending`, and `words` asks
+/// for a stream of words.
 fn reader() -> String {
     format!(
         r#"
@@ -203,7 +253,7 @@ fn reader() -> String {
   (type $f (future (result (error string))))
   (core module $libc
     (memory (export "mem") 3)
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024)))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 65536)))
   (core instance $libc (instantiate $libc))
   (alias core export $libc "mem" (core memory $mem))
   (alias core export $libc "realloc" (core func $realloc))
@@ -211,7 +261,12 @@ fn reader() -> String {
   (core func $bare (canon lower (func $w "bare") (memory $mem)))
   (core func $take (canon lower (func $w "take")))
   (core func $words (canon lower (func $w "words")))
+  (core func $try (canon lower (func $w "try") (memory $mem) (realloc $realloc)))
+  (core func $long (canon lower (func $w "long") (memory $mem)))
   (core func $new (canon stream.new $s))
+  (core func $new-end (canon future.new $f))
+  (core func $write-end (canon future.write $f (memory $mem)))
+  (core func $drop-write-end (canon future.drop-writable $f))
   (core func $write (canon stream.write $s (memory $mem)))
   (core func $read (canon stream.read $s (memory $mem)))
   (core func $read-end (canon future.read $f (memory $mem) (realloc $realloc)))
@@ -222,7 +277,12 @@ fn reader() -> String {
     (import "" "mem" (memory 3))
     (import "" "open" (func $open (param i32 i32 i32 i32)))
     (import "" "bare" (func $bare (param i32 i32 i32) (result i32)))
-    (import "" "take" (func $take (param i32)))
+    (import "" "take" (func $take (param i32 i32)))
+    (import "" "try" (func $try (param i32)))
+    (import "" "long" (func $long (param i32)))
+    (import "" "new-end" (func $new-end (result i64)))
+    (import "" "write-end" (func $write-end (param i32 i32) (result i32)))
+    (import "" "drop-write-end" (func $drop-write-end (param i32)))
     (import "" "words" (func $words (result i32)))
     (import "" "new" (func $new (result i64)))
     (import "" "write" (func $write (param i32 i32 i32) (result i32)))
@@ -272,19 +332,31 @@ fn reader() -> String {
       (call $some (global.get $stream) (local.get $want) (local.get $stop)))
     (func (export "rest") (result i32)
       (call $some (global.get $stream) (i32.const 1000) (i32.const -1)))
-    (func (export "send") (param $left i32) (result i32)
-      (local $s i64) (local $to i32) (local $r i32) (local $sent i32)
+    (func (export "send") (param $left i32) (param $fails i32) (result i32)
+      (local $s i64) (local $f i64) (local $to i32) (local $end i32) (local $r i32) (local $sent i32)
       (local.set $s (call $new))
+      (local.set $f (call $new-end))
       (local.set $to (i32.wrap_i64 (i64.shr_u (local.get $s) (i64.const 32))))
-      (call $take (i32.wrap_i64 (local.get $s)))
+      (local.set $end (i32.wrap_i64 (i64.shr_u (local.get $f) (i64.const 32))))
+      (call $take (i32.wrap_i64 (local.get $s)) (i32.wrap_i64 (local.get $f)))
       (loop $next
         (local.set $r (call $write (local.get $to) (i32.const 65536) (local.get $left)))
         (local.set $r (i32.shr_u (local.get $r) (i32.const 4)))
         (local.set $left (i32.sub (local.get $left) (local.get $r)))
         (local.set $sent (i32.add (local.get $sent) (local.get $r)))
         (br_if $next (i32.and (i32.ne (local.get $r) (i32.const 0)) (i32.ne (local.get $left) (i32.const 0)))))
+      (if (local.get $fails) (then unreachable))
       (call $drop-writer (local.get $to))
+      (i32.store8 (i32.const 0) (i32.const 0))
+      (drop (call $write-end (local.get $end) (i32.const 0)))
+      (call $drop-write-end (local.get $end))
       (local.get $sent))
+    (func (export "try") (result i32)
+      (call $try (i32.const 0))
+      (i32.eqz (i32.load8_u (i32.const 0))))
+    (func (export "long")
+      (call $long (i32.const 0))
+      (drop (call $read-end (i32.load (i32.const 4)) (i32.const 16))))
     (func (export "keep") (param $times i32)
       (loop $next
         (drop (call $bare (i32.const 0) (i32.const 1) (i32.const 0)))
@@ -296,8 +368,13 @@ fn reader() -> String {
     (export "open" (func $open))
     (export "bare" (func $bare))
     (export "take" (func $take))
+    (export "try" (func $try))
+    (export "long" (func $long))
     (export "words" (func $words))
     (export "new" (func $new))
+    (export "new-end" (func $new-end))
+    (export "write-end" (func $write-end))
+    (export "drop-write-end" (func $drop-write-end))
     (export "write" (func $write))
     (export "read" (func $read))
     (export "read-end" (func $read-end))
@@ -312,7 +389,10 @@ fn reader() -> String {
   (func (export "rest") async (result u32) (canon lift (core func $i "rest")))
   (func (export "ending") (result (result (error string)))
     (canon lift (core func $i "ending") (memory $mem)))
-  (func (export "send") async (param "total" u32) (result u32) (canon lift (core func $i "send")))
+  (func (export "send") async (param "total" u32) (param "fails" bool) (result u32)
+    (canon lift (core func $i "send")))
+  (func (export "try") async (result bool) (canon lift (core func $i "try")))
+  (func (export "long") async (canon lift (core func $i "long")))
   (func (export "keep") async (param "times" u32) (canon lift (core func $i "keep")))
   (func (export "words") async (canon lift (core func $i "words"))))
 "#
@@ -353,6 +433,7 @@ fn run<F: Future<Output = Result<()>> + Send + 'static>(test: impl FnOnce(Handle
 /// The store data of every component here.
 struct Data {
     links: Links<Data>,
+    cleanups: Cleanups,
 }
 
 fn engine() -> Engine {
@@ -376,7 +457,8 @@ async fn instance(
 ) -> Result<(Store<Data>, Instance, Component)> {
     let component = Component::new(engine, text)?;
     let mut linker = Linker::new(engine);
-    let mut links = Links::new(scheduler.clone(), Cleanups::default());
+    let cleanups = Cleanups::default();
+    let mut links = Links::new(scheduler.clone(), cleanups.clone());
     if let Some(provider) = provider {
         let id = links.add(provider.clone());
         links.link(
@@ -387,7 +469,7 @@ async fn instance(
             |data: &mut Data| &mut data.links,
         )?;
     }
-    let mut store = Store::new(engine, Data { links });
+    let mut store = Store::new(engine, Data { links, cleanups });
     store.set_epoch_deadline(u64::MAX);
     let instance = linker.instantiate_async(&mut store, &component).await?;
     Ok((store, instance, component))
@@ -544,7 +626,10 @@ fn a_callee_reads_a_stream_after_its_call_returned() -> Result<()> {
         let engine = engine();
         let writer = callee(&scheduler, &engine, "writer", WRITER, None).await?;
         let mut reader = Reader::new(&scheduler, &engine, &writer).await?;
-        assert_eq!(reader.call::<_, (u32,)>("send", (20_000u32,)).await?.0, 20_000);
+        assert_eq!(
+            reader.call::<_, (u32,)>("send", (20_000u32, false)).await?.0,
+            20_000
+        );
         a_while().await;
         assert_eq!(ask(&writer, "taken").await?, 20_000);
         Ok(())
@@ -664,6 +749,124 @@ fn a_stream_of_something_else_fails_to_link() -> Result<()> {
             error,
             "words in test:link/bytes has a different type in the provider"
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_function_that_can_fail_says_that_there_are_too_many_streams() -> Result<()> {
+    run(async |scheduler| {
+        let engine = engine();
+        let writer = callee(&scheduler, &engine, "writer", WRITER, None).await?;
+        let mut reader = Reader::new(&scheduler, &engine, &writer).await?;
+        assert!(reader.call::<_, (bool,)>("try", ()).await?.0);
+        // (That one is still open.)
+        reader.call::<_, ()>("keep", (MAX_STREAMS as u32 - 1,)).await?;
+        assert!(!reader.call::<_, (bool,)>("try", ()).await?.0);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_caller_that_traps_does_not_fail_who_reads_its_stream() -> Result<()> {
+    run(async |scheduler| {
+        let engine = engine();
+        let writer = callee(&scheduler, &engine, "writer", WRITER, None).await?;
+        let mut reader = Reader::new(&scheduler, &engine, &writer).await?;
+        reader
+            .call::<_, (u32,)>("send", (20_000u32, true))
+            .await
+            .unwrap_err();
+        drop(reader);
+        a_while().await;
+        // It hears that this was not the end.
+        assert_eq!(ask(&writer, "taken").await?, 1_020_000);
+        assert_eq!(writer.lock().await.generation(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_function_takes_no_stream_that_cannot_say_how_it_ended() -> Result<()> {
+    run(async |scheduler| {
+        let engine = engine();
+        let bare = r#"
+(component
+  (type $s (stream u8))
+  (core func $drop (canon stream.drop-readable $s))
+  (core module $m
+    (import "" "drop" (func $drop (param i32)))
+    (func (export "take") (param i32 i32) (call $drop (local.get 1))))
+  (core instance $i (instantiate $m (with "" (instance (export "drop" (func $drop))))))
+  (func $take async (param "s" (option $s)) (canon lift (core func $i "take")))
+  (instance (export "test:link/bytes") (export "take" (func $take))))
+"#;
+        let provider = callee(&scheduler, &engine, "bare", bare, None).await?;
+        let caller = r#"
+(component (import "test:link/bytes" (instance
+  (export "take" (func async (param "s" (option (stream u8))))))))
+"#;
+        let error = instance(&scheduler, &engine, caller, Some(&provider)).await;
+        let error = error.err().expect("it does not link").to_string();
+        assert!(
+            error.starts_with("take in test:link/bytes takes a stream that cannot say how it ended"),
+            "{error}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_long_message_is_cut() -> Result<()> {
+    run(async |scheduler| {
+        let engine = engine();
+        let writer = callee(&scheduler, &engine, "writer", WRITER, None).await?;
+        let mut reader = Reader::new(&scheduler, &engine, &writer).await?;
+        reader.call::<_, ()>("long", ()).await?;
+        assert_eq!(reader.ending().await?, Err("A".repeat(16 << 10)));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_waiter_that_is_busy_gets_a_callee_with_a_stream_open() -> Result<()> {
+    run(async |scheduler| {
+        let engine = engine();
+        let writer = callee(&scheduler, &engine, "writer", WRITER, None).await?;
+        let mut reader = Reader::new(&scheduler, &engine, &writer).await?;
+        assert_eq!(reader.read("start", (10_000, 1000, 0, 500, 500)).await?, 500);
+        a_while().await;
+        let mut lock = std::pin::pin!(writer.lock_owned());
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(lock.as_mut().poll(cx).is_ready()));
+        assert!(!first.await);
+        // It does something else for a while, and does not ask again.
+        a_while().await;
+        drop(lock.await);
+        assert_eq!(reader.call::<_, (u32,)>("rest", ()).await?.0, 9500);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_callee_that_starts_and_ends_with_a_stream_open() -> Result<()> {
+    run(async |scheduler| {
+        let engine = engine();
+        let writer = callee(&scheduler, &engine, "writer", WRITER, None).await?;
+        let (store, instance, component) = instance(&scheduler, &engine, &reader(), Some(&writer)).await?;
+        let mut reader = Reader { store, instance };
+        assert_eq!(reader.read("start", (10_000, 1000, 0, 500, 500)).await?, 500);
+        let Reader { store, instance } = reader;
+        let cleanups = store.data().cleanups.clone();
+        let links = Some((|data| &mut data.links) as squire_link::GetLinks<Data>);
+        let reader = Callee::new("reader", store, instance, &component, None, links);
+        a_while().await;
+        // Its event loop runs.
+        assert!(reader.try_lock().is_err());
+        // Whoever starts another in its place can wait until it is gone.
+        drop(reader);
+        assert_eq!(cleanups.pending(), 1);
+        a_while().await;
+        assert_eq!(cleanups.pending(), 0);
         Ok(())
     })
 }

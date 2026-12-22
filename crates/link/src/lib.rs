@@ -54,7 +54,8 @@
 //!
 //! A `stream<u8>`, and the future that says how it ended, belong to one store
 //! too: the kernel passes the bytes on, a part at a time, as the reader asks
-//! for them (see `stream.rs`).
+//! for them (see `stream.rs`). A function can only take a stream together
+//! with such a future.
 //!
 //! Types are checked when linking: every function the caller imports must
 //! have the same type in the callee, down to whether each resource is owned
@@ -111,6 +112,8 @@ pub struct Callee<U: Send + 'static> {
     /// Its resource types as its component's types name them (in its
     /// functions' types), each with its number.
     resource_types: Vec<(ResourceType, usize)>,
+    /// Where its instance counts while it ends, if it has links.
+    cleanups: Option<Cleanups>,
 }
 
 /// A function or resource that a callee exports.
@@ -186,7 +189,7 @@ impl<U: Send + 'static> Drop for Callee<U> {
     /// they held it.
     fn drop(&mut self) {
         if let Some(queue) = &self.queue {
-            queue.close();
+            queue.close(self.cleanups.as_ref());
         }
     }
 }
@@ -262,7 +265,7 @@ impl<U: Send + 'static> Callee<U> {
             .any(|(_, export)| matches!(export, Export::Func(_, ty) if ty.async_()));
         let serves = has_async || passes_streams(component);
         let live = |queue| {
-            let mut live = Live {
+            let live = Live {
                 name: name.into(),
                 running: None,
                 stopped: String::new(),
@@ -274,7 +277,6 @@ impl<U: Send + 'static> Callee<U> {
                 links,
                 queue,
             };
-            live.start(store, instance, resources);
             Arc::new(squire_sched::Mutex::new(live))
         };
         let (live, queue) = if serves {
@@ -283,11 +285,18 @@ impl<U: Send + 'static> Callee<U> {
         } else {
             (live(Weak::new()), None)
         };
+        let cleanups = links.map(|links| links(store.data_mut()).cleanups.clone());
+        // (Not before there is a queue: streams that are open already need a
+        // session.)
+        live.try_lock()
+            .expect("nobody else has it yet")
+            .start(store, instance, resources);
         Arc::new(Callee {
             queue,
             live,
             exports,
             resource_types,
+            cleanups,
         })
     }
 
@@ -590,6 +599,9 @@ impl<U: Send + 'static> Drop for Links<U> {
     /// is a task of its own. Errors are ignored: a callee that traps there
     /// is handled as any trap, and the caller is gone.
     fn drop(&mut self) {
+        // The store goes, maybe in the middle of what it writes. (The data
+        // goes first, and if it is a callee's, that said more already.)
+        self.streams.fail("its writer was stopped");
         for provider in &mut self.providers {
             let resources: Vec<Held> = provider.handles.drain().collect();
             if resources.is_empty() {
@@ -615,6 +627,16 @@ async fn drop_resource<U: Send + 'static>(callee: &Arc<Callee<U>>, scheduler: &H
     let Held {
         resource, generation, ..
     } = held;
+    discard(callee, scheduler, resource, generation).await;
+}
+
+/// Drop `resource`, of the instance `generation` of `callee`.
+async fn discard<U: Send + 'static>(
+    callee: &Arc<Callee<U>>,
+    scheduler: &Handle,
+    resource: ResourceAny,
+    generation: u64,
+) {
     match &callee.queue {
         Some(queue) => queue.drop_resource(scheduler, resource, generation).await,
         None => callee.lock().await.drop_resource(resource, generation).await,
@@ -757,6 +779,12 @@ impl<U: Send + 'static> Links<U> {
                     if !same_func_type(&ty, func_ty, &same_resource) {
                         bail!("{name} in {interface} has a different type in the provider");
                     }
+                    if ty.params().any(|(_, ty)| holds_bare_stream(&ty)) {
+                        bail!(
+                            "{name} in {interface} takes a stream that cannot say how it ended: \
+                             links pass those in a tuple<stream<u8>, future<result<_, string>>>"
+                        );
+                    }
                     let error = ErrorResult::of(&ty);
                     if ty.async_() {
                         linker.func_new_concurrent(name, move |caller, _, params, results| {
@@ -854,9 +882,22 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         let callee = links.providers[provider_id.0].callee.clone();
         let (scheduler, streams) = (links.scheduler.clone(), links.streams.clone());
         // (Dropped if the call fails: their writers find the reader gone.)
-        let passing = stream::take_out(store, &mut params, &streams, Side::Caller)?;
+        let passing = stream::take_out(store, &mut params, &streams, Side::Caller);
         Result::<_>::Ok((callee, scheduler, streams, passing))
     })?;
+    let passing = match passing {
+        Ok(passing) => passing,
+        Err(e) => {
+            // The caller gave these up.
+            let given = caller.with(|mut store| {
+                get(store.data_mut()).providers[provider_id.0].give(&stand_ins, &mut params)
+            })?;
+            for given in given.iter().filter(|given| given.owned) {
+                discard(&callee, &scheduler, given.resource, given.generation).await;
+            }
+            return fail(error, results, format!("{}", e.root_cause()));
+        }
+    };
 
     // Swap the stand-ins for the provider's resources, and call it.
     let returned = if let Some(queue) = &callee.queue {
@@ -912,6 +953,17 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         types,
         passing,
     } = returned;
+    if let Err(e) = caller.with(|store| stream::give(store, &mut values, passing, &streams, Side::Caller)) {
+        let mut resources = Vec::new();
+        for_each_resource(&mut values, &mut |resource| {
+            resources.push(*resource);
+            Ok(())
+        })?;
+        for resource in resources {
+            discard(&callee, &scheduler, resource, generation).await;
+        }
+        return fail(error, results, format!("{}", e.root_cause()));
+    }
     caller.with(|mut store| {
         let mut stand_ins = Vec::new();
         let provider = &mut get(store.data_mut()).providers[provider_id.0];
@@ -933,8 +985,7 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
             let stand_in = stand_ins.next().expect("one handle per resource");
             *resource = stand_in.try_into_resource_any(&mut store)?;
             Ok(())
-        })?;
-        stream::give(store, &mut values, passing, &streams, Side::Caller)
+        })
     })?;
     for (result, value) in results.iter_mut().zip(values) {
         *result = value;
@@ -1096,6 +1147,35 @@ fn passes_streams(component: &Component) -> bool {
             _ => false,
         })
     })
+}
+
+/// Whether values of type `ty` can hold a stream that is not in a tuple with
+/// a future only (see [`for_each_handle`]).
+fn holds_bare_stream(ty: &Type) -> bool {
+    match ty {
+        Type::Stream(_) => true,
+        Type::Tuple(tuple) => {
+            let mut types = tuple.types();
+            let pair = matches!(
+                (types.next(), types.next(), types.next()),
+                (Some(Type::Stream(_)), Some(Type::Future(_)), None)
+            );
+            !pair && tuple.types().any(|ty| holds_bare_stream(&ty))
+        }
+        Type::List(list) => holds_bare_stream(&list.ty()),
+        Type::FixedLengthList(list) => holds_bare_stream(&list.ty()),
+        Type::Map(map) => holds_bare_stream(&map.key()) || holds_bare_stream(&map.value()),
+        Type::Record(record) => record.fields().any(|field| holds_bare_stream(&field.ty)),
+        Type::Variant(variant) => variant
+            .cases()
+            .any(|case| case.ty.is_some_and(|ty| holds_bare_stream(&ty))),
+        Type::Option(option) => holds_bare_stream(&option.ty()),
+        Type::Result(result) => [result.ok(), result.err()]
+            .iter()
+            .flatten()
+            .any(holds_bare_stream),
+        _ => false,
+    }
 }
 
 /// Whether values of type `ty` can hold values tied to a store, or if

@@ -14,11 +14,16 @@
 //!   must not take that for the end. The usual shape of a stream that can
 //!   fail is `tuple<stream<u8>, future<result<_, string>>>` (as in WASI
 //!   0.3): the bytes stop there, and the future says what happened. A
-//!   stream without one fails its reader instead, as a call does whose
-//!   function has no error to return.
+//!   stream that a function returns otherwise fails its reader instead, as a
+//!   call does whose function has no error to return. One that a function
+//!   takes must not: a caller could fail the component that others use too.
+//!   So those are only linked in such a tuple.
 //!
 //! A stream that a component passes on as it got it does not go through that
-//! component: its relay moves, and the component can go.
+//! component: its relay moves. The future beside it does, since Wasmtime
+//! has no way to take its relay back (as `try_into` does for streams). So a
+//! component that goes before the future was read fails that, though all the
+//! bytes may arrive.
 //!
 //! Bytes only move while Wasmtime runs the event loops of both stores. A
 //! caller runs its own. For a callee, the ends of streams in its store are
@@ -46,6 +51,10 @@ pub const MAX_STREAMS: usize = 1024;
 
 /// The most bytes a relay takes at a time.
 const MAX_PART: usize = 64 << 10;
+
+/// The most bytes a relay takes of the message that a stream ended with: the
+/// rest is cut off.
+const MAX_MESSAGE: usize = 16 << 10;
 
 /// The ends of streams (and futures) that are open in one store: those that
 /// its links hold there for the other side.
@@ -176,6 +185,23 @@ pub(crate) struct Bytes {
     part: Vec<u8>,
     /// How many the reader waits for.
     wanted: usize,
+}
+
+/// A future's value on its way.
+pub(crate) struct Value<T> {
+    value: Option<T>,
+    /// Whether the reader waits for it. It stays with the writer until then,
+    /// so that it counts for [`MAX_STREAMS`].
+    wanted: bool,
+}
+
+impl<T> Default for Value<T> {
+    fn default() -> Self {
+        Value {
+            value: None,
+            wanted: false,
+        }
+    }
 }
 
 /// A [`Relay`] of anything.
@@ -363,11 +389,24 @@ impl<D: 'static> StreamProducer<D> for ToReader<Bytes> {
 trait Ending: Lift + Lower + Send + Sync + 'static {
     /// The writer is gone without one.
     fn failed(message: &str) -> Self;
+
+    /// The value, with no message longer than [`MAX_MESSAGE`].
+    fn cut(self) -> Self;
 }
 
 impl Ending for Result<(), String> {
     fn failed(message: &str) -> Self {
         Err(message.into())
+    }
+
+    fn cut(self) -> Self {
+        self.map_err(|mut message| {
+            if message.len() > MAX_MESSAGE {
+                message.truncate(message.floor_char_boundary(MAX_MESSAGE));
+                message.shrink_to_fit();
+            }
+            message
+        })
     }
 }
 
@@ -375,28 +414,43 @@ impl Ending for Result<(), ()> {
     fn failed(_: &str) -> Self {
         Err(())
     }
+
+    fn cut(self) -> Self {
+        self
+    }
 }
 
-impl<D: 'static, T: Ending> FutureConsumer<D> for FromWriter<Option<T>> {
+impl<D: 'static, T: Ending> FutureConsumer<D> for FromWriter<Value<T>> {
     type Item = T;
 
     fn poll_consume(
         self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
         store: StoreContextMut<D>,
         mut source: Source<'_, T>,
-        _: bool,
+        finish: bool,
     ) -> Poll<Result<()>> {
-        // One small value: no need for the writer to wait for the reader.
+        let mut state = self.relay.0.lock();
+        // (With the reader gone, it is taken for nobody.)
+        if !state.item.wanted && !state.reader_gone {
+            if finish {
+                return Poll::Ready(Ok(()));
+            }
+            state.writer = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        drop(state);
         let mut value = None;
         source.read(store, &mut value)?;
-        self.relay
-            .change(|state| state.item = value, |state| &mut state.reader);
+        self.relay.change(
+            |state| state.item.value = value.map(T::cut),
+            |state| &mut state.reader,
+        );
         Poll::Ready(Ok(()))
     }
 }
 
-impl<D: 'static, T: Ending> FutureProducer<D> for ToReader<Option<T>> {
+impl<D: 'static, T: Ending> FutureProducer<D> for ToReader<Value<T>> {
     type Item = T;
 
     fn poll_produce(
@@ -406,7 +460,7 @@ impl<D: 'static, T: Ending> FutureProducer<D> for ToReader<Option<T>> {
         finish: bool,
     ) -> Poll<Result<Option<T>>> {
         let mut state = self.reading.0.0.lock();
-        if let Some(value) = state.item.take() {
+        if let Some(value) = state.item.value.take() {
             return Poll::Ready(Ok(Some(value)));
         }
         if state.writer_gone {
@@ -414,9 +468,16 @@ impl<D: 'static, T: Ending> FutureProducer<D> for ToReader<Option<T>> {
             return Poll::Ready(Ok(Some(T::failed(message))));
         }
         if finish {
+            state.item.wanted = false;
             return Poll::Ready(Ok(None));
         }
+        state.item.wanted = true;
         state.reader = Some(cx.waker().clone());
+        let waker = state.writer.take();
+        drop(state);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
         Poll::Pending
     }
 }
@@ -425,8 +486,8 @@ impl<D: 'static, T: Ending> FutureProducer<D> for ToReader<Option<T>> {
 /// its reader gone if it is dropped.
 pub(crate) enum Passing {
     Bytes(Reading<Bytes>),
-    Ending(Reading<Option<Result<(), String>>>),
-    EmptyEnding(Reading<Option<Result<(), ()>>>),
+    Ending(Reading<Value<Result<(), String>>>),
+    EmptyEnding(Reading<Value<Result<(), ()>>>),
 }
 
 /// Take the streams and futures in `values`, in order, out of their writer's
@@ -580,7 +641,7 @@ fn give_one<T: 'static>(
 
 fn give_future<T: 'static, E: Ending>(
     store: &mut StoreContextMut<'_, T>,
-    reading: Reading<Option<E>>,
+    reading: Reading<Value<E>>,
     end: End,
 ) -> Result<Val> {
     let reader = FutureReader::new(
