@@ -2575,10 +2575,58 @@ fn names(wasm: &[u8]) -> Vec<String> {
 }
 
 #[test]
+fn small_functions_are_compiled_in_place() {
+    let source = "class Reader { text: Str, var at: Int }\n\
+        fn Reader.peek(self, n: Int) -> U8 {\n\
+            let at = self.at + n\n\
+            if at < self.text.byte_len() { self.text.byte_at(at) } else { 0 }\n\
+        }\n\
+        fn Reader.word(self) -> Int {\n\
+            while self.peek(0).is_ascii_alphanumeric() { self.at += 1 }\n\
+            self.at\n\
+        }\n\
+        fn down(n: Int) -> Int { if n <= 0 { n } else { down(n - 1) } }\n\
+        fn value(n: Int) -> Int { n + 1 }\n\
+        print(Reader { text: \"ab1 c\", at: 0 }.word(), down(3), value(1), [1].iter().map(value).to_list())\n";
+    let wasm = super::module(source).unwrap();
+    let names = names(&wasm);
+    let has = |name: &str| {
+        names
+            .iter()
+            .any(|n| n.starts_with("func ") && n.ends_with(&format!(" {name}")))
+    };
+    // Only what has a loop, calls itself or is a value is a function.
+    assert!(has("Reader.word") && has("down") && has("value"), "{names:?}");
+    for name in ["Reader.peek", "U8.is_ascii_alphanumeric", "U8.is_ascii_digit"] {
+        assert!(!has(name), "{name} is a function: {names:?}");
+    }
+}
+
+#[test]
+fn a_function_with_big_defaults_is_not_small() {
+    let numbers = vec!["1"; 100].join(", ");
+    let source = format!(
+        "record Big {{ a: Int, xs: List<Int> = [{numbers}] }}\n\
+         record Little {{ a: Int, b: Int = 2 }}\n\
+         fn big(a: Int) -> Big {{ Big {{ a }} }}\n\
+         fn little(a: Int) -> Little {{ Little {{ a }} }}\n\
+         print(big(1).a, little(1).b)\n"
+    );
+    let names = names(&super::module(&source).unwrap());
+    let has = |name: &str| {
+        names
+            .iter()
+            .any(|n| n.starts_with("func ") && n.ends_with(&format!(" {name}")))
+    };
+    assert!(has("big") && !has("little"), "{names:?}");
+}
+
+#[test]
 fn the_module_names_what_it_defines() {
     let source = "record Point { x: Int, y: Int }
 fn norm<T>(p: Point, f: fn(Int) -> T) -> T {
-    let sum = p.x + p.y
+    var sum = p.x + p.y
+    while sum < 0 { sum += 1 }
     await f(sum)
 }
 let origin = Point { x: 0, y: 0 }

@@ -865,7 +865,7 @@ mod tests {
 
     #[test]
     fn a_driver_can_have_two_devices() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
         let mut linker = Linker::new(&engine);
         link_to_device(&mut linker, "entropy", &RNG, Slot(0)).unwrap();
@@ -886,7 +886,7 @@ mod tests {
 
     #[test]
     fn a_device_links_only_to_an_import_for_it() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
         let imports = linkable_imports(&component);
         let link = |name: &str, device| (String::from(name), Provided::Device(device));
@@ -912,7 +912,7 @@ mod tests {
 
     #[test]
     fn a_driver_without_its_device_has_nothing_to_run_for() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let component = Component::new(&engine, TWO_DEVICES).unwrap();
         let no_card = (String::from("card"), Provided::NoDevice("virtio-net".into()));
         let links = [(String::from("entropy"), Provided::Device(&RNG)), no_card];
@@ -946,7 +946,7 @@ mod tests {
 
     #[test]
     fn an_empty_link_matters_only_to_functions_that_cannot_fail() {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let provider = Component::new(&engine, "(component)").unwrap();
         let why = "nic is not there: the machine has no virtio-net";
         let links = [(
@@ -971,7 +971,7 @@ mod tests {
     /// start returns `start` (the body of a core function returning a
     /// pointer to its result), or of one without it.
     fn started(start: Option<&str>) -> Result<(), NotStarted> {
-        let engine = wasmtime::Engine::new(&squire_engine::config()).unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
         let wat = match start {
             Some(body) => alloc::format!(
                 r#"(component

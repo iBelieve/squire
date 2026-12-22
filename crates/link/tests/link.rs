@@ -415,7 +415,7 @@ fn run<F: Future<Output = Result<()>> + Send + 'static>(test: impl FnOnce(Handle
 }
 
 fn engine() -> Engine {
-    Engine::new(&squire_engine::config()).unwrap()
+    Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap()
 }
 
 /// A store that lets guests run (the engine counts epochs).
