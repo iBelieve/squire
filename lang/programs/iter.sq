@@ -330,3 +330,51 @@ fn work(tag: Str) -> Int {
     named + [1, 2].iter().map(fn(x) { x * 2 }).sum()
 }
 print(await at_once([fn() { await work("a") }, fn() { await work("b") }]))
+---
+// Bytes, one at a time.
+let b = bytes("héllo")
+print(b.iter().to_list(), b.iter().count(), bytes(0).iter().count())
+print(b.iter().map(fn(x) { u32(x) }).to_list(), b.iter().filter(fn(x) { x > 127 }).count())
+// A loop goes through the bytes as they were when it started.
+var grows = bytes([u8(1), 2])
+for x in grows.iter() {
+    grows.push(x)
+}
+print(grows)
+---
+// Chunks: of Bytes as Bytes, of any Iter as lists; the last may be short.
+let b = bytes("abcdefg")
+for part in b.chunks(3) {
+    print(part, part.utf8())
+}
+print(b.chunks(7).count(), b.chunks(100).to_list(), bytes(0).chunks(4).count())
+print((0..7).iter().chunks(3).to_list(), (0..6).iter().chunks(3).to_list())
+print([].iter().chunks(2).map(fn(c) { c.len() }).sum())
+for part in b.iter().map(fn(x) { u32(x) }).chunks(2) {
+    print(part)
+}
+// Each chunk is new: what is done to one stays there.
+var kept = []
+for part in ["a", "b", "c"].iter().chunks(2) {
+    kept.push(part)
+}
+print(kept)
+// Leaving early.
+for (i, part) in (0..1000000).iter().chunks(2).enumerate() {
+    if i == 2 {
+        print(part)
+        break
+    }
+}
+---
+// A chunk's items may come from code that suspends.
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n * 10
+}
+print(await (0..5).iter().map(fn(x) { await slow(x) }).chunks(2).to_list())
+---
+print(bytes(3).chunks(0).count())
+---
+let size = -2
+print([1].iter().chunks(size).to_list())

@@ -49,6 +49,23 @@ fn Str.chars(self) -> Iter<Char> {
     }
 }
 
+fn Bytes.iter(self) -> Iter<U8> {
+    for b in self {
+        yield b
+    }
+}
+
+// The bytes n at a time, each chunk new Bytes; the last has what is left.
+fn Bytes.chunks(self, n: Int) -> Iter<Bytes> {
+    assert(n > 0, "chunks of {n} bytes: ask for at least 1")
+    var at = 0
+    while at < self.len() {
+        let end = if n < self.len() - at { at + n } else { self.len() }
+        yield self.slice(at, end)
+        at = end
+    }
+}
+
 // The items backwards.
 fn List<T>.rev(self) -> Iter<T> {
     var i = self.len()
@@ -105,6 +122,22 @@ fn Iter<T>.skip(self, n: Int) -> Iter<T> {
         } else {
             yield x
         }
+    }
+}
+
+// The items n at a time, as lists; the last has what is left.
+fn Iter<T>.chunks(self, n: Int) -> Iter<List<T>> {
+    assert(n > 0, "chunks of {n} items: ask for at least 1")
+    var chunk = []
+    for await x in self {
+        chunk.push(x)
+        if chunk.len() == n {
+            yield chunk
+            chunk = []
+        }
+    }
+    if chunk.len() > 0 {
+        yield chunk
     }
 }
 
