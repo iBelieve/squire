@@ -183,8 +183,8 @@ interface http {
   /// too soon or takes more than a minute, sending the request included.
   send: func(request: request) -> result<response, string>;
 
-  /// `send` with one method, for most requests: `Http.get(url)`, or
-  /// `Http.post(url, body, headers: [json])`.
+  /// `send` with one method, for most requests: `Http.get(url)`, or with
+  /// headers, `Http.get(url, headers: [Header { name: "Accept", value: "text/html" }])`.
   ///
   /// @default headers = []
   get: func(url: string, headers: list<header>) -> result<response, string>;

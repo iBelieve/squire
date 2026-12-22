@@ -170,8 +170,8 @@ interface Http {
     /// too soon or takes more than a minute, sending the request included.
     fn send(request: Request) -> Result<Response, Str>
 
-    /// `send` with one method, for most requests: `Http.get(url)`, or
-    /// `Http.post(url, body, headers: [json])`.
+    /// `send` with one method, for most requests: `Http.get(url)`, or with
+    /// headers, `Http.get(url, headers: [Header { name: "Accept", value: "text/html" }])`.
     fn get(url: Str, headers: List<Header> = []) -> Result<Response, Str>
 
     fn post(url: Str, body: Bytes, headers: List<Header> = []) -> Result<Response, Str>
